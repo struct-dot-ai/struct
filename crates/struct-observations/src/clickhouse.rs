@@ -42,6 +42,15 @@ pub const INSERT_SETTINGS: [(&str, &str); 6] = [
     ("async_insert_deduplicate", "1"),
     ("throw_on_max_partitions_per_insert_block", "0"),
 ];
+/// The combined writer's insert settings ([`ClickHouse::insert_direct`]): written as parts before
+/// ClickHouse answers, with no asynchronous insert queue, and deduplicated by each block's hash
+/// (`non_replicated_deduplication_window` on one server). Inserts are cut at 100 record days, as
+/// in [`INSERT_SETTINGS`].
+pub const DIRECT_INSERT_SETTINGS: [(&str, &str); 3] = [
+    ("async_insert", "0"),
+    ("insert_deduplicate", "1"),
+    ("throw_on_max_partitions_per_insert_block", "0"),
+];
 /// When ClickHouse writes a table's buffered inserts as a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flush {
@@ -288,6 +297,13 @@ impl ClickHouse {
             .map_err(|_| "insert permits closed".to_string())
     }
 
+    /// Room for `bytes` in [`INSERT_BYTES_IN_FLIGHT`] if it is free now, without waiting: for
+    /// working memory a caller can do without.
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?.max(1);
+        self.kib.clone().try_acquire_many_owned(kib).ok()
+    }
+
     /// One insert attempt of a body whose bytes the caller holds under [`ClickHouse::reserve`]:
     /// it waits only for an insert permit.
     pub async fn insert_held(
@@ -296,11 +312,6 @@ impl ClickHouse {
         columns: &[(&str, &str)],
         body: reqwest::Body,
     ) -> Result<(), String> {
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| "insert permits closed".to_string())?;
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         let flush = self.flush.settings();
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
@@ -310,11 +321,45 @@ impl ClickHouse {
                 .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
         );
         query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
+        self.send(table, &query, body).await
+    }
+
+    /// One direct insert attempt ([`DIRECT_INSERT_SETTINGS`]) of a body whose bytes the caller
+    /// holds: a `Native` block when `native`, else RowBinary rows with their header. It waits
+    /// only for an insert permit. ClickHouse answers once the rows are written as parts; an attempt
+    /// sent again with the same body is dropped by its blocks' hashes.
+    pub async fn insert_direct(
+        &self,
+        table: &str,
+        columns: &[(&str, &str)],
+        native: bool,
+        body: reqwest::Body,
+    ) -> Result<(), String> {
+        let mut statement = crate::typed::insert_statement(&self.settings.database, table, columns);
+        if native {
+            statement = statement.replace("FORMAT RowBinaryWithNamesAndTypes", "FORMAT Native");
+        }
+        let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
+        query.extend(DIRECT_INSERT_SETTINGS);
+        self.send(table, &query, body).await
+    }
+
+    async fn send(
+        &self,
+        table: &str,
+        query: &[(&str, &str)],
+        body: reqwest::Body,
+    ) -> Result<(), String> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| "insert permits closed".to_string())?;
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))
             .basic_auth(&self.settings.username, Some(&self.settings.password))
-            .query(&query)
+            .query(query)
             .body(body)
             .send()
             .await

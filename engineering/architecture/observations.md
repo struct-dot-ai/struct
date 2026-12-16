@@ -200,7 +200,8 @@ Verified by: [config.rs](../../crates/struct-server/src/config.rs)
 ## OBS-READ-7 — Store each combined batch once by its seed
 
 Without Kafka, one process sees every batch. It combines the event rows of batches arriving within
-20 ms, up to 16 MiB, into one `observation_events` insert. A batch whose events need more than one
+1 s, up to 128 MiB and at most a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, into one
+`observation_events` insert ([OBS-READ-8](#obs-read-8--insert-combined-events-directly-as-sorted-native-blocks)). A batch whose events need more than one
 insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of its body, but a
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
@@ -235,3 +236,33 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
+
+## OBS-READ-8 — Insert combined events directly as sorted Native blocks
+
+Send each combined group as one direct insert (`async_insert=0`, `insert_deduplicate=1`), not
+through ClickHouse's asynchronous insert buffer. ClickHouse writes the group as its part before it
+answers, and a batch is acknowledged only after that. A retry sends the same body, so ClickHouse drops
+a retry it already stored by its blocks' hashes. The migrations set
+`non_replicated_deduplication_window` on the table so this also holds on a single server.
+
+Send the group in ClickHouse's `Native` column format, sorted by the table's key
+`(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
+keep their arrival order, so the same rows always produce the same block. ClickHouse then neither
+parses rows nor sorts the part. Building the block takes as many bytes again as the group's rows.
+Take those bytes from `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` only if they are free, without
+waiting, and release them once the block is built. Otherwise, or when a column type is unsupported or
+the rows do not parse, send the group as RowBinary rows, still directly. Memory stays within the
+setting, and no group waits for bytes held by batches that are waiting for it.
+
+A group waits up to 1 s for more batches. Its batches are answered after its insert, so the wait adds
+to each answer at low rates. At high rates a group closes on its size first.
+
+See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
+`rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+
+Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
+
+See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once` and
+`combined_rows_are_built_only_within_the_writers_byte_bound`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

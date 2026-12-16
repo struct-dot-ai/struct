@@ -960,8 +960,16 @@ async fn combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_on
     }
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 1, "three batches, one events insert");
-    let header = column_names(&inserts[0].body);
-    assert!(header.contains(&"BatchSeed".to_string()));
+    let target = &inserts[0].target;
+    for setting in [
+        "`BatchSeed`",
+        "FORMAT Native&",
+        "async_insert=0",
+        "insert_deduplicate=1",
+    ] {
+        assert!(target.contains(setting), "{target}");
+    }
+    assert!(!target.contains("wait_for_async_insert"), "{target}");
     // The same batch again, as an SDK resends it: acknowledged, never inserted again.
     let again = sender
         .send(seeded(2, &[202]), 1_800_000_000_000)
@@ -1008,6 +1016,12 @@ async fn combined_rows_are_built_only_within_the_writers_byte_bound() {
     }
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 4, "one batch per insert, warm-up included");
+    assert!(
+        inserts
+            .iter()
+            .all(|insert| insert.target.contains("FORMAT RowBinaryWithNamesAndTypes")),
+        "no room to build a Native block: RowBinary rows"
+    );
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -1145,10 +1159,17 @@ async fn a_group_too_many_seeds_for_one_query_is_counted_in_bounded_queries() {
     // One batch alone gives the header's and one row's bytes, so the group below closes exactly
     // when its 6,100th batch arrives, however long they take to arrive.
     let (sender, source) = channel(1 << 20);
+    // RowBinary groups, whose bytes are the header's and the rows'.
     let consumer = consume_combined(
         &endpoint,
         source,
-        combining(&endpoint, waiting(Duration::from_millis(20))),
+        combining(
+            &endpoint,
+            Combine {
+                native: false,
+                ..waiting(Duration::from_millis(20))
+            },
+        ),
     );
     let alone = sender
         .send(one_event(6_100), 1_800_000_000_000)
@@ -1176,6 +1197,7 @@ async fn a_group_too_many_seeds_for_one_query_is_counted_in_bounded_queries() {
             Combine {
                 wait: Duration::from_secs(600),
                 max_bytes: header_bytes + 6_100 * row_bytes,
+                native: false,
                 ..Combine::OPEN_SOURCE
             },
         ),
@@ -1637,6 +1659,18 @@ async fn a_send_after_the_consumer_is_gone_fails() {
     assert!(sender.is_closed());
 }
 
+/// How many rows a combined events insert holds: a Native block's row count.
+fn native_rows(request: &Request) -> usize {
+    assert!(
+        request.target.contains("FORMAT Native&"),
+        "{}",
+        request.target
+    );
+    let mut reader = Reader(&request.body);
+    reader.varint().unwrap();
+    reader.varint().unwrap() as usize
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once() {
     let (stand, endpoint) = stand().await;
@@ -1658,9 +1692,6 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
         .await
         .unwrap();
     assert_eq!(within(warm).await, Ok(()));
-    // Every batch's rows have the same bytes: the warm-up's two rows give their size.
-    let warm = stand.inserts_into("observation_events")[0].body.clone();
-    let row_bytes = (warm.len() - header_len(&warm)) / 2;
     stand.hold("observation_events");
     const BATCHES: u16 = 600;
     let mut written = Vec::new();
@@ -1689,10 +1720,7 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
     }
     let inserts = stand.inserts_into("observation_events");
     assert!(inserts.len() > 2, "the batches went in several groups");
-    let rows: usize = inserts
-        .iter()
-        .map(|insert| (insert.body.len() - header_len(&insert.body)) / row_bytes)
-        .sum();
+    let rows: usize = inserts.iter().map(native_rows).sum();
     assert_eq!(
         rows,
         2 + 2 * usize::from(BATCHES),
