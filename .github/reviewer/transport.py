@@ -10,6 +10,19 @@ from pathlib import Path
 from context import REPOSITORY
 
 
+class HTTPFailure(RuntimeError):
+    """Keep only the numeric status. Never log remote messages or service names."""
+
+    def __init__(self, status):
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ValueError("Invalid HTTP status")
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
+MAX_RESPONSE_BYTES = 16_000_000
+
+
 def request(host, path, headers, body=None, *, timeout=45):
     conn = http.client.HTTPSConnection(
         host, timeout=timeout, context=ssl.create_default_context()
@@ -28,8 +41,11 @@ def request(host, path, headers, body=None, *, timeout=45):
         )
         response = conn.getresponse()
         if response.status not in (200, 201):
-            raise RuntimeError(f"{host} returned HTTP {response.status}")
-        return json.loads(response.read(16_000_000))
+            raise HTTPFailure(response.status)
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("Response too large")
+        return json.loads(raw)
     finally:
         conn.close()
 
@@ -135,18 +151,16 @@ def review_model(packet):
     decision["required"].extend(["path", "line"])
     response = request(
         resource + ".openai.azure.com",
-        "/openai/v1/chat/completions",
+        "/openai/v1/responses",
         {"api-key": os.environ["AZURE_OPENAI_KEY"]},
         {
             "model": os.environ["AZURE_DEPLOYMENT"],
             "store": False,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps(packet)},
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
+            "instructions": prompt,
+            "input": json.dumps(packet),
+            "text": {
+                "format": {
+                    "type": "json_schema",
                     "name": "struct_review",
                     "strict": True,
                     "schema": provider_schema(schema),
@@ -155,10 +169,25 @@ def review_model(packet):
         },
         timeout=600,
     )
-    choice = response["choices"][0]
-    if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
+    if response.get("status") != "completed" or response.get("error") is not None:
         raise RuntimeError("Incomplete model result")
-    return json.loads(choice["message"]["content"])
+    # Reasoning models may return reasoning items before the final message.
+    # Never concatenate outputs, process tool calls or accept a partial review.
+    messages = [item for item in response.get("output", []) if item.get("type") != "reasoning"]
+    if (
+        len(messages) != 1
+        or messages[0].get("type") != "message"
+        or messages[0].get("role") != "assistant"
+        or messages[0].get("status") != "completed"
+    ):
+        raise ValueError("Expected one completed assistant message")
+    content = messages[0]["content"]
+    if len(content) != 1 or content[0].get("type") != "output_text":
+        raise ValueError("Expected one structured text result")
+    result = json.loads(content[0]["text"])
+    if not isinstance(result, dict):
+        raise ValueError("Expected a review object")
+    return result
 
 
 def publish(number, fields):
