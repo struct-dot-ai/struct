@@ -5,7 +5,7 @@ import hashlib
 import json
 import unittest
 
-from verdict import decision_hash, evaluate
+from verdict import decision_hash, evaluate, owned, observed_result
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -198,11 +198,37 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "COMMENT")
 
-    def test_only_prose_is_exempt_from_limit(self):
+    def test_matching_subject_does_not_override_conflicting_counts(self):
+        self.assertFalse(observed_result("receiver delivery", "receiver recorded 10 events",
+                                         "receiver recorded 2 events"))
+
+        for expected, observed in (
+            ("The payload was accepted.", "The receiver rejected the payload."),
+            ("receiver recorded <10 events", "receiver recorded 10 events"),
+            ("receiver accepted 10 events", "receiver rejected 10 events"),
+            ("receiver recorded ten events", "receiver recorded two events"),
+        ):
+            self.assertFalse(observed_result("receiver delivery", expected, observed))
+
+    def test_mixed_paths_are_counted_together(self):
+        for lines, expected in ((998, "APPROVE"), (999, "COMMENT")):
+            files = [file(), file("docs/page.md", lines - 1)]
+            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
+
+    def test_base_ownership_patterns(self):
+        owners = "/protected/ @owner\n**/*.restricted @owner\nfile.txt @owner\n"
+        self.assertTrue(owned("protected/app.py", owners))
+        self.assertFalse(owned("inner/protected/app.py", owners))
+        self.assertTrue(owned("a/b/c.restricted", owners))
+        self.assertTrue(owned("doc/file.txt", owners))
+        self.assertTrue(owned("file", "unsupported[abc] @owner"))
+
+    def test_all_changed_lines_count(self):
         for path, lines, verdict in (
             (PATH, 999, "APPROVE"),
             (PATH, 1000, "COMMENT"),
-            ("docs/prose.md", 1000, "APPROVE"),
+            ("docs/prose.md", 999, "APPROVE"),
+            ("docs/prose.md", 1000, "COMMENT"),
             ("docs/generated/list.md", 1000, "COMMENT"),
             ("docs/prose.mdx", 1000, "COMMENT"),
             ("docs/runner.js", 1000, "COMMENT"),

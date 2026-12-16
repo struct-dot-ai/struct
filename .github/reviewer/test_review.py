@@ -299,7 +299,6 @@ class Flow(unittest.TestCase):
             {"body": f"/review {HEAD} {BASE}"},
             {"body": "say /review"},
             {"body": "/review now"},
-            {"performed_via_github_app": {"id": 4}},
             {"user": AUTHOR},
         ):
             event = command()
@@ -308,6 +307,33 @@ class Flow(unittest.TestCase):
                 self.collect(event)
         with self.assertRaises(context.Skip):
             self.collect(command({**OWNER, "type": "Bot"}))
+
+    def test_app_request_uses_current_sender_permissions(self):
+        event = command()
+        event["comment"]["performed_via_github_app"] = {"id": 4}
+        for role in ("maintain", "admin"):
+            self.api.roles["owner"] = role
+            _, packet = self.collect(event)
+            self.assertTrue(packet["trusted"])
+
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.api.roles["owner"] = "write"
+        with self.assertRaisesRegex(context.Skip, "maintainer"):
+            run.deliver(self.api, event, BOT, bundle, self.fail)
+        for role in ("write", "triage", "read", "none"):
+            self.api.roles["owner"] = role
+            with self.assertRaisesRegex(context.Skip, "maintainer"):
+                self.collect(event)
+
+        self.api.roles["owner"] = "admin"
+        for actor in ({**OWNER, "type": "Bot"}, {**OWNER, "id": 151}):
+            invalid = command(actor)
+            invalid["comment"]["performed_via_github_app"] = {"id": 4}
+            with self.assertRaises(context.Skip):
+                self.collect(invalid)
+        event["comment"]["user"] = AUTHOR
+        with self.assertRaisesRegex(context.Skip, "Expected /review"):
+            self.collect(event)
 
     def test_check_current_permissions_and_identity(self):
         for role in ["read", "triage", "write", "other"]:
@@ -381,19 +407,15 @@ class Flow(unittest.TestCase):
 
     def test_outage_and_write_scope(self):
         with (
-            patch.dict(
-                os.environ,
-                AZURE_RESOURCE="example",
-                AZURE_DEPLOYMENT="example",
-                AZURE_OPENAI_KEY="test",
-                REVIEW_TOKEN="test",
-            ),
+            patch.dict(os.environ, REVIEW_TOKEN="test"),
             patch("transport.request") as req,
         ):
             req.side_effect = TimeoutError
+            fields = {"commit_id": HEAD, "comments": [], "body": "OK"}
             with self.assertRaises(TimeoutError):
-                transport.review_model({})
+                transport.publish(3, fields, approve=True)
             self.assertEqual(req.call_count, 1)
+            self.assertEqual(req.call_args.args[-1]["event"], "APPROVE")
             req.side_effect = None
             transport.publish(3, {"commit_id": HEAD, "comments": [], "body": "OK"})
             self.assertEqual(req.call_args.args[-1]["event"], "COMMENT")

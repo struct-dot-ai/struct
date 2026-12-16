@@ -1,58 +1,49 @@
-"""Check the reviewer wire format with synthetic responses only."""
+"""Check the reviewer wire format with synthetic files only."""
 
 import io
 import json
-import os
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 import run
 import transport
+from test_verdict import sample_result
 
 
 class ResponseTests(unittest.TestCase):
-    def setUp(self):
-        env = patch.dict(
-            os.environ,
-            AZURE_RESOURCE="example",
-            AZURE_OPENAI_KEY="test",
-            AZURE_DEPLOYMENT="review",
-        )
-        env.start()
-        self.addCleanup(env.stop)
-        self.message = {
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": '{"summary":"checked"}'}],
-        }
-
-    def test_structured_request_and_reasoning(self):
+    def test_codex_inputs(self):
         packet = {"title": "Sample change"}
-        with patch("transport.request") as send:
-            send.return_value = {
-                "status": "completed",
-                "output": [{"type": "reasoning"}, self.message],
-            }
-            self.assertEqual(transport.review_model(packet), {"summary": "checked"})
-            send.assert_called_once()
-            host, path, headers, body = send.call_args.args
-            self.assertEqual(host, "example.openai.azure.com")
-            self.assertEqual(path, "/openai/v1/responses")
-            self.assertEqual(headers, {"api-key": "test"})
-            self.assertEqual(body["model"], "review")
-            self.assertIs(body["store"], False)
-            self.assertNotIn("tools", body)
-            self.assertTrue(body["instructions"])
-            self.assertEqual(json.loads(body["input"]), packet)
-            fmt = body["text"]["format"]
-            self.assertEqual(fmt["type"], "json_schema")
-            self.assertIs(fmt["strict"], True)
-            self.check_schema(fmt["schema"])
-            decision = fmt["schema"]["$defs"]["decision"]
-            self.assertEqual(set(decision["properties"]), set(decision["required"]))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            transport.write_inputs(packet, root)
+            self.assertEqual(json.loads((root / "packet.json").read_text()), packet)
+            self.assertIn("Struct Review", (root / "review-prompt.md").read_text())
+            schema = json.loads((root / "review-schema.json").read_text())
+            self.check_schema(schema)
+            decision = schema["$defs"]["decision"]
             self.assertIn("path", decision["required"])
             self.assertIn("line", decision["required"])
+
+    def test_requires_complete_matching_revision(self):
+        packet = {"base_sha": "a" * 40, "head_sha": "b" * 40}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "output.json"
+            with self.assertRaises(ValueError):
+                transport.read_result(path, packet)
+            for value in ("", "[]", "null", "{}", json.dumps(dict(packet, head_sha="c" * 40)),
+                          json.dumps(dict(packet, base_sha="d" * 40))):
+                path.write_text(value)
+                with self.assertRaises(ValueError):
+                    transport.read_result(path, packet)
+            for result in (packet, dict(sample_result(), summary="s" * 1201),
+                           dict(sample_result(), decisions=[{"line": -1, "path": ""}])):
+                path.write_text(json.dumps(result))
+                with self.assertRaises(ValueError):
+                    transport.read_result(path, packet)
+            path.write_text(json.dumps(sample_result()))
+            self.assertEqual(transport.read_result(path, packet), sample_result())
 
     def check_schema(self, schema):
         if isinstance(schema, dict):
@@ -69,32 +60,6 @@ class ResponseTests(unittest.TestCase):
             for child in schema:
                 self.check_schema(child)
 
-    def test_reject_incomplete_refused_or_ambiguous_output(self):
-        for output in (
-            [],
-            [{"type": "reasoning"}],
-            [self.message, self.message],
-            [{"type": "function_call"}, self.message],
-            [dict(self.message, role="user")],
-            [dict(self.message, status="incomplete")],
-            [dict(self.message, content=[{"type": "refusal"}])],
-            [dict(self.message, content=self.message["content"] * 2)],
-            [dict(self.message, content=[{"type": "output_text", "text": "[]"}])],
-            [dict(self.message, content=[{"type": "output_text", "text": "{"}])],
-        ):
-            with self.subTest(output=output), patch("transport.request") as send:
-                send.return_value = {"status": "completed", "output": output}
-                with self.assertRaises(ValueError):
-                    transport.review_model({})
-                send.assert_called_once()
-
-    def test_incomplete_response_is_never_used(self):
-        with patch("transport.request") as send:
-            send.return_value = {"status": "incomplete", "output": [self.message]}
-            with self.assertRaises(RuntimeError):
-                transport.review_model({})
-            send.assert_called_once()
-
     def test_http_failure_keeps_only_status(self):
         with patch("transport.http.client.HTTPSConnection") as connect:
             response = connect.return_value.getresponse.return_value
@@ -104,15 +69,6 @@ class ResponseTests(unittest.TestCase):
             self.assertEqual(str(failure.exception), "HTTP 400")
             response.read.assert_not_called()
             connect.return_value.close.assert_called_once()
-
-    def test_reject_error_or_missing_output(self):
-        with patch("transport.request") as send:
-            send.return_value = {"status": "completed"}
-            with self.assertRaises(ValueError):
-                transport.review_model({})
-            send.return_value.update(output=[self.message], error={"code": "example"})
-            with self.assertRaises(RuntimeError):
-                transport.review_model({})
 
     def test_size_limit_includes_trailing_bytes(self):
         with (
@@ -136,7 +92,7 @@ class ResponseTests(unittest.TestCase):
             patch("sys.stderr", new_callable=io.StringIO) as output,
             self.assertRaises(SystemExit) as result,
         ):
-            run.entrypoint("analyze")
+            run.entrypoint("validate")
         self.assertEqual(result.exception.code, 1)
         self.assertEqual(
             output.getvalue(),
