@@ -12,6 +12,8 @@ covers:
   - docs/self-hosting/*.md
   - crates/struct-api/src/*.rs
   - crates/struct-api/src/routes/mod.rs
+  - crates/struct-api/src/routes/slos*.rs
+  - crates/struct-api/src/store/slos.rs
   - crates/struct-api/src/store/mod.rs
   - crates/struct-api/src/store/memory.rs
   - crates/struct-api/examples/serve.rs
@@ -134,6 +136,13 @@ The OpenAPI document at `GET /api/openapi.json` must describe the routes served 
 credentials and implementation status. For implemented operations compare declared request and response
 shapes against the contract. Check error bodies and HTTP statuses together because clients use both to
 decide how to recover.
+
+The SLO library can create an objective and its fast and slow burn alerts. Its seven operations
+have no entries in the served contract or router. Calling a handler directly in a test does not
+make that operation available over HTTP.
+
+Verified by: [SLO route isolation](../../crates/struct-api/src/routes/slos_tests.rs#the_slo_routes_are_built_but_no_router_serves_them_yet)
+Verified by: [burn alert creation](../../crates/struct-api/src/routes/slos_tests.rs#an_slo_is_made_with_its_two_burn_alerts)
 
 See `the_document_lists_every_served_route_and_no_other`,
 `every_built_route_declares_what_the_contract_says` and

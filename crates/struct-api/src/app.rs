@@ -10,6 +10,7 @@ use crate::observations::{MemoryObservations, Observations, ObservationsConfig};
 use crate::receivers::{Receivers, ServerReceivers};
 use crate::routes::monitor_evaluations::Evaluations;
 use crate::store::monitoring::{Monitoring, Network};
+use crate::store::slos::Slos;
 use crate::store::telemetry::Telemetry;
 use crate::store::KeyStore;
 use crate::time::Clock;
@@ -86,6 +87,7 @@ struct Inner {
     /// The monitor templates and presets offered, given with [`App::with_monitor_catalog`];
     /// Struct's own until then.
     monitor_catalog: OnceLock<MonitorCatalog>,
+    slos: OnceLock<Slos>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -113,6 +115,7 @@ impl App {
             group_tests: OnceLock::new(),
             receivers: OnceLock::new(),
             monitor_catalog: OnceLock::new(),
+            slos: OnceLock::new(),
         }))
     }
 
@@ -272,5 +275,18 @@ impl App {
     /// Where alerts may go: the receivers given, or [`ServerReceivers`].
     pub fn receivers(&self) -> &Arc<dyn Receivers> {
         self.0.receivers.get_or_init(|| Arc::new(ServerReceivers))
+    }
+
+    /// Install the SLO store once, before handling requests. Only the owning SLO can then
+    /// create, change or delete a burn alert, except for changes to its notification groups.
+    /// This does not register routes. The store is optional and not part of [`App::missing`].
+    pub fn with_slos(self, slos: Slos) -> Self {
+        let _ = self.0.slos.set(slos);
+        self
+    }
+
+    /// The SLOs, if the server was given them.
+    pub fn slos(&self) -> Option<&Slos> {
+        self.0.slos.get()
     }
 }

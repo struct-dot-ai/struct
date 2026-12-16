@@ -40,6 +40,14 @@ all-clear in `monitor_delivery` for the evaluator to send.
 let store = struct_store::PgMonitorStore::new(pool, schema.clone());
 ```
 
+`PgSloStore` (`src/slos.rs`, feature `api`) stores service level objectives in `slos`.
+The server does not register SLO routes. When composing the stores, make one
+`SloTurns::for_pool(&pool)` per pool and share it across all `PgSloStore` instances on
+that pool. A change needs at least two connections: one holds the SLO lock and the
+monitor guards, the other commits individual writes. With no turn available the change
+returns busy. If a later write fails, the handler tries to undo its earlier writes while
+it still holds the lock. This is not a single transaction across the SLO and both alerts.
+
 `PgEvaluationStore` (`src/evaluations.rs`) is `struct-api`'s `EvaluationStore`: the latest-evaluation
 read over `monitors` and `monitor_evaluation_outcomes`. A read is one read-only, repeatable-read
 transaction with a two-second statement timeout; the outcome's service projection is read in SQL, so
