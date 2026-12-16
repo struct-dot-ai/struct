@@ -64,6 +64,16 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.submit(receipt="COMMENTED")
 
+    def test_ruby_extension_job(self):
+        packet = snapshot(files=[file("sdks/native/native/ruby-ext/src/lib.rs")],
+                          checks=[{"name": "native / ruby-ext tests", "app_id": 15368,
+                                   "url": JOB, "conclusion": "success"}])
+        result = sample_result()
+        result["requirements"][0]["tests"]["detail"] = "Ruby extension call passed " + JOB
+        self.assertTrue(run.verified_tests(result, packet))
+        packet["files"] = [file()]
+        self.assertFalse(run.verified_tests(result, packet))
+
     def test_test_claim_and_administrative_holds(self):
         self.assertFalse(self.submit(result=sample_result()))
         for name in ("licenses / licenses", "scope", "cli", "rust", "docs", "native / generic",

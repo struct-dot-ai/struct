@@ -47,7 +47,7 @@ def verified_tests(result, packet):
                             "sdks/native/tests/") and not all(
                 path.startswith("sdks/native/native/ruby-ext/") for path in paths if path
             )
-        if name.startswith("native / ruby-tests") or (
+        if name == "native / ruby-ext tests" or (
             name.startswith("native / verify (") and ", Ruby " in name
         ):
             return affected("sdks/native/ruby/", "sdks/native/native/ruby-ext/")
