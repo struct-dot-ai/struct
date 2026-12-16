@@ -126,6 +126,46 @@ async def test_streaming_generator_finalized_on_foreign_task_is_clean(
 
 
 @pytest.mark.asyncio
+async def test_agent_stream_disconnect_during_pending_read(
+    sdk: StructSDK, span_exporter: _InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A keepalive loop starts a new read task for each chunk, then loses the client."""
+    caplog.set_level(logging.DEBUG, logger="opentelemetry.context")
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def chunks():
+        async with sdk.agent(name="stream", session_id="stream-test"):
+            yield "first"
+            yield "second"
+            reading.set()
+            await release.wait()
+            yield "last"
+
+    stream = chunks()
+    try:
+        assert await asyncio.create_task(anext(stream)) == "first"
+        assert await asyncio.create_task(anext(stream)) == "second"
+        read = asyncio.create_task(anext(stream))
+        try:
+            await asyncio.wait_for(reading.wait(), timeout=5)
+            exported = span_exporter.get_finished_spans()
+            assert not any(s.name.startswith("invoke_agent") for s in exported)
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(read, timeout=5)
+        finally:
+            release.set()
+            await asyncio.gather(read, return_exceptions=True)
+    finally:
+        await stream.aclose()
+
+    assert not _detach_errors(caplog)
+    invoke = [s for s in span_exporter.get_finished_spans() if s.name.startswith("invoke_agent")]
+    assert len(invoke) == 1
+
+
+@pytest.mark.asyncio
 async def test_suppress_genai_detach_on_foreign_task_is_clean(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
