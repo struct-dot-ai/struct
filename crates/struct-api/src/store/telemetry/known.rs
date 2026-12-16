@@ -892,7 +892,7 @@ mod tests {
         let requests = metric_requests();
         let mut first_reads = 0;
         let mut previous = 0;
-        for now in [0, 6, 299, 301] {
+        for now in [0, 5, 6, 299, 300, 301] {
             tokio::time::advance(Duration::from_secs(now - previous)).await;
             previous = now;
             for request in &requests {
@@ -947,19 +947,21 @@ mod tests {
                 first["metrics"].as_array().unwrap().len(),
                 usize::from(populated)
             );
-            assert!(describe(&telemetry, Typed::default(), &detail)
+            let missing = describe(&telemetry, Typed::default(), &detail)
                 .await
-                .unwrap()
-                .contains_key("error"));
+                .unwrap();
+            assert!(missing["error"].as_str().unwrap().contains("no metric named"));
             let reads = reader.reads().len();
             received.store(true, Ordering::SeqCst);
-            tokio::time::advance(Duration::from_secs(1)).await;
-            assert!(describe(&telemetry, Typed::default(), &detail)
-                .await
-                .unwrap()
-                .contains_key("error"));
-            assert_eq!(reader.reads().len(), reads);
+
+            // A clean miss remains cached through the deadline, even after data arrives.
             tokio::time::advance(Duration::from_secs(5)).await;
+            let at_expiry = describe(&telemetry, Typed::default(), &detail)
+                .await
+                .unwrap();
+            assert_eq!(at_expiry, missing);
+            assert_eq!(reader.reads().len(), reads);
+            tokio::time::advance(Duration::from_secs(1)).await;
             let refreshed = describe(&telemetry, Typed::default(), &listing)
                 .await
                 .unwrap();
@@ -972,6 +974,23 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(found["metric"]["name"], "requests");
+
+            if populated {
+                // The exact miss refreshed independently of the still-populated listing.
+                let reads = reader.reads().len();
+                tokio::time::advance(Duration::from_secs(294)).await;
+                let retained = describe(&telemetry, Typed::default(), &listing)
+                    .await
+                    .unwrap();
+                assert_eq!(retained["metrics"][0]["name"], "existing");
+                assert_eq!(reader.reads().len(), reads);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let updated = describe(&telemetry, Typed::default(), &listing)
+                    .await
+                    .unwrap();
+                assert_eq!(updated["metrics"][0]["name"], "requests");
+                assert!(reader.reads().len() > reads);
+            }
         }
     }
 
