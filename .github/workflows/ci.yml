@@ -19,7 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      docs: ${{ steps.paths.outputs.docs }}
+      rust: ${{ steps.paths.outputs.rust }}
+      cli: ${{ steps.paths.outputs.cli }}
+      licenses: ${{ steps.paths.outputs.licenses }}
       sdk: ${{ steps.paths.outputs.sdk }}
+      native_python: ${{ steps.paths.outputs.native_python }}
+      native_ruby: ${{ steps.paths.outputs.native_ruby }}
       native: ${{ steps.paths.outputs.native }}
       stores: ${{ steps.paths.outputs.stores }}
     steps:
@@ -29,11 +35,19 @@ jobs:
           fetch-depth: 0
       - id: paths
         env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: python3 .github/scripts/ci_scope.py >> "$GITHUB_OUTPUT"
       - run: python3 -m unittest discover -s .github/scripts -p 'test_release*.py'
+      - run: python3 docs-tests/check_guides.py
+      - name: Validate engineering pages and review helpers
+        run: |
+          python3 -I .github/reviewer/mapper.py check --root .
+          python3 -B -m unittest discover -s .github/reviewer
 
   licenses:
+    needs: scope
+    if: needs.scope.outputs.licenses == 'true'
     uses: ./.github/workflows/licenses.yml
 
   stores:
@@ -55,8 +69,13 @@ jobs:
     needs: scope
     if: needs.scope.outputs.native == 'true'
     uses: ./.github/workflows/native-wheels.yml
+    with:
+      python: ${{ needs.scope.outputs.native_python != 'false' }}
+      ruby: ${{ needs.scope.outputs.native_ruby != 'false' }}
 
   docs:
+    needs: scope
+    if: needs.scope.outputs.docs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -69,18 +88,15 @@ jobs:
       - run: npm ci --prefix docs-tests --ignore-scripts
       - run: npm test --prefix docs-tests
       - run: python3 docs-tests/check_download.py
-      - run: python3 docs-tests/check_guides.py
       - name: Validate the Mintlify site and links
         working-directory: docs
         run: |
           npx --yes mint@4.3.171 validate --telemetry=false --format json
           npx --yes mint@4.3.171 broken-links --telemetry=false
-      - name: Validate engineering pages and review helpers
-        run: |
-          python3 -I .github/reviewer/mapper.py check --root .
-          python3 -B -m unittest discover -s .github/reviewer
 
   rust:
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -130,6 +146,8 @@ jobs:
           '
 
   cli:
+    needs: scope
+    if: needs.scope.outputs.cli == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -182,8 +200,8 @@ jobs:
           jq -e '
             . as $jobs |
             .scope.outputs as $scope |
-            all(["docs", "rust", "licenses", "cli", "scope"][]; $jobs[.].result == "success") and
-            all(["stores", "sdk", "parity", "native"][];
+            .scope.result == "success" and
+            all(["docs", "rust", "licenses", "cli", "stores", "sdk", "parity", "native"][];
                 $scope[if . == "parity" then "sdk" else . end] as $required |
                 ($required == "true" and $jobs[.].result == "success") or
                 ($required == "false" and $jobs[.].result == "skipped"))

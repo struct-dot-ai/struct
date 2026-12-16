@@ -45,6 +45,7 @@ test('struct docs lists topics, resolves canonical slugs and aliases, and never 
   assert.ok(Array.isArray(list.topics) && list.topics.length >= 15);
   assert.ok(list.topics.some((t) => t.topic === 'observations'));
   assert.ok(list.topics.some((t) => t.topic === 'sil'));
+  assert.ok(list.topics.some((t) => t.topic === 'plugin'));
 
   const noArg = runOffline(['docs', '--json']);
   assert.equal(noArg.status, 0);
@@ -67,6 +68,31 @@ test('struct docs lists topics, resolves canonical slugs and aliases, and never 
   const unknownText = runOffline(['docs', secret]);
   assert.equal(unknownText.status, 1);
   assert.doesNotMatch(unknownText.stdout + unknownText.stderr, /sk-supersecret-credential-999/);
+});
+
+test('the offline plugin guide resolves both names and includes the marketplace commands', () => {
+  const guide = runOffline(['docs', 'plugin', '--json']);
+  assert.equal(guide.status, 0, guide.stderr);
+  const { topic, sourceUrl, markdown } = JSON.parse(guide.stdout);
+  assert.equal(topic, 'plugin');
+  assert.equal(sourceUrl, 'https://docs.struct.ai/mcp/plugin');
+  const lines = markdown.split('\n');
+  for (const command of [
+    '/plugin marketplace add struct-dot-ai/agent-skills',
+    '/plugin install struct@struct-marketplace',
+    'codex plugin marketplace add struct-dot-ai/agent-skills',
+    'codex plugin add struct@struct-marketplace',
+  ]) {
+    assert.ok(lines.includes(command), command);
+  }
+  assert.ok(markdown.includes('.cursor/skills/struct-observability/'));
+  assert.ok(markdown.includes('struct docs mcp'));
+  assert.ok(markdown.includes('list_monitors'));
+  assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);
+
+  const alias = runOffline(['docs', 'mcp/plugin']);
+  assert.equal(alias.status, 0, alias.stderr);
+  assert.ok(alias.stdout.includes(markdown));
 });
 
 test('bundled SDK docs preserve code-fence imports and integration docs expand MDX snippets', () => {

@@ -22,7 +22,7 @@ covers:
   - crates/struct-api/src/contract.rs
   - crates/struct-api/src/openapi.rs
   - crates/struct-api/tests/openapi.rs
-  - .github/workflows/cli-contracts.yml
+  - .github/workflows/ci.yml
   - docs/docs.json
   - docs/reference/cli*.mdx
   - docs/index.mdx

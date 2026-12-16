@@ -159,7 +159,8 @@ def _spans_written(owner):
 @pytest.fixture
 def receiver():
     """A local HTTP receiver that accepts every request: Rust's senders deliver the native queue's
-    compact batches to it, and Python's workers anything they send."""
+    compact batches to it, and Python's workers anything they send. Keep the receiver alive through SDK
+    shutdown so successful captures and final metrics can drain without connection retries."""
     from .test_observation_compact_events import Collector
 
     collector = Collector()
@@ -430,10 +431,10 @@ def test_public_init_captures_then_stops_without_duplicate_export(
         assert trace.get_tracer_provider() is pipeline.traces
 
 
-def test_same_received_config_discovers_a_late_import(sdk, app):
+def test_same_received_config_discovers_a_late_import(receiver, sdk, app):
     sdk.init(
         "rk-synthetic",
-        endpoint="http://127.0.0.1:1",
+        endpoint=receiver.endpoint,
         api_url="http://127.0.0.1:2",
         service_name="acme-api",
         environment="production",
@@ -776,8 +777,8 @@ def test_failed_output_replacement_fences_removed_definition(sdk, app, pipeline,
     )
 
 
-def test_unchanged_revision_keeps_its_one_output_binding(sdk, app):
-    sdk.init("rk-synthetic", api_url="http://127.0.0.1:2", auto_instrument=False)
+def test_unchanged_revision_keeps_its_one_output_binding(receiver, sdk, app):
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2", auto_instrument=False)
     owner = sdk._observation_runtime
     artifact = json.loads(
         sil.compile_definition(json.dumps(source(app)).encode())
@@ -1916,7 +1917,7 @@ class SoftTimeLimit(Exception):
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no interval timers")
 def test_what_the_hosts_signal_handler_raises_inside_the_ddtrace_call_goes_back_to_the_host(
-    sdk, app, monkeypatch
+    receiver, sdk, app, monkeypatch
 ):
     """An `Exception` the host's own Python signal handler raises while ddtrace's `current_span()`
     runs (Celery's soft time limit) is the host's: raised again, the same object, on the main
@@ -1926,7 +1927,7 @@ def test_what_the_hosts_signal_handler_raises_inside_the_ddtrace_call_goes_back_
     from .test_observation_ddtrace_source import install
 
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     events = owner._native_events
@@ -2018,7 +2019,7 @@ def test_a_wrapper_span_gives_a_real_event_its_ids_and_nothing_it_runs_is_captur
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no interval timers")
 @pytest.mark.parametrize("order", ["event first", "span first"])
 @pytest.mark.parametrize("raised", ["soft time limit", "ctrl-c"])
-def test_what_the_host_raised_waits_for_structs_own_work_in_the_hook(sdk, app, monkeypatch, order, raised):
+def test_what_the_host_raised_waits_for_structs_own_work_in_the_hook(receiver, sdk, app, monkeypatch, order, raised):
     """A span and a native event on one function: what the host's signal handler raised inside
     the ddtrace call goes back only once the hook has also run the span's own work, so the host
     sees it, the span is no longer current, and it is not counted as Struct's fault."""
@@ -2028,7 +2029,7 @@ def test_what_the_host_raised_waits_for_structs_own_work_in_the_hook(sdk, app, m
     from .test_observation_ddtrace_source import install
 
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     assert owner._native_events.trace_source == "ddtrace"
@@ -2099,7 +2100,7 @@ def test_what_the_host_raised_waits_for_structs_own_work_in_the_hook(sdk, app, m
     ],
     ids=["return inner()", "x = inner(); return x", "inner(); return inner()"],
 )
-def test_what_the_host_raised_never_surfaces_in_a_later_hook(sdk, app, monkeypatch, caller, raised):
+def test_what_the_host_raised_never_surfaces_in_a_later_hook(receiver, sdk, app, monkeypatch, caller, raised):
     """A span on a caller and a native event on the function it calls: what the host's signal
     handler raised inside the event's ddtrace call waits through the caller's own hooks too (CPython
     may make no check between them), so the host sees it, the caller's span is no longer current,
@@ -2111,7 +2112,7 @@ def test_what_the_host_raised_never_surfaces_in_a_later_hook(sdk, app, monkeypat
 
     exec(caller, app.__dict__)
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     assert owner._native_events.trace_source == "ddtrace"
@@ -2196,7 +2197,7 @@ def _install_observations(owner, app, definitions):
 @pytest.mark.parametrize("shape", ["def gen(v):\n    yield run(v)\n",
                                    "def gen(v):\n    x = run(v)\n    yield x\n"],
                          ids=["yield inner()", "x = inner(); yield x"])
-def test_what_the_host_raised_inside_a_generators_call_reaches_the_host(sdk, app, monkeypatch, shape):
+def test_what_the_host_raised_inside_a_generators_call_reaches_the_host(receiver, sdk, app, monkeypatch, shape):
     """A span on a generator and a native event on the function it calls: a Ctrl-C raised inside
     the event's ddtrace call is raised from that hook into the called function's own frame, so it
     reaches the host through the generator, the generator's span is no longer current between
@@ -2207,7 +2208,7 @@ def test_what_the_host_raised_inside_a_generators_call_reaches_the_host(sdk, app
 
     exec(shape, app.__dict__)
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     _install_observations(owner, app, [
@@ -2239,7 +2240,7 @@ def test_what_the_host_raised_inside_a_generators_call_reaches_the_host(sdk, app
 
 
 @pytest.mark.skipif(not hasattr(signal, "setitimer"), reason="no interval timers")
-def test_a_soft_time_limit_inside_a_read_fails_the_asyncio_task_that_made_it(sdk, app, monkeypatch):
+def test_a_soft_time_limit_inside_a_read_fails_the_asyncio_task_that_made_it(receiver, sdk, app, monkeypatch):
     """A plain `Exception` the host's `SIGALRM` handler raises inside the ddtrace call, in the last
     hook of an asyncio task step: it is raised from the hook into the task's own frame, so the task
     fails with it, as with the handler's own raise, and nothing waits forever."""
@@ -2249,7 +2250,7 @@ def test_a_soft_time_limit_inside_a_read_fails_the_asyncio_task_that_made_it(sdk
 
     exec("async def step(v):\n    return run(v)\n", app.__dict__)
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     _install_observations(owner, app, [
@@ -2283,14 +2284,14 @@ def test_a_soft_time_limit_inside_a_read_fails_the_asyncio_task_that_made_it(sdk
 
 
 
-def test_an_interrupt_at_an_unwind_keeps_the_exception_in_flight_as_its_context(sdk, app, monkeypatch):
+def test_an_interrupt_at_an_unwind_keeps_the_exception_in_flight_as_its_context(receiver, sdk, app, monkeypatch):
     """A Ctrl-C raised inside the read of an event at `unwind` replaces the exception the function
     was raising, as a handler's raise in an `except` block would: that exception is its context."""
     from .test_observation_ddtrace_source import install
 
     exec("def boom(v):\n    raise ValueError(v)\n", app.__dict__)
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     _install_observations(owner, app, [
@@ -2313,7 +2314,7 @@ def test_an_interrupt_at_an_unwind_keeps_the_exception_in_flight_as_its_context(
 
 @pytest.mark.parametrize("handling", [False, True])
 def test_an_interrupt_reaches_the_host_on_the_main_thread_whatever_threading_records(
-        sdk, app, monkeypatch, handling):
+        receiver, sdk, app, monkeypatch, handling):
     """A Ctrl-C raised inside a read goes back on the main OS thread even when `threading`'s
     record of the main thread names something else (gevent rewrites it to its main greenlet's
     id). Raised while a caller handles an exception, that exception stays its context."""
@@ -2322,7 +2323,7 @@ def test_an_interrupt_reaches_the_host_on_the_main_thread_whatever_threading_rec
     from .test_observation_ddtrace_source import install
 
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     _install_observations(owner, app, [
@@ -2356,13 +2357,13 @@ def test_an_interrupt_reaches_the_host_on_the_main_thread_whatever_threading_rec
     (SystemExit, KeyboardInterrupt, SystemExit),
     (KeyboardInterrupt, KeyboardInterrupt, "first"),
 ])
-def test_of_two_interrupts_in_one_hook_the_shutdown_goes_back(sdk, app, monkeypatch, first, second, expected):
+def test_of_two_interrupts_in_one_hook_the_shutdown_goes_back(receiver, sdk, app, monkeypatch, first, second, expected):
     """Two native events in one hook, each read interrupted: a `SystemExit` (SIGTERM's shutdown)
     goes back over a `KeyboardInterrupt`, and of two of the same kind, the first."""
     from .test_observation_ddtrace_source import install
 
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     _install_observations(owner, app, [
@@ -2392,7 +2393,7 @@ def test_of_two_interrupts_in_one_hook_the_shutdown_goes_back(sdk, app, monkeypa
         assert type(seen.value) is expected
 
 
-def test_events_the_ddtrace_source_sends_without_a_span_are_counted(sdk, app, monkeypatch):
+def test_events_the_ddtrace_source_sends_without_a_span_are_counted(receiver, sdk, app, monkeypatch):
     """Events the ddtrace source sends with no ddtrace span current are counted `context_empty`
     (a note and the self-metric), and ones that carry IDs `context_traced`; health reports
     nothing, since events outside any span are normal."""
@@ -2401,7 +2402,7 @@ def test_events_the_ddtrace_source_sends_without_a_span_are_counted(sdk, app, mo
     from .test_observation_ddtrace_source import SPAN_ID, TRACE_ID, Span, install
 
     tracer = install(monkeypatch, "3.x and 4.x")
-    sdk.init("rk-synthetic", endpoint="http://127.0.0.1:1", api_url="http://127.0.0.1:2",
+    sdk.init("rk-synthetic", endpoint=receiver.endpoint, api_url="http://127.0.0.1:2",
              service_name="acme-api", environment="production", auto_instrument=False)
     owner = sdk._observation_runtime
     events = owner._native_events
@@ -2432,6 +2433,17 @@ def test_events_the_ddtrace_source_sends_without_a_span_are_counted(sdk, app, mo
     # The SDK's own self-metric counts them, from the native queue's notes.
     points = {name: value for name, _, value in owner.metrics.entries()}
     assert points["struct.capture.context_empty"] == 200
+    sdk.shutdown()
+    contexts = [
+        (record.trace_id, record.span_id)
+        for resource in delivered(receiver, [artifact])
+        for scope in resource.scope_logs
+        for record in scope.log_records
+        if record.event_name == "point"
+    ]
+    assert len(contexts) == 201
+    assert contexts.count((b"", b"")) == 200
+    assert contexts.count((TRACE_ID.to_bytes(16, "big"), SPAN_ID.to_bytes(8, "big"))) == 1
 
 
 @pytest.mark.parametrize("trace_source", ["opentelemetry", "a typo"])
