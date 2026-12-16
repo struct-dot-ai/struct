@@ -203,11 +203,16 @@ class Stock(BaseModel):
         with pytest.raises(app.ValidationError) as caught:
             stock.adjust(-8)
         assert caught.value is app.raised[0]
+        error = caught.value.errors()[0]
+        assert error["loc"] == ("units",)
+        assert error["type"] == "greater_than_equal"
+        assert error["input"] == -1
 
         assert [r.completion for r in records] == [
             "started", "complete", "started", "complete"
         ]
         first, returned, second, unwound = records
+        assert all(r.invocation_id is not None for r in records)
         assert first.invocation_id == returned.invocation_id
         assert second.invocation_id == unwound.invocation_id
         assert first.invocation_id != second.invocation_id

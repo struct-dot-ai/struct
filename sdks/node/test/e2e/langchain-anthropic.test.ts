@@ -12,7 +12,7 @@ import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import { DynamicTool } from "@langchain/core/tools";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
-import { context as otelContext, type Context } from "@opentelemetry/api";
+import { context as otelContext, SpanStatusCode, type Context } from "@opentelemetry/api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ContentCaptureMode } from "../../src/content-capture.js";
@@ -35,11 +35,17 @@ describe("E2E — LangChain patch with real classes", () => {
     const threadId = "test-stream-thread";
 
     const State = Annotation.Root({ value: Annotation<string> });
-    const model = new FakeChatAnthropic(new AIMessage("synthetic answer"));
+    const prompts: string[] = [];
 
     const inner = new StateGraph(State)
       .addNode("call_model", async (s) => {
-        const reply = await model.invoke([new HumanMessage(s.value)]);
+        const input = new HumanMessage(s.value);
+        prompts.push(input.text);
+        const model = new FakeChatAnthropic(new AIMessage({
+          content: "synthetic answer",
+          response_metadata: { id: `answer-${prompts.length}` },
+        }));
+        const reply = await model.invoke([input]);
         return { value: reply.text };
       })
       .addEdge(START, "call_model")
@@ -95,6 +101,7 @@ describe("E2E — LangChain patch with real classes", () => {
         history = chunk.history;
       }
 
+      expect(prompts.at(-1)).toBe([...expectedHistory, question].join("\n"));
       expectedHistory.push(question, "synthetic answer");
       expect(history).toEqual(expectedHistory);
 
@@ -118,12 +125,15 @@ describe("E2E — LangChain patch with real classes", () => {
       const traceId = root.spanContext().traceId;
       traceIds.add(traceId);
 
+      expect(getAttr(chat, "gen_ai.response.id")).toBe(`answer-${traceIds.size}`);
       for (const span of [root, tool, child, chat]) {
+        expect(span.status.code).toBe(SpanStatusCode.OK);
         expect(span.spanContext().traceId).toBe(traceId);
         expect(getAttr(span, "gen_ai.conversation.id")).toBe(threadId);
       }
     }
 
+    expect(prompts).toHaveLength(2);
     expect(traceIds.size).toBe(2);
   });
 
