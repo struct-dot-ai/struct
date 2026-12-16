@@ -30,8 +30,12 @@ The [native workflow](../.github/workflows/native-wheels.yml) accepts two boolea
 inputs, `python` and `ruby`. Both default to `true`. Direct manual runs and the release
 workflow run both suites. Callers can set `ruby: false` for wheels only or
 `python: false` for gems only. Keep both enabled for shared native code.
-The workflow and archive unit tests run in either case.
+CI passes the scope outputs `native_python` and `native_ruby` to the corresponding
+inputs. A missing output keeps that suite enabled. The workflow and archive unit
+tests run in either case.
 
 For each supported Ruby minor and Linux target, CI installs both the arm64 and
 x86_64 macOS lockfiles frozen in separate containers. Each starts with a fresh
-gem index and bundle. Both installs must pass before CI produces the gem receipt.
+gem index and bundle. CI attempts both architectures even if one lockfile is
+missing, has an invalid source or fails checksum preparation. Both installs and
+their checks must pass before CI produces the gem receipt.

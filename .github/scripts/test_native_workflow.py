@@ -55,23 +55,30 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(download["path"], "locks")
 
     def test_frozen_installs(self):
-        for failure in ("", *MACS, "missing"):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+        cases = [("", "")]
+        for failure in ("missing", "remote", "checksum", "install"):
+            cases.extend((failure, mac) for mac in MACS)
+        for failure, broken in cases:
+            with self.subTest(failure=failure, mac=broken), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 gems = root / "repo/gems"
                 gems.mkdir(parents=True)
                 (gems / "example-1.gem").write_bytes(b"sample")
-                locks = []
+                installs = {}
                 for mac in MACS:
                     lock = root / "locks" / f"struct-sdk-native-lockfile-{mac}-3.4"
-                    if failure == "missing" and mac == MACS[1]:
-                        continue
                     lock.mkdir(parents=True)
                     (lock / "Gemfile").write_text('gem "example"')
+                    problem = failure if mac == broken else ""
+                    if problem == "missing":
+                        continue
+                    remote = "file://relative" if problem == "remote" else f"file:///mac/{mac}/"
+                    name = "unknown" if problem == "checksum" else "example"
                     (lock / "Gemfile.lock").write_text(
-                        f"  remote: file:///mac/{mac}/\nCHECKSUMS\n  example (1)\n"
+                        f"  remote: {remote}\nCHECKSUMS\n  {name} (1)\n"
                     )
-                    locks.append(lock)
+                    if problem in ("", "install"):
+                        installs[mac] = lock
 
                 # Record each invocation and simulate failure on either container.
                 stub = root / "docker"
@@ -86,14 +93,18 @@ esac
                     ["bash", "-e", "-c", LOCKS["steps"][-1]["run"]],
                     cwd=root, capture_output=True, text=True,
                     env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", IMAGE="ruby:3.4-alpine",
-                             RUBY_MINOR="3.4", GEM_DIR="ruby", FAIL_MAC=failure),
+                             RUBY_MINOR="3.4", GEM_DIR="ruby", FAIL_MAC=broken if failure == "install" else ""),
                 )
                 self.assertEqual(run.returncode == 0, not failure, run.stderr)
+                for mac in MACS:
+                    self.assertIn(f"Checking {mac} on ", run.stdout)
+                if broken:
+                    self.assertIn(f"failed for {broken} on ", run.stdout)
                 calls = (root / "calls").read_text()
-                self.assertEqual(calls.count("run --rm"), len(locks))
-                self.assertEqual(calls.count("BUNDLE_FROZEN=true"), len(locks))
-                self.assertEqual(calls.count("bundle exec ruby /check.rb --expect native"), len(locks))
-                for mac, lock in zip(MACS, locks):
+                self.assertEqual(calls.count("run --rm"), len(installs))
+                self.assertEqual(calls.count("BUNDLE_FROZEN=true"), len(installs))
+                self.assertEqual(calls.count("bundle exec ruby /check.rb --expect native"), len(installs))
+                for mac, lock in installs.items():
                     self.assertIn(f"{lock}:/lock:ro", calls)
                     self.assertIn(f"{gems}:/mac/{mac}/gems:ro", calls)
                     digest = hashlib.sha256(b"sample").hexdigest()

@@ -606,30 +606,40 @@ jobs:
           RUBY_MINOR: ${{ matrix.ruby }}
         run: |
           set -euo pipefail
-          # Share only the read-only gem files. Each container creates its own
-          # registry index, app and bundle. Still run the second install if the first fails.
-          failed=0
-          for mac in arm64-darwin x86_64-darwin; do
-            echo "Checking $mac on $IMAGE"
+          # The caller checks this function's status, so errexit does not apply
+          # inside it. Propagate each preparation failure and return Docker's status.
+          check_lock() {
+            local mac="$1" lock src
             lock="locks/struct-sdk-native-lockfile-$mac-$RUBY_MINOR"
-            test -s "$lock/Gemfile"
-            test -s "$lock/Gemfile.lock"
-            python3 - "$lock/Gemfile.lock" repo/gems/*.gem <<'PY'
+            test -s "$lock/Gemfile" || return 1
+            test -s "$lock/Gemfile.lock" || return 1
+            python3 - "$lock/Gemfile.lock" repo/gems/*.gem <<'PY' || return 1
           import hashlib, pathlib, re, sys
           lock = pathlib.Path(sys.argv[1])
           sums = {pathlib.Path(g).stem: hashlib.sha256(pathlib.Path(g).read_bytes()).hexdigest() for g in sys.argv[2:]}
           lock.write_text(re.sub(r"(?m)^  (\S+) \(([^\s)]+)\)$", lambda m: f"{m[0]} sha256={sums[m[1] + '-' + m[2]]}", lock.read_text()))
           PY
-            src=$(sed -n 's|^  remote: file://||p' "$lock/Gemfile.lock" | head -1)
-            src=${src%/}; test -n "$src"
-            cat "$lock/Gemfile.lock"
+            src=$(sed -n 's|^  remote: file://||p' "$lock/Gemfile.lock") || return 1
+            src=${src%/}
+            [[ "$src" =~ ^/[^[:space:]:]+$ ]] || return 1
             docker run --rm -e BUNDLE_FROZEN=true -e BUNDLE_DISABLE_VERSION_CHECK=true -e GEMS="$src" \
               -v "$PWD/repo/gems:$src/gems:ro" -v "$PWD/$lock:/lock:ro" \
               -v "$PWD/$GEM_DIR/test/installed_check.rb:/check.rb:ro" "$IMAGE" sh -euc '
                 gem generate_index --directory "$GEMS" >/dev/null
                 mkdir /app && cp /lock/Gemfile /lock/Gemfile.lock /app && cd /app
                 bundle install
-                bundle exec ruby /check.rb --expect native' || failed=1
+                bundle exec ruby /check.rb --expect native'
+          }
+
+          # Each container gets a fresh index, app and bundle. Try both Macs even
+          # when the first artifact is missing or its lockfile cannot be prepared.
+          failed=0
+          for mac in arm64-darwin x86_64-darwin; do
+            echo "Checking $mac on $IMAGE"
+            if ! check_lock "$mac"; then
+              echo "::error::Frozen install check failed for $mac on $IMAGE"
+              failed=1
+            fi
           done
           exit "$failed"
 
