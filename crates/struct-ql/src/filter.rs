@@ -641,7 +641,11 @@ impl<'a> Parser<'a> {
         if !self.eat(Left) {
             return Err(self.expected("'('"));
         }
+        // Parse in source order, but validate scopes before the search term.
+        // An earlier predicate's error still has priority over both.
+        let earlier = self.conversion.take();
         let text = self.value()?.py_str();
+        let term_error = std::mem::replace(&mut self.conversion, earlier);
         while self.eat(Comma) {
             let pos = self.current().pos;
             if !self.value()?.py_str().eq_ignore_ascii_case("body") {
@@ -653,6 +657,9 @@ impl<'a> Parser<'a> {
             }
         }
         self.close(Right)?;
+        if let Some((pos, hint)) = term_error {
+            self.defer(pos, hint);
+        }
         Ok(Node::FullText { text })
     }
 
@@ -667,6 +674,9 @@ impl<'a> Parser<'a> {
             return Err(self.expected("'('"));
         }
         let first = self.current();
+        if first.kind != Field {
+            self.defer(first.pos, "first argument must be a field");
+        }
         let mut args = Vec::new();
         let mut second = None;
         loop {
@@ -678,11 +688,7 @@ impl<'a> Parser<'a> {
                     return Err(self.expected("'[', a field, a number, a quoted value, true/false"))
                 }
             };
-            if t.pos == first.pos {
-                if t.kind != Field {
-                    self.defer(t.pos, "first argument must be a field")
-                }
-            } else {
+            if t.pos != first.pos {
                 second = Some(t);
                 args.push(arg)
             }
