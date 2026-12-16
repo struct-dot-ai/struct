@@ -203,6 +203,7 @@ class PolicyTests(unittest.TestCase):
                                          "receiver recorded 2 events"))
 
         for expected, observed in (
+            ("The payload was accepted.", "The receiver rejected the payload."),
             ("receiver accepted 10 events", "receiver rejected 10 events"),
             ("receiver recorded ten events", "receiver recorded two events"),
         ):

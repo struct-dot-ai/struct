@@ -21,16 +21,30 @@ def fingerprint(packet, result=None):
     return digest({**packet, "checks": cited})
 
 
-def verified_tests(result, checks):
-    """Each test claim needs a concrete successful job on the reviewed commit."""
+def verified_tests(result, packet):
+    """Require a successful test job for an affected component on this commit."""
+    families = set()
+    for change in packet["files"]:
+        for path in (change["filename"], change.get("previous_filename", "")):
+            if path.startswith(("cli/", "contracts/cli/")):
+                families.add("cli")
+            if path.startswith(("docs/", "docs-tests/")):
+                families.update(("docs", "cli"))
+            if path.startswith(("crates/", "contracts/sil/")):
+                families.update(("rust", "stores"))
+            if path.startswith("sdks/"):
+                families.update(("sdk", "native", "parity"))
     jobs = {
-        row["url"] for row in checks
+        row["url"] for row in packet["checks"]
         if row.get("url") and row.get("app_id") == 15368
-        and row.get("conclusion") == "success" and row.get("name") != "CI Status"
+        and row.get("conclusion") == "success"
+        and row.get("name", "").split(" / ")[0] in families
     }
     for item in result["requirements"]:
-        tokens = item["tests"]["detail"].split()
-        if not any(token.rstrip(".,") in jobs for token in tokens):
+        detail = item["tests"]["detail"]
+        if not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I):
+            return False
+        if not any(token.rstrip(".,") in jobs for token in detail.split()):
             return False
     return True
 
@@ -50,7 +64,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
                   if row.get("name") == "CI Status" and row.get("app_id") == 15368]
         if checks != ["success"]:
             reason = "Waiting for successful CI Status on this commit. Request another review after CI."
-        elif not verified_tests(result, packet["checks"]):
+        elif not verified_tests(result, packet):
             reason = "Human review required. Each test assertion needs a successful job URL for this head."
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)

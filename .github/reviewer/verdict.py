@@ -685,16 +685,22 @@ def observed_result(scenario, expected, observed):
         return actual <= maximum
     if DURATION.search(expected) or re.search(r"\b(?:minutes?|hours?|deadline|milliseconds?|seconds?)\b", expected, re.I):
         return False
-    # For counts and status codes require a matching claim, including the verb.
-    # Matching subjects or identical numbers alone cannot prove the outcome.
-    number = r"(?i)\b(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b"
-    if re.search(number, expected):
-        return expected.casefold().strip(" .") == observed.casefold().strip(" .")
-    for word in ("accepted", "rejected", "allowed", "denied", "failed", "succeeded",
-                 "sent", "dropped", "enabled", "disabled"):
-        if word in expected.casefold().split() and word not in observed.casefold().split():
-            return False
-    return True
+    # Compare complete claims without treating tense, case or trailing punctuation
+    # as a different result. Preserve word order, counts, negation and decimal points.
+    forms = {}
+    for verb in ("accept", "reject", "record", "deliver", "return", "allow", "fail",
+                 "succeed", "report", "block", "pass", "receive", "enable", "disable"):
+        past = verb + ("d" if verb.endswith("e") else "ed")
+        forms[past] = forms[verb + ("es" if verb.endswith("s") else "s")] = verb
+    forms.update(sent="send", sends="send", denied="deny", denies="deny",
+                 dropped="drop", drops="drop", emitted="emit", emits="emit")
+
+    def claim(text):
+        return [forms.get(token, WORDS.get(token, token) if token in number_words else token)
+                for token in re.findall(r"[+-]?\d+(?:[.,]\d+)*|[a-z]+", text.casefold())]
+
+    number_words = {word for word, value in WORDS.items() if value.isdigit()}
+    return claim(expected) == claim(observed)
 
 
 def cited_observation(body, observed, revision, commit, step_url):

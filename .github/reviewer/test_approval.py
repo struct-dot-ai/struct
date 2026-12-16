@@ -28,7 +28,7 @@ class Delivery(unittest.TestCase):
     def submit(self, *, enabled=True, rules=RULES, result=None, receipt=None, **changes):
         changes.setdefault("checks", [{"name": "CI Status", "app_id": 15368,
                                       "url": "https://example.org/check", "conclusion": "success"},
-                                     {"name": "Python", "app_id": 15368,
+                                     {"name": "parity / Python SDK (3.12)", "app_id": 15368,
                                       "url": JOB, "conclusion": "success"}])
         packet = snapshot(number=3, **changes)
         if result is None:
@@ -66,6 +66,11 @@ class Delivery(unittest.TestCase):
 
     def test_test_claim_and_administrative_holds(self):
         self.assertFalse(self.submit(result=sample_result()))
+        for name in ("licenses / licenses", "scope", "cli", "rust", "docs"):
+            self.assertFalse(self.submit(checks=[
+                {"name": "CI Status", "app_id": 15368, "url": "", "conclusion": "success"},
+                {"name": name, "app_id": 15368, "url": JOB, "conclusion": "success"},
+            ]))
         self.assertFalse(self.submit(prior_approval=True, rules=[]))
         self.assertFalse(self.submit(prior_approval=True, checks=[]))
         self.assertFalse(self.submit(checks=[{"name": "CI Status", "app_id": 15368,
@@ -77,8 +82,11 @@ class Delivery(unittest.TestCase):
 
     def test_head_change_before_approval_prevents_write(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
-                                          "url": "", "conclusion": "success"}])
+                                          "url": "", "conclusion": "success"},
+                                         {"name": "sdk / native-and-python", "app_id": 15368,
+                                          "url": JOB, "conclusion": "success"}])
         result = sample_result()
+        result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
         bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
         with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \

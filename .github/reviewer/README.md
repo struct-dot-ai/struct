@@ -90,7 +90,9 @@ for independent execution.
 
 The validator looks for a completed outcome on the same line as its revision
 or step link. It checks simple elapsed-time limits in seconds or milliseconds.
-It can leave unfamiliar phrasing unverified. A reviewer still needs to compare
+For other outcomes, use the same subject, verb and result in the expectation and
+observation. The comparison handles common verb forms and number words. A materially
+different description needs human review. A reviewer still needs to compare
 the observation with the expected behavior and inspect the underlying evidence.
 
 ## Approval safeguards
