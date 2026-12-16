@@ -347,6 +347,43 @@ impl<'b> Processed<'b> {
         }
     }
 
+    /// The batch's seed and its accepted events' rows, without the `RowBinaryWithNamesAndTypes`
+    /// header, for the combined writer: only when they are one insert, within the insert cap.
+    /// `None` when the batch has no typed events or its events are more than one insert, which
+    /// keep their own inserts.
+    pub fn event_rows(&self) -> Option<crate::combine::Rows> {
+        let context = self.context.as_ref()?;
+        let plan = self.event_plan.as_ref()?;
+        if plan.insert_count() != 1 {
+            return None;
+        }
+        let header = typed::names_and_types(
+            &[],
+            &typed::columns(context.prefix.columns, &typed::EVENT_COLUMNS),
+        );
+        let mut rows = self.event_insert(0);
+        debug_assert!(rows.starts_with(&header));
+        rows.drain(..header.len());
+        Some(crate::combine::Rows {
+            seed: context.seed,
+            count: plan.written(),
+            header,
+            rows,
+            held: None,
+        })
+    }
+
+    /// A one-insert batch's events insert without the rows at positions ClickHouse already
+    /// stores; `None` when none is missing.
+    pub fn missing_event_rows(&self, stored: &std::collections::HashSet<u16>) -> Option<Vec<u8>> {
+        let (context, plan) = (self.context.as_ref()?, self.event_plan.as_ref()?);
+        let (body, rows) =
+            typed::write_events_except(context, &self.typed_inputs(), plan, 0, |position| {
+                stored.contains(&position)
+            });
+        (rows > 0).then_some(body)
+    }
+
     /// How many `observation_spans` inserts the accepted spans make.
     pub fn span_insert_count(&self) -> usize {
         self.span_plan.as_ref().map_or(0, InsertPlan::insert_count)

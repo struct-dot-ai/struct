@@ -820,6 +820,25 @@ fn plan_inserts(
     plan
 }
 
+/// Insert `index`'s body without the rows whose position `skip` names, and how many rows it holds.
+pub fn write_events_except(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+    skip: impl Fn(u16) -> bool,
+) -> (Vec<u8>, usize) {
+    let mut out = names_and_types(batch.prefix.columns, event_columns());
+    let mut rows = 0;
+    for input in plan.insert_inputs(index) {
+        let position = u16::try_from(inputs[input].position).unwrap_or(u16::MAX);
+        if !skip(position) && write_event_row(&mut out, batch, &inputs[input]) {
+            rows += 1;
+        }
+    }
+    (out, rows)
+}
+
 /// Insert `index`'s body, built now: the same bytes for the same batch every time.
 pub fn write_events(
     batch: &BatchContext,

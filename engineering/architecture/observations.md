@@ -174,3 +174,64 @@ See `an_adaptive_flush_replaces_the_fixed_window_in_every_insert`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+
+## OBS-READ-6 — Bound the in-process writer by inserts and built bytes
+
+Without Kafka, the server's in-process queue is a single partition whose bytes already bound the
+batches in flight. The consumer therefore starts every batch the queue hands out at once, without
+the per-partition window of 16 batches and 256 KiB. Its writer holds at most
+`STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes of insert bodies (1 GiB by default). Event rows are
+several times larger than the compact batches the queue counts, so every body reserves its bytes
+before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
+inserts and 64 MiB stay in place.
+
+The byte setting counts insert bodies only, not the server's total memory. The queue's batches,
+request bodies and working memory come on top of it. Size the server's memory for both.
+
+See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
+`with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
+`insert_bodies_wait_for_room_in_their_byte_bound` and
+`combined_rows_are_built_only_within_the_writers_byte_bound`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+
+## OBS-READ-7 — Store each combined batch once by its seed
+
+Without Kafka, one process sees every batch. It combines the event rows of batches arriving within
+20 ms, up to 16 MiB, into one `observation_events` insert. A batch whose events need more than one
+insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of its body, but a
+resent batch lands in a different group with a different body. The writer therefore recognises
+batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
+
+- A seed already stored is acknowledged without an insert. A seed whose insert is in flight is
+  waited for.
+- A stored seed is remembered for 300 s, and the 10,000 most recently stored seeds are remembered
+  whatever their age. Without combining, the table's own deduplication remembers the last 10,000
+  inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
+  that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
+  is dropped. One resent later than both may be stored twice.
+- On first use, the writer waits until ClickHouse holds no insert into this database's events table.
+  It then reads the seeds stored in the last 300 s with their row counts and newest ages, reading
+  four times further back, up to a week, while it finds fewer than 10,000. It uses a read only when
+  every line is whole. A batch stored only in part is finished by its first copy, which inserts only
+  the missing positions while the other copies wait.
+- A combined insert is retried with the same body. ClickHouse 26.6 can answer a retry that it fully
+  dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
+  counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
+  stored once all its rows are there.
+
+Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
+same resent batch, so this holds only where one server writes the table.
+
+See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
+`a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
+`batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once`,
+`a_seed_past_its_retention_is_written_again`,
+`the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started`,
+`a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
+`a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
