@@ -109,15 +109,27 @@ class ReleaseTests(unittest.TestCase):
         for path in ("docs/self-hosting/keys.md", "docs/snippets/input.mdx", "docs/quickstart.mdx"):
             self.assertEqual(ci_scope.scope([path]), {"docs", "cli"})
         self.assertEqual(ci_scope.scope([".github/reviewer/run.py"]), set())
-        self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"rust", "stores", "licenses"})
+        self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"rust", "stores", "licenses", "cli"})
         self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "native", "licenses"})
-        self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli"})
+        self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
         for path in (
             "contracts/sil/schema", "crates/sil-core/src/lib.rs", "Cargo.lock",
             ".github/workflows/ci.yml", "new-directory/input",
         ):
             self.assertEqual(ci_scope.scope([path]), ci_scope.ALL)
+
+    def test_native_families(self):
+        python = "sdks/python/tests/test_capture.py"
+        ruby = "sdks/native/ruby/test/installed_check.rb"
+        shared = "sdks/native/native/Cargo.lock"
+        families = ci_scope.native_families
+        self.assertEqual(families([python], "pull_request"), {"python"})
+        self.assertEqual(families([ruby], "pull_request"), {"ruby"})
+        for paths in (None, [], [python, ruby], [shared], [python, shared], [ruby, ".github/workflows/ci.yml"]):
+            self.assertEqual(families(paths, "pull_request"), {"python", "ruby"})
+        for event in ("merge_group", "push"):
+            self.assertEqual(families([python], event), {"python", "ruby"})
 
     def test_merge_diff(self):
         # A base-only SDK change must not cause an unrelated PR to build wheels.

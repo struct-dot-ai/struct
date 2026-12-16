@@ -29,7 +29,9 @@ def scope(paths):
                 "docs/help/", "docs/logo/", "docs/skill-bundles/",
             )):
                 selected.add("cli")
-        elif path.startswith(("cli/", "contracts/cli/")):
+        elif path.startswith("contracts/cli/"):
+            selected.update(("rust", "cli"))
+        elif path.startswith("cli/"):
             selected.add("cli")
         elif path.startswith(("sdks/python/", "sdks/native/")):
             selected.update(("licenses", "sdk", "native"))
@@ -37,6 +39,8 @@ def scope(paths):
             selected.update(("licenses", "sdk"))
         elif path.startswith(("crates/sil-core/", "crates/struct-observation-codec/")):
             return ALL
+        elif path.startswith("crates/struct-api/"):
+            selected.update(("rust", "stores", "licenses", "cli"))
         elif path.startswith("crates/"):
             selected.update(("rust", "stores", "licenses"))
         elif path.startswith("image/"):
@@ -45,6 +49,16 @@ def scope(paths):
             # Includes shared contracts, toolchains, locks, workflow and policy changes.
             return ALL
     return selected
+
+
+def native_families(paths, event):
+    """Narrow only single-family PRs. Keep full coverage on main and merge groups."""
+    if event == "pull_request" and paths:
+        if all(path.startswith("sdks/python/") for path in paths):
+            return {"python"}
+        if all(path.startswith("sdks/native/ruby/") for path in paths):
+            return {"ruby"}
+    return {"python", "ruby"}
 
 
 def changes(base, pr_head=None):
@@ -69,8 +83,12 @@ def changes(base, pr_head=None):
 
 
 if __name__ == "__main__":
-    head = os.environ.get("PR_HEAD", "") if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
+    event = os.environ["GITHUB_EVENT_NAME"]
+    head = os.environ.get("PR_HEAD", "") if event == "pull_request" else None
     paths = changes(os.environ.get("BASE"), head)
     jobs = ALL if paths is None else scope(paths)
     for job in sorted(ALL):
         print(f"{job}={str(job in jobs).lower()}")
+    families = native_families(paths, event)
+    for family in ("python", "ruby"):
+        print(f"native_{family}={str(family in families).lower()}")

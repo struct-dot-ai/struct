@@ -24,6 +24,8 @@ jobs:
       cli: ${{ steps.paths.outputs.cli }}
       licenses: ${{ steps.paths.outputs.licenses }}
       sdk: ${{ steps.paths.outputs.sdk }}
+      native_python: ${{ steps.paths.outputs.native_python }}
+      native_ruby: ${{ steps.paths.outputs.native_ruby }}
       native: ${{ steps.paths.outputs.native }}
       stores: ${{ steps.paths.outputs.stores }}
     steps:
