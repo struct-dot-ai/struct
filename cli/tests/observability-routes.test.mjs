@@ -26,10 +26,24 @@ const concrete = (template) => {
   return template.replace(/\{[^}]+\}/g, () => `x${++n}`);
 };
 
-test('every shared operation has a Cloud observability route', () => {
-  assert.equal(OBSERVABILITY_ROUTES.length, 50);
-  for (const [verb, path] of OBSERVABILITY_ROUTES) {
-    assert.ok(isObservabilityRoute(verb, concrete(path)), verb + ' ' + path);
+test('route every projected operation to the correct Cloud origin', () => {
+  const operations = (name) => {
+    const file = new URL(`../../contracts/cli/${name}.json`, import.meta.url);
+    const { paths } = JSON.parse(readFileSync(file, 'utf8'));
+    return Object.entries(paths).flatMap(([path, item]) =>
+      Object.keys(item).map((method) => [method.toUpperCase(), path])
+    );
+  };
+  const key = ([method, path]) => `${method} ${path}`;
+  const core = new Set(operations('core').map(key));
+  const cloud = operations('cloud');
+  const shared = cloud.filter((op) => core.has(key(op)));
+  assert.equal(shared.length, 50);
+  assert.equal(cloud.length, 193);
+  assert.deepEqual(OBSERVABILITY_ROUTES.map(key).sort(), shared.map(key).sort());
+  for (const [verb, path] of cloud) {
+    const operation = key([verb, path]);
+    assert.equal(isObservabilityRoute(verb, concrete(path)), core.has(operation), operation);
   }
 });
 
