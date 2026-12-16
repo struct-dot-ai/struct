@@ -288,8 +288,10 @@ jobs:
           pattern: struct-sdk-native-wheels-*
           merge-multiple: true
           path: dist
+      # Public images use an empty client config so pulls do not depend on runner logins.
       - name: Install on CPython musl
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-images
           IMAGE: ${{ matrix.image }}
           EXPECT: ${{ matrix.expect }}
         run: |
@@ -339,6 +341,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
+          DOCKER_CONFIG: ${{ runner.temp }}/public-images
           IMAGE: ${{ matrix.image }}
           INTERPRETER: ${{ matrix.interpreter }}
         run: |
@@ -445,6 +448,7 @@ jobs:
       # so the container adds the target to it before building.
       - name: Cross-compile the platform gem
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-images
           PLATFORM: ${{ matrix.platform }}
           TARGET: ${{ matrix.target }}
         run: |
@@ -495,6 +499,7 @@ jobs:
       # covers repo/gems/, where `gem generate_index` looks for them.
       - name: Install from the full gem set and run the installed check
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-images
           IMAGE: ${{ matrix.target.image && format('ruby:{0}-{1}', matrix.ruby, matrix.target.image) || '' }}
           EXPECT: ${{ matrix.target.expect }}
           NAME: ${{ matrix.target.name }}-${{ matrix.ruby }}
@@ -573,6 +578,7 @@ jobs:
       # filled from the gems here, and the frozen install on Linux verifies the gem it picks.
       - name: Install the Mac's lockfile frozen and run the installed check
         env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-images
           IMAGE: ruby:${{ matrix.ruby }}-${{ matrix.target.image }}
         run: |
           python3 - lock/Gemfile.lock repo/gems/*.gem <<'PY'
