@@ -16,8 +16,8 @@ Follow [Contributing](CONTRIBUTING.md) and the [review guide](.github/REVIEW.md)
   credentials or repository write access.
 - Agents cannot confirm human intent or approve on a person's behalf. Ask an independent
   authorized maintainer to reply in the PR discussion when a decision needs confirmation.
-  Link an existing reply only if it covers the current decision. Leave `/review` requests
-  and merge decisions to maintainers.
+  Link an existing reply only if it covers the current decision. Request feedback with `/review` only when a maintainer
+  authorizes the request as their GitHub user. Leave merge decisions to maintainers.
 
 ## Before sharing a change
 

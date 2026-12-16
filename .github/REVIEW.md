@@ -83,7 +83,12 @@ marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
 `/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
 40-character SHA. A bare `/review` cannot identify the intended revision. After
-a push, use a new comment with the new SHA if another manual pass is needed.
+a push, use a new comment with the new SHA if another pass is needed.
+
+A maintainer can also authorize an App to post the command as their GitHub user.
+The requester must still have Maintain or Admin access at collection and delivery.
+Bot accounts cannot request a review. App-mediated comments cannot confirm human
+decisions or replace code-owner approval.
 
 The next pass should revisit
 open findings, link relevant replies, update the table and clear findings addressed by

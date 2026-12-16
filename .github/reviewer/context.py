@@ -223,10 +223,10 @@ def review_context(api, event, bot, *, root=ROOT):
         actor_id, name = roles[login]
         return name if actor_id == user["id"] else None
 
-    if (
-        event["comment"].get("performed_via_github_app")
-        or role(event["sender"]) not in MAINTAINERS
-    ):
+    # GitHub records the client App even for a comment sent as a user.
+    # Authorize the matching user by current role. This grants no authority
+    # to supply human decision confirmations through the same client.
+    if role(event["sender"]) not in MAINTAINERS:
         raise Skip("Only a maintainer may request a paid review")
     trusted = bool(
         (pr["head"].get("repo") or {}).get("id") == repo["id"]
