@@ -21,12 +21,19 @@ RULES = [
 ]
 
 
+JOB = "https://github.com/struct-dot-ai/struct/actions/runs/123/job/456"
+
+
 class Delivery(unittest.TestCase):
     def submit(self, *, enabled=True, rules=RULES, result=None, receipt=None, **changes):
         changes.setdefault("checks", [{"name": "CI Status", "app_id": 15368,
-                                      "url": "https://example.org/check", "conclusion": "success"}])
+                                      "url": "https://example.org/check", "conclusion": "success"},
+                                     {"name": "Python", "app_id": 15368,
+                                      "url": JOB, "conclusion": "success"}])
         packet = snapshot(number=3, **changes)
-        result = sample_result() if result is None else result
+        if result is None:
+            result = sample_result()
+            result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
         bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
         submitted = []
 
@@ -56,6 +63,13 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.submit(rules=[]))
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.submit(receipt="COMMENTED")
+
+    def test_test_claim_and_administrative_holds(self):
+        self.assertFalse(self.submit(result=sample_result()))
+        self.assertFalse(self.submit(prior_approval=True, rules=[]))
+        self.assertFalse(self.submit(prior_approval=True, checks=[]))
+        self.assertFalse(self.submit(checks=[{"name": "CI Status", "app_id": 15368,
+                                              "url": JOB, "conclusion": "success"}]))
 
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(

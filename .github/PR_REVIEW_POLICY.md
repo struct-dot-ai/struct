@@ -36,7 +36,13 @@ For each change use the PR's review history to verify the App account, approved
 commit, review verdict, verification table and any human approvals. Check the current
 head and required checks before merging. A workflow success or an older approval
 alone is insufficient. The Actions run and the merge commit provide the execution
-and integration records. Follow the [operator guide](reviewer/README.md) to disable
+and integration records. Each test claim must cite its specific successful job URL
+on the reviewed head. A pending check or missing protection alone cannot produce a
+request for changes.
+
+The main ruleset permits a designated user to bypass rules through a pull request.
+The reviewer cannot exercise this exception. For each use record the actor, PR, reason,
+compensating review and outcome, and include it in the quarterly assessment. Follow the [operator guide](reviewer/README.md) to disable
 approvals or request another review.
 
 ## Quarterly review

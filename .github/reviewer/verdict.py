@@ -685,12 +685,15 @@ def observed_result(scenario, expected, observed):
         return actual <= maximum
     if DURATION.search(expected) or re.search(r"\b(?:minutes?|hours?|deadline|milliseconds?|seconds?)\b", expected, re.I):
         return False
-    # Repeated nouns cannot establish that an expected count or status was met.
-    # Leave ranges, unknown units and ambiguous numeric claims to a human.
-    numbers = r"(?<!\w)[+-]?\d+(?:[.,]\d+)*(?!\w)"
-    expected_numbers = re.findall(numbers, expected)
-    if expected_numbers and expected_numbers != re.findall(numbers, observed):
-        return False
+    # For counts and status codes require a matching claim, including the verb.
+    # Matching subjects or identical numbers alone cannot prove the outcome.
+    number = r"(?i)\b(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b"
+    if re.search(number, expected):
+        return expected.casefold().strip(" .") == observed.casefold().strip(" .")
+    for word in ("accepted", "rejected", "allowed", "denied", "failed", "succeeded",
+                 "sent", "dropped", "enabled", "disabled"):
+        if word in expected.casefold().split() and word not in observed.casefold().split():
+            return False
     return True
 
 

@@ -202,6 +202,12 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(observed_result("receiver delivery", "receiver recorded 10 events",
                                          "receiver recorded 2 events"))
 
+        for expected, observed in (
+            ("receiver accepted 10 events", "receiver rejected 10 events"),
+            ("receiver recorded ten events", "receiver recorded two events"),
+        ):
+            self.assertFalse(observed_result("receiver delivery", expected, observed))
+
     def test_mixed_paths_are_counted_together(self):
         for lines, expected in ((998, "APPROVE"), (999, "COMMENT")):
             files = [file(), file("docs/page.md", lines - 1)]

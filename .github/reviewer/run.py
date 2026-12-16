@@ -21,6 +21,20 @@ def fingerprint(packet, result=None):
     return digest({**packet, "checks": cited})
 
 
+def verified_tests(result, checks):
+    """Each test claim needs a concrete successful job on the reviewed commit."""
+    jobs = {
+        row["url"] for row in checks
+        if row.get("url") and row.get("app_id") == 15368
+        and row.get("conclusion") == "success" and row.get("name") != "CI Status"
+    }
+    for item in result["requirements"]:
+        tokens = item["tests"]["detail"].split()
+        if not any(token.rstrip(".,") in jobs for token in tokens):
+            return False
+    return True
+
+
 def payload(revision, current, packet, result, event_id, *, policy=None):
     result = json.loads(json.dumps(result))
     anchors = {}
@@ -28,6 +42,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
     recommendation = evaluate(result, packet)
     approve = False
+    adverse = recommendation["verdict"] == "REQUEST_CHANGES"
     reason = "Feedback only"
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
@@ -35,6 +50,8 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
                   if row.get("name") == "CI Status" and row.get("app_id") == 15368]
         if checks != ["success"]:
             reason = "Waiting for successful CI Status on this commit. Request another review after CI."
+        elif not verified_tests(result, packet["checks"]):
+            reason = "Human review required. Each test assertion needs a successful job URL for this head."
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:
@@ -128,7 +145,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     )
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
-    return (fields, approve) if policy is not None else fields
+    return (fields, approve, adverse) if policy is not None else fields
 
 
 def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
@@ -138,15 +155,15 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
     current = current_pr(api, revision.number)
     args = (revision, current, packet, bundle["result"], trigger_id(event))
     if approvals:
-        fields, approve = payload(*args, policy=lambda: api.get("rules/branches/main"))
+        fields, approve, adverse = payload(*args, policy=lambda: api.get("rules/branches/main"))
     else:
-        fields, approve = payload(*args), False
+        fields, approve, adverse = payload(*args), False, False
     # Branch rules and context collection can take several requests.
     revision.check_current(current_pr(api, revision.number))
     if approve:
         expected = "APPROVED"
         response = send(revision.number, fields, approve=True)
-    elif approvals and packet.get("prior_approval"):
+    elif adverse and packet.get("prior_approval"):
         # A comment alone leaves a previous approval on this commit effective.
         expected = "CHANGES_REQUESTED"
         response = send(revision.number, fields, supersede=True)
