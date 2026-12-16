@@ -1,0 +1,29 @@
+[package]
+name = "struct-sdk-native-ruby"
+# Keep equal to VERSION in ../../ruby/lib/struct_sdk_native/version.rb.
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The CRuby connector of the struct-sdk-native gem: a Ruby value reader for the capture core, compact event records and Rust delivery"
+
+[lib]
+# The extension Ruby loads: struct_sdk_native.so (.bundle on macOS), entry point Init_struct_sdk_native.
+name = "struct_sdk_native"
+crate-type = ["cdylib"]
+
+[features]
+# Adds `StructSDK::Native.decode_batch` and `_set_fork_guarded`, which the gem's tests drive. Never enabled for a published gem.
+test-surface = ["dep:flate2", "dep:opentelemetry-proto", "dep:prost", "struct-delivery-core/adapter-test-surface"]
+
+[dependencies]
+magnus = { version = "=0.9.4", default-features = false, features = ["rb-sys"] }
+rb-sys = { version = "=0.9.130", default-features = false, features = ["stable-api-compiled-fallback"] }
+struct-capture-core = { path = "../capture-core" }
+struct-observation-core = { path = "../observation-core" }
+struct-observation-codec = { path = "../../../../crates/struct-observation-codec" }
+struct-delivery-core = { path = "../delivery-core" }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+flate2 = { version = "1", default-features = false, features = ["zlib"], optional = true }
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs"], optional = true }
+prost = { version = "0.14", optional = true }

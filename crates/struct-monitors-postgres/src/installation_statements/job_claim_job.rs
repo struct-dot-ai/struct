@@ -1,0 +1,31 @@
+Statement {
+    name: "claim_job",
+    form: Form::Job,
+    parameters: &[
+        Parameter { position: 1, pg_type: "varchar", binding: Binding::Declared, value: Value::Caller },
+        Parameter { position: 2, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 3, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 4, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 5, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 6, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 7, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 8, pg_type: "int4", binding: Binding::Declared, value: Value::Caller },
+        Parameter { position: 9, pg_type: "varchar", binding: Binding::Declared, value: Value::Caller },
+    ],
+    columns: &[
+        Column { name: "name", pg_type: "varchar" },
+        Column { name: "lease_token", pg_type: "uuid" },
+        Column { name: "lease_until", pg_type: "timestamptz" },
+    ],
+    parts: &[
+        "UPDATE ",
+        ".monitor_evaluator_jobs SET lease_owner=CAST($1::VARCHAR AS TEXT), lease_token=gen_random_uuid(), lease_until=(clock_timestamp() + make_interval($2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, $7::INTEGER, CAST(CAST($8::INTEGER AS INTEGER) AS FLOAT))), updated_at=clock_timestamp() WHERE ",
+        ".monitor_evaluator_jobs.name = CAST($9::VARCHAR AS TEXT) AND ",
+        ".monitor_evaluator_jobs.next_run_at <= clock_timestamp() AND (",
+        ".monitor_evaluator_jobs.lease_until IS NULL OR ",
+        ".monitor_evaluator_jobs.lease_until <= clock_timestamp()) RETURNING ",
+        ".monitor_evaluator_jobs.name, ",
+        ".monitor_evaluator_jobs.lease_token, ",
+        ".monitor_evaluator_jobs.lease_until\n",
+    ],
+}

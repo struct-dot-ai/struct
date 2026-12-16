@@ -1,0 +1,71 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:ac55668c4e8cd6930f7c448febc4f316763c1ed1251d509c38163821d23ee80f",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "status": {
+          "read": {
+            "root": "result",
+            "steps": []
+          },
+          "type": "int"
+        }
+      },
+      "emit": {
+        "event": {
+          "attributes": {
+            "status": {
+              "field": "status"
+            }
+          },
+          "name": "observed",
+          "requires": [],
+          "severity": "info"
+        }
+      },
+      "target": {
+        "module": "acme.query",
+        "symbol": "QueryService.count"
+      }
+    },
+    "definition_id": "def_0fc25b40d259fdb8347df109739e4b22",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/event",
+        "output_id": "out_05537aad85a3fc0fc55eef592bcbe6a7"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "encoding": {
+    "version": 1,
+    "kind": "event",
+    "definition_id": "def_0fc25b40d259fdb8347df109739e4b22",
+    "output_id": "out_05537aad85a3fc0fc55eef592bcbe6a7",
+    "event_name": "observed",
+    "severity": "INFO",
+    "fields": [
+      {
+        "name": "status",
+        "type": "int"
+      }
+    ],
+    "static": []
+  },
+  "canonical": "{\"definition_id\":\"def_0fc25b40d259fdb8347df109739e4b22\",\"event_name\":\"observed\",\"fields\":[{\"name\":\"status\",\"type\":\"int\"}],\"kind\":\"event\",\"output_id\":\"out_05537aad85a3fc0fc55eef592bcbe6a7\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+  "encoding_id": "54ccb137918b128b7ac09d9cd10aaff665941654c3ee30b8b8d93d70112e0ee5"
+}

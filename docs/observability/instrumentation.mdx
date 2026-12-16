@@ -1,0 +1,113 @@
+---
+title: 'Instrument with Struct'
+description: 'Connect your application through a Struct SDK or OpenTelemetry.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Capture the requests, dependencies, logs and AI calls that explain how your application behaves. Struct accepts OpenTelemetry traces, logs and metrics over HTTP.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent can inspect the application, reuse its existing telemetry and choose the right SDK or exporter. In [Settings → API Keys](/account/settings#api-keys), use **SDK & instrumentation** for telemetry and Observation configuration, or **Telemetry only** for an exporter. Keep the secret in your deployment's secret store. Verify an operation the application actually ran.
+
+<SetupPrompt
+  prompt={
+    'Instrument this application with Struct and prove that real telemetry arrives. Use https://docs.struct.ai/observability/instrumentation.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Choose the instrumentation path
+
+Inspect the application's language, startup command and existing OpenTelemetry providers before adding instrumentation. Create or select the workspace through [Quickstart](/quickstart).
+
+Struct's open-source SDKs provide dynamic observability — whole-app OpenTelemetry traces, logs and metrics, live Observations, and supported AI libraries — or you can point any existing OpenTelemetry SDK or collector at Struct over HTTP.
+
+| Application                                       | Guide                                                         | Coverage                                                                                |
+| ------------------------------------------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Python 3.10+                                      | [Python SDK](/observability/instrumentation/python)           | Whole-app traces, logs and metrics, supported AI libraries, and live Observations on [supported runtimes](/observability/observations/overview#prerequisites) |
+| Node.js (18.19+/20.6+ for AI; see [runtime requirements](/observability/instrumentation/typescript#supported-node-versions) for whole-app telemetry and Observations) | [TypeScript and Node.js SDK](/observability/instrumentation/typescript) | Whole-app traces, logs and metrics, live Observations, and supported AI libraries       |
+| Existing telemetry, another language or collector | [OpenTelemetry](/observability/instrumentation/opentelemetry) | The signals your SDK or collector emits                                                 |
+
+## Create an ingest key
+
+Check whether the service already has a working key. Existing keys and `STRUCT_INGEST_KEY` still work; [rotation is optional](/account/settings#rotate-a-key-without-adding-permissions). Keep secrets out of chat, frontend code and source control.
+
+For a claimed workspace, a workspace admin authorizes key management. Confirm the workspace before creating anything:
+
+```bash
+struct login --admin
+struct whoami --json
+struct keys list
+```
+
+Use one key per service. Choose **one** of the following commands, with shell tracing off. Capture the secret directly; the CLI returns it only once.
+
+For a Struct SDK that needs Observations, use the service name and environment the app will report:
+
+```bash
+STRUCT_INGEST_KEY="$(struct keys api create --name checkout-prod --preset sdk \
+  --grant checkout-api:production)"
+```
+
+Repeat `--grant` for additional pairs. Only when the app needs every service and environment, use `--all-services` instead. For a collector or OTLP exporter, request delivery only:
+
+```bash
+STRUCT_INGEST_KEY="$(struct keys api create --name checkout-otlp --preset telemetry-only)"
+```
+
+If your CLI lacks presets, `struct keys ingest create --name checkout-prod --grant checkout-api:production` still creates a restricted SDK key. For delivery only, use `struct keys api create --name checkout-otlp --scope telemetry:write` on a compatible server.
+
+**Before claim:** An active, activated workspace created with `struct init --no-wait` can use its temporary login with `struct keys ingest create --name checkout-api` **without grants**. This allows reads for every service and environment in that workspace. If that is too broad, wait for a workspace admin to claim it and create a restricted key.
+
+Continue only after the chosen command succeeds. Export `STRUCT_INGEST_KEY` for a local process, or store it in the secret manager referenced by your deployment template. A member in an existing workspace can ask an admin to provision the secret.
+
+**Deployment reality:**
+
+- Inspect deployment templates / IaC before editing a live service: manual changes to a running cloud app (such as Azure Container Apps or Kubernetes) get overwritten on the next deploy unless they are also saved in the template.
+- Updating a secret or environment variable does not take effect until the service restarts or rolls out a new revision.
+- Always set a clear `service_name` (`OTEL_SERVICE_NAME`) and `environment` (`deployment.environment.name`, e.g. `production` or `staging`; the Python SDK defaults to `development`).
+- If you export to a custom ingest endpoint (`STRUCT_INGEST_URL` other than `https://ingest.struct.ai`), also set `STRUCT_API_URL` on the service process when using Observations: `https://obs-api.struct.ai` on Struct's hosted cloud.
+
+## Verify instrumentation
+
+Start the service with the configured environment and exercise a real request or operation. Allow for the SDK or collector to flush its batch, then run:
+
+```bash
+struct telemetry services --since 1h --json
+```
+
+Find the expected `serviceName`. Each signal has a count and `lastSeenAt`, or is `null` when absent. Check every signal your setup emits; AI spans alone (for example from calling only `struct.init()` in Node.js without `@struct-ai/sdk/register` or your own OpenTelemetry providers) do not prove that HTTP traces, application logs or metrics arrive. The time window uses the records' timestamps, so check the service clock if recent activity is missing.
+
+With CLI 5.0.0 or newer, inspect a small trace sample:
+
+```bash
+struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "raw", "queries": [{"name": "spans", "signal": "traces", "filter": "service.name = '"'"'checkout-api'"'"'", "select": ["timestamp", "span.name", "trace_id", "span_id"], "limit": 10}]}'
+```
+
+Replace `checkout-api` with your service name. This verifies traces only; use the service summary for logs and metrics. `202` from ingest means the batch was accepted, while observing the records confirms they can be queried. Once base telemetry is visible, add targeted [Observations](/observability/observations/overview) for Python or Node.js services and [create telemetry monitors](/observability/monitors/create).
+
+An unclaimed workspace that pauses retains configuration and firing history, but queries, previews and setup changes wait for [ownership claim](/reference/cli-auth#claim-and-resume).
+
+## If data does not arrive
+
+Failed-export logs show the status code Struct answered with. The Python SDK keeps them quiet by default: enable DEBUG logging for the `struct_sdk` logger, with a handler attached, to see them. For the Node.js SDK (`@struct-ai/sdk`), set `STRUCT_SDK_LOG=1` in the process environment before Node starts to print `[struct-sdk]` startup, Observations, flush, and hook debug logs; the Node SDK sets no OpenTelemetry diagnostic logger, so HTTP export errors (`401`, `413`, `502`/`503`) are silent unless your app also sets one, for example `diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR)` from `@opentelemetry/api`.
+
+| Status         | Meaning                                               | Fix                                                                      |
+| -------------- | ----------------------------------------------------- | ------------------------------------------------------------------------ |
+| `202`          | Batch accepted                                        | Verify the expected service and signals with `struct telemetry services` |
+| `401` | Missing, invalid, expired or revoked key, or no delivery permission | Check `STRUCT_INGEST_KEY`, `telemetry:write` and `x-struct-ingest-key`. |
+| `403` from the configuration API | Missing read access | Check `observations:read` and the exact service and environment. Delivery can still work. |
+| `413`          | The batch is over 2 MiB                               | Send smaller batches                                                     |
+| `415`          | The content type is not protobuf or JSON              | Use `http/protobuf` or `http/json`                                       |
+| `502` or `503` | Struct could not take the batch right now             | Exporters retry this on their own                                        |
+
+If you can reproduce an SDK or exporter problem, [report the issue](/help/reporting-issues) with the SDK version, response status and signal you expected. Leave out the ingest key.
+
+</div>

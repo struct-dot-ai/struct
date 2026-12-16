@@ -1,0 +1,201 @@
+---
+title: 'Datadog without the Datadog Agent'
+description: 'Send OpenTelemetry to Datadog and Struct through one Struct Collector, with no Datadog Agent.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Your application sends OpenTelemetry once, to a Struct Collector on the same host. The Collector sends one copy to Datadog's OTLP intake and one copy to Struct.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Use this when your application exports OpenTelemetry straight to Datadog, without a Datadog Agent, and you want the same traces, logs and metrics in Struct. Your application does the export work once; the copying happens in the Collector process. Your agent installs the Collector, adds the Datadog copy and repoints the application.
+
+<SetupPrompt
+  prompt={
+    'Send OpenTelemetry from this application to Datadog and Struct through a Struct Collector, without a Datadog Agent. Use https://docs.struct.ai/observability/instrumentation/datadog-otlp.md. Inspect and reuse existing configuration. Ask me to configure a telemetry-only Struct API key, the Datadog API key and the Datadog site only when needed. Keep credentials out of chat and source control. Verify both destinations and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Start with [a Telemetry only API key](/observability/instrumentation#create-an-ingest-key). You also need a Datadog API key and the customer's [Datadog site](https://docs.datadoghq.com/getting_started/site/), such as `datadoghq.com` or `datadoghq.eu`. Keep both keys in the deployment's secret store.
+
+```mermaid
+flowchart LR
+  app["Application<br/>(ddtrace or an OTel SDK)"] -->|"OTLP to 127.0.0.1:4318"| collector["Struct Collector<br/>otlp preset + datadog-otlp.yaml"]
+  collector -->|"x-struct-ingest-key"| struct["Struct ingest"]
+  collector -->|"dd-api-key"| datadog["Datadog OTLP intake<br/>https://otlp.DD_SITE/v1/*"]
+```
+
+If the application sends through a Datadog Agent instead, this page does not apply.
+
+## Add the Datadog copy to the Collector
+
+The Struct Collector's `otlp` preset receives OTLP from applications and sends it to Struct. Save this file as `datadog-otlp.yaml` and load it after the preset. It adds three pipelines that read the same receiver and send to Datadog, so the Struct pipelines stay as they are:
+
+```yaml datadog-otlp.yaml
+# Send what applications send to the otlp preset to Datadog's OTLP intake
+# as well as to Struct. Load this file after presets/otlp.yaml.
+#
+# Settings:
+#   DD_API_KEY   required; a Datadog API key
+#   DD_SITE      default datadoghq.com; your Datadog site, for example datadoghq.eu or us5.datadoghq.com
+
+exporters:
+  otlp_http/datadog:
+    endpoint: https://otlp.${env:DD_SITE:-datadoghq.com}
+    headers:
+      dd-api-key: ${env:DD_API_KEY}
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      storage: file_storage/struct
+      sizer: bytes
+      queue_size: 100000000
+      block_on_overflow: false
+      batch:
+        flush_timeout: 10s
+        sizer: bytes
+        min_size: 1000000
+        max_size: 4000000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 0s
+  otlp_http/datadog_traces:
+    endpoint: https://otlp.${env:DD_SITE:-datadoghq.com}
+    headers:
+      dd-api-key: ${env:DD_API_KEY}
+      compute_stats: "true"
+    compression: gzip
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      storage: file_storage/struct
+      sizer: bytes
+      queue_size: 100000000
+      block_on_overflow: false
+      batch:
+        flush_timeout: 10s
+        sizer: bytes
+        min_size: 1000000
+        max_size: 4000000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 0s
+
+processors:
+  cumulative_to_delta/datadog: {}
+
+service:
+  pipelines:
+    traces/datadog:
+      receivers: [otlp/apps]
+      processors: [memory_limiter, resource/otlp, resource_detection/struct]
+      exporters: [otlp_http/datadog_traces]
+    metrics/datadog:
+      receivers: [otlp/apps]
+      processors: [memory_limiter, resource/otlp, resource_detection/struct, cumulative_to_delta/datadog]
+      exporters: [otlp_http/datadog]
+    logs/datadog:
+      receivers: [otlp/apps]
+      processors: [memory_limiter, resource/otlp, resource_detection/struct]
+      exporters: [otlp_http/datadog]
+```
+
+What it does:
+
+- `endpoint` is Datadog's OTLP intake for the site. The exporter adds `/v1/traces`, `/v1/logs` and `/v1/metrics`, so `DD_SITE=datadoghq.eu` sends logs to `https://otlp.datadoghq.eu/v1/logs`.
+- `dd-api-key` authenticates with Datadog. `compute_stats: "true"` asks Datadog to compute APM trace metrics, which it skips by default for OTLP traces; it is a separate exporter so the header goes with traces only.
+- `cumulative_to_delta/datadog` converts counters and histograms to delta, which Datadog's metrics intake requires: it accepts cumulative ones but drops them. It runs only in the Datadog pipeline, so Struct receives metrics as the application sent them. It keeps the previous value of each series in memory, so all of one application's metrics must go through the same Collector.
+- Each copy has its own retry and queue. If Datadog is unreachable, Struct still receives its copy, and the reverse. Batches stay under Datadog's 5.1 MiB limit for logs and metrics.
+
+### Linux
+
+Install the Collector with the `otlp` preset and the file:
+
+```bash
+sudo sh -c 'umask 077 && cat > /root/struct-collector-settings'   # type DD_API_KEY=<key>, Enter, then Ctrl-D
+curl -fsSL https://struct.ai/install/collector.sh \
+  | sudo --preserve-env=STRUCT_INGEST_KEY bash -s -- \
+      --presets hosts,otlp --environment production \
+      --extra-config ./datadog-otlp.yaml \
+      --settings-file /root/struct-collector-settings \
+      --set DD_SITE=datadoghq.com
+```
+
+The settings file keeps the Datadog key off the command line. The installer reads `DD_API_KEY` and `DD_SITE` from the header of `datadog-otlp.yaml` and refuses to install without `DD_API_KEY`. It validates the merged config before starting the service.
+
+On a host that already has the Collector, the installer replaces the whole installation: it keeps only the presets, extra config files and settings you pass this time. Keep the host's presets in `--presets`. Copy its existing extra config files out of `/etc/struct-otel-collector/extra/` first, for example to `/root/struct-collector-extra/`, and pass each with another `--extra-config`; the installer empties that directory before copying, so passing a file inside it fails. Recreate the settings you still need from `/etc/struct-otel-collector/collector.env` as `NAME=VALUE` lines in the settings file, or with `--set` when they are not secrets. That file writes each value in double quotes with `\\` and `\"` escaped, while the settings file takes values literally: remove the surrounding quotes and the escaping, or the quotes become part of the key.
+
+### Docker
+
+Mount the file and add it as the last `--config`:
+
+```bash
+docker run -d --name struct-otel-collector --network host \
+  -e STRUCT_INGEST_KEY -e DD_API_KEY -e DD_SITE=datadoghq.com \
+  -v struct-otel-collector-state:/var/lib/struct-otel-collector \
+  -v "$PWD/datadog-otlp.yaml:/etc/struct-otel-collector/datadog-otlp.yaml:ro" \
+  structai/struct-otel-collector:<version> \
+  --config=/etc/struct-otel-collector/config.yaml \
+  --config=/etc/struct-otel-collector/presets/otlp.yaml \
+  --config=/etc/struct-otel-collector/datadog-otlp.yaml
+```
+
+The named volume keeps both export queues when the container is replaced. The `otlp` preset listens on `127.0.0.1:4317` (gRPC) and `127.0.0.1:4318` (HTTP), so the application must share the host's network. To accept other containers, set `STRUCT_OTLP_HTTP_ENDPOINT=0.0.0.0:4318` on a network you trust: the receiver has no authentication.
+
+The Helm chart does not expose the `otlp` preset's port, so this recipe does not cover Kubernetes.
+
+## Point the application at the Collector
+
+Replace the application's Datadog OTLP settings (`https://otlp.<site>` and the `dd-api-key` header) with the local Collector. The application no longer needs the Datadog API key.
+
+### Python with ddtrace
+
+ddtrace exports traces, logs and metrics over OTLP with these settings:
+
+```bash
+export DD_SERVICE=checkout-api
+export DD_ENV=production
+export DD_VERSION=1.4.2
+export OTEL_TRACES_EXPORTER=otlp
+export DD_LOGS_OTEL_ENABLED=true
+export DD_METRICS_OTEL_ENABLED=true
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+ddtrace-run python app.py
+```
+
+- `OTEL_TRACES_EXPORTER=otlp` sends ddtrace's spans as OTLP instead of to a Datadog Agent.
+- `DD_LOGS_OTEL_ENABLED` sends records from Python's `logging` module, and `DD_METRICS_OTEL_ENABLED` sends metrics recorded with the OpenTelemetry metrics API. Both need `opentelemetry-exporter-otlp` installed. ddtrace 4.17.2 and 4.18.0rc1 cannot send logs with `opentelemetry-api` 1.46 or later: they log `OpenTelemetry Logs support is not available: No module named 'opentelemetry._logs._internal'`. Keep `opentelemetry-api`, `opentelemetry-sdk` and `opentelemetry-exporter-otlp` at 1.45 until a ddtrace release supports 1.46.
+- Keep `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` with the endpoint above. Without it, ddtrace sends logs and metrics over gRPC but still to `127.0.0.1:4318`, the preset's HTTP port, and those exports fail.
+
+### Any OpenTelemetry SDK
+
+Use the standard exporter settings with no headers:
+
+```bash
+export OTEL_SERVICE_NAME=checkout-api
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+```
+
+Move any Datadog processing headers the application sets, such as `dd-otel-log-config` or `dd-otlp-span-mapping`, to the `headers` of the matching Collector exporter. Then remove the Datadog headers from `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `OTEL_EXPORTER_OTLP_LOGS_HEADERS` and `OTEL_EXPORTER_OTLP_METRICS_HEADERS`, and any per-signal Datadog endpoints: a per-signal setting wins over the general one, so a leftover would keep sending the Datadog key to the Collector. If the application set `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta` for Datadog, it can keep it or remove it: the Collector converts cumulative metrics for Datadog either way.
+
+## Verify the result
+
+1. On the Collector host, confirm it is running: `curl -fsS http://127.0.0.1:13133/` answers, and `journalctl -u struct-otel-collector` (or `docker logs struct-otel-collector`) shows no exporter errors. A `403` from `otlp_http/datadog` means the API key or `DD_SITE` is wrong.
+2. Exercise a real operation and wait for the application's export interval plus the Collector's 10-second batch timeout. With the Python OpenTelemetry SDK's default 60-second metric interval, allow about 70 seconds. Then follow [signal verification](/observability/instrumentation#verify-instrumentation) for Struct.
+3. In Datadog, find the service in APM, Logs and the Metrics Explorer. Report which signals arrived at each destination.
+
+</div>

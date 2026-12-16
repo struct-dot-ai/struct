@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "struct-observability",
+  "version": "0.3.2",
+  "description": "Onboard a service to Struct, investigate alerts, add telemetry and monitor coverage after a PR merges, and review observability health."
+}

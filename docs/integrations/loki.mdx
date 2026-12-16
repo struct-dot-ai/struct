@@ -1,0 +1,70 @@
+---
+title: 'Loki'
+description: 'Logs from a Loki instance.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/loki.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Logs from a Loki instance.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Loki to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/loki.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Loki so Struct Agent can query the logs relevant to its investigations. Verify the intended endpoint and a bounded operation after connecting.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog loki --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `LOKI_TOKEN` or `LOKI_PASSWORD`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect loki --deployment grafana_cloud --url <loki-url> --instance-id <instance-id>
+```
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Log streams by label, service, and time range, plus the surrounding lines around an error. A typical query:
+
+```logql
+{service="api-gateway"} |= "error" | json | status >= 500
+```
+
+## Permissions
+
+<Permissions />
+
+</div>

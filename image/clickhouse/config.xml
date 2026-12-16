@@ -1,0 +1,68 @@
+<!--
+  The bundled ClickHouse. The image's supervisor starts it only when STRUCT_CLICKHOUSE_URL is
+  unset, and sets every from_env value: the paths, under STRUCT_DATA_DIR/clickhouse/, and the
+  ports. It listens on loopback only; the collector and the Struct binary reach it there.
+
+  The bundled ClickHouse is for trying Struct. For real use, point the image at an external
+  ClickHouse with STRUCT_CLICKHOUSE_URL.
+-->
+<clickhouse>
+    <logger>
+        <!-- To standard error, which the supervisor prints under [clickhouse]. -->
+        <level>warning</level>
+        <console>1</console>
+    </logger>
+
+    <listen_host>127.0.0.1</listen_host>
+    <http_port from_env="CH_HTTP_PORT"/>
+    <tcp_port from_env="CH_TCP_PORT"/>
+
+    <path from_env="CH_PATH"/>
+    <tmp_path from_env="CH_TMP_PATH"/>
+    <user_files_path from_env="CH_USER_FILES_PATH"/>
+    <format_schema_path from_env="CH_FORMAT_SCHEMA_PATH"/>
+
+    <users_config>/etc/struct/clickhouse/users.xml</users_config>
+    <user_directories>
+        <users_xml>
+            <path>/etc/struct/clickhouse/users.xml</path>
+        </users_xml>
+        <local_directory>
+            <path from_env="CH_ACCESS_PATH"/>
+        </local_directory>
+    </user_directories>
+
+    <timezone>UTC</timezone>
+    <mlock_executable>false</mlock_executable>
+    <send_crash_reports>
+        <enabled>false</enabled>
+    </send_crash_reports>
+
+    <!-- Kept a week, to see what ran. ClickHouse's other system logs are off below: each is a
+         table that grows on disk and a flush thread in memory. -->
+    <query_log>
+        <database>system</database>
+        <table>query_log</table>
+        <flush_interval_milliseconds>7500</flush_interval_milliseconds>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+    </query_log>
+    <asynchronous_insert_log remove="1"/>
+    <asynchronous_metric_log remove="1"/>
+    <backup_log remove="1"/>
+    <blob_storage_log remove="1"/>
+    <crash_log remove="1"/>
+    <error_log remove="1"/>
+    <latency_log remove="1"/>
+    <metric_log remove="1"/>
+    <opentelemetry_span_log remove="1"/>
+    <part_log remove="1"/>
+    <processors_profile_log remove="1"/>
+    <query_metric_log remove="1"/>
+    <query_thread_log remove="1"/>
+    <query_views_log remove="1"/>
+    <s3queue_log remove="1"/>
+    <session_log remove="1"/>
+    <text_log remove="1"/>
+    <trace_log remove="1"/>
+    <zookeeper_log remove="1"/>
+</clickhouse>

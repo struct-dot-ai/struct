@@ -1,0 +1,499 @@
+---
+title: 'SIL reference'
+description: 'Struct Instrumentation Language (SIL 0.1.0) syntax, targets, reads, outputs, limits and worked examples for Observations.'
+---
+
+SIL (Struct Instrumentation Language) is the JSON document format used to define [Observations](/observability/observations/overview) for running Python and Node.js services — both permanent baseline captures and short-lived, auto-expiring triage overlays (`target: {"kind": "overlay", "id": "..."}`, `completion: {"expiresAfterSeconds": 1800}`). See [What can be targeted](#what-can-be-targeted) and the Node.js worked example below for `"runtime": "node"` targets and restrictions, and the [TypeScript and Node.js SDK guide](/observability/instrumentation/typescript#live-observations-on-node) for guard setup, span parenting, temporary overlays and attribute redaction.
+
+<div>
+
+Validate any SIL document before drafting with `struct observations validate --file obs.sil.json --json`. If your installed CLI includes `struct observations guide` or `struct docs`, use `struct observations guide [topic]` or `struct docs sil` to read the guide and examples offline.
+
+## Document structure
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "refunds.settled",
+      "description": "Counts settled refunds by provider.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "services.refunds", "symbol": "RefundService.settle" },
+            "at": { "event": "return" },
+            "capture": {
+              "provider": { "read": "args['provider']", "type": "string" }
+            },
+            "emit": {
+              "event": {
+                "name": "refunds.settled",
+                "attributes": { "refunds.provider": { "field": "provider" } }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Rules |
+| --- | --- |
+| `version` | Always `"0.1.0"`. |
+| `runtime` | `"python"` or `"node"`. Part of definition identity. |
+| `id` | Unique logical Observation ID in the scope (`<area>.<what_happened>`). |
+| `description` | Required one-sentence explanation of what is captured and why (at most 1 KiB UTF-8). Authoring metadata only — editing it does not create a new definition digest. |
+| `versions` | 0 to 4 offered versions (`definition`), tried in order across rollouts. `[]` offers no capture; supply at least one version to install an Observation. |
+| `target` | On `"python"`, `module` is a dotted import path (`services/refunds.py` → `services.refunds`) and `symbol` is the function or `Class.method`. On `"node"`, `module` is `<packageName>/<pathInPackage>` ending in a JS/TS extension (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, `.cts`), such as `@acme/agent/src/planner.ts` or `jobs/src/run.js`, and `symbol` uses JS/TS lexical naming (`run`, `Planner.prototype.plan`, `Planner.plan`, `createAgent.validate`, `agent.tools.search.execute`). Read the source code; never guess. |
+| `at` | Execution point for point captures. Python supports `enter`, `return`, `unwind`, `before`, `after`, `except`, and `location`. Node supports function boundaries only (`enter`, `return`, `unwind`). For duration spans, use `start`, `end`, and optional `on`. |
+| `capture` | Named values read from running code. Each has `read` and `type`: `bool`, `int`, `float` or `string`. |
+| `when` | Optional boolean predicate gating the definition, a rule or a metric. |
+| `emit` | Outputs: `event`, `metrics`, `span` and/or `span_update`. |
+
+## What can be targeted
+
+- **Function boundaries.** `enter` runs when the function starts executing, `return` on normal completion, and `unwind` when an exception escapes it. Ordinary functions and methods support point captures and paired spans. SDK builds with native suspension support extend these hooks to `async def` functions, generators, async generators and verified `contextlib` context managers. Awaits and item yields leave the call open.
+- **Public Python packages.** With `struct-sdk` 0.5.25 and `struct-sdk-native` 0.1.15, use the source-anchored hooks below inside `async def` functions. Async boundaries and spans across suspension require a newer SDK build with native suspension support. Check which build the process runs.
+- **Source-anchored hooks.** Use these as standalone points in ordinary functions or coroutines. They require an exact match to the running source. Start a fresh call after installation to verify an interior point.
+  - `{"event": "before", "operation": {"kind": "await_assignment", "call": "client.fetch", "assign_to": "response"}}` runs before `response = await client.fetch(...)`. Change `before` to `after` to capture after a successful assignment. A failed or cancelled await skips `after`.
+  - `{"event": "except", "handler": {"source": "TimeoutError"}}` runs on entry to a unique `except TimeoutError` handler. A function containing `except*` fails handler source proof.
+  - `location` runs before a verified simple statement. Set `at.event` to `location` and `at.location` to the statement's `line` (one-based), `column` (zero-based UTF-8 byte offset) and `source_digest` (`sha256:` followed by the SHA-256 hex digest of the exact Python file bytes).
+- **Binding and Temporal (Python).** Unverified decorators, generator-based `types.coroutine` functions and unsupported source points can produce `struct.observations.health` reports. Ordinary methods on supported Pydantic models and abstract base classes can bind. The runtime suppresses capture while Temporal reports an active workflow. Activities follow normal Python rules, including async activities. The suppression starts when the workflow is active, after sandbox imports and initial payload conversion.
+- **Node.js (`"runtime": "node"`).** Only function boundaries are supported: `enter`, `return`, and `unwind` (both point captures and paired `start`/`end` definitions, where `end.events` must be `["return", "unwind"]` in that order). Source-anchored interior hooks (`before`, `after`, `except`, `location`) are rejected on Node. Target `module` is the npm package name plus path inside the package ending in `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, `.mts`, or `.cts` (for example `@acme/agent/src/planner.ts`, `web/app/(shop)/[id]/page.tsx`, or `jobs/src/run.js`). Target `symbol` names the guarded function: top-level functions (`run`), class instance methods (`Planner.prototype.plan`), static methods (`Planner.plan`), nested functions (`createAgent.validate`), or object-literal methods (`agent.tools.search.execute`). For unguarded constructs (such as class constructors, accessors, class-field arrows, generators, and private or computed-key methods) and Node read behavior, see [What a Node Observation can target and read](/observability/instrumentation/typescript#what-a-node-observation-can-target-and-read).
+
+## Reads
+
+A `read` is a safe path, never an arbitrary expression (no function calls, operators, or whitespace outside quoted keys). At most **4 path steps** after the root (under `args`, `locals` and `start`, the first key names the binding and does not count).
+
+| Read | Available at | Value |
+| --- | --- | --- |
+| `args['name']`, `args['name'].attr`, `args['name']['key']` | Any point | Parameter by exact signature name. On Node, `args['this']` reads the receiver (`this`) on non-arrow functions and methods; see [What a Node Observation can target and read](/observability/instrumentation/typescript#what-a-node-observation-can-target-and-read) for async promise return caveats |
+| `locals['name']` | Any point (**Python only**) | Local variable at that point. Python only — rejected by the compiler on `"runtime": "node"` (read `args`, `result`, or `exception` instead) |
+| `result`, `result.attr`, `result['key']` | `return` only | Return value (see [What a Node Observation can target and read](/observability/instrumentation/typescript#what-a-node-observation-can-target-and-read) for Node async promise return caveats) |
+| `exception.type`, `exception.message`, `exception.is_cancellation`, `exception.stacktrace` | `unwind` and `except` only (`unwind` only on Node) | Exception info. On Python, `type` is module + qualified class name (e.g., `payments.errors.CaptureDeclined`; builtins have no module such as `TimeoutError`) and `stacktrace` contains bounded traceback locations without source text or locals. On Node, only these four fields are exposed (other `exception.*` fields are rejected at compile time) — see [What a Node Observation can target and read](/observability/instrumentation/typescript#what-a-node-observation-can-target-and-read) for exact Node semantics and `stacktrace` caveats |
+| `duration_s` (`float`), `duration_ns` (`int`) | Paired `end` / `on` rules | Elapsed duration between `start` and `end` |
+| `start['name']` | Paired `on` rules | Value retained by the matching named capture in `start.capture` |
+| `{"literal": 1}` | Any point | Typed constant matching `type` (`1` is `int`, `1.0` is `float`; never `null`) |
+
+Events and spans omit unreadable values and record the reason in `struct.capture.field_states`. A metric skips its sample when the value or any unmasked attribute is unreadable. The SDK avoids executing properties and ORM descriptors during capture. For example, `locals['row'].status` can yield `blocked_read` for a SQLAlchemy row even when the application reads `row.status` successfully. If the application already assigned the value to a scalar local (`status`) or passed it to another function, capture that local or argument at the corresponding point.
+
+## Outputs and conditions
+
+- **Event (`emit.event`):** arrives as a log record with `log.event_name = <name>`. Optional `severity`: `trace`, `debug`, `info` (default), `warn`, `error`, `fatal`.
+- **Metrics (`emit.metrics`):** array of `{type, name, unit, value, attributes?, when?}`. `type` is `counter`, `up_down_counter`, `histogram` or `gauge`. `unit` is required. `value` is a number or `{"field": "<capture>"}`. One metric name must keep one `type` and `unit` across the whole scope.
+- **Span (`emit.span`):** requires `start` and `end` instead of `at` (see [Span with duration](#span-with-duration)). At most one Observation can create a span on a given target function.
+  - **Node v1:** `parent: "current"` uses the active app span at start. Observations under the same app span are siblings, including across nested calls. Without a valid app parent or explicit IDs the span starts a new trace. See [Node Observation span parenting](/observability/instrumentation/typescript#node-observation-span-parenting).
+- **Span update (`emit.span_update`):** a point definition can update an existing span with `"target": "current"`. Use `"target": "observation"` only when this definition creates a span.
+- **Conditions (`when`):** `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `and`, `or`, `not`, e.g. `{"eq": [{"field": "status"}, "failed"]}`.
+- **Naming:** use lowercase names with dots and underscores (`refunds.provider`). Names cannot start with `struct.` or `otel.`. Metric names must start with a lowercase letter, contain only lowercase letters, digits, `_`, `.`, `/` or `-`, and be at most 255 characters. Keep event and span names short. Use standard OpenTelemetry names (`http.route`, `error.type`) only with their standard meaning. One trigger emits at most eight outputs.
+
+On compatible Node builds, the same supported point and paired targets can run in [temporary overlays](/observability/instrumentation/typescript#temporary-node-observations). A preview replaces each output with a counter at its existing phase. It does not upload any captured values.
+
+The [Node startup masking option](/observability/instrumentation/typescript#mask-node-observation-attributes) matches event, span, and metric attribute names, not the SIL read path. Do not emit a sensitive value under a nonmatching alias.
+
+## Limits and rules
+
+- **Strict JSON:** no duplicate keys, no `NaN`/`Infinity`, integers must fit signed 64-bit, `1` (int) and `1.0` (float) keep distinct types.
+- **Per-definition bounds:** at most **8** distinct code reads, **32** condition operations at one execution point, expression nesting **16** deep, **32** rules, **8** outputs per trigger, and **4** span links.
+- **Events before metrics:** a monitor over an event or span can be created before any data exists (`count()` reads `0`). A monitor over a metric is refused until the metric has reported at least one sample. For a below-floor count, wait for a full window of normal delivery. For a heartbeat that fires on `count() < 1`, one recent matching row in the window is sufficient.
+
+## Reading definitions back
+
+`struct observations show` and the MCP tool `get_observation` return each published version's `content`:
+
+- `source`: the version as authoring SIL, as exact JSON text in a string. Unchanged, it compiles to the same definition and `contentDigest`. Put it into `versions[].definition` as text to redraft; parsing and re-serializing it can change `1.0`, `-0.0` or integers beyond 2^53.
+- `definition`: the compiler's normalized form, with reads parsed into `{root, steps}` and defaults written out. It is for reading; drafts refuse it as input.
+- `runtime` and `languageVersion`: the document's top-level `runtime` and `version` for a redraft.
+
+See [Edit a published Observation](/observability/observations/overview#edit-a-published-observation) for the full read, edit, draft, diff and publish recipe.
+
+## Reading captured data back
+
+- **By Observation ID (traces or logs):** filter `struct.observation.id = '<id>' AND service.name = '<service>' AND resource.deployment.environment.name = '<env>'`. (`struct.observation.id` supports filter operators only; it cannot be grouped, selected or aggregated.)
+- **By event name (logs):** `log.event_name = '<name>' AND service.name = '<service>' AND resource.deployment.environment.name = '<env>'`.
+- **By span name (traces):** `span.name = '<name>'` with the same service and environment.
+- **By metric name (metrics):** lowercase metric name with the same service and environment.
+- **Live verification:** follow the [verification procedure](/observability/observations/overview) to check artifact readiness, SDK health and actual captured rows. Add a resource filter to confirm delivery from the intended worker in a shared scope.
+
+## Worked examples
+
+### Event on return (`event_on_return`)
+
+Record an outcome with low-cardinality dimensions for grouping and monitoring:
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "exports.delivered",
+      "description": "Records each delivered export with its format and row count.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "services.export_service", "symbol": "ExportService.deliver" },
+            "at": { "event": "return" },
+            "capture": {
+              "format": { "read": "args['export_format']", "type": "string" },
+              "rows": { "read": "result['row_count']", "type": "int" }
+            },
+            "emit": {
+              "event": {
+                "name": "exports.delivered",
+                "attributes": {
+                  "exports.format": { "field": "format" },
+                  "exports.row_count": { "field": "rows" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Failure event (`failure_event`)
+
+Record exceptions raised by a function while ignoring cancellations:
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "payments.capture_failed",
+      "description": "Records each failed payment capture with the exception type and provider.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "services.payment_service", "symbol": "capture_payment" },
+            "at": { "event": "unwind" },
+            "capture": {
+              "error_type": { "read": "exception.type", "type": "string" },
+              "cancelled": { "read": "exception.is_cancellation", "type": "bool" },
+              "provider": { "read": "args['provider']", "type": "string" }
+            },
+            "when": { "eq": [{ "field": "cancelled" }, false] },
+            "emit": {
+              "event": {
+                "name": "payments.capture_failed",
+                "severity": "error",
+                "attributes": {
+                  "error.type": { "field": "error_type" },
+                  "payments.provider": { "field": "provider" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Span with duration (`span_with_duration`)
+
+Wrap a function in a span, record its duration histogram on return, and mark errors on unwind. Python SDK builds with native suspension support can use the same definition for `async def`.
+
+This example is for Python. For Node targets, see [Node Observation span parenting](/observability/instrumentation/typescript#node-observation-span-parenting) before using `parent: "current"`.
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "reconciliation.run",
+      "description": "Traces each reconciliation run with its duration and failures.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "jobs.refund_reconciliation", "symbol": "run_reconciliation" },
+            "start": { "at": { "event": "enter" } },
+            "end": { "events": ["return", "unwind"] },
+            "emit": {
+              "span": { "name": "reconciliation.run", "kind": "internal", "parent": "current" }
+            },
+            "on": [
+              {
+                "at": { "event": "return" },
+                "capture": { "elapsed": { "read": "duration_s", "type": "float" } },
+                "emit": {
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "reconciliation.run.duration",
+                      "unit": "s",
+                      "value": { "field": "elapsed" }
+                    }
+                  ],
+                  "event": { "name": "reconciliation.completed" }
+                }
+              },
+              {
+                "at": { "event": "unwind" },
+                "capture": { "error_type": { "read": "exception.type", "type": "string" } },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "status": { "code": "error" },
+                    "attributes": { "error.type": { "field": "error_type" } }
+                  },
+                  "event": {
+                    "name": "reconciliation.failed",
+                    "severity": "error",
+                    "attributes": { "error.type": { "field": "error_type" } }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Conditional metric (`conditional_metric`)
+
+Emit an event on every return and increment a counter only when a condition matches:
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "usage_export.rows",
+      "description": "Records each usage export and counts the empty ones.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "services.usage_export", "symbol": "build_export" },
+            "at": { "event": "return" },
+            "capture": { "rows": { "read": "result['row_count']", "type": "int" } },
+            "emit": {
+              "event": {
+                "name": "usage_export.built",
+                "attributes": { "usage_export.row_count": { "field": "rows" } }
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "usage_export.empty",
+                  "unit": "{export}",
+                  "value": 1,
+                  "when": { "eq": [{ "field": "rows" }, 0] }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Inside an `async def` (`async_after_await`)
+
+Capture a boolean local after the successful assignment in `dispatched = await repository.dispatch_if_current(...)`:
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "jobs.dispatch_checked",
+      "description": "Records whether dispatch took place after the repository check.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "jobs.dispatch", "symbol": "dispatch_event" },
+            "at": {
+              "event": "after",
+              "operation": {
+                "kind": "await_assignment",
+                "call": "repository.dispatch_if_current",
+                "assign_to": "dispatched"
+              }
+            },
+            "capture": { "dispatched": { "read": "locals['dispatched']", "type": "bool" } },
+            "emit": {
+              "event": {
+                "name": "jobs.dispatch_checked",
+                "attributes": { "jobs.dispatched": { "field": "dispatched" } }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+### Node.js functions and spans (`node_functions`)
+
+A complete `"runtime": "node"` document covering package/file `module` names, instance methods (`Planner.prototype.plan` with `args['this']`), static methods (`Planner.plan`), nested functions (`createAgent.validate`), and paired duration spans (`agent.tools.search.execute` with `parent: "current"`):
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "node",
+  "observations": [
+    {
+      "id": "planner.plan.started",
+      "description": "Each plan an instance starts, with its receiver's ID and its step limit.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.prototype.plan"
+            },
+            "at": { "event": "enter" },
+            "capture": {
+              "planner": { "read": "args['this'].id", "type": "string" },
+              "limit": { "read": "args['maxSteps']", "type": "int" }
+            },
+            "emit": {
+              "event": {
+                "name": "planner.plan.started",
+                "attributes": {
+                  "planner.id": { "field": "planner" },
+                  "planner.max_steps": { "field": "limit" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "planner.plan.steps",
+      "description": "How many steps the static factory of the same name plans.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.plan"
+            },
+            "at": { "event": "return" },
+            "capture": {
+              "steps": { "read": "result.steps.length", "type": "int" }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "planner.plan.steps",
+                  "unit": "{step}",
+                  "value": { "field": "steps" }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent.validate.failed",
+      "description": "Each failure of the validator nested in createAgent.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/agent.ts",
+              "symbol": "createAgent.validate"
+            },
+            "at": { "event": "unwind" },
+            "capture": {
+              "kind": { "read": "exception.type", "type": "string" },
+              "message": { "read": "exception.message", "type": "string" },
+              "cancelled": { "read": "exception.is_cancellation", "type": "bool" }
+            },
+            "emit": {
+              "event": {
+                "name": "agent.validate.failed",
+                "severity": "error",
+                "attributes": {
+                  "agent.failure.kind": { "field": "kind" },
+                  "agent.failure.message": { "field": "message" },
+                  "agent.failure.cancelled": { "field": "cancelled" }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent.search.trace",
+      "description": "Traces the search tool held in an object literal, with its query and result count.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/tools/search.ts",
+              "symbol": "agent.tools.search.execute"
+            },
+            "start": {
+              "at": { "event": "enter" },
+              "capture": {
+                "query": { "read": "args['query']", "type": "string" }
+              }
+            },
+            "end": { "events": ["return", "unwind"] },
+            "emit": {
+              "span": {
+                "name": "agent.search",
+                "kind": "internal",
+                "parent": "current",
+                "attributes": { "search.query": { "field": "query" } }
+              }
+            },
+            "on": [
+              {
+                "at": { "event": "return" },
+                "capture": {
+                  "count": { "read": "result['hits'].length", "type": "int" }
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": { "search.results": { "field": "count" } }
+                  }
+                }
+              },
+              {
+                "at": { "event": "unwind" },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "status": { "code": "error" }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+</div>

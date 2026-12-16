@@ -1,0 +1,68 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.started",
+      "description": "Records when a query count starts.",
+      "versions": [
+        {
+          "description": "Reads max_items after the rename from limit.",
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['max_items']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.started",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "description": "Reads limit for code before the rename.",
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.started",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

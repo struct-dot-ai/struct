@@ -1,0 +1,142 @@
+---
+covers:
+  - crates/struct-server/**
+  - crates/struct-supervisor/**
+  - crates/struct-credentials/**
+  - crates/struct-mcp/**
+  - crates/struct-api/src/auth/**
+  - crates/struct-api/src/routes/health.rs
+  - crates/struct-api/tests/server.rs
+  - crates/struct-api/tests/limits.rs
+  - crates/struct-store/src/keys.rs
+  - docs/self-hosting/*.md
+  - crates/struct-api/src/*.rs
+  - crates/struct-api/src/routes/mod.rs
+  - crates/struct-api/src/store/mod.rs
+  - crates/struct-api/src/store/memory.rs
+  - crates/struct-api/examples/serve.rs
+  - crates/struct-api/contract/**
+  - crates/struct-api/tests/sign_in.rs
+  - crates/struct-api/tests/openapi.rs
+  - crates/struct-api/tests/support/**
+---
+# Process lifecycle and trust boundaries
+
+The image supervisor owns child processes. The server owns the roles within its process. A role cannot
+extend the time the server has to stop.
+
+## PROCESS-1 — Finish store preparation before serving
+
+Bring PostgreSQL to the expected schema, then migrate ClickHouse. When ingest uses Kafka, prepare its
+topics before starting the roles. Bootstrap the administrator key where the API runs and the signing
+secret where API or ingest runs. Bind listeners last. A failed store start must leave no listener
+accepting traffic against a partially initialized installation.
+
+See `the_stores_come_first_then_the_keys_then_the_listeners` and
+`a_store_that_fails_stops_the_start_before_anything_serves`.
+
+Verified by: [server.rs](../../crates/struct-server/tests/server.rs)
+
+## PROCESS-2 — Share one absolute stop deadline
+
+`Running::stop_by` marks readiness as stopping and signals the evaluator before waiting for listeners.
+For a remaining budget of `B`, allow HTTP requests up to `max(B − 2 seconds, B / 2)`. The default seven
+seconds therefore allow five seconds for HTTP. Requests still open then can end unanswered. Ingest, the
+consumer, evaluator and pool close all spend the time left under the original deadline. A stalled
+collector must never give the next stage a fresh budget.
+
+See `a_stop_finishes_the_requests_in_flight_within_its_budget` and `a_stop_never_outlasts_its_budget`.
+
+Verified by: [server.rs](../../crates/struct-server/tests/server.rs)
+
+## PROCESS-3 — Keep dependent processes alive through drain
+
+The supervisor starts units in dependency order and stops them in reverse. Leave the stores running
+while the server finishes its work. Give the server its configured stop budget plus one second before
+forcing it down. Omit the corresponding bundled process when a store is external.
+
+See `units_stop_in_reverse_and_the_stores_last` and
+`the_server_is_given_its_own_stop_budget_and_a_second`.
+
+Verified by: [image.rs](../../crates/struct-supervisor/src/image.rs)
+
+## PROCESS-4 — Bound automatic restarts
+
+For a restartable unit, consecutive failures in five minutes incur waits of 1, 2, 4, 8 and 16 seconds. A
+sixth failure within that window ends the container with failure. Old failures age out. A configuration
+error that the process reports with exit code 2 needs correction and stops the container immediately.
+
+See `five_failures_start_again_with_longer_waits_and_the_sixth_stops_the_container` and
+`a_setting_the_process_refuses_stops_the_container_with_exit_code_2`.
+
+Verified by: [runtime.rs](../../crates/struct-supervisor/src/runtime.rs)
+
+## PROCESS-5 — Route MCP requests through the API
+
+Keep tool dispatch tied to each tool's API operation. This keeps authorization and validation in one
+place. Record that a change came through MCP inside the server. A caller supplying its own HTTP header
+cannot claim that origin.
+
+See `every_tool_reaches_its_own_route` in [tool routing](../../crates/struct-mcp/tests/mcp.rs) and
+`a_change_through_mcp_is_marked_and_a_header_cannot_mark_one`.
+
+Verified by: [change logs](../../crates/struct-mcp/tests/logs.rs)
+
+## PROCESS-6 — Bind sealed values to their use
+
+The credential library requires both the purpose and the record identifier when opening a sealed value.
+Copying ciphertext to a different record or changing its purpose must fail even with the same key.
+Without a key, both sealing and opening fail. This is a guarantee of the library and says nothing about
+whether a particular API field uses it.
+
+See `a_sealed_secret_opens_for_its_purpose_and_record_only` and
+`without_a_key_nothing_is_sealed_or_opened`.
+
+Verified by: [credentials.rs](../../crates/struct-credentials/tests/credentials.rs)
+
+## API-1 — Bind each request to the state selected at sign-in
+
+Use the caller and application state returned together by sign-in for the entire request. For example, a
+key created through one state must appear only in its store and verify only for its installation. A
+failed sign-in must leave the store untouched. Check route permissions even when a sign-in
+implementation supplies an already identified caller.
+
+See `each_request_runs_on_the_state_its_sign_in_picked_and_never_the_other` and
+`the_router_holds_a_key_caller_to_its_route_and_wants_a_caller_on_a_keyed_route`.
+
+Verified by: [sign_in.rs](../../crates/struct-api/tests/sign_in.rs)
+
+## API-2 — Release request capacity on every exit
+
+Take an in-flight permit before calling the store. Return it on timeout and when a client disconnects
+while sending the body. An incomplete key creation request must leave the key count unchanged. Exercise
+this with one permit so the next successful request demonstrates that the permit was released.
+
+See `a_request_over_the_time_limit_is_stopped_and_gives_its_place_back` and
+`a_client_that_leaves_in_the_middle_of_a_body_stores_nothing_and_frees_its_place`.
+
+Verified by: [limits.rs](../../crates/struct-api/tests/limits.rs)
+
+## API-3 — Redact validation failures as a whole
+
+A 422 can include an individual input, the whole request and messages quoting values from other fields.
+Mask webhook signing secrets, header values and fields designated secret by the receiver across all
+these representations. Preserve useful location information such as a header name while withholding its
+value.
+
+See `a_422_never_repeats_a_secret` and `the_receivers_secret_fields_are_masked_as_the_servers_own`.
+
+Verified by: [validation.rs](../../crates/struct-api/src/validation.rs)
+
+## API-4 — Keep the served contract consistent with the router
+
+The OpenAPI document at `GET /api/openapi.json` must describe the routes served under `/api`, with their
+credentials and implementation status. For implemented operations compare declared request and response
+shapes against the contract. Check error bodies and HTTP statuses together because clients use both to
+decide how to recover.
+
+See `the_document_lists_every_served_route_and_no_other`,
+`every_built_route_declares_what_the_contract_says` and
+`the_errors_the_contract_documents_are_the_errors_the_server_gives`.
+
+Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)

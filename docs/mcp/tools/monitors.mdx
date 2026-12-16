@@ -1,0 +1,108 @@
+---
+title: 'Monitors'
+description: 'Preview and manage native monitors over Struct telemetry.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import McpInputsAndVerification from '/snippets/mcp-inputs-and-verification.mdx';
+
+Preview and manage native monitors over Struct telemetry.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect your coding agent to Struct MCP and ask it for the task you need. Its available tools depend on the workspace and the permissions you approve.
+
+<SetupPrompt
+  prompt={
+    'Use Struct MCP to help with monitors. Start by inspecting existing state and show the evidence for the result. Use https://docs.struct.ai/mcp/tools/monitors.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Tools
+
+| Tool                            | OAuth scope | Purpose                                                 |
+| ------------------------------- | ----------- | ------------------------------------------------------- |
+| `list_monitors`          | read        | List native monitors.                                   |
+| `list_monitor_templates` | read        | Read templates, parameters and recommended defaults.    |
+| `get_monitor`            | read        | Read configuration and recent firings.                  |
+| `list_monitor_firings`   | read        | Poll open firings across the workspace or read one monitor’s history. |
+| `resolve_monitor_firing` | write | Close an open firing and record the caller and reason. |
+| `get_monitor_firing`     | read        | Read one recorded firing.                               |
+| `get_monitor_timeseries` | read        | Read a monitor’s values over time.                      |
+| `preview_monitor`        | read        | Calculate a proposed rule against historical telemetry. |
+| `create_monitor`         | write       | Create a native monitor.                                |
+| `update_monitor`         | write       | Patch supplied monitor fields.                          |
+| `delete_monitor`         | write       | Delete a monitor and stop its evaluations.              |
+| `silence_monitor`        | write       | Silence a monitor until a future time.                  |
+| `unsilence_monitor`      | write       | End active silences.                                    |
+
+## Notification groups
+
+| Tool                        | OAuth scope | Purpose                                                          |
+| --------------------------- | ----------- | ---------------------------------------------------------------- |
+| `list_notification_groups`  | read        | List groups, optionally filtered by `query`.                     |
+| `get_notification_group`    | read        | Read one group and its destinations.                             |
+| `create_notification_group` | write       | Create a group of 1 to 20 Slack, webhook, iMessage or SMS destinations. |
+| `update_notification_group` | write       | Change supplied fields; `destinations` replaces the whole list.  |
+| `list_notification_group_monitors` | read | List attached live alert rule IDs and names. |
+| `list_imessage_recipients` | read | Find eligible people and chats. Requires Configure. |
+| `list_workspace_phone_numbers` | read | Find verified SMS numbers and opt-outs. |
+| `list_my_phone_numbers` | read | List your own verified numbers and any that replied STOP. |
+| `add_my_phone_number` | write | Text a verification code to your own number. |
+| `verify_my_phone_number` | write | Verify your number with the code it received. |
+| `remove_my_phone_number` | write | Remove one of your own numbers. |
+| `add_member_phone_number` | write | Workspace admins: add a member's number. Texts nothing; returns a link only that member can use. |
+| `list_pending_phone_numbers` | read | Workspace admins: list numbers that wait for their member to verify them, with each link. |
+| `cancel_pending_phone_number` | write | Workspace admins: cancel a pending number so its link stops working. |
+| `test_notification_group` | write | Send a marked test in a claimed workspace and report each destination's outcome. |
+| `delete_notification_group` | write       | Delete a group that no monitor uses.                             |
+
+Attach groups with `notification_group_ids` on `create_monitor` or `update_monitor`; `[]` removes them all. Slack destinations accept IDs, names and links. Webhook URLs must be `https` and public. Reads mask webhook secrets, header values and URL paths as `********`; send the placeholders back to keep the saved values. Pass `expected_updated_at` from `get_notification_group` to `update_notification_group` so a concurrent change is refused with `group_changed` instead of overwritten. SMS destinations must be numbers a workspace member verified. Each person verifies their own with `add_my_phone_number` and then `verify_my_phone_number`, which needs the code texted to their phone; these four tools need your own sign-in, not an API key, and no tool verifies a number for someone else. A workspace admin can add a member's number with `add_member_phone_number`: Struct texts nothing, and groups can't use it until that member opens the returned link, signed in as themselves, and verifies it within 7 days. The three admin tools are listed only for workspace admins signed in as themselves. These tools are listed only where observability is on. See [Send to a notification group](/observability/monitors/results-and-delivery#send-to-a-notification-group).
+
+## Auto Monitors workspace routing
+
+Use `list_auto_monitor_routing` to search eligible Slack channels and inspect enabled destinations, descriptions, sensitivity and default. Use `replay_auto_monitor_sensitivity` to preview one channel at a level from 0 to 4 using up to 500 managed alerts from the last 30 days of stored evidence. These reads require the Managed Monitors feature and a current workspace membership.
+
+A person with Configure and OAuth write scope can enable or remove a channel with `add_auto_monitor_channel` or `remove_auto_monitor_channel`, edit one channel with `update_auto_monitor_channel`, and set or clear the independent default with `set_auto_monitor_default`.
+
+## Synthetic monitors
+
+A synthetic monitor is a `GET` or `HEAD` request Struct sends to one of your public endpoints on a schedule. Each run is stored as `synthetic.monitor.*` metrics, and its alert, an ordinary monitor, fires after two failed runs in a row.
+
+| Tool                       | OAuth scope | Purpose                                                              |
+| -------------------------- | ----------- | -------------------------------------------------------------------- |
+| `list_synthetic_monitors`  | read        | List them with how each one's last run went.                         |
+| `get_synthetic_monitor`    | read        | Read one: its request, what a pass is, its schedule and last run.    |
+| `create_synthetic_monitor` | write       | Store one and, unless `alert` is false, create its alert.            |
+| `update_synthetic_monitor` | write       | Change supplied fields; `headers` replaces every header, and supplying any of `statuses`, `max_duration_ms` or `body_contains` replaces all three. Send every assertion you want to keep. |
+| `delete_synthetic_monitor` | write       | Delete it, its alert and its stored headers.                         |
+| `test_synthetic_monitor`   | write       | Make one run of a definition now. Nothing is stored.                 |
+| `run_synthetic_monitor`    | write       | Make one run of a stored one now. Nothing is stored.                 |
+
+The five write tools also need the configure permission: each makes Struct call a URL you name. Header values are stored encrypted and read back as `********`; send that value back in `update_synthetic_monitor` to keep a header. The URL is shown to every reader, so put a secret in a header. Query a synthetic monitor's history with `query_telemetry`, filtering on `resource.struct.synthetic.monitor_id`. These seven tools are listed only when observability is on for the workspace; direct calls while it is off are refused.
+
+## Poll firings
+
+Call `list_monitor_firings` with no arguments to see open firings across your workspace,
+including monitors without delivery destinations. Poll on your own cadence and track
+processed firing IDs. Pass `monitor_id` for the monitor's history or `since` to narrow
+the start time. Use `resolve_monitor_firing` to close an open firing manually.
+
+## Use this family
+
+Start with templates and existing monitors, preview the candidate (checking both `query.error` and `card_preview` so the alert headline, byline, optional note/links and presentation warnings look right), then save and read it back. Every new condition monitor requires a `presentation` block (`headline` or per-leaf `headlines` for `all`/`any`, plus optional `resolvedHeadline`, `detail`, `note`, `links`, `groupNoun`, `subject`; call `condition_guide` with `topic="presentation"`). Creating, updating or deleting a monitor or notification group requires workspace configuration permission; silencing and unsilencing require only write scope. Webhook secrets are masked on reads: preserve returned placeholders when leaving them unchanged, and provide real values only for intentional changes.
+
+An active unclaimed workspace permits ten non-deleted monitors, including disabled ones; outbound notifications and background AI remain off. A paused workspace requires claim before queries, previews or changes. See [Monitors](/observability/monitors/overview).
+
+## Inputs and verification
+
+<McpInputsAndVerification />
+
+</div>

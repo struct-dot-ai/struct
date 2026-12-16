@@ -1,0 +1,50 @@
+---
+title: 'Memories'
+description: 'Give Struct Agent durable context about your services and team.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Memories hold context that Struct can reuse across its work: service ownership, important conventions, known behavior and previous findings.
+
+Start with what a new on-call engineer would need to know. A workspace admin can maintain the shared company context; changes apply to later runs.
+
+<SetupPrompt
+  prompt={
+    'Review our Struct company context and update it with the service ownership and conventions I provide. Use https://docs.struct.ai/agent/memories.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Give Struct Agent durable context it can reuse, such as service ownership, operating conventions and verified findings. Read existing memory before editing it, and preserve unrelated facts.
+
+**CLI compatibility.** Run `struct --help` first. If it lists `agent`, use `struct agent memory` as shown below. This path is new in the upcoming CLI. On CLI 6.1.0, replace `struct agent memory` with `struct memory` and keep the remaining arguments and flags.
+
+## Read before editing
+
+```bash
+struct agent memory struct-md show --json > struct-md.json
+jq -j .body struct-md.json > STRUCT.md
+```
+
+Read the existing content and version together. Edit the local copy to add the requested facts without replacing unrelated context. Workspace admins can save changes:
+
+```bash
+struct agent memory struct-md edit --file STRUCT.md --expected-version "$(jq .version struct-md.json)" --reason "Updated service ownership"
+struct agent memory struct-md show --json
+```
+
+If the version changed, read the new body and reconcile the edit. Do not retry by dropping the version check. The body limit is 4,000 tokens. `struct agent memory struct-md generate --wait` asks Struct to generate company context while it is empty or after a failed generation; it needs an admin and runs an agent.
+
+These commands manage the named STRUCT.md memory. Other scoped memories use the Struct app or teammate conversation and their own access rules. Memories are available to every workspace; an older server can still report `memories_not_enabled`.
+
+Verify the saved content, and exclude credentials or material the workspace should not share.
+
+</div>

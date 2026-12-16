@@ -1,0 +1,32 @@
+---
+title: 'FAQ'
+description: 'Answers about Struct observability, agents and setup.'
+---
+
+## Do I need to use Struct Agent?
+
+No. You can use [Struct observability](/observability/overview) directly through the CLI or MCP. [Struct Agent](/agent/overview) is an optional teammate for ongoing production jobs.
+
+## Must all telemetry be stored in Struct?
+
+No. [Connect another observability system](/agent/observability-platforms) to let Struct query it directly. Instrument with Struct when you want its native telemetry and monitors.
+
+## Does connecting a provider enable automatic work?
+
+A connection supplies access. Configure the jobs, sources and destinations you want separately. Follow [Set up Struct Agent](/agent/setup).
+
+## Can setup start before a person claims the workspace?
+
+Where agent signup is enabled, CLI 2.5.0 or newer can create an unclaimed workspace and begin instrumentation and native monitoring. A person claims ownership through a link you provide. Background AI and outbound notifications remain off until claim; use the deadlines returned by Struct.
+
+## Why does a documented command not exist locally?
+
+Check `struct --version` and the [CLI releases](/changelog/cli). Updating helps only after the required version is published. A workspace may also require activation or access to a feature.
+
+## Who reviews and deploys a fix?
+
+Struct prepares a fix through the configured coding agent. Your team's review, merge and deployment process still applies. Verify production after deployment before calling an issue fixed.
+
+## Where do I get help?
+
+Start with [Troubleshooting](/help/troubleshooting). For a bug or docs gap, see [Reporting issues](/help/reporting-issues). For support, email [help@struct.ai](mailto:help@struct.ai) with the failed step and redacted error. Do not include credentials or private telemetry.

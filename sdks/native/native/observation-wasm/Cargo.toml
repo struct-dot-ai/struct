@@ -1,0 +1,20 @@
+[package]
+name = "struct-observation-wasm"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Node's Observation capture core: the shared crates built for WebAssembly, reading values only through imported host functions"
+
+[lib]
+# `cdylib` is the `.wasm` the Node SDK loads; `rlib` lets this crate's tests run on the host.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sil-core = { path = "../../../../crates/sil-core" }
+struct-capture-core = { path = "../capture-core" }
+struct-observation-core = { path = "../observation-core" }
+struct-observation-codec = { path = "../../../../crates/struct-observation-codec" }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+getrandom = "=0.4.3"

@@ -1,0 +1,9 @@
+{
+  "name": "@struct-ai/sdk-dd-trace-6.26.0-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "dd-trace 6.26.0 for the opt-in vendor tests of dd-trace's own requests, kept outside the pnpm workspace",
+  "dependencies": {
+    "dd-trace": "6.26.0"
+  }
+}

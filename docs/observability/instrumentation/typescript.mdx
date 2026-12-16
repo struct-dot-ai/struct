@@ -1,0 +1,752 @@
+---
+title: 'TypeScript and Node.js SDK'
+description: 'Dynamic observability for Node.js and TypeScript: whole-app OpenTelemetry traces, logs and metrics, live Observations, and supported AI libraries.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+`@struct-ai/sdk` is Struct's open-source (MIT) dynamic observability SDK for Node.js and TypeScript. Starting in `0.5.x`, it is not an AI-only tracer — one package covers three layers:
+
+1. **Whole-app OpenTelemetry traces, logs and metrics** — either with zero app-code setup through the `@struct-ai/sdk/register` preload (HTTP, `fetch`, `pg`, `redis`, Pino, Node runtime metrics), or by adding `structSpanProcessor()`, `structLogRecordProcessor()`, and `structMetricReader()` to your existing OpenTelemetry or `@vercel/otel` setup.
+2. **Live Observations** — runtime events, spans, and metrics added or changed on running Node.js and Next.js services without a redeploy, backed by dormant function guards added at load time or build time.
+3. **AI library tracing** — auto-instrumentation for Anthropic, OpenAI Responses API (non-streaming), Vercel AI SDK 7+, and LangChain / LangGraph, plus manual `struct.agent()` and `struct.tool()` scopes.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Point your coding agent (Claude Code, Cursor, Codex, or another compatible agent) at your repository and secret store. It inspects your Node.js version, bundler, and any existing OpenTelemetry setup, wires the right combination of whole-app telemetry, Observations, and AI tracing, and verifies real signals through the Struct CLI or MCP server.
+
+<SetupPrompt
+  prompt={
+    'Set up @struct-ai/sdk dynamic observability for this Node.js/TypeScript application. Use https://docs.struct.ai/observability/instrumentation/typescript.md. Inspect the Node.js version, bundler/framework, and any existing OpenTelemetry setup first, then wire whole-app telemetry, Observations guards, and struct.init() as appropriate. Use the Struct CLI or MCP server where supported. Keep credentials out of chat and source control. Verify real signals arrive and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Set `STRUCT_INGEST_KEY` using [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for telemetry and Observation configuration. For delivery without configuration reads, use **Telemetry only**. Keep credentials in your deployment secret store.
+
+## Configure instrumentation
+
+Inspect `package.json`, the Node.js runtime version, the build tool (unbundled Node, Next.js, esbuild/tsup, Vite/Rollup, or `tsc`), and whether the app already configures OpenTelemetry before editing startup code.
+
+```bash
+npm install @struct-ai/sdk
+```
+
+Pick the setup that matches the application:
+
+- **Plain Node.js app with no existing OpenTelemetry:** start with `--import @struct-ai/sdk/register` for whole-app traces, logs, and metrics, add `--import @struct-ai/sdk/observations` (or a build-time guard transform) for live Observations, and call `struct.init()` early in your entry point.
+- **App with existing OpenTelemetry (`NodeSDK`, `@vercel/otel`, or another vendor):** add `structSpanProcessor()`, `structLogRecordProcessor()`, and `structMetricReader()` to your existing providers, and optionally pass your `tracerProvider` (and `loggerProvider`) to `struct.init()` to keep everything on one pipeline.
+- **Next.js (15+):** wrap `next.config.ts` with `withStruct()` from `@struct-ai/sdk/next`, register `@vercel/otel` with Struct's processors and metric reader in `instrumentation.ts`, call `enableRequestFlush(process.env.STRUCT_NEXT_FLUSH)`, and call `struct.init()`.
+
+### Plain Node.js quickstart (whole-app telemetry + Observations + AI)
+
+```bash
+OTEL_SERVICE_NAME=checkout-api \
+OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production" \
+STRUCT_INGEST_KEY="$STRUCT_INGEST_KEY" \
+node --import @struct-ai/sdk/register --import @struct-ai/sdk/observations server.js
+```
+
+When adapting an existing deployment, preserve any other `OTEL_RESOURCE_ATTRIBUTES` entries alongside `deployment.environment.name`. Use `--import` if your app or its dependencies use ESM. For a strict-mode CommonJS app with only CommonJS dependencies, use `--require @struct-ai/sdk/register` and `--require @struct-ai/sdk/observations`.
+
+In your entry point:
+
+```ts
+import { struct } from '@struct-ai/sdk';
+
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+});
+
+// Optional: wait before the first AI model call so hook installation (or the older-Node fallback) finishes first.
+await struct.ready;
+```
+
+For a custom ingest URL, pass `endpoint: process.env.STRUCT_INGEST_URL` in the `struct.init()` options. Without `endpoint`, this call sends telemetry to Struct Cloud. The `@struct-ai/sdk/register` preload reads `STRUCT_INGEST_URL` automatically. If you use Observations with a custom ingest URL, also set `STRUCT_API_URL` or pass `apiUrl` for configuration requests.
+
+In ESM apps, run `struct.init()` before static AI library imports (for example from a `--import ./instrumentation.mjs` preload, Next.js `instrumentation.ts`, or before `await import(...)`) so the lazy ESM hooks intercept them. Call `await struct.shutdown()` in your app's shutdown handler before process exit.
+
+## Verify the result
+
+Exercise a real operation and follow [signal verification](/observability/instrumentation#verify-instrumentation). Report which signals arrived (`traces`, `logs`, `metrics`), whether Observations guards are active, and anything not configured.
+
+</div>
+
+## Supported Node versions
+
+This guide describes `@struct-ai/sdk` `0.5.0` and later (`0.5.1` adds the esbuild plugin, Vite/Rollup plugin, and `struct-sdk transform` CLI; `0.5.3` adds lazy AI hooks, `instrumentations` opt-outs, `observationPollIntervalMs`, independent supplied providers with `meterProvider`, automatic W3C `traceState` stripping on export, `structMetricReader({ allow })`, Next.js `'use server'` and `preserveFileTracing` fixes, and removes `beforeExit` from `struct.init()`). See [TypeScript SDK releases](/changelog/typescript-sdk) for the full changelog. Earlier `0.4.x` releases capture AI agent calls only.
+
+| Node.js | `struct.init()` (AI calls) & OTel factories | Whole-app preload (`@struct-ai/sdk/register`) | Observations, build-time (`withStruct`, esbuild, Vite, `struct-sdk transform`) | Observations, load-time hook (`@struct-ai/sdk/observations`) |
+| --- | --- | --- | --- | --- |
+| 18 (`18.19+`) and 20 (`20.6+`) | Yes | No | No | No |
+| 22 | Yes | `22.22.3` or later | `22.15` or later | `22.22.3` or later |
+| 24 | Yes | `24.11.1` or later | Yes | `24.13.1` or later |
+| 26 | Yes | Yes | Yes | Yes |
+
+- **AI calls and OTel factories** (`structSpanProcessor()`, `structLogRecordProcessor()`, `structMetricReader()`) work on every Node.js version in the table. The Vercel AI SDK (`ai` 7+) integration requires Node.js 22 or later because `ai` does.
+- **Whole-app preload** (`@struct-ai/sdk/register`) requires Node.js `22.22.3+`, `24.11.1+`, or `26+`. On older releases it logs a warning and starts nothing.
+- **Observations** require an even-numbered Node.js release line (`22`, `24`, or `26`). Build-time transforms work on Node.js `22.15+`, `24+`, and `26+`. The load-time hook requires `22.22.3+`, `24.13.1+`, or `26+` (and skips `.next` output, so Next.js always uses `withStruct`).
+
+## Whole-app OpenTelemetry telemetry
+
+`struct.init()` does not install global OpenTelemetry providers and does not instrument HTTP, databases, Redis, or Pino. To send whole-app traces, logs, and metrics to Struct, use either the zero-code preload or Struct's OpenTelemetry factories inside your own providers.
+
+### Zero-code preload (`@struct-ai/sdk/register`)
+
+For a Node.js app without an existing OpenTelemetry or APM setup, load `@struct-ai/sdk/register` before your application code:
+
+```bash
+OTEL_SERVICE_NAME=checkout-api node --import @struct-ai/sdk/register server.js
+# CommonJS:
+OTEL_SERVICE_NAME=checkout-api node --require @struct-ai/sdk/register server.cjs
+```
+
+Use `--import` whenever the app or its dependencies use ESM.
+
+What `@struct-ai/sdk/register` sets up:
+
+- **Global OpenTelemetry providers:** installs `AsyncLocalStorageContextManager`, W3C `tracecontext` and `baggage` propagation (or `OTEL_PROPAGATORS=none`; other propagators are refused), and global `NodeTracerProvider`, `MeterProvider`, and `LoggerProvider`.
+- **Auto-instrumented libraries:**
+  - Node `http` / `https` and `fetch` (`undici`) — does not send HTTP request or response bodies; skips `dd-trace` internal agent traffic.
+  - `pg` 8 — sends database metadata only; strips SQL query text and parameter values and normalizes `pg.query*` span names to `pg.query`.
+  - `redis` 5 (`node-redis`) — sends the command name and metadata only; strips command arguments.
+  - Pino 10 — exports existing Pino log records with trace IDs while keeping your configured Pino output intact.
+  - Node runtime metrics — event-loop and garbage-collection metrics (exported every 60 seconds with delta temporality for counters and histograms).
+- **Configuration & isolation:** reads `STRUCT_INGEST_KEY`, `STRUCT_INGEST_URL` (defaults to Struct's ingest endpoint), `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_PROPAGATORS`, `OTEL_SDK_DISABLED=true`, and OpenTelemetry sampler variables. Sends OTLP/HTTP protobuf and ignores `OTEL_EXPORTER_OTLP_*`.
+- **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), gives providers up to 2 seconds to flush; does not intercept signals, `process.exit()`, or crashes. Does not start AI instrumentation or Observations (call `struct.init()` for those).
+
+### Add Struct to your existing OpenTelemetry setup
+
+If your app already configures OpenTelemetry (`NodeSDK`, `@vercel/otel`, or custom providers), add Struct's three factories so Struct receives telemetry alongside your existing exporters:
+
+```ts
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import {
+  structLogRecordProcessor,
+  structMetricReader,
+  structSpanProcessor,
+} from '@struct-ai/sdk';
+
+const sdk = new NodeSDK({
+  spanProcessors: [/* your processors, */ structSpanProcessor()],
+  logRecordProcessors: [/* your processors, */ structLogRecordProcessor()],
+  metricReaders: [/* your readers, */ structMetricReader()],
+});
+sdk.start();
+```
+
+- **Options:** each factory accepts `{ ingestKey?, endpoint?, serviceName?, serviceVersion?, environment? }`. `ingestKey` defaults to `STRUCT_INGEST_KEY`; `endpoint` defaults to `STRUCT_INGEST_URL`, then Struct's default ingest endpoint. `serviceName`, `serviceVersion`, and `environment` apply to Struct's exported copy of the resource without mutating your provider's `Resource` (and fall back to the values passed to `struct.init()` when you supply providers).
+- **Isolated from `OTEL_EXPORTER_OTLP_*`:** Struct's exporters build their own OTLP/HTTP protobuf transport with explicit URL, headers, timeouts, and no compression, so another vendor's `OTEL_EXPORTER_OTLP_*` settings never leak to Struct.
+- **W3C `traceState` is dropped on export:** Struct strips `traceState` from exported spans, parent span contexts, span links, and log record span contexts without mutating the live OpenTelemetry context, so third-party trace-state entries (such as older Sentry releases' `sentry.url`) never reach Struct while your app's own propagation and sampling keep working.
+- **Metrics cadence and allowlist:** `structMetricReader()` exports every 60 seconds (30-second export timeout), using delta temporality for counters, observable counters, and histograms, and cumulative for other instruments. To send only specific meters or instruments to Struct without affecting other readers on the same `MeterProvider`, pass `allow`:
+
+```ts
+structMetricReader({
+  allow: [
+    // Export every instrument from the "checkout" meter
+    { meters: ['checkout'] },
+    // Export only matching instruments from the HTTP meter (string wildcards * and ? or RegExp)
+    {
+      meters: ['@opentelemetry/instrumentation-http'],
+      instruments: ['http.server.request.duration'],
+    },
+  ],
+});
+```
+
+Within one rule, both `meters` and `instruments` must match when both are provided; passing an array of rules exports metrics matching any rule. An empty or malformed allowlist (`[]`, `{}`, empty arrays, or invalid entries) fails closed and exports nothing.
+- **Your setup owns lifecycle:** Struct registers no global provider and adds no exit hook. Calling `sdk.shutdown()` flushes and shuts down Struct's processors and reader too.
+- **Safe across OTel versions and failures:** all three factories use duck-typed public processor/reader interfaces (no `instanceof` checks), so they work across OpenTelemetry JS 2, 3, and `@vercel/otel`. Missing keys or invalid URLs log one `[struct-sdk]` warning and return an inert no-op without throwing. Spans from `dd-trace`'s `TracerProvider` are not OpenTelemetry SDK spans and are skipped with a warning.
+- **Avoid duplicate OpenAI spans:** if you also call `struct.init()`, do not enable `@opentelemetry/instrumentation-openai` (with `@opentelemetry/auto-instrumentations-node`, add `openai` to `OTEL_NODE_DISABLED_INSTRUMENTATIONS`), or disable Struct's OpenAI integration via `instrumentations: { openai: false }`. Keep your HTTP, database, and other instrumentations.
+
+#### Add Node.js runtime metrics (`RuntimeNodeInstrumentation`)
+
+`@struct-ai/sdk/register` enables Node.js event-loop and garbage-collection metrics automatically, but `structMetricReader()` only exports metrics that your own `MeterProvider` collects. If your app runs its own OpenTelemetry setup and does not already collect Node.js runtime metrics, install `@opentelemetry/instrumentation-runtime-node` and register `RuntimeNodeInstrumentation` alongside `structMetricReader()`:
+
+```bash
+npm install @opentelemetry/instrumentation-runtime-node
+```
+
+```ts
+import { RuntimeNodeInstrumentation } from '@opentelemetry/instrumentation-runtime-node';
+import { NodeSDK } from '@opentelemetry/sdk-node';
+import {
+  structLogRecordProcessor,
+  structMetricReader,
+  structSpanProcessor,
+} from '@struct-ai/sdk';
+
+const sdk = new NodeSDK({
+  spanProcessors: [/* your processors, */ structSpanProcessor()],
+  logRecordProcessors: [/* your processors, */ structLogRecordProcessor()],
+  metricReaders: [/* your readers, */ structMetricReader()],
+  instrumentations: [
+    /* your existing instrumentations, */
+    new RuntimeNodeInstrumentation(),
+  ],
+});
+sdk.start();
+```
+
+If you build a standalone `MeterProvider` instead of `NodeSDK`, pass `new RuntimeNodeInstrumentation()` to `registerInstrumentations({ instrumentations: [new RuntimeNodeInstrumentation()], meterProvider })` from `@opentelemetry/instrumentation`.
+
+### Pass your own providers and wrap Struct's processors for scrubbing
+
+To route `struct.init()`'s AI spans, GenAI log events, and metrics through your own OpenTelemetry pipeline — applying your sampler, resource, scrubbing processors, and every exporter you have — pass any combination of `tracerProvider`, `loggerProvider`, and `meterProvider` to `struct.init()`.
+
+Because `structSpanProcessor()` and `structLogRecordProcessor()` implement the standard OpenTelemetry `SpanProcessor` and `LogRecordProcessor` interfaces, you can wrap them in your own scrubbing processors before registering them on your providers. For metrics, pass `allow` to `structMetricReader()` to select meters/instruments for Struct, and use OpenTelemetry `View`s with `attributesProcessors` on your `MeterProvider` to drop or allowlist metric attributes.
+
+```ts
+import { metrics, type Context } from '@opentelemetry/api';
+import { resourceFromAttributes } from '@opentelemetry/resources';
+import {
+  LoggerProvider,
+  type LogRecordProcessor,
+  type SdkLogRecord,
+} from '@opentelemetry/sdk-logs';
+import {
+  createAllowListAttributesProcessor,
+  MeterProvider,
+} from '@opentelemetry/sdk-metrics';
+import type { ReadableSpan, Span, SpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import {
+  struct,
+  structLogRecordProcessor,
+  structMetricReader,
+  structSpanProcessor,
+} from '@struct-ai/sdk';
+
+const SENSITIVE_KEYS = new Set(['user.email', 'http.request.header.authorization']);
+
+class ScrubbingSpanProcessor implements SpanProcessor {
+  constructor(private readonly next: SpanProcessor) {}
+
+  onStart(span: Span, parentContext: Context): void {
+    this.next.onStart(span, parentContext);
+  }
+
+  onEnd(span: ReadableSpan): void {
+    const attributes = { ...span.attributes };
+    for (const key of SENSITIVE_KEYS) delete attributes[key];
+    // Preserve OTel SDK span fields (spanContext, resource, instrumentationScope, attributes).
+    const scrubbed: ReadableSpan = Object.assign(Object.create(Object.getPrototypeOf(span)), span, {
+      attributes,
+    });
+    this.next.onEnd(scrubbed);
+  }
+
+  forceFlush(): Promise<void> {
+    return this.next.forceFlush();
+  }
+
+  shutdown(): Promise<void> {
+    return this.next.shutdown();
+  }
+}
+
+class ScrubbingLogRecordProcessor implements LogRecordProcessor {
+  constructor(private readonly next: LogRecordProcessor) {}
+
+  onEmit(logRecord: SdkLogRecord, context?: Context): void {
+    for (const key of SENSITIVE_KEYS) delete logRecord.attributes[key];
+    this.next.onEmit(logRecord, context);
+  }
+
+  forceFlush(): Promise<void> {
+    return this.next.forceFlush();
+  }
+
+  shutdown(): Promise<void> {
+    return this.next.shutdown();
+  }
+}
+
+// Configure service and environment on your providers (preserve your other resource attributes if adapting existing providers).
+const resource = resourceFromAttributes({
+  'service.name': 'checkout-api',
+  'deployment.environment.name': 'production',
+});
+
+const tracerProvider = new NodeTracerProvider({
+  resource,
+  spanProcessors: [new ScrubbingSpanProcessor(structSpanProcessor())],
+});
+
+const loggerProvider = new LoggerProvider({
+  resource,
+  processors: [new ScrubbingLogRecordProcessor(structLogRecordProcessor())],
+});
+
+// Register your MeterProvider globally (or attach structMetricReader() to your existing MeterProvider /
+// NodeSDK) before startup, pass it to struct.init(), and shut all three providers down in your app's
+// own shutdown handler.
+const meterProvider = new MeterProvider({
+  resource,
+  readers: [
+    structMetricReader({
+      allow: [{ meters: ['checkout'] }, { instruments: ['http.server.request.duration'] }],
+    }),
+  ],
+  views: [
+    {
+      instrumentName: '*',
+      attributesProcessors: [
+        createAllowListAttributesProcessor(['http.route', 'http.response.status_code']),
+      ],
+    },
+  ],
+});
+metrics.setGlobalMeterProvider(meterProvider);
+
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  tracerProvider,
+  loggerProvider,
+  meterProvider,
+});
+```
+
+Key rules when passing `tracerProvider`, `loggerProvider`, or `meterProvider` to `struct.init()`:
+
+- **Each supplied provider works independently:** you can pass any combination of `tracerProvider`, `loggerProvider`, and `meterProvider`. Passing `loggerProvider` or `meterProvider` without `tracerProvider` still initializes the SDK cleanly and uses Struct's private tracer provider for agent spans.
+- **`serviceName`, `serviceVersion`, and `environment` are honored on Struct's export copy:** when you pass explicit identity options to `struct.init()` with supplied providers (or directly to `structSpanProcessor()`, `structLogRecordProcessor()`, or `structMetricReader()`), Struct writes `service.name`, `service.version`, and `deployment.environment` / `deployment.environment.name` on its exported copy without mutating your providers' `Resource` or affecting other exporters. If you wrap a Struct factory inside a private-field (`#next`) class or pass an opaque custom provider adapter, pass `{ serviceName, serviceVersion, environment }` directly to Struct's factories (and use separate factory instances or distinct `Resource`s when sharing a factory across providers with different identities).
+- **No private tracer provider when `tracerProvider` is supplied:** Struct starts agent, tool, and model spans directly on your `tracerProvider` (without adding a processor to it). GenAI log events go to your `loggerProvider` when provided (if omitted alongside `tracerProvider`, no GenAI log events are emitted).
+- **Content capture defaults to `None` everywhere:** `contentCapture` defaults to `ContentCaptureMode.None` in every configuration. Pass an explicit `contentCapture` (or `captureContent: true`) only if every destination on your providers may receive prompts and outputs.
+- **Lifecycle stays yours:** `struct.flush()` and `struct.shutdown()` never flush or shut down your providers (though `struct.flush()` still flushes Struct's own processors/reader and Observations).
+- **Observations health stays private:** `struct.observations.health` records always go through Struct's private logger, never through your `loggerProvider`.
+
+### Running alongside Sentry (`@sentry/node`)
+
+`@sentry/node` **10.x** is built on OpenTelemetry's SDK (Sentry 11 dropped OpenTelemetry's SDK and has no OpenTelemetry processor list to attach `structSpanProcessor()` to). Because Sentry normally creates and owns its own global `NodeTracerProvider`, use Sentry's custom OpenTelemetry setup (`skipOpenTelemetrySetup: true`) so both Sentry and Struct attach to the same provider without fighting over globals.
+
+```ts
+import { metrics } from '@opentelemetry/api';
+import { logs } from '@opentelemetry/api-logs';
+import { registerInstrumentations } from '@opentelemetry/instrumentation';
+import { RuntimeNodeInstrumentation } from '@opentelemetry/instrumentation-runtime-node';
+import { resourceFromAttributes } from '@opentelemetry/resources';
+import { LoggerProvider } from '@opentelemetry/sdk-logs';
+import { MeterProvider } from '@opentelemetry/sdk-metrics';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import * as Sentry from '@sentry/node';
+import {
+  SentryPropagator,
+  SentrySampler,
+  SentrySpanProcessor,
+} from '@sentry/opentelemetry';
+import {
+  struct,
+  structLogRecordProcessor,
+  structMetricReader,
+  structSpanProcessor,
+} from '@struct-ai/sdk';
+
+const sentryClient = Sentry.init({
+  dsn: process.env.SENTRY_DSN,
+  environment: 'production',
+  skipOpenTelemetrySetup: true,
+  tracesSampleRate: 1.0,
+});
+
+const resource = resourceFromAttributes({
+  'service.name': 'checkout-api',
+  'deployment.environment.name': 'production',
+});
+
+const tracerProvider = new NodeTracerProvider({
+  resource,
+  ...(sentryClient ? { sampler: new SentrySampler(sentryClient) } : {}),
+  spanProcessors: [
+    new SentrySpanProcessor(),
+    structSpanProcessor(),
+  ],
+});
+tracerProvider.register({
+  propagator: new SentryPropagator(),
+  contextManager: new Sentry.SentryContextManager(),
+});
+Sentry.validateOpenTelemetrySetup();
+
+// Optional: send Node runtime metrics and OpenTelemetry logs to Struct alongside Sentry.
+const meterProvider = new MeterProvider({
+  resource,
+  readers: [structMetricReader()],
+});
+metrics.setGlobalMeterProvider(meterProvider);
+registerInstrumentations({
+  instrumentations: [new RuntimeNodeInstrumentation()],
+  meterProvider,
+});
+
+const loggerProvider = new LoggerProvider({
+  resource,
+  processors: [structLogRecordProcessor()],
+});
+logs.setGlobalLoggerProvider(loggerProvider);
+
+// Optional: call struct.init() if you also want manual struct.agent()/struct.tool()
+// scopes or live Observations. Omit struct.init() if you only need app spans, logs,
+// and metrics from the providers above.
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  tracerProvider,
+  meterProvider,
+  // Sentry 10 enables AI integrations (including OpenAI) by default even with
+  // skipOpenTelemetrySetup: true. Keep Sentry as the single owner to avoid duplicate
+  // AI spans, or remove Sentry's overlapping AI integrations if Struct should own them.
+  instrumentations: false,
+  // Optionally pass loggerProvider too (any combination of the three providers works).
+});
+
+// In your shutdown handler, shut down Struct, your providers, and Sentry explicitly:
+// await struct.shutdown();
+// await Promise.all([tracerProvider.shutdown(), meterProvider.shutdown(), loggerProvider.shutdown()]);
+// await Sentry.close(2000);
+```
+
+Notes for running `@struct-ai/sdk` `0.5.3` alongside `@sentry/node` `10.x`:
+
+- **W3C `traceState` is stripped automatically on export:** Sentry's OTel sampler stores the span's URL (including query strings) in W3C `traceState` as `sentry.url=...`. Starting in `0.5.3`, Struct drops `traceState` from exported spans, parent span contexts, span links, and log record span contexts without mutating the live OpenTelemetry context, so Sentry's own propagation and sampling keep working while `sentry.url` never reaches Struct.
+- **Independent providers and resource identity:** `tracerProvider`, `loggerProvider`, and `meterProvider` work in any combination on `struct.init()`, and explicit `serviceName`, `serviceVersion`, and `environment` apply on Struct's exported copy without mutating Sentry's `Resource` (if you skip `struct.init()`, pass those options directly to `structSpanProcessor()`, `structLogRecordProcessor()`, and `structMetricReader()`).
+- **Avoid duplicate AI spans:** `@sentry/node` `10.x` enables AI integrations (including OpenAI) by default even with `skipOpenTelemetrySetup: true`. Keep `instrumentations: false` on `struct.init()` so Sentry stays the single owner, or selectively remove Sentry's overlapping AI integrations if Struct should own them instead.
+
+## What `struct.init()` sets up
+
+Call `struct.init()` once, as early as possible in your process. It never throws — if initialization fails (for example, an invalid endpoint URL), it logs one warning and leaves the SDK disabled as a no-op.
+
+What `struct.init()` creates and runs:
+
+1. **Telemetry providers (private by default):** builds a private `NodeTracerProvider` when `tracerProvider` is omitted, and a private `LoggerProvider` when neither `tracerProvider` nor `loggerProvider` is supplied (when either is supplied, Struct's private logger is built lazily on first Observations health record). Private providers export OTLP/HTTP protobuf to `endpoint` (default: Struct's ingest endpoint; ignores `OTEL_EXPORTER_OTLP_*`), set `service.name`, `service.version`, `deployment.environment`, plus detected `host.*`, `os.type`, and `process.runtime.*` attributes, and never install global OpenTelemetry providers. Passing `meterProvider` delegates `struct.getMeter()` to it without building a private meter provider.
+2. **AI library auto-instrumentation (lazy on Node 22.15+, 24+, 26+):** on Node.js versions with `module.registerHooks()`, `struct.init()` does not eagerly import unused AI libraries. It patches already-loaded CommonJS copies from `Module._cache`, installs lazy `Module._load` and `module.registerHooks()` hooks so enabled libraries are patched when your app loads them, and registers a lazy revocable proxy on `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS` for Vercel AI SDK. In ESM apps, run `struct.init()` before static AI imports (using `node --import ./instrumentation.mjs app.mjs`, Next.js `instrumentation.ts`, or dynamic `import()`). On older supported Node versions without `module.registerHooks()` (`18.19+`, `20.6+`, `22.0`–`22.14`), it falls back to eager patching of enabled libraries:
+   - **`@anthropic-ai/sdk`** (`Messages.prototype.create` and `.stream`, plus best-effort `@anthropic-ai/bedrock-sdk` and `@anthropic-ai/vertex-sdk`) — emits `chat {model}` spans with cache-token accounting and streaming tool-use reconstruction. Defers to LangChain when a LangChain `BaseChatModel` owns the call.
+   - **`openai`** (`Responses.prototype.create`, including `AzureOpenAI`) — emits `chat {model}` spans with cache and reasoning token accounting and `function_call` linkage. **Non-streaming Responses API calls only:** `responses.create({ stream: true })`, `responses.stream()`, and `chat.completions` are not instrumented and pass through untouched.
+   - **`ai` (Vercel AI SDK 7+) with `@ai-sdk/otel`** (Node.js 22+) — registers one global `@ai-sdk/otel` integration through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`, emitting `invoke_agent`, `chat {model}`, and `execute_tool {name}` spans (folding step spans and top-level twins inside `struct.agent()`). Works even when `ai` is bundled. AI SDK 5 and 6 are not instrumented.
+   - **`@langchain/core` and `@langchain/langgraph`** — hooks `CallbackManager.configure` / `_configureSync` to trace `BaseChatModel` (`chat {model}`), `StructuredTool` (`execute_tool {name}`), `BaseRetriever` (`retrieval {name}`), and `Pregel` graphs (`invoke_agent {name}`).
+3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, `serviceName` and `environment` are set, an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
+4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
+
+### Disable AI auto-instrumentation
+
+Starting in `0.5.3`, you can turn off all or individual AI library integrations with `instrumentations` in `struct.init()` or the `STRUCT_DISABLED_INSTRUMENTATIONS` environment variable:
+
+```ts
+import { struct } from '@struct-ai/sdk';
+
+// Disable all AI auto-instrumentation (keep manual scopes and Observations):
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  instrumentations: false, // or { enabled: false }
+});
+```
+
+Alternatively, replace the `struct.init()` call above to disable only specific libraries:
+
+```ts
+import { struct } from '@struct-ai/sdk';
+
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  instrumentations: {
+    openai: false,
+    anthropic: true,
+    langchain: false,
+    vercelAi: false, // alias: `ai`
+  },
+});
+```
+
+- **Environment variable:** set `STRUCT_DISABLED_INSTRUMENTATIONS` to a comma-separated list of library names (`openai`, `anthropic`, `langchain`, `vercel-ai`, `vercelAi`, `vercel_ai`, `ai`, `ai-sdk`) or `*` to disable all AI auto-instrumentation.
+- **How they combine:** `instrumentations: false`, `instrumentations: { enabled: false }`, or `STRUCT_DISABLED_INSTRUMENTATIONS="*"` disables every AI integration. Otherwise, any library set to `false` in `instrumentations` and any library named in `STRUCT_DISABLED_INSTRUMENTATIONS` are both excluded.
+- **Per-call Vercel AI SDK opt-out:** individual Vercel AI SDK calls can still opt out with `experimental_telemetry: { isEnabled: false }` or by passing custom `experimental_telemetry.integrations` (which replaces global integrations).
+
+### What `struct.ready` is
+
+`struct.ready` is a **local hook-installation promise**, not a network wait.
+
+On Node.js `22.15+`, `24+`, and `26+` (with `module.registerHooks()`), it resolves as soon as the lazy CJS/ESM hooks and Vercel AI proxy are installed (without importing unused AI libraries). On older supported Node versions without `module.registerHooks()` (`18.19+`, `20.6+`, `22.0`–`22.14`) — or when `@ai-sdk/otel` needs an asynchronous fallback (for example under `--no-experimental-require-module`) — `struct.ready` waits for that local fallback to finish. It does **not** wait for an ingest connection, credential validation, or the first Observations configuration poll.
+
+- Await `struct.ready` before your first AI model call so hook installation or any older-engine fallback finishes first. Confirm that the expected AI spans arrive.
+- If `instrumentations: false` is set, or no fallback is needed, `struct.ready` resolves immediately.
+
+### Content capture
+
+Prompt, completion, and tool content capture is **off by default** (`ContentCaptureMode.None`) in every configuration. Opt in explicitly with `contentCapture` in `struct.init()`:
+
+```ts
+import { ContentCaptureMode, struct } from '@struct-ai/sdk';
+
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  contentCapture: ContentCaptureMode.EventOnly, // opt in; default is None
+  // or ContentCaptureMode.None, SpanOnly, SpanAndEvent
+});
+```
+
+- **`ContentCaptureMode.None` (default):** emits no prompt, completion, or tool content anywhere (metadata, model names, token counts, tool names, call IDs, and finish reasons still flow).
+- **`ContentCaptureMode.EventOnly`:** emits per-message prompts and responses on OpenTelemetry log records (`gen_ai.{user,assistant,system,tool}.message`, `gen_ai.choice`), records a user-message preview on the parent `invoke_agent` span, and records `gen_ai.tool.call.result` on `execute_tool` spans.
+- **`ContentCaptureMode.SpanOnly`:** puts content on span attributes (`gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.definitions`).
+- **`ContentCaptureMode.SpanAndEvent`:** emits both span attributes and log events.
+
+For the legacy boolean option, `captureContent: true` is equivalent to `ContentCaptureMode.EventOnly` when `contentCapture` is omitted, and `captureContent: false` (or omitting both) resolves to `ContentCaptureMode.None`. There is no environment variable toggle for content capture. Whenever content capture is explicitly enabled (any mode other than `None`), the SDK logs a one-time notice via its internal logger (`LLM content capture is enabled (contentCapture=<mode>); prompts, responses, and tool inputs/outputs will be exported.`).
+
+`contentCapture` applies only to AI library telemetry. It does not filter your app's own Pino/OpenTelemetry logs or Observations.
+
+### Struct's own requests and `dd-trace`
+
+Requests sent by `@struct-ai/sdk` itself (OTLP exports and Observations requests) are suppressed from OpenTelemetry HTTP/`undici` instrumentations and wrapped inside `dd-trace`'s internal no-op store so `dd-trace` does not trace Struct's own traffic (tested with `dd-trace` `6.25.0`; Struct never loads `dd-trace` itself). Likewise, `@struct-ai/sdk/register` skips `dd-trace`'s own agent traffic (tested with `6.25.0`–`6.27.0`).
+
+## Next.js and `withStruct`
+
+Use Next.js 15 or later with Node.js `22.15+`, `24+`, or `26+`.
+
+1. Wrap your Next.js config with `withStruct` from `@struct-ai/sdk/next`:
+
+```ts
+// next.config.ts
+import { withStruct } from '@struct-ai/sdk/next';
+
+export default withStruct({
+  // your existing Next.js configuration
+});
+```
+
+`withStruct(nextConfig, options?)` accepts either a plain config object or a sync/async config function and returns the same kind. Applying it twice is a no-op, and invalid input logs a warning and returns the config unchanged.
+
+What `withStruct` actually modifies in your Next.js build:
+
+1. **`serverExternalPackages`:** appends `@struct-ai/sdk`, `openai`, `@anthropic-ai/sdk`, and `@langchain/core` after your own entries so prototype patches and routes share the same module instance. Any of those packages already listed in `transpilePackages` or `experimental.optimizePackageImports` is skipped with a warning (Next.js forbids listing a package in both, and calls through skipped packages may lack AI telemetry). `ai` (Vercel AI SDK 7+) works while bundled because Struct registers through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`. Check Next.js's default externals and add other hooked libraries (such as `pino`, `ioredis`, or `mysql2`) to `serverExternalPackages` if needed.
+2. **Per-request Vercel flush marker (`STRUCT_NEXT_FLUSH`):** sets `env.STRUCT_NEXT_FLUSH = '1'`. Because `@struct-ai/sdk` loads externally and Next.js only inlines `env` into bundled code, pass `process.env.STRUCT_NEXT_FLUSH` to `enableRequestFlush()` in `instrumentation.ts`. On Vercel, that schedules a bounded flush (at most 2 seconds via the request context's `waitUntil`) for Struct's own components (private providers, Observations, `structLogRecordProcessor()`, `structMetricReader()`) and caps `structSpanProcessor().forceFlush()`'s wait to 2 seconds inside `@vercel/otel`'s end-of-request flush. Outside Vercel it does nothing.
+3. **Build-time Observations guard rules:** adds `@struct-ai/sdk/observations/webpack-loader` limited to the Node.js server compilation:
+   - **Webpack (Next.js 15+):** pushes an `enforce: 'pre'` rule on `isServer && nextRuntime === 'nodejs'` builds.
+   - **Turbopack (Next.js 16+):** adds loader rules with condition `{ all: ['node', { not: 'foreign' }] }` placed ahead of existing rules. On Next.js 15 with Turbopack, Observations guards are left out with a warning because Next.js 15 lacks Turbopack loader conditions — build with webpack or upgrade to Next.js 16+.
+
+Options for `withStruct(config, options)`:
+
+- `observations: false` (or `STRUCT_OBSERVATIONS=off` at build time) — skips Observations guard rules.
+- `include` / `exclude` — arrays of globs narrowing which files receive guards (matched against both the project-relative path and `<packageName>/<pathInPackage>`).
+- `preserveFileTracing` — protects Next.js / Turbopack Node File Trace (NFT) from guard wrappers. Defaults to `'function'` (`true`) in `withStruct`: skips individual functions that directly call or reference NFT-traced Node APIs (`fs`/`node:fs`/`fs/promises`, `path.join`, `path.resolve`, `process.cwd`, `__dirname`, `__filename`, `require.resolve`, `fileURLToPath`) while keeping sibling functions and routes guarded. Pass `'file'` to leave whole files using those APIs unchanged, or `false` to disable. To skip a whole file manually, put `/* struct-observations:ignore */` at the top and leave a blank line before its first function/class (or place it before an import/directive); place it immediately above a function/class with no blank line to skip only that declaration.
+
+2. Wire whole-app OpenTelemetry, per-request flush, and `struct.init()` in `instrumentation.ts`:
+
+```ts
+// instrumentation.ts
+import { registerOTel } from '@vercel/otel';
+
+export async function register() {
+  if (process.env.NEXT_RUNTIME !== 'nodejs') {
+    return registerOTel({ serviceName: 'checkout-web' });
+  }
+  const {
+    struct,
+    structLogRecordProcessor,
+    structMetricReader,
+    structSpanProcessor,
+  } = await import('@struct-ai/sdk');
+  const { enableRequestFlush } = await import('@struct-ai/sdk/next');
+  const { PgInstrumentation } = await import('@opentelemetry/instrumentation-pg');
+
+  registerOTel({
+    serviceName: 'checkout-web',
+    instrumentations: ['auto', new PgInstrumentation()],
+    spanProcessors: ['auto', structSpanProcessor()],
+    logRecordProcessors: [structLogRecordProcessor()],
+    metricReaders: [structMetricReader()],
+  });
+
+  enableRequestFlush(process.env.STRUCT_NEXT_FLUSH);
+  struct.init({
+    ingestKey: process.env.STRUCT_INGEST_KEY!,
+    serviceName: 'checkout-web',
+    environment: 'production',
+  });
+  await struct.ready;
+}
+```
+
+### Known Next.js behaviors
+
+- **`"use server"` modules and NFT file tracing:** the guard loader skips `'use client'` modules, `node_modules` (by real path, so local symlinked packages under `node_modules` are still guarded), `.next` output, test files (`__tests__`, `*.test.*`, `*.spec.*`), `.d.ts` files, and `@temporalio/workflow` modules. File-level and inline `"use server"` Server Actions are transformed cleanly: starting in `0.5.3`, their guards pass `void 0` instead of `this` so SWC compiles them without error while keeping them observable (`args['this']` is unavailable on Server Actions). By default (`preserveFileTracing: 'function'`), functions that call or reference NFT-traced Node `fs`/`path` APIs are left unguarded so `.nft.json` traces do not pull in extra files. To skip specific files or functions manually, use `withStruct(config, { exclude: ['src/actions/**'] })` or add a `/* struct-observations:ignore */` comment.
+- **Edge routes and HTTP server metrics:** Edge runtime routes emit no Struct telemetry, and Next.js apps do not emit HTTP server metrics.
+- **Bounded flush on Vercel:** `enableRequestFlush` waits at most 2 seconds after a response; telemetry not sent within that wait can be dropped if Vercel pauses the instance.
+
+## Live Observations on Node
+
+Observations add dormant guards to your first-party named functions so Struct can activate events, spans, and metrics at runtime without a code change or redeploy. To disable Observations in a process, pass `observations: false` to `struct.init()` or set `STRUCT_OBSERVATIONS=off` (also accepts `false` or `0`).
+
+When authoring SIL for Node, set `"runtime": "node"`, name `target.module` as `<packageName>/<pathInPackage>` ending in a JS/TS extension (for example `@acme/agent/src/planner.ts`), and name `target.symbol` by its JS/TS lexical path (`run`, `Planner.prototype.plan`, `Planner.plan`, `createAgent.validate`, `agent.tools.search.execute`). Node supports function-boundary hooks only (`enter`, `return`, `unwind`) and reads `args` (including `args['this']`), `result`, and `exception` (local-variable reads via `locals` are unavailable). See the [SIL reference](/observability/observations/sil-reference) for the complete Node authoring contract and worked example.
+
+### Adding Observations guards
+
+Choose the guard transform that matches how you build and run the app:
+
+| Setup | How to enable guards | Notes |
+| --- | --- | --- |
+| **Unbundled Node.js** | `node --import @struct-ai/sdk/observations server.js` (or `--require` for CJS) | Node.js `22.22.3+`, `24.13.1+`, or `26+`. Adds guards only (no OTel providers or network). Filter with `STRUCT_OBSERVATIONS_INCLUDE` / `STRUCT_OBSERVATIONS_EXCLUDE` (comma-separated globs). ESM is strict automatically; CommonJS files need `'use strict'`. If the app spawns child `node` processes from another working directory with `NODE_OPTIONS`, pass the resolved path to `@struct-ai/sdk/observations`. |
+| **Next.js** | `withStruct()` from `@struct-ai/sdk/next` | Node.js `22.15+`, `24+`, or `26+`; Next.js 15+ (webpack) or 16+ (Turbopack). The load-time hook skips `.next` output, so Next.js always uses `withStruct`. |
+| **esbuild / tsup** | `structObservations()` plugin from `@struct-ai/sdk/esbuild` | Requires `platform: 'node'` and strict output (`banner: { js: '"use strict";' }` or `.mjs` output). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **`tsc` / compiled plain JS** | `npx struct-sdk transform dist/` | Rewrites non-bundled compiled JS files in place as the final build step (idempotent; composes source maps; refuses bundled output). Supports `--include` and `--exclude`. |
+
+In every mode, guards run only on the main thread (worker threads do not capture).
+
+### Configuration polling and freshness
+
+Once `struct.init()` starts the Observations runtime (requiring an API URL and a runtime API key or legacy signed `pk-v2.` key), the main thread polls Struct's configuration endpoint over `node:http` (not `fetch`, avoiding framework `fetch` patches) on `unref`'d timers so polling never keeps Node.js alive:
+
+- **Interval and jitter:** base interval defaults to **2,000 ms** (2 seconds). Starting in `0.5.3`, configure it with `observationPollIntervalMs` in `struct.init()` or the `STRUCT_OBSERVATIONS_POLL_INTERVAL_MS` environment variable (`observationPollIntervalMs` takes precedence). Positive finite values below **500 ms** clamp up to `500` ms; invalid, non-positive, or non-finite values fall back directly to `2000` ms. The first poll runs after a random fraction of one interval, and each subsequent successful poll schedules the next with **±20% jitter** (`1.6` s–`2.4` s at the default), clamped at Node's `2,147,483,647` ms timer limit.
+- **Conditional GET (`304`):** after installing a configuration artifact, polls send `If-None-Match` (the held ETag) and `X-Struct-Base-Artifact`. After receiving a disabled policy, polls send only `If-None-Match`. When nothing changed, the server returns `304 Not Modified` with no body.
+- **Backoff and timeouts:** failed polls back off exponentially with full jitter (`random() * min(baseInterval * 2^failures, 30s)`, where `baseInterval` is the effective poll interval) and honor a longer `Retry-After` header up to **300 seconds**. Descriptor requests time out at 8 seconds; artifact downloads time out at 60 seconds.
+- **Fail-closed freshness (10 seconds):** configuration expires **10 seconds** after the last successful poll (including `304`), using monotonic and wall clocks. Long poll intervals can cause capture to pause between successful polls, including when ±20% jitter or request duration pushes the gap past 10 seconds. The synchronous result-only fast path checks monotonic time on every call and wall time every 64th call and on the 1-second tick; after a freeze that stalls the monotonic clock, up to 63 such calls can capture before stale configuration is detected. Once detected, capture turns off until a poll succeeds again.
+
+```ts
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  observationPollIntervalMs: 5000, // or set STRUCT_OBSERVATIONS_POLL_INTERVAL_MS=5000
+});
+```
+
+### What a Node Observation can target and read
+
+Node Observations hook **function boundaries only**: `enter`, `return`, and `unwind` (both point captures and paired `start`/`end` definitions, where `end.events` must be `["return", "unwind"]` in that order). Source-anchored interior hooks (`before`, `after`, `except`, `location`) are rejected by the SIL compiler on `"runtime": "node"`.
+
+#### Guarded and unguarded targets
+
+The transform guards function declarations, named/bound function expressions and arrow functions, class instance methods (`Worker.prototype.run`), class static methods (`Worker.run`), nested named functions (`createAgent.validate`), and functions or methods in object literals (`agent.tools.search.execute`), named by their lexical path. A plain function called with `new` is still guarded (`this`, `arguments`, `new.target`, `name`, `length`, and parameter defaults stay intact).
+
+These constructs are not guarded. The transform also leaves a function unguarded if its body redeclares a top-level function name with `var` or another function declaration, or if a nested `finally` can cancel a `return` inside a `finally`; both cases report `code`: `unsupported_capability` (`reason`: `incompatible`):
+
+| Construct | Behavior in `struct.observations.health` |
+| --- | --- |
+| Class `constructor` methods (`Worker.prototype.constructor`) | `code`: `unsupported_capability` (`reason`: `incompatible`) |
+| Getters and setters (`get` / `set` accessors on classes or object literals) | `code`: `unsupported_capability` (`reason`: `incompatible`) |
+| Class-field function and arrow initializers (`field = () => ...`, `static sfield = () => ...`) | `code`: `unsupported_capability` (`reason`: `incompatible`) |
+| Generators and async generators (`function*`, `async function*`, `*method()`, `async *method()`) | `code`: `unsupported_capability` (`reason`: `incompatible`) |
+| Functions in sloppy-mode CommonJS files (no `'use strict'`) | `code`: `unsupported_capability` (`reason`: `incompatible`) |
+| Two functions with the same lexical symbol in one file | `code`: `operation_ambiguous` (`reason`: `incompatible`) |
+| Private methods and fields (`#x`) and computed-key methods or properties (`[expr]()`) | Receive no lexical symbol and are never guarded (SIL symbols allow only `[A-Za-z_][A-Za-z0-9_]*` segments; any symbol absent from a loaded module reports `code`: `pending_import`, `reason`: `target_pending`) |
+
+An Observation naming an unguarded symbol never binds. The SDK reports the condition in `struct.observations.health` (`struct.observations.code` and `struct.observations.reason`, without a per-construct detail string) and repeats it every 60 seconds while it remains active. To capture a class constructor, target its caller or a method it calls instead.
+
+#### Supported reads on Node
+
+| Read | Available at | Behavior on Node |
+| --- | --- | --- |
+| `args['name']` | Any point (`enter`, `return`, `unwind`) | Named parameter value after parameter defaults run. Destructured (`{ a }`, `[a]`) and rest (`...rest`) parameters cannot be read by name and fail binding with `parameter_not_found`. |
+| `args['this']` | Any point (non-arrow functions and methods) | Receiver (`this`). Not available in arrow functions (referencing `args['this']` on an arrow function fails binding with `parameter_not_found`). |
+| `result` | `return` only | Return value. |
+| `exception.type` | `unwind` only | For thrown objects or functions, the prototype's own `constructor.name` data property (never runs getters; `blocked_read` if proxied or inaccessible). For thrown primitives, `typeof thrown` (for example `'string'`). |
+| `exception.message` | `unwind` only | `thrown.message` only when it is an own string data property (getters or non-strings yield `blocked_read`; absent or primitive throws are missing). |
+| `exception.is_cancellation` | `unwind` only | `true` only for a branded `DOMException` named `'AbortError'` or `'TimeoutError'`; `false` for other errors (including plain `Error` instances with `name = 'AbortError'`). |
+| `exception.stacktrace` | `unwind` only | Usually unavailable (`blocked_read`) because V8's native `Error.stack` is an accessor and the SDK never calls getters; returns a string only when `stack` is an own string data property. |
+
+Property steps on `args` and `result` read own data properties without calling getters or Proxy traps: inherited properties read as missing, getters and Proxies produce `blocked_read`, and bracket-key steps can also read string-keyed `Map` entries.
+
+**Async promise return caveats:**
+- **Plain native `Promise`:** when an `async` function returns a plain native `Promise` (before settlement, rather than returning a value directly from the async body), the SDK releases its arguments and receiver before settlement so it does not retain app values across the pending promise: defined `args['name']` and `args['this']` values read as `blocked_read` at exit (while `undefined` or absent values remain missing), and if that promise fulfills with an object or function (unlike a direct object return), `result` also reads as `blocked_read`. For paired captures on `async` functions that return a promise, retain any needed scalar arguments in `start.capture` and read them via `start['name']` at `end` / `on`.
+- **Promise subclasses and custom thenables:** when an `async` function returns a `Promise` subclass (such as OpenAI's `APIPromise`), a custom thenable, or a `Proxy`, the SDK cannot follow settlement without running custom code: it immediately records `return` with `result` as `blocked_read`, any eventual rejection produces no `unwind` capture, and duration spans end before settlement. Target a function that already `await`s the operation so the guard sees the settled value or thrown error.
+
+Paired `end` / `on` rules also support `duration_s`, `duration_ns`, and `start['name']` (see the [SIL reference](/observability/observations/sil-reference#reads)).
+
+#### Not available on Node
+
+- **`locals[...]`:** rejected by the SIL compiler on `"runtime": "node"` (`unsupported_on_runtime`).
+- **Any other `exception.*` field** (for example `exception.reason` or `exception.statusCode`): SIL exposes only `.type`, `.message`, `.is_cancellation`, and `.stacktrace` after `exception` and rejects other fields at compile time (`unsupported_exception_read`).
+- **Workaround:** pass the value you need into a function you can target and read it through `args['name']`.
+
+### Node Observation span parenting
+
+Verify that the deployed SDK supports the target and transformed it before you publish an Observation. See the [SIL reference](/observability/observations/sil-reference) for span definitions.
+
+When an Observation uses `parent: "current"`, the SDK reads the app's active trace context when the Observation span starts. It uses OpenTelemetry by default. An app or launcher that already owns tracing (such as `dd-trace`) can instead supply a synchronous `readObservationTraceContext` callback to `struct.init()`. Return a read-only snapshot (`{ traceId, spanId, traceFlags }`) of the exact active local span. Do not propagate context or make a sampling decision to obtain that snapshot. When `readObservationTraceContext` is set, the SDK uses only that callback's snapshot and does not fall back to OpenTelemetry if it returns `undefined` or an invalid value.
+
+Two independent Observations under the same active app span are siblings, even if one function calls or awaits the other. For example, suppose `checkout.request` is the active app span throughout this call:
+
+```ts
+async function checkout(prices: number[]) {
+  const subtotal = await computeSubtotal(prices);
+  return subtotal;
+}
+
+async function computeSubtotal(prices: number[]) {
+  return prices.reduce((sum, price) => sum + price, 0);
+}
+```
+
+If both functions have their own Observation span with `parent: "current"`, each span has `checkout.request` as its parent. The `computeSubtotal` Observation is not a child of the `checkout` Observation. If there is no valid app context and you do not supply an explicit parent, each Observation span starts its own trace. An explicit SIL parent still uses the IDs you supply.
+
+The SDK never makes a Node Observation span the active app span. Ordinary app spans, logs, and outbound trace headers continue to use the app's context. The SDK does not infer parent relationships from call or completion timing.
+
+A paired Observation event uses the app's active trace and span IDs when the event fires and also records its own enclosing Observation span ID. If there is no valid app context at that point, the event can use the enclosing Observation span's trace and span IDs instead. A standalone point event has no trace or span IDs without valid app context.
+
+### Temporary Node Observations
+
+Temporary overlays can add point or paired Observations with automatic expiration. An override tries its eligible versions before the current baseline; a false `when` condition does not trigger fallback. Removing or ending the override, or reaching its deadline, exposes the current baseline, including any edits published while the overlay was active.
+
+Ending an overlay early stops new admissions once the SDK sees the change. A pair already admitted may finish on its original definition until its original deadline. Expiry or a hard stop cuts terminal capture. The volume preview sends only counters; each counter runs at the phase of the output it replaces (a return counter counts completions, while a start counter can count a pair that has not returned yet).
+
+Node preview counts list each reporting process separately, including restarts. The SDK uses an opaque process stream ID for Observations and does not add that ID to the app's ordinary OpenTelemetry resource.
+
+### Mask Node Observation attributes
+
+Set `observationRedactAttributes` in `struct.init()` for name-based redaction of captured Observation attributes:
+
+```ts
+struct.init({
+  ingestKey: process.env.STRUCT_INGEST_KEY!,
+  serviceName: 'checkout-api',
+  environment: 'production',
+  observationRedactAttributes: ['password', '*.password', 'auth.*'],
+});
+```
+
+- **Pattern rules and limits:** the SDK takes a snapshot once at startup and does not read `STRUCT_REDACT_ATTRIBUTES`. Pass up to **32** patterns of at most **128** characters each (measured before trimming). The SDK trims leading and trailing whitespace; the remaining pattern must be nonempty printable ASCII with no spaces, brackets (`[`, `]`), or backslashes (`\`). Matching is case-insensitive against the full emitted attribute key: `*` matches zero or more characters, `?` matches one character, and `.` is literal (`*.password` does not match `password`). An absent or empty array leaves outputs unchanged.
+- **What is masked:** matching captured attributes on Observation **events**, **spans**, **span updates**, and **metrics** leave the SDK in a redacted state with no value. For metrics, matched dynamic labels are dropped from the series key and `requires` list at bind time (so distinct masked values merge into one series, and an unreadable masked field does not skip the metric sample) and emitted as redacted without a value. Application code still reads the value normally.
+- **What is not masked:** non-matching attribute aliases, count-only preview counters, and ordinary OpenTelemetry signals are not masked by this option. Do not emit sensitive values under non-matching keys (use OTel processor scrubbing above for ordinary OpenTelemetry telemetry).
+- **Fail-closed refusal:** if the pattern list is invalid, or if a pattern matches an attribute the SDK cannot mask — static event, span, or metric attributes, span links, reserved capture/event/span metadata, or a span's name field — the SDK reports `redaction_unenforceable` and refuses that offered version (refusing all outputs in that offer, including metric outputs). An eligible later offer can still bind.
+
+## Troubleshooting
+
+### Enable SDK debug logs (`STRUCT_SDK_LOG=1`)
+
+By default, `@struct-ai/sdk` only prints `[struct-sdk]` warnings. Set `STRUCT_SDK_LOG=1` in the process environment **before** Node.js starts (it is read once at module load) to print `[struct-sdk]` `info` and `debug` lines:
+
+```bash
+STRUCT_SDK_LOG=1 node server.js
+```
+
+What `STRUCT_SDK_LOG=1` logs:
+
+- Initialization summary (`service`, `endpoint`, `content_capture`, and `opentelemetry=private` or `opentelemetry=app`).
+- Why Observations did not start (for example, an unsigned ingest key, missing API URL, or unsupported Node.js version).
+- Flush and shutdown timeout messages (`Struct SDK flush stopped waiting after ...ms`, `Struct SDK shutdown timed out after ...ms`).
+- Integration patching diagnostics, repeated suppressed exceptions at already-warned sites, and `dd-trace` detection notices.
+
+### See OpenTelemetry HTTP export errors
+
+`@struct-ai/sdk` does not install a global OpenTelemetry diagnostic logger, so HTTP export responses (`401`, `413`, `502`/`503`) stay silent unless your app enables OpenTelemetry's own logger. This works independently of `STRUCT_SDK_LOG=1`:
+
+```ts
+import { diag, DiagConsoleLogger, DiagLogLevel } from '@opentelemetry/api';
+
+diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.ERROR);
+```

@@ -1,0 +1,28 @@
+{
+  "version": "0.1.0",
+  "runtime": "elixir",
+  "observations": [
+    {
+      "id": "agent.check",
+      "description": "An observation this runtime can't capture.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.planner",
+              "symbol": "Planner.plan"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "emit": {
+              "event": {
+                "name": "planner.checked"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

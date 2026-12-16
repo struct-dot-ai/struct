@@ -1,0 +1,66 @@
+---
+title: 'Asana'
+description: 'Work with Struct Agent in your Asana conversations.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyAppConnection from '/snippets/verify-app-connection.mdx';
+
+import Permissions from '/snippets/permissions/asana.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Work with Struct Agent in your Asana conversations.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Asana to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/asana.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Asana so Struct Agent can collaborate in the selected team projects and conversations. Inspect existing access and preserve the project scope the person requested.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog asana --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Relay the `waiting_for_human` URL immediately while reading JSON Lines. The person approves the intended provider account in a browser signed in to Struct as the CLI user.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect asana --no-browser --json
+```
+
+Choose the intended Asana workspace during consent, or use `--workspace`. Configure projects and automatic-investigation choices in Struct's source settings; the CLI does not select triage projects. Continue collaboration in the task conversation.
+
+## Verify and recover
+
+<VerifyAppConnection />
+
+The CLI has no Asana read command. To check end to end, ask the person to mention Struct in a comment on a test task; do not create one without their direction.
+
+## Permissions
+
+<Permissions />
+
+</div>

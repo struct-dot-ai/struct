@@ -1,0 +1,316 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "struct-sdk"
+version = "0.5.34"
+description = "Dynamic observability SDK for Python — sends OpenTelemetry traces, logs, and metrics to Struct with auto-instrumentation and live Observations."
+readme = "PYPI.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Struct", email = "support@struct.ai" }]
+keywords = ["dynamic-observability", "observability", "opentelemetry", "struct", "observations", "tracing", "logs", "metrics", "python"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Monitoring",
+]
+dependencies = [
+    "opentelemetry-api>=1.45.1",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.27.0",
+    # The app-log bridge's handler. OpenTelemetry 1.46.0 removed the SDK's own;
+    # 0.66b1 is the first release paired with API 1.45.1.
+    "opentelemetry-instrumentation-logging>=0.66b1",
+    # Preserve isinstance checks when wrapping OpenAI streams.
+    # 1.17.3 is the first release with CPython 3.14 wheels.
+    "wrapt>=1.17.3",
+    # Native capture runtime. Always installs: platforms without a native build
+    # get its pure py3-none-any wheel, which reports the capability unavailable.
+    "struct-sdk-native==0.2.4",
+]
+
+[project.urls]
+Homepage = "https://struct.ai"
+Documentation = "https://docs.struct.ai/observability/instrumentation/python"
+Issues = "https://struct.ai/help"
+
+[project.entry-points.opentelemetry_distro]
+struct = "struct_sdk._distro:distro"
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.30.0"]
+# mcp>=1.30.0,<2 pinned directly (not just in override-dependencies below) so it
+# ships in this extra's published wheel metadata — CVE-2026-52870,
+# CVE-2026-52869, CVE-2026-59950 (GHSA-hvrp-rf83-w775, GHSA-jpw9-pfvf-9f58,
+# GHSA-vj7q-gjh5-988w).
+claude-agent-sdk = ["claude-agent-sdk>=0.2.121", "mcp>=1.30.0,<2"]
+langchain = ["langchain-core>=1.3.3"]
+# Responses API (openai.resources.responses) exists from 1.66.0 onward.
+openai = ["openai>=1.66.0"]
+# pydantic-ai's own OpenTelemetry instrumentation, driven with Struct's
+# provider. 2.53.0 is the oldest release the suite runs against.
+pydantic-ai = ["pydantic-ai-slim>=2.53.0"]
+# Oldest release the test suite runs against; the tracing-processor API it
+# uses is unchanged through 0.24.
+openai-agents = ["openai-agents>=0.20.0"]
+# MCP client tool calls. 1.28.1 is also the CVE floor (see claude-agent-sdk);
+# the test suite runs on the 1.x and 2.x lines.
+mcp = ["mcp>=1.28.1"]
+# Gemini API and Vertex AI through google-genai; 1.12.1 is the oldest release
+# the suite runs against.
+google-genai = ["google-genai>=1.12.1"]
+# LiteLLM's completion()/acompletion(); 1.70.0 is the oldest release the
+# suite runs against. Recent LiteLLM releases import their MCP client (mcp 2.x)
+# whenever a completion passes ``tools``, and fail without it; LiteLLM's own
+# ``mcp`` extra installs it (releases without that extra ignore it).
+# LiteLLM releases before 1.93.0 refuse Python 3.14.
+litellm = ["litellm[mcp]>=1.70.0", "litellm[mcp]>=1.93.0; python_version >= '3.14'"]
+# LlamaIndex's instrumentation dispatcher and agent workflows; 0.13.0 is the
+# first release whose workflow agents run their own steps.
+llamaindex = ["llama-index-core>=0.13.0"]
+# Microsoft AutoGen (autogen-agentchat / autogen-ext); 0.7.0 is the first
+# release whose agents trace themselves. Not AG2, which also imports as autogen.
+autogen = ["autogen-agentchat>=0.7.0", "autogen-ext[openai]>=0.7.0"]
+# Full-app mode (the default). Each instrumentor only activates when its
+# target library is installed. Otherwise unpinned so the resolver picks the
+# release matching the host's opentelemetry-sdk. The floor is contrib 0.51b0
+# (opentelemetry-sdk 1.30): aiokafka starts at 0.49b0, pymssql at 0.51b0, and
+# releases before 0.49b0 cannot check targets the way Struct calls them.
+# structlog has its own extra: its instrumentor starts at contrib 0.65b0
+# (opentelemetry-sdk 1.44+), which would otherwise make [auto] uninstallable
+# on older SDKs.
+auto = [
+    "opentelemetry-instrumentation>=0.51b0",
+    "opentelemetry-instrumentation-aio-pika",
+    "opentelemetry-instrumentation-aiohttp-client",
+    "opentelemetry-instrumentation-aiohttp-server",
+    "opentelemetry-instrumentation-aiokafka",
+    "opentelemetry-instrumentation-asyncpg",
+    "opentelemetry-instrumentation-botocore",
+    "opentelemetry-instrumentation-celery",
+    "opentelemetry-instrumentation-confluent-kafka",
+    "opentelemetry-instrumentation-django",
+    "opentelemetry-instrumentation-fastapi",
+    "opentelemetry-instrumentation-flask",
+    "opentelemetry-instrumentation-grpc",
+    "opentelemetry-instrumentation-httpx",
+    "opentelemetry-instrumentation-kafka-python",
+    "opentelemetry-instrumentation-logging",
+    "opentelemetry-instrumentation-mysql",
+    "opentelemetry-instrumentation-pika",
+    "opentelemetry-instrumentation-psycopg",
+    "opentelemetry-instrumentation-psycopg2",
+    "opentelemetry-instrumentation-pymongo",
+    "opentelemetry-instrumentation-pymysql",
+    "opentelemetry-instrumentation-redis",
+    "opentelemetry-instrumentation-requests",
+    "opentelemetry-instrumentation-sqlalchemy",
+    "opentelemetry-instrumentation-starlette",
+    "opentelemetry-instrumentation-system-metrics",
+    "opentelemetry-instrumentation-urllib",
+    "opentelemetry-instrumentation-urllib3",
+    "opentelemetry-instrumentation-threading",
+    "opentelemetry-instrumentation-sqlite3",
+    "opentelemetry-instrumentation-mysqlclient",
+    "opentelemetry-instrumentation-pymemcache",
+    "opentelemetry-instrumentation-tornado",
+    "opentelemetry-instrumentation-falcon",
+    "opentelemetry-instrumentation-pyramid",
+    "opentelemetry-instrumentation-jinja2",
+    "opentelemetry-instrumentation-aiopg",
+    "opentelemetry-instrumentation-cassandra",
+    "opentelemetry-instrumentation-tortoiseorm",
+    "opentelemetry-instrumentation-pymssql",
+    "opentelemetry-resource-detector-containerid",
+]
+structlog = ["opentelemetry-instrumentation-structlog"]
+# Uncaught exceptions (sys, threading and asyncio hooks). Its own extra like
+# structlog: the instrumentor starts at contrib 0.64b0 (opentelemetry-sdk 1.43+).
+exceptions = ["opentelemetry-instrumentation-exceptions"]
+azure = ["azure-core-tracing-opentelemetry>=1.0.0b11"]
+# TracingInterceptor(always_create_workflow_spans=...) exists from 1.11.0 onward.
+# CPython 3.14 needs 1.19.0 or later.
+temporal = ["temporalio>=1.11.0", "temporalio>=1.19.0; python_version >= '3.14'"]
+demo = [
+    "langchain>=1.3.9",
+    "langchain-core>=1.3.3",
+    "langchain-openai>=0.2.0",
+    "langchain-anthropic>=1.4.6",
+    "langgraph>=0.2.0",
+    "python-dotenv>=1.0.0",
+]
+dev = [
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.3.0",
+    "ty==0.0.100",
+    "ruff>=0.5",
+]
+
+[dependency-groups]
+# Test dependencies every suite shares. The two groups below install the
+# GenAI libraries; they cannot share one environment, because current
+# pydantic-ai needs openai 3 while LiteLLM and llama-index-llms-openai still
+# pin openai below 3.
+test = [
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.3.0",
+    "ty==0.0.100",
+    "ruff>=0.5",
+    # Provider clients are exercised for real with HTTP mocked at the httpx
+    # transport boundary.
+    "httpx>=0.27.0",
+    # The Anthropic raw-stream suite (tests/test_anthropic_raw_stream.py) drives
+    # the REAL anthropic client over a mocked httpx transport.
+    "anthropic>=0.30.0",
+    # Full-app mode tests run real contrib instrumentors against a real
+    # FastAPI app, requests client and structlog, plus the Temporal helpers.
+    "fastapi>=0.115.0",
+    "requests>=2.32.0",
+    "structlog>=21.1",
+    "opentelemetry-instrumentation-fastapi",
+    "opentelemetry-instrumentation-logging",
+    "opentelemetry-instrumentation-requests",
+    "opentelemetry-instrumentation-starlette",
+    "opentelemetry-instrumentation-structlog",
+    "opentelemetry-instrumentation-system-metrics",
+    "opentelemetry-instrumentation-threading",
+    "opentelemetry-instrumentation-exceptions",
+    "opentelemetry-instrumentation-sqlite3",
+    # Connection-pool metrics run against real SQLAlchemy pools, sync and async.
+    "sqlalchemy[asyncio]>=2.0",
+    "aiosqlite>=0.20",
+    # Zero-code activation is tested next to the standard distro's configurator.
+    "opentelemetry-distro",
+    "temporalio>=1.11.0",
+]
+# The default environment (`uv run pytest`): openai 3 and the frameworks on it.
+dev = [
+    {include-group = "test"},
+    # The OpenAI conformance suite (tests/test_openai_conformance.py) exercises
+    # the REAL openai client with HTTP mocked at the httpx transport boundary,
+    # so both must be present in the default test environment (CI runs
+    # `uv run pytest` with no extras).
+    "openai>=1.66.0",
+    # pydantic-ai conformance suite (tests/test_pydantic_ai.py): real Agent
+    # runs, and pydantic-ai's OpenAI model over the transport-mocked client.
+    "pydantic-ai-slim[openai]>=2.53.0",
+    # OpenAI Agents SDK conformance suite (tests/test_openai_agents.py): real
+    # Runner over the transport-mocked openai client.
+    "openai-agents>=0.20.0",
+    # MCP client conformance suite (tests/test_mcp.py): a real in-process
+    # FastMCP server and ClientSession.
+    "mcp>=1.28.1",
+    # LangGraph conformance suite (tests/test_langgraph.py): real graphs,
+    # create_agent sub-agents, interrupts and checkpoints.
+    "langchain>=1.3.9",
+    "langchain-core>=1.3.3",
+    "langgraph>=1.2.0",
+    # google-genai conformance suite (tests/test_google_genai.py): the real
+    # client over a mocked HTTP transport.
+    "google-genai>=1.12.1",
+    # AutoGen conformance suite (tests/test_autogen.py): real AssistantAgent
+    # runs over a transport-mocked OpenAI client.
+    "autogen-agentchat>=0.7.0",
+    "autogen-ext[openai]>=0.7.0",
+    # Google Cloud suite (tests/test_gcp.py): real GAPIC gRPC and BigQuery
+    # REST clients against in-process fake services, next to contrib's gRPC
+    # instrumentor that gcp.instrument() defers to.
+    "google-cloud-monitoring>=2.29.1",
+    "google-cloud-bigquery>=3.30.0",
+    "opentelemetry-instrumentation-grpc",
+    "opentelemetry-propagator-b3",
+    # AWS client-operation suite (tests/test_aws_client_operations.py): real
+    # boto3 and aiobotocore clients, contrib's botocore instrumentor and the
+    # transport instrumentors beneath them (urllib3, aiohttp-client), against
+    # a local endpoint.
+    "boto3",
+    "aiobotocore",
+    "opentelemetry-instrumentation-botocore",
+    "opentelemetry-instrumentation-urllib3",
+    "opentelemetry-instrumentation-aiohttp-client",
+]
+# The openai<3 suites: `uv run --no-default-groups --group openai2 pytest
+# tests/test_litellm.py tests/test_llamaindex.py` (pnpm run test:openai2).
+openai2 = [
+    {include-group = "test"},
+    "openai>=1.66.0,<3",
+    # LiteLLM conformance suite (tests/test_litellm.py): real completion()
+    # over a transport-mocked OpenAI-compatible endpoint, with the same
+    # ``mcp`` extra the published ``litellm`` extra installs.
+    "litellm[mcp]>=1.70.0",
+    # LlamaIndex conformance suite (tests/test_llamaindex.py): real workflow
+    # agents over transport-mocked OpenAI and Anthropic LLMs.
+    "llama-index-core>=0.13.0",
+    "llama-index-llms-openai",
+    "llama-index-llms-anthropic",
+]
+
+[tool.uv.sources]
+# The pure project; working on this SDK never needs Rust.
+struct-sdk-native = { path = "../native", editable = true }
+
+[tool.uv]
+# The litellm extra needs openai<3 (current litellm releases pin it), like the
+# openai2 group, so it cannot share the dev environment's openai 3. Without this the
+# lock resolves dev + litellm to an old, vulnerable litellm that still
+# accepted openai 3 (CVE-2026-37004, CVE-2026-42208, CVE-2026-49468).
+conflicts = [
+    [{ group = "dev" }, { group = "openai2" }],
+    [{ group = "dev" }, { extra = "litellm" }],
+]
+# Lock development environments on Python 3.11+ only; CI runs every suite on
+# 3.12 and 3.14. Published metadata still allows 3.10. Pillow 13, the first release
+# with the fixes for its 2026 CVEs, needs 3.11, so a 3.10 lock entry
+# could only hold vulnerable Pillow 12.
+environments = ["python_full_version >= '3.11'"]
+override-dependencies = [
+    "cryptography>=50.0.0",
+    "langgraph>=1.2.0,<1.3.0",
+    "langgraph-checkpoint>=4.1.0,<5.0.0",
+    "langchain-text-splitters>=1.1.2",
+    "python-multipart>=0.0.30",
+    "starlette>=1.3.1",
+    # langchain-core 1.7 needs 0.14.9 (langsmith.address); an override replaces its own floor.
+    "langsmith>=0.14.9",
+    "pydantic-settings>=2.14.2",
+    # CVE-2026-52870, CVE-2026-52869, CVE-2026-59950 (GHSA-hvrp-rf83-w775, GHSA-jpw9-pfvf-9f58, GHSA-vj7q-gjh5-988w)
+    # are fixed from 1.28.1 and do not affect 2.x. The test suites resolve mcp 2.x:
+    # LiteLLM's mcp extra needs it, and the claude-agent-sdk releases it installs
+    # accept mcp below 3.
+    "mcp>=2.2.0",
+]
+
+[tool.pytest.ini_options]
+markers = [
+    "integration: real-model integration tests (requires ANTHROPIC_API_KEY / OPENAI_API_KEY; skipped in default CI)",
+]
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/struct_sdk"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/struct_sdk/**/*.py",
+    "README.md",
+    "PYPI.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.ty.environment]
+python-version = "3.10"
+
+[tool.ty.analysis]
+allowed-unresolved-imports = ["ag2.**", "agents.**", "anthropic.**", "autogen.**", "autogen_agentchat.**", "autogen_core.**", "autogen_ext.**", "azure.core.**", "claude_agent_sdk.**", "crewai.**", "ddtrace.**", "google.adk.**", "google.genai.**", "grpc.**", "langchain.**", "langchain_core.**", "langgraph.**", "litellm.**", "llama_index.**", "mcp.**", "openai.**", "opentelemetry.instrumentation.**", "opentelemetry.resource.**", "pydantic_ai.**", "requests.**", "temporalio.**", "wrapt.**"]

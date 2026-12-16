@@ -1,0 +1,437 @@
+//! The runner against a real ClickHouse. Not run by default: each test is `#[ignore]`d.
+//!
+//! ```sh
+//! STRUCT_TELEMETRY_TEST_CLICKHOUSE=http://127.0.0.1:8123 STRUCT_TELEMETRY_TEST_USER=default \
+//! STRUCT_TELEMETRY_TEST_PASSWORD=... \
+//! cargo test -p struct-telemetry --test live -- --ignored --test-threads 2
+//! ```
+//!
+//! Use a server of your own that nothing else needs: each test creates a database named
+//! `struct_live_<test>` and drops it, before and after.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use struct_telemetry::lock::{self, LockSettings};
+use struct_telemetry::{
+    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+};
+
+fn connection() -> Connection {
+    Connection {
+        endpoint: std::env::var("STRUCT_TELEMETRY_TEST_CLICKHOUSE")
+            .expect("set STRUCT_TELEMETRY_TEST_CLICKHOUSE to a ClickHouse HTTP endpoint"),
+        user: std::env::var("STRUCT_TELEMETRY_TEST_USER").unwrap_or_else(|_| "default".into()),
+        password: std::env::var("STRUCT_TELEMETRY_TEST_PASSWORD").unwrap_or_default(),
+        timeout: Duration::from_secs(300),
+    }
+}
+
+fn clickhouse() -> ClickHouse {
+    ClickHouse::new(connection()).unwrap()
+}
+
+fn runner(database: &str, lock: LockSettings) -> Runner {
+    Runner::new(Config {
+        connection: connection(),
+        database: database.to_string(),
+        lock,
+    })
+    .unwrap()
+}
+
+/// A fresh database for one test.
+async fn fresh(name: &str) -> String {
+    let database = format!("struct_live_{name}");
+    clickhouse()
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+    database
+}
+
+async fn drop_database(database: &str) {
+    clickhouse()
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[derive(Deserialize)]
+struct Count {
+    n: u64,
+}
+
+async fn count(sql: &str) -> u64 {
+    let rows: Vec<Count> = clickhouse().rows(sql, &[]).await.unwrap();
+    rows[0].n
+}
+
+async fn objects(database: &str) -> u64 {
+    count(&format!(
+        "SELECT count() AS n FROM system.tables WHERE database = '{database}' AND NOT startsWith(name, '.inner')"
+    ))
+    .await
+}
+
+async fn records(database: &str) -> u64 {
+    count(&format!(
+        "SELECT count() AS n FROM {database}.struct_migrations"
+    ))
+    .await
+}
+
+/// The migrations' objects (the baseline's 50 and the dead letters' table) and the runner's own
+/// table.
+const AT_HEAD: u64 = 52;
+
+/// Every migration's name, as a run that applies them all reports them.
+fn every_migration() -> Vec<String> {
+    struct_telemetry::migrations::all()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
+    let database = fresh("empty").await;
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(report.applied, every_migration());
+    assert_eq!(report.deduplication_set.len(), dedup::TABLES.len());
+    assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+
+    let again = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(again.applied.is_empty() && again.deduplication_set.is_empty());
+    assert_eq!(records(&database).await, every_migration().len() as u64);
+    let status = runner(&database, LockSettings::default())
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(status.pending, Ok(vec![]));
+    assert_eq!(status.lock_holder, None);
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn runners_started_together_apply_each_migration_once() {
+    let database = fresh("together").await;
+    let (a, b, c) = (
+        runner(&database, LockSettings::default()),
+        runner(&database, LockSettings::default()),
+        runner(&database, LockSettings::default()),
+    );
+    let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+    let applied: Vec<usize> = [a, b, c]
+        .into_iter()
+        .map(|report| report.unwrap().applied.len())
+        .collect();
+    assert_eq!(
+        applied.iter().sum::<usize>(),
+        every_migration().len(),
+        "each migration was applied once, by one of them: {applied:?}"
+    );
+    assert_eq!(records(&database).await, every_migration().len() as u64);
+    assert_eq!(objects(&database).await, AT_HEAD);
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_lock_left_behind_is_waited_for_named_and_unlocked_by_its_holder() {
+    let database = fresh("left_behind").await;
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(&format!("CREATE DATABASE {database}"), &[])
+        .await
+        .unwrap();
+    // As a process that died holding the lock leaves it.
+    clickhouse
+        .execute(
+            &format!(
+                "CREATE TABLE {database}.{} (created DateTime64(3, 'UTC') DEFAULT now64(3)) \
+                 ENGINE = MergeTree ORDER BY tuple() COMMENT 'a process that died'",
+                lock::TABLE
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let waiting = LockSettings {
+        wait: Duration::from_secs(2),
+        ..LockSettings::default()
+    };
+    let runner = runner(&database, waiting);
+    match runner.migrate().await {
+        Err(MigrateError::Lock(LockError::Timeout { holder, .. })) => {
+            assert_eq!(holder, "a process that died")
+        }
+        other => panic!("expected a timeout naming the holder, got {other:?}"),
+    }
+    assert_eq!(
+        runner.status().await.unwrap().lock_holder.as_deref(),
+        Some("a process that died")
+    );
+    assert!(
+        !runner.unlock("another process").await.unwrap(),
+        "only by the holder's name"
+    );
+    assert!(runner.unlock("a process that died").await.unwrap());
+    let report = runner.migrate().await.unwrap();
+    assert_eq!(report.applied, every_migration());
+    assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_held_lock_is_waited_for_and_its_holder_named() {
+    let database = fresh("held").await;
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(&format!("CREATE DATABASE {database}"), &[])
+        .await
+        .unwrap();
+    let mine = lock::acquire(&clickhouse, &database, "me", LockSettings::default())
+        .await
+        .unwrap();
+    let waiting = LockSettings {
+        wait: Duration::from_secs(2),
+        ..LockSettings::default()
+    };
+    match lock::acquire(&clickhouse, &database, "someone else", waiting).await {
+        Err(LockError::Timeout { holder, .. }) => assert_eq!(holder, "me"),
+        other => panic!("expected a timeout naming the holder, got {other:?}"),
+    }
+    match runner(&database, waiting).migrate().await {
+        Err(MigrateError::Lock(LockError::Timeout { holder, .. })) => assert_eq!(holder, "me"),
+        other => panic!("expected a timeout naming the holder, got {other:?}"),
+    }
+    mine.check(&clickhouse).await.unwrap();
+    mine.release(&clickhouse).await.unwrap();
+    assert_eq!(lock::holder(&clickhouse, &database).await.unwrap(), None);
+    let report = runner(&database, waiting).migrate().await.unwrap();
+    assert_eq!(report.applied, every_migration());
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_run_asked_to_stop_part_way_releases_the_lock_and_the_next_finishes() {
+    let database = fresh("stopped").await;
+    // Asked to stop before its eleventh statement: some objects are made, nothing is recorded.
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let stopped = || checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 10;
+    assert!(matches!(
+        runner(&database, LockSettings::default())
+            .migrate_unless(&stopped)
+            .await,
+        Err(MigrateError::Stopped)
+    ));
+    let clickhouse = clickhouse();
+    assert_eq!(
+        lock::holder(&clickhouse, &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
+    assert_eq!(records(&database).await, 0);
+    let made = objects(&database).await;
+    assert!(made > 1 && made < AT_HEAD, "{made} objects");
+
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(
+        report.applied.len(),
+        struct_telemetry::migrations::all().len()
+    );
+    assert_eq!(objects(&database).await, AT_HEAD);
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_run_asked_to_stop_while_it_waits_gives_up_without_the_lock() {
+    let database = fresh("stopped_waiting").await;
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(&format!("CREATE DATABASE {database}"), &[])
+        .await
+        .unwrap();
+    let mine = lock::acquire(&clickhouse, &database, "me", LockSettings::default())
+        .await
+        .unwrap();
+    let began = std::time::Instant::now();
+    let stopped = || began.elapsed() >= Duration::from_millis(300);
+    let waiting = LockSettings {
+        wait: Duration::from_secs(60),
+        ..LockSettings::default()
+    };
+    assert!(matches!(
+        runner(&database, waiting).migrate_unless(&stopped).await,
+        Err(MigrateError::Stopped)
+    ));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "gave up when asked, not at the end of its wait: {:?}",
+        began.elapsed()
+    );
+    // The holder's lock is untouched.
+    mine.check(&clickhouse).await.unwrap();
+    mine.release(&clickhouse).await.unwrap();
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_lock_dropped_from_under_its_holder_stops_it() {
+    let database = fresh("lost").await;
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(&format!("CREATE DATABASE {database}"), &[])
+        .await
+        .unwrap();
+    let held = lock::acquire(&clickhouse, &database, "me", LockSettings::default())
+        .await
+        .unwrap();
+    held.check(&clickhouse).await.unwrap();
+    clickhouse
+        .execute(&format!("DROP TABLE {database}.{} SYNC", lock::TABLE), &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        held.check(&clickhouse).await,
+        Err(LockError::Lost)
+    ));
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_changed_migration_or_a_newer_database_is_refused() {
+    let database = fresh("refused").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(
+            &format!(
+                "INSERT INTO {database}.struct_migrations (version, name, checksum, applied_by) \
+                 VALUES (1, 'baseline', 'another file', 'test')"
+            ),
+            &[("async_insert", "0")],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        runner(&database, LockSettings::default()).migrate().await,
+        Err(MigrateError::Plan(PlanError::Changed { version: 1, .. }))
+    ));
+    clickhouse
+        .execute(&format!("TRUNCATE TABLE {database}.struct_migrations"), &[])
+        .await
+        .unwrap();
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    clickhouse
+        .execute(
+            &format!(
+                "INSERT INTO {database}.struct_migrations (version, name, checksum, applied_by) \
+                 VALUES (999, 'from_a_newer_struct', 'x', 'test')"
+            ),
+            &[("async_insert", "0")],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        runner(&database, LockSettings::default()).migrate().await,
+        Err(MigrateError::Plan(PlanError::Ahead { version: 999, .. }))
+    ));
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_migration_that_stopped_part_way_runs_again_to_the_end() {
+    let database = fresh("partial").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    let clickhouse = clickhouse();
+    // As if the run had stopped after creating these and before recording the migration.
+    for statement in [
+        format!("TRUNCATE TABLE {database}.struct_migrations"),
+        format!("DROP VIEW {database}.span_metrics_1m_refresh SYNC"),
+        format!("DROP VIEW {database}.traces SYNC"),
+        format!("DROP TABLE {database}.rollup_overflow_mv SYNC"),
+    ] {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+    assert_eq!(objects(&database).await, AT_HEAD - 3);
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(report.applied, every_migration());
+    assert_eq!(objects(&database).await, AT_HEAD);
+    assert_eq!(records(&database).await, every_migration().len() as u64);
+    drop_database(&database).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_insert_sent_again_is_stored_once() {
+    let database = fresh("retry").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    let clickhouse = clickhouse();
+    #[derive(Deserialize)]
+    struct Now {
+        at: String,
+    }
+    // One timestamp for every attempt, so the retry is the same data.
+    let now: Vec<Now> = clickhouse
+        .rows("SELECT toString(toStartOfMinute(now())) AS at", &[])
+        .await
+        .unwrap();
+    let at = &now[0].at;
+    let insert = format!(
+        "INSERT INTO {database}.otel_traces (Timestamp, TraceId, SpanId, ServiceName, SpanName, Duration) \
+         VALUES ('{at}', 'trace', 'span-1', 'checkout', 'GET /', 10), \
+         ('{at}', 'trace', 'span-2', 'checkout', 'GET /', 20)"
+    );
+    // As the collector inserts (asynchronously, waiting for the flush), then the same batch again
+    // after an answer that never arrived.
+    let collector = [
+        ("async_insert", "1"),
+        ("wait_for_async_insert", "1"),
+        ("async_insert_deduplicate", "1"),
+    ];
+    clickhouse.execute(&insert, &collector).await.unwrap();
+    clickhouse.execute(&insert, &collector).await.unwrap();
+    clickhouse
+        .execute(&insert, &[("async_insert", "0")])
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&format!("SELECT count() AS n FROM {database}.otel_traces")).await,
+        2
+    );
+    drop_database(&database).await;
+}

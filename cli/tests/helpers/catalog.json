@@ -1,0 +1,3142 @@
+{
+  "providers": [
+    {
+      "provider": "notion",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": true,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect notion"
+    },
+    {
+      "provider": "github",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect github"
+    },
+    {
+      "provider": "slack",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect slack"
+    },
+    {
+      "provider": "sentry",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": true,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect sentry"
+    },
+    {
+      "provider": "pagerduty",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect pagerduty"
+    },
+    {
+      "provider": "linear",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect linear"
+    },
+    {
+      "provider": "jira",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect jira"
+    },
+    {
+      "provider": "asana",
+      "fields": [],
+      "testSupported": false,
+      "savedTestSupported": false,
+      "connectSupported": false,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect asana"
+    },
+    {
+      "provider": "grafana",
+      "fields": [
+        {
+          "key": "grafana_url",
+          "label": "Grafana URL",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "GRAFANA_URL",
+          "flag": "--url",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "service_account_token",
+          "label": "Service account token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "GRAFANA_TOKEN",
+          "flag": "--service-account-token",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "org_id",
+          "label": "Organization ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "GRAFANA_ORG_ID",
+          "flag": "--org-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "GRAFANA_TOKEN=\u2026 struct connect grafana --url <grafana-url>"
+    },
+    {
+      "provider": "gcloud",
+      "fields": [
+        {
+          "key": "project_id",
+          "label": "Google Cloud project ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "GOOGLE_CLOUD_PROJECT",
+          "flag": "--project",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "service_account_key",
+          "label": "Service account key JSON",
+          "type": "textarea",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "GCP_SERVICE_ACCOUNT_KEY",
+          "flag": "--service-account-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": "--key-file",
+          "fileEnvVar": "GOOGLE_APPLICATION_CREDENTIALS"
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": true,
+      "setupFields": [
+        {
+          "key": "project_id",
+          "label": "Google Cloud project ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "placeholder": "my-project-id",
+          "hint": null,
+          "envVar": "GOOGLE_CLOUD_PROJECT",
+          "flag": "--project",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "rotateSupported": true,
+      "rotateFields": [
+        "service_account_key"
+      ],
+      "cliCommand": "struct connect gcloud --project <project-id> --key-file <key-file>"
+    },
+    {
+      "provider": "aws",
+      "fields": [
+        {
+          "key": "role_arn",
+          "label": "IAM role ARN",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AWS_ROLE_ARN",
+          "flag": "--role-arn",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "region",
+          "label": "AWS region",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "us-east-1",
+          "options": [
+            {
+              "value": "us-east-1",
+              "label": "N. Virginia (us-east-1)"
+            },
+            {
+              "value": "us-east-2",
+              "label": "Ohio (us-east-2)"
+            },
+            {
+              "value": "us-west-1",
+              "label": "N. California (us-west-1)"
+            },
+            {
+              "value": "us-west-2",
+              "label": "Oregon (us-west-2)"
+            },
+            {
+              "value": "ap-south-1",
+              "label": "Mumbai (ap-south-1)"
+            },
+            {
+              "value": "ap-northeast-3",
+              "label": "Osaka (ap-northeast-3)"
+            },
+            {
+              "value": "ap-northeast-2",
+              "label": "Seoul (ap-northeast-2)"
+            },
+            {
+              "value": "ap-southeast-1",
+              "label": "Singapore (ap-southeast-1)"
+            },
+            {
+              "value": "ap-southeast-2",
+              "label": "Sydney (ap-southeast-2)"
+            },
+            {
+              "value": "ap-northeast-1",
+              "label": "Tokyo (ap-northeast-1)"
+            },
+            {
+              "value": "ca-central-1",
+              "label": "Canada Central (ca-central-1)"
+            },
+            {
+              "value": "eu-central-1",
+              "label": "Frankfurt (eu-central-1)"
+            },
+            {
+              "value": "eu-west-1",
+              "label": "Ireland (eu-west-1)"
+            },
+            {
+              "value": "eu-west-2",
+              "label": "London (eu-west-2)"
+            },
+            {
+              "value": "sa-east-1",
+              "label": "S\u00e3o Paulo (sa-east-1)"
+            }
+          ],
+          "envVar": "AWS_REGION",
+          "flag": "--region",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "external_id",
+          "label": "External ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "STRUCT_AWS_EXTERNAL_ID",
+          "flag": "--external-id",
+          "showIf": {},
+          "generated": true,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": true,
+      "setupFields": [
+        {
+          "key": "region",
+          "label": "AWS region",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "us-east-1",
+          "options": [
+            {
+              "value": "us-east-1",
+              "label": "N. Virginia (us-east-1)"
+            },
+            {
+              "value": "us-east-2",
+              "label": "Ohio (us-east-2)"
+            },
+            {
+              "value": "us-west-1",
+              "label": "N. California (us-west-1)"
+            },
+            {
+              "value": "us-west-2",
+              "label": "Oregon (us-west-2)"
+            },
+            {
+              "value": "ap-south-1",
+              "label": "Mumbai (ap-south-1)"
+            },
+            {
+              "value": "ap-northeast-3",
+              "label": "Osaka (ap-northeast-3)"
+            },
+            {
+              "value": "ap-northeast-2",
+              "label": "Seoul (ap-northeast-2)"
+            },
+            {
+              "value": "ap-southeast-1",
+              "label": "Singapore (ap-southeast-1)"
+            },
+            {
+              "value": "ap-southeast-2",
+              "label": "Sydney (ap-southeast-2)"
+            },
+            {
+              "value": "ap-northeast-1",
+              "label": "Tokyo (ap-northeast-1)"
+            },
+            {
+              "value": "ca-central-1",
+              "label": "Canada Central (ca-central-1)"
+            },
+            {
+              "value": "eu-central-1",
+              "label": "Frankfurt (eu-central-1)"
+            },
+            {
+              "value": "eu-west-1",
+              "label": "Ireland (eu-west-1)"
+            },
+            {
+              "value": "eu-west-2",
+              "label": "London (eu-west-2)"
+            },
+            {
+              "value": "sa-east-1",
+              "label": "S\u00e3o Paulo (sa-east-1)"
+            }
+          ],
+          "placeholder": null,
+          "hint": null,
+          "envVar": "AWS_REGION",
+          "flag": "--region",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "struct connect aws --role-arn <role-arn> --region us-east-1 --external-id <external-id>"
+    },
+    {
+      "provider": "azure",
+      "fields": [
+        {
+          "key": "azure_tenant_id",
+          "label": "Azure tenant ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AZURE_TENANT_ID",
+          "flag": "--tenant-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "client_id",
+          "label": "Application (client) ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AZURE_CLIENT_ID",
+          "flag": "--client-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "client_secret",
+          "label": "Client secret",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "AZURE_CLIENT_SECRET",
+          "flag": "--client-secret",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "subscription_id",
+          "label": "Subscription ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AZURE_SUBSCRIPTION_ID",
+          "flag": "--subscription-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "region",
+          "label": "Region",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "eastus",
+          "options": [
+            {
+              "value": "eastus",
+              "label": "East US (eastus)"
+            },
+            {
+              "value": "eastus2",
+              "label": "East US 2 (eastus2)"
+            },
+            {
+              "value": "centralus",
+              "label": "Central US (centralus)"
+            },
+            {
+              "value": "northcentralus",
+              "label": "North Central US (northcentralus)"
+            },
+            {
+              "value": "southcentralus",
+              "label": "South Central US (southcentralus)"
+            },
+            {
+              "value": "westcentralus",
+              "label": "West Central US (westcentralus)"
+            },
+            {
+              "value": "westus",
+              "label": "West US (westus)"
+            },
+            {
+              "value": "westus2",
+              "label": "West US 2 (westus2)"
+            },
+            {
+              "value": "westus3",
+              "label": "West US 3 (westus3)"
+            },
+            {
+              "value": "canadacentral",
+              "label": "Canada Central (canadacentral)"
+            },
+            {
+              "value": "canadaeast",
+              "label": "Canada East (canadaeast)"
+            },
+            {
+              "value": "mexicocentral",
+              "label": "Mexico Central (mexicocentral)"
+            },
+            {
+              "value": "brazilsouth",
+              "label": "Brazil South (brazilsouth)"
+            },
+            {
+              "value": "brazilsoutheast",
+              "label": "Brazil Southeast (brazilsoutheast)"
+            },
+            {
+              "value": "chilecentral",
+              "label": "Chile Central (chilecentral)"
+            },
+            {
+              "value": "northeurope",
+              "label": "North Europe (northeurope)"
+            },
+            {
+              "value": "westeurope",
+              "label": "West Europe (westeurope)"
+            },
+            {
+              "value": "uksouth",
+              "label": "UK South (uksouth)"
+            },
+            {
+              "value": "ukwest",
+              "label": "UK West (ukwest)"
+            },
+            {
+              "value": "francecentral",
+              "label": "France Central (francecentral)"
+            },
+            {
+              "value": "francesouth",
+              "label": "France South (francesouth)"
+            },
+            {
+              "value": "germanywestcentral",
+              "label": "Germany West Central (germanywestcentral)"
+            },
+            {
+              "value": "germanynorth",
+              "label": "Germany North (germanynorth)"
+            },
+            {
+              "value": "switzerlandnorth",
+              "label": "Switzerland North (switzerlandnorth)"
+            },
+            {
+              "value": "switzerlandwest",
+              "label": "Switzerland West (switzerlandwest)"
+            },
+            {
+              "value": "norwayeast",
+              "label": "Norway East (norwayeast)"
+            },
+            {
+              "value": "norwaywest",
+              "label": "Norway West (norwaywest)"
+            },
+            {
+              "value": "swedencentral",
+              "label": "Sweden Central (swedencentral)"
+            },
+            {
+              "value": "swedensouth",
+              "label": "Sweden South (swedensouth)"
+            },
+            {
+              "value": "polandcentral",
+              "label": "Poland Central (polandcentral)"
+            },
+            {
+              "value": "italynorth",
+              "label": "Italy North (italynorth)"
+            },
+            {
+              "value": "spaincentral",
+              "label": "Spain Central (spaincentral)"
+            },
+            {
+              "value": "austriaeast",
+              "label": "Austria East (austriaeast)"
+            },
+            {
+              "value": "belgiumcentral",
+              "label": "Belgium Central (belgiumcentral)"
+            },
+            {
+              "value": "denmarkeast",
+              "label": "Denmark East (denmarkeast)"
+            },
+            {
+              "value": "uaenorth",
+              "label": "UAE North (uaenorth)"
+            },
+            {
+              "value": "uaecentral",
+              "label": "UAE Central (uaecentral)"
+            },
+            {
+              "value": "qatarcentral",
+              "label": "Qatar Central (qatarcentral)"
+            },
+            {
+              "value": "israelcentral",
+              "label": "Israel Central (israelcentral)"
+            },
+            {
+              "value": "southafricanorth",
+              "label": "South Africa North (southafricanorth)"
+            },
+            {
+              "value": "southafricawest",
+              "label": "South Africa West (southafricawest)"
+            },
+            {
+              "value": "centralindia",
+              "label": "Central India (centralindia)"
+            },
+            {
+              "value": "southindia",
+              "label": "South India (southindia)"
+            },
+            {
+              "value": "westindia",
+              "label": "West India (westindia)"
+            },
+            {
+              "value": "jioindiawest",
+              "label": "Jio India West (jioindiawest)"
+            },
+            {
+              "value": "jioindiacentral",
+              "label": "Jio India Central (jioindiacentral)"
+            },
+            {
+              "value": "eastasia",
+              "label": "East Asia (eastasia)"
+            },
+            {
+              "value": "southeastasia",
+              "label": "Southeast Asia (southeastasia)"
+            },
+            {
+              "value": "japaneast",
+              "label": "Japan East (japaneast)"
+            },
+            {
+              "value": "japanwest",
+              "label": "Japan West (japanwest)"
+            },
+            {
+              "value": "koreacentral",
+              "label": "Korea Central (koreacentral)"
+            },
+            {
+              "value": "koreasouth",
+              "label": "Korea South (koreasouth)"
+            },
+            {
+              "value": "australiaeast",
+              "label": "Australia East (australiaeast)"
+            },
+            {
+              "value": "australiasoutheast",
+              "label": "Australia Southeast (australiasoutheast)"
+            },
+            {
+              "value": "australiacentral",
+              "label": "Australia Central (australiacentral)"
+            },
+            {
+              "value": "australiacentral2",
+              "label": "Australia Central 2 (australiacentral2)"
+            },
+            {
+              "value": "newzealandnorth",
+              "label": "New Zealand North (newzealandnorth)"
+            },
+            {
+              "value": "malaysiawest",
+              "label": "Malaysia West (malaysiawest)"
+            },
+            {
+              "value": "indonesiacentral",
+              "label": "Indonesia Central (indonesiacentral)"
+            }
+          ],
+          "envVar": "AZURE_REGION",
+          "flag": "--region",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "workspace_id",
+          "label": "Log Analytics workspace ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AZURE_LOG_ANALYTICS_WORKSPACE_ID",
+          "flag": "--workspace-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": true,
+      "setupFields": [
+        {
+          "key": "client_id",
+          "label": "Application (client) ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "placeholder": "00000000-0000-0000-0000-000000000000",
+          "hint": "App registrations \u2192 your app \u2192 Overview \u2192 Application (client) ID.",
+          "envVar": "AZURE_CLIENT_ID",
+          "flag": "--client-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "subscription_id",
+          "label": "Subscription ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "placeholder": "00000000-0000-0000-0000-000000000000",
+          "hint": "Subscriptions \u2192 your subscription \u2192 Overview \u2192 Subscription ID.",
+          "envVar": "AZURE_SUBSCRIPTION_ID",
+          "flag": "--subscription-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "region",
+          "label": "Region",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "eastus",
+          "options": [
+            {
+              "value": "eastus",
+              "label": "East US (eastus)"
+            },
+            {
+              "value": "eastus2",
+              "label": "East US 2 (eastus2)"
+            },
+            {
+              "value": "centralus",
+              "label": "Central US (centralus)"
+            },
+            {
+              "value": "northcentralus",
+              "label": "North Central US (northcentralus)"
+            },
+            {
+              "value": "southcentralus",
+              "label": "South Central US (southcentralus)"
+            },
+            {
+              "value": "westcentralus",
+              "label": "West Central US (westcentralus)"
+            },
+            {
+              "value": "westus",
+              "label": "West US (westus)"
+            },
+            {
+              "value": "westus2",
+              "label": "West US 2 (westus2)"
+            },
+            {
+              "value": "westus3",
+              "label": "West US 3 (westus3)"
+            },
+            {
+              "value": "canadacentral",
+              "label": "Canada Central (canadacentral)"
+            },
+            {
+              "value": "canadaeast",
+              "label": "Canada East (canadaeast)"
+            },
+            {
+              "value": "mexicocentral",
+              "label": "Mexico Central (mexicocentral)"
+            },
+            {
+              "value": "brazilsouth",
+              "label": "Brazil South (brazilsouth)"
+            },
+            {
+              "value": "brazilsoutheast",
+              "label": "Brazil Southeast (brazilsoutheast)"
+            },
+            {
+              "value": "chilecentral",
+              "label": "Chile Central (chilecentral)"
+            },
+            {
+              "value": "northeurope",
+              "label": "North Europe (northeurope)"
+            },
+            {
+              "value": "westeurope",
+              "label": "West Europe (westeurope)"
+            },
+            {
+              "value": "uksouth",
+              "label": "UK South (uksouth)"
+            },
+            {
+              "value": "ukwest",
+              "label": "UK West (ukwest)"
+            },
+            {
+              "value": "francecentral",
+              "label": "France Central (francecentral)"
+            },
+            {
+              "value": "francesouth",
+              "label": "France South (francesouth)"
+            },
+            {
+              "value": "germanywestcentral",
+              "label": "Germany West Central (germanywestcentral)"
+            },
+            {
+              "value": "germanynorth",
+              "label": "Germany North (germanynorth)"
+            },
+            {
+              "value": "switzerlandnorth",
+              "label": "Switzerland North (switzerlandnorth)"
+            },
+            {
+              "value": "switzerlandwest",
+              "label": "Switzerland West (switzerlandwest)"
+            },
+            {
+              "value": "norwayeast",
+              "label": "Norway East (norwayeast)"
+            },
+            {
+              "value": "norwaywest",
+              "label": "Norway West (norwaywest)"
+            },
+            {
+              "value": "swedencentral",
+              "label": "Sweden Central (swedencentral)"
+            },
+            {
+              "value": "swedensouth",
+              "label": "Sweden South (swedensouth)"
+            },
+            {
+              "value": "polandcentral",
+              "label": "Poland Central (polandcentral)"
+            },
+            {
+              "value": "italynorth",
+              "label": "Italy North (italynorth)"
+            },
+            {
+              "value": "spaincentral",
+              "label": "Spain Central (spaincentral)"
+            },
+            {
+              "value": "austriaeast",
+              "label": "Austria East (austriaeast)"
+            },
+            {
+              "value": "belgiumcentral",
+              "label": "Belgium Central (belgiumcentral)"
+            },
+            {
+              "value": "denmarkeast",
+              "label": "Denmark East (denmarkeast)"
+            },
+            {
+              "value": "uaenorth",
+              "label": "UAE North (uaenorth)"
+            },
+            {
+              "value": "uaecentral",
+              "label": "UAE Central (uaecentral)"
+            },
+            {
+              "value": "qatarcentral",
+              "label": "Qatar Central (qatarcentral)"
+            },
+            {
+              "value": "israelcentral",
+              "label": "Israel Central (israelcentral)"
+            },
+            {
+              "value": "southafricanorth",
+              "label": "South Africa North (southafricanorth)"
+            },
+            {
+              "value": "southafricawest",
+              "label": "South Africa West (southafricawest)"
+            },
+            {
+              "value": "centralindia",
+              "label": "Central India (centralindia)"
+            },
+            {
+              "value": "southindia",
+              "label": "South India (southindia)"
+            },
+            {
+              "value": "westindia",
+              "label": "West India (westindia)"
+            },
+            {
+              "value": "jioindiawest",
+              "label": "Jio India West (jioindiawest)"
+            },
+            {
+              "value": "jioindiacentral",
+              "label": "Jio India Central (jioindiacentral)"
+            },
+            {
+              "value": "eastasia",
+              "label": "East Asia (eastasia)"
+            },
+            {
+              "value": "southeastasia",
+              "label": "Southeast Asia (southeastasia)"
+            },
+            {
+              "value": "japaneast",
+              "label": "Japan East (japaneast)"
+            },
+            {
+              "value": "japanwest",
+              "label": "Japan West (japanwest)"
+            },
+            {
+              "value": "koreacentral",
+              "label": "Korea Central (koreacentral)"
+            },
+            {
+              "value": "koreasouth",
+              "label": "Korea South (koreasouth)"
+            },
+            {
+              "value": "australiaeast",
+              "label": "Australia East (australiaeast)"
+            },
+            {
+              "value": "australiasoutheast",
+              "label": "Australia Southeast (australiasoutheast)"
+            },
+            {
+              "value": "australiacentral",
+              "label": "Australia Central (australiacentral)"
+            },
+            {
+              "value": "australiacentral2",
+              "label": "Australia Central 2 (australiacentral2)"
+            },
+            {
+              "value": "newzealandnorth",
+              "label": "New Zealand North (newzealandnorth)"
+            },
+            {
+              "value": "malaysiawest",
+              "label": "Malaysia West (malaysiawest)"
+            },
+            {
+              "value": "indonesiacentral",
+              "label": "Indonesia Central (indonesiacentral)"
+            }
+          ],
+          "placeholder": null,
+          "hint": "Where the resources live; Struct reads Azure Monitor metrics from this region.",
+          "envVar": "AZURE_REGION",
+          "flag": "--region",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "resource_group",
+          "label": "Resource group for Struct's alert rules",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "placeholder": "rg-alerts",
+          "hint": "Only for Auto Monitors: where Struct creates its alert rules (Monitoring Contributor).",
+          "envVar": "AZURE_RESOURCE_GROUP",
+          "flag": "--resource-group",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "rotateSupported": true,
+      "rotateFields": [
+        "client_secret",
+        "workspace_id",
+        "region"
+      ],
+      "cliCommand": "AZURE_CLIENT_SECRET=\u2026 struct connect azure --tenant-id <azure-tenant-id> --client-id <client-id> --subscription-id <subscription-id> --region eastus --workspace-id <workspace-id>"
+    },
+    {
+      "provider": "datadog",
+      "fields": [
+        {
+          "key": "site",
+          "label": "Datadog site",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "us1",
+          "options": [
+            {
+              "value": "us1",
+              "label": "US1 (datadoghq.com)"
+            },
+            {
+              "value": "us3",
+              "label": "US3 (us3.datadoghq.com)"
+            },
+            {
+              "value": "us5",
+              "label": "US5 (us5.datadoghq.com)"
+            },
+            {
+              "value": "eu1",
+              "label": "EU (datadoghq.eu)"
+            },
+            {
+              "value": "ap1",
+              "label": "AP1 (ap1.datadoghq.com)"
+            }
+          ],
+          "envVar": "DATADOG_SITE",
+          "flag": "--site",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "api_key",
+          "label": "API key",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "DATADOG_API_KEY",
+          "flag": "--api-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "application_key",
+          "label": "Application key",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "DATADOG_APP_KEY",
+          "flag": "--application-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "DATADOG_API_KEY=\u2026 DATADOG_APP_KEY=\u2026 struct connect datadog --site us1"
+    },
+    {
+      "provider": "sumologic",
+      "fields": [
+        {
+          "key": "deployment",
+          "label": "SumoLogic deployment",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "us1",
+          "options": [
+            {
+              "value": "us1",
+              "label": "US1 (api.sumologic.com)"
+            },
+            {
+              "value": "us2",
+              "label": "US2 (api.us2.sumologic.com)"
+            },
+            {
+              "value": "eu",
+              "label": "EU (api.eu.sumologic.com)"
+            },
+            {
+              "value": "au",
+              "label": "AU (api.au.sumologic.com)"
+            },
+            {
+              "value": "jp",
+              "label": "JP (api.jp.sumologic.com)"
+            },
+            {
+              "value": "ca",
+              "label": "CA (api.ca.sumologic.com)"
+            },
+            {
+              "value": "de",
+              "label": "DE (api.de.sumologic.com)"
+            },
+            {
+              "value": "in",
+              "label": "IN (api.in.sumologic.com)"
+            },
+            {
+              "value": "fed",
+              "label": "FedRAMP (api.fed.sumologic.com)"
+            }
+          ],
+          "envVar": "SUMOLOGIC_DEPLOYMENT",
+          "flag": "--deployment",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "access_id",
+          "label": "Access ID",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "SUMOLOGIC_ACCESS_ID",
+          "flag": "--access-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "access_key",
+          "label": "Access key",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "SUMOLOGIC_ACCESS_KEY",
+          "flag": "--access-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "SUMOLOGIC_ACCESS_ID=\u2026 SUMOLOGIC_ACCESS_KEY=\u2026 struct connect sumologic --deployment us1"
+    },
+    {
+      "provider": "loki",
+      "fields": [
+        {
+          "key": "deployment_type",
+          "label": "Deployment type",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "grafana_cloud",
+          "options": [
+            {
+              "value": "grafana_cloud",
+              "label": "Grafana Cloud"
+            },
+            {
+              "value": "self_hosted_basic",
+              "label": "Self-hosted (Basic Auth)"
+            },
+            {
+              "value": "self_hosted_bearer",
+              "label": "Self-hosted (Bearer Token)"
+            }
+          ],
+          "envVar": "LOKI_DEPLOYMENT_TYPE",
+          "flag": "--deployment",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "loki_url",
+          "label": "Loki URL",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_URL",
+          "flag": "--url",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "instance_id",
+          "label": "Instance ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_INSTANCE_ID",
+          "flag": "--instance-id",
+          "showIf": {
+            "deployment_type": [
+              "grafana_cloud"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "access_token",
+          "label": "Access policy token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_TOKEN",
+          "flag": "--access-token",
+          "showIf": {
+            "deployment_type": [
+              "grafana_cloud"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "username",
+          "label": "Username",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_USERNAME",
+          "flag": "--username",
+          "showIf": {
+            "deployment_type": [
+              "self_hosted_basic"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "password",
+          "label": "Password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_PASSWORD",
+          "flag": "--password",
+          "showIf": {
+            "deployment_type": [
+              "self_hosted_basic"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "bearer_token",
+          "label": "Bearer token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_TOKEN",
+          "flag": "--bearer-token",
+          "showIf": {
+            "deployment_type": [
+              "self_hosted_bearer"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "org_id",
+          "label": "Organization ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "LOKI_ORG_ID",
+          "flag": "--org-id",
+          "showIf": {
+            "deployment_type": [
+              "self_hosted_basic",
+              "self_hosted_bearer"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "LOKI_TOKEN=\u2026 struct connect loki --deployment grafana_cloud --url <loki-url> --instance-id <instance-id>"
+    },
+    {
+      "provider": "prometheus",
+      "fields": [
+        {
+          "key": "auth_method",
+          "label": "Authentication method",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "basic_auth",
+          "options": [
+            {
+              "value": "basic_auth",
+              "label": "Basic Auth (Username + Password)"
+            },
+            {
+              "value": "custom_header",
+              "label": "Custom Header"
+            }
+          ],
+          "envVar": "PROMETHEUS_AUTH_METHOD",
+          "flag": "--auth",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "prometheus_url",
+          "label": "Prometheus URL",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PROMETHEUS_URL",
+          "flag": "--url",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "username",
+          "label": "Username",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PROMETHEUS_USERNAME",
+          "flag": "--username",
+          "showIf": {
+            "auth_method": [
+              "basic_auth"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "password",
+          "label": "Password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "PROMETHEUS_PASSWORD",
+          "flag": "--password",
+          "showIf": {
+            "auth_method": [
+              "basic_auth"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "auth_header_name",
+          "label": "Header name",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": "Authorization",
+          "options": [],
+          "envVar": "PROMETHEUS_HEADER_NAME",
+          "flag": "--header-name",
+          "showIf": {
+            "auth_method": [
+              "custom_header"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "auth_header_value",
+          "label": "Header value",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "PROMETHEUS_HEADER_VALUE",
+          "flag": "--auth-header-value",
+          "showIf": {
+            "auth_method": [
+              "custom_header"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "PROMETHEUS_PASSWORD=\u2026 struct connect prometheus --auth basic_auth --url <prometheus-url> --username <username>"
+    },
+    {
+      "provider": "render",
+      "fields": [
+        {
+          "key": "api_key",
+          "label": "API key",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "RENDER_API_KEY",
+          "flag": "--api-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "RENDER_API_KEY=\u2026 struct connect render"
+    },
+    {
+      "provider": "axiom",
+      "fields": [
+        {
+          "key": "api_token",
+          "label": "API token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "AXIOM_TOKEN",
+          "flag": "--api-token",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "org_id",
+          "label": "Organization ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "AXIOM_ORG_ID",
+          "flag": "--org-id",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "AXIOM_TOKEN=\u2026 struct connect axiom"
+    },
+    {
+      "provider": "betterstack",
+      "fields": [
+        {
+          "key": "api_token",
+          "label": "Telemetry API token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "BETTERSTACK_TOKEN",
+          "flag": "--api-token",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "sql_endpoint",
+          "label": "SQL host",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "BETTERSTACK_SQL_HOST",
+          "flag": "--sql-host",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "sql_username",
+          "label": "SQL query username",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "BETTERSTACK_SQL_USER",
+          "flag": "--sql-user",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "sql_password",
+          "label": "SQL query password",
+          "type": "secret",
+          "required": false,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "BETTERSTACK_SQL_PASSWORD",
+          "flag": "--sql-password",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "BETTERSTACK_TOKEN=\u2026 struct connect betterstack"
+    },
+    {
+      "provider": "kubernetes",
+      "fields": [
+        {
+          "key": "deployment_type",
+          "label": "Authentication method",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "service_account",
+          "options": [
+            {
+              "value": "service_account",
+              "label": "ServiceAccount Token (recommended)"
+            },
+            {
+              "value": "kubeconfig",
+              "label": "kubeconfig YAML"
+            }
+          ],
+          "envVar": "KUBERNETES_AUTH_METHOD",
+          "flag": "--deployment-type",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "api_server_url",
+          "label": "API server URL",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "KUBERNETES_API_SERVER_URL",
+          "flag": "--api-server",
+          "showIf": {
+            "deployment_type": [
+              "service_account"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "bearer_token",
+          "label": "ServiceAccount bearer token",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "K8S_TOKEN",
+          "flag": "--bearer-token",
+          "showIf": {
+            "deployment_type": [
+              "service_account"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ca_cert_pem",
+          "label": "Cluster CA certificate (PEM)",
+          "type": "textarea",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "KUBERNETES_CA_CERT",
+          "flag": "--ca-cert",
+          "showIf": {
+            "deployment_type": [
+              "service_account"
+            ]
+          },
+          "generated": false,
+          "fileFlag": "--ca-cert-file",
+          "fileEnvVar": null
+        },
+        {
+          "key": "kubeconfig_yaml",
+          "label": "kubeconfig YAML",
+          "type": "textarea",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "KUBECONFIG_YAML",
+          "flag": "--kubeconfig-yaml",
+          "showIf": {
+            "deployment_type": [
+              "kubeconfig"
+            ]
+          },
+          "generated": false,
+          "fileFlag": "--kubeconfig",
+          "fileEnvVar": null
+        },
+        {
+          "key": "kubeconfig_context",
+          "label": "kubeconfig context",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "KUBERNETES_CONTEXT",
+          "flag": "--context",
+          "showIf": {
+            "deployment_type": [
+              "kubeconfig"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "default_namespace",
+          "label": "Default namespace",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": "default",
+          "options": [],
+          "envVar": "KUBERNETES_NAMESPACE",
+          "flag": "--namespace",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": true,
+      "setupFields": [
+        {
+          "key": "default_namespace",
+          "label": "Default namespace",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": "default",
+          "options": [],
+          "placeholder": null,
+          "hint": null,
+          "envVar": "KUBERNETES_NAMESPACE",
+          "flag": "--namespace",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "rotateSupported": true,
+      "rotateFields": [
+        "bearer_token",
+        "ca_cert_pem",
+        "kubeconfig_yaml",
+        "kubeconfig_context"
+      ],
+      "cliCommand": "K8S_TOKEN=\u2026 struct connect kubernetes --deployment-type service_account --api-server <api-server-url>"
+    },
+    {
+      "provider": "mezmo",
+      "fields": [
+        {
+          "key": "region",
+          "label": "Mezmo region",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "us",
+          "options": [
+            {
+              "value": "us",
+              "label": "US (api.mezmo.com)"
+            },
+            {
+              "value": "eu",
+              "label": "EU (api.eu.mezmo.com)"
+            }
+          ],
+          "envVar": "MEZMO_REGION",
+          "flag": "--region",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "service_key",
+          "label": "Service key",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "MEZMO_SERVICE_KEY",
+          "flag": "--service-key",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": false,
+      "rotateFields": [],
+      "cliCommand": "MEZMO_SERVICE_KEY=\u2026 struct connect mezmo --region us"
+    },
+    {
+      "provider": "postgres",
+      "fields": [
+        {
+          "key": "connection_method",
+          "label": "Connect with",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "fields",
+          "options": [
+            {
+              "value": "fields",
+              "label": "Host and user"
+            },
+            {
+              "value": "connection_string",
+              "label": "Connection string"
+            }
+          ],
+          "envVar": "POSTGRES_CONNECTION_METHOD",
+          "flag": "--connection-method",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "host",
+          "label": "Host",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "POSTGRES_HOST",
+          "flag": "--host",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "port",
+          "label": "Port",
+          "type": "integer",
+          "required": false,
+          "secret": false,
+          "default": "5432",
+          "options": [],
+          "envVar": "POSTGRES_PORT",
+          "flag": "--port",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "database",
+          "label": "Database",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "POSTGRES_DATABASE",
+          "flag": "--database",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "username",
+          "label": "User",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "POSTGRES_USER",
+          "flag": "--user",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "password",
+          "label": "Password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "PGPASSWORD",
+          "flag": "--password",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "sslmode",
+          "label": "SSL mode",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "require",
+          "options": [
+            {
+              "value": "require",
+              "label": "require (encrypted)"
+            },
+            {
+              "value": "verify-ca",
+              "label": "verify-ca"
+            },
+            {
+              "value": "verify-full",
+              "label": "verify-full"
+            },
+            {
+              "value": "prefer",
+              "label": "prefer"
+            },
+            {
+              "value": "allow",
+              "label": "allow"
+            },
+            {
+              "value": "disable",
+              "label": "disable (not encrypted)"
+            }
+          ],
+          "envVar": "POSTGRES_SSLMODE",
+          "flag": "--sslmode",
+          "showIf": {
+            "connection_method": [
+              "fields"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "connection_string",
+          "label": "Connection string",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "POSTGRES_CONNECTION_STRING",
+          "flag": "--connection-string",
+          "showIf": {
+            "connection_method": [
+              "connection_string"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_via",
+          "label": "SSH tunnel",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "none",
+          "options": [
+            {
+              "value": "none",
+              "label": "No SSH tunnel"
+            },
+            {
+              "value": "direct",
+              "label": "Public bastion host"
+            },
+            {
+              "value": "eice",
+              "label": "EC2 Instance Connect Endpoint"
+            }
+          ],
+          "envVar": "SSH_TUNNEL_VIA",
+          "flag": "--ssh-via",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_host",
+          "label": "SSH host",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_HOST",
+          "flag": "--ssh-host",
+          "showIf": {
+            "ssh_via": [
+              "direct"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_endpoint_id",
+          "label": "EC2 Instance Connect Endpoint ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_ENDPOINT_ID",
+          "flag": "--ssh-endpoint-id",
+          "showIf": {
+            "ssh_via": [
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_port",
+          "label": "SSH port",
+          "type": "integer",
+          "required": false,
+          "secret": false,
+          "default": "22",
+          "options": [],
+          "envVar": "SSH_PORT",
+          "flag": "--ssh-port",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_auth",
+          "label": "SSH authentication",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "password",
+          "options": [
+            {
+              "value": "password",
+              "label": "Password"
+            },
+            {
+              "value": "ec2_instance_connect",
+              "label": "AWS EC2 Instance Connect"
+            }
+          ],
+          "envVar": "SSH_AUTH",
+          "flag": "--ssh-auth",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_user",
+          "label": "SSH user",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_USER",
+          "flag": "--ssh-user",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_password",
+          "label": "SSH password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_PASSWORD",
+          "flag": "--ssh-password",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ],
+            "ssh_auth": [
+              "password"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_instance_id",
+          "label": "Bastion instance ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_INSTANCE_ID",
+          "flag": "--ssh-instance-id",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_region",
+          "label": "Bastion AWS region",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_REGION",
+          "flag": "--ssh-region",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_aws_connection",
+          "label": "AWS connection",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_AWS_CONNECTION",
+          "flag": "--ssh-aws-connection",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_host_key_fingerprint",
+          "label": "Trusted SSH host key",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_TRUST_HOST_KEY",
+          "flag": "--trust-host-key",
+          "showIf": {
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": true,
+      "rotateFields": [
+        "password",
+        "connection_string",
+        "connection_method",
+        "host",
+        "port",
+        "database",
+        "username",
+        "sslmode",
+        "ssh_password",
+        "ssh_via",
+        "ssh_host",
+        "ssh_endpoint_id",
+        "ssh_port",
+        "ssh_auth",
+        "ssh_user",
+        "ssh_instance_id",
+        "ssh_region",
+        "ssh_aws_connection",
+        "ssh_host_key_fingerprint"
+      ],
+      "cliCommand": "PGPASSWORD=\u2026 struct connect postgres --host <host> --database <database> --user <username>"
+    },
+    {
+      "provider": "bigquery",
+      "fields": [
+        {
+          "key": "project_id",
+          "label": "Google Cloud project ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "BIGQUERY_PROJECT_ID",
+          "flag": "--project",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "credentials_json",
+          "label": "Service account key JSON",
+          "type": "textarea",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "BIGQUERY_CREDENTIALS_JSON",
+          "flag": "--credentials-json",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": "--key-file",
+          "fileEnvVar": "GOOGLE_APPLICATION_CREDENTIALS"
+        },
+        {
+          "key": "dataset_id",
+          "label": "Default dataset",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "BIGQUERY_DATASET_ID",
+          "flag": "--dataset",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "location",
+          "label": "Dataset location",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "BIGQUERY_LOCATION",
+          "flag": "--location",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": true,
+      "rotateFields": [
+        "credentials_json",
+        "project_id",
+        "dataset_id",
+        "location"
+      ],
+      "cliCommand": "struct connect bigquery --project <project-id> --key-file <key-file>"
+    },
+    {
+      "provider": "snowflake",
+      "fields": [
+        {
+          "key": "account_identifier",
+          "label": "Account identifier",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SNOWFLAKE_ACCOUNT",
+          "flag": "--account",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "username",
+          "label": "Service user",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": "STRUCT_READER",
+          "options": [],
+          "envVar": "SNOWFLAKE_USER",
+          "flag": "--user",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "key_pair_id",
+          "label": "Key pair",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SNOWFLAKE_KEY_PAIR",
+          "flag": "--key-pair",
+          "showIf": {},
+          "generated": true,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": true,
+      "setupFields": [
+        {
+          "key": "username",
+          "label": "Service user",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": "STRUCT_READER",
+          "options": [],
+          "placeholder": null,
+          "hint": "The service user the setup SQL creates. Struct uppercases it.",
+          "envVar": "SNOWFLAKE_USER",
+          "flag": "--user",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "warehouse",
+          "label": "Warehouse",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": "COMPUTE_WH",
+          "options": [],
+          "placeholder": null,
+          "hint": "The warehouse Struct's queries run on.",
+          "envVar": "SNOWFLAKE_WAREHOUSE",
+          "flag": "--warehouse",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "account_identifier",
+          "label": "Account identifier",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "placeholder": "myorg-myaccount",
+          "hint": "From your Snowflake URL: <account>.snowflakecomputing.com.",
+          "envVar": "SNOWFLAKE_ACCOUNT",
+          "flag": "--account",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "rotateSupported": true,
+      "rotateFields": [
+        "key_pair_id"
+      ],
+      "cliCommand": "struct connect snowflake --account <account-identifier> --user STRUCT_READER --key-pair <key-pair-id>"
+    },
+    {
+      "provider": "planetscale",
+      "fields": [
+        {
+          "key": "engine",
+          "label": "Engine",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "postgres",
+          "options": [
+            {
+              "value": "postgres",
+              "label": "PlanetScale for Postgres"
+            },
+            {
+              "value": "vitess",
+              "label": "Vitess (MySQL)"
+            }
+          ],
+          "envVar": "PLANETSCALE_ENGINE",
+          "flag": "--engine",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "host",
+          "label": "Host",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PLANETSCALE_HOST",
+          "flag": "--host",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "database",
+          "label": "Database",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PLANETSCALE_DATABASE",
+          "flag": "--database",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "username",
+          "label": "Username",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PLANETSCALE_USERNAME",
+          "flag": "--user",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "password",
+          "label": "Password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "PLANETSCALE_PASSWORD",
+          "flag": "--password",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "port",
+          "label": "Port",
+          "type": "integer",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "PLANETSCALE_PORT",
+          "flag": "--port",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_via",
+          "label": "SSH tunnel",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "none",
+          "options": [
+            {
+              "value": "none",
+              "label": "No SSH tunnel"
+            },
+            {
+              "value": "direct",
+              "label": "Public bastion host"
+            },
+            {
+              "value": "eice",
+              "label": "EC2 Instance Connect Endpoint"
+            }
+          ],
+          "envVar": "SSH_TUNNEL_VIA",
+          "flag": "--ssh-via",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_host",
+          "label": "SSH host",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_HOST",
+          "flag": "--ssh-host",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_endpoint_id",
+          "label": "EC2 Instance Connect Endpoint ID",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_ENDPOINT_ID",
+          "flag": "--ssh-endpoint-id",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_port",
+          "label": "SSH port",
+          "type": "integer",
+          "required": false,
+          "secret": false,
+          "default": "22",
+          "options": [],
+          "envVar": "SSH_PORT",
+          "flag": "--ssh-port",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_auth",
+          "label": "SSH authentication",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": "password",
+          "options": [
+            {
+              "value": "password",
+              "label": "Password"
+            },
+            {
+              "value": "ec2_instance_connect",
+              "label": "AWS EC2 Instance Connect"
+            }
+          ],
+          "envVar": "SSH_AUTH",
+          "flag": "--ssh-auth",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_user",
+          "label": "SSH user",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_USER",
+          "flag": "--ssh-user",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_password",
+          "label": "SSH password",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_PASSWORD",
+          "flag": "--ssh-password",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ],
+            "ssh_auth": [
+              "password"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_instance_id",
+          "label": "Bastion instance ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_INSTANCE_ID",
+          "flag": "--ssh-instance-id",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_region",
+          "label": "Bastion AWS region",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_REGION",
+          "flag": "--ssh-region",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_aws_connection",
+          "label": "AWS connection",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_AWS_CONNECTION",
+          "flag": "--ssh-aws-connection",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "ssh_host_key_fingerprint",
+          "label": "Trusted SSH host key",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "SSH_TRUST_HOST_KEY",
+          "flag": "--trust-host-key",
+          "showIf": {
+            "engine": [
+              "postgres"
+            ],
+            "ssh_via": [
+              "direct",
+              "eice"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": true,
+      "rotateFields": [
+        "password",
+        "engine",
+        "host",
+        "port",
+        "database",
+        "username",
+        "ssh_password",
+        "ssh_via",
+        "ssh_host",
+        "ssh_endpoint_id",
+        "ssh_port",
+        "ssh_auth",
+        "ssh_user",
+        "ssh_instance_id",
+        "ssh_region",
+        "ssh_aws_connection",
+        "ssh_host_key_fingerprint"
+      ],
+      "cliCommand": "PLANETSCALE_PASSWORD=\u2026 struct connect planetscale --engine postgres --host <host> --database <database> --user <username>"
+    },
+    {
+      "provider": "custom_mcp",
+      "fields": [
+        {
+          "key": "url",
+          "label": "Server URL",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_SERVER_URL",
+          "flag": "--url",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "auth_type",
+          "label": "Authentication",
+          "type": "select",
+          "required": true,
+          "secret": false,
+          "default": "none",
+          "options": [
+            {
+              "value": "none",
+              "label": "None"
+            },
+            {
+              "value": "bearer",
+              "label": "Bearer token"
+            },
+            {
+              "value": "custom_header",
+              "label": "Custom header"
+            },
+            {
+              "value": "oauth",
+              "label": "OAuth"
+            }
+          ],
+          "envVar": "MCP_AUTH_TYPE",
+          "flag": "--auth",
+          "showIf": {},
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "auth_header_name",
+          "label": "Header name",
+          "type": "text",
+          "required": true,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_AUTH_HEADER_NAME",
+          "flag": "--auth-header-name",
+          "showIf": {
+            "auth_type": [
+              "custom_header"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "auth_value",
+          "label": "Token or header value",
+          "type": "secret",
+          "required": true,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_AUTH_VALUE",
+          "flag": "--auth-value",
+          "showIf": {
+            "auth_type": [
+              "bearer",
+              "custom_header"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "oauth_session_id",
+          "label": "OAuth authorization",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_OAUTH_SESSION",
+          "flag": "--oauth-session-id",
+          "showIf": {
+            "auth_type": [
+              "oauth"
+            ]
+          },
+          "generated": true,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "oauth_client_id",
+          "label": "OAuth client ID",
+          "type": "text",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_OAUTH_CLIENT_ID",
+          "flag": "--oauth-client-id",
+          "showIf": {
+            "auth_type": [
+              "oauth"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "oauth_client_secret",
+          "label": "OAuth client secret",
+          "type": "secret",
+          "required": false,
+          "secret": true,
+          "default": null,
+          "options": [],
+          "envVar": "MCP_OAUTH_CLIENT_SECRET",
+          "flag": "--oauth-client-secret",
+          "showIf": {
+            "auth_type": [
+              "oauth"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        },
+        {
+          "key": "oauth_client_auth_method",
+          "label": "OAuth client authentication",
+          "type": "select",
+          "required": false,
+          "secret": false,
+          "default": null,
+          "options": [
+            {
+              "value": "client_secret_post",
+              "label": "Secret in the request body"
+            },
+            {
+              "value": "client_secret_basic",
+              "label": "HTTP Basic"
+            }
+          ],
+          "envVar": "MCP_OAUTH_CLIENT_AUTH_METHOD",
+          "flag": "--oauth-client-auth-method",
+          "showIf": {
+            "auth_type": [
+              "oauth"
+            ]
+          },
+          "generated": false,
+          "fileFlag": null,
+          "fileEnvVar": null
+        }
+      ],
+      "testSupported": true,
+      "savedTestSupported": true,
+      "connectSupported": true,
+      "setupCommands": false,
+      "setupFields": [],
+      "rotateSupported": true,
+      "rotateFields": [
+        "auth_value",
+        "url",
+        "auth_type",
+        "auth_header_name"
+      ],
+      "cliCommand": "struct connect custom_mcp --url <url> --auth none"
+    }
+  ]
+}

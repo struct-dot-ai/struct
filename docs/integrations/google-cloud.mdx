@@ -1,0 +1,81 @@
+---
+title: 'Google Cloud'
+description: 'GCP logs and metrics.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/gcp.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+GCP logs and metrics.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Google Cloud to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/google-cloud.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Google Cloud so Struct Agent can query logs and metrics for the selected projects. Use the catalog’s grant instructions and verify access to the intended resources.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog gcloud --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `GCP_SERVICE_ACCOUNT_KEY`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Print the setup material first:
+
+```bash
+struct connect gcloud --print-commands --project my-project
+```
+
+An authorized operator runs the generated provider commands after checking the account and scope. Printing them does not apply grants. Preserve generated identifiers (such as an AWS External ID or Snowflake key-pair ID), then run the returned connection command with the real values.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Cloud Logging entries filtered by resource, severity, and time, including GKE and Cloud Run logs, plus Cloud Monitoring metrics.
+
+## PromQL and Managed Service for Prometheus
+
+Struct uses your existing Google Cloud connection to query PromQL in the connected
+project's metrics scope. PromQL supports native Cloud Monitoring metrics as well
+as Prometheus metrics; no additional Prometheus connection or token is needed.
+The existing Monitoring read and alert-policy roles cover these operations.
+
+Struct can preserve PromQL evidence, run watches, and manage native PromQL alert
+policies. Each PromQL policy has one condition; multiple signals use separate
+policies. Kubernetes-managed Rules, ClusterRules, and GlobalRules are a separate
+inventory, inspected only through configured Kubernetes connections. Inaccessible
+cluster inventories are reported as uninspected.
+
+## Permissions
+
+<Permissions />
+
+</div>

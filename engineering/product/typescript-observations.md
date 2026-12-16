@@ -1,0 +1,323 @@
+---
+covers:
+  - sdks/node/src/bin/struct-sdk.ts
+  - docs/observability/instrumentation/typescript.mdx
+  - sdks/node/src/observations/**
+  - sdks/node/src/core.ts
+  - sdks/node/src/global-state.ts
+  - sdks/node/package.json
+  - sdks/node/scripts/observations-*/**
+---
+
+# Node.js Observation guards and runtime
+
+Guard installation and capture authorization are separate. A file can contain inert guards before runtime startup and after capture stops. The production runtime uses a JavaScript core.
+
+## SDK-TS-40 — The guard loader guards named first-party functions
+
+Guard eligible first-party declarations, named function or arrow bindings and class methods.
+Identify each by lexical path so similarly named operations can be distinguished.
+
+See the test `names every eligible function by its lexical path`.
+
+Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
+
+## SDK-TS-41 — Files the guard can't safely change pass through unchanged, with a reason
+
+Preserve source and source map when transforming a file would be unsafe. For example, a workflow
+module must remain deterministic. Record a reason for the skipped transformation.
+
+See the test `sees a workflow load inside an enum initializer, which runs at load time`.
+
+Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
+
+## SDK-TS-42 — A function the guard can't wrap safely stays unguarded and is reported
+
+If two functions share one symbol, guard neither and report ambiguity. A guess could bind a capture
+to the wrong operation.
+
+See the test `guards neither function when two share a symbol`.
+
+Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
+
+## SDK-TS-43 — A guarded call behaves as written and reports exactly one ending
+
+Preserve function identity, parameters, receiver and control flow. Evaluate a return expression once
+and report the final outcome once, including when a finally block replaces an earlier return.
+
+See the test `runs every guarded form and reports one ending each`.
+
+Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
+
+## SDK-TS-44 — Include and exclude globs narrow which files get guards
+
+A nonempty include list narrows eligibility and an exclusion always wins. Match project-relative
+paths or package-based module IDs. Watch checked manifests even for skipped files so renames
+invalidate the decision.
+
+See the test `watches the manifests of a file a glob filters out, since a rename can change that`.
+
+Verified by: [webpack-loader.test.ts](../../sdks/node/test/observations/webpack-loader.test.ts)
+
+## SDK-TS-45 — Transform failures go to a bounded per-process list
+
+Retain a bounded list of transform failures per process and count dropped diagnostics. Intentional
+skips must leave capacity for genuine failures.
+
+See the test `keeps at most the limit and counts the rest as dropped`.
+
+Verified by: [webpack-loader.test.ts](../../sdks/node/test/observations/webpack-loader.test.ts)
+
+## SDK-TS-46 — The loader runs only on the Node server compilation
+
+Apply loader rules only to Node compilations. Keep client and Edge bundles free of the runtime and
+place the specific rules before broader application rules.
+
+See the test `webpack rule for %j`.
+
+Verified by: [webpack-loader.test.ts](../../sdks/node/test/observations/webpack-loader.test.ts)
+
+## SDK-TS-47 — A module loaded before the runtime registers without keeping itself alive
+
+Store weak registrations for guarded modules loaded before runtime startup. Activation can discover
+live modules without pinning an abandoned module and everything its closures retain.
+
+See the test `registers a module evaluated before any runtime in a lazy registry`.
+
+Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
+
+## SDK-TS-48 — The load-time entry installs one load hook, only on Node 22.22.3+, 24.13.1+ and 26
+
+Install a load hook once on Node 22 from 22.22.3, Node 24 from 24.13.1, or Node 26. Respect the off
+switch. If shared status cannot safely record installation, skip it. Loading the hook starts no
+providers or network traffic.
+
+See the test `registers one load hook, and only once per process`.
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
+
+## SDK-TS-49 — Guard only strict first-party JavaScript and TypeScript
+
+Respect Node’s actual module format and real paths. Require strict execution for CommonJS. Exclude
+dependencies, generated Next.js output, the SDK itself and files already guarded.
+
+See the test `guards first-party ESM, CommonJS and TypeScript, and leaves the rest alone`.
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
+
+## SDK-TS-50 — The guard chains with other hooks and keeps stack positions
+
+Chain existing hooks and preserve stack locations through source maps. A downstream loader must
+still observe its normal inputs.
+
+See the test `chains with hooks registered before and after it`.
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
+
+## SDK-TS-51 — Preserve loader errors and original source
+
+Propagate Node loading errors intact. If the hook’s own transformation fails, return the original
+file and record the failure. Syntax errors must still be Node’s to report.
+
+See the test `leaves a file with a syntax error to fail exactly as it would without the hook`.
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
+
+## SDK-TS-52 — Observations start only with a runtime key, an API to poll and on the main thread
+
+Start on the main thread of supported Node 22 (22.15+), 24 or 26 with a configuration-capable key
+and an API URL. Either `observations: false` or `STRUCT_OBSERVATIONS` set to off, false or 0
+prevents startup. Require one owner of the guard registry and shared accounting. A custom ingest
+endpoint needs an API URL.
+
+See the test `honors the off switches and a remote stop`.
+
+Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
+
+## SDK-TS-53 — Stale configuration fails closed, including for calls already open
+
+A successful poll, including a 304, renews configuration for 10 seconds. Once either clock shows
+more than 10 seconds elapsed or a wall reading moves backward, stop capturing until a poll succeeds.
+Discard pending endings from the expired configuration even if a later poll restores it.
+
+The synchronous result-only path checks monotonic time at every exit and wall time every 64th exit.
+The one-second tick also checks both clocks. After a wall-clock jump or rollback that monotonic time
+doesn't reveal, up to 63 more such calls can capture before detection. Other calls check both clocks
+on entry. For an exit less than a second later, the runtime can advance the last wall reading by the
+monotonic elapsed time instead of reading the wall clock again.
+
+See the test `stops capturing when configuration goes stale, on either clock or a wall-clock rollback, until a poll succeeds`
+and `a call open across expiry and renewal reports nothing for the restored binding`.
+
+See the test `lets at most 63 calls capture after a wall-clock jump the monotonic clock did not see`,
+`lets at most 63 calls capture after the wall clock moves back` and
+`a stalled monotonic clock is caught by the tick before the 64th call`.
+
+Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
+
+Verified by: [freshness.test.ts](../../sdks/node/test/observations/freshness.test.ts)
+
+Verified by: [clock checks](../../sdks/node/src/observations/runtime/freshness.ts)
+
+## SDK-TS-54 — An async ending is read only through built-ins, from a plain native promise
+
+For async completions follow only plain native promises with intact built-ins. Never invoke an
+application thenable or getter to inspect a result. Preserve the actual returned value and mark
+unsafe reads unavailable.
+
+See the test `works out async endings without running app code or changing what the app sees`.
+
+Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
+
+## SDK-TS-55 — Open calls are bounded, and a call outlives no runtime or binding
+
+Admit at most 4,096 open guarded calls before retaining any values. Excess calls still execute
+normally. A stopped runtime or retired binding cannot resume capture from an old call.
+
+See the test `caps the calls open at once, before holding any value; refused calls run as written`.
+
+Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
+
+## SDK-TS-56 — Reading a value never runs app code
+
+Read application values through own data properties or saved built-ins. Skip getters, Proxy traps
+and coercion hooks. Calling an explicitly configured context reader is separate from reading the
+snapshot it returns.
+
+See the test `reads own data properties only: getters, Proxies and private fields are never run`.
+
+Verified by: [runtime-readers.test.ts](../../sdks/node/test/observations/runtime-readers.test.ts)
+
+## SDK-TS-57 — Bounded delivery and process lifetime
+
+Limit delivery to 64 batches and 32 MiB including compression jobs. Start each 60-second budget at
+first send. Honor Retry-After across flushes. An awaited flush keeps the process alive only through
+completion or its deadline and stop releases outstanding holds.
+
+See the test `never lets an attempt run past the budget`.
+
+Verified by: [runtime-transport.test.ts](../../sdks/node/test/observations/runtime-transport.test.ts)
+
+## SDK-TS-58 — A core that stops withdraws its native identity
+
+After ten JavaScript core faults, disable capture for the process and report the failure. Drop the
+native identity, validator and base artifact from the next configuration request to force a fresh
+capability decision.
+
+See the test `ten contained faults in the core turn capture off once, and the client drops its native identity`.
+
+Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
+
+## SDK-TS-59 — Health conditions repeat while they last, end once, and stay bounded
+
+Report active conditions every 60 seconds and recovery once. Preserve transitions even if a
+condition clears between collections. Bound state at 128 conditions and 256 pending changes and
+account for overflow.
+
+See the test `send a condition that clears inside one report interval, then its recovery, in order`.
+
+Verified by: [runtime-health.test.ts](../../sdks/node/test/observations/runtime-health.test.ts)
+
+## SDK-TS-60 — The runtime reaches built-ins only through its primordials
+
+Save built-ins as the runtime loads and access them through the primordials module. Looking them up
+again during capture could dispatch into application code.
+
+See the test `the runtime calls built-ins only through the primordials module`.
+
+Verified by: [primordials.test.ts](../../sdks/node/test/observations/primordials.test.ts)
+
+## SDK-TS-61 — Tampering with built-ins is out of scope
+
+The capture guarantees assume standard built-ins at initialization. A replacement installed before
+import can itself become the saved function. Treat saved references as protection against later
+replacement only.
+
+See the test `the runtime calls built-ins only through the primordials module`.
+
+Verified by: [primordials.test.ts](../../sdks/node/test/observations/primordials.test.ts)
+
+## SDK-TS-63 — The runtime loads only for an init() that starts it
+
+Load the JavaScript core and transport only for an initialization that starts Observations. A
+disabled or ineligible process should incur no runtime module loading.
+
+See the test `an init() that starts no Observations (%s) loads none of the runtime`.
+
+Verified by: [lazy-runtime.test.ts](../../sdks/node/test/observations/lazy-runtime.test.ts)
+
+## SDK-TS-64 — An explicit reader selects the Observation host context
+
+Use active OpenTelemetry context by default. A configured reader is authoritative. Missing,
+malformed or throwing results provide no host context. Preserve explicit Observation parents.
+
+See the test `treats a missing, bad or throwing configured reader as no host context and preserves explicit SIL parents`.
+
+Verified by: [trace-context.test.ts](../../sdks/node/test/observations/trace-context.test.ts)
+
+## SDK-TS-65 — Node v1 Observation spans correlate without activation
+
+Read a valid current host parent at span start or start a root. Never activate the captured span.
+Nested independent Observations remain siblings under the same request.
+
+See the test `keeps nested async Observations as siblings under their own request span`.
+
+Verified by: [trace-context.test.ts](../../sdks/node/test/observations/trace-context.test.ts)
+
+## SDK-TS-66 — Node can mask emitted Observation attributes at startup
+
+Snapshot up to 32 startup patterns of at most 128 characters each. Match whole attribute keys
+case-insensitively with literal dots and wildcard `*` and `?`. Mask before grouping metric labels so
+distinct hidden values cannot split visible series.
+
+See the test `merges metric series across distinct masked label values and ignores unreadable masked fields`.
+
+Verified by: [redaction.test.ts](../../sdks/node/test/observations/redaction.test.ts)
+
+## SDK-TS-69 — The esbuild plugin guards only Node builds whose output runs strict, exactly as the loader does
+
+Enable the esbuild transformation only for eligible strict Node output. Use the same guard
+identities and semantics as the load hook for the same source.
+
+See the test `produces exactly what the Next.js loader and the load hook produce for the same source`.
+
+Verified by: [esbuild-plugin.test.ts](../../sdks/node/test/observations/esbuild-plugin.test.ts)
+
+## SDK-TS-70 — Compiled SDK guard transforms are idempotent
+
+For compiled first-party JavaScript, apply the same guards as the load hook once per real file.
+Preserve source positions and skip marked output so rebuilding cannot double the callbacks.
+
+See the test `changes nothing when run again`.
+
+Verified by: [post-build.test.ts](../../sdks/node/test/observations/post-build.test.ts)
+
+## SDK-TS-71 — Vite and Rollup guard eligible Node builds
+
+Restrict Vite and Rollup guards to eligible strict Node builds. The resulting operations and guards
+must agree with other supported loading paths.
+
+See the test `produces exactly what the Next.js loader and the load hook produce for the same source`.
+
+Verified by: [vite-plugin.test.ts](../../sdks/node/test/observations/vite-plugin.test.ts)
+
+## SDK-TS-72 — The load hook runs the transform in a short-lived worker thread, with the same results
+
+On supported Node 24 and 26 use a short-lived worker for the load-time transform. Match in-thread
+output and diagnostics so moving work off the application thread cannot change which operations
+bind.
+
+See the test `returns the same output and diagnostics as this thread, for every module`.
+
+Verified by: [transform-thread.test.ts](../../sdks/node/test/observations/transform-thread.test.ts)
+
+## SDK-TS-74 — Observations poll interval is configurable with lower-bound and timer-overflow clamps
+
+Prefer `observationPollIntervalMs`, then `STRUCT_OBSERVATIONS_POLL_INTERVAL_MS`, then 2,000 ms.
+Clamp positive values to at least 500 ms. Invalid values use the default directly. Apply ±20% jitter
+and cap delays at 2,147,483,647 ms to avoid timer overflow. The 10-second freshness window stays
+fixed. With a longer polling interval, capture can pause between successful polls.
+
+See the test `wires observationPollIntervalMs and STRUCT_OBSERVATIONS_POLL_INTERVAL_MS into ConfigClient`.
+
+Verified by: [poll-interval.test.ts](../../sdks/node/test/observations/poll-interval.test.ts)

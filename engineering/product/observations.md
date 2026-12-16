@@ -1,0 +1,101 @@
+---
+covers:
+  - docs/observability/observations/overview.mdx
+  - crates/struct-api/OBSERVATIONS.md
+  - crates/struct-api/src/observations/**
+  - crates/struct-api/src/routes/observations*.rs
+  - crates/struct-api/tests/observation*.rs
+  - crates/struct-api/tests/typed_reads.rs
+  - crates/struct-store/src/observation*.rs
+  - crates/struct-store/tests/observation*.rs
+  - crates/struct-store/migrations/*observation*.sql
+  - crates/struct-server/src/observations.rs
+---
+# Publishing Observations
+
+A draft of [compiled definitions](compiler.md) proposes changes to the configuration for a service and
+environment. Publication records the change. An SDK can pick up the revision once the server has built
+its runtime package.
+
+## OBS-1 — Limit what a publishing key can change
+
+A key with `observations:publish` can publish a draft of its own additions. Copying the same additions
+into a draft owned by an administrator changes who can publish it. Using the key to publish that draft
+returns 403 with `api_key_observation_draft_not_permitted`.
+
+See `an_api_key_publishes_only_its_own_additions`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+## OBS-2 — Reject a stale target before applying changes
+
+When two drafts start from the same revision, publishing one can invalidate the other. A stale target
+gets 409 with `target_revision_stale`. Review the new state before preparing another change. Revoking
+the publisher's key after drafting also prevents publication (`publication_forbidden`).
+
+See `a_stale_draft_is_refused_and_a_revoked_key_cannot_publish`.
+
+Verified by: [observations.rs](../../crates/struct-store/tests/observations.rs)
+
+## OBS-3 — Restart a diff when its comparison changes
+
+The draft diff compares proposed changes with published state. Even a publication that only changes a
+description can invalidate the next page. On 409 `cursor_stale`, discard the old pages and read again
+from the beginning to avoid combining two comparisons.
+
+See `a_draft_diff_pages_against_the_published_state_and_its_cursor_goes_stale`.
+
+Verified by: [observations.rs](../../crates/struct-store/tests/observations.rs)
+
+## OBS-4 — Retry a publication without advancing twice
+
+After creating a draft at `POST /api/observations/drafts`, publish it at
+`POST /api/observations/drafts/{id}/publish`. If the response is lost, repeating the publish returns the
+same receipt, including `publicationRevision`. Delivery can still be `preparing` after the receipt
+arrives. Look for `ready` before expecting the new package.
+
+See `a_published_observation_reaches_an_sdk_and_the_consumer`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+## OBS-5 — Reserve preview capacity against the combined configuration
+
+A preview shares the SDK's encoding slots with published definitions and other previews. For example,
+with 987 of 989 metric slots in use, two simultaneous previews that each need two more cannot both
+start. One succeeds and the other gets `preview_capacity`. Racing requests for the same draft can start
+only one preview.
+
+See `previews_are_admitted_up_to_the_sdk_s_slots_even_when_they_race` and
+`starts_racing_for_one_draft_start_one_preview`.
+
+Verified by: [observation_previews.rs](../../crates/struct-store/tests/observation_previews.rs)
+
+## OBS-6 — End an overlay with a new revision
+
+A temporary overlay can add a second version alongside a baseline. Ending the overlay releases its
+reservation and publishes the single baseline version again. In a fresh scope the three states have
+revisions 1, 2 and 3. Clients that saw revision 2 can therefore discover the removal by advancing.
+
+See `an_overlay_is_published_built_and_ended`.
+
+Verified by: [observations.rs](../../crates/struct-store/tests/observations.rs)
+
+## OBS-7 — Preserve entries with identical timestamps
+
+History can include several changes at the same instant. Page through ties by descending entry ID so a
+boundary in the middle of that instant neither skips nor repeats an entry.
+
+See `history_pages_entries_of_one_instant_by_their_ids`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+## OBS-8 — Distinguish an empty configuration from a disabled client
+
+Polling for a pair with no publication can return a `full` descriptor for an empty configuration. An
+unapproved client gets `disabled` with reason `client_not_approved`. Both responses use HTTP 200 and
+carry the same installation `scopeId` that a later published configuration will use. Inspect the
+descriptor kind before trying to fetch a package.
+
+See `runtime_descriptors_emit_the_configured_installation_scope_id`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)

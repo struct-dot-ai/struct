@@ -1,0 +1,115 @@
+# struct-evaluator
+
+Struct's monitor evaluator for one installation: it checks every enabled monitor at its cadence
+against the telemetry in ClickHouse, keeps each monitor's firings in PostgreSQL, and sends the
+alerts a firing owes (its page, its reminders and its all-clear) through Struct's senders, a signed
+webhook, Slack and PagerDuty (`struct-notify`). The server runs it as its `evaluator` role.
+
+It runs on one installation's tables: the monitor tables of `struct-store`'s migrations in one
+PostgreSQL schema, and the telemetry tables of `struct-telemetry`'s in one ClickHouse database.
+Nothing moves an installation between evaluators, so every copy of the evaluator works on all of
+it, and copies are kept apart by leases:
+
+| What | How |
+|---|---|
+| A due monitor | Leased for 60 s by the copy that claims it, renewed while its check runs. At most 10 checks hold a lease at once, across every copy. A copy that dies leaves its leases to run out, and another takes the monitors up again |
+| A check's writes | Each is fenced by the check's lease: a check whose lease was lost writes nothing. A firing's change and the alert it owes commit together |
+| An alert | A row of the delivery queue, sent oldest first per firing under a lease of its own, at least once per receiver, retried on a schedule (no sooner than a receiver's own `Retry-After`) for up to 24 hours |
+| Housekeeping | One leased job every six hours: stale pending firings closed, old firings, ledger rows and finished alerts deleted, missing all-clears queued again |
+
+A check of a point waits until the point's telemetry is assumed to have landed:
+`STRUCT_EVALUATOR_ASSUMED_LAG_SECONDS` (120 s), plus 30 s.
+
+## Configuration
+
+From the environment (`src/settings.rs` lists each variable with its default):
+
+| Variable | Default |
+|---|---|
+| `STRUCT_POSTGRES_URL` | required |
+| `STRUCT_POSTGRES_SCHEMA` | `struct` |
+| `STRUCT_CLICKHOUSE_URL`, `_USER`, `_PASSWORD`, `_DATABASE` | `http://127.0.0.1:8123`, `default`, empty, `default` |
+| `STRUCT_CLICKHOUSE_CA_FILE` | none: ClickHouse's certificate is checked against public certificate authorities only. With an `https://` URL only; a file that can't be used stops the start |
+| `STRUCT_EVALUATOR_ASSUMED_LAG_SECONDS` | `120` |
+| `STRUCT_EVALUATOR_CHECKS`, `STRUCT_EVALUATOR_DELIVERIES` | `16` checks and `4` alerts at once |
+| `STRUCT_EVALUATOR_POSTGRES_CONNECTIONS` | `10`, plus 3 the loops keep |
+| `STRUCT_EVALUATOR_NAME`, `_DRAIN_SECONDS` | the host and process id, `240` |
+| `STRUCT_WEB_URL` | none: alerts carry no links |
+| `STRUCT_WEBHOOK_CA_FILE`, `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | none: public receivers with public certificates only |
+| `STRUCT_SLACK_API_URL` | `https://slack.com/api/` |
+
+No cache, queue or service token is needed. `STRUCT_KAFKA_BROKERS` is accepted, but the consumer
+lag is not read yet: the lag is assumed.
+
+A monitor's receivers are its `delivery_configs` and the destinations of its notification groups:
+`{"type": "webhook", "config": {"url": "https://...", "hmac_secret": "...", "headers": {...}}}`,
+`{"type": "slack", "config": {"channel": "C0123456789", "bot_token": "xoxb-..."}}` and
+`{"type": "pagerduty", "config": {"routing_key": "<32 hex digits>", "region": "us"}}`. A Slack
+receiver posts with its destination's bot token. One channel is one receiver, keyed
+`slack:<channel>` as the hosted service keys it, whatever tokens name it: it posts with the first
+destination's token, and its key stays when a token is replaced. A PagerDuty receiver posts Events
+API v2 events with its routing key, one receiver per key. Each receiver reached is written to
+`monitor_notifications`, which the checks read to know whether a firing's all-clear is owed and
+when a reminder is due.
+
+## Running it
+
+```rust
+let settings = struct_evaluator::Settings::from_env()?;
+let exit_code = struct_evaluator::run(settings).await; // until SIGTERM or SIGINT, then it drains
+```
+
+`examples/evaluator.rs` is that, with logs to stdout. The tables must be at their head first:
+`examples/store_migrate.rs` applies `struct-store`'s, and `struct-telemetry`'s `examples/migrate.rs`
+ClickHouse's.
+
+Run this way, the evaluator reports no readiness: it opens no port and serves no `/readyz`. To run
+the evaluator on its own with a readiness check, run the server's `evaluator` role
+(`struct-server evaluator`): its `/readyz` answers 200 once the first round of checks has run.
+
+## Tests
+
+Run these commands from the workspace root.
+
+```bash
+cargo test -p struct-evaluator          # unit tests: settings, receivers, the queue's answers; no database
+cargo clippy -p struct-evaluator --all-targets --all-features -- -D warnings
+```
+
+### On real databases
+
+`scripts/proof.sh` runs the evaluator on private containers: PostgreSQL 16 with only
+`struct-store`'s tables, ClickHouse with only `struct-telemetry`'s, a threshold monitor on error
+spans, and a stand-in HTTPS webhook receiver and Slack Web API (`examples/receiver.rs`) that keeps
+every request. Its header lists its steps; a run looks like this:
+
+```bash
+cargo build -p struct-evaluator --examples && cargo build -p struct-telemetry --example migrate
+cd crates/struct-evaluator
+export PROOF_DIR=/tmp/proof DOCKER="sudo -n docker"
+scripts/proof.sh up && scripts/proof.sh audit
+scripts/proof.sh seed 3                  # a monitor breached for three minutes
+scripts/proof.sh start evaluator-a       # pages within a minute, all-clear about four minutes later
+scripts/proof.sh state                   # the firing, the alerts, the ledger, what the receiver got
+scripts/proof.sh kill evaluator-a        # or stop; start another; mode hold 40 holds a send
+scripts/proof.sh seed 2 m_slack checkout slack  # a monitor whose alerts go to the stand-in Slack
+scripts/proof.sh mode ratelimit 42       # the next post is answered 429, Retry-After: 42
+scripts/proof.sh checks                  # every claim and checked point, and by which process
+scripts/proof.sh down
+```
+
+`tests/sender_pg.rs` runs the native sender on PostgreSQL against the stand-in receiver: an
+each-new-row batch closing, a reminder per receiver interval, a closed firing's reminder dropped, a
+deleted group's all-clear, and a held ledger row ending the attempt by its lease.
+
+`tests/end_to_end.rs` runs the evaluator in-process on real databases (its header says how): a
+monitor that pages and clears through a signed webhook, and an all-clear the API's monitor store
+queued when a person resolved a paged firing, sent once by the queue's poll. Both check that no log
+line names a share of the tables (the monitor loops' `fakes::logs::naming_a_share`).
+[`scripts/store-tests.sh`](../../scripts/store-tests.sh), run from the workspace root, runs these suites and
+`tests/write_guard_pg.rs` with the other crates' tests that need a store.
+
+The [single-installation PostgreSQL tests](../struct-monitor-evaluator/src/installation/one_installation_pg.rs)
+exercise the store and its control statements. The full store test script prepares an isolated
+database for them. For a manual run, set `ONE_INSTALLATION_TEST_URL` to a disposable database
+with migrations applied in schema `struct`. Run the tests serially because each clears the monitor tables.

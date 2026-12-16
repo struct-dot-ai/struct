@@ -1,0 +1,438 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result.trace",
+      "description": "Records a query count result at trace severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "trace"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.result.debug",
+      "description": "Records a query count result at debug severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "debug"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.result.info",
+      "description": "Records a query count result at info severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "info"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.result.warn",
+      "description": "Records a query count result at warn severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "warn"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.result.error",
+      "description": "Records a query count result at error severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "error"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.result.fatal",
+      "description": "Records a query count result at fatal severity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                },
+                "severity": "fatal"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

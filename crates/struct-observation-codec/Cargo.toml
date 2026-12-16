@@ -1,0 +1,17 @@
+[package]
+name = "struct-observation-codec"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Compact Observation formats 1 and 2: batch encoders and the decoders that rebuild OTLP logs"
+
+[dependencies]
+sha2 = "0.11.1"
+
+[dev-dependencies]
+# Tests only: decode the produced OTLP bytes with the real protobuf types, and check the shared
+# vectors' artifacts with the real compiler. Neither is linked into a consumer.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "metrics", "trace"] }
+prost = "0.14"
+sil-core = { path = "../sil-core" }

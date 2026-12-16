@@ -1,0 +1,46 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+The service user's role needs SNOWFLAKE.EVENTS_VIEWER, USAGE on one warehouse, and SELECT on the databases Struct should read. MONITOR on that warehouse lets Struct see queries other users ran on it; the setup SQL grants it too.
+
+### Read-only queries and telemetry
+
+Read event-table logs, traces and metrics, query history, and the tables you grant.
+
+| Grant | Used for |
+| --- | --- |
+| `SNOWFLAKE.EVENTS_VIEWER` | Event tables from stored procedures, UDFs, Snowpark, tasks and dynamic tables |
+| `USAGE ON WAREHOUSE` | Running queries on one warehouse |
+| `SELECT` | Tables and views in the databases you grant, including ones created later |
+
+### Other users' query history
+
+Only needed to see queries that other users and roles ran on the warehouse. Without it, `INFORMATION_SCHEMA.QUERY_HISTORY` returns only the service user's own queries.
+
+| Grant | Used for |
+| --- | --- |
+| `MONITOR ON WAREHOUSE` | Query history on that warehouse. It does not let Struct start, stop, resize or use the warehouse (that is OPERATE or USAGE) |
+
+- The setup SQL Struct generates grants SELECT across your current standard databases. If you create a database later, re-run its `EXECUTE IMMEDIATE` block, or grant it on its own with the commands below.
+
+### How to grant
+
+<Accordion title="Grant one database">
+
+```sql
+GRANT APPLICATION ROLE SNOWFLAKE.EVENTS_VIEWER TO ROLE STRUCT_READER_ROLE;
+GRANT USAGE ON WAREHOUSE COMPUTE_WH TO ROLE STRUCT_READER_ROLE;
+GRANT MONITOR ON WAREHOUSE COMPUTE_WH TO ROLE STRUCT_READER_ROLE;
+GRANT USAGE ON DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT USAGE ON ALL SCHEMAS IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT SELECT ON ALL TABLES IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT SELECT ON ALL VIEWS IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT USAGE ON FUTURE SCHEMAS IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT SELECT ON FUTURE TABLES IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+GRANT SELECT ON FUTURE VIEWS IN DATABASE <database> TO ROLE STRUCT_READER_ROLE;
+```
+
+</Accordion>
+
+Replace the values in angle brackets.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

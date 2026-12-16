@@ -1,0 +1,82 @@
+[package]
+name = "struct-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PostgreSQL for one Struct installation: its tables as SQL migrations, applied at start into a configured schema"
+
+[dependencies]
+# Default features include `migrate` and `macros`: `sqlx::migrate!` embeds migrations/ at
+# build time, with sqlx's own versions, descriptions and checksums.
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+# Waiting between attempts at the migration lock.
+tokio = { version = "1", features = ["time"] }
+# The API's store traits this crate implements in PostgreSQL (src/keys.rs, src/monitoring.rs,
+# src/evaluations.rs, src/observations.rs), and what their rows hold: the `api` feature.
+struct-api = { path = "../struct-api", optional = true }
+# Anomaly band training types and document versioning (`band-training` feature).
+struct-ql = { path = "../struct-ql", optional = true }
+async-trait = { version = "0.1", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+# The API's stores in PostgreSQL (src/keys.rs, src/monitoring.rs, src/evaluations.rs,
+# src/observations.rs). Off by default, so a crate that needs only the migrations, such as the
+# monitor evaluator's store tests, builds without the API.
+api = ["dep:struct-api", "dep:async-trait", "dep:chrono", "dep:serde_json", "sqlx/chrono", "sqlx/json"]
+# Anomaly monitor band training store (src/band_training.rs). Off by default, like `api`.
+band-training = ["dep:struct-ql", "dep:chrono", "dep:serde_json", "sqlx/chrono", "sqlx/json"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "signal", "test-util"] }
+# tests/observations.rs publishes one draft from several tasks at once, and reads packages back;
+# the example logs.
+futures-util = "0.3"
+flate2 = "1"
+tracing = "0.1"
+# tests/observation_reads_stores.rs: the Observation routes that read telemetry over this crate's
+# PostgreSQL and a ClickHouse migrated by struct-telemetry's runner, read through Struct QL.
+struct-ql = { path = "../struct-ql" }
+struct-telemetry = { path = "../struct-telemetry" }
+
+[[example]]
+name = "serve_observations"
+required-features = ["api"]
+
+# The key store against PostgreSQL itself: ignored by default, like tests/postgres.rs.
+[[test]]
+name = "keys_postgres"
+required-features = ["api"]
+
+[[test]]
+name = "observations"
+required-features = ["api"]
+
+[[test]]
+name = "observation_catalog"
+required-features = ["api"]
+
+[[test]]
+name = "observation_reads_stores"
+required-features = ["api"]
+
+# The telemetry reads of typed Observation records, with the encodings this crate's PostgreSQL
+# keeps, over a ClickHouse: ignored by default, like tests/observation_reads_stores.rs.
+[[test]]
+name = "typed_reads_stores"
+required-features = ["api"]
+
+# The API's stores' tests need the `api` feature: without it they are skipped, not failed.
+[[test]]
+name = "monitoring_postgres"
+required-features = ["api"]
+
+[[test]]
+name = "evaluations_postgres"
+required-features = ["api"]
+
+[[test]]
+name = "band_training_postgres"
+required-features = ["band-training"]

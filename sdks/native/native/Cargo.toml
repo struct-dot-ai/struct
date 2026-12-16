@@ -1,0 +1,57 @@
+[package]
+name = "struct-sdk-native"
+# Keep equal to `version` in ../pyproject.toml.
+version = "0.2.4"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+# Adds the private functions tests/test_adapter_*.py drive. Never enabled for a published wheel.
+adapter-test-surface = [
+    "struct-observation-core/adapter-test-surface",
+    "struct-delivery-core/adapter-test-surface",
+]
+
+[dependencies]
+pyo3 = "0.30.1"
+sil-core = { path = "../../../crates/sil-core" }
+struct-capture-core = { path = "capture-core" }
+struct-delivery-core = { path = "delivery-core" }
+struct-observation-core = { path = "observation-core" }
+struct-observation-codec = { path = "../../../crates/struct-observation-codec" }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+# OTLP messages for otlp_encode.rs, at the delivery crate's versions.
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = "0.14"
+
+[dev-dependencies]
+# The shared crate's fixtures, for the tests here that build compact records and plans.
+struct-observation-core = { path = "observation-core", features = ["test-support"] }
+
+[build-dependencies]
+# Same version as `pyo3`: it reads the interpreter config `pyo3` resolved, and sets the version
+# flags that pick the adapter's CPython table.
+pyo3-build-config = "=0.30.1"
+
+[workspace]
+# The capture core, the shared Observation crate and the delivery crate have no Python dependency,
+# so their tests run with plain `cargo test`. The CPython adapter implements `ObjectAccess` and
+# links all three into `_native`; the Ruby extension (`ruby-ext`, the struct-sdk-native gem) does
+# the same for Ruby; the WebAssembly crate links the first two into Node's capture core.
+members = ["capture-core", "delivery-core", "observation-core", "observation-wasm", "ruby-ext"]
+
+# Node's capture core (`observation-wasm`), built for `wasm32-unknown-unknown`: as small as the
+# compiler makes it. Only that build uses this profile; the CPython wheels build with `release`.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

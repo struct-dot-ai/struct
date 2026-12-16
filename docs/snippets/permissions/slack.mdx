@@ -1,0 +1,55 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Struct's Slack app asks for bot scopes only, so it never acts as you. Reconnect Slack from Connections to grant scopes added later.
+
+### Messages and threads
+
+Read the messages Struct is mentioned in and the threads it works in, and reply.
+
+Scopes: `app_mentions:read`, `channels:history`, `groups:history`, `im:history`, `mpim:history`, `metadata.message:read`, `chat:write`, `assistant:write`.
+
+### Channels
+
+Find channels, join the ones you invite Struct to, and read their details.
+
+Scopes: `channels:read`, `channels:join`, `groups:read`, `im:read`, `mpim:read`.
+
+### Create channels
+
+Create a public or private channel, such as a channel for alerts. Only needed if you ask Struct to create one.
+
+Scopes: `channels:manage`, `groups:write`.
+
+### Files and canvases
+
+Read files and canvases shared with Struct, and attach charts and reports.
+
+Scopes: `files:read`, `files:write`, `canvases:read`.
+
+### Links
+
+Unfurl links to Struct investigations.
+
+Scopes: `links:read`, `links:write`, `links.embed:write`.
+
+### Reactions
+
+Read and add reactions to show progress.
+
+Scopes: `reactions:read`, `reactions:write`.
+
+### People and workspace
+
+Resolve who is in a conversation.
+
+Scopes: `users:read`, `users:read.email`, `users.profile:read`, `team:read`.
+
+### Calls
+
+Read call details shared in channels.
+
+Scopes: `calls:read`.
+
+- If your workspace connected before `channels:manage` and `groups:write` were added, reconnect Slack from Connections before asking Struct to create channels.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

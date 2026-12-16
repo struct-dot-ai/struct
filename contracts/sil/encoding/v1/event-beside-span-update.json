@@ -1,0 +1,91 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:16ad916ef522b8fd140d43cc53217f3d5de9f77e5c1e42429657ffb39697bc78",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "amount": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "amount"
+              ]
+            ]
+          },
+          "type": "float"
+        }
+      },
+      "emit": {
+        "event": {
+          "attributes": {
+            "checkout.amount": {
+              "field": "amount"
+            }
+          },
+          "name": "checkout.priced",
+          "requires": [],
+          "severity": "info"
+        },
+        "span_update": {
+          "attributes": {
+            "checkout.amount": {
+              "field": "amount"
+            },
+            "checkout.currency": "EUR"
+          },
+          "links": [],
+          "target": "current"
+        }
+      },
+      "target": {
+        "module": "acme.checkout",
+        "symbol": "CheckoutService.price"
+      }
+    },
+    "definition_id": "def_005fc55c8eec839d5b30c2f3570309dd",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/event",
+        "output_id": "out_b632e59d0f9acacf560277f7a7440eba"
+      },
+      {
+        "action_path": "/emit/span_update",
+        "output_id": "out_a22e99fed2e0dde58787b1f1cbdedbcc"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "output_id": "out_b632e59d0f9acacf560277f7a7440eba",
+  "encoding": {
+    "definition_id": "def_005fc55c8eec839d5b30c2f3570309dd",
+    "event_name": "checkout.priced",
+    "fields": [
+      {
+        "name": "checkout.amount",
+        "type": "float"
+      }
+    ],
+    "kind": "event",
+    "output_id": "out_b632e59d0f9acacf560277f7a7440eba",
+    "severity": "INFO",
+    "static": [],
+    "version": 1
+  },
+  "canonical": "{\"definition_id\":\"def_005fc55c8eec839d5b30c2f3570309dd\",\"event_name\":\"checkout.priced\",\"fields\":[{\"name\":\"checkout.amount\",\"type\":\"float\"}],\"kind\":\"event\",\"output_id\":\"out_b632e59d0f9acacf560277f7a7440eba\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+  "encoding_id": "5313c0770d58372068fff0c671f76c3b7a64f7cb203fb293385c4e4fcd4cfa78"
+}

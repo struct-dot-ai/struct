@@ -1,0 +1,15 @@
+{
+  "id": "msg_01ABCD1234basic",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3-5-sonnet-20241022",
+  "content": [
+    { "type": "text", "text": "Hello! How can I help you today?" }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 9
+  }
+}

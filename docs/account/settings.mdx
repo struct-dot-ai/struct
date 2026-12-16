@@ -1,0 +1,91 @@
+---
+title: 'Workspace and billing'
+description: 'Manage your workspace, keys, usage, and plan.'
+---
+
+The sections below describe **Settings** in the app; some tabs are visible to workspace admins only. For CLI setup, use [workspace commands](/reference/cli-auth) and [administration commands](/reference/cli-customize). Ask the person to complete app-only steps when needed; billing changes require a workspace admin.
+
+## Workspace
+
+Members, roles, and the Struct MCP server install for Claude Code and Cursor. See [Fix issues](/agent/jobs/fix-issues).
+
+There are two roles. **Admins** manage billing, keys, and Fix agent configuration (repository settings, scripts, and the custom prompt). **Members** use everything else, including automations.
+
+By default, members can also change connections and the setup built on them. When an admin turns on **Restrict Connections to Admins** on this tab, only admins can:
+
+- add, edit, or remove connections, including the channels, teams, and projects each one triages;
+- add Struct to a Slack channel or remove it from one;
+- change Auto Monitors settings, including how deploys are detected;
+- create, edit, or delete deployment monitors and telemetry monitors.
+
+For now, members can still do these when the switch is on:
+
+- the Slack workspace settings on the Triage page (duplicate suppression, incident channel auto-join, and private investigations);
+- acting on a single monitor, for example muting or routing it;
+- triage guidance and alert rules for a whole category or the workspace, sent through Struct's monitoring actions.
+
+Automations are not covered by the switch: anyone who can create an automation can choose a public Slack channel for it, and Struct's bot joins that channel. See [Automations](/agent/automations).
+
+## API Keys
+
+In **Settings → API Keys**, workspace admins can see each active key's permissions, expiry and prefix. The old Ingest Keys link opens the same page. Choose **Create API key**, give it a name, and review the scopes before creating it. The preset fills in permissions; it doesn't override the scopes you see.
+
+| Preset | Use it for |
+| --- | --- |
+| **SDK & instrumentation** | Send telemetry and fetch [Observation configuration](/observability/observations/overview) with one secret (`telemetry:write`, `observations:read`). |
+| **Telemetry only** | Send traces, metrics and logs without reading configuration. Use this for collectors and OTLP exporters. |
+| **Deployment** | Record releases with the [Deployments API](/reference/deployments-api) (`deployments:write`). |
+| **Read-only** | Inspect the workspace, telemetry, monitors and dashboards. |
+| **Automation & MCP** | Add monitor and dashboard writes and Observation publishing to those reads. |
+| **Custom** | Choose individual scopes. Keep SDK runtime and automation permissions on separate keys. |
+
+With `observations:read`, choose **Selected pairs** for exact service and environment combinations or **Every service and environment** for the whole workspace, including future services. Only selected-pair keys let you add and remove pairs. **Removing the last pair stops all configuration reads.** It doesn't turn on workspace-wide access or stop telemetry delivery.
+
+The secret appears once. Save it directly in your secret manager, never in frontend code, chat or a repository. Each key belongs to the workspace and keeps working if its creator leaves. The [CLI](/reference/cli-monitoring#ingest-and-api-keys) can also set an expiry.
+
+### Rotate a key without adding permissions
+
+Existing keys keep working. There's no required migration to signed `sk-v1.` keys. To rotate or change scopes, first check the key's effective permissions in **API Keys** or `struct keys list`. Don't edit its prefix: that won't convert it.
+
+| Existing access | Replacement |
+| --- | --- |
+| Unsigned `pk-` (not `pk-v2.`) | **Telemetry only**. The SDK preset would add configuration reads. |
+| Signed `pk-v2.` | **SDK & instrumentation** with the same read mode and exactly the same pairs. |
+| Opaque `sk-` or signed `sk-v1.` | Match the effective scopes and read mode. On self-hosted Struct, omit `telemetry:write` if the old API key couldn't actually send. |
+
+If a restricted key has **No pairs granted**, don't replace it with an every-service key. Keep it until it needs a pair, or omit `observations:read` on the replacement. If no permissions remain, revoke it without creating a replacement.
+
+1. Create a replacement in the same workspace. Preserve any expiry with `--expires-at` in the CLI.
+2. Switch each client's secret and restart or redeploy it. Keep `STRUCT_INGEST_KEY` for SDKs and collectors. Verify the intended operation, including configuration reads where needed. Before revoking, you can switch clients back if verification fails.
+3. Revoke the old key by ID. Revocation stops future configuration downloads but doesn't uninstall running Observations. Stop those separately if needed. Cached telemetry may still arrive for up to five minutes, or up to 24 hours during a database outage.
+
+## Usage and billing
+
+Admins only. See your current usage, your plan, and the date it resets. **Manage Billing** opens invoices, payment method, and subscription changes.
+
+Plan details and limits are on [struct.ai/#pricing](https://struct.ai/#pricing). For a custom plan, contact [help@struct.ai](mailto:help@struct.ai).
+
+### Telemetry usage
+
+Telemetry is counted apart from credits, in **metered bytes**: each request's body after decompression, as Struct accepted it (1 GB is 1,000,000,000 bytes). Included telemetry by plan:
+
+- **Free:** 10 GB per period, no overage (telemetry pauses past 10 GB until the next period or a plan change).
+- **Team:** $40/mo, 100 GB included, then $0.40 per started GB of overage (keeps accepting telemetry unless an admin sets a monthly cap below).
+- **Enterprise:** discounted included and overage rates (keeps accepting telemetry unless an admin sets a monthly cap below).
+
+The **Telemetry Usage** section of this tab shows what the workspace has sent this month, or in an earlier month you pick: metered bytes, bytes on the wire, requests and records, metered bytes per day, and the split by signal (traces, logs, metrics, Observations) and by encoding. The **Free Plan**, **Team Plan**, or **Enterprise Plan** card shows usage for the current billing period and its reset time. Free warns from 80% of its included amount and reports the limit reached from 100%. Team shows usage against 100 GB, its monthly price, and the estimated overage charge (part GBs are billed as whole ones) without near/over warnings. Enterprise shows its contracted allowance when available. When telemetry is blocked, the section explains why and when it resumes; **Upgrade**, when shown, takes you to the plans on this tab. After an upgrade, the block lifts once Struct confirms the new plan; **Refresh** reads the figures again.
+
+Admins can also check from the CLI:
+
+```bash
+struct telemetry usage                   # this calendar month so far
+struct telemetry usage --month 2026-10   # an earlier month
+```
+
+The same figures are available to an admin's coding agent through the Struct MCP tool `get_telemetry_usage`. On Free, the answer reports **near** from 80% of the included amount and **over** from 100%, and whether Struct has blocked the workspace's telemetry for the rest of the month. Team's monthly price and estimated usage charge appear in the section and in `struct telemetry usage`; Enterprise contract pricing is governed by the contract.
+
+### Monthly telemetry cap
+
+Admins can cap the workspace's own telemetry on any plan: in the **Monthly Cap** card of the Telemetry Usage section, choose **Set a cap** and enter an amount in GB, from 1 GB to 1,000,000 GB (up to three decimal places). Once the workspace has sent that much in the current calendar month (UTC), Struct refuses its telemetry with HTTP `429` until the month ends, or until you raise or remove the cap with **Change cap**. Struct applies a change at its next usage check, or later while it cannot reach its billing provider. The card shows how much of the cap this month has used; the CLI and the MCP tool show the cap too.
+
+The cap applies where your workspace is billed: it has no effect on a workspace billing doesn't apply to. On the Free plan, telemetry stops at the lower of your monthly cap and the included 10 GB allowance. If Struct says setting a cap is not available yet, it isn't enabled for your workspace yet, and nothing was changed.

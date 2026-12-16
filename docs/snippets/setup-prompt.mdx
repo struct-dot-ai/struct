@@ -1,0 +1,54 @@
+export const SetupPrompt = ({ prompt, id = 'setup-prompt' }) => (
+  <div className="struct-setup-prompt">
+    <div className="struct-prompt-toolbar">
+      <span>Setup prompt</span>
+      <div className="struct-prompt-actions">
+        <button type="button" className="struct-prompt-view-agent" data-struct-view-agent="">
+          <svg
+            aria-hidden="true"
+            focusable="false"
+            data-audience-icon="agents"
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="m4 6 6 6-6 6M13 18h7" />
+          </svg>
+          <span className="struct-audience-action-label">View as agent</span>
+        </button>
+        <button type="button" data-struct-copy-prompt="">
+          Copy prompt
+        </button>
+      </div>
+    </div>
+    <pre id={`${id}-text`} className="struct-prompt-text">
+      <code>{prompt}</code>
+    </pre>
+    <button
+      type="button"
+      className="struct-prompt-expand"
+      aria-expanded="false"
+      aria-controls={`${id}-text`}
+    >
+      <span className="struct-prompt-expand-label">Show full prompt</span>
+      <svg
+        className="struct-prompt-chevron"
+        aria-hidden="true"
+        width="14"
+        height="14"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+      >
+        <path d="m6 9 6 6 6-6" />
+      </svg>
+    </button>
+    <span className="struct-prompt-status" role="status" aria-live="polite" />
+  </div>
+);

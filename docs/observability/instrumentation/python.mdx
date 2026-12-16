@@ -1,0 +1,134 @@
+---
+title: 'Python SDK'
+description: 'Instrument Python services and supported AI libraries.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Instrument Python services and supported AI libraries.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent chooses the startup changes and verifies the signals your application emits. Give it the application repository and access to its secret configuration.
+
+<SetupPrompt
+  prompt={
+    'Set up Python SDK instrumentation for this application. Use https://docs.struct.ai/observability/instrumentation/python.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Set `STRUCT_INGEST_KEY` using [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for telemetry and Observation configuration. For delivery without configuration reads, use **Telemetry only**. Keep credentials in your deployment secret store.
+
+## Configure instrumentation
+
+Install the SDK with the `auto` extra, plus the extra for each AI library you use: `anthropic`, `openai`, `langchain`, `claude-agent-sdk` or `pydantic-ai`.
+
+With struct-sdk 0.4.12 or newer the SDK also instruments OpenAI Chat Completions and streaming calls, and agent frameworks: the `openai-agents`, `mcp`, `google-genai`, `litellm`, `llamaindex` and `autogen` extras, plus CrewAI (1.15.13 or later) and AG2 0.x, which need no extra. Check `pip index versions struct-sdk`: older versions lack some of these, and before 0.4.3 OpenAI coverage is non-streaming Responses calls only.
+
+```bash
+pip install "struct-sdk[auto,anthropic]"
+```
+
+Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI) call it in each worker:
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+)
+```
+
+Or start it without changing code:
+
+```bash
+OTEL_PYTHON_DISTRO=struct \
+STRUCT_INGEST_KEY="$STRUCT_INGEST_KEY" \
+OTEL_SERVICE_NAME=checkout-api \
+opentelemetry-instrument python app.py
+```
+
+By default the SDK covers your whole service. If your service already has its own OpenTelemetry setup, Struct adds its exporters to your tracer and logger providers and still instruments the supported AI libraries, but adds no full-app instrumentation, no logging bridge and no host metrics. Send host metrics through [Any OpenTelemetry SDK](/observability/instrumentation/opentelemetry) or [Your own collector](/observability/instrumentation/opentelemetry#your-own-opentelemetry-collector). Pass `auto_instrument=False` to send only AI agent calls. AI prompt and answer capture is off by default (`ContentCaptureMode.NONE`), including `pydantic-ai` message structure and tool definitions when Struct instruments `pydantic-ai`; opting in with `content_capture` (or `capture_content=True`) emits a one-time `UserWarning` per process. That setting does not filter your app's own log messages, which full-app mode sends.
+
+## Observations options
+
+Keep the default `struct.init()` configuration so you can add signals later without a restart. [Observations](/observability/observations/overview) require the native runtime on CPython 3.12, 3.13 or 3.14.5+ and a key with configuration access. Free-threaded builds are unsupported. An ordinary HTTP trace can arrive even when live capture is unavailable.
+
+Starting in `struct-sdk` 0.5.32, you can change how often the SDK polls or opt out for a process that must run without live capture.
+
+- **Configure the poll interval:** pass `observations_poll_interval_seconds` to `struct.init()`, or set `STRUCT_OBSERVATIONS_POLL_INTERVAL_SECONDS`. Default is `2.0` seconds (with ±20% jitter). Finite positive values clamp to `0.5`–`300.0` seconds; invalid, non-positive, or boolean values fall back to `2.0` seconds. An explicit argument overrides the environment variable. Failed polls use full-jitter exponential backoff capped at `max(30.0, configured_interval)` seconds. A server's `Retry-After` can extend that delay, up to `300.0` seconds.
+
+For example, to poll every ten seconds, adjust the existing startup call.
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    environment="production",
+    observations_poll_interval_seconds=10.0,
+)
+```
+
+**Explicit opt-out.** Only if the service must run without Observations, set `STRUCT_OBSERVATIONS=off` (also accepts `false` or `0`, case-insensitive) or pass `observations=False` to `struct.init()`. An explicit argument takes precedence over the environment. This skips the controller thread, config poller, Observations fork hooks and native ring and delivery threads. Ordinary traces, logs and metrics keep running. Restoring capture requires restarting the process with the opt-out removed.
+
+## Disable GenAI auto-instrumentation
+
+Starting in `struct-sdk` 0.5.32, you can turn off all or individual GenAI library integrations in any mode (full-app or `auto_instrument=False`) while keeping manual `struct.agent()` / `struct.tool()` scopes and full-app instrumentors working:
+
+- **Disable all GenAI integrations:** pass `instrumentation_options={"genai": {"enabled": False}}`, or add `genai` to `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS`. `*` also disables full-app instrumentation; use `genai` to keep it enabled.
+- **Disable or re-enable individual integrations:** pass per-library entries in `instrumentation_options` (or list names in `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS`). Supported GenAI integration names are `ag2`, `anthropic`, `autogen_ext`, `claude_agent_sdk`, `crewai`, `google_genai`, `langchain_core`, `litellm`, `llama_index`, `mcp`, `openai`, `openai_agents`, and `pydantic_ai`.
+- **Precedence:** an explicit per-library `enabled` entry in `instrumentation_options` overrides both `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` and the `genai` group default. An explicit `genai` entry overrides only `genai` or `*` from the environment while preserving individual environment opt-outs.
+
+```python
+import os
+from struct_sdk import struct
+
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    instrumentation_options={
+        "genai": {"enabled": False},
+        # Optional: re-enable a single library
+        "openai": {"enabled": True},
+    },
+)
+```
+
+## Running next to Datadog (ddtrace)
+
+Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, and it sends Struct no copy of what ddtrace already sends to Datadog through OpenTelemetry. With `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, ddtrace exports your app's Python logs or OpenTelemetry metrics to the Datadog Agent, and from `struct-sdk` 0.5.31 Struct no longer uploads a second copy of them from your process. With ddtrace's defaults these settings are off and nothing changes: Struct sends your app's logs itself.
+
+To get the telemetry Datadog receives into Struct, use one of these routes:
+
+1. **Copy it from the Datadog Agent with the Struct Collector.** A Datadog-copy preset for the [Struct Collector](https://github.com/struct-dot-ai/struct-otel-collector) is coming. It copies what your Agent receives, outside your app's process, so your app does no extra work.
+2. **No Datadog Agent: send through one Struct Collector.** Point ddtrace's OpenTelemetry export at a Struct Collector, which sends one copy to Datadog and one to Struct. Your app still exports once. See [Datadog without the Datadog Agent](/observability/instrumentation/datadog-otlp).
+3. **Copy it from your app.** Pass `copy_ddtrace_otel=True` to `struct.init()`, or set `STRUCT_COPY_DDTRACE_OTEL=true`, when you can't run a Collector. Struct then uploads its own copy of every log and metric ddtrace exports, which costs CPU in your app: about 9% of one CPU core at 1,000 logs a second in Struct's lab. The `init()` argument wins over the environment variable.
+
+```python
+struct.init(
+    ingest_key=os.environ["STRUCT_INGEST_KEY"],
+    service_name="checkout-api",
+    copy_ddtrace_otel=True,
+)
+```
+
+When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on the `struct_sdk.auto` logger that names them and this setting.
+
+## Verify the result
+
+Exercise a real operation and follow [signal verification](/observability/instrumentation#verify-instrumentation). Report which signals arrived and which were not configured.
+
+For release-by-release changes, see [Python SDK releases](/changelog/python-sdk).
+
+</div>

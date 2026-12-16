@@ -1,0 +1,70 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.result_size",
+      "description": "Changes the instrument behind one metric name between versions.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": "result['total']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.result_size",
+                  "unit": "{item}",
+                  "value": {
+                    "field": "total"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": "result['total']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "gauge",
+                  "name": "query.result_size",
+                  "unit": "{item}",
+                  "value": {
+                    "field": "total"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

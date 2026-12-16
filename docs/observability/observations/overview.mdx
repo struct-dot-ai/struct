@@ -1,0 +1,317 @@
+---
+title: 'Observations'
+description: 'Add targeted spans, events and metrics to running Python and Node.js services without code changes or redeploys, and verify live delivery.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Observations let you dynamically capture structured events, spans and metrics from running Python and Node.js services using SIL (Struct Instrumentation Language) — with no code edits and no redeploy.
+
+For Node.js guard setup (load hook, Next.js `withStruct`, esbuild, Vite, or `struct-sdk transform`), polling, attribute redaction, and span parenting, see [Live Observations on Node.js](/observability/instrumentation/typescript#live-observations-on-node) and [Node Observation span parenting](/observability/instrumentation/typescript#node-observation-span-parenting). The SIL examples below use Python targets.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your coding agent (Claude Code, Cursor, Codex, or another compatible agent) can read your Python or Node.js codebase, choose high-signal functions to observe, publish Observations through draft/diff/publish via the Struct CLI or MCP server, verify that live rows arrive, and stop noisy captures when they are no longer needed.
+
+<SetupPrompt
+  prompt={
+    'Design and publish Struct Observations for the key code paths in our Python or Node.js services, verify they are delivering real data, and add an Observation-health monitor. Use https://docs.struct.ai/observability/observations/overview.md and https://docs.struct.ai/observability/observations/sil-reference.md (plus https://docs.struct.ai/observability/instrumentation/typescript.md for Node.js). Inspect the codebase first, use the Struct CLI or MCP server, self-confirm delivery with `struct observations verify`, and report what is delivering and any health issues.'
+  }
+/>
+
+## How Observations work
+
+1. **Author SIL** describing the function, execution point, captured values and signal. Check the deployed SDK build for the [supported hooks](/observability/observations/sil-reference#what-can-be-targeted).
+2. **Validate, draft, diff and publish** for one `(service, environment)` scope — either as a permanent **baseline** capture or as a **short-lived, auto-expiring overlay** for live incident triage and investigation.
+3. **Verify live delivery** separately from artifact build status — confirm SDK health is clean and real captured rows are arriving.
+4. **Build monitors and clean up noise** — monitor your new signals, end triage overlays early once diagnosed, and stop or tighten noisy baseline Observations.
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Observations capture live business and operational signals from running Python and Node.js services without modifying application code or redeploying. Start here before writing monitors so your alerts can watch exact domain outcomes, exceptions and internal latencies.
+
+Read the [SIL reference](/observability/observations/sil-reference) for syntax and examples. Use `struct observations guide [topic]` when `struct observations --help` lists `guide`.
+
+## Prerequisites
+
+- A claimed workspace with Struct Observability enabled.
+- **Who can publish:** Any workspace member with a write-capable login can draft, preview, publish and stop Observations through MCP, the CLI or the API, regardless of whether other workspace setup changes are restricted to admins. A workspace API key with the `observations:publish` scope can add Observations, preview its own drafts, and end overlays it published.
+
+- A supported runtime and open-source SDK build:
+  - **Python:** an Observation-capable `struct-sdk` build on CPython 3.12, 3.13, or 3.14 (3.14.5 or later); free-threaded builds aren't supported. Check the version in the deployed process before selecting a hook, especially for `async def` boundaries. Starting in `struct-sdk` 0.5.32, pass `observations=False` or set `STRUCT_OBSERVATIONS=off` to disable Observations, and configure polling with `observations_poll_interval_seconds` or `STRUCT_OBSERVATIONS_POLL_INTERVAL_SECONDS`.
+  - **Node.js / TypeScript:** `@struct-ai/sdk` 0.5.0+ on Node.js 22.15+, 24+, or 26+ with guards enabled via `@struct-ai/sdk/observations` (Node 22.22.3+, 24.13.1+, 26+) or `withStruct` (Next.js). SDK 0.5.1+ also supports `@struct-ai/sdk/esbuild`, `@struct-ai/sdk/vite`, and `struct-sdk transform`; SDK 0.5.3+ adds `observationPollIntervalMs`, Next.js `'use server'` support, and `preserveFileTracing`. See [Live Observations on Node](/observability/instrumentation/typescript#live-observations-on-node).
+- **Observation configuration access:** choose [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for `telemetry:write` and `observations:read`. Set the service and environment explicitly with `--grant <service:environment>` or use `--all-services` for the entire workspace. A telemetry-only key can't fetch configuration. Existing signed `pk-v2.` keys retain their read access.
+- If the service exports to a custom ingest endpoint (`STRUCT_INGEST_URL` other than `https://ingest.struct.ai`), `STRUCT_API_URL` must also be set on the service process so the SDK knows which API host to poll for Observation configuration. On Struct's hosted cloud, set it to `https://obs-api.struct.ai`, the default with Struct's own ingest (Python `struct-sdk` 0.5.34+ and `@struct-ai/sdk` 0.5.4+; earlier versions default to `https://api.struct.ai`, which still answers). If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
+
+## Workflow: validate → draft → diff → publish → verify
+
+An Observation scope uses one `(serviceName, environment)` pair. Copy the target process's exact `service.name` and `resource.deployment.environment.name` from its telemetry. The SDK can set `service.name` via `struct_sdk.init(service_name=...)` or `OTEL_SERVICE_NAME`. Multiple workers can share a scope, for example `jobs/production`. Use a telemetry resource attribute such as `resource.container_app` on Azure Container Apps to identify the worker and its rows. A config read grant covers the scope.
+
+### 1. Inspect the code and write SIL
+
+Read the target Python source files first. Confirm:
+- Exact dotted import path (`module`, e.g., `services.refunds` for `services/refunds.py`).
+- Exact function or `Class.method` (`symbol`).
+- The [hooks supported by the deployed SDK](/observability/observations/sil-reference#what-can-be-targeted). Source-anchored hooks also need an exact match to the running source.
+- Exact parameter/local variable names and attribute/dict keys to read.
+
+### 2. Validate exact SIL bytes
+
+```bash
+struct observations validate --file obs.sil.json --json
+```
+
+Validation runs on Struct's SIL compiler and stores nothing. Fix every diagnostic (`parse`, `schema` or `semantic`) before drafting.
+
+### 3. Create an immutable draft
+
+Save a draft request JSON (`draft.json`). Pass `expectedTargetRevision: 0` when creating a new scope; for an existing scope, read `baselineRevision` from `struct observations status <scope-id> --json`.
+
+```json
+{
+  "serviceName": "checkout-api",
+  "environment": "production",
+  "target": { "kind": "baseline" },
+  "expectedTargetRevision": 0,
+  "operations": [
+    { "kind": "addObservation", "observationId": "refunds.settled" }
+  ]
+}
+```
+
+Create the draft, attaching the exact SIL text with `--document`:
+
+```bash
+struct observations draft --file draft.json --document obs.sil.json --json
+```
+
+Drafting validates against the scope's current state and stores an immutable draft without publishing. Supported baseline operations:
+- `addObservation` — add a new observation taken from `--document`.
+- `setVersions` / `prependVersions` — replace or prepend offered versions for an existing observation.
+- `stopObservation` / `restoreObservation` — pause capture (keeping history) or re-enable it.
+- `removeObservation` — remove the observation from the baseline.
+- `setDescription` — update authoring description without changing definition identity.
+
+For temporary triage and debugging captures that auto-expire, use an **overlay** target instead of `baseline` (see [Short-lived Observations for triage and investigation](#short-lived-observations-for-triage-and-investigation) below).
+
+### 4. Review the diff and publish
+
+```bash
+struct observations diff <draft-id> --json
+struct observations publish <draft-id> --json
+```
+
+If `publish` returns an uncertain or timeout error, retry the **same** `<draft-id>` (publication is idempotent per draft ID). If another change moved the baseline (`target_revision_stale`), read the new `baselineRevision` from `struct observations status <scope-id> --json` and create a fresh draft.
+
+In MCP, `publish_observations` and `stop_observation` return `verification.arguments`.
+Once SDKs have polled and the code has run, pass those arguments to `verify_observations`.
+Check that `scope.headRevision` still matches the receipt's `publicationRevision`. Add
+`observation_id` from the diff to focus the read. Check each expected signal after
+`publishedAt`, including metric samples. Counts can include older traffic.
+
+### 5. Self-confirm live delivery (do not stop at `ready`)
+
+`struct observations status <scope-id> --revision <rev>` checks only whether Struct built the downloadable artifact (`preparing` → `ready`). **Ready does not mean the SDK installed the Observation or that data is arriving.**
+
+Always check live delivery after publishing. Give the SDK time to poll and exercise the target function. Run the following commands when `struct observations --help` lists `verify`.
+
+```bash
+struct observations scopes --json
+struct observations verify <scope-id> --since 1h --json
+```
+
+If the publication receipt includes `verification.argv`, run those arguments with the same server and login after calling the target. The command uses `--revision` to compare the publication with live evidence from the current scope. If `publicationComparison.matchesHead` is false, inspect the newer change. A true `lastTraceOrLogAfterPublication` confirms a later timestamp only. For a stop, let in-flight calls finish and check for continued ordinary traffic without new captures after the SDK picks up the change.
+
+Pass `--observation <observation-id>` to verify one Observation. If your installed CLI lacks `verify`, inspect `struct.observations.health` (`struct telemetry guide observation_health_reports`) and query the expected signal. For events and spans, filter using `struct.observation.id`, `service.name` and `resource.deployment.environment.name`. Query metrics by metric name within the same scope. For a shared scope, add the resource filter that identifies the intended worker and check its rows. `verify` summarizes delivery for the whole scope.
+
+| Field / status | Meaning | Next action |
+| --- | --- | --- |
+| `artifactPending` (`artifact_pending`) | Struct is still building the config artifact for `headRevision` | Wait briefly and re-run `verify` |
+| `unhealthy` (or non-empty `processHealthIssues`) | Running SDK reported an unresolved `struct.observations.health` error (`incompatible`, `target_pending`, `configuration_forbidden`, `capacity_rejected`, etc.) | Read `reason` and `code`, fix the SIL or SDK config, republish and re-verify |
+| `delivering` | Captured traces or logs (`traceCount`, `logCount`), or declared metrics (`metricsSeen`), were found in the window (health events excluded) | Confirmed live — inspect each expected output before building monitors on it |
+| `no_data_yet` | Artifact is ready and no health error is active, but 0 captured rows arrived in the window | Trigger the code path, check `service.name` / `deployment.environment.name` match the scope, or confirm the service restarted with the latest config |
+| `stopped` | Observation is intentionally stopped | No action unless you intend to restore it |
+
+**Completeness checks:** `verify` checks up to **25** Observations per scope (`truncated: true` if more), up to **6** declared metric names per Observation (`metricsTruncated: true` if more), and up to **5 pages × 200** SDK health rows (`healthTruncated: true` if exceeded). Before declaring an entire scope healthy and verified, check those three flags: run targeted `--observation <id>` calls for omitted IDs, query omitted metric names directly, and when `healthTruncated` is true narrow `--since` or page through raw `struct.observations.health` records (folding by `(stream_id, condition_key)` and highest `process_sequence` so recovered conditions are not treated as active).
+
+**Verifying an updated Observation (`setVersions` / `prependVersions`):** historical counts and fresh `lastSeenAt` timestamps do not identify the installed version. Record the publication timestamp, exercise the target afterward, and query for the updated event/span name, changed attributes or changed capture behavior. For metrics-only updates, query the expected metric samples and attributes after publication; `lastSeenAt` covers traces and logs only.
+
+To inspect raw SDK health records directly:
+
+```bash
+struct telemetry guide observation_health_reports
+```
+
+## Publish before the code ships
+
+You can publish a baseline for a function in an upcoming change. The SDK can apply it when
+matching code runs and it receives the configuration. Publishing does not prove that the
+target exists. During a rolling deploy, different processes may report different results.
+
+To tell your coding agent that waiting is intentional, put `[awaiting-code]` alone on the
+first line of the **Observation description** in the new SIL document. Keep the useful
+description on the following lines, within the existing 1 KiB limit. For example, use
+`"description": "[awaiting-code]\nRecords the new checkout outcome."`. The marker belongs
+to the baseline as a whole. A version description or a temporary overlay cannot set it.
+
+An upcoming CLI and server release adds `activationExpectation` to the optional CLI
+projection and MCP `get_observation`. Check `struct observations show --help` for
+`--expectation` before using the second command. If the option or MCP field is missing,
+read `observation.description` in the full detail. Look for the exact first line on a
+baseline with a positive `baselineRevision`.
+
+```bash
+struct observations show checkout.outcome --scope <scope-id> --json
+# Only when --expectation is listed in help
+struct observations show checkout.outcome --scope <scope-id> --expectation --json
+```
+
+The values `awaiting_code` and `current_code` (the default) describe author intent.
+Struct does not watch deployments, clear
+the marker automatically, suppress issues or change when the SDK captures. A stopped
+Observation stays stopped. Check artifact failures and unrelated SDK errors immediately.
+
+After rollout, exercise the path, verify delivery in the right environment and check the
+actual values. Investigate a continuing mismatch. Once verified, draft a baseline
+`setDescription` at the current baseline revision with the original text minus the marker
+line. Inspect the diff and publish. This preserves definition identity. Neither the marker
+nor its removal is required for capture.
+
+## Edit a published Observation
+
+To change an Observation that is already published, such as tightening its `when` condition, start from its exact published SIL. Don't rewrite it from memory.
+
+Any workspace member with a write-capable login can edit and publish Observations through MCP, the CLI or the API. An API key with `observations:publish` can read definitions but can't draft `setVersions`; it is refused with `api_key_observation_operation_not_permitted`.
+
+1. **Read it.** Run `struct observations show <observation-id> --scope <scope-id> --json`, or call the MCP tool `get_observation` with `scope_id` and `observation_id`. The result lists every version, overlays first. Each version has its `definitionId`, its owner in `memberships` (`baseline` or an overlay ID) and its `content`: `source` (the exact SIL text), `runtime` and `languageVersion`. The result also has the scope's `baselineRevision` and each overlay's `revision`.
+2. **Build the document from text.** Take only one owner's `memberships`, in their returned order; copying all owners into the baseline would make an overlay's temporary versions permanent. For each membership, find the version with the same `definitionId` and put its `content.source` unchanged, as raw JSON text, into `versions[].definition`. Take `description` from that membership, omitting it when null: two owners can share a definition with different descriptions. Set the document's top-level `runtime` and `version` from the content's `runtime` and `languageVersion`. `jq -r '.observation.versions[0].content.source'` prints a source exactly. Don't parse and re-serialize `source`: SIL keeps `1` and `1.0` distinct and preserves `-0.0` and large integers, which JSON parsers change. Read `content.definition` for understanding only.
+3. **Edit only what you mean to change** in that text, then validate the document.
+4. **Draft `setVersions`** for the same owner. For the baseline, use `target: {"kind": "baseline"}` and `expectedTargetRevision` set to the scope's `baselineRevision`. For an overlay, target that overlay with its `revision`; when the observation is also in the baseline, add `{"observationId": "<id>", "baselineRevision": <observation.baselineRevision>}` to the draft's `dependencies`. Attach the document with `--document`. Unchanged versions keep their definition IDs; only the edited one gets a new ID.
+
+```json
+{
+  "serviceName": "checkout-api",
+  "environment": "production",
+  "target": { "kind": "baseline" },
+  "expectedTargetRevision": 7,
+  "operations": [
+    { "kind": "setVersions", "observationId": "refunds.settled" }
+  ]
+}
+```
+
+5. **Review the field changes.** `struct observations diff <draft-id> --json` lists before/after per observation and counts the whole draft in `summary`. Then run `struct observations diff <draft-id> --observation refunds.settled --json`, or the MCP tool `diff_observations` with `observation_ids`, for the changed fields of up to 50 observations. Each field is a `path` (such as `["when"]`) with `before` and `after` as exact JSON text, so check that only the field you edited appears.
+6. **Publish** the draft, then verify the updated Observation as in step 5 of the workflow.
+
+If publication is refused with `target_revision_stale`, someone published in between: read the Observation again and redo the edit on the new source.
+
+For an overlay edit, `baseline_dependency_stale` means the Observation's baseline changed or was removed after you read it. Read it again, check that the overlay edit still makes sense, and create a fresh draft with the new `baselineRevision` in `dependencies`.
+
+## Hide an empty scope without losing history
+
+If `struct observations --help` lists `archive-scope`, a person with Configure access and a
+write-capable login can run `struct observations archive-scope <scope-id>`. Remove all baseline
+Observations (even paused ones), end or wait out overlays and previews, then wait for the empty
+configuration to be ready. Archiving hides the service and environment from normal scope
+lists; it does not change SDK downloads or stop anything.
+
+Use `struct observations scopes --include-archived` to find it and
+`struct observations history <scope-id>` to read past changes. To reuse the pair, create and publish a fresh draft for it.
+The same scope returns to the normal list only when the publish succeeds.
+
+## Short-lived Observations for triage and investigation
+
+During active alert triage, incident investigation, or debugging a hard-to-reproduce production issue, you often need targeted live evidence (specific function arguments, locals, return values, branch outcomes, or exception details) without modifying permanent baseline monitoring or opening a debug-logging PR.
+
+Use a **temporary overlay**: an isolated, time-bounded set of Observations that **auto-expires automatically** (the SDK enforces the deadline on a suspend-aware clock even if your session ends).
+
+For Node.js services running `@struct-ai/sdk` 0.5+, see [Temporary Node Observations](/observability/instrumentation/typescript#temporary-node-observations). When an overlay ends or expires, the current baseline is restored. Ending an overlay early stops new admissions; an already admitted pair can finish before its original deadline.
+
+### Create a short-lived triage overlay
+
+Save `overlay-draft.json` with `target: {"kind": "overlay", "id": "<triage-id>"}`, `expectedTargetRevision: 0`, and `completion` (`expiresAfterSeconds` or timezone-aware `expiresAt`):
+
+```json
+{
+  "serviceName": "checkout-api",
+  "environment": "production",
+  "target": { "kind": "overlay", "id": "triage-webhook-500s" },
+  "completion": { "expiresAfterSeconds": 1800 },
+  "expectedTargetRevision": 0,
+  "operations": [
+    { "kind": "addObservation", "observationId": "triage.webhook.payload_state" }
+  ]
+}
+```
+
+Validate, draft, diff and publish it the same way as a baseline Observation.
+
+```bash
+struct observations validate --file triage.sil.json --json
+struct observations draft --file overlay-draft.json --document triage.sil.json --json
+struct observations diff <draft-id> --json
+struct observations publish <draft-id> --json
+```
+
+Read SDK health and captured rows using the verification procedure above. Filter logs or traces by `struct.observation.id = 'triage.webhook.payload_state' AND service.name = 'checkout-api' AND resource.deployment.environment.name = 'production'`.
+
+### Extend or end a triage overlay early
+
+List active overlays and read the overlay's current `revision` from `overlays[].revision`:
+
+```bash
+struct observations status <scope-id> --observations --json
+```
+
+Once root cause is confirmed, end the overlay immediately instead of waiting for expiry (`endOverlay` must be the only operation in its draft, using that overlay's `revision` as `expectedTargetRevision`):
+
+```json
+{
+  "serviceName": "checkout-api",
+  "environment": "production",
+  "target": { "kind": "overlay", "id": "triage-webhook-500s" },
+  "expectedTargetRevision": 1,
+  "operations": [
+    { "kind": "endOverlay" }
+  ]
+}
+```
+
+Draft and publish that file to withdraw all temporary captures from the overlay. To extend an active overlay instead, publish a draft with `{"kind": "setOverlayExpiry", "completion": {"expiresAfterSeconds": 1800}}`. Note that `struct observations stop` acts on **baseline** observations only — always use `endOverlay` to terminate an overlay. If a triage capture proves useful long term, publish it cleanly to `"target": {"kind": "baseline"}`.
+
+## Monitor what you captured
+
+A baseline Observation records a signal for future requests. A [monitor](/observability/monitors/create) evaluates a condition on telemetry over time. You can reuse existing telemetry without adding an Observation. For a gap, verify the actual values after publishing. For example, record every checkout outcome before alerting on the fraction of payments declined.
+
+Use an Observation preview only when requested or when uncertainty about a hot path calls for a volume estimate. Use a monitor preview to replay the alert condition. Check the saved rule, scheduled evaluations and notification delivery separately.
+
+## Monitor Observation health
+
+Add an Observation-health monitor for every scope that uses Observations so binding failures, incompatibilities or config-poll refusals alert automatically:
+
+```bash
+struct telemetry guide observation_health
+```
+
+Set `noDataBehavior` to `ignore` and `forSeconds` to `0` (or a brief hold). Remember that `struct.observations.health` records describe Observation configuration and binding health — they do not prove application telemetry is arriving.
+
+## Clean up noisy or obsolete Observations
+
+Inspect captured volume with `struct telemetry usage --json` or a count query filtered by `struct.observation.id`:
+
+```bash
+struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "scalar", "queries": [{"name": "rows", "signal": "logs", "filter": "struct.observation.id = '\''refunds.settled'\'' AND service.name = '\''checkout-api'\'' AND resource.deployment.environment.name = '\''production'\''", "aggregation": "count()"}]}'
+```
+
+To tighten a noisy Observation, add a `when` predicate in a new version (`setVersions`) so it records only failures or slow calls. To stop a baseline Observation completely:
+
+```bash
+struct observations status <scope-id> --json   # read baselineRevision
+struct observations stop <observation-id> --scope <scope-id> --expected-revision <baseline-rev> --json
+```
+
+</div>

@@ -1,0 +1,1211 @@
+"""AWS client-operation telemetry: real boto3/botocore and aiobotocore clients.
+
+Every call goes over real HTTP to ``fake_aws.FakeAws`` on 127.0.0.1, so the
+clients' own serializers, SigV4 signing, retry handler and parsers run, and
+OpenTelemetry contrib's botocore instrumentor runs as installed by full-app
+mode. Contracts covered here:
+
+* Owned mode: one CLIENT span per API operation, named ``{service}.{operation}``,
+  with rpc.system/service/method, region, endpoint, request id and status,
+  nested under the caller's span. The transport beneath it (urllib3, or
+  aiohttp-client for aiobotocore) is instrumented but suppressed, so there is
+  no duplicate HTTP span.
+* Every request on the wire, retries included, carries an X-Ray header naming
+  its operation span and trace, and no ``traceparent``.
+* Retries stay inside one span (``retry_attempts`` counts retries, not the
+  first attempt); terminal errors, a bodiless HEAD 404 included, mark it ERROR
+  with the service's error text and reach the caller unchanged.
+* aiobotocore: concurrent operations each nest under their caller; a call
+  cancelled while its request is in flight ends its span exactly once without
+  context-detach errors.
+* Clients created before ``init()`` are traced; a repeated ``init()`` adds no
+  second span.
+* Opt-outs: per-library options, OTEL_PYTHON_DISABLED_INSTRUMENTATIONS and
+  ``auto_instrument=False``. With the AWS instrumentors off, only a generic
+  transport span is left (urllib3 for botocore, aiohttp-client for
+  aiobotocore), which carries no AWS operation identity.
+* Attach mode instruments nothing; AWS operation spans reach Struct only when
+  the host instruments botocore itself, once, without changing the host's copy.
+* No credential, secret value or request/response body reaches the OTLP wire;
+  identifiers the instrumentor records can be redacted.
+* Bedrock Runtime is the exception: contrib's GenAI events carry prompt and
+  completion text in their log bodies when
+  OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true, whatever Struct's
+  ``content_capture`` says, and ``redact_attributes`` does not reach bodies.
+* Under ddtrace, Struct still records botocore and aiobotocore operations but
+  propagates nothing: no trace header, and no traceparent written into SNS
+  message attributes or Lambda payloads, so Datadog's context stays the only one
+  the request carries; urllib3 is left to ddtrace. Without ddtrace, contrib's
+  message propagation is unchanged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import types
+from typing import Any, Iterator, Optional, Sequence
+from urllib.parse import parse_qs
+
+import boto3
+import pytest
+from aiobotocore.session import get_session
+from botocore.config import Config
+from botocore.exceptions import ClientError, EndpointConnectionError
+from opentelemetry import trace
+from opentelemetry.instrumentation.aiohttp_client import AioHttpClientInstrumentor
+from opentelemetry.instrumentation.botocore import AiobotocoreInstrumentor, BotocoreInstrumentor
+from opentelemetry.instrumentation.urllib3 import URLLib3Instrumentor
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.trace import SpanKind, StatusCode
+
+from struct_sdk import core
+from struct_sdk._otel_logs import LogRecordExportResult
+from struct_sdk.core import StructSDK, _patched_integrations
+
+from . import fake_aws
+from .fake_aws import FakeAws
+
+REGION = "us-west-2"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_aws(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the explicit synthetic credentials and local endpoint below; no
+    profile, environment credential, container or instance metadata lookup."""
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.setenv("AWS_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", os.devnull)
+    _patched_integrations.clear()
+
+
+@pytest.fixture()
+def aws() -> Iterator[FakeAws]:
+    with FakeAws() as fake:
+        yield fake
+
+
+@pytest.fixture()
+def sdk() -> StructSDK:
+    return StructSDK()
+
+
+class _Captured:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.spans: list[ReadableSpan] = []
+        self.logs: list[Any] = []
+
+    def aws_spans(self) -> list[ReadableSpan]:
+        with self.lock:
+            return [s for s in self.spans if s.attributes and s.attributes.get("rpc.system") == "aws-api"]
+
+    def named(self, name: str) -> list[ReadableSpan]:
+        with self.lock:
+            return [s for s in self.spans if s.name == name]
+
+
+@pytest.fixture()
+def captured(monkeypatch: pytest.MonkeyPatch) -> _Captured:
+    cap = _Captured()
+
+    def export(self: Any, spans: Sequence[ReadableSpan], *a: Any, **k: Any) -> SpanExportResult:
+        with cap.lock:
+            cap.spans.extend(spans)
+        return SpanExportResult.SUCCESS
+
+    def log_export(self: Any, batch: Sequence[Any], *a: Any, **k: Any) -> LogRecordExportResult:
+        # Struct's own Observation health records take this logs path while no native queue runs.
+        # They are not what these tests export.
+        records = (getattr(item, "log_record", item) for item in batch)
+        with cap.lock:
+            cap.logs.extend(
+                r for r in records if not str(getattr(r, "event_name", "") or "").startswith("struct.observations.")
+            )
+        return LogRecordExportResult.SUCCESS
+
+    monkeypatch.setattr(core.OTLPSpanExporter, "export", export)
+    monkeypatch.setattr(core.OTLPLogExporter, "export", log_export)
+    return cap
+
+
+class _InMemorySpanExporter(SpanExporter):
+    def __init__(self) -> None:
+        self.spans: list[ReadableSpan] = []
+
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        self.spans.extend(spans)
+        return SpanExportResult.SUCCESS
+
+
+def _init(sdk: StructSDK, **kwargs: Any) -> None:
+    sdk.init(ingest_key="pk-test", service_name="journal-writer", endpoint="http://localhost:4318", **kwargs)
+
+
+def _flush(sdk: StructSDK) -> None:
+    assert sdk._tracer_provider is not None and sdk._logger_provider is not None
+    sdk._tracer_provider.force_flush()
+    sdk._logger_provider.force_flush()
+
+
+def _config(total_attempts: int = 3) -> Config:
+    # botocore's "max_attempts" counts retries; "total_max_attempts" counts
+    # the first attempt too.
+    return Config(
+        s3={"addressing_style": "path"},
+        retries={"mode": "standard", "total_max_attempts": total_attempts},
+        connect_timeout=2,
+        read_timeout=5,
+    )
+
+
+def _session() -> boto3.Session:
+    return boto3.Session(
+        aws_access_key_id=fake_aws.ACCESS_KEY_ID,
+        aws_secret_access_key=fake_aws.SECRET_ACCESS_KEY,
+        aws_session_token=fake_aws.SESSION_TOKEN,
+        region_name=REGION,
+    )
+
+
+def _client(service: str, endpoint: str, total_attempts: int = 3) -> Any:
+    return _session().client(service, endpoint_url=endpoint, config=_config(total_attempts))
+
+
+def _call_each_service(aws: FakeAws) -> None:
+    """The operations Struct's server makes, one per protocol family it uses."""
+    s3 = _client("s3", aws.endpoint)
+    s3.put_object(Bucket="journals", Key="journals/run-1.json", Body=fake_aws.OBJECT_BODY)
+    assert s3.get_object(Bucket="journals", Key="journals/run-1.json")["Body"].read() == fake_aws.OBJECT_BODY
+    s3.list_objects_v2(Bucket="journals", Prefix="journals/")
+    secret = _client("secretsmanager", aws.endpoint).get_secret_value(SecretId="struct/sample-fixture")
+    assert secret["SecretString"] == fake_aws.SECRET_STRING
+    _client("sts", aws.endpoint).assume_role(
+        RoleArn="arn:aws:iam::000000000000:role/struct", RoleSessionName="struct-fixture", ExternalId="ext-fixture"
+    )
+    _client("dynamodb", aws.endpoint).describe_table(TableName="fixture-table")
+    _client("sqs", aws.endpoint).send_message(QueueUrl=fake_aws.QUEUE_URL, MessageBody="sample-message-body-never-exported")
+    _client("logs", aws.endpoint).filter_log_events(logGroupName="/struct/sample", filterPattern="ERROR")
+
+
+_EXPECTED_OPERATIONS = [
+    ("S3", "PutObject"),
+    ("S3", "GetObject"),
+    ("S3", "ListObjectsV2"),
+    ("Secrets Manager", "GetSecretValue"),
+    ("STS", "AssumeRole"),
+    ("DynamoDB", "DescribeTable"),
+    ("SQS", "SendMessage"),
+    ("CloudWatch Logs", "FilterLogEvents"),
+]
+
+
+def _xray(span: ReadableSpan) -> tuple[str, str]:
+    trace_id = f"{span.context.trace_id:032x}"
+    return f"1-{trace_id[:8]}-{trace_id[8:]}", f"{span.context.span_id:016x}"
+
+
+# ---------------------------------------------------------------------------
+# Owned mode: Struct instruments the installed clients
+# ---------------------------------------------------------------------------
+
+
+def test_each_operation_is_one_client_span_nested_under_the_caller(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+    assert BotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert URLLib3Instrumentor().is_instrumented_by_opentelemetry
+
+    with trace.get_tracer("app").start_as_current_span("sync-journals") as parent:
+        _call_each_service(aws)
+    _flush(sdk)
+
+    spans = captured.aws_spans()
+    assert [(s.attributes["rpc.service"], s.attributes["rpc.method"]) for s in spans] == _EXPECTED_OPERATIONS
+    port = int(aws.endpoint.rsplit(":", 1)[1])
+    for span, request in zip(spans, aws.requests):
+        attributes = span.attributes
+        assert span.name == f"{attributes['rpc.service']}.{attributes['rpc.method']}"
+        assert span.kind is SpanKind.CLIENT
+        assert span.status.status_code is StatusCode.UNSET
+        assert span.parent is not None and span.parent.span_id == parent.get_span_context().span_id
+        assert span.context.trace_id == parent.get_span_context().trace_id
+        assert attributes["cloud.region"] == REGION
+        assert (attributes["server.address"], attributes["server.port"]) == ("127.0.0.1", port)
+        assert attributes["http.status_code"] == 200
+        assert attributes["retry_attempts"] == 0
+        assert attributes["aws.request_id"]
+        assert span.end_time is not None and span.start_time is not None and span.end_time > span.start_time
+        # The X-Ray header is the only one AWS propagates; it names this span.
+        root, parent_id = _xray(span)
+        assert request.headers["x-amzn-trace-id"] == f"Root={root};Parent={parent_id};Sampled=1"
+        assert "traceparent" not in request.headers
+    # urllib3 is instrumented, but botocore suppresses HTTP instrumentation
+    # inside its operation span: no duplicate transport span.
+    assert [s for s in captured.spans if s.instrumentation_scope.name.endswith("urllib3")] == []
+    assert len(captured.spans) == len(_EXPECTED_OPERATIONS) + 1
+
+
+def test_service_extensions_add_their_standard_identifiers(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+
+    _call_each_service(aws)
+    _flush(sdk)
+
+    by_method = {s.attributes["rpc.method"]: s.attributes for s in captured.aws_spans()}
+    assert by_method["GetSecretValue"]["aws.secretsmanager.secret.arn"] == fake_aws.SECRET_ARN
+    assert by_method["DescribeTable"]["aws.dynamodb.table_names"] == ("fixture-table",)
+    assert by_method["SendMessage"]["messaging.system"] == "aws.sqs"
+    assert by_method["SendMessage"]["messaging.message.id"] == "fixture-message-id"
+
+
+def test_retries_stay_in_one_span_and_terminal_errors_mark_it(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+    s3 = _client("s3", aws.endpoint, total_attempts=3)
+    secrets = _client("secretsmanager", aws.endpoint)
+
+    aws.fail("GetObject", 500, 503)
+    s3.get_object(Bucket="journals", Key="journals/run-1.json")
+    aws.fail("PutObject", 500, 500, 500)
+    with pytest.raises(ClientError) as exhausted:
+        s3.put_object(Bucket="journals", Key="journals/run-2.json", Body=b"{}")
+    aws.fail("GetSecretValue", 400, code="ResourceNotFoundException")
+    with pytest.raises(ClientError) as missing:
+        secrets.get_secret_value(SecretId="struct/missing")
+    _flush(sdk)
+
+    assert aws.operations() == ["GetObject"] * 3 + ["PutObject"] * 3 + ["GetSecretValue"]
+    get, put, secret = captured.aws_spans()
+    assert get.attributes["retry_attempts"] == 2
+    assert get.status.status_code is StatusCode.UNSET
+    get_requests = [r for r in aws.requests if r.operation == "GetObject"]
+    assert len(get_requests) == 3
+    assert [r.headers["x-amzn-trace-id"] for r in get_requests] == [
+        f"Root={_xray(get)[0]};Parent={_xray(get)[1]};Sampled=1"
+    ] * 3
+    assert not [r for r in aws.requests if "traceparent" in r.headers]
+    # The caller sees botocore's own exception, after its own retries.
+    assert exhausted.value.response["Error"]["Code"] == "InternalError"
+    assert exhausted.value.response["ResponseMetadata"]["RetryAttempts"] == 2
+    assert put.attributes["retry_attempts"] == 2
+    assert put.attributes["http.status_code"] == 500
+    assert put.status.status_code is StatusCode.ERROR
+    assert missing.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    assert secret.attributes["http.status_code"] == 400
+    assert secret.status.status_code is StatusCode.ERROR
+    # The service's own error text is exported, in the status and the event.
+    assert secret.status.description is not None
+    assert "fixture ResourceNotFoundException" in secret.status.description
+    # The modeled exception class botocore raised, recorded as-is.
+    assert type(missing.value).__name__ == "ResourceNotFoundException"
+    assert [e.attributes["exception.type"] for e in secret.events] == [
+        "botocore.errorfactory.ResourceNotFoundException"
+    ]
+
+
+def test_transport_failure_ends_the_span_as_an_error(sdk: StructSDK, captured: _Captured) -> None:
+    _init(sdk)
+    with FakeAws() as closed:
+        endpoint = closed.endpoint
+    client = _client("secretsmanager", endpoint, total_attempts=1)
+
+    with pytest.raises(EndpointConnectionError):
+        client.get_secret_value(SecretId="struct/sample-fixture")
+    _flush(sdk)
+
+    (span,) = captured.aws_spans()
+    assert span.name == "Secrets Manager.GetSecretValue"
+    assert span.status.status_code is StatusCode.ERROR
+    assert "http.status_code" not in span.attributes
+
+
+def test_bodiless_head_404_marks_the_span_error(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    _init(sdk)
+    aws.fail("HeadObject", 404, code="NotFound")
+
+    with pytest.raises(ClientError) as missing:
+        _client("s3", aws.endpoint).head_object(Bucket="journals", Key="journals/missing.json")
+    _flush(sdk)
+
+    # HEAD responses have no body: botocore names the error from the status.
+    assert missing.value.response["Error"]["Code"] == "404"
+    assert [r.operation for r in aws.requests] == ["HeadObject"]
+    (span,) = captured.aws_spans()
+    assert span.name == "S3.HeadObject"
+    assert span.attributes["http.status_code"] == 404
+    assert span.attributes["retry_attempts"] == 0
+    assert span.status.status_code is StatusCode.ERROR
+    assert [e.attributes["exception.type"] for e in span.events] == ["botocore.exceptions.ClientError"]
+
+
+def test_duration_covers_the_wire_call(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    _init(sdk)
+    aws.delay_seconds["GetSecretValue"] = 0.25
+
+    _client("secretsmanager", aws.endpoint).get_secret_value(SecretId="struct/sample-fixture")
+    _flush(sdk)
+
+    (span,) = captured.aws_spans()
+    assert span.end_time is not None and span.start_time is not None
+    assert span.end_time - span.start_time >= 250_000_000
+
+
+# ---------------------------------------------------------------------------
+# aiobotocore
+# ---------------------------------------------------------------------------
+
+
+def _async_client(endpoint: str) -> Any:
+    def create(service: str) -> Any:
+        return get_session().create_client(
+            service,
+            region_name=REGION,
+            endpoint_url=endpoint,
+            aws_access_key_id=fake_aws.ACCESS_KEY_ID,
+            aws_secret_access_key=fake_aws.SECRET_ACCESS_KEY,
+            aws_session_token=fake_aws.SESSION_TOKEN,
+            config=_config(),
+        )
+
+    return create
+
+
+def test_async_operations_nest_under_their_caller_concurrently(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+    assert AiobotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert AioHttpClientInstrumentor().is_instrumented_by_opentelemetry
+    create = _async_client(aws.endpoint)
+    tracer = trace.get_tracer("app")
+    aws.fail("GetObject", 500)
+
+    async def main() -> dict[str, int]:
+        async with create("s3") as s3, create("secretsmanager") as secrets:
+
+            async def batch(name: str) -> int:
+                with tracer.start_as_current_span(name) as span:
+                    await asyncio.gather(
+                        *(s3.put_object(Bucket="journals", Key=f"{name}/{i}.json", Body=b"{}") for i in range(3)),
+                        secrets.get_secret_value(SecretId=fake_aws.SECRET_ARN),
+                    )
+                    return span.get_span_context().span_id
+
+            first, second = await asyncio.gather(batch("tenant-a"), batch("tenant-b"))
+            with tracer.start_as_current_span("retrying") as span:
+                await s3.get_object(Bucket="journals", Key="journals/run-1.json")
+                retrying = span.get_span_context().span_id
+            return {"tenant-a": first, "tenant-b": second, "retrying": retrying}
+
+    parents = asyncio.run(main())
+    _flush(sdk)
+
+    spans = captured.aws_spans()
+    assert len(spans) == 9
+    children: dict[int, list[str]] = {}
+    for span in spans:
+        assert span.parent is not None
+        children.setdefault(span.parent.span_id, []).append(span.name)
+    for name in ("tenant-a", "tenant-b"):
+        assert sorted(children[parents[name]]) == ["S3.PutObject"] * 3 + ["Secrets Manager.GetSecretValue"]
+    (get,) = [s for s in spans if s.name == "S3.GetObject"]
+    assert children[parents["retrying"]] == ["S3.GetObject"]
+    assert get.attributes["retry_attempts"] == 1
+    # Every request, the retried GetObject's two included, names its operation span.
+    by_span_id = {_xray(span)[1]: span for span in spans}
+    assert len(aws.requests) == 10
+    for request in aws.requests:
+        assert "traceparent" not in request.headers
+        root, parent_id = request.headers["x-amzn-trace-id"].removesuffix(";Sampled=1").split(";")
+        span = by_span_id[parent_id.removeprefix("Parent=")]
+        assert root == f"Root={_xray(span)[0]}"
+        assert request.operation == span.attributes["rpc.method"]
+    assert [s for s in captured.spans if s.instrumentation_scope.name.endswith("aiohttp_client")] == []
+
+
+def test_cancelled_async_call_ends_its_span_once_and_keeps_context(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, caplog: pytest.LogCaptureFixture
+) -> None:
+    _init(sdk)
+    create = _async_client(aws.endpoint)
+    tracer = trace.get_tracer("app")
+    arrived = aws.hold("ListObjectsV2")
+    caplog.set_level(logging.DEBUG)
+
+    async def main() -> Optional[int]:
+        async with create("s3") as s3:
+            with tracer.start_as_current_span("caller") as caller:
+                task = asyncio.ensure_future(s3.list_objects_v2(Bucket="journals"))
+                # Cancel only once the request is on the server, not during setup.
+                assert await asyncio.to_thread(arrived.wait, 10)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                aws.release()
+                assert trace.get_current_span() is caller
+                await s3.put_object(Bucket="journals", Key="after-cancel.json", Body=b"{}")
+                return caller.get_span_context().span_id
+
+    caller_id = asyncio.run(main())
+    _flush(sdk)
+
+    listed, put = captured.aws_spans()
+    assert listed.name == "S3.ListObjectsV2" and put.name == "S3.PutObject"
+    assert listed.parent is not None and put.parent is not None
+    assert listed.parent.span_id == put.parent.span_id == caller_id
+    # OpenTelemetry records only Exception subclasses, so cancellation leaves
+    # the status unset and adds no exception event.
+    assert listed.status.status_code is StatusCode.UNSET and listed.events == ()
+    assert len(captured.named("S3.ListObjectsV2")) == 1
+    assert not [r for r in caplog.records if "detach" in r.getMessage().lower()]
+
+
+# ---------------------------------------------------------------------------
+# Initialization order and opt-outs
+# ---------------------------------------------------------------------------
+
+
+def test_clients_created_before_init_are_traced_and_repeat_init_adds_nothing(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    early = _client("s3", aws.endpoint)
+
+    _init(sdk)
+    _init(sdk)
+    early.put_object(Bucket="journals", Key="early.json", Body=b"{}")
+    _flush(sdk)
+
+    assert [s.name for s in captured.aws_spans()] == ["S3.PutObject"]
+
+
+@pytest.mark.parametrize(
+    "opt_out",
+    [
+        {"instrumentation_options": {"botocore": {"enabled": False}, "aiobotocore": {"enabled": False}}},
+        {"env": "botocore,aiobotocore"},
+    ],
+    ids=["instrumentation_options", "OTEL_PYTHON_DISABLED_INSTRUMENTATIONS"],
+)
+def test_opting_out_leaves_only_a_generic_http_span(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, opt_out: dict[str, Any]
+) -> None:
+    if "env" in opt_out:
+        monkeypatch.setenv("OTEL_PYTHON_DISABLED_INSTRUMENTATIONS", opt_out["env"])
+    _init(sdk, **{k: v for k, v in opt_out.items() if k != "env"})
+
+    _client("secretsmanager", aws.endpoint).get_secret_value(SecretId="struct/sample-fixture")
+    _flush(sdk)
+
+    assert not BotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert not AiobotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert captured.aws_spans() == []
+    # The transport span says POST to an address; nothing names the service
+    # or operation, so it is not AWS client-operation coverage.
+    (http,) = captured.spans
+    assert http.instrumentation_scope.name.endswith("urllib3")
+    assert http.name == "POST"
+    assert not {k for k in http.attributes if k.startswith(("rpc.", "aws.", "cloud."))}
+
+
+def test_async_opt_out_leaves_only_a_generic_aiohttp_span(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk, instrumentation_options={"botocore": {"enabled": False}, "aiobotocore": {"enabled": False}})
+
+    async def main() -> None:
+        async with _async_client(aws.endpoint)("s3") as s3:
+            await s3.put_object(Bucket="journals", Key="k.json", Body=b"{}")
+
+    asyncio.run(main())
+    _flush(sdk)
+
+    assert captured.aws_spans() == []
+    (http,) = captured.spans
+    assert http.instrumentation_scope.name.endswith("aiohttp_client")
+    assert http.name == "PUT"
+    assert not {k for k in http.attributes if k.startswith(("rpc.", "aws.", "cloud."))}
+
+
+def test_ai_only_mode_traces_no_aws_operations(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    _init(sdk, auto_instrument=False)
+
+    _client("s3", aws.endpoint).put_object(Bucket="journals", Key="k.json", Body=b"{}")
+    _flush(sdk)
+
+    assert not BotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert captured.spans == []
+    assert "x-amzn-trace-id" not in aws.requests[0].headers
+
+
+# ---------------------------------------------------------------------------
+# Attach mode: the host owns instrumentation
+# ---------------------------------------------------------------------------
+
+
+def _host_provider() -> tuple[TracerProvider, _InMemorySpanExporter]:
+    exporter = _InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    trace.set_tracer_provider(provider)
+    return provider, exporter
+
+
+def test_attach_mode_adds_no_aws_instrumentation(sdk: StructSDK, captured: _Captured, aws: FakeAws) -> None:
+    provider, host = _host_provider()
+    _init(sdk)
+
+    with provider.get_tracer("host").start_as_current_span("host-request"):
+        _client("s3", aws.endpoint).put_object(Bucket="journals", Key="k.json", Body=b"{}")
+    provider.force_flush()
+
+    assert not BotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert [s.name for s in captured.spans] == ["host-request"]
+    assert [s.name for s in host.spans] == ["host-request"]
+
+
+def test_attach_mode_copies_aws_spans_the_host_instruments_once(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    provider, host = _host_provider()
+    BotocoreInstrumentor().instrument(tracer_provider=provider)
+    try:
+        _init(sdk)
+        _client("secretsmanager", aws.endpoint).get_secret_value(SecretId="struct/sample-fixture")
+        provider.force_flush()
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    (copy,) = captured.aws_spans()
+    (original,) = [s for s in host.spans if s.attributes and s.attributes.get("rpc.system") == "aws-api"]
+    assert copy.name == original.name == "Secrets Manager.GetSecretValue"
+    assert copy.context.span_id == original.context.span_id
+    # Struct's copy keeps the host's resource and adds only its own export identity.
+    assert dict(original.resource.attributes).items() <= dict(copy.resource.attributes).items()
+
+
+# ---------------------------------------------------------------------------
+# Data safety
+# ---------------------------------------------------------------------------
+
+
+class _WireReceiver:
+    """Keeps the raw OTLP request bodies Struct's exporter sends."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+        self.bodies: list[bytes] = []
+        self.spans: list[Any] = []
+        receiver = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if self.path.endswith("/v1/traces"):
+                    receiver.bodies.append(body)
+                    request: Any = ExportTraceServiceRequest()
+                    request.ParseFromString(body)
+                    receiver.spans += [s for r in request.resource_spans for ss in r.scope_spans for s in ss.spans]
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    @staticmethod
+    def attributes(span: Any) -> dict[str, Any]:
+        return {a.key: a.value.string_value or a.value.int_value for a in span.attributes}
+
+
+def test_no_credentials_secrets_or_bodies_reach_the_wire(
+    sdk: StructSDK, aws: FakeAws, real_otlp_export: None
+) -> None:
+    receiver = _WireReceiver()
+    try:
+        sdk.init(ingest_key="pk-test", endpoint=receiver.endpoint)
+        _call_each_service(aws)
+        aws.fail("GetSecretValue", 400, code="AccessDeniedException")
+        with pytest.raises(ClientError):
+            _client("secretsmanager", aws.endpoint).get_secret_value(SecretId="struct/denied")
+        _flush(sdk)
+    finally:
+        receiver.server.shutdown()
+        receiver.server.server_close()
+
+    wire = b"".join(receiver.bodies)
+    assert len([s for s in receiver.spans if s.name.startswith(("S3.", "Secrets Manager.", "STS."))]) == 6
+    # Signed requests carried every one of these; none is exported.
+    for value in (*fake_aws.SENSITIVE_VALUES, fake_aws.ACCESS_KEY_ID, "ext-fixture", "AWS4-HMAC-SHA256"):
+        assert value.encode() not in wire, value
+
+
+def test_recorded_aws_identifiers_can_be_redacted_on_the_wire(
+    sdk: StructSDK, aws: FakeAws, real_otlp_export: None
+) -> None:
+    receiver = _WireReceiver()
+    redacted = ["aws.secretsmanager.secret.arn", "aws.queue_url", "messaging.url", "messaging.destination"]
+    try:
+        sdk.init(ingest_key="pk-test", endpoint=receiver.endpoint, redact_attributes=redacted)
+        _call_each_service(aws)
+        _flush(sdk)
+    finally:
+        receiver.server.shutdown()
+        receiver.server.server_close()
+
+    by_name = {s.name: receiver.attributes(s) for s in receiver.spans}
+    assert by_name["Secrets Manager.GetSecretValue"]["aws.secretsmanager.secret.arn"] == "[REDACTED]"
+    assert {by_name["SQS.SendMessage"][k] for k in redacted[1:]} == {"[REDACTED]"}
+    assert by_name["SQS.SendMessage"]["rpc.method"] == "SendMessage"
+    assert b"sample-fixture-queue" not in b"".join(receiver.bodies)
+
+
+def _converse(endpoint: str) -> str:
+    response = _client("bedrock-runtime", endpoint).converse(
+        modelId="anthropic.claude-fixture",
+        messages=[{"role": "user", "content": [{"text": fake_aws.PROMPT}]}],
+    )
+    return str(response["output"]["message"]["content"][0]["text"])
+
+
+def test_bedrock_events_carry_no_content_by_default(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+
+    assert _converse(aws.endpoint) == fake_aws.COMPLETION
+    _flush(sdk)
+
+    # Bedrock Runtime follows the GenAI span name, not {service}.{operation}.
+    (span,) = captured.aws_spans()
+    assert span.name == "chat anthropic.claude-fixture"
+    assert span.attributes["rpc.method"] == "Converse"
+    assert span.attributes["gen_ai.operation.name"] == "chat"
+    assert sorted(r.event_name for r in captured.logs) == ["gen_ai.choice", "gen_ai.user.message"]
+    exported = repr([(r.body, dict(r.attributes or {})) for r in captured.logs]) + repr(dict(span.attributes))
+    assert fake_aws.PROMPT not in exported and fake_aws.COMPLETION not in exported
+
+
+def test_bedrock_content_follows_contribs_flag_not_struct_redaction(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "true")
+    # Struct's content_capture is "none" by default; redaction covers attributes.
+    _init(sdk, redact_attributes=["gen_ai.*"])
+
+    _converse(aws.endpoint)
+    _flush(sdk)
+
+    bodies = {r.event_name: r.body for r in captured.logs}
+    assert bodies["gen_ai.user.message"] == {"content": [{"text": fake_aws.PROMPT}]}
+    assert bodies["gen_ai.choice"]["message"]["content"] == [{"text": fake_aws.COMPLETION}]
+    assert {dict(r.attributes or {})["gen_ai.system"] for r in captured.logs} == {"[REDACTED]"}
+
+
+# ---------------------------------------------------------------------------
+# Datadog ddtrace owns botocore
+# ---------------------------------------------------------------------------
+
+
+def _fake_ddtrace(monkeypatch: pytest.MonkeyPatch, patched: set[str]) -> None:
+    ddtrace = types.ModuleType("ddtrace")
+    monkey = types.ModuleType("ddtrace._monkey")
+    monkey._get_patched_modules = lambda: patched  # type: ignore[attr-defined]
+    monkeypatch.setitem(__import__("sys").modules, "ddtrace", ddtrace)
+    monkeypatch.setitem(__import__("sys").modules, "ddtrace._monkey", monkey)
+
+
+@pytest.mark.parametrize("patched", [{"botocore"}, {"aiobotocore"}, {"*"}], ids=["botocore", "aiobotocore", "unknown"])
+def test_ddtrace_owned_aws_calls_still_reach_struct_without_struct_headers(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    patched: set[str],
+) -> None:
+    # ddtrace 4.16 patches botocore by default and leaves aiobotocore off.
+    if patched == {"*"}:
+        monkeypatch.setitem(__import__("sys").modules, "ddtrace.bootstrap.sitecustomize", types.ModuleType("s"))
+        monkeypatch.setitem(__import__("sys").modules, "ddtrace", types.ModuleType("ddtrace"))
+        # Real ddtrace's pytest plugin preloads this submodule; an empty one
+        # makes Struct's ownership query fail as it would under an unknown ddtrace.
+        monkeypatch.setitem(__import__("sys").modules, "ddtrace._monkey", types.ModuleType("ddtrace._monkey"))
+    else:
+        _fake_ddtrace(monkeypatch, patched)
+    caplog.set_level(logging.INFO, logger="struct_sdk.auto")
+
+    _init(sdk)
+    with trace.get_tracer("app").start_as_current_span("request") as request:
+        _client("s3", aws.endpoint).put_object(Bucket="journals", Key="dd.json", Body=b"{}")
+
+        async def main() -> None:
+            async with _async_client(aws.endpoint)("s3") as s3:
+                await s3.put_object(Bucket="journals", Key="dd-async.json", Body=b"{}")
+
+        asyncio.run(main())
+    _flush(sdk)
+
+    assert BotocoreInstrumentor().is_instrumented_by_opentelemetry
+    assert AiobotocoreInstrumentor().is_instrumented_by_opentelemetry
+    # urllib3 sits beneath botocore, not aiobotocore (which uses aiohttp).
+    assert URLLib3Instrumentor().is_instrumented_by_opentelemetry is (patched == {"aiobotocore"})
+    spans = captured.aws_spans()
+    assert [s.name for s in spans] == ["S3.PutObject", "S3.PutObject"]
+    assert all(s.parent is not None and s.parent.span_id == request.get_span_context().span_id for s in spans)
+    # Datadog owns propagation: Struct adds no header to either request.
+    assert [r.operation for r in aws.requests] == ["PutObject", "PutObject"]
+    assert not [r for r in aws.requests if {"x-amzn-trace-id", "traceparent"} & set(r.headers)]
+    notes = [r.getMessage() for r in caplog.records if "alongside Datadog ddtrace" in r.getMessage()]
+    assert notes == [
+        "Struct traces aiobotocore, botocore alongside Datadog ddtrace without propagating its trace "
+        "context (HTTP headers, SNS message attributes, Lambda payloads); a propagator in "
+        "instrumentation_options turns it back on."
+    ]
+
+
+def test_an_explicit_propagator_option_wins_under_ddtrace(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from opentelemetry.propagators.aws.aws_xray_propagator import AwsXRayPropagator
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.INFO, logger="struct_sdk.auto")
+    _init(sdk, instrumentation_options={"botocore": {"propagator": AwsXRayPropagator()}})
+
+    _client("s3", aws.endpoint).put_object(Bucket="journals", Key="k.json", Body=b"{}")
+    _flush(sdk)
+
+    assert "x-amzn-trace-id" in aws.requests[0].headers
+    # Only aiobotocore, which kept Struct's default, is reported as quiet.
+    assert [r.getMessage().split(" alongside")[0] for r in caplog.records if "alongside Datadog" in r.getMessage()] == [
+        "Struct traces aiobotocore"
+    ]
+
+
+CALLER_TRACEPARENT = "00-11111111111111111111111111111111-2222222222222222-01"
+
+
+def _traceparents(request: Any) -> list[Optional[str]]:
+    """The traceparent message attribute of each SNS message in a form body,
+    None for a message without one."""
+    form = {k: v[0] for k, v in parse_qs(request.body.decode()).items()}
+    batch = sorted({k.split(".Id")[0] + "." for k in form if k.startswith("PublishBatchRequestEntries.member.")
+                    and k.endswith(".Id")})
+    values = []
+    for prefix in batch or [""]:
+        names = {k: v for k, v in form.items() if k.startswith(f"{prefix}MessageAttributes.entry.") and k.endswith(".Name")}
+        key = next((k for k, v in names.items() if v == "traceparent"), None)
+        values.append(form[key.removesuffix(".Name") + ".Value.StringValue"] if key else None)
+    return values
+
+
+def _publish_and_invoke(aws: FakeAws) -> None:
+    sns = _client("sns", aws.endpoint)
+    attributes = {"traceparent": {"DataType": "String", "StringValue": CALLER_TRACEPARENT}}
+    topic = "arn:aws:sns:us-west-2:000000000000:sample-fixture"
+    sns.publish(TopicArn=topic, Message="m", MessageAttributes=attributes)
+    sns.publish_batch(TopicArn=topic, PublishBatchRequestEntries=[
+        {"Id": "a", "Message": "m", "MessageAttributes": attributes},
+        {"Id": "b", "Message": "m"},
+    ])
+    _client("lambda", aws.endpoint).invoke(
+        FunctionName="sample-fixture", Payload=json.dumps({"headers": {"traceparent": CALLER_TRACEPARENT}})
+    )
+
+
+def test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+
+    with trace.get_tracer("app").start_as_current_span("request"):
+        _publish_and_invoke(aws)
+    _flush(sdk)
+
+    assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Publish", "PublishBatch", "Invoke"]
+    publish, batch, invoke = aws.requests
+    # The caller's own context is kept; Struct adds none, not even where the
+    # caller set nothing.
+    assert _traceparents(publish) == [CALLER_TRACEPARENT]
+    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
+    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+
+
+def test_without_ddtrace_contrib_still_propagates_into_messages_and_payloads(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws
+) -> None:
+    _init(sdk)
+
+    _publish_and_invoke(aws)
+    _flush(sdk)
+
+    publish_span, batch_span, invoke_span = captured.aws_spans()
+    publish, batch, invoke = aws.requests
+
+    def ids(traceparent: Optional[str]) -> tuple[str, str]:
+        assert traceparent is not None
+        _, trace_id, span_id, _ = traceparent.split("-")
+        return trace_id, span_id
+
+    def ours(span: ReadableSpan) -> tuple[str, str]:
+        return f"{span.context.trace_id:032x}", f"{span.context.span_id:016x}"
+
+    assert [ids(t) for t in _traceparents(publish)] == [ours(publish_span)]
+    assert [ids(t) for t in _traceparents(batch)] == [ours(batch_span)] * 2
+    assert ids(json.loads(invoke.body)["headers"]["traceparent"]) == ours(invoke_span)
+
+
+@pytest.mark.parametrize("payload", ['{"value": 1}', "[1, 2]"], ids=["no-headers", "array"])
+def test_ddtrace_mode_sends_lambda_payloads_byte_for_byte(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    payload: str,
+) -> None:
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+
+    _client("lambda", aws.endpoint).invoke(FunctionName="sample-fixture", Payload=payload)
+    _flush(sdk)
+
+    # contrib would parse the payload and add "headers" (or log an ERROR for an
+    # array); a quiet instrumentor must not touch it at all.
+    assert aws.requests[0].body == payload.encode()
+    assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Invoke"]
+    assert [r for r in caplog.records if r.name.startswith("opentelemetry.instrumentation.botocore")
+            and r.levelno >= logging.WARNING] == []
+
+
+def test_ddtrace_mode_logs_nothing_for_messages_at_the_attribute_limit(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    attributes = {f"a{i}": {"DataType": "String", "StringValue": "v"} for i in range(8)}
+
+    for _ in range(2):
+        _client("sns", aws.endpoint).publish(
+            TopicArn="arn:aws:sns:us-west-2:000000000000:sample-fixture", Message="m", MessageAttributes=attributes
+        )
+
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert _traceparents(aws.requests[0]) == [None]
+
+
+@pytest.mark.parametrize("explicit", ["botocore", "aiobotocore"])
+def test_an_explicit_propagator_keeps_its_own_clients_message_propagation(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, explicit: str
+) -> None:
+    from opentelemetry.propagators.aws.aws_xray_propagator import AwsXRayPropagator
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk, instrumentation_options={explicit: {"propagator": AwsXRayPropagator()}})
+    topic = "arn:aws:sns:us-west-2:000000000000:sample-fixture"
+
+    _client("sns", aws.endpoint).publish(TopicArn=topic, Message="sync")
+
+    async def main() -> None:
+        async with _async_client(aws.endpoint)("sns") as sns:
+            await sns.publish(TopicArn=topic, Message="async")
+
+    asyncio.run(main())
+    _flush(sdk)
+
+    sync_request, async_request = aws.requests
+    sync_span, async_span = captured.aws_spans()
+    propagated = {
+        "botocore": (sync_request, sync_span, async_request),
+        "aiobotocore": (async_request, async_span, sync_request),
+    }
+    request, span, quiet = propagated[explicit]
+    # The app's choice covers its own client only; the other stays quiet.
+    (traceparent,) = _traceparents(request)
+    assert traceparent is not None and traceparent.split("-")[1:3] == [
+        f"{span.context.trace_id:032x}", f"{span.context.span_id:016x}"
+    ]
+    assert _traceparents(quiet) == [None]
+
+
+def test_removing_structs_quiet_instrumentation_restores_contribs_default(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # contrib's instrumentors are singletons that keep their propagator through
+    # uninstrument() and re-construction.
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+    for instrumentor in (BotocoreInstrumentor(), AiobotocoreInstrumentor()):
+        instrumentor.uninstrument()
+
+    host = TracerProvider()
+    BotocoreInstrumentor().instrument(tracer_provider=host)
+    AiobotocoreInstrumentor().instrument(tracer_provider=host)
+    try:
+        with host.get_tracer("host").start_as_current_span("host-request"):
+            _client("s3", aws.endpoint).put_object(Bucket="journals", Key="sync.json", Body=b"{}")
+            _client("sns", aws.endpoint).publish(TopicArn="arn:aws:sns:us-west-2:000000000000:t", Message="m")
+
+            async def main() -> None:
+                async with _async_client(aws.endpoint)("s3") as s3:
+                    await s3.put_object(Bucket="journals", Key="async.json", Body=b"{}")
+
+            asyncio.run(main())
+    finally:
+        BotocoreInstrumentor().uninstrument()
+        AiobotocoreInstrumentor().uninstrument()
+
+    put, publish, async_put = aws.requests
+    # The host's own default instrumentation propagates as contrib does.
+    assert "x-amzn-trace-id" in put.headers and "x-amzn-trace-id" in async_put.headers
+    assert _traceparents(publish) != [None]
+
+
+def test_removing_one_quiet_aws_instrumentor_keeps_the_other_client_working_and_quiet(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # contrib stacks both instrumentors' hooks on botocore's shared
+    # Endpoint.prepare_request, and uninstrument() removes the outermost one.
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+
+    BotocoreInstrumentor().uninstrument()
+
+    async def main() -> None:
+        async with _async_client(aws.endpoint)("s3") as s3:
+            await s3.put_object(Bucket="journals", Key="async.json", Body=b"{}")
+
+    asyncio.run(main())
+    AiobotocoreInstrumentor().uninstrument()
+    _client("s3", aws.endpoint).put_object(Bucket="journals", Key="sync.json", Body=b"{}")
+    _flush(sdk)
+
+    # The remaining quiet client still records its call and propagates nothing.
+    assert [s.name for s in captured.aws_spans()] == ["S3.PutObject"]
+    assert [r.operation for r in aws.requests] == ["PutObject", "PutObject"]
+    assert not [r for r in aws.requests if "x-amzn-trace-id" in r.headers]
+
+
+def test_removing_quiet_aiobotocore_alone_keeps_sync_calls_working_and_quiet(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+
+    AiobotocoreInstrumentor().uninstrument()
+    _client("s3", aws.endpoint).put_object(Bucket="journals", Key="sync.json", Body=b"{}")
+    _flush(sdk)
+
+    assert [s.name for s in captured.aws_spans()] == ["S3.PutObject"]
+    assert "x-amzn-trace-id" not in aws.requests[0].headers
+
+
+def test_a_host_owned_aws_instrumentor_is_not_reported_as_quiet(
+    sdk: StructSDK, captured: _Captured, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.INFO, logger="struct_sdk.auto")
+    host = TracerProvider()
+    BotocoreInstrumentor().instrument(tracer_provider=host)
+    try:
+        _init(sdk)
+        _client("s3", aws.endpoint).put_object(Bucket="journals", Key="k.json", Body=b"{}")
+
+        async def main() -> None:
+            async with _async_client(aws.endpoint)("s3") as s3:
+                await s3.put_object(Bucket="journals", Key="async.json", Body=b"{}")
+
+        asyncio.run(main())
+        _flush(sdk)
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    # The host's own instrumentation is kept as it was, propagator included.
+    sync_request, async_request = aws.requests
+    assert "x-amzn-trace-id" in sync_request.headers
+    assert [s.name for s in captured.aws_spans()] == ["S3.PutObject"]
+    # Its hook is shared with aiobotocore, so the quiet client's HTTP requests
+    # still carry X-Ray headers, naming Struct's span, and the note says so.
+    (async_span,) = captured.aws_spans()
+    assert async_request.headers["x-amzn-trace-id"].endswith(f"Parent={_xray(async_span)[1]};Sampled=1")
+    notes = [r.getMessage() for r in caplog.records if "alongside Datadog ddtrace" in r.getMessage()]
+    assert notes == [
+        "Struct traces aiobotocore alongside Datadog ddtrace without writing its trace context into SNS "
+        "message attributes or Lambda payloads; its HTTP requests carry the headers botocore's "
+        "instrumentor writes through the request hook they share."
+    ]
+
+
+@pytest.mark.parametrize("explicit", ["botocore", "aiobotocore"])
+def test_an_explicit_propagator_reaches_the_other_clients_http_requests(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, explicit: str
+) -> None:
+    from opentelemetry.propagators.aws.aws_xray_propagator import AwsXRayPropagator
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.INFO, logger="struct_sdk.auto")
+    _init(sdk, instrumentation_options={explicit: {"propagator": AwsXRayPropagator()}})
+
+    _client("s3", aws.endpoint).put_object(Bucket="journals", Key="sync.json", Body=b"{}")
+
+    async def main() -> None:
+        async with _async_client(aws.endpoint)("s3") as s3:
+            await s3.put_object(Bucket="journals", Key="async.json", Body=b"{}")
+
+    asyncio.run(main())
+
+    # contrib's two instrumentors share botocore's request hook, so the app's
+    # propagator writes both clients' HTTP headers, and the note says so.
+    assert all("x-amzn-trace-id" in r.headers for r in aws.requests)
+    quiet = "aiobotocore" if explicit == "botocore" else "botocore"
+    notes = [r.getMessage() for r in caplog.records if "alongside Datadog ddtrace" in r.getMessage()]
+    assert notes == [
+        f"Struct traces {quiet} alongside Datadog ddtrace without writing its trace context into SNS "
+        f"message attributes or Lambda payloads; its HTTP requests carry the headers {explicit}'s "
+        f"instrumentor writes through the request hook they share."
+    ]
+
+
+def test_removing_a_quiet_aws_instrumentor_keeps_foreign_hooks_as_they_were(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wrapt
+    from botocore.endpoint import Endpoint
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+
+    def host_hook(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
+        args[0].headers["x-host-hook"] = "ran"
+        return wrapped(*args, **kwargs)
+
+    # A host hook outside Struct's, switched off. contrib's uninstrument()
+    # removes the outermost hook, which is this one.
+    beneath = Endpoint.__dict__["prepare_request"]
+    dormant = wrapt.FunctionWrapper(beneath, host_hook, enabled=False)
+    Endpoint.prepare_request = dormant
+    try:
+        BotocoreInstrumentor().uninstrument()
+        assert Endpoint.__dict__["prepare_request"] is dormant
+
+        async def main() -> None:
+            async with _async_client(aws.endpoint)("s3") as s3:
+                await s3.put_object(Bucket="journals", Key="async.json", Body=b"{}")
+
+        asyncio.run(main())
+    finally:
+        Endpoint.prepare_request = dormant.__wrapped__
+
+    # Still dormant, and the remaining quiet client still propagates nothing.
+    assert not {"x-host-hook", "x-amzn-trace-id"} & set(aws.requests[0].headers)
+
+
+def test_a_request_in_flight_during_teardown_still_completes_quietly(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import wrapt
+    from botocore.endpoint import Endpoint
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+    entered, resume = threading.Event(), threading.Event()
+
+    def pausing_host_hook(wrapped: Any, instance: Any, args: Any, kwargs: Any) -> Any:
+        entered.set()
+        resume.wait(10)
+        return wrapped(*args, **kwargs)
+
+    beneath = Endpoint.__dict__["prepare_request"]
+    Endpoint.prepare_request = wrapt.FunctionWrapper(beneath, pausing_host_hook)
+    errors: list[BaseException] = []
+
+    def call() -> None:
+        try:
+            _client("s3", aws.endpoint).put_object(Bucket="journals", Key="in-flight.json", Body=b"{}")
+        except BaseException as error:  # noqa: BLE001 - recorded for the assertion
+            errors.append(error)
+
+    worker = threading.Thread(target=call)
+    try:
+        worker.start()
+        assert entered.wait(10)
+        BotocoreInstrumentor().uninstrument()
+        resume.set()
+        worker.join(10)
+    finally:
+        resume.set()
+        Endpoint.prepare_request = beneath
+
+    assert errors == []
+    assert [r.operation for r in aws.requests] == ["PutObject"]
+    assert "x-amzn-trace-id" not in aws.requests[0].headers
+
+
+def test_a_plain_host_decorator_over_the_hooks_survives_teardown(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from botocore.endpoint import Endpoint
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+    beneath = Endpoint.__dict__["prepare_request"]
+
+    def host_decorator(self: Any, request: Any) -> Any:
+        return beneath.__get__(self, type(self))(request)
+
+    Endpoint.prepare_request = host_decorator
+    try:
+        BotocoreInstrumentor().uninstrument()
+        _client("s3", aws.endpoint).put_object(Bucket="journals", Key="decorated.json", Body=b"{}")
+    finally:
+        Endpoint.prepare_request = beneath
+
+    assert [r.operation for r in aws.requests] == ["PutObject"]
+    assert "x-amzn-trace-id" not in aws.requests[0].headers
+
+
+def test_a_host_peer_whose_propagator_writes_nothing_is_not_reported_as_propagating(
+    sdk: StructSDK, aws: FakeAws, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.propagators.composite import CompositePropagator
+
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    caplog.set_level(logging.INFO, logger="struct_sdk.auto")
+    BotocoreInstrumentor().instrument(tracer_provider=TracerProvider(), propagator=CompositePropagator([]))
+    try:
+        _init(sdk)
+    finally:
+        BotocoreInstrumentor().uninstrument()
+
+    notes = [r.getMessage() for r in caplog.records if "alongside Datadog ddtrace" in r.getMessage()]
+    assert notes == [
+        "Struct traces aiobotocore alongside Datadog ddtrace without propagating its trace context "
+        "(HTTP headers, SNS message attributes, Lambda payloads); a propagator in "
+        "instrumentation_options turns it back on."
+    ]

@@ -1,0 +1,193 @@
+// Exercise the built command and the installed executable against HTTP servers.
+// Identical wire paths alone cannot distinguish the two generated clients.
+import assert from 'node:assert/strict';
+import { readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { cli } from './helpers/fixture.mjs';
+import { profileFixture } from './helpers/profiles.mjs';
+
+const entry = pathToFileURL(realpathSync(process.env.STRUCT_TEST_BIN || cli));
+const { version } = JSON.parse(readFileSync(new URL('../package.json', entry), 'utf8'));
+const contracts =
+  process.env.STRUCT_CLI_CONTRACTS ||
+  fileURLToPath(new URL('../../contracts/cli/', import.meta.url));
+
+async function server(t, mode) {
+  const { run, api, obs } = await profileFixture(t);
+  const cloud = mode === 'cloud';
+  const target = cloud ? obs : api;
+  const profile = ['--profile', 'example'];
+  await run([...profile, '--mode', mode, '--server', api.origin(), 'profile', 'add'], {
+    env: { STRUCT_OBSERVABILITY_API_URL: obs.origin() },
+  });
+  const env = {
+    STRUCT_TOKEN: cloud ? 'fixture-cloud' : 'fixture-core',
+    STRUCT_TOKEN_MODE: mode,
+    STRUCT_TOKEN_ORIGIN: api.origin(),
+    ...(cloud && { STRUCT_TOKEN_OBSERVABILITY_ORIGIN: obs.origin() }),
+  };
+
+  return async (args, { path, query = {}, body, reply }) => {
+    const before = target.state.requests.length;
+    const requests = [];
+    target.state.api = (request) => {
+      requests.push(request);
+      return { body: typeof reply === 'function' ? reply(request) : reply };
+    };
+    const output = await run([...profile, ...args], { env, input: JSON.stringify(body) });
+    assert.equal((cloud ? api : obs).state.requests.length, 0);
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.equal(request.method, body === undefined ? 'GET' : 'POST');
+    assert.equal(request.rawPath, '/api' + path);
+    assert.deepEqual([...request.query].sort(), Object.entries(query).sort());
+    assert.deepEqual(request.body, body);
+    assert.equal(target.state.requests.length, before + 1);
+    const wire = target.state.requests[before];
+    assert.equal(wire.userAgent, `struct-cli/${version}`);
+    assert.equal(wire.authorization, 'Bearer ' + env.STRUCT_TOKEN);
+    assert.equal(wire.body, JSON.stringify(body) ?? '');
+    return output;
+  };
+}
+
+for (const [mode, kind, firings] of [
+  ['cloud', 'cloud', 'listMonitorFirings'],
+  ['self-hosted', 'core', 'listAllMonitorFirings'],
+]) {
+  const { paths, components } = JSON.parse(readFileSync(join(contracts, kind + '.json'), 'utf8'));
+
+  test(
+    mode + ' binds describe, global firings and preview to the selected generated client',
+    async () => {
+      const { configure } = await import(new URL('config/target.js', entry));
+      configure(['--mode', mode, '--profile', 'default', '--server', 'http://localhost:8080']);
+      // The dispatcher binds its functions at import time, once per CLI process.
+      const client = await import(new URL('observability/client.js?mode=' + mode, entry));
+      const generated = await import(new URL('generated/' + kind + '.js', entry));
+      assert.equal(paths['/monitors/firings'].get.operationId, firings);
+      assert.equal(typeof generated[firings], 'function');
+      assert.equal(client.listMonitorFirings, generated[firings]);
+      assert.equal(client.describeTelemetry, generated.describeTelemetry);
+      assert.equal(
+        client.previewMonitorMonitorsPreviewPost,
+        generated.previewMonitorMonitorsPreviewPost
+      );
+    }
+  );
+
+  test(
+    mode + ' telemetry describe keeps signal in the query and leaves defaults to the server',
+    async (t) => {
+      const send = await server(t, mode);
+      const path = '/telemetry/describe';
+      const defaults = Object.fromEntries(
+        paths[path].get.parameters.map(({ name, schema }) => [name, schema.default])
+      );
+      const reply = ({ query }) => ({
+        signal: query.get('signal'),
+        page: Number(query.get('page') ?? defaults.page),
+        pageSize: Number(query.get('pageSize') ?? defaults.pageSize),
+        lookback: query.get('lookback') ?? defaults.lookback,
+        fields: [{ name: 'severity.text' }],
+      });
+      const args = ['telemetry', 'describe', 'logs'];
+      const output = await send(args, { path, query: { signal: 'logs' }, reply });
+      assert.deepEqual(output, {
+        signal: 'logs',
+        page: 1,
+        pageSize: 25,
+        lookback: '24h',
+        fields: [{ name: 'severity.text' }],
+      });
+      const search = 'rate + error & retry';
+      const paged = await send(
+        [...args, '--page', '3', '--page-size', '10', '--lookback', '7d', '--search', search],
+        {
+          path,
+          query: { signal: 'logs', page: '3', pageSize: '10', lookback: '7d', search },
+          reply,
+        }
+      );
+      assert.deepEqual(paged, { ...output, page: 3, pageSize: 10, lookback: '7d' });
+    }
+  );
+
+  test(
+    mode + ' monitors firings uses the global route with default and explicit pagination',
+    async (t) => {
+      const send = await server(t, mode);
+      const args = ['monitors', 'firings'];
+      const path = '/monitors/firings';
+      const first = {
+        firings: [{ id: 'firing-1', state: 'firing' }],
+        hasMore: true,
+        limit: 50,
+        offset: 0,
+      };
+      assert.deepEqual(
+        await send(args, { path, query: { limit: '50', offset: '0' }, reply: first }),
+        first
+      );
+      const page = { firings: [], hasMore: false, limit: 4, offset: 8 };
+      assert.deepEqual(
+        await send([...args, '--all', '--limit', '4', '--page', '3'], {
+          path,
+          query: { limit: '4', offset: '8', open_only: 'false' },
+          reply: page,
+        }),
+        page
+      );
+    }
+  );
+
+  test(
+    mode + ' monitors preview sends the JSON document and preserves the declared response',
+    async (t) => {
+      const send = await server(t, mode);
+      const cloud = mode === 'cloud';
+      const { MonitorPreviewRequest, MonitorPreviewResult } = components.schemas;
+      assert.equal(Object.hasOwn(MonitorPreviewRequest.properties, 'name'), cloud);
+      assert.equal(Object.hasOwn(MonitorPreviewRequest.properties, 'severity'), cloud);
+      assert.equal(Object.hasOwn(MonitorPreviewResult.properties, 'cardPreview'), cloud);
+      const body = {
+        sourceType: 'template',
+        sourceConfig: { template_id: 'llm_error_rate', params: {} },
+        threshold: { comparator: 'gt', value: 0.05 },
+        groupByKeys: ['service.name'],
+        ...(cloud && { name: 'Error rate', severity: 'warning' }),
+      };
+      const defaults = MonitorPreviewRequest.properties;
+      assert.equal(defaults.forSeconds.default, 0);
+      const result = {
+        buckets: [],
+        query: { sql: '', error: null },
+        summary: { wouldHaveFiredCount: 0 },
+        ...(cloud && {
+          cardPreview: {
+            heading: 'Warning',
+            headline: 'Error rate',
+            byline: 'Last week',
+            warnings: [],
+          },
+        }),
+      };
+      const preview = (document) =>
+        send(['monitors', 'preview', '--file', '-'], {
+          path: '/monitors/preview',
+          body: document,
+          reply: ({ body }) => ({
+            ...result,
+            windowSeconds: (body.backtestWindowDays ?? defaults.backtestWindowDays.default) * 86400,
+          }),
+        });
+      assert.deepEqual(await preview(body), { ...result, windowSeconds: 604800 });
+      assert.deepEqual(await preview({ ...body, backtestWindowDays: 2, forSeconds: 0 }), {
+        ...result,
+        windowSeconds: 172800,
+      });
+    }
+  );
+}

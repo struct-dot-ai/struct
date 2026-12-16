@@ -1,0 +1,66 @@
+# The OpenTelemetry Collector (contrib 0.165.0) writing into these tables.
+#
+# The runner creates the tables before the collector starts; the exporter creates nothing
+# (create_schema: false) and names every column it inserts. Set CLICKHOUSE_ENDPOINT
+# (http://host:8123 or https://host:8443), CLICKHOUSE_DATABASE, CLICKHOUSE_USERNAME and
+# CLICKHOUSE_PASSWORD.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: "0.0.0.0:4318"
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 15
+  batch:
+    send_batch_size: 10000
+    send_batch_max_size: 10000
+    timeout: 5s
+
+exporters:
+  clickhouse:
+    endpoint: "${env:CLICKHOUSE_ENDPOINT}"
+    database: "${env:CLICKHOUSE_DATABASE}"
+    username: "${env:CLICKHOUSE_USERNAME}"
+    password: "${env:CLICKHOUSE_PASSWORD}"
+    create_schema: false
+    async_insert: true
+    # A batch sent again after a lost answer is dropped by ClickHouse, not stored twice: hosted
+    # ClickHouse deduplicates by default, and on one server the runner sets the tables'
+    # deduplication window.
+    connection_params:
+      async_insert_deduplicate: "1"
+    compress: lz4
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 20
+    retry_on_failure:
+      enabled: true
+      initial_interval: 5s
+      max_interval: 30s
+      max_elapsed_time: 300s
+
+extensions:
+  health_check:
+    endpoint: "0.0.0.0:13133"
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [clickhouse]

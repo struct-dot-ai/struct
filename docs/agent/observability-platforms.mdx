@@ -1,0 +1,45 @@
+---
+title: 'Connect another observability system'
+description: 'Let Struct Agent work with telemetry and alerts already in your stack.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Struct Agent can query connected observability providers during its work. You can keep telemetry in those systems, use Struct observability, or combine both.
+
+Choose the provider and the account, project or region Struct should access. Query access and permission to create monitors are different capabilities; your agent should verify the one you need.
+
+<SetupPrompt
+  prompt={
+    'Connect the observability system our team already uses to Struct, with only the access needed for the jobs we choose. Use https://docs.struct.ai/agent/observability-platforms.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect an existing observability system so Struct Agent can use its telemetry and alerts in the jobs you configure. You can keep data in that provider, use Struct telemetry, or combine both.
+
+## Choose and inspect the provider
+
+Use the [Observability integrations](/integrations/overview#observability) to find the provider guide. Start with:
+
+```bash
+struct connections catalog --json
+struct connections list --json
+```
+
+Follow the provider's CLI recipe and generated permission guidance. Reuse an existing healthy connection. Grant monitor-write access only when the requested monitoring job needs it.
+
+## Verify the intended job
+
+Test the saved connection and inspect missing permissions. Verify the relevant query or monitoring operation against a bounded, approved resource. A healthy connection does not establish that an alert was triaged or that a monitor was created.
+
+Continue with [triage](/agent/jobs/triage-alerts), [investigation](/agent/jobs/investigate-escalations) or [monitor management](/agent/jobs/instrument-and-monitor).
+
+</div>

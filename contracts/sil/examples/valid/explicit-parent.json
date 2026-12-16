@@ -1,0 +1,65 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "job.trace",
+      "description": "Traces a job under a parent span taken from captured context.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.jobs",
+              "symbol": "run"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              },
+              "capture": {
+                "trace_id": {
+                  "read": "args['parent']['trace_id']",
+                  "type": "string"
+                },
+                "span_id": {
+                  "read": "args['parent']['span_id']",
+                  "type": "string"
+                },
+                "flags": {
+                  "read": "args['parent']['trace_flags']",
+                  "type": "int"
+                }
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "job.run",
+                "kind": "consumer",
+                "parent": {
+                  "context": {
+                    "trace_id": {
+                      "field": "trace_id"
+                    },
+                    "span_id": {
+                      "field": "span_id"
+                    },
+                    "trace_flags": {
+                      "field": "flags"
+                    },
+                    "remote": true
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+Use the returned connection ID:
+
+```bash
+struct connections show CONNECTION_ID --json
+struct connections test CONNECTION_ID --json
+```
+
+Inspect `ok`, `health` and missing permissions, not only the exit code. `struct connections grant-command CONNECTION_ID` prints repair instructions where supported; have an authorized operator apply them. For expired OAuth links, start the connection command again and use the new link. Do not reconnect to a different account silently.
+
+Verify a bounded operation for the requested job. Connection health proves checked access; it does not prove telemetry arrival, an investigation or alert delivery.

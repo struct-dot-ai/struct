@@ -1,0 +1,66 @@
+---
+title: 'SumoLogic'
+description: 'SumoLogic logs.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/sumologic.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+SumoLogic logs.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect SumoLogic to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/sumologic.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Sumo Logic so Struct Agent can query logs as investigation evidence. Verify the intended account and permitted sources.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog sumologic --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `SUMOLOGIC_ACCESS_ID`, `SUMOLOGIC_ACCESS_KEY`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect sumologic --deployment us1
+```
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Targeted log searches and aggregations across your log data.
+
+## Permissions
+
+<Permissions />
+
+</div>

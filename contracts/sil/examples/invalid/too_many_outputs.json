@@ -1,0 +1,78 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.outputs",
+      "description": "Emits nine outputs from one trigger, one more than the limit.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.started"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_0",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_1",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_2",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_3",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_4",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_5",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_6",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.calls_7",
+                  "unit": "{call}",
+                  "value": 1
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+These notices and source instructions apply only to musllinux wheels
+that bundle libgcc_s from Alpine Linux 3.22, gcc 14.2.0-r6.
+It provides low-level runtime support for the native Python extension.
+
+GCC runtime portions are copyright Free Software Foundation, Inc., the GNU
+Toolchain Authors and other contributors as identified in the source files.
+See COPYING3 for GNU GPL version 3 and COPYING.RUNTIME for version 3.1
+of the GCC Runtime Library Exception. The exception applies to the files
+whose license notices grant it. Retain all source-specific notices.
+
+The soft-fp code from the GNU C Library includes files covered by the
+GNU Lesser General Public License version 2.1 or later with an additional
+linking permission. See COPYING.LIB and SOFT-FP-NOTICE. The musl startup
+code has its own terms. See MUSL-COPYRIGHT.
+
+The Alpine build applies the patches identified by the gcc APKBUILD at
+aports commit fbf60319be3bbaf6dd32ef55cc6fb7189e05c266. Wheel packaging
+renames the shared library and changes its embedded name (SONAME) to
+include a hash prefix, and the native extension refers to that name.
+See SOURCE for the complete source, Alpine recipe, patch checksums and
+instructions to repeat the change.

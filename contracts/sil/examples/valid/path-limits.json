@@ -1,0 +1,72 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.deep_result",
+      "description": "Reads the deepest path allowed under a result.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "value": {
+                "read": "result['a']['b']['c']['d']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.deep",
+                "attributes": {
+                  "query.value": {
+                    "field": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.deep_argument",
+      "description": "Reads the deepest path allowed under an argument, whose name doesn't count.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "value": {
+                "read": "args['request']['a']['b']['c']['d']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.deep",
+                "attributes": {
+                  "query.value": {
+                    "field": "value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

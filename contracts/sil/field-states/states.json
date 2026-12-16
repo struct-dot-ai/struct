@@ -1,0 +1,15 @@
+{
+  "description": "Every Observation field state: the code a format 2 record's state byte and a typed row's StatePack carry, its name in struct.capture.field_states and Struct QL, and whether the field still holds a value. Codes are only ever added: a new state reaches the consumer and the readers before any SDK sends it.",
+  "bits": 4,
+  "states": [
+    {"code": 0, "name": "captured", "has_value": true},
+    {"code": 1, "name": "missing", "has_value": false},
+    {"code": 2, "name": "null", "has_value": false},
+    {"code": 3, "name": "type_mismatch", "has_value": false},
+    {"code": 4, "name": "blocked_read", "has_value": false},
+    {"code": 5, "name": "limit_exceeded", "has_value": false},
+    {"code": 6, "name": "redacted", "has_value": false},
+    {"code": 7, "name": "invalid_string", "has_value": false},
+    {"code": 8, "name": "truncated", "has_value": true}
+  ]
+}

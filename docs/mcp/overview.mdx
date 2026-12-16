@@ -1,0 +1,29 @@
+---
+title: 'MCP'
+description: 'Query telemetry, inspect production findings and manage monitors with MCP tools.'
+---
+
+Use Struct MCP tools to query telemetry, inspect issues and investigations, manage monitors and work with other enabled capabilities in the workspace.
+
+To author an Observation with `validate_observations`, start with the [SIL reference](/observability/observations/sil-reference). For Node.js services, also read [Live Observations on Node.js](/observability/instrumentation/typescript#live-observations-on-node) and [Node Observation span parenting](/observability/instrumentation/typescript#node-observation-span-parenting).
+
+## Connect once, discover available tools
+
+[Connect your MCP client](/mcp/connect), ask the person to approve the workspace and permissions, then discover the current tools. Availability depends on workspace features, plan, activation and the approved permissions. A tool listed here may not be enabled for every workspace.
+
+## Tool reference
+
+| Work                              | Reference                                                                   |
+| --------------------------------- | --------------------------------------------------------------------------- |
+| Query application data            | [Telemetry](/mcp/tools/telemetry)                                           |
+| Configure native threshold checks | [Monitors](/mcp/tools/monitors)                                             |
+| Read existing production findings | [Issues and investigations](/mcp/tools/issues-and-investigations)           |
+| Manage provider monitoring        | [Monitoring operations and alert context](/mcp/tools/monitoring-operations) |
+| Schedule recurring agent work     | [Automations](/mcp/tools/automations)                                       |
+| Read recorded deployments          | [Deployments](/mcp/tools/deployments)                                       |
+| Save and collaborate on reports   | [Artifacts](/mcp/tools/artifacts)                                           |
+| Write and edit your agents' skills | [Skills](/mcp/tools/skills)                                                |
+| Inspect connected infrastructure  | [Cloud inventory](/mcp/tools/cloud-inventory)                               |
+| Report a problem with Struct      | [Reporting issues](/help/reporting-issues) — `feedback_submit` (hosted, unreleased; OAuth write) |
+
+Read [Authentication and permissions](/mcp/authentication) before requesting write access. Struct MCP is separate from this site's documentation search and from [custom MCP servers connected to Struct](/integrations/custom-mcp).

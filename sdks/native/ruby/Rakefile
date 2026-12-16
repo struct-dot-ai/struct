@@ -1,0 +1,48 @@
+# frozen_string_literal: true
+
+require "rubygems/package"
+require "rake/extensiontask"
+
+GEMSPEC = Gem::Specification.load(File.expand_path("struct-sdk-native.gemspec", __dir__))
+
+# The platforms the Python wheels cover, for the Ruby minors struct-sdk
+# supports. `rb-sys-dock -p <platform> --ruby-versions 3.4 --build` runs `native:<platform> gem`.
+PLATFORMS = %w[
+  x86_64-linux-gnu aarch64-linux-gnu x86_64-linux-musl aarch64-linux-musl x86_64-darwin arm64-darwin
+].freeze
+
+native = GEMSPEC.dup
+native.extensions = ["ext/struct_sdk_native/extconf.rb"]
+native.files += ["ext/struct_sdk_native/extconf.rb"]
+
+Rake::ExtensionTask.new("struct_sdk_native", native) do |ext|
+  ext.lib_dir = "lib/struct_sdk_native"
+  ext.ext_dir = "ext/struct_sdk_native"
+  ext.cross_compile = true
+  ext.cross_platform = PLATFORMS
+end
+
+# Inside rb-sys-dock (which sets RUBY_TARGET) the gem holds only the builds for the requested Rubies.
+# Packaging names lib/'s extension, whose task would build it with the container's own Ruby and,
+# when the container's platform is the target, copy that build over the staged one.
+if ENV["RUBY_TARGET"]
+  host_binary = "lib/struct_sdk_native/struct_sdk_native.#{RbConfig::CONFIG["DLEXT"]}"
+  Rake::Task[host_binary].clear
+  file host_binary
+end
+
+desc "Build the generic gem, without the optional native extension"
+task "gem:generic" do
+  FileUtils.mkdir_p("pkg")
+  generic = GEMSPEC.dup
+  generic.platform = Gem::Platform::RUBY
+  file = Gem::Package.build(generic)
+  FileUtils.mv(file, File.join("pkg", file))
+end
+
+desc "Build the extension with its test surface and run the tests against it"
+task :test do
+  ENV["STRUCT_SDK_NATIVE_TEST_SURFACE"] = "1"
+  Rake::Task["compile"].invoke
+  ruby "-Ilib", "-e", "Dir.glob('test/*_test.rb').each { |file| require File.expand_path(file) }"
+end

@@ -1,0 +1,54 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "job.failure",
+      "description": "Records bounded exception details when a job fails.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.jobs",
+              "symbol": "run"
+            },
+            "at": {
+              "event": "unwind"
+            },
+            "capture": {
+              "error_type": {
+                "read": "exception.type",
+                "type": "string"
+              },
+              "message": {
+                "read": "exception.message",
+                "type": "string"
+              },
+              "stack": {
+                "read": "exception.stacktrace",
+                "type": "string"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "exception",
+                "severity": "error",
+                "attributes": {
+                  "exception.type": {
+                    "field": "error_type"
+                  },
+                  "exception.message": {
+                    "field": "message"
+                  },
+                  "exception.stacktrace": {
+                    "field": "stack"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

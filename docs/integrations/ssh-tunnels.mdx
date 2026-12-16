@@ -1,0 +1,72 @@
+---
+title: 'SSH tunnels'
+description: 'Connect a private database through a bastion with verified host identity.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import Permissions from '/snippets/permissions/ssh_tunnel.mdx';
+
+Struct can reach PostgreSQL and PlanetScale Postgres through an SSH bastion, including an EC2 Instance Connect Endpoint. PlanetScale Vitess does not support this tunnel.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent can prepare the connection and required grants. A person with access to the bastion verifies its host identity, and an authorized operator applies the provider permissions.
+
+<SetupPrompt
+  prompt={
+    'Connect our private database to Struct through the approved SSH bastion. Verify the host fingerprint independently before trusting it. Use https://docs.struct.ai/integrations/ssh-tunnels.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Connect from the CLI
+
+With the [Struct CLI](/reference/cli), first read the bastion's host key fingerprint. Struct reads it without logging in:
+
+```bash
+struct connections ssh-host-key --ssh-host bastion.example.com
+```
+
+Compare the fingerprint with the bastion's own key (see [Host key check](#host-key-check)), then connect with it in `--trust-host-key`, the SSH password in `SSH_PASSWORD` and the database password in `PGPASSWORD` (or `PLANETSCALE_PASSWORD`):
+
+```bash
+struct connect postgres --host db.internal.example.com \
+  --database app --user struct_reader \
+  --ssh-host bastion.example.com --ssh-user jump --trust-host-key SHA256:...
+```
+
+| Setup                                           | Flags                                                                                                                                                                                                                                                            |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Public bastion                                  | `--ssh-host`, `--ssh-port` (default 22), `--ssh-user`                                                                                                                                                                                                            |
+| Bastion behind an EC2 Instance Connect Endpoint | `--ssh-endpoint-id`, `--ssh-instance-id`, `--ssh-aws-connection <AWS connection id>`, `--ssh-region` (defaults to the AWS connection's region), `--ssh-user`. Pass these flags except `--ssh-user` to `struct connections ssh-host-key` instead of `--ssh-host`. |
+| AWS EC2 Instance Connect login                  | `--ssh-auth ec2_instance_connect` and `--ssh-instance-id`, with no `SSH_PASSWORD`                                                                                                                                                                                |
+
+Without `--trust-host-key`, or if the bastion presents a different key, Struct stops before sending any credential to the bastion, saves nothing, and exits with code `3` (`ssh_host_key_needed` or `ssh_host_key_changed`). The message, and the `sshHostKeyFingerprint` field with `--json`, give the fingerprint Struct read: check it, then run the command again with it.
+
+To move a saved connection to another bastion, use `struct connections rotate <id>` with the new SSH flags, the passwords again and `--trust-host-key`. `--ssh-via none` removes the tunnel.
+
+## Host key check
+
+Compare the returned fingerprint with the bastion's own key through a trusted administrative connection:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Do not trust a fingerprint solely because the same network connection returned it. A changed bastion or key requires a new independent check.
+
+## Network and permissions
+
+The bastion must allow TCP forwarding and reach the database. For an EC2 Instance Connect Endpoint, allow SSH from the endpoint security group and keep Preserve Client IP off. Endpoint grants are scoped to the endpoint and port; use provider network policy to restrict which private targets are reachable. Use the connection's grant instructions for the intended instance and user.
+
+Database TLS still uses the database hostname and configured SSL mode through the tunnel. Supply database and SSH secrets through their documented environment variables, never checked-in files or literal command arguments.
+
+<Permissions />
+
+</div>

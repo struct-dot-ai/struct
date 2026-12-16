@@ -1,0 +1,97 @@
+---
+title: 'OpenTelemetry SDKs and collectors'
+description: 'Send existing traces, logs and metrics through an OTLP HTTP exporter.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Send existing traces, logs and metrics through an OTLP HTTP exporter.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent chooses the startup changes and verifies the signals your application emits. Give it the application repository and access to its secret configuration.
+
+<SetupPrompt
+  prompt={
+    'Set up OpenTelemetry SDKs and collectors instrumentation for this application. Use https://docs.struct.ai/observability/instrumentation/opentelemetry.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Use a [Telemetry only key](/observability/instrumentation#create-an-ingest-key) in `STRUCT_INGEST_KEY`. An OTLP exporter does not need permission to read Observation configuration.
+
+## Configure instrumentation
+
+Set up your language's OpenTelemetry SDK with an OTLP **HTTP** exporter first. These standard environment variables configure exporters that read them; they do not switch an exporter chosen in code from gRPC to HTTP (Go, for example, needs `otlptracehttp`, not `otlptracegrpc`). Then point it at Struct:
+
+```bash
+export OTEL_SERVICE_NAME=checkout-api
+export OTEL_EXPORTER_OTLP_ENDPOINT=https://ingest.struct.ai
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_HEADERS="x-struct-ingest-key=${STRUCT_INGEST_KEY}"
+```
+
+The SDK adds `/v1/traces`, `/v1/logs`, and `/v1/metrics` to the endpoint itself. Use `http/protobuf` or `http/json`: Struct does not accept OTLP over gRPC.
+
+If the sender only offers a bearer token field, it can send a signed `sk-v1.` key with `telemetry:write` or a legacy `pk-` ingest key as `Authorization: Bearer <key>`. Don't set both headers: `x-struct-ingest-key` wins even if invalid. Older opaque `sk-` API keys with delivery permission in Struct Cloud require the dedicated header.
+
+## Your own OpenTelemetry Collector
+
+Add an `otlphttp` exporter for Struct and list it in each pipeline you want to send:
+
+```yaml
+exporters:
+  otlphttp/struct:
+    endpoint: https://ingest.struct.ai
+    compression: none
+    headers:
+      x-struct-ingest-key: ${env:STRUCT_INGEST_KEY}
+
+processors:
+  batch:
+    send_batch_size: 512
+    send_batch_max_size: 1000
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/struct]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/struct]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/struct]
+```
+
+Keep your existing receivers and exporters: Struct can be one destination among several. If the application sends OTLP straight to Datadog with no Datadog Agent, follow [Datadog without the Datadog Agent](/observability/instrumentation/datadog-otlp): a Struct Collector sends one copy to each. This example uses `compression: none`; keep each uncompressed request below 2 MiB. Use `otlphttp`, not the gRPC `otlp` exporter.
+
+## Limits
+
+| Limit                            | Value                                                                        |
+| -------------------------------- | ---------------------------------------------------------------------------- |
+| Request body                     | 2 MiB as sent                                                                |
+| Compression in the example above | Disabled with `compression: none`                                            |
+| Protocol                         | OTLP over HTTP (protobuf or JSON) at `/v1/traces`, `/v1/logs`, `/v1/metrics` |
+| Telemetry on the Free plan       | 10 GB per period, no overage; past it, `429` until the next period           |
+| Telemetry on the Team plan       | $40/mo, 100 GB included, then $0.40 per started GB of overage (not refused unless an admin sets a monthly cap) |
+| Telemetry on Enterprise plans    | Discounted included and overage rates (not refused unless an admin sets a monthly cap) |
+
+The SDKs batch by record count, not size, so very large logs or captured message content can still go over 2 MiB. Reduce those if an SDK gets `413`. A collector that gets `413` can lower `send_batch_size` and `send_batch_max_size`.
+
+A `429` means your workspace is at its own limit, and the response says which in the `x-struct-ingest-limit` header. With `usage-cap`, the workspace has reached its Free plan allowance (10 GB) or an admin-configured monthly cap. A Free allowance block lifts when the period resets or Struct confirms a paid upgrade. A workspace cap block lifts when the period resets or an admin raises the cap above usage or removes it; changing plans does not remove that cap, and raising a cap does not bypass the Free allowance. When both limits apply, clearing one does not clear the other. `Retry-After` gives the seconds to wait, at most 600, so exporters drop the batch instead of retrying it, unless the limit resets within their retry budget.
+
+## Verify the result
+
+Exercise a real operation and follow [signal verification](/observability/instrumentation#verify-instrumentation). Report which signals arrived and which were not configured.
+
+</div>

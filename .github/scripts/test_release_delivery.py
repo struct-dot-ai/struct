@@ -1,0 +1,310 @@
+"""Test publication outcomes and archive validation without publishing."""
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import textwrap
+import tomllib
+import unittest
+from pathlib import Path
+
+import release_image
+
+WORKFLOW = Path(".github/workflows/release.yml").read_text()
+
+
+class ReleaseOutcome(unittest.TestCase):
+    def outcome(self, expected, selection=True, event="release", **changes):
+        program = textwrap.dedent(
+            WORKFLOW.split("  outcome:\n")[1].split("run: |\n")[1]
+        )
+        env = dict(
+            os.environ,
+            GITHUB_STEP_SUMMARY=os.devnull,
+            GITHUB_EVENT_NAME=event,
+            GITHUB_REF_NAME="tag",
+            GITHUB_SHA="sha",
+            PRODUCT="node",
+            SELECTED_TAG="tag" if selection else "",
+            SELECTED_SHA="sha" if selection else "",
+            WRITERS="skipped:skipped:skipped",
+            BUILT="success",
+            VERIFIED="success",
+        )
+        result = subprocess.run(
+            ["bash", "-c", program],
+            env={**env, **changes},
+            check=False,
+            capture_output=True,
+        )
+        self.assertEqual(result.returncode, expected, result)
+
+    def test_dispatch_and_disabled(self):
+        self.outcome(0, event="workflow_dispatch")
+        self.outcome(0, selection=False)
+        self.outcome(1, event="workflow_dispatch", WRITERS="success:skipped:skipped")
+        self.outcome(1, VERIFIED="failure", selection=False)
+
+    def test_release_requires_one_correct_writer(self):
+        self.outcome(1)
+        self.outcome(1, SELECTED_SHA="other")
+        self.outcome(1, WRITERS="success:skipped:success")
+        self.outcome(1, WRITERS="failure:skipped:skipped")
+        for p, states in {
+            "node": "success:skipped:skipped",
+            "cli": "success:skipped:skipped",
+            "python": "skipped:success:skipped",
+            "native": "skipped:success:skipped",
+            "image": "skipped:skipped:success",
+        }.items():
+            self.outcome(0, PRODUCT=p, WRITERS=states)
+            self.outcome(1, PRODUCT=p, WRITERS=states, SELECTED_TAG="other")
+
+    def test_pypi_requires_one_available_file_per_receipt_entry(self):
+        program = textwrap.dedent(
+            WORKFLOW.split("  pypi:\n")[1].split("  image:\n")[0].split("run: |\n")[-1]
+        )
+        # Exercise the workflow's retry loop and jq against local registry responses.
+        program = "curl() { cat response.json; }\nsleep() { :; }\n" + program
+        name = "sdk-1.0.0-py3-none-any.whl"
+        digest = "1" * 64
+        file = {"filename": name, "digests": {"sha256": digest}, "yanked": False}
+        wrong = {**file, "digests": {"sha256": "2" * 64}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "manifest.json").write_text(
+                json.dumps({"name": "sdk", "version": "1.0.0", "files": {name: digest}})
+            )
+            for files, expected in (
+                ([file], 0),
+                ([], 1),
+                ([wrong], 1),
+                ([wrong, file], 1),
+                ([{**file, "yanked": True}], 1),
+            ):
+                with self.subTest(files=files):
+                    (root / "response.json").write_text(json.dumps({"urls": files}))
+                    result = subprocess.run(
+                        ["bash", "-c", program],
+                        cwd=root,
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result)
+
+    def test_preflight_second_registry_before_writing(self):
+        program = textwrap.dedent(
+            WORKFLOW.split("  image:\n")[1]
+            .split("  outcome:\n")[0]
+            .split("run: |\n")[-1]
+        )
+        script = """
+        skopeo() {
+          case $1 in
+            login) cat > /dev/null; touch "$3" ;;
+            inspect) if [[ "$5" == docker://ghcr.io/* ]]; then echo 'manifest unknown' >&2; return 1; fi; echo conflict ;;
+            copy) touch copied ;;
+          esac
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "manifest.json").write_text(
+                json.dumps({"index": "sha256:" + "0" * 64})
+            )
+            run = subprocess.run(
+                ["bash", "-c", textwrap.dedent(script) + program],
+                cwd=root,
+                env=dict(
+                    os.environ,
+                    RUNNER_TEMP=tmp,
+                    HUB="example/struct",
+                    VERSION="1.0.0",
+                    GH_TOKEN="example",
+                    HUB_TOKEN="example",
+                    HUB_USER="user",
+                    GITHUB_ACTOR="user",
+                ),
+                check=False,
+                capture_output=True,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn(b"FAILED", run.stdout)
+            self.assertFalse((root / "copied").exists())
+
+
+class Archive(unittest.TestCase):
+    def bundle(
+        self, missing=False, wrong_arch=False, corrupt=False, statement_change=None
+    ):
+        data = io.BytesIO()
+        blobs = {}
+
+        def add(obj):
+            body = json.dumps(obj).encode()
+            key = hashlib.sha256(body).hexdigest()
+            blobs["blobs/sha256/" + key] = body
+            return {"digest": "sha256:" + key, "size": len(body)}
+
+        manifests = []
+        for arch in ("amd64", "arm64"):
+            platform = {"os": "linux", "architecture": arch}
+            config = add({**platform, "architecture": "arm64" if wrong_arch else arch})
+            image = add({"config": config, "layers": [add({"layer": arch})]})
+            manifests.append({**image, "platform": platform})
+            layers = []
+            for kind in (
+                "https://spdx.dev/Document",
+                "https://slsa.dev/provenance/v0.2",
+            ):
+                if missing and "slsa" in kind:
+                    continue
+                statement = {
+                    "_type": "https://in-toto.io/Statement/v0.1",
+                    "predicateType": kind,
+                    "subject": [
+                        {"name": "image", "digest": {"sha256": image["digest"][7:]}}
+                    ],
+                    "predicate": {"SPDXID": "SPDXRef-DOCUMENT"}
+                    if "spdx" in kind
+                    else {"builder": {"id": "fixture"}},
+                }
+                if statement_change and arch == "arm64" and "spdx" in kind:
+                    statement.update(statement_change)
+                layers.append(
+                    {
+                        **add(statement),
+                        "mediaType": "application/vnd.in-toto+json",
+                        "annotations": {"in-toto.io/predicate-type": kind},
+                    }
+                )
+            manifests.append(
+                {
+                    **add({"config": add({}), "layers": layers}),
+                    "annotations": {
+                        "vnd.docker.reference.type": "attestation-manifest",
+                        "vnd.docker.reference.digest": image["digest"],
+                    },
+                }
+            )
+        index = {"manifests": manifests}
+        blobs["index.json"] = json.dumps({"manifests": [add(index)]}).encode()
+        if corrupt:
+            blobs[next(iter(blobs))] = b"altered"
+        with tarfile.open(fileobj=data, mode="w") as t:
+            for path, body in blobs.items():
+                item = tarfile.TarInfo(path)
+                item.size = len(body)
+                t.addfile(item, io.BytesIO(body))
+        return data.getvalue(), json.dumps(index).encode()
+
+    def validate(self, **options):
+        archive, index = self.bundle(**options)
+        with tempfile.TemporaryDirectory() as base:
+            path = Path(base) / "struct.oci"
+            path.write_bytes(archive)
+            release_image.validate(path, index)
+
+    def test_export_names_the_image_without_publishing(self):
+        command = WORKFLOW.split("Export one multi-platform OCI index", 1)[1]
+        command = command.split("docker buildx build ", 1)[1].split("skopeo inspect", 1)[0]
+        result = subprocess.run(
+            ["bash", "-eu", "-c", 'printf "%s\n" ' + command],
+            env=dict(os.environ, TAG="struct-v1.2.3", GITHUB_SHA="a" * 40),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        args = result.stdout.splitlines()
+        self.assertEqual(args[args.index("--tag") + 1], "ghcr.io/struct-dot-ai/struct:1.2.3")
+        self.assertEqual(args[args.index("--output") + 1], "type=oci,dest=dist/struct.oci")
+        self.assertNotIn("--push", args)
+
+    def test_statement_must_describe_the_referenced_platform(self):
+        for change in (
+            {"subject": []},
+            {"subject": [{"name": "image", "digest": {"sha256": "0" * 64}}]},
+            {"predicateType": "https://slsa.dev/provenance/v0.2"},
+            {"predicate": None},
+            {"_type": "unrelated"},
+        ):
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(ValueError, "statement"),
+            ):
+                self.validate(statement_change=change)
+        # BuildKit SBOMs may be larger than the index or manifest size limit.
+        self.validate(statement_change={"predicate": {"description": "x" * 4_000_000}})
+
+    def test_image_receipt_and_downloaded_bytes(self):
+        def run_block(start, end):
+            return textwrap.dedent(
+                WORKFLOW.split(start, 1)[1].split(end, 1)[0].split("run: |\n", 1)[1]
+            )
+
+        seal = run_block("      - id: seal\n", "      - id: bundle")
+        verify = run_block("      - name: Rehearse the handoff", "      - uses:")
+        writer = run_block("  image:\n", "      - run: sudo")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in (".github", "crates"):
+                (root / path).symlink_to(Path(path).resolve())
+            dist = root / "dist"
+            dist.mkdir()
+            archive, index = self.bundle()
+            (dist / "index.json").write_bytes(index)
+            image = dist / "struct.oci"
+            version = tomllib.loads(
+                Path("crates/struct-server/Cargo.toml").read_text()
+            )["package"]["version"]
+            tag = "struct-v" + version
+            outputs = root / "outputs"
+            env = dict(
+                os.environ,
+                TAG=tag,
+                GITHUB_REF_NAME=tag,
+                GITHUB_SHA="a" * 40,
+                GITHUB_OUTPUT=str(outputs),
+                GITHUB_STEP_SUMMARY=os.devnull,
+            )
+
+            def run(script, success):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, success, result)
+
+            image.write_bytes(self.bundle(statement_change={"subject": []})[0])
+            run(seal, False)
+            self.assertFalse(outputs.exists())
+            image.write_bytes(archive)
+            run(seal, True)
+            env["CHECKSUM"] = outputs.read_text().strip().split("=")[1]
+            for step, script in (("verify", verify), ("image", writer)):
+                with self.subTest(step=step):
+                    run(script, True)
+                    image.write_bytes(archive + b"changed")
+                    run(script, False)
+                    image.write_bytes(archive)
+                    (dist / "extra").touch()
+                    run(script, False)
+                    (dist / "extra").unlink()
+                    receipt = root / "receipt"
+                    original = receipt.read_bytes()
+                    receipt.write_bytes(original + b"changed")
+                    run(script, False)
+                    receipt.write_bytes(original)
+
+    def test_archive(self):
+        self.validate()
+        for condition in ("missing", "wrong_arch", "corrupt"):
+            with self.assertRaises(ValueError):
+                self.validate(**{condition: True})

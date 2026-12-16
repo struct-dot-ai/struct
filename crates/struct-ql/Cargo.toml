@@ -1,0 +1,14 @@
+[package]
+name = "struct-ql"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Struct QL, the condition language: monitor documents, their ClickHouse reads and threshold decisions, without I/O"
+
+[dependencies]
+# Documents and fixtures are JSON. `json::Json` reads JSON itself, as CPython's scanner does (every
+# object keeps its key order, numbers are read from their own text); serde_json only writes it
+# (`Json::to_text`). No derive: the document model mirrors Pydantic's validation by hand.
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"

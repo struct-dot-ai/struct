@@ -1,0 +1,22 @@
+{
+  "format": "struct-config/1",
+  "scope": {
+    "tenantId": "tenant_1",
+    "service": "acme-api",
+    "environment": "production",
+    "incarnation": "scope_inc_1"
+  },
+  "kind": "full",
+  "base": null,
+  "result": {
+    "revision": 104,
+    "artifactId": "artifact_104"
+  },
+  "head": {
+    "revision": 104
+  },
+  "compressedBytes": 1911,
+  "decodedBytes": 8618,
+  "payloadSha256": "84b0fc9d8ea13081a74175afc9299f373c34ec6dc363ad42e3f5bc70f90bc66a",
+  "serverNow": "2026-11-05T06:30:00Z"
+}

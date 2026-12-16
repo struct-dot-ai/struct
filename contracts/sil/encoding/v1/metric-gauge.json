@@ -1,0 +1,125 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:e91f2a24d0e38638e9c5febc7a4d7996e90569190c0c15b8de3bba8f2c2bed28",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "amount": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "amount"
+              ]
+            ]
+          },
+          "type": "float"
+        },
+        "count": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "count"
+              ]
+            ]
+          },
+          "type": "int"
+        },
+        "retried": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "retried"
+              ]
+            ]
+          },
+          "type": "bool"
+        },
+        "route": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "route"
+              ]
+            ]
+          },
+          "type": "string"
+        }
+      },
+      "emit": {
+        "metrics": [
+          {
+            "attributes": {
+              "refund.tier": 2,
+              "refund.weight": 0.5
+            },
+            "name": "refunds.balance",
+            "type": "gauge",
+            "unit": "EUR",
+            "value": {
+              "field": "amount"
+            }
+          }
+        ]
+      },
+      "target": {
+        "module": "acme.billing",
+        "symbol": "Refunds.settle"
+      }
+    },
+    "definition_id": "def_f192191dad1e6f9026e6fbe42291d13b",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/metrics/0",
+        "output_id": "out_4e3e90e1dc06f70dec8099d79cc64bc1"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "args",
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "output_id": "out_4e3e90e1dc06f70dec8099d79cc64bc1",
+  "encoding": {
+    "fields": [],
+    "instrument": "gauge",
+    "kind": "metric",
+    "monotonic": false,
+    "name": "refunds.balance",
+    "static": [
+      {
+        "name": "refund.tier",
+        "type": "int",
+        "value": 2
+      },
+      {
+        "name": "refund.weight",
+        "type": "float",
+        "value": 0.5
+      }
+    ],
+    "temporality": "cumulative",
+    "unit": "EUR",
+    "version": 1
+  },
+  "canonical": "{\"fields\":[],\"instrument\":\"gauge\",\"kind\":\"metric\",\"monotonic\":false,\"name\":\"refunds.balance\",\"static\":[{\"name\":\"refund.tier\",\"type\":\"int\",\"value\":2},{\"name\":\"refund.weight\",\"type\":\"float\",\"value\":0.5}],\"temporality\":\"cumulative\",\"unit\":\"EUR\",\"version\":1}",
+  "encoding_id": "24fd5c7a2f0b86d44af3093918452252162553257aed47d17f61cd5291020a16"
+}

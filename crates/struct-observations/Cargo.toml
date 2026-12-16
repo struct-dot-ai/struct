@@ -1,0 +1,35 @@
+[package]
+name = "struct-observations"
+version = "0.1.0"
+description = "The Observation consumer as a library: checks native Observation batches against their definitions and writes typed rows to ClickHouse, the OTLP it rebuilds, and dead letters"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+futures = "0.3"
+# Random jitter on the retry backoff.
+rand = "0.9"
+tracing = "0.1"
+# Definition and catalog caches.
+moka = { version = "0.12", features = ["sync"] }
+hex = "0.4"
+# The typed rows' binding and resource IDs.
+sha2 = "0.11.1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# The header's refusal counts and ages are written as OTLP metric points.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics", "logs", "trace"] }
+prost = "0.14"
+# Native Observation batches (format 2). Outside this directory until the existing crates move in.
+struct-observation-codec = { path = "../struct-observation-codec" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "fs"] }
+# The in_process example reads its batch directory's definitions and writes what was acknowledged.
+serde_json = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# A stand-in ClickHouse over TLS, with certificate authorities it makes for itself (`tests/tls.rs`).
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

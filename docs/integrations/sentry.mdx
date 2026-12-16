@@ -1,0 +1,70 @@
+---
+title: 'Sentry'
+description: 'Connect Sentry to provide your errors and exceptions as context to Struct.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/sentry.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect Sentry to provide your errors and exceptions as context to Struct.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Sentry to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/sentry.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Sentry so Struct Agent can use errors, stack traces and affected-user context in investigations. Inspect the existing connection and select the intended Sentry organization.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog sentry --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Relay the `waiting_for_human` URL immediately while reading JSON Lines. The person approves the intended provider account in a browser signed in to Struct as the CLI user.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect sentry --no-browser --json
+```
+
+Use `struct sentry orgs --json` to inspect organizations and `struct sentry set-org SLUG` to select the intended one. Connecting a Sentry account does not prove that an alert has been investigated.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+- Stack traces, to find the exact code path.
+- Breadcrumbs, to reconstruct what led to the error.
+- Error frequency and affected users, to judge whether this is new and how bad it is.
+
+## Permissions
+
+<Permissions />
+
+</div>

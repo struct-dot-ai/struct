@@ -1,0 +1,31 @@
+[package]
+name = "struct-delivery-core"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The runtime-neutral event queue and Rust HTTPS delivery of Observation batches, with their fork guard, for every native host that sends batches itself"
+
+[features]
+# Private switches the CPython adapter tests drive. Never enabled for a published build;
+# `struct-sdk-native`'s `adapter-test-surface` turns it on.
+adapter-test-surface = ["struct-observation-core/adapter-test-surface"]
+
+[dependencies]
+struct-observation-core = { path = "../observation-core" }
+# Its suspend-aware clock, for the host's send permit (`EventQueue::permit`).
+struct-capture-core = { path = "../capture-core" }
+struct-observation-codec = { path = "../../../../crates/struct-observation-codec" }
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = "0.14"
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+getrandom = "=0.4.3"
+libc = "0.2"
+# HTTP/1.1 over rustls with the ring provider, so nothing clashes with the host's OpenSSL. No
+# SOCKS: a host leaves a SOCKS proxy to its own HTTP stack.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+# The shared crate's fixtures, for the tests here that build compact records and plans.
+struct-observation-core = { path = "../observation-core", features = ["test-support"] }

@@ -1,0 +1,35 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Use a dedicated read-only role with USAGE and SELECT on the schemas Struct should query. Struct runs every query in a read-only transaction and never writes to your database.
+
+### Read-only queries
+
+Answer data questions during investigations and measure the impact of open issues.
+
+| Grant | Used for |
+| --- | --- |
+| `CONNECT` | On the database |
+| `USAGE` | On each schema Struct should query |
+| `SELECT` | On the tables in those schemas, including tables created later through default privileges |
+
+- Grant schemas one by one rather than `pg_read_all_data`: that role reads every table in every database on the server, and limiting `CONNECT` does not narrow it.
+
+### How to grant
+
+<Accordion title="Create a read-only role">
+
+```sql
+CREATE ROLE "struct_reader" LOGIN PASSWORD '<password>';
+GRANT CONNECT ON DATABASE "<database>" TO "struct_reader";
+-- Before running the schema grants below, reconnect to "<database>". Repeat them for each chosen schema.
+GRANT USAGE ON SCHEMA "public" TO "struct_reader";
+GRANT SELECT ON ALL TABLES IN SCHEMA "public" TO "struct_reader";
+-- Tables created later: run this as the role that creates them (for example your migration user).
+ALTER DEFAULT PRIVILEGES IN SCHEMA "public" GRANT SELECT ON TABLES TO "struct_reader";
+```
+
+</Accordion>
+
+Replace the values in angle brackets.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

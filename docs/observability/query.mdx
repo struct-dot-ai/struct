@@ -1,0 +1,87 @@
+---
+title: 'Query and explore telemetry'
+description: 'Use bounded queries and record details to investigate real application behavior.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Query traces, logs and metrics from your workspace, then read the details behind an interesting result.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Tell your agent the service, approximate time and symptom. It can query Struct and return the evidence behind its answer. You can also inspect telemetry in the Struct app.
+
+<SetupPrompt
+  prompt={
+    'Investigate the application telemetry for the question I describe. Use https://docs.struct.ai/observability/query.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Find the service and its fields
+
+Use CLI 5.0.0 or newer for query and record-detail commands. See [installation and availability](/reference/cli).
+
+```bash
+struct whoami --json
+struct telemetry services --since 1h --json
+struct telemetry describe traces --service checkout-api --json
+```
+
+Use the returned service name, field names and the signal that answers the question. No records in a window does not mean the application is healthy.
+
+## Run a bounded query
+
+Queries are JSON documents in Struct's [query language](/observability/query-language):
+
+```bash
+struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "raw", "queries": [{"name": "spans", "signal": "traces", "filter": "service.name = '"'"'checkout-api'"'"'", "select": ["timestamp", "span.name", "trace_id", "span_id", "duration"], "limit": 20}]}'
+```
+
+Replace the example service. Use `--file query.json` for longer documents, which avoids shell quoting. An invalid document exits 1 with `query_invalid` and says how to fix it. Do not fetch broad telemetry dumps when a small sample answers the question.
+
+## Read the matching record
+
+```bash
+struct telemetry span TRACE_ID SPAN_ID --json
+struct telemetry log ROW_ID --json
+```
+
+Each runs a `raw` query with `"select": ["*"]` and returns every stored column of the row. Use the trace and span IDs from a traces query for `telemetry span`. For `telemetry log`, use the `id` of a raw `logs` row:
+
+```bash
+struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "raw", "queries": [{"name": "logs", "signal": "logs", "filter": "service.name = '"'"'checkout-api'"'"'", "select": ["trace_id", "span_id", "severity_text"], "limit": 20}]}'
+```
+
+`span` looks back 24 hours and `log` 1 hour; pass `--since` (at most 30 days) for an older span, and `--at TIMESTAMP` with the log row's `timestamp` for an older log row. A log lookup by `id` reads every log in that window, so keep it to a few hours. A span's logs are a separate raw `logs` query filtered by its `trace_id` and `span_id`. `telemetry log` takes a row id since CLI 6.0.0.
+
+The [MCP telemetry tools](/mcp/tools/telemetry) provide the same investigation path to an MCP client. Inspect their discovered schemas for supported arguments.
+
+## Limits
+
+Each workspace's telemetry queries from the CLI, the API and MCP share a request rate, on every plan. The limit on queries at once applies only to MCP clients and to calls made with a `struct login` credential or an unclaimed workspace's temporary key (`struct init`). Other API calls, including calls with a workspace API key (also the CLI run with one as `STRUCT_TOKEN`) and calls from the Struct web app, never wait for a place and are never refused for one:
+
+| Limit           | Default                                                               | When it is reached                                                                                                                                                                |
+| --------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Queries         | 300 a minute. They can be spent at once, and come back at 5 a second. | HTTP 429 with `Retry-After`. The CLI exits 1 with `telemetry_query_rate_limited` and `retryAfterSeconds` in its JSON error; an MCP tool returns an error that says when to retry. |
+| Queries at once | 4, from the CLI and MCP. A fifth waits up to 10 s for one to finish.  | After the wait, the same refusal, with `limit: concurrent_requests` and `Retry-After: 5`. Send fewer queries at once.                                                             |
+| One query       | Each of its reads may run 30 seconds and read 10 GB.                  | That query returns an `error`. Narrow it.                                                                                                                                         |
+
+There is no limit on how much your queries read in total. A refused query reads nothing. A query that waited for a place counts as one of your 300 a minute, whether it then ran or was refused.
+
+Answers from the API's telemetry query, describe and services routes carry `X-RateLimit-Limit`, `X-RateLimit-Period`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` and `X-RateLimit-Name`. They always describe the workspace's request bucket (300 a minute by default; `X-RateLimit-Name: requests`), on a `200` and on a `429` alike; a `429` body's `limit` says which limit refused the call (`requests` or `concurrent_requests`). After a refusal, wait the `Retry-After` seconds before you run the query again; never retry in a loop.
+
+A `503` with `telemetry_query_busy` is not one of your limits: Struct's telemetry reads were busy for a moment, and the same query will likely succeed after `Retry-After` (5) seconds. The CLI exits 1 with `telemetry_query_busy`; an MCP tool returns `telemetry_query_busy: …` as its error. It still counts as one of your queries a minute.
+
+Struct's own agents working for your workspace have their own limits, and monitors are never limited. To raise your workspace's query rate, contact Struct.
+
+## Check and report
+
+Inspect errors and truncated results. Verify the time window, service and returned timestamps. A paused unclaimed workspace needs [claim](/reference/cli-auth#claim-and-resume) before queries resume. Keep sensitive record contents out of a public report; cite only the evidence needed to support the conclusion.
+
+</div>

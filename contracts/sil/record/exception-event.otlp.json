@@ -1,0 +1,91 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "acme-api"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "production"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "instance-1"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "struct.capture",
+            "version": "0.1.0"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1793860800012000000",
+              "observedTimeUnixNano": "1793860800012000000",
+              "severityNumber": 17,
+              "severityText": "ERROR",
+              "eventName": "exception",
+              "traceId": "0af7651916cd43dd8448eb211c80319c",
+              "spanId": "b7ad6b7169203331",
+              "attributes": [
+                {
+                  "key": "exception.type",
+                  "value": {
+                    "stringValue": "acme.errors.Timeout"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "01JCX8ZQ5T7Y2M4K9P3R6V1W8P"
+                  }
+                },
+                {
+                  "key": "code.function.name",
+                  "value": {
+                    "stringValue": "acme.query.QueryService.count"
+                  }
+                },
+                {
+                  "key": "code.file.path",
+                  "value": {
+                    "stringValue": "/app/acme/query.py"
+                  }
+                },
+                {
+                  "key": "code.line.number",
+                  "value": {
+                    "intValue": "40"
+                  }
+                },
+                {
+                  "key": "struct.capture.metadata_version",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "struct.capture.refs",
+                  "value": {
+                    "stringValue": "[{\"definition_id\":\"def_f31e1eef20f64733a18c538073e78396\",\"observation_id\":\"query.count.telemetry\",\"output_id\":\"out_8d23e27f9d82d912d2d30e12c7813dba\",\"owner\":{\"kind\":\"baseline\"},\"publication_revision\":104}]"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

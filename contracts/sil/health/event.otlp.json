@@ -1,0 +1,190 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "acme-api"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "production"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "instance-2"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "struct.capture"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1793861040000000000",
+              "observedTimeUnixNano": "1793861040000000000",
+              "severityNumber": 13,
+              "severityText": "WARN",
+              "eventName": "struct.observations.health",
+              "attributes": [
+                {
+                  "key": "struct.observations.observation_id",
+                  "value": {
+                    "stringValue": "query.count.telemetry"
+                  }
+                },
+                {
+                  "key": "struct.observations.condition_key",
+                  "value": {
+                    "stringValue": "binding:query.count.telemetry:baseline"
+                  }
+                },
+                {
+                  "key": "struct.observations.reason",
+                  "value": {
+                    "stringValue": "incompatible"
+                  }
+                },
+                {
+                  "key": "struct.observations.code",
+                  "value": {
+                    "stringValue": "parameter_not_found"
+                  }
+                },
+                {
+                  "key": "struct.observations.process_sequence",
+                  "value": {
+                    "intValue": "12"
+                  }
+                },
+                {
+                  "key": "struct.observations.overflow_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "5f0c1b2a9e8d7c6b5a4f3e2d1c0b9a88"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "0c4f6a1e9b2d4f7a8c3e5b1d7f9a2c4e"
+                  }
+                }
+              ]
+            },
+            {
+              "timeUnixNano": "1793861040000000000",
+              "observedTimeUnixNano": "1793861040000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "struct.observations.health",
+              "attributes": [
+                {
+                  "key": "struct.observations.observation_id",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "struct.observations.condition_key",
+                  "value": {
+                    "stringValue": "owner:overlay-7"
+                  }
+                },
+                {
+                  "key": "struct.observations.reason",
+                  "value": {
+                    "stringValue": "expired"
+                  }
+                },
+                {
+                  "key": "struct.observations.code",
+                  "value": {
+                    "stringValue": "expired"
+                  }
+                },
+                {
+                  "key": "struct.observations.process_sequence",
+                  "value": {
+                    "intValue": "13"
+                  }
+                },
+                {
+                  "key": "struct.observations.overflow_count",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "5f0c1b2a9e8d7c6b5a4f3e2d1c0b9a88"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "5d8e2b7a1f4c4e9d8a6b3c2e1f0d9a8b"
+                  }
+                }
+              ]
+            },
+            {
+              "timeUnixNano": "1793861040000000000",
+              "observedTimeUnixNano": "1793861040000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "struct.observations.health.representative_id",
+              "attributes": [
+                {
+                  "key": "struct.observations.condition_key",
+                  "value": {
+                    "stringValue": "owner:overlay-7"
+                  }
+                },
+                {
+                  "key": "struct.observations.process_sequence",
+                  "value": {
+                    "intValue": "13"
+                  }
+                },
+                {
+                  "key": "struct.observations.observation_id",
+                  "value": {
+                    "stringValue": "query.count.started"
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "5f0c1b2a9e8d7c6b5a4f3e2d1c0b9a88"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "9a1b2c3d4e5f4a6b8c7d9e0f1a2b3c4d"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

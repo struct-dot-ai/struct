@@ -1,0 +1,233 @@
+{
+  "name": "@struct-ai/sdk",
+  "version": "0.5.4",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/struct-dot-ai/struct.git",
+    "directory": "sdks/node"
+  },
+  "description": "Dynamic observability SDK for Node.js and TypeScript — sends OpenTelemetry traces, logs, and metrics to Struct and supports live Observations and AI SDK instrumentation.",
+  "type": "module",
+  "main": "./dist/commonjs/index.js",
+  "types": "./dist/commonjs/index.d.ts",
+  "bin": {
+    "struct-sdk": "./dist/esm/bin/struct-sdk.js"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/index.d.ts",
+        "default": "./dist/commonjs/index.js"
+      }
+    },
+    "./next": {
+      "import": {
+        "types": "./dist/esm/next.d.ts",
+        "default": "./dist/esm/next.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/next.d.ts",
+        "default": "./dist/commonjs/next.js"
+      }
+    },
+    "./register": {
+      "import": {
+        "types": "./dist/esm/register.d.ts",
+        "default": "./dist/esm/register.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/register.d.ts",
+        "default": "./dist/commonjs/register.js"
+      }
+    },
+    "./observations": {
+      "import": {
+        "types": "./dist/esm/observations/preload.d.ts",
+        "default": "./dist/esm/observations/preload.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/observations/preload.d.ts",
+        "default": "./dist/commonjs/observations/preload.js"
+      }
+    },
+    "./observations/webpack-loader": {
+      "import": {
+        "types": "./dist/esm/observations/transform/webpack-loader.d.ts",
+        "default": "./dist/esm/observations/transform/webpack-loader.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/observations/transform/webpack-loader.d.ts",
+        "default": "./dist/commonjs/observations/transform/webpack-loader.js"
+      }
+    },
+    "./esbuild": {
+      "import": {
+        "types": "./dist/esm/observations/esbuild.d.ts",
+        "default": "./dist/esm/observations/esbuild.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/observations/esbuild.d.ts",
+        "default": "./dist/commonjs/observations/esbuild.js"
+      }
+    },
+    "./vite": {
+      "import": {
+        "types": "./dist/esm/observations/vite.d.ts",
+        "default": "./dist/esm/observations/vite.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/observations/vite.d.ts",
+        "default": "./dist/commonjs/observations/vite.js"
+      }
+    }
+  },
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.cjs",
+    "dist/**/*.d.ts",
+    "dist/**/*.d.cts",
+    "dist/**/package.json",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt"
+  ],
+  "scripts": {
+    "build": "tshy && node scripts/bundle-otlp-serializers.mjs",
+    "dev": "node scripts/dev.mjs",
+    "clean": "rm -rf dist .tshy .tshy-build",
+    "typecheck": "tsc --noEmit",
+    "lint": "echo 'TODO: eslint not configured for @struct-ai/sdk yet — see investigation'",
+    "test": "vitest run && npm run test:openai-v5",
+    "test:watch": "vitest",
+    "test:live": "vitest run -c vitest.live.config.ts",
+    "test:parity": "node scripts/parity/run.mjs",
+    "test:openai-v5": "vitest run -c vitest.openai-v5.config.ts",
+    "test:vendors": "npm run install:vendors && vitest run -c vitest.vendors.config.ts",
+    "install:compat": "npm ci --prefix test/fixtures/openai-v5 --ignore-scripts && npm ci --prefix test/fixtures/otel-v3 --ignore-scripts",
+    "install:vendors": "npm ci --prefix test/fixtures/otel-vendors --ignore-scripts --omit=optional && npm ci --prefix test/fixtures/dd-trace-6.26.0 --ignore-scripts --omit=optional && npm ci --prefix test/fixtures/dd-trace-6.27.0 --ignore-scripts --omit=optional",
+    "install:deps": "npm run install:compat"
+  },
+  "keywords": [
+    "dynamic-observability",
+    "observability",
+    "opentelemetry",
+    "struct",
+    "observations",
+    "tracing",
+    "logs",
+    "metrics",
+    "nodejs",
+    "typescript"
+  ],
+  "author": "Struct",
+  "license": "MIT",
+  "homepage": "https://struct.ai",
+  "bugs": {
+    "url": "https://struct.ai/help"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": "^18.19.0 || >=20.6.0"
+  },
+  "dependencies": {
+    "@babel/parser": "^7.29.7",
+    "@jridgewell/sourcemap-codec": "^1.5.5",
+    "@opentelemetry/api-logs": ">=0.220.0 <0.223.0",
+    "@opentelemetry/context-async-hooks": "^2.9.0",
+    "@opentelemetry/core": "^2.9.0",
+    "@opentelemetry/exporter-metrics-otlp-http": ">=0.220.0 <0.223.0",
+    "@opentelemetry/instrumentation": ">=0.220.0 <0.223.0",
+    "@opentelemetry/instrumentation-http": ">=0.222.0 <0.223.0",
+    "@opentelemetry/instrumentation-pg": "^0.73.0",
+    "@opentelemetry/instrumentation-pino": "^0.66.0",
+    "@opentelemetry/instrumentation-redis": "^0.68.0",
+    "@opentelemetry/instrumentation-runtime-node": "^0.33.0",
+    "@opentelemetry/instrumentation-undici": "^0.30.0",
+    "@opentelemetry/otlp-exporter-base": ">=0.220.0 <0.223.0",
+    "@opentelemetry/otlp-transformer": ">=0.220.0 <0.223.0",
+    "@opentelemetry/resources": "^2.9.0",
+    "@opentelemetry/sdk-logs": ">=0.220.0 <0.223.0",
+    "@opentelemetry/sdk-metrics": "^2.9.0",
+    "@opentelemetry/sdk-trace-base": "^2.9.0",
+    "@opentelemetry/sdk-trace-node": "^2.9.0",
+    "import-in-the-middle": "^3.7.1",
+    "magic-string": "^0.30.21"
+  },
+  "peerDependencies": {
+    "@opentelemetry/api": ">=1.9.0 <1.11.0",
+    "@ai-sdk/otel": ">=1.0.0",
+    "@anthropic-ai/sdk": ">=0.30.0",
+    "@langchain/core": ">=0.3.0",
+    "@langchain/langgraph": ">=0.2.0",
+    "ai": ">=7.0.0",
+    "openai": ">=4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@ai-sdk/otel": {
+      "optional": true
+    },
+    "@anthropic-ai/sdk": {
+      "optional": true
+    },
+    "@langchain/core": {
+      "optional": true
+    },
+    "@langchain/langgraph": {
+      "optional": true
+    },
+    "ai": {
+      "optional": true
+    },
+    "openai": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@ai-sdk/otel": "^1.0.150",
+    "@ai-sdk/provider": "^4.0.33",
+    "@anthropic-ai/sdk": "^0.30.0",
+    "@babel/types": "^7.29.7",
+    "@jridgewell/trace-mapping": "^0.3.31",
+    "@langchain/anthropic": "^1.6.0",
+    "@langchain/core": "^1.3.0",
+    "@langchain/langgraph": "^1.5.2",
+    "@langchain/openai": "^1.7.0",
+    "@opentelemetry/api": ">=1.9.0 <1.10.0",
+    "@opentelemetry/exporter-logs-otlp-proto": "^0.220.0",
+    "@opentelemetry/exporter-trace-otlp-proto": "^0.220.0",
+    "@opentelemetry/sdk-node": "^0.220.0",
+    "@types/node": "^20.0.0",
+    "@vercel/otel": "^2.3.0",
+    "ai": "^7.0.150",
+    "esbuild": "^0.28.1",
+    "nock": "^13.5.0",
+    "openai": "^6.48.0",
+    "openai-v6": "npm:openai@^6.0.0",
+    "rollup": "^4.59.0",
+    "tshy": "^4.1.4",
+    "tsx": "^4.21.0",
+    "typescript": "^5.5.0",
+    "vite": "^7.3.7",
+    "vitest": "^4.1.11",
+    "zod": "^4.4.3"
+  },
+  "tshy": {
+    "selfLink": false,
+    "exports": {
+      ".": "./src/index.ts",
+      "./next": "./src/next.ts",
+      "./register": "./src/register.ts",
+      "./observations": "./src/observations/preload.ts",
+      "./observations/webpack-loader": "./src/observations/transform/webpack-loader.ts",
+      "./esbuild": "./src/observations/esbuild.ts",
+      "./vite": "./src/observations/vite.ts"
+    }
+  },
+  "module": "./dist/esm/index.js"
+}

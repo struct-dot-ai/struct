@@ -1,0 +1,53 @@
+---
+title: 'Set up Struct Agent'
+description: 'Choose its sources, collaboration surfaces and production jobs.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Start with one application and one job. Add sources and automation as the team confirms the results.
+
+Your agent can connect the tools and configure supported settings. You choose the workspace, grant provider consent and decide which jobs may run automatically.
+
+<SetupPrompt
+  prompt={
+    'Set up Struct Agent for my team. Inspect existing connections, recommend the minimum sources for our first job and verify a real request. Use https://docs.struct.ai/agent/setup.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Configure Struct Agent to carry out the production jobs the person has requested. Start with one application and one job, reuse existing connections, and verify the result before adding automation.
+
+## Check ownership and access
+
+```bash
+struct whoami --json
+struct connections list --json
+```
+
+Complete [workspace claim](/quickstart) first. Background AI does not run in unclaimed workspaces. Reuse healthy connections and inspect missing access instead of reconnecting everything.
+
+## Connect the relevant sources
+
+Use [Struct observability](/observability/instrumentation), [another observability system](/agent/observability-platforms), or both. Connect [GitHub](/integrations/github) when the job needs repository context or code changes.
+
+Choose the collaboration surface with the person: [Slack](/integrations/slack), [Linear](/integrations/linear), [Asana](/integrations/asana) or [Jira](/integrations/jira). Relay OAuth links immediately. Provider access and workspace restrictions still apply after consent.
+
+## Configure one job
+
+Follow its guide for [monitoring](/agent/jobs/instrument-and-monitor), [triage](/agent/jobs/triage-alerts), [investigation](/agent/jobs/investigate-escalations) or [fixes](/agent/jobs/fix-issues). Do not enable every job as a side effect of connecting a provider.
+
+Add useful [company context](/agent/memories) and [runbooks](/agent/skills). Use [automations](/agent/automations) only for an explicitly requested recurring task.
+
+## Verify with the team
+
+Read back settings and connection health. Ask the person to send a bounded test request from the intended surface, or send it yourself only when authorized. Check that Struct responds in the right place, can read the intended sources and supplies evidence. Record separately which jobs are configured and which have actually been exercised.
+
+</div>

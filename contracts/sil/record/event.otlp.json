@@ -1,0 +1,103 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "acme-api"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "production"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "instance-1"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "struct.capture",
+            "version": "0.1.0"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1793860800012000000",
+              "observedTimeUnixNano": "1793860800012000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "query.count.result",
+              "traceId": "5b8efff798038103d269b633813fc60c",
+              "spanId": "eee19b7ec3c1b174",
+              "attributes": [
+                {
+                  "key": "query.limit",
+                  "value": {
+                    "intValue": "100"
+                  }
+                },
+                {
+                  "key": "query.complete",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "01JCX8ZQ5T7Y2M4K9P3R6V1W8N"
+                  }
+                },
+                {
+                  "key": "code.function.name",
+                  "value": {
+                    "stringValue": "acme.query.QueryService.count"
+                  }
+                },
+                {
+                  "key": "code.file.path",
+                  "value": {
+                    "stringValue": "/app/acme/query.py"
+                  }
+                },
+                {
+                  "key": "code.line.number",
+                  "value": {
+                    "intValue": "40"
+                  }
+                },
+                {
+                  "key": "struct.capture.metadata_version",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "struct.capture.refs",
+                  "value": {
+                    "stringValue": "[{\"definition_id\":\"def_f31e1eef20f64733a18c538073e78396\",\"observation_id\":\"query.count.telemetry\",\"output_id\":\"out_a4d28ec878e1c3ec6fd26f50d780bf5d\",\"owner\":{\"kind\":\"baseline\"},\"publication_revision\":104}]"
+                  }
+                },
+                {
+                  "key": "struct.capture.field_states",
+                  "value": {
+                    "stringValue": "{\"query.total\":\"missing\"}"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

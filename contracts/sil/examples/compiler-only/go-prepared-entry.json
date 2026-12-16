@@ -1,0 +1,62 @@
+{
+  "version": "0.1.0",
+  "runtime": "go",
+  "observations": [
+    {
+      "id": "checkout.retry",
+      "description": "Looks at approved scalar arguments when checkout starts.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "acme.example/checkout/internal/order", "symbol": "quote" },
+            "at": { "event": "enter" },
+            "capture": {
+              "attempt": { "read": "args['attempt']", "type": "int" },
+              "retry": { "read": "args['retry']", "type": "bool" }
+            },
+            "when": { "eq": [{ "field": "attempt" }, 1] },
+            "emit": { "event": { "name": "acme.checkout.retry", "attributes": { "acme.retry": { "field": "retry" } } } }
+          }
+        },
+        {
+          "definition": {
+            "target": { "module": "acme.example/checkout/internal/order", "symbol": "quote" },
+            "at": { "event": "enter" },
+            "capture": { "retry": { "read": "args['retry']", "type": "bool" } },
+            "when": { "eq": [{ "field": "retry" }, true] },
+            "emit": { "event": { "name": "acme.checkout.retry", "attributes": { "acme.retry": { "field": "retry" } } } }
+          }
+        }
+      ]
+    },
+    {
+      "id": "observation_preview.draft_example.1.checkout.retry",
+      "description": "The server's counting copy sends no argument values.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "acme.example/checkout/internal/order", "symbol": "quote" },
+            "at": { "event": "enter" },
+            "capture": { "retry": { "read": "args['retry']", "type": "bool" } },
+            "when": { "eq": [{ "field": "retry" }, true] },
+            "emit": {
+              "metrics": [
+                {
+                  "name": "observation_preview",
+                  "type": "counter",
+                  "unit": "{match}",
+                  "value": 1,
+                  "attributes": {
+                    "observation_preview.id": "preview-draft_example-1",
+                    "observation_preview.observation_id": "checkout.retry",
+                    "observation_preview.output": "/emit/event"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

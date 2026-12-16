@@ -1,0 +1,16 @@
+{
+  "name": "@struct-ai/sdk-otel-v3-host-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OpenTelemetry JS 3 host for the factory compatibility tests, kept outside the pnpm workspace",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/sdk-logs": "3.1.1",
+    "@opentelemetry/sdk-metrics": "3.1.1",
+    "@opentelemetry/sdk-node": "0.301.2",
+    "@opentelemetry/sdk-trace": "3.1.1"
+  }
+}

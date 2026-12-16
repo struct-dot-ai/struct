@@ -1,0 +1,36 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Create a read-only credential (Postgres: a role inheriting pg_read_all_data; Vitess: a password with the reader role) and provide its host, database, username and password.
+
+### Read-only queries
+
+Answer data questions during investigations and measure the impact of open issues.
+
+| Role | Used for |
+| --- | --- |
+| `reader` | Vitess (MySQL) password role |
+| `pg_read_all_data` | Postgres engine: the role Struct's role inherits |
+
+- On the Postgres engine, `pg_read_all_data` reads every table in every database on the branch. To limit Struct to the schemas you choose, create the role without it and grant USAGE and SELECT on those schemas, as in the PostgreSQL setup.
+
+### How to grant
+
+<Accordion title="Vitess (MySQL): create a read-only password">
+
+```bash
+pscale password create <database> main struct-reader --role reader
+```
+
+</Accordion>
+
+<Accordion title="Postgres: create a read-only role">
+
+```bash
+pscale role create <database> main struct-reader --inherited-roles pg_read_all_data
+```
+
+</Accordion>
+
+Replace the values in angle brackets.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

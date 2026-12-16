@@ -1,0 +1,32 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Struct connects to Jira Cloud with OAuth. It asks for `read:jira-work`, `read:jira-user`, `write:jira-work`, `manage:jira-webhook` and `offline_access`; reconnect Jira from Connections if one is missing.
+
+### Access
+
+Read issues, post Struct's findings as comments, and hear about assignments, mentions and new issues.
+
+| Scope | Used for |
+| --- | --- |
+| `read:jira-work` | Reading projects, issues and comments |
+| `read:jira-user` | Resolving assignees and mentions |
+| `write:jira-work` | Posting and editing Struct's comments |
+| `manage:jira-webhook` | Registering the webhook that tells Struct about assignments, mentions and new issues |
+| `offline_access` | Keeping the connection working without signing in again |
+
+### Jira Service Management
+
+Read and acknowledge Jira Service Management alerts. Only needed if you use Jira Service Management.
+
+| Scope | Used for |
+| --- | --- |
+| `read:servicedesk-request` | Requested during OAuth consent; Struct does not currently call the Jira Service Management request APIs |
+| `write:servicedesk-request` | Requested during OAuth consent; Struct does not currently call the Jira Service Management request APIs |
+| `read:ops-alert:jira-service-management` | Reading Jira Service Management alerts |
+| `write:ops-alert:jira-service-management` | Adding notes to and acknowledging those alerts |
+| `read:ops-config:jira-service-management` | Setting up the integration that sends Jira Service Management alerts to Struct |
+| `write:ops-config:jira-service-management` | Setting up the integration that sends Jira Service Management alerts to Struct |
+
+- The Jira Service Management scopes are requested for every site, and Atlassian lists them on the consent screen even if you don't use Jira Service Management.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

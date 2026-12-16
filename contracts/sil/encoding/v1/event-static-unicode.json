@@ -1,0 +1,113 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:411c8c37ac2266213e9901dbae4391bff2a6b498be4ef18d449a882692ab0fca",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "total": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "total"
+              ]
+            ]
+          },
+          "type": "int"
+        }
+      },
+      "emit": {
+        "event": {
+          "attributes": {
+            "query.cached": false,
+            "query.ratio": 0.25,
+            "query.region": "São Paulo 東京 🚀 \"quoted\" back\\slash\nline\u0001",
+            "query.shard": -3,
+            "query.tolerance": 1e-07,
+            "query.total": {
+              "field": "total"
+            },
+            "query.weight": 2.0
+          },
+          "name": "query.count.measured",
+          "requires": [],
+          "severity": "error"
+        }
+      },
+      "target": {
+        "module": "acme.query",
+        "symbol": "QueryService.count"
+      }
+    },
+    "definition_id": "def_240708668daa864447e4dc77d93d5efa",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/event",
+        "output_id": "out_89360071415fb80865d618395f6a2f07"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "encoding": {
+    "version": 1,
+    "kind": "event",
+    "definition_id": "def_240708668daa864447e4dc77d93d5efa",
+    "output_id": "out_89360071415fb80865d618395f6a2f07",
+    "event_name": "query.count.measured",
+    "severity": "ERROR",
+    "fields": [
+      {
+        "name": "query.total",
+        "type": "int"
+      }
+    ],
+    "static": [
+      {
+        "name": "query.cached",
+        "type": "bool",
+        "value": false
+      },
+      {
+        "name": "query.ratio",
+        "type": "float",
+        "value": 0.25
+      },
+      {
+        "name": "query.region",
+        "type": "string",
+        "value": "São Paulo 東京 🚀 \"quoted\" back\\slash\nline\u0001"
+      },
+      {
+        "name": "query.shard",
+        "type": "int",
+        "value": -3
+      },
+      {
+        "name": "query.tolerance",
+        "type": "float",
+        "value": 1e-07
+      },
+      {
+        "name": "query.weight",
+        "type": "float",
+        "value": 2.0
+      }
+    ]
+  },
+  "canonical": "{\"definition_id\":\"def_240708668daa864447e4dc77d93d5efa\",\"event_name\":\"query.count.measured\",\"fields\":[{\"name\":\"query.total\",\"type\":\"int\"}],\"kind\":\"event\",\"output_id\":\"out_89360071415fb80865d618395f6a2f07\",\"severity\":\"ERROR\",\"static\":[{\"name\":\"query.cached\",\"type\":\"bool\",\"value\":false},{\"name\":\"query.ratio\",\"type\":\"float\",\"value\":0.25},{\"name\":\"query.region\",\"type\":\"string\",\"value\":\"São Paulo 東京 🚀 \\\"quoted\\\" back\\\\slash\\nline\\u0001\"},{\"name\":\"query.shard\",\"type\":\"int\",\"value\":-3},{\"name\":\"query.tolerance\",\"type\":\"float\",\"value\":1e-07},{\"name\":\"query.weight\",\"type\":\"float\",\"value\":2.0}],\"version\":1}",
+  "encoding_id": "7a919439c97b5c4dda26a9e46b7446a487ce001653ef2df1ec4a41cbc73a2ec2"
+}

@@ -1,0 +1,47 @@
+---
+title: 'Issues and investigations'
+description: 'Read existing production issues, investigations and their evidence.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import McpInputsAndVerification from '/snippets/mcp-inputs-and-verification.mdx';
+
+Read existing production issues, investigations and their evidence.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect your coding agent to Struct MCP and ask it for the task you need. Its available tools depend on the workspace and the permissions you approve.
+
+<SetupPrompt
+  prompt={
+    'Use Struct MCP to help with issues and investigations. Start by inspecting existing state and show the evidence for the result. Use https://docs.struct.ai/mcp/tools/issues-and-investigations.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Tools
+
+| Tool                       | OAuth scope | Purpose                                                             |
+| -------------------------- | ----------- | ------------------------------------------------------------------- |
+| `search_investigations`    | read        | Find investigations by text and semantic relevance.                 |
+| `list_investigations`      | read        | Browse recent investigations with filters.                          |
+| `get_investigation_detail` | read        | Read the report and evidence for one investigation.                 |
+| `list_issues`         | read        | Search open and resolved Issues by text and filters.                |
+| `get_issue`             | read        | Read an Issue’s impact, links, decisions and proof.                 |
+| `list_entity_links`         | read        | Follow links among Issues, alerts, investigations, PRs and deploys. |
+
+## Use this family
+
+These tools read existing work. The public MCP `investigate` action is unavailable. Start a new investigation through [Struct Agent](/agent/jobs/investigate-escalations) or the Struct app. Issue tool names use “incident” for compatibility; their customer-facing records are Issues.
+
+## Inputs and verification
+
+<McpInputsAndVerification />
+
+</div>

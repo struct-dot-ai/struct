@@ -1,0 +1,96 @@
+---
+title: 'Overview and installation'
+description: 'Install the Struct CLI for Cloud and compare CLI 6.1.0 with the planned 7.0.0 server profiles and self-hosted commands.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Use the Struct CLI to inspect and configure a Struct Cloud workspace. For your own server, see [self-hosted CLI access](/self-hosting/quick-start#optional-cli-access).
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Give your agent the task and the workspace you intend to use. Switch to **For agents** for the complete command reference, or use it directly from your terminal.
+
+<SetupPrompt
+  prompt={
+    'Use the Struct CLI to help with overview and installation. Use https://docs.struct.ai/reference/cli.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Run `struct` commands in your current environment. Start with the [Quickstart](/quickstart) for workspace setup and telemetry verification; use this reference to find individual commands.
+
+## Install
+
+Requires Node.js 18 or newer:
+
+```bash
+npm install -g @struct-ai/cli@latest
+struct --version
+struct --help
+```
+
+Or run without installing: `npx @struct-ai/cli@latest <command>`.
+
+These guides are written for CLI **6.1.0** (the latest published release on npm). The new-workspace commands need **2.5.0 or newer**, 3.0.0 changed the `struct skills search` output, query-language telemetry commands need **5.1.0 or newer**, `struct telemetry log <id>` and `collector`/`scrape-endpoints`/`phone-numbers` need **6.0.0 or newer**, and `quickstart`, `docs`, `synthetic-monitors`, `dashboards`, `search`, `artifacts create|append` and `telemetry query --all` need **6.1.0 or newer** (see [CLI releases](/changelog/cli)). Server activation, permissions and feature availability still apply after installation.
+
+CLI **7.0.0** is not yet published. Run `struct --version` before using the new paths or server profiles. The examples below use Cloud unless marked self-hosted.
+
+## Agent command paths (upcoming CLI release)
+
+In Cloud mode, check `struct --help` for the `agent` command. If your version does not list it, use the
+previous paths in the guides below. In CLI 7.0.0, use only the new paths. Keep the same arguments and flags when updating scripts.
+
+| CLI 6.1.0 prefix | CLI 7.0.0 prefix |
+| --- | --- |
+| `struct automonitors channels` for `list`, `add` and `remove` | `struct agent jobs triage channels` |
+| Unavailable in 6.1.0 | `struct agent jobs triage monitors route` |
+| `struct automonitors` (all other commands) | `struct agent jobs monitoring` |
+| `struct triage` | `struct agent jobs triage` |
+| `struct build-agent` | `struct agent jobs build` |
+| `struct memory` | `struct agent memory` |
+| `struct automations` | `struct agent automations` |
+| `struct artifacts` | `struct agent artifacts` |
+| `struct skills` | `struct agent skills` |
+
+For example, `struct automonitors channels list` becomes `struct agent jobs triage channels list`.
+`struct connect <provider>`, `struct connections` and individual integrations keep their current names. Replace the deprecated bare `struct connect` and `struct connect --agent` with the [MCP setup commands](/reference/cli-connections#three-different-mcp-uses).
+
+## Commands
+
+### Server profiles
+
+CLI 7.0.0 adds server profiles. Run `struct profile show` to check the selected mode and API origin before signing in. With no overrides, the CLI uses Struct Cloud. To save a different Cloud origin under a name, run the following with your server address.
+
+```bash
+struct profile add --profile work --mode cloud --server https://struct.example.com
+struct --profile work profile show
+struct --profile work login
+struct --profile work whoami --json
+```
+
+Select that profile on each command with `--profile work` or set `STRUCT_PROFILE=work` for the shell. Creating a profile leaves the default unchanged. See [environment variables and token bindings](/reference/cli-automation#environment) for scripts.
+
+For [self-hosted Struct](/self-hosting/quick-start#optional-cli-access), use a server key and `--mode self-hosted`. Run `struct --mode self-hosted --help` to see the available commands for telemetry, monitors, notification groups, keys and Observations. Use `struct --mode self-hosted docs quick-start` for the offline setup guide.
+
+### Struct Cloud commands
+
+| Your task                                                                                                  | Reference                                             |
+| ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| Read the agent-led Quickstart or a bundled guide offline from the CLI (`struct quickstart`, `struct docs`)        | [Quickstart](/quickstart)                             |
+| Sign in, create/claim a workspace, switch accounts or recover a session                                    | [Authentication and workspaces](/reference/cli-auth)  |
+| Connect GitHub, Slack, clouds, Kubernetes, databases, metric polling or MCP servers                        | [Connections and MCP](/reference/cli-connections)     |
+| Verify telemetry, install the collector, scrape endpoints, manage Observations, native/synthetic monitors, dashboards, notification groups, phone numbers, keys or Auto Monitors | [Telemetry and monitoring](/reference/cli-monitoring) |
+| Search the workspace, manage saved reports, Fix, memories, skills, automations or workspace administration | [Customize Struct](/reference/cli-customize)          |
+| Report a Struct product problem (`struct feedback`, hosted, upcoming CLI release)                          | [Reporting issues](/help/reporting-issues)            |
+
+Run `struct quickstart` for Cloud onboarding. Use `struct docs list` to see the topics bundled for the selected mode, `struct docs search <query>` to find a guide and `struct docs <topic>` to read it offline. Use `struct <command> --help` for options. The connection catalog supplies provider-specific flags and credentials: `struct connections catalog <provider>`.
+
+See [Automation, output and errors](/reference/cli-automation) for JSON Lines, exit codes, environment variables and safe retry behavior.
+
+</div>

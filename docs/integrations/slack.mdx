@@ -1,0 +1,81 @@
+---
+title: 'Slack'
+description: 'Connect alert destinations and Struct Agent conversations in Slack.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyAppConnection from '/snippets/verify-app-connection.mdx';
+
+import Permissions from '/snippets/permissions/slack.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Get your #alerts channel monitored, or tag @Struct anywhere.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Slack to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/slack.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Slack for the requested alert destinations and Struct Agent conversations. Reuse the current workspace connection and confirm which channels Struct should join or monitor.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog slack --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Relay the `waiting_for_human` URL immediately while reading JSON Lines. The person approves the intended provider account in a browser signed in to Struct as the CLI user.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect slack --no-browser --json
+```
+
+Choose the intended channel and verify access:
+
+```bash
+struct slack channels list --query production --json
+struct slack channels join '#production-alerts'
+```
+
+Joining a public channel is safe to repeat. Invite Struct to private channels in Slack. A connection or channel join does not enable every job: configure [triage](/agent/jobs/triage-alerts), [monitor delivery](/observability/monitors/results-and-delivery) or [incident channels](/agent/jobs/incident-channels) separately.
+
+## Verify and recover
+
+<VerifyAppConnection />
+
+Confirm that Struct can see the channel you will use: `struct slack channels list --query CHANNEL_NAME --json`. Invite Struct to a private channel first.
+
+## Permissions
+
+<Permissions />
+
+</div>
+
+## Persistent agents in Slack
+
+Prefer the agent's own stable Slack app identity for posts, thread replies, and scheduled messages. Reuse the same app across sessions so teammates can mention and recognize it.
+
+1. In the agent's host, find its existing Slack app or set up a dedicated one for the intended workspace. Record the handle and app or bot user ID. Invite that handle to the chosen channels. Complete any Slack approval the host reports.
+2. Set the responder or routine to deliver through that app. If the app cannot post, keep the result in the session and report the missing access. Use the configured destination for each job.
+3. Verify the author of a setup message or introduction. Test a teammate's mention in an alert thread and check that the same bot replies there. Test DMs if the team will use them. Keep telemetry access and changes within the permissions configured for the job.

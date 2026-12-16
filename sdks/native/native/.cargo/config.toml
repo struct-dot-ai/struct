@@ -1,0 +1,5 @@
+# Node's capture core (`observation-wasm`) draws its random bytes from the runtime's
+# `crypto.getRandomValues` through getrandom's custom backend, which the crate defines. Only the
+# WebAssembly target is affected; native builds keep the OS source.
+[target.wasm32-unknown-unknown]
+rustflags = ['--cfg', 'getrandom_backend="custom"']

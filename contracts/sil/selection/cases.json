@@ -1,0 +1,921 @@
+[
+  {
+    "name": "old_code",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "self",
+          "limit"
+        ]
+      }
+    },
+    "selected_index": 1,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "new_code",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "self",
+          "max_items"
+        ]
+      }
+    },
+    "selected_index": 0,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "both_bind_priority_wins",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "self",
+          "max_items",
+          "limit"
+        ]
+      }
+    },
+    "selected_index": 0,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "neither_parameter",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "self",
+          "x"
+        ]
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "unavailable",
+    "expected_code": "parameter_not_found"
+  },
+  {
+    "name": "delayed_import",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {},
+    "selected_index": null,
+    "expected_outcome": "pending",
+    "expected_code": "pending_import"
+  },
+  {
+    "name": "ambiguous_loaded_target",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ],
+        "ambiguous": true
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "unavailable",
+    "expected_code": "operation_ambiguous"
+  },
+  {
+    "name": "stopped_observation",
+    "enabled": false,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "stopped",
+    "expected_code": null
+  },
+  {
+    "name": "rollback_with_old_version_offered",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      }
+    },
+    "selected_index": 1,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "rollback_after_retirement",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "unavailable",
+    "expected_code": "parameter_not_found"
+  },
+  {
+    "name": "unsupported_target",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ],
+        "unsupported": true
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "unavailable",
+    "expected_code": "unsupported_capability"
+  },
+  {
+    "name": "no_offered_versions",
+    "enabled": true,
+    "candidates": [],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      }
+    },
+    "selected_index": null,
+    "expected_outcome": "no_offered_version",
+    "expected_code": null
+  },
+  {
+    "name": "optional_dictionary_keys_not_selection",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "return"
+        },
+        "capture": {
+          "limit": {
+            "read": "result['count']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "return"
+        },
+        "capture": {
+          "limit": {
+            "read": "result['total']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": []
+      }
+    },
+    "selected_index": 0,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "implementation_hash_not_selection",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ],
+        "fingerprint": "changed"
+      }
+    },
+    "selected_index": 1,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "pending_higher_version_does_not_block_old",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count_v2"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      }
+    },
+    "selected_index": 1,
+    "expected_outcome": "selected",
+    "expected_code": null
+  },
+  {
+    "name": "new_target_import_switches_at_rebind",
+    "enabled": true,
+    "candidates": [
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count_v2"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['max_items']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      },
+      {
+        "target": {
+          "module": "acme.query",
+          "symbol": "QueryService.count"
+        },
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": "args['limit']",
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "name": "query.count.started",
+            "attributes": {
+              "query.limit": {
+                "field": "limit"
+              }
+            }
+          }
+        }
+      }
+    ],
+    "facts": {
+      "acme.query:QueryService.count": {
+        "parameters": [
+          "limit"
+        ]
+      },
+      "acme.query:QueryService.count_v2": {
+        "parameters": [
+          "max_items"
+        ]
+      }
+    },
+    "selected_index": 0,
+    "expected_outcome": "selected",
+    "expected_code": null
+  }
+]

@@ -1,0 +1,13 @@
+{
+  "name": "struct-cli-contracts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node generate.mjs && tsc --noEmit --strict --target es2022 --module nodenext generated/*.d.ts",
+    "test": "node --test generate.test.mjs"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.10.1",
+    "typescript": "5.9.3"
+  }
+}

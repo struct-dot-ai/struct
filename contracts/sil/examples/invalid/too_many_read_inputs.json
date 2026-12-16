@@ -1,0 +1,95 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.reads",
+      "description": "Reads nine values from the running code, one more than the limit.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "capture": {
+              "arg_0": {
+                "read": "args['options']['key_0']",
+                "type": "int"
+              },
+              "arg_1": {
+                "read": "args['options']['key_1']",
+                "type": "int"
+              },
+              "arg_2": {
+                "read": "args['options']['key_2']",
+                "type": "int"
+              },
+              "arg_3": {
+                "read": "args['options']['key_3']",
+                "type": "int"
+              },
+              "arg_4": {
+                "read": "args['options']['key_4']",
+                "type": "int"
+              },
+              "arg_5": {
+                "read": "args['options']['key_5']",
+                "type": "int"
+              },
+              "arg_6": {
+                "read": "args['options']['key_6']",
+                "type": "int"
+              },
+              "arg_7": {
+                "read": "args['options']['key_7']",
+                "type": "int"
+              },
+              "arg_8": {
+                "read": "args['options']['key_8']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.started",
+                "attributes": {
+                  "query.option_0": {
+                    "field": "arg_0"
+                  },
+                  "query.option_1": {
+                    "field": "arg_1"
+                  },
+                  "query.option_2": {
+                    "field": "arg_2"
+                  },
+                  "query.option_3": {
+                    "field": "arg_3"
+                  },
+                  "query.option_4": {
+                    "field": "arg_4"
+                  },
+                  "query.option_5": {
+                    "field": "arg_5"
+                  },
+                  "query.option_6": {
+                    "field": "arg_6"
+                  },
+                  "query.option_7": {
+                    "field": "arg_7"
+                  },
+                  "query.option_8": {
+                    "field": "arg_8"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

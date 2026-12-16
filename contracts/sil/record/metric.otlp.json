@@ -1,0 +1,65 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "acme-api"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "production"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "instance-1"
+            }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "struct.capture",
+            "version": "0.1.0"
+          },
+          "metrics": [
+            {
+              "name": "query.count.duration",
+              "unit": "s",
+              "histogram": {
+                "aggregationTemporality": 2,
+                "dataPoints": [
+                  {
+                    "startTimeUnixNano": "1793860800000000000",
+                    "timeUnixNano": "1793860800012000000",
+                    "count": "1",
+                    "sum": 0.012,
+                    "explicitBounds": [
+                      0.005,
+                      0.01,
+                      0.025
+                    ],
+                    "bucketCounts": [
+                      "0",
+                      "0",
+                      "1",
+                      "0"
+                    ],
+                    "attributes": []
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

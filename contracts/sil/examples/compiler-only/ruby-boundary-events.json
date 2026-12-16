@@ -1,0 +1,52 @@
+{
+  "version": "0.1.0",
+  "runtime": "ruby",
+  "observations": [
+    {
+      "id": "checkout.started",
+      "description": "Records the required units argument when a prepared Ruby method starts.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "app/services/acme/checkout.rb",
+              "symbol": "Acme::Checkout#quote",
+              "source_proof": {
+                "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "at": { "event": "enter" },
+            "capture": { "units": { "read": "args['units']", "type": "int" } },
+            "emit": { "event": { "name": "acme.checkout.started", "attributes": { "acme.units": { "field": "units" } } } }
+          }
+        }
+      ]
+    },
+    {
+      "id": "checkout.returned",
+      "description": "Records the value the Ruby method body produced, with a null state for nil.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "app/services/acme/checkout.rb",
+              "symbol": "Acme::Checkout#quote",
+              "source_proof": {
+                "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "at": { "event": "return" },
+            "capture": { "value": { "read": "result", "type": "int" } },
+            "emit": { "event": { "name": "acme.checkout.returned", "attributes": { "acme.value": { "field": "value" } } } }
+          }
+        }
+      ]
+    }
+  ]
+}

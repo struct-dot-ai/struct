@@ -1,0 +1,32 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Struct's Sentry connection needs the OAuth scopes `org:read`, `project:read`, `event:read`, `alerts:read`, `alerts:write`. Scopes are fixed when you connect, so a missing scope means reconnecting Sentry from Connections.
+
+### Errors and monitor reads
+
+Read your organization, projects, errors and existing alerts.
+
+| Scope | Used for |
+| --- | --- |
+| `org:read` | Your organization and its projects |
+| `project:read` | Project settings |
+| `event:read` | Issues, events and stack traces |
+| `alerts:read` | Existing alert rules |
+
+### Manage monitoring
+
+Create and maintain the alerts Struct manages.
+
+Scopes: `alerts:write`.
+
+### Alert delivery setup
+
+A one-time approval that creates the internal integration named Struct AutoMonitors, which delivers alerts from Struct's monitors back to Struct. The elevated token is not stored.
+
+Scopes: `org:write`.
+
+### How to grant
+
+**Reconnect Sentry.** In Struct, open Connections → Sentry → Reconnect and authorize as a Sentry user whose organization role can edit alerts (Owner or Manager, or a Member when the organization lets members edit alerts).
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

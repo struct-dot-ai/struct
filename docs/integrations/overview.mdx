@@ -1,0 +1,60 @@
+---
+title: 'Integrations'
+description: 'Connect the sources and collaboration tools your production work needs.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Connections let Struct read production context and perform the jobs you configure. Choose the minimum sources for the task and verify their permissions.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent handles supported CLI setup. You choose the account and scope, approve sign-in and authorize provider grants when needed.
+
+<SetupPrompt
+  prompt={
+    'Review our existing Struct connections and connect the tools needed for the production workflow I describe. Use https://docs.struct.ai/integrations/overview.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Inspect before connecting
+
+```bash
+struct connections catalog --json
+struct connections list --json
+```
+
+Use each provider's guide below for setup, consent and verification. Read back saved settings, inspect health and verify the requested operation. Connecting a tool does not enable every job that can use it.
+
+</div>
+
+## Code
+
+[GitHub](/integrations/github) supplies repository context.
+
+## Collaboration
+
+Work with Struct Agent in [Slack](/integrations/slack), [Linear](/integrations/linear), [Asana](/integrations/asana) or [Jira](/integrations/jira).
+
+## Observability
+
+- [Datadog](/integrations/datadog), [Grafana](/integrations/grafana) and [Sentry](/integrations/sentry).
+- [AWS CloudWatch](/integrations/aws-cloudwatch), [Azure Monitor](/integrations/azure-monitor) and [Google Cloud](/integrations/google-cloud).
+- [Prometheus](/integrations/prometheus), [Loki](/integrations/loki) and [Kubernetes](/integrations/kubernetes).
+- [Axiom](/integrations/axiom), [Better Stack](/integrations/betterstack), [Mezmo](/integrations/mezmo), [Sumo Logic](/integrations/sumologic) and [Render](/integrations/render).
+
+These connections let Struct query the provider. To send application telemetry into Struct itself, use [Instrument with Struct](/observability/instrumentation).
+
+## Databases
+
+Connect [PostgreSQL](/integrations/postgresql), [PlanetScale](/integrations/planetscale), [BigQuery](/integrations/bigquery) or [Snowflake](/integrations/snowflake) with the documented read access. Use an [SSH tunnel](/integrations/ssh-tunnels) for supported private databases.
+
+## Your own tools
+
+[Custom MCP connectors](/integrations/custom-mcp) make another server's tools available to Struct Agent. To use Struct's tools directly in your current client, connect to [Struct MCP](/mcp/overview) instead.

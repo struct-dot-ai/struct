@@ -1,0 +1,74 @@
+---
+title: 'Reporting issues'
+description: 'Report a Struct bug, docs gap, feature request or setup problem with struct feedback, feedback_submit or the API (hosted, unreleased).'
+---
+
+**Hosted Struct only, unreleased.** Check `struct feedback --help` or your [MCP tool list](/mcp/overview). If reporting isn't available or you can't sign in, use [Struct Help](https://struct.ai/help). Report [suspected vulnerabilities](/reference/security#vulnerability-reporting) separately.
+
+Permission to read code or logs doesn't imply permission to share them. Send only authorized excerpts. Remove credentials from commands, URLs and other text **before** submitting. Recognized credentials cause rejection, not automatic redaction. Struct staff may use your verified sign-in email to contact you. See [feedback privacy and retention](/reference/security#product-feedback).
+
+Sign in as a workspace member with write access for the chosen interface, or use a valid workspace API key of any scope, an ingest key or an active temporary setup key. Feedback grants no additional access.
+
+## Preview and send from the CLI
+
+Preview the exact request body offline without signing in:
+
+```bash
+struct feedback --category setup_friction \
+  --summary 'Service missing after setup' \
+  --details 'I expected to see checkout after HTTP 202, but the service list was empty.' \
+  --repro-step 'Send a test span for checkout.' \
+  --repro-step 'Run struct telemetry services --since 1h --json.' \
+  --dry-run --json
+```
+
+Replace the example with your report and remove `--dry-run` to send it. The command never prompts. It uses your saved [CLI login](/reference/cli-auth) unless `STRUCT_TOKEN` overrides it.
+
+The CLI fills in missing `context` fields: `cliVersion`, `os` (platform, release and architecture), `runtimeVersion` (Node.js) and, if detected locally, `sdkName` and `sdkVersion` for `@struct-ai/sdk`. It doesn't collect command history, logs or source files as evidence.
+
+## Send a JSON report
+
+Use the same object with any one of these interfaces:
+
+- **CLI:** Pipe one JSON object to `struct feedback --stdin --json` instead of using report flags. Add `--dry-run` to preview it.
+- **MCP:** If the hosted server lists `feedback_submit`, pass the object directly as the tool arguments. [MCP OAuth](/mcp/authentication) requires write access.
+- **REST:** Send the object as `application/json` to `POST /api/product-feedback` on `https://api.struct.ai`. Put the bearer credential in the `Authorization` header, never in the report.
+
+```json
+{
+  "category": "setup_friction",
+  "summary": "Service missing after setup",
+  "details": "The exporter got HTTP 202, but checkout was absent from the service list.",
+  "reproductionSteps": ["Send a test span for checkout.", "List services."],
+  "context": {
+    "failedCommand": "struct telemetry services --since 1h --json",
+    "exitCode": 0,
+    "docsUrl": "https://docs.struct.ai/observability/instrumentation"
+  },
+  "evidence": [{ "kind": "log", "label": "Test exporter", "text": "Sent 1 span\nHTTP 202" }]
+}
+```
+
+Only `category` (`bug`, `docs`, `feature_request`, `setup_friction` or `other`), `summary` (1–160 characters) and `details` (1–8,000) are required. Keep the entire JSON report within 128 KiB, including diagnostics.
+
+- `reproductionSteps`: up to eight steps of 300 characters each.
+- `context`: supply `failedCommand`, `errorMessage` and `docsUrl` (up to 2,000 characters each), `exitCode` (integer), `errorCode` and the version and platform fields above (128 characters each). MCP and REST don't inspect your machine.
+- `evidence`: up to eight inline excerpts of 16,000 characters each. Set `kind` to `source`, `log`, `error`, `stack_trace` or `other`. Struct receives `text` as written. An optional `label` (up to 200 characters) can identify a file and line range. Paths and URLs don't attach files.
+
+## Check the receipt
+
+Keep the `reportId` from the CLI JSON, MCP result or REST response:
+
+```json
+{
+  "reportId": "fdb_6fe99d9c-5099-4c2a-a59c-46e9ef59f886",
+  "status": "accepted",
+  "nextStep": "Struct received the report for internal triage."
+}
+```
+
+`accepted` (HTTP 201) means Struct stored the report. If you lose the response, retry the identical report with the same identity and workspace within 10 minutes. A `duplicate` (HTTP 200) returns the original ID.
+
+If rate limited, wait for the retry interval in the response. MCP may omit the interval. If none is provided, retry later rather than immediately resubmitting.
+
+The receipt is one-way. There's no status lookup, automatic reply or automatic fix.

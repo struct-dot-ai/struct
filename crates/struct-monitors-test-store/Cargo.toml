@@ -1,0 +1,14 @@
+[package]
+name = "struct-monitors-test-store"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "An in-memory store of one installation's monitor tables, for the tests of struct-monitors and the crates that check monitors with it"
+
+[dependencies]
+# The check this store serves: the `MonitorStore` trait, its rows and outcomes, and the pure parts of
+# the write-back it shares with the PostgreSQL store.
+struct-monitors = { path = "../struct-monitors" }
+# Times, JSON documents, and the row cursors and anomaly bands the store keeps.
+struct-ql = { path = "../struct-ql" }

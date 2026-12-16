@@ -1,0 +1,20 @@
+{
+  "version": "0.1.0",
+  "runtime": "go",
+  "observations": [
+    {
+      "id": "checkout.retry",
+      "description": "A Go entry cannot read through an argument.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "acme.example/checkout/internal/order", "symbol": "quote" },
+            "at": { "event": "enter" },
+            "capture": { "retry": { "read": "args['request'].retry", "type": "bool" } },
+            "emit": { "event": { "name": "acme.checkout.retry", "attributes": { "acme.retry": { "field": "retry" } } } }
+          }
+        }
+      ]
+    }
+  ]
+}

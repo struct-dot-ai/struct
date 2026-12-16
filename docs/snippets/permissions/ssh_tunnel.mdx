@@ -1,0 +1,18 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+For EC2 Instance Connect, the AWS role Struct assumes needs ec2-instance-connect:SendSSHPublicKey on the bastion instance, plus ec2-instance-connect:OpenTunnel on the endpoint when it sits behind an EC2 Instance Connect Endpoint.
+
+### EC2 Instance Connect
+
+Push a one-time SSH key to the bastion and open a tunnel through an EC2 Instance Connect Endpoint, so no SSH key is stored.
+
+| Permission | Used for |
+| --- | --- |
+| `ec2-instance-connect:SendSSHPublicKey` | Pushing a temporary SSH key to the bastion instance, limited to its OS user with the ec2:osuser condition |
+| `ec2-instance-connect:OpenTunnel` | On the endpoint, limited to the SSH port and tunnels of at most one hour |
+| `ec2:DescribeInstanceConnectEndpoints` | Finding the endpoint (on `*`) |
+| `ec2:DescribeInstances` | Finding the bastion's private address (on `*`) |
+
+- Struct shows a policy scoped to your instance, OS user, endpoint and port when you set up the tunnel.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

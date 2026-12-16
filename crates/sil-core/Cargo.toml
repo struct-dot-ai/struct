@@ -1,0 +1,12 @@
+[package]
+name = "sil-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The SIL compiler: strict parsing, validation, normalization and identity of SIL documents"
+
+[dependencies]
+getrandom = "0.4.3"
+regex-lite = "0.1"
+sha2 = "0.11.1"

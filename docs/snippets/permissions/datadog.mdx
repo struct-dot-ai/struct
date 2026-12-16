@@ -1,0 +1,38 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+The application key's role needs these scopes: `monitors_read`, `integrations_read`, `metrics_read`, `timeseries_query`, `logs_read_data`, `apm_read`, `apm_service_catalog_read`, `dashboards_read`, `events_read`, `slos_read`. Auto Monitors also needs `monitors_write`, `create_webhooks`, `manage_integrations`.
+
+### Telemetry and monitor reads
+
+Read logs, metrics, APM traces, dashboards and existing monitors.
+
+| Scope | Used for |
+| --- | --- |
+| `monitors_read` | Monitors and alert state, and validating monitor definitions |
+| `integrations_read` | Checking the webhook that delivers alerts to Struct (Auto Monitors) |
+| `metrics_read` | Metric metadata |
+| `timeseries_query` | Metric values |
+| `logs_read_data` | Reading logs |
+| `apm_read` | APM traces |
+| `apm_service_catalog_read` | Service definitions, used to find your services and check access |
+| `dashboards_read` | Dashboards |
+| `events_read` | Charting event monitors (Auto Monitors) |
+| `slos_read` | Charting SLO monitors (Auto Monitors) |
+
+### Manage monitoring
+
+Create and maintain the monitors Struct manages and the webhook that sends their alerts to Struct.
+
+| Scope | Used for |
+| --- | --- |
+| `monitors_write` | Creating, updating and deleting the monitors Struct manages |
+| `create_webhooks` | Creating the webhook that delivers alerts to Struct |
+| `manage_integrations` | Repairing that webhook if it changes |
+
+- Datadog checks permissions on the application key's role, not the API key. A missing scope shows up as `403 Forbidden` from the matching endpoint.
+
+### How to grant
+
+**Give the application key's role these scopes.** Open https://app.datadoghq.com/organization-settings/application-keys, select the application key Struct uses, and give its role these scopes: monitors_read, monitors_write, integrations_read, create_webhooks, manage_integrations, metrics_read, timeseries_query, logs_read_data, apm_read, apm_service_catalog_read, dashboards_read, events_read, slos_read.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

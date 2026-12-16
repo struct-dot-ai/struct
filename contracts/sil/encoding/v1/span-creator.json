@@ -1,0 +1,227 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:6f6a4e52ca258b34682eb204ce105ed42738d4fc6fe9bc76552a56825868f1c4",
+    "definition": {
+      "emit": {
+        "event": {
+          "attributes": {
+            "checkout.region": {
+              "field": "region"
+            }
+          },
+          "name": "checkout.started",
+          "requires": [],
+          "severity": "info"
+        },
+        "span": {
+          "attributes": {
+            "checkout.channel": "web",
+            "checkout.items": {
+              "field": "items"
+            }
+          },
+          "kind": "server",
+          "links": [],
+          "name": "checkout.submit",
+          "parent": "current"
+        }
+      },
+      "end": {
+        "events": [
+          "return",
+          "unwind"
+        ]
+      },
+      "on": [
+        {
+          "at": {
+            "event": "return"
+          },
+          "capture": {
+            "stage": {
+              "read": {
+                "root": "result",
+                "steps": [
+                  [
+                    "key",
+                    "stage"
+                  ]
+                ]
+              },
+              "type": "string"
+            },
+            "total": {
+              "read": {
+                "root": "result",
+                "steps": [
+                  [
+                    "key",
+                    "total"
+                  ]
+                ]
+              },
+              "type": "float"
+            }
+          },
+          "emit": {
+            "event": {
+              "attributes": {
+                "checkout.items": {
+                  "field": "items"
+                },
+                "checkout.total": {
+                  "field": "total"
+                }
+              },
+              "name": "checkout.completed",
+              "requires": [],
+              "severity": "info"
+            },
+            "span_update": {
+              "attributes": {
+                "checkout.paid": true,
+                "checkout.total": {
+                  "field": "total"
+                }
+              },
+              "links": [],
+              "name": {
+                "field": "stage"
+              },
+              "target": "observation"
+            }
+          }
+        },
+        {
+          "at": {
+            "event": "unwind"
+          },
+          "capture": {},
+          "emit": {
+            "event": {
+              "attributes": {},
+              "name": "checkout.failed",
+              "requires": [],
+              "severity": "error"
+            },
+            "span_update": {
+              "attributes": {
+                "checkout.failed": true
+              },
+              "links": [],
+              "name": "checkout.failed",
+              "status": {
+                "code": "error",
+                "description": "checkout raised"
+              },
+              "target": "observation"
+            }
+          }
+        }
+      ],
+      "start": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "items": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "items"
+                ]
+              ]
+            },
+            "type": "int"
+          },
+          "region": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "region"
+                ]
+              ]
+            },
+            "type": "string"
+          }
+        }
+      },
+      "target": {
+        "module": "acme.checkout",
+        "symbol": "CheckoutService.submit"
+      }
+    },
+    "definition_id": "def_5d2972ee88b9c36feca8f6a62e7a07eb",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/event",
+        "output_id": "out_0a56e030a045b7360f89e34838c503bf"
+      },
+      {
+        "action_path": "/emit/span",
+        "output_id": "out_e24c0ce3bce1be36f451fd3f0120ee3b"
+      },
+      {
+        "action_path": "/on/0/emit/event",
+        "output_id": "out_b3a5189f57e70551f3cd1dcaab92f750"
+      },
+      {
+        "action_path": "/on/0/emit/span_update",
+        "output_id": "out_09e7676c56bc2ba0cd123cb5d2ad2505"
+      },
+      {
+        "action_path": "/on/1/emit/event",
+        "output_id": "out_35ca403b80f43ee803d85cd53264b6a6"
+      },
+      {
+        "action_path": "/on/1/emit/span_update",
+        "output_id": "out_c708de397a22caac98a422c2c9892d34"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "enter",
+        "return",
+        "unwind"
+      ],
+      "read_roots": [
+        "args",
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "output_id": "out_e24c0ce3bce1be36f451fd3f0120ee3b",
+  "encoding": {
+    "definition_id": "def_5d2972ee88b9c36feca8f6a62e7a07eb",
+    "fields": [
+      {
+        "name": "checkout.items",
+        "type": "int"
+      }
+    ],
+    "kind": "span",
+    "output_id": "out_e24c0ce3bce1be36f451fd3f0120ee3b",
+    "span_kind": "server",
+    "span_name": {
+      "literal": "checkout.submit"
+    },
+    "static": [
+      {
+        "name": "checkout.channel",
+        "type": "string",
+        "value": "web"
+      }
+    ],
+    "version": 1
+  },
+  "canonical": "{\"definition_id\":\"def_5d2972ee88b9c36feca8f6a62e7a07eb\",\"fields\":[{\"name\":\"checkout.items\",\"type\":\"int\"}],\"kind\":\"span\",\"output_id\":\"out_e24c0ce3bce1be36f451fd3f0120ee3b\",\"span_kind\":\"server\",\"span_name\":{\"literal\":\"checkout.submit\"},\"static\":[{\"name\":\"checkout.channel\",\"type\":\"string\",\"value\":\"web\"}],\"version\":1}",
+  "encoding_id": "52e7154213bfa06d56558bad4b8783353f3226bb69b309e11337f333fec91264"
+}

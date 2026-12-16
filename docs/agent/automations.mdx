@@ -1,0 +1,62 @@
+---
+title: 'Automations'
+description: 'Run a defined Struct Agent task on a schedule and inspect its results.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Automations run recurring work such as an on-call handoff, an alert digest or a noise review, then deliver the result to Slack, email or both.
+
+Decide what should happen, when, and who should receive it. Automations require a plan that includes them, and each run uses credits.
+
+<SetupPrompt
+  prompt={
+    'Configure the recurring Struct task I describe, confirming the schedule, timezone, sources and recipients before enabling it. Use https://docs.struct.ai/agent/automations.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Configure recurring Struct Agent work only when it has been requested, such as an on-call handoff or alert digest. Inspect existing schedules, choose the intended delivery destination and verify the saved task.
+
+**CLI compatibility.** Run `struct --help` first. If it lists `agent`, use `struct agent automations` as shown below. This path is new in the upcoming CLI. On CLI 6.1.0, replace `struct agent automations` with `struct automations` and keep the remaining arguments and flags.
+
+## Inspect existing schedules
+
+```bash
+struct agent automations list --json
+struct agent automations presets --json
+```
+
+Read a matching automation with `struct agent automations show AUTOMATION_ID --json`. Update it rather than creating a duplicate.
+
+## Create the requested task
+
+For an explicitly requested weekly alert digest:
+
+```bash
+struct agent automations create --title "Weekly alerts" --preset alert_digest --deliver-slack '#eng-oncall' --weekly mon@09:00 --tz America/New_York --json
+```
+
+Replace the example destination, time and timezone with the person's choices. Use `--instructions-file task.md` for a custom task. Source and delivery are separate: `--source slack:CHANNEL` limits its source, while `--all-sources` spans connected sources. Use `--help` for email and other scheduling options.
+
+Any workspace member can create an automation when the plan allows it. Public Slack channels can be joined during setup; private channels require an invitation. New or changed cron schedules must be at least an hour apart.
+
+## Verify the next run and result
+
+```bash
+struct agent automations show AUTOMATION_ID --json
+struct agent automations runs AUTOMATION_ID --json
+```
+
+Check the next run, timezone, instructions and recipients. `struct agent automations run AUTOMATION_ID` runs immediately and can send messages and use credits; do it only when the person requested a test run. Inspect the result and actual delivery independently.
+
+If the Slack delivery channel becomes unavailable, Struct skips the run without charging credits. After three consecutive delivery skips it disables the automation and emails its creator. Correct access and verify the schedule before re-enabling.
+
+</div>

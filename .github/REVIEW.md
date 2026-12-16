@@ -1,0 +1,109 @@
+# How reviews work
+
+**A maintainer reviews each PR and decides when to merge.** Mark the PR ready and
+request a maintainer through GitHub. Keep drafts for work in progress.
+
+Struct Review is the GitHub App proposed for a **feedback-only trial**. This guide
+describes the intended process. It does not enable the App or grant it approval powers.
+If automated feedback is unavailable, continue with human review.
+
+## What reviewers check
+
+Use the review policy and any documentation mappings from the base branch. Record both
+the base and head SHAs. Read the three-dot diff, relevant existing docs and tests,
+proposed docs, PR description, discussion and earlier findings. Follow the affected code
+beyond the changed lines. Check correctness, regressions, privacy, compatibility,
+concurrency, resource limits and failure handling.
+
+Derive the behavior and architectural constraints independently. Compare the old and new
+behavior even if code, tests and docs all change together.
+
+| Change | Review response |
+| --- | --- |
+| Refactor preserving behavior | Check that the same guarantees still hold. |
+| Fix restoring a documented guarantee | Check the regression case. No new decision is needed. |
+| Added, changed or removed behavior, including a default | Describe the before and after. Seek confirmation of the product choice. |
+| Significant change in architecture | Identify which component takes responsibility and which guarantees change. Seek confirmation. |
+| Unclear intent or a material behavior with no documentation | Identify the gap and ask a focused question in an open thread. |
+
+Versioned Markdown describes current behavior and constraints. Reuse accurate user guides
+and update affected engineering pages, examples and test references. Git and PR discussion
+preserve the rationale. Contributors need no separate decision record or special PR fields.
+
+## Confirm a decision in the discussion
+
+Look for an explicit reply from an **authorized human maintainer other than the PR
+author**, even when the author is a maintainer or code owner. If confirmation is missing,
+ask one focused question in an open thread. A plain-language reply in that thread is
+enough. For example, if the reviewer asks whether a new timeout option should also change
+the default, a maintainer could reply
+
+> Yes, keep the five-second default and allow the override.
+
+When the summary labels the decision P1, a short reply like “I confirm P1.” also works.
+
+Check the commenter's identity and maintainer authority using trusted GitHub account and
+repository permissions. Link the reply in the next review summary. A resolved thread,
+authorship, an unrelated reply or an agent's assertion cannot confirm intent. If authority
+or meaning is unclear, ask for independent human review. Keep the confirmation across
+revisions unless the decision changes materially. Then ask again about the changed choice.
+Intent confirmation is separate from code review and any required code-owner approval.
+
+## Read and respond to feedback
+
+The proposed reviewer reads the [verification evidence](VERIFYING.md) and test assertions.
+Contributor code runs separately from the reviewer and its credentials. A passing suite
+alone cannot show which scenario ran.
+
+For the reviewed head SHA, give one concise summary with a verdict, before-and-after
+decisions and links to confirmation, blocking findings, and a verification table. The
+reviewer prepares the table. For each affected requirement, compare product docs,
+architecture docs, implementation, tests and runtime evidence. Link the supporting
+material. Mark accurate unchanged docs and cases where a check does not apply.
+
+| Finding | How to respond |
+| --- | --- |
+| ERROR | Fix a demonstrated defect or unsafe disclosure before merge. |
+| WARNING | Address a likely problem, inaccurate docs, unconfirmed choice or missing evidence. |
+| INFO | Consider the suggestion. It does not block review. |
+
+When evidence is missing, the reviewer should describe the scenario, inputs, environment
+and observable pass condition. For example, a successful round trip leaves an open question
+about recovery after a bad record.
+
+> **WARNING** Run the built codec locally on a batch with a malformed event followed by a
+> valid one. Show that the first event is refused and the next one is accepted.
+
+Reply in the same thread with the fix or new evidence and identify the revision.
+If you disagree, explain the competing interpretation with a link or counterexample and
+ask a maintainer to decide. Resolve the thread after addressing the concern.
+
+During the trial, a ready PR from a trusted collaborator in this repository can start
+review automatically. For an external contribution, or after a reply or new evidence,
+ask an authorized maintainer to post a new top-level PR comment containing only
+`/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
+40-character SHA. A bare `/review` cannot identify the intended revision. After
+a push, use a new comment with the new SHA if another manual pass is needed.
+
+The next pass should revisit
+open findings, link relevant replies, update the table and clear findings addressed by
+new evidence. Keep follow-up in existing threads to avoid duplicate comments.
+Recheck the head before posting. A push makes the old verdict stale. Review the latest
+revision before relying on the result.
+
+## Before merging
+
+Check for the App's feedback on the current commit. A skipped request can also produce a
+green workflow run. The verdict, required
+[CI Status](workflows/ci.yml), human approvals, [code-owner review](CODEOWNERS) and
+conversation resolution are separate. Obtain human code-owner approval for protected
+paths. Check each requirement on the current PR before a maintainer merges it.
+
+Any future automation of approvals would require separate safeguards outside the model.
+Only routine changes from trusted contributors with at most 1,000 non-documentation lines
+added and deleted **combined** could qualify. Inspect generated and executable content
+regardless of directory. External submissions, protected paths, major architectural changes,
+authentication, migrations, release infrastructure, unclear intent and larger changes
+require human review. Warnings, errors, missing proof, stale revisions and inconclusive or
+failed reviews must prevent automatic approval. No approval from an earlier head may count
+as automated approval of a later push.

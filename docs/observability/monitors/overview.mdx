@@ -1,0 +1,22 @@
+---
+title: 'Monitors and alerts'
+description: 'Evaluate telemetry on a schedule and route actionable results.'
+---
+
+Native monitors compare application telemetry with a condition on a schedule. Use them for signals such as latency, failures or missing activity.
+
+## From signal to alert
+
+1. [Choose a template and preview it](/observability/monitors/create) against real data.
+2. Save the monitor and [inspect its results](/observability/monitors/results-and-delivery).
+3. Configure delivery after the workspace is claimed, and verify a controlled alert reaches its destination.
+
+Preview, scheduled evaluation and notification delivery are separate checks. An empty history is not proof that a monitor ran successfully.
+
+## Native monitors and Struct Agent
+
+Native monitors run threshold checks without an AI call for each evaluation. [Struct Agent's monitoring job](/agent/jobs/instrument-and-monitor) can help manage monitoring, including provider monitors and PR-driven Auto Monitors. Choose the workflow that fits your telemetry and your team's scope.
+
+## Before workspace claim
+
+An active unclaimed workspace supports ten non-deleted native monitors, including disabled ones. Deletion frees a slot. Results are recorded inside Struct; outbound notifications and background AI remain off. If the workspace pauses, existing configuration and firing records remain readable while queries, previews and changes wait for claim.

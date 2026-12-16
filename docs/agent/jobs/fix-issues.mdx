@@ -1,0 +1,72 @@
+---
+title: 'Fix issues'
+description: 'Configure a coding agent to prepare a fix from production evidence.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import CursorPermissions from '/snippets/permissions/cursor.mdx';
+import DevinPermissions from '/snippets/permissions/devin.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Struct Agent can hand an investigated issue to a configured coding agent, which prepares a code change for your review. Review, merge and deployment follow your team’s process.
+
+Use Struct Build Agent, Cursor or Devin. Choose repository access, setup scripts and when a fix may be started. An opened PR is not a deployed resolution.
+
+<SetupPrompt
+  prompt={
+    'Configure the coding agent and repository Struct should use for fixes. Show me the provider and automatic-trigger choices before changing them. Use https://docs.struct.ai/agent/jobs/fix-issues.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Configure the coding agent Struct Agent should use to prepare fixes from investigation evidence. Select the authorized repository, execution environment and trigger policy. Review, merge and deployment remain separate steps in the team’s process.
+
+**CLI compatibility.** Run `struct --help` first. If it lists `agent`, use `struct agent jobs build` as shown below. This path is new in the upcoming CLI. On CLI 6.1.0, replace `struct agent jobs build` with `struct build-agent` and keep the remaining arguments and flags.
+
+## Inspect the current configuration
+
+```bash
+struct agent jobs build settings show --json
+struct agent jobs build repos list --json
+struct agent jobs build repos available --json
+```
+
+Workspace admins configure the executor. Connect [GitHub](/integrations/github) and select a repository the installation can access.
+
+## Configure the executor
+
+```bash
+struct agent jobs build repos add --repo your-org/your-repo --node 24
+struct agent jobs build settings set --provider struct --trigger manual
+```
+
+Use a supported Node version and reuse an existing repository configuration. For Cursor or Devin, save their credentials through `struct agent jobs build keys set cursor --stdin` or `struct agent jobs build keys set devin --stdin`; Devin also needs its organization ID. Never print the key. Select the provider through `struct agent jobs build settings set` after the credentials are present.
+
+Use `struct agent jobs build scripts set REPO --pre --file setup.sh` for setup and `--post --file check.sh` for validation. Use `struct agent jobs build prompt set REPO --file instructions.txt` for repository instructions. Store required environment variables with `struct agent jobs build secrets set NAME --stdin` rather than embedding values in scripts.
+
+Keep automatic triggers off unless requested. If the person chooses automatic fixes, inspect `struct agent jobs build settings set --help` for trigger and confidence options and read back the chosen configuration.
+
+## Verify a bounded fix
+
+Start a requested fix from its investigation or teammate conversation. Check the resulting PR, the code change and the validation it ran. Do not describe a PR as a production fix before it has been reviewed, deployed and verified.
+
+To work on a fix yourself, [connect to Struct MCP](/mcp/connect) and read the existing investigation and its evidence before changing code.
+
+## Provider permissions
+
+### Cursor
+
+<CursorPermissions />
+
+### Devin
+
+<DevinPermissions />
+
+</div>

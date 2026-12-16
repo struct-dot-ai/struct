@@ -1,0 +1,108 @@
+---
+covers:
+  - sdks/node/src/global-state.ts
+  - sdks/node/src/context.ts
+  - sdks/node/src/core.ts
+  - sdks/node/src/integrations/**
+  - sdks/node/src/observations/runtime/**
+  - sdks/node/src/observations/transform/**
+  - sdks/node/src/observations/load*.ts
+  - sdks/node/src/observations/transform-thread*.ts
+  - sdks/node/src/otel-factories.ts
+  - sdks/node/package.json
+---
+
+# Node.js runtime ownership and publication
+
+CommonJS and ESM can load different copies of the SDK into one process. Guard ownership, installation and cleanup must remain coherent across those copies and across asynchronous calls.
+
+## NODE-RUNTIME-1 — Share state across entry points
+
+Coordinate SDK copies through a shared symbol. Preserve the separate guard runtime and load-hook
+symbols because independently packaged transforms may already refer to them.
+
+See the test `preserves external cross-bundle Observations runtime and load-hook symbols`.
+
+Verified by: [global-state.test.ts](../../sdks/node/test/global-state.test.ts)
+
+## NODE-RUNTIME-2 — Contain hostile global access
+
+Treat access to shared state as fallible. A frozen global or a throwing property must not throw into
+an application call. Never trust a failed write as proof of ownership.
+
+See the test `isolates frozen globalThis, frozen shared state, and throwing contextStorage getter across built ESM and CJS packages`.
+
+Verified by: [global-state.test.ts](../../sdks/node/test/global-state.test.ts)
+
+## NODE-RUNTIME-3 — Keep borrowed providers outside shutdown
+
+When a host supplies a tracer provider, let its processors route spans. Keep the host provider
+usable after SDK shutdown. Closing it could discard unrelated telemetry still buffered by the host.
+
+See the test `never flushes or shuts down the app's provider, and keeps working after the app's shutdown`.
+
+Verified by: [shared-init.test.ts](../../sdks/node/test/otel-hosts/shared-init.test.ts)
+
+## NODE-RUNTIME-4 — Publish verified packages atomically
+
+Continue using the previous eligible bindings while preparing a full update. Switch only after
+verification and staging succeed. A half-published plan could attach a new schema to an old
+operation.
+
+See the test `keeps serving the previous bindings until the verified full package publishes`.
+
+Verified by: [install-staging.test.ts](../../sdks/node/test/observations/install-staging.test.ts)
+
+## NODE-RUNTIME-5 — Recheck registration before commit
+
+Invalidate prepared work after a registration change or stop. Even a valid package cannot authorize
+publication against a different set of operations.
+
+See the test `does not publish a plan prepared before a registration or a stop fence`.
+
+Verified by: [install-staging.test.ts](../../sdks/node/test/observations/install-staging.test.ts)
+
+## NODE-RUNTIME-6 — Charge stale work until it finishes
+
+Keep the reservation for an outstanding decompression even if a replacement supersedes its result.
+Let the replacement retry once capacity returns without publishing stale work.
+
+See the test `keeps the old inflate reserved until it completes and lets a replacement retry without stale publication`.
+
+Verified by: [install-staging.test.ts](../../sdks/node/test/observations/install-staging.test.ts)
+
+## NODE-RUNTIME-7 — Bound asynchronous reactions across restarts
+
+A pending promise can outlast a runtime. Keep reaction accounting bounded through stop and re-enable
+cycles. A fresh owner must not start with an unlimited supply of outstanding callbacks.
+
+See the test `levels off at the cap across stop and re-enable cycles`.
+
+Verified by: [runtime-reactions.test.ts](../../sdks/node/test/observations/runtime-reactions.test.ts)
+
+## NODE-RUNTIME-8 — Isolate retired calls
+
+An old completion arriving after runtime restart must never trigger a read of the retired result.
+Otherwise a new binding could capture a value produced before its authorization.
+
+See the test `does not read the retired result when the old call finishes across a runtime restart`.
+
+Verified by: [held-metric.test.ts](../../sdks/node/test/observations/held-metric.test.ts)
+
+## NODE-RUNTIME-9 — Commit paired outputs by phase
+
+Credit an admitted start measurement exactly once even if capture is disabled before the terminal
+phase. Keep storage for paired calls independent and avoid allocating it for return-only bindings.
+
+See the test `credits a paired start measurement before its ending, exactly once even across disable`.
+
+Verified by: [paired-outputs.test.ts](../../sdks/node/test/observations/paired-outputs.test.ts)
+
+## NODE-RUNTIME-10 — Roll back failed encoding
+
+When an event cannot fit in the batch, reclaim any definition and trace slots reserved for it. Later
+records must see the same table state they would have seen without that event.
+
+See the test `rolls back the trace and definition slots of an event that cannot be written`.
+
+Verified by: [codec-event-ids.test.ts](../../sdks/node/test/observations/codec-event-ids.test.ts)

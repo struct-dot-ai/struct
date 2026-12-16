@@ -1,0 +1,64 @@
+---
+title: 'PagerDuty'
+description: 'Route Struct monitor alerts to PagerDuty services with automatic trigger and resolve.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyAppConnection from '/snippets/verify-app-connection.mdx';
+
+import Permissions from '/snippets/permissions/pagerduty.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect PagerDuty to pick PagerDuty services directly inside Struct notification groups without copying Events API v2 routing keys. Struct triggers an incident when a monitor fires and resolves it automatically when the monitor clears.
+
+<SetupPrompt
+  prompt={
+    'Connect PagerDuty to our Struct workspace and wire a notification group to our on-call service. Use https://docs.struct.ai/integrations/pagerduty.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Keep credentials out of chat and source control. Verify delivery with a group test and report the result.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect PagerDuty so notification groups can target PagerDuty services by ID and automatically provision Events API v2 integrations. You can also target PagerDuty with a manual 32-character Events API v2 routing key without OAuth.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog pagerduty --json
+struct connections list --json
+```
+
+## Connect with the CLI
+
+Relay the `waiting_for_human` URL immediately while reading JSON Lines. The person approves PagerDuty OAuth access in a browser signed in to Struct as the CLI user.
+
+```bash
+struct connect pagerduty --no-browser --json
+```
+
+Once connected, list available PagerDuty services and attach one to a notification group:
+
+```bash
+struct notification-groups pagerduty-services --json
+struct notification-groups create --name "On-call" --pagerduty-service P123ABC --json
+struct notification-groups test <group-id> --json
+```
+
+## Verify and recover
+
+<VerifyAppConnection />
+
+</div>
+
+## Permissions
+
+<Permissions />

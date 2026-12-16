@@ -1,0 +1,157 @@
+import io
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import ci_scope
+import release
+import release_archives as archives
+from test_release_archives import node_files, python_files, write_tar, write_wheel
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dist = Path(directory.name)
+        self.sha = "b" * 40
+
+    def test_reject_tags(self):
+        for tag in (
+            "v1.2.3",
+            "struct-v01.2.3",
+            "struct-v1.0.0-rc",
+            "struct-v1.2.3\n",
+            "struct-sdk-typescript-v9999.1.0",
+        ):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release.plan(tag)
+
+    def test_node(self):
+        source = Path("sdks/node")
+        package = json.loads((source / "package.json").read_bytes())
+        tag = "struct-sdk-typescript-v" + package["version"]
+        info = release.plan(tag)
+        archive = self.dist / f"struct-ai-sdk-{info['version']}.tgz"
+        write_tar(archive, node_files())
+        first = release.stage(info, self.sha, self.dist)
+        self.assertEqual(first["revision"], self.sha)
+        self.assertEqual(list(first["files"]), [archive.name])
+        with archive.open("ab") as f:
+            f.write(b"modified")
+        self.assertNotEqual(release.stage(info, self.sha, self.dist), first)
+        (self.dist / "extra").touch()
+        with self.assertRaisesRegex(ValueError, "unexpected candidate"):
+            release.stage(info, self.sha, self.dist)
+
+    def test_cli_tag(self):
+        cli = self.dist / "cli"
+        cli.mkdir()
+        (cli / "package.json").write_text('{"name":"@struct-ai/cli","version":"7.0.0"}')
+        self.assertEqual(release.plan("struct-cli-v7.0.0", self.dist)["product"], "cli")
+        with self.assertRaises(ValueError):
+            release.plan("struct-cli-v6.2.0", self.dist)
+
+    def test_ambiguous_package(self):
+        with tarfile.open(self.dist / "bad.tgz", "w:gz") as tar:
+            for _ in range(2):
+                tar.addfile(tarfile.TarInfo("package/package.json"), io.BytesIO())
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            release.verify_package(self.dist / "bad.tgz", "@struct-ai/cli", "7.0.0")
+
+    def test_python_pin(self):
+        version = archives.project(archives.PYTHON)["version"]
+        info = release.plan("struct-sdk-python-v" + version)
+        wheel = self.dist / f"struct_sdk-{version}-py3-none-any.whl"
+        key = f"struct_sdk-{version}.dist-info/METADATA"
+        files = python_files(info)
+        write_wheel(wheel, files)
+        release.verify_package(wheel, info["name"], version)
+        pin = ("==" + archives.project(archives.NATIVE)["version"]).encode()
+        for replacement in [b"", b">=0.2.4", b"==9.9.9"]:
+            with self.subTest(replacement=replacement):
+                write_wheel(wheel, {**files, key: files[key].replace(pin, replacement)})
+                with self.assertRaisesRegex(ValueError, "exact native"):
+                    release.verify_package(wheel, info["name"], version)
+
+    def test_native_partial(self):
+        with self.assertRaisesRegex(ValueError, "wheel set"):
+            release.stage(
+                {"name": "struct-sdk-native", "product": "native", "version": "1.2.3"},
+                self.sha,
+                self.dist,
+            )
+
+    def test_platforms(self):
+        def index(*arches):
+            return json.dumps(
+                {
+                    "manifests": [
+                        {"platform": {"os": "linux", "architecture": a}} for a in arches
+                    ]
+                }
+            ).encode()
+
+        self.assertTrue(
+            release.check_index(index("amd64", "arm64")).startswith("sha256:")
+        )
+        for values in [("amd64",), ("amd64", "amd64"), ("amd64", "arm64", "386")]:
+            with self.assertRaises(ValueError):
+                release.check_index(index(*values))
+
+    def test_scope(self):
+        self.assertEqual(ci_scope.scope(["docs/page.mdx"]), set())
+        self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"stores"})
+        self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk"})
+        self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "native"})
+        for path in [
+            "contracts/sil/schema",
+            "crates/sil-core/src/lib.rs",
+            ".github/workflows/ci.yml",
+        ]:
+            self.assertEqual(ci_scope.scope([path]), {"stores", "sdk", "native"})
+
+    def test_required_check(self):
+        # Exercise the real aggregate script on Linux runners.
+        script = (
+            Path(".github/workflows/ci.yml")
+            .read_text()
+            .split("          jq -e '", 1)[1]
+        )
+        script = "jq -e '" + script
+        jobs = {
+            k: {"result": "success"}
+            for k in ["docs", "rust", "licenses", "cli", "scope", "sdk", "parity"]
+        }
+        jobs["scope"]["outputs"] = {"native": "false", "sdk": "true", "stores": "false"}
+        jobs.update(native={"result": "skipped"}, stores={"result": "skipped"})
+
+        def passes():
+            return (
+                subprocess.run(
+                    ["bash", "-ec", script],
+                    check=False,
+                    env={**os.environ, "NEEDS": json.dumps(jobs)},
+                    capture_output=True,
+                ).returncode
+                == 0
+            )
+
+        self.assertTrue(passes())
+        for result in ["failure", "skipped", "cancelled"]:
+            jobs["parity"]["result"] = result
+            self.assertFalse(passes())
+        jobs["parity"]["result"] = "success"
+        jobs["cli"]["result"] = "skipped"
+        self.assertFalse(passes())
+        jobs["cli"]["result"] = "success"
+        jobs["scope"]["outputs"].pop("stores")
+        self.assertFalse(passes())
+
+
+if __name__ == "__main__":
+    unittest.main()
