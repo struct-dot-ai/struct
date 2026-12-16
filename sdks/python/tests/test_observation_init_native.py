@@ -2434,12 +2434,16 @@ def test_events_the_ddtrace_source_sends_without_a_span_are_counted(receiver, sd
     points = {name: value for name, _, value in owner.metrics.entries()}
     assert points["struct.capture.context_empty"] == 200
     sdk.shutdown()
-    assert any(
-        record.event_name == "point"
+    contexts = [
+        (record.trace_id, record.span_id)
         for resource in delivered(receiver, [artifact])
         for scope in resource.scope_logs
         for record in scope.log_records
-    )
+        if record.event_name == "point"
+    ]
+    assert len(contexts) == 201
+    assert contexts.count((b"", b"")) == 200
+    assert contexts.count((TRACE_ID.to_bytes(16, "big"), SPAN_ID.to_bytes(8, "big"))) == 1
 
 
 @pytest.mark.parametrize("trace_source", ["opentelemetry", "a typo"])
