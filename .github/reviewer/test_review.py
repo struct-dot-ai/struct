@@ -407,19 +407,15 @@ class Flow(unittest.TestCase):
 
     def test_outage_and_write_scope(self):
         with (
-            patch.dict(
-                os.environ,
-                AZURE_RESOURCE="example",
-                AZURE_DEPLOYMENT="example",
-                AZURE_OPENAI_KEY="test",
-                REVIEW_TOKEN="test",
-            ),
+            patch.dict(os.environ, REVIEW_TOKEN="test"),
             patch("transport.request") as req,
         ):
             req.side_effect = TimeoutError
+            fields = {"commit_id": HEAD, "comments": [], "body": "OK"}
             with self.assertRaises(TimeoutError):
-                transport.review_model({})
+                transport.publish(3, fields, approve=True)
             self.assertEqual(req.call_count, 1)
+            self.assertEqual(req.call_args.args[-1]["event"], "APPROVE")
             req.side_effect = None
             transport.publish(3, {"commit_id": HEAD, "comments": [], "body": "OK"})
             self.assertEqual(req.call_args.args[-1]["event"], "COMMENT")

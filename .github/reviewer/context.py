@@ -241,7 +241,7 @@ def review_context(api, event, bot, *, root=ROOT):
             not review["user"]
             or review["user"]["type"] != "Bot"
             or review["user"]["login"] != bot
-            or review["state"] != "COMMENTED"
+            or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED"}
         ):
             continue
         saved = history(review["body"] or "")

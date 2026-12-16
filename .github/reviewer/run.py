@@ -9,7 +9,8 @@ from pathlib import Path
 
 from context import Skip, current_pr, digest, review_context, trigger_id
 from findings import prepare
-from transport import GitHub, HTTPFailure, publish, review_model
+from rollout import missing_requirements
+from transport import GitHub, HTTPFailure, publish, read_result, write_inputs
 from verdict import decision_hash, evaluate, md
 
 
@@ -20,12 +21,21 @@ def fingerprint(packet, result=None):
     return digest({**packet, "checks": cited})
 
 
-def payload(revision, current, packet, result, event_id):
+def payload(revision, current, packet, result, event_id, *, policy=None):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
     recommendation = evaluate(result, packet)
+    approve = False
+    reason = "Feedback only"
+    if policy is not None and recommendation["verdict"] == "APPROVE":
+        missing = missing_requirements(policy())
+        if missing:
+            reason = "Human review required. Missing branch protections — " + ", ".join(missing)
+        else:
+            reason = "Approved"
+            approve = True
     body = recommendation["summary"]
     # No workflow output or model text can supply arbitrary GitHub request fields.
     fields, unplaced = prepare(
@@ -104,29 +114,37 @@ def payload(revision, current, packet, result, event_id):
         filter(
             None,
             (
-                f"**Struct Review** · Feedback only · reviewed commit \x60{revision.head}\x60",
+                f"**Struct Review** · {reason} · reviewed commit \x60{revision.head}\x60",
                 body,
                 "\n".join(notes),
-                "This recommendation does not approve the PR. A human reviews and decides whether to merge.",
+                "CI and the merge decision remain separate." if approve else "This review does not approve the PR.",
                 f"<!-- struct-review-v1:{marker} -->",
             ),
         )
     )
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
-    return fields
+    return (fields, approve) if policy is not None else fields
 
 
-def deliver(api, event, bot, bundle, send=publish):
+def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
     revision, packet = review_context(api, event, bot)
     if fingerprint(packet, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before delivery")
     current = current_pr(api, revision.number)
-    fields = payload(
-        revision, current, packet, bundle["result"], trigger_id(event)
-    )
-    response = send(revision.number, fields)
-    if response["commit_id"] != revision.head or response["state"] != "COMMENTED":
+    args = (revision, current, packet, bundle["result"], trigger_id(event))
+    if approvals:
+        fields, approve = payload(*args, policy=lambda: api.get("rules/branches/main"))
+    else:
+        fields, approve = payload(*args), False
+    # Branch rules and context collection can take several requests.
+    revision.check_current(current_pr(api, revision.number))
+    if approve:
+        response = send(revision.number, fields, approve=True)
+    else:
+        response = send(revision.number, fields)
+    expected = "APPROVED" if approve else "COMMENTED"
+    if response["commit_id"] != revision.head or response["state"] != expected:
         raise ValueError("Unexpected review receipt")
     try:
         latest = current_pr(api, revision.number)
@@ -141,7 +159,7 @@ def deliver(api, event, bot, bundle, send=publish):
 
 def main(stage):
     env = os.environ
-    if env["STRUCT_REVIEW_MODE"] != "feedback" or env["GITHUB_EVENT_NAME"] != "issue_comment":
+    if env["STRUCT_REVIEW_MODE"] not in {"feedback", "approve"} or env["GITHUB_EVENT_NAME"] != "issue_comment":
         raise Skip("Review is disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
         raise Skip("Use a new maintainer /review <full-head-sha> comment to retry")
@@ -157,25 +175,23 @@ def main(stage):
     result_file = directory / "review.json"
     if stage == "collect":
         _, packet = review_context(api, event, bot)
-        packet_file.write_text(json.dumps(packet))
+        write_inputs(packet, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
-    elif stage == "analyze":
+    elif stage == "validate":
         packet = json.loads(packet_file.read_text())
-        result = review_model(packet)
-        if (
-            result.get("head_sha") != packet["head_sha"]
-            or result.get("base_sha") != packet["base_sha"]
-        ):
-            raise ValueError("Model did not review the selected revision")
+        result = read_result(directory / "codex-output.json", packet)
         result_file.write_text(
             json.dumps({"fingerprint": fingerprint(packet, result), "result": result})
         )
     elif stage == "deliver":
         if env["ISSUED_APP_SLUG"] != env["APP_SLUG"]:
             raise ValueError("Unexpected App identity")
-        review_id = deliver(api, event, bot, json.loads(result_file.read_text()))
-        print(f"Delivered feedback review {int(review_id)}")
+        review_id = deliver(
+            api, event, bot, json.loads(result_file.read_text()),
+            approvals=env["STRUCT_REVIEW_MODE"] == "approve",
+        )
+        print(f"Delivered review {int(review_id)}")
     else:
         raise ValueError("Unknown stage")
 

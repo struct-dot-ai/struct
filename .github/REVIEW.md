@@ -3,9 +3,9 @@
 **A maintainer reviews each PR and decides when to merge.** Mark the PR ready and
 request a maintainer through GitHub. Keep drafts for work in progress.
 
-Struct Review is the GitHub App proposed for a **feedback-only trial**. This guide
-describes the intended process. It does not enable the App or grant it approval powers.
-If automated feedback is unavailable, continue with human review.
+Struct Review uses a GitHub App. In approval mode, its review can satisfy the
+required review for eligible routine changes. A maintainer always decides whether to
+merge. If automated review is unavailable, continue with human review.
 
 ## What reviewers check
 
@@ -51,7 +51,7 @@ Intent confirmation is separate from code review and any required code-owner app
 
 ## Read and respond to feedback
 
-The proposed reviewer reads the [verification evidence](VERIFYING.md) and test assertions.
+The reviewer reads the [verification evidence](VERIFYING.md) and test assertions.
 Contributor code runs separately from the reviewer and its credentials. A passing suite
 alone cannot show which scenario ran.
 
@@ -78,7 +78,7 @@ Reply in the same thread with the fix or new evidence and identify the revision.
 If you disagree, explain the competing interpretation with a link or counterexample and
 ask a maintainer to decide. Resolve the thread after addressing the concern.
 
-The trial is opt-in for every PR, including a maintainer's own branch. Opening a PR,
+Review is opt-in for every PR, including a maintainer's own branch. Opening a PR,
 marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
 `/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
@@ -104,9 +104,9 @@ green workflow run. The verdict, required
 conversation resolution are separate. Obtain human code-owner approval for protected
 paths. Check each requirement on the current PR before a maintainer merges it.
 
-Any future automation of approvals would require separate safeguards outside the model.
+The delivery code checks the verdict and effective branch rules before approving.
 Only routine changes from trusted contributors with at most 1,000 non-documentation lines
-added and deleted **combined** could qualify. Inspect generated and executable content
+added and deleted **combined** qualify. Inspect generated and executable content
 regardless of directory. External submissions, protected paths, major architectural changes,
 authentication, migrations, release infrastructure, unclear intent and larger changes
 require human review. Warnings, errors, missing proof, stale revisions and inconclusive or

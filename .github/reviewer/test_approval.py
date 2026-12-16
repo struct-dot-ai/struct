@@ -1,0 +1,69 @@
+"""Exercise the review policy through to the GitHub receipt using synthetic data."""
+
+import unittest
+from unittest.mock import patch
+
+import run
+from findings import Revision
+from test_review import BOT, PR, command
+from test_verdict import HEAD, file, finding, sample_result, snapshot
+
+RULES = [
+    {"type": "pull_request", "parameters": {
+        "required_approving_review_count": 1,
+        "require_code_owner_review": True,
+        "required_review_thread_resolution": True,
+        "dismiss_stale_reviews_on_push": True,
+    }},
+    {"type": "required_status_checks", "parameters": {
+        "required_status_checks": [{"context": "CI Status", "integration_id": 15368}],
+    }},
+]
+
+
+class Delivery(unittest.TestCase):
+    def submit(self, *, enabled=True, rules=RULES, result=None, receipt=None, **changes):
+        packet = snapshot(number=3, **changes)
+        result = sample_result() if result is None else result
+        bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
+        submitted = []
+
+        class API:
+            def get(self, path):
+                if path != "rules/branches/main":
+                    raise AssertionError(path)
+                return rules
+
+        def send(number, fields, *, approve=False):
+            self.assertEqual(fields["commit_id"], HEAD)
+            self.assertNotIn("event", fields)
+            submitted.append(approve)
+            return {"state": receipt or ("APPROVED" if approve else "COMMENTED"),
+                    "commit_id": HEAD, "id": 20}
+
+        with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
+                patch("run.current_pr", return_value=PR):
+            self.assertEqual(run.deliver(API(), command(), BOT, bundle, send,
+                                         approvals=enabled), 20)
+        self.assertEqual(len(submitted), 1)
+        return submitted[0]
+
+    def test_routine_change_with_protections(self):
+        self.assertTrue(self.submit())
+        self.assertFalse(self.submit(enabled=False))
+        self.assertFalse(self.submit(rules=[]))
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            self.submit(receipt="COMMENTED")
+
+    def test_ineligible_requests_only_comment(self):
+        for change in (
+            dict(trusted=False), dict(incomplete=True), dict(description=""),
+            dict(files=[file(".github/workflows/release.yml")]),
+            dict(files=[file(lines=1000)]), dict(threads=[{"isResolved": False}]),
+            dict(result=dict(sample_result(), findings=[finding()])),
+            dict(result=dict(sample_result(), complete=False)),
+            dict(result=dict(sample_result(), routine=False)),
+            dict(result=dict(sample_result(), event="APPROVE")),
+        ):
+            with self.subTest(keys=list(change)):
+                self.assertFalse(self.submit(**change))

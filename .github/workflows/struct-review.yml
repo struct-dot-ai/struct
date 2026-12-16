@@ -1,4 +1,5 @@
 name: Struct Review
+run-name: "Struct Review • PR #${{ github.event.issue.number }} by ${{ github.actor }}"
 on:
   # Use the default branch workflow and policy. Never check out the proposed revision.
   issue_comment:
@@ -13,7 +14,7 @@ permissions:
 jobs:
   feedback:
     if: >-
-      github.repository == 'struct-dot-ai/struct' && vars.STRUCT_REVIEW_MODE == 'feedback' &&
+      github.repository == 'struct-dot-ai/struct' && contains(fromJSON('["feedback","approve"]'), vars.STRUCT_REVIEW_MODE) &&
       github.run_attempt == 1 &&
       github.event_name == 'issue_comment' && github.event.issue.pull_request &&
       startsWith(github.event.comment.body, '/review ') && github.event.sender.type == 'User' &&
@@ -25,7 +26,7 @@ jobs:
       cancel-in-progress: false
     environment: struct-review
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 40
     env:
       STRUCT_REVIEW_MODE: ${{ vars.STRUCT_REVIEW_MODE }}
       APP_SLUG: ${{ vars.STRUCT_REVIEW_APP_SLUG }}
@@ -35,18 +36,44 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
           submodules: false
+          fetch-depth: 0
       - id: collect
         name: Check eligibility and collect static evidence
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/reviewer/run.py collect
-      - name: Analyze data without repository credentials or tools
+      - name: Verify the requested source and prepare read-only context
         if: steps.collect.outputs.eligible == 'true'
         env:
+          PR_NUMBER: ${{ github.event.issue.number }}
           AZURE_RESOURCE: ${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}
-          AZURE_DEPLOYMENT: ${{ vars.STRUCT_REVIEW_AZURE_DEPLOYMENT }}
-          AZURE_OPENAI_KEY: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
-        run: python3 -B .github/reviewer/run.py analyze
+        run: |
+          set -euo pipefail
+          [[ "$AZURE_RESOURCE" =~ ^[a-zA-Z0-9-]{2,64}$ ]]
+          git fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"
+          test "$(git rev-parse refs/remotes/pr/head)" = "$(jq -er .head_sha "$RUNNER_TEMP/packet.json")"
+          printf '\nRead the review packet from %s/packet.json.\n' "$RUNNER_TEMP" >> "$RUNNER_TEMP/review-prompt.md"
+      - name: Review trusted base and proposed Git objects
+        if: steps.collect.outputs.eligible == 'true'
+        timeout-minutes: 30
+        uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1.11
+        with:
+          allow-bots: false
+          allow-users: ${{ github.actor }}
+          openai-api-key: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
+          responses-api-endpoint: https://${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}.openai.azure.com/openai/v1/responses
+          codex-version: 0.160.1
+          model: gpt-6.2-sol
+          effort: high
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
+          codex-home: ${{ runner.temp }}/codex-home
+          prompt-file: ${{ runner.temp }}/review-prompt.md
+          output-schema-file: ${{ runner.temp }}/review-schema.json
+          output-file: ${{ runner.temp }}/codex-output.json
+      - name: Bind the structured response to the requested commits
+        if: steps.collect.outputs.eligible == 'true'
+        run: python3 -B .github/reviewer/run.py validate
       - id: app
         if: steps.collect.outputs.eligible == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
@@ -55,7 +82,7 @@ jobs:
           private-key: ${{ secrets.STRUCT_REVIEW_PRIVATE_KEY }}
           repositories: struct
           permission-pull-requests: write
-      - name: Recheck the revision and post feedback only
+      - name: Recheck the revision and submit the policy decision
         if: steps.collect.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
