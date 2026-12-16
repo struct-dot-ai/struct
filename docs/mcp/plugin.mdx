@@ -1,0 +1,70 @@
+---
+title: 'Install the Struct plugin'
+description: 'Connect a coding agent to Struct Cloud, load the observability skill and verify read access to a workspace.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+The Struct plugin pairs a connection to Struct Cloud with the `struct-observability` skill. Your coding agent can use the skill to investigate a slow request or find gaps in existing telemetry. Your application and its SDK stay unchanged.
+
+Give your agent the prompt below, or choose **View as agent** for the installation commands. When the client asks you to sign in, select the workspace you want to inspect and approve read access.
+
+<SetupPrompt
+  prompt={
+    'Help me install the Struct plugin using https://docs.struct.ai/mcp/plugin.md. Check for an existing skill and MCP connection first. Reuse my configured endpoint. Keep credentials out of chat. Verify the skill in a fresh session and make one read-only check in the workspace I select. Leave telemetry and workspace settings unchanged.'
+  }
+/>
+
+For the manual steps, see the [GitHub marketplace instructions](https://github.com/struct-dot-ai/agent-skills#install-from-github). If `struct docs list` includes `plugin`, you can also read this guide offline with `struct docs plugin`.
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Check the current setup
+
+Check the client's installed plugins, skills and MCP servers. The Struct plugin includes the `struct-observability` skill and a server named `struct` at `https://api.struct.ai/mcp`.
+
+- If the skill and server are already available, go straight to verification.
+- If a Struct MCP server is already configured or the workspace uses a custom endpoint, keep that connection and install only the missing skill.
+- For a new Struct Cloud connection in Claude Code or Codex, use the marketplace commands for that client. They install from the default branch of [struct-dot-ai/agent-skills](https://github.com/struct-dot-ai/agent-skills). Skip the marketplace registration step if `struct-marketplace` is already registered from that repository.
+
+## Claude Code
+
+Run these commands in a Claude Code session.
+
+```text
+/plugin marketplace add struct-dot-ai/agent-skills
+/plugin install struct@struct-marketplace
+```
+
+## Codex
+
+Run these commands in a terminal with a version of Codex that supports plugins.
+
+```bash
+codex plugin marketplace add struct-dot-ai/agent-skills
+codex plugin add struct@struct-marketplace
+```
+
+## Cursor and skill-only installs
+
+Copy the [skill directory](https://github.com/struct-dot-ai/agent-skills/tree/main/plugins/struct/skills/struct-observability) into the project's `.cursor/skills/struct-observability/` directory for Cursor. Check that `SKILL.md` sits directly inside that directory. For other clients, use the client's documented skills directory. Preserve any local edits to an existing skill.
+
+If you need to add a connection, follow [Connect to Struct MCP](/mcp/connect) for the intended endpoint.
+
+## Verify the installation
+
+1. Open a fresh session. Confirm the client lists `struct-observability` and the intended Struct MCP server.
+2. Sign in through the MCP client when prompted. A Struct CLI login is separate. Have the person confirm the workspace and approve read access. Stop if the workspace or endpoint differs from the intended one.
+3. Refresh tool discovery. If the server offers `list_monitors`, use it to look for a known monitor. Here’s a sample request for a workspace with a checkout latency monitor.
+
+> Use struct-observability to check whether the checkout latency monitor exists. Report its name and state. Make no changes.
+
+Check the returned monitor against the expected one. An empty list leaves the result unconfirmed. If the tool is missing or access is denied, check [MCP permissions](/mcp/authentication) before retrying.
+
+</div>
