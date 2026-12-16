@@ -13,6 +13,7 @@
 //!
 //! Every method that changes more than one row does so in one transaction.
 
+pub mod dashboards;
 pub mod evaluations;
 mod memory;
 pub mod monitoring;

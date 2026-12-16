@@ -18,6 +18,9 @@ covers:
   - crates/struct-api/contract/**
   - crates/struct-api/tests/sign_in.rs
   - crates/struct-api/tests/openapi.rs
+  - crates/struct-api/src/dashboards/**
+  - crates/struct-api/src/store/dashboards/**
+  - crates/struct-api/tests/saved_dashboards.rs
   - crates/struct-api/tests/support/**
 ---
 # Process lifecycle and trust boundaries
@@ -140,3 +143,12 @@ See `the_document_lists_every_served_route_and_no_other`,
 `the_errors_the_contract_documents_are_the_errors_the_server_gives`.
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
+
+The saved dashboard library does not register handlers. The 15 dashboard operations still check
+the caller's key and return `501` to authorized callers. The library checks the full default filter
+before probing panels or saving a version. If omitting a predicate would exceed 10,000 characters,
+the save probe keeps the valid first expansion. This fallback does not change viewer selections.
+
+Verified by: [dashboard route isolation](../../crates/struct-api/tests/saved_dashboards.rs#library_does_not_register_dashboard_routes)
+Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
+Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)

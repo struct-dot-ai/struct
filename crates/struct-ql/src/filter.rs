@@ -74,7 +74,7 @@ pub(crate) fn omit_filter_predicates(
     text: &str,
     positions: &[usize],
     nesting: Nesting,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, bool)> {
     let mut p = Parser::new(text, nesting, Some(positions));
     let parsed = p.expression();
     if parsed.is_err()
@@ -95,9 +95,9 @@ pub(crate) fn omit_filter_predicates(
     if kept.as_ref().is_some_and(|s| s.chars().count() > MAX_TEXT) {
         let mut compact = Parser::new(text, nesting, Some(positions));
         compact.and_gap = " ";
-        return Ok(compact.expression()?.kept);
+        return Ok((compact.expression()?.kept, true));
     }
-    Ok(kept)
+    Ok((kept, false))
 }
 
 // start..end always spans the original text, including deleted descendants.
