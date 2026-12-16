@@ -1,7 +1,7 @@
 //! SLOs: a target share of good requests to one service over a rolling window, and the fast and
 //! slow burn alerts each one owns ([`super::slos_alerts`]).
 //!
-//! Seven operations under `/api/slos`, which no router serves yet ([`routes`]): the list, one
+//! Seven operations under `/api/slos` ([`routes`], part of [`super::built`]): the list, one
 //! SLO's detail, a draft's preview, a dashboard panel's read, create, change and delete. Reading
 //! one, or previewing a draft, takes a key that reads monitors; making or changing one, a key that
 //! writes them; deleting one, the administrator key. The handlers can refuse a request with:
@@ -16,7 +16,7 @@
 //! Reads answer 200 when the telemetry can't be read, with the read's `error`
 //! ([`super::slos_reads`]).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -1500,68 +1500,65 @@ fn delete_slo(ctx: Ctx) -> HandlerFuture {
     run(delete(ctx))
 }
 
-/// These declarations are not registered. Literal paths precede the route with an SLO id.
-pub(crate) fn routes() -> &'static [Built] {
-    static ROUTES: OnceLock<Vec<Built>> = OnceLock::new();
-    ROUTES.get_or_init(|| {
-        let scoped = |scope, body, responses| Declares {
-            credential: Credential::Scope(scope),
-            body,
-            responses,
-        };
-        vec![
-            Built {
-                method: Method::GET,
-                path: "/slos",
-                handler: list_slos,
-                declares: scoped(Scope::MonitorsRead, None, &[(200, "SloList")]),
+/// The seven SLO routes, part of [`super::built`]. Literal paths precede the route with an SLO id.
+pub(crate) fn routes() -> Vec<Built> {
+    let scoped = |scope, body, responses| Declares {
+        credential: Credential::Scope(scope),
+        body,
+        responses,
+    };
+    vec![
+        Built {
+            method: Method::GET,
+            path: "/slos",
+            handler: list_slos,
+            declares: scoped(Scope::MonitorsRead, None, &[(200, "SloList")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/slos",
+            handler: create_slo,
+            declares: scoped(Scope::MonitorsWrite, Some("SloCreate"), &[(201, "Slo")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/slos/preview",
+            handler: preview_slo,
+            declares: scoped(
+                Scope::MonitorsRead,
+                Some("SloPreviewRequest"),
+                &[(200, "SloPreview")],
+            ),
+        },
+        Built {
+            method: Method::GET,
+            path: "/slos/panel",
+            handler: get_slo_panel,
+            declares: scoped(Scope::MonitorsRead, None, &[(200, "SloPanel")]),
+        },
+        Built {
+            method: Method::GET,
+            path: "/slos/{slo_id}",
+            handler: get_slo,
+            declares: scoped(Scope::MonitorsRead, None, &[(200, "SloDetail")]),
+        },
+        Built {
+            method: Method::PATCH,
+            path: "/slos/{slo_id}",
+            handler: update_slo,
+            declares: scoped(Scope::MonitorsWrite, Some("SloUpdate"), &[(200, "Slo")]),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/slos/{slo_id}",
+            handler: delete_slo,
+            declares: Declares {
+                credential: Credential::Admin,
+                body: None,
+                responses: &[],
             },
-            Built {
-                method: Method::POST,
-                path: "/slos",
-                handler: create_slo,
-                declares: scoped(Scope::MonitorsWrite, Some("SloCreate"), &[(201, "Slo")]),
-            },
-            Built {
-                method: Method::POST,
-                path: "/slos/preview",
-                handler: preview_slo,
-                declares: scoped(
-                    Scope::MonitorsRead,
-                    Some("SloPreviewRequest"),
-                    &[(200, "SloPreview")],
-                ),
-            },
-            Built {
-                method: Method::GET,
-                path: "/slos/panel",
-                handler: get_slo_panel,
-                declares: scoped(Scope::MonitorsRead, None, &[(200, "SloPanel")]),
-            },
-            Built {
-                method: Method::GET,
-                path: "/slos/{slo_id}",
-                handler: get_slo,
-                declares: scoped(Scope::MonitorsRead, None, &[(200, "SloDetail")]),
-            },
-            Built {
-                method: Method::PATCH,
-                path: "/slos/{slo_id}",
-                handler: update_slo,
-                declares: scoped(Scope::MonitorsWrite, Some("SloUpdate"), &[(200, "Slo")]),
-            },
-            Built {
-                method: Method::DELETE,
-                path: "/slos/{slo_id}",
-                handler: delete_slo,
-                declares: Declares {
-                    credential: Credential::Admin,
-                    body: None,
-                    responses: &[],
-                },
-            },
-        ]
-    })
+        },
+    ]
 }
 
 #[cfg(test)]

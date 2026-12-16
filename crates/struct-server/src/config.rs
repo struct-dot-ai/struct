@@ -109,7 +109,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: POSTGRES_URL,
         default: "Required",
-        meaning: "The PostgreSQL that holds the keys, monitors and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket",
+        meaning: "The PostgreSQL that holds the keys, monitors, SLOs and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket",
     },
     Setting {
         name: POSTGRES_SCHEMA,
@@ -119,7 +119,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: POSTGRES_CONNECTIONS,
         default: "`10`",
-        meaning: "The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below)",
+        meaning: "The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below). A change of an SLO holds one while it writes on another, so with `1` every SLO change is refused as busy (409)",
     },
     Setting {
         name: CLICKHOUSE_URL,

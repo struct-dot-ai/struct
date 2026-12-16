@@ -24,16 +24,11 @@ pub(crate) mod observations;
 mod observations_previews;
 mod observations_reads;
 mod observations_runtime;
-#[cfg_attr(not(test), allow(dead_code))]
 mod slos;
-#[cfg_attr(not(test), allow(dead_code))]
 mod slos_alerts;
-#[cfg_attr(not(test), allow(dead_code))]
 mod slos_budget;
-#[cfg_attr(not(test), allow(dead_code))]
 mod slos_burn;
 mod slos_ownership;
-#[cfg_attr(not(test), allow(dead_code))]
 mod slos_reads;
 mod telemetry;
 mod telemetry_catalog;
@@ -86,7 +81,7 @@ pub fn built() -> &'static [Built] {
             responses,
         };
         let publish = |body, responses| scoped(Scope::ObservationsPublish, body, responses);
-        vec![
+        let mut built = vec![
             Built {
                 method: Method::POST,
                 path: "/ingest-keys/",
@@ -573,7 +568,9 @@ pub fn built() -> &'static [Built] {
                     responses: &[(200, "MonitorEvaluationQueryResult")],
                 },
             },
-        ]
+        ];
+        built.extend(slos::routes());
+        built
     })
 }
 
