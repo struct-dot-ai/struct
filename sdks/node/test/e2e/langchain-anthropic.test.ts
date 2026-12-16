@@ -29,6 +29,104 @@ describe("E2E — LangChain patch with real classes", () => {
     // global setup.ts handles unpatching
   });
 
+  it("streamed turns share a conversation and preserve nested agent parentage", async () => {
+    const { spanExporter } = await setupLangChainOnly();
+    const { MemorySaver } = await import("@langchain/langgraph");
+    const threadId = "test-stream-thread";
+
+    const State = Annotation.Root({ value: Annotation<string> });
+    const model = new FakeChatAnthropic(new AIMessage("synthetic answer"));
+
+    const inner = new StateGraph(State)
+      .addNode("call_model", async (s) => {
+        const reply = await model.invoke([new HumanMessage(s.value)]);
+        return { value: reply.text };
+      })
+      .addEdge(START, "call_model")
+      .addEdge("call_model", END)
+      .compile({ name: "specialist", checkpointer: false });
+
+    const { tool: makeTool } = await import("@langchain/core/tools");
+    const { z } = await import("zod");
+    const delegate = makeTool(
+      async ({ question }) => {
+        const result = await inner.invoke({ value: question }, { runName: "specialist" });
+        return result.value;
+      },
+      {
+        name: "delegate",
+        description: "Ask the specialist",
+        schema: z.object({ question: z.string() }),
+      }
+    );
+
+    const Conversation = Annotation.Root({
+      history: Annotation<string[]>({
+        reducer: (a, b) => a.concat(b),
+        default: () => [],
+      }),
+    });
+
+    const outer = new StateGraph(Conversation)
+      .addNode("act", async (s) => ({
+        history: [await delegate.invoke({ question: s.history.join("\n") })],
+      }))
+      .addEdge(START, "act")
+      .addEdge("act", END)
+      .compile({ name: "orchestrator", checkpointer: new MemorySaver() });
+
+    const traceIds = new Set<string>();
+    const expectedHistory: string[] = [];
+
+    for (const question of ["First question", "Follow-up question"]) {
+      spanExporter.reset();
+
+      const stream = await outer.stream(
+        { history: [question] },
+        {
+          configurable: { thread_id: threadId },
+          runName: "orchestrator",
+          streamMode: "values",
+        }
+      );
+
+      let history: string[] = [];
+      for await (const chunk of stream) {
+        history = chunk.history;
+      }
+
+      expectedHistory.push(question, "synthetic answer");
+      expect(history).toEqual(expectedHistory);
+
+      expect(findSpans(spanExporter, "invoke_agent ")).toHaveLength(2);
+      expect(findSpans(spanExporter, "execute_tool ")).toHaveLength(1);
+      expect(findSpans(spanExporter, "chat ")).toHaveLength(1);
+
+      const root = findSpan(spanExporter, "invoke_agent orchestrator")!;
+      const tool = findSpan(spanExporter, "execute_tool delegate")!;
+      const child = findSpan(spanExporter, "invoke_agent specialist")!;
+      const chat = findSpan(spanExporter, "chat ")!;
+
+      const parentId = (s: typeof root) =>
+        s.parentSpanContext?.spanId ?? (s as any).parentSpanId;
+
+      expect(parentId(root)).toBeUndefined();
+      expect(parentId(tool)).toBe(root.spanContext().spanId);
+      expect(parentId(child)).toBe(tool.spanContext().spanId);
+      expect(parentId(chat)).toBe(child.spanContext().spanId);
+
+      const traceId = root.spanContext().traceId;
+      traceIds.add(traceId);
+
+      for (const span of [root, tool, child, chat]) {
+        expect(span.spanContext().traceId).toBe(traceId);
+        expect(getAttr(span, "gen_ai.conversation.id")).toBe(threadId);
+      }
+    }
+
+    expect(traceIds.size).toBe(2);
+  });
+
   it("ChatAnthropic emits a chat span via the LangChain callback path", async () => {
     const { spanExporter } = await setupBoth();
 
