@@ -1,0 +1,127 @@
+---
+title: 'Create a monitor'
+description: 'Preview a real signal, save its condition and verify evaluation.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+An [Observation](/observability/observations/overview) creates a signal from running code. A monitor evaluates a condition over telemetry on a schedule. You can monitor any suitable existing signal. Start with an observed service and a threshold that matters to its users.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Tell your agent what would count as a problem. It can suggest a threshold based on available data and ask you to decide before enabling notifications.
+
+<SetupPrompt
+  prompt={
+    'Create a Struct monitor for the production signal I describe. Preview it against real data and verify the saved configuration and evaluation. Use https://docs.struct.ai/observability/monitors/create.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Native monitors evaluate the traces, logs and metrics you [instrument with Struct](/observability/instrumentation). Use `struct monitors` to configure them. [Auto Monitors](/agent/jobs/instrument-and-monitor) creates monitors from pull requests and deploys. Configure it with `struct agent jobs monitoring` (upcoming CLI) or `struct automonitors` (CLI 6.1.0).
+
+You need telemetry arriving in the workspace and permission to configure monitors. A temporary login from `struct init` can do this in an active, activated workspace.
+
+## 1. Choose a signal
+
+```bash
+struct telemetry services --since 1h --json
+struct telemetry guide
+struct monitors templates --json
+struct monitors list --json
+```
+
+Use the service name returned by the first command. Check for an existing monitor before creating another: `create` is not an update. Use `struct telemetry guide [topic]` for worked condition documents you can adapt directly:
+
+- `presentation` — customize how Slack alerts read (required when creating a new condition monitor: `headline`, per-leaf `headlines` for `all`/`any`, optional `resolvedHeadline`, `detail`, `note`, `links`, `groupNoun`, `subject`). `{value}` already includes its formatted unit (`%`, `ms`, `s`), so don't append `%` or `ms` after it.
+- `heartbeat` — detect silent or stopped services (`aggregation: "count()"` with `op: "<", value: 1`; an empty count evaluates to `0`, so silence reliably fires without depending on `noDataBehavior`).
+- `freshness` — alert when a periodic job has not succeeded recently (combines `max(timestamp)` with `count() < 1`).
+- `observation_health` — alert when a configured Observation fails to bind or poll on any running SDK stream (set `noDataBehavior: "ignore"`).
+- `slo_burn`, `anomaly`, `time_to_full`, `shift`, `each_new_row`, `per_entity`.
+
+### When a signal is missing
+
+For a checkout decline rate, first look for a recorded outcome **for every payment attempt**. A log of declined payments alone cannot tell you the rate. If the outcome is missing and the runtime supports it, publish a small baseline [Observation](/observability/observations/overview) capturing the result at the payment boundary. Inspect the exact diff yourself and follow the permission and tool approval rules for the workspace. Use an overlay only for a temporary need.
+
+- **Observation preview** counts potential emissions. Use it on request or if uncertain whether the path is hot enough to change the capture plan. It sends no captured values and leaves your draft unpublished.
+- **Monitor preview** replays an alert condition on stored telemetry. It leaves the rule unsaved.
+
+Check fresh output with `struct observations verify <scope-id> --observation <id> --since 1h --json` and query the actual outcome values for that service and environment. With known test traffic, two declines among ten attempts should give 20%. Use matching windows and filters for both counts and handle zero attempts separately. Test a healthy window and a breach before saving.
+
+An above-threshold event count can start immediately. A metric needs its first sample. For a low-count alert, establish a full window of normal delivery to avoid an immediate false alarm. For a heartbeat that fires below one, the first recent matching row is sufficient.
+
+## 2. Define and preview the monitor
+
+This example measures the 95th percentile of span duration for `checkout-api` over five minutes, evaluated every minute. Replace the service name and the illustrative **1,000 ms** threshold with values appropriate for your application. It covers all spans for that service; add to the query's `filter` (for example `AND span.name = 'POST /checkout'`) if you want one operation. Monitors are written as conditions in the query language; they hold no SQL. Every new condition monitor requires a `presentation` block so Slack alerts read cleanly instead of showing raw formula or query names.
+
+Save as `monitor.json`:
+
+```json
+{
+  "name": "Checkout span latency",
+  "severity": "warning",
+  "sourceType": "condition",
+  "sourceConfig": {
+    "condition": {
+      "version": "struct-condition/1",
+      "kind": "monitor",
+      "queries": [
+        {
+          "name": "A",
+          "signal": "traces",
+          "filter": "service.name = 'checkout-api'",
+          "aggregation": "p95(duration)"
+        }
+      ],
+      "window": "5m",
+      "cadence": "1m",
+      "detect": { "kind": "threshold", "on": "A", "op": ">", "value": 1000 },
+      "presentation": {
+        "headline": "checkout-api spans took {value} at p95",
+        "resolvedHeadline": "checkout-api p95 latency recovered ({value})",
+        "note": "Check upstream DB latency and recent deploys.",
+        "subject": "checkout-api"
+      }
+    },
+    "preset": null
+  },
+  "deliveryConfigs": []
+}
+```
+
+```bash
+struct monitors preview --file monitor.json --json
+```
+
+Inspect the returned query result, any `query.error`, and, when present, `cardPreview` (the rendered Slack alert headline, byline, and any presentation `warnings`). With `--json`, preview can return an error in the document while the command exits successfully. If the filter matches no recent spans, exercise the service or correct the filter before continuing. Preview is a historical calculation, not evidence that a scheduled evaluation or notification has happened.
+
+## 3. Save and inspect
+
+```bash
+struct monitors create --file monitor.json --json
+```
+
+Keep the returned monitor ID. Substitute it for `MONITOR_ID` below:
+
+```bash
+struct monitors get MONITOR_ID --json
+struct monitors chart MONITOR_ID --window 1h --bucket 5m --json
+struct monitors firings MONITOR_ID --json
+```
+
+Check the configuration, chart values and any `queryError`. A firing is recorded only when the condition is met; an empty firing history is not proof that it evaluated successfully. Allow for the evaluation cadence and use a controlled test workload if you need to prove a threshold crossing. Record what happened rather than lowering a production threshold just to make an alert.
+
+This example has no delivery destinations and does not send Slack or email. An unclaimed workspace also blocks outbound notifications and background AI. After claim, configure the desired destination separately and verify delivery before calling alert routing complete.
+
+## Update or remove
+
+Use `struct monitors update MONITOR_ID --file changes.json` to change only the fields in that file. Before retrying a create after a lost response, inspect `struct monitors list --json` to avoid duplicates. Delete a disposable test monitor with `struct monitors delete MONITOR_ID --yes` when it is no longer needed; this also closes its open firings.
+
+An unclaimed workspace permits ten non-deleted monitors, including disabled ones. `workspace_paused` means a person must [claim the workspace](/reference/cli-auth#claim-and-resume) before queries, previews or new configuration changes can continue. Existing configuration and firing history remain readable.
+
+</div>

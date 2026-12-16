@@ -1,0 +1,134 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:15165f356b04f2a2ce86a125efa677096f9998ac7bdae61418118841ba56c40a",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "complete": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "complete"
+              ]
+            ]
+          },
+          "type": "bool"
+        },
+        "elapsed": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "elapsed_s"
+              ]
+            ]
+          },
+          "type": "float"
+        },
+        "limit": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "limit"
+              ]
+            ]
+          },
+          "type": "int"
+        },
+        "source": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "source"
+              ]
+            ]
+          },
+          "type": "string"
+        }
+      },
+      "emit": {
+        "event": {
+          "attributes": {
+            "query.complete": {
+              "field": "complete"
+            },
+            "query.elapsed_s": {
+              "field": "elapsed"
+            },
+            "query.limit": {
+              "field": "limit"
+            },
+            "query.source": {
+              "field": "source"
+            }
+          },
+          "name": "query.count.result",
+          "requires": [],
+          "severity": "warn"
+        }
+      },
+      "target": {
+        "module": "acme.query",
+        "symbol": "QueryService.count"
+      }
+    },
+    "definition_id": "def_217f86f722de68c935ec168d8a9d9885",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/event",
+        "output_id": "out_212843f7f557fc43d9cfe709cc7a336e"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "args",
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "encoding": {
+    "version": 1,
+    "kind": "event",
+    "definition_id": "def_217f86f722de68c935ec168d8a9d9885",
+    "output_id": "out_212843f7f557fc43d9cfe709cc7a336e",
+    "event_name": "query.count.result",
+    "severity": "WARN",
+    "fields": [
+      {
+        "name": "query.complete",
+        "type": "bool"
+      },
+      {
+        "name": "query.elapsed_s",
+        "type": "float"
+      },
+      {
+        "name": "query.limit",
+        "type": "int"
+      },
+      {
+        "name": "query.source",
+        "type": "string"
+      }
+    ],
+    "static": []
+  },
+  "canonical": "{\"definition_id\":\"def_217f86f722de68c935ec168d8a9d9885\",\"event_name\":\"query.count.result\",\"fields\":[{\"name\":\"query.complete\",\"type\":\"bool\"},{\"name\":\"query.elapsed_s\",\"type\":\"float\"},{\"name\":\"query.limit\",\"type\":\"int\"},{\"name\":\"query.source\",\"type\":\"string\"}],\"kind\":\"event\",\"output_id\":\"out_212843f7f557fc43d9cfe709cc7a336e\",\"severity\":\"WARN\",\"static\":[],\"version\":1}",
+  "encoding_id": "a6cdf0b4d3e6d666d4924ef4c783389325e4d82976b8d240cc9884d1b3198a66"
+}

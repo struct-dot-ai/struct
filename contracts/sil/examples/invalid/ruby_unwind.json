@@ -1,0 +1,29 @@
+{
+  "version": "0.1.0",
+  "runtime": "ruby",
+  "observations": [
+    {
+      "id": "checkout.failed",
+      "description": "Requests the class of an escaping error, which Ruby Observations do not capture.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "app/services/acme/checkout.rb",
+              "symbol": "Acme::Checkout#quote",
+              "source_proof": {
+                "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "at": { "event": "unwind" },
+            "capture": { "error_class": { "read": "exception.type", "type": "string" } },
+            "emit": { "event": { "name": "acme.checkout.failed", "attributes": { "acme.error_class": { "field": "error_class" } } } }
+          }
+        }
+      ]
+    }
+  ]
+}

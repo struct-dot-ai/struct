@@ -1,0 +1,33 @@
+# The Rust workspace for self-hosted Struct.
+[workspace]
+resolver = "2"
+# Listed explicitly rather than as `crates/*`: Dependabot's Cargo file fetcher expands glob member
+# patterns against the job directory instead of this manifest's directory, which breaks any
+# downstream consumer that also keeps its crates under `crates/`.
+members = [
+    "crates/sil-core",
+    "crates/struct-alerts",
+    "crates/struct-api",
+    "crates/struct-credentials",
+    "crates/struct-evaluator",
+    "crates/struct-ingest",
+    "crates/struct-mcp",
+    "crates/struct-monitor-evaluator",
+    "crates/struct-monitors",
+    "crates/struct-monitors-postgres",
+    "crates/struct-monitors-postgres-driver",
+    "crates/struct-monitors-test-store",
+    "crates/struct-notify",
+    "crates/struct-observation-codec",
+    "crates/struct-observations",
+    "crates/struct-ql",
+    "crates/struct-server",
+    "crates/struct-store",
+    "crates/struct-supervisor",
+    "crates/struct-telemetry",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+publish = false

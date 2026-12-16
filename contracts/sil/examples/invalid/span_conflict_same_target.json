@@ -1,0 +1,400 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.trace",
+      "description": "Traces query counts and records their totals.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              },
+              "capture": {
+                "limit": {
+                  "read": "args['limit']",
+                  "type": "int"
+                }
+              },
+              "when": {
+                "ge": [
+                  {
+                    "field": "limit"
+                  },
+                  100
+                ]
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "query.count",
+                "kind": "internal",
+                "parent": "current",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  }
+                }
+              }
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "total": {
+                    "read": "result['total']",
+                    "type": "int"
+                  },
+                  "complete": {
+                    "read": "result['complete']",
+                    "type": "bool"
+                  },
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "query.total": {
+                        "field": "total"
+                      },
+                      "query.complete": {
+                        "field": "complete"
+                      }
+                    }
+                  },
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "query.count.duration",
+                      "value": {
+                        "field": "elapsed"
+                      },
+                      "unit": "s"
+                    }
+                  ]
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "total": {
+                    "read": "result['total']",
+                    "type": "int"
+                  },
+                  "complete": {
+                    "read": "result['complete']",
+                    "type": "bool"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "complete"
+                    },
+                    false
+                  ]
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.incomplete",
+                    "attributes": {
+                      "query.total": {
+                        "field": "total"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "capture": {
+                  "cancelled": {
+                    "read": "exception.is_cancellation",
+                    "type": "bool"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "cancelled"
+                    },
+                    true
+                  ]
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.cancelled"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "capture": {
+                  "cancelled": {
+                    "read": "exception.is_cancellation",
+                    "type": "bool"
+                  },
+                  "error_type": {
+                    "read": "exception.type",
+                    "type": "string"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "cancelled"
+                    },
+                    false
+                  ]
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "error.type": {
+                        "field": "error_type"
+                      }
+                    },
+                    "status": {
+                      "code": "error"
+                    }
+                  },
+                  "event": {
+                    "name": "exception",
+                    "severity": "error",
+                    "attributes": {
+                      "exception.type": {
+                        "field": "error_type"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.trace_two",
+      "description": "Traces query counts and records their totals.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              },
+              "capture": {
+                "limit": {
+                  "read": "args['limit']",
+                  "type": "int"
+                }
+              },
+              "when": {
+                "ge": [
+                  {
+                    "field": "limit"
+                  },
+                  100
+                ]
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "query.count",
+                "kind": "internal",
+                "parent": "current",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  }
+                }
+              }
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "total": {
+                    "read": "result['total']",
+                    "type": "int"
+                  },
+                  "complete": {
+                    "read": "result['complete']",
+                    "type": "bool"
+                  },
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "query.total": {
+                        "field": "total"
+                      },
+                      "query.complete": {
+                        "field": "complete"
+                      }
+                    }
+                  },
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "query.count.duration",
+                      "value": {
+                        "field": "elapsed"
+                      },
+                      "unit": "s"
+                    }
+                  ]
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "total": {
+                    "read": "result['total']",
+                    "type": "int"
+                  },
+                  "complete": {
+                    "read": "result['complete']",
+                    "type": "bool"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "complete"
+                    },
+                    false
+                  ]
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.incomplete",
+                    "attributes": {
+                      "query.total": {
+                        "field": "total"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "capture": {
+                  "cancelled": {
+                    "read": "exception.is_cancellation",
+                    "type": "bool"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "cancelled"
+                    },
+                    true
+                  ]
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.cancelled"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "capture": {
+                  "cancelled": {
+                    "read": "exception.is_cancellation",
+                    "type": "bool"
+                  },
+                  "error_type": {
+                    "read": "exception.type",
+                    "type": "string"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "field": "cancelled"
+                    },
+                    false
+                  ]
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "error.type": {
+                        "field": "error_type"
+                      }
+                    },
+                    "status": {
+                      "code": "error"
+                    }
+                  },
+                  "event": {
+                    "name": "exception",
+                    "severity": "error",
+                    "attributes": {
+                      "exception.type": {
+                        "field": "error_type"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

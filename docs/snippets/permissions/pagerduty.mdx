@@ -1,0 +1,17 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Struct connects to PagerDuty with OAuth so you can pick PagerDuty services in notification groups without copying routing keys. It asks for `services.read` and `services.write`; reconnect PagerDuty from Connections if one is missing.
+
+### Access
+
+List PagerDuty services and create Struct Events API v2 integrations on selected services for monitor alert delivery.
+
+| Scope | Used for |
+| --- | --- |
+| `services.read` | Listing your PagerDuty services for notification group pickers and verifying service access |
+| `services.write` | Provisioning a Struct Events API v2 inbound integration on each PagerDuty service you select |
+
+- Events API v2 alert triggers and resolves use the per-service integration key cached encrypted on the connection (with a REST fallback on cache miss).
+- You can also configure a manual Events API v2 routing key in a notification group without connecting PagerDuty OAuth.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

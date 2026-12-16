@@ -1,0 +1,44 @@
+[package]
+name = "struct-ingest"
+version = "0.1.0"
+description = "Telemetry intake as a library: OTLP over HTTP and Observation batches, checked, limited and handed to a collector or a record queue"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# Logs go to stdout through a background thread, so a slow log reader never blocks a request.
+tracing-appender = "0.2"
+serde = "1"
+serde_json = "1"
+# The definition cache (observations.rs): the codec's lookup is a plain function.
+moka = { version = "0.12", features = ["sync"] }
+sha2 = "0.10"
+hex = "0.4"
+bytes = "1"
+flate2 = "1"
+# Generated OTLP responses for both sinks.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs", "with-serde"] }
+prost = "0.14"
+# Observation batches: compact ones are rebuilt into OTLP logs, native ones checked by their frames.
+# Outside this directory until the existing crates move in.
+struct-observation-codec = { path = "../struct-observation-codec" }
+
+[features]
+# A benchmark build: capacity limits read from INGEST_BENCH_* parameters, and stage timings and
+# counters for a metrics port that whoever builds the benchmark serves. Never in a deployed build.
+bench = []
+# What a dependant's tests reach that this crate's own tests reach with cfg(test): a gate that holds
+# a compact batch's decode, and one that opens a held framing check. Never in a deployed build.
+test-hooks = []
+
+[dev-dependencies]
+wiremock = "0.6"
+# Paused clocks for the in-process queue's tests.
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }

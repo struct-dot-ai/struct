@@ -1,0 +1,49 @@
+# Rehearsing a release
+
+Run the **Release** workflow manually on a reviewed commit. Enter the component tag matching its source version. A dispatch only creates a candidate. Download the candidate artifact, check the revision and filenames in `manifest.json`, compare the receipt hash against the job summary and run `sha256sum -c receipt && sha256sum -c SHA256SUMS` from the extracted directory.
+
+| Product | Protected tag prefix | Environment | Destination |
+| --- | --- | --- | --- |
+| Node | struct-sdk-typescript-v | npm-node | @struct-ai/sdk |
+| CLI | struct-cli-v | npm-cli | @struct-ai/cli |
+| Native | struct-sdk-native-v | pypi-native | struct-sdk-native |
+| Python | struct-sdk-python-v | pypi-python | struct-sdk |
+| Server | struct-v | container | GHCR and Docker Hub |
+
+## Before enabling publication
+
+- Keep `STRUCT_RELEASE_TAG` and `STRUCT_RELEASE_SHA` unset. Each npm and PyPI project needs its own trusted publisher for owner `struct-dot-ai`, repository `struct`, workflow `release.yml` and the exact environment above. Register them only at the approved handoff from the previous publisher. Never configure long-lived package tokens.
+- Configure protected environments with the corresponding tag pattern, independent release manager approval and self-review disabled. Confirm the source is public. No upload job can run in a private repository.
+- Set `DOCKERHUB_REPOSITORY` to the approved namespace followed by `/struct`, and configure the container environment with `DOCKERHUB_USER` and a single-repository `DOCKERHUB_TOKEN`. GHCR uses the job's package permission.
+- The CLI needs a standalone npm project in `cli/`. Record the independent Cloud check for the exact candidate in the protected `npm-cli` environment variable `CLI_APPROVED_RECEIPT` before approving the environment, the SHA-256 of its receipt. Leave it unset until this exists. Check profile and command coverage before release.
+- Validate candidate installs, image startup, upgrades, runtime attribution and platform results before approving a release. Keep the native version available on PyPI before building the Python SDK that pins it.
+
+## After cutover approval
+
+Select one protected tag and its full reviewed main commit in the two release variables. Publish a stable GitHub Release for that exact tag. Pushing a tag alone never uploads. The job requires a matching source version and successful main CI. Compare the candidate with the release plan before approving the protected job. Clear the release variables after use.
+
+Only the upload jobs can request a registry identity. They receive the candidate by artifact ID, verify the checksums and complete file list, and never check out the project. npm stages under `candidate`. PyPI stable files become available immediately. The image job preserves the index digest for both version tags. No job promotes `latest`.
+
+If verification fails, stop promotion. Inspect the registry's existing files and compare hashes with the retained candidate before retrying. A partial PyPI upload needs manual reconciliation against that candidate. Never recreate an occupied version, move a release tag, or silently skip mismatched files. Retain historical source and notices independently of Actions artifact expiry.
+
+## Candidate checks and recovery
+
+Manual dispatch builds a rehearsal candidate. A published GitHub Release builds a new candidate.
+The protected approval and any CLI compatibility receipt must match the artifact ID and receipt
+from **that release run**. Each run downloads its candidate onto a fresh runner for verification.
+Check the outcome job for the difference between rehearsal, disabled publishing, a blocked
+selection and successful registry readback.
+
+The imported versions may already exist in a registry with earlier license terms. Keep those
+files intact. Before preparing a new native release, choose an unused version and update the
+Python pin, native manifests, and lockfiles together. Verify the compiled and fallback wheels
+in CI. Publish native first and compare the complete 19-wheel registry inventory with the
+receipt. Then rehearse Python against that public dependency.
+
+A stable npm version published with the candidate tag is publicly installable and can satisfy
+version ranges immediately. Verify the candidate tag, integrity and unchanged latest tag.
+For images, verify the OCI archive and boot both architectures before either registry receives
+a copy. Check both destinations before the first write. Two registries cannot update atomically.
+If only one upload succeeds, keep the original archive, manifest, checksums and receipt together.
+Compare the uploaded digest with the receipt and finish the missing copy from those exact bytes
+under the same release approval. Do not rebuild or overwrite an occupied version.

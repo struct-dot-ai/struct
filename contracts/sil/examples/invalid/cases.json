@@ -1,0 +1,337 @@
+[
+  {
+    "file": "arbitrary_operator.json",
+    "stage": "semantic",
+    "code": "unsupported_read"
+  },
+  {
+    "file": "attribute_name_used_as_required_alias.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "bad_retirement.json",
+    "stage": "semantic",
+    "code": "invalid_retirement_timestamp"
+  },
+  {
+    "file": "capture_dependency_cycle.json",
+    "stage": "semantic",
+    "code": "capture_cycle"
+  },
+  {
+    "file": "description_inside_definition.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "description_too_many_bytes.json",
+    "stage": "semantic",
+    "code": "description_too_long"
+  },
+  {
+    "file": "description_too_many_characters.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "duplicate_id.json",
+    "stage": "semantic",
+    "code": "duplicate_observation_id"
+  },
+  {
+    "file": "duplicate_json_key.json",
+    "stage": "parse",
+    "code": "duplicate_key"
+  },
+  {
+    "file": "duration_before_start.json",
+    "stage": "semantic",
+    "code": "duration_unavailable_in_phase"
+  },
+  {
+    "file": "duration_seconds_as_integer.json",
+    "stage": "semantic",
+    "code": "duration_requires_float_seconds"
+  },
+  {
+    "file": "event_severity_not_constant.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "expression_too_deep.json",
+    "stage": "semantic",
+    "code": "expression_depth_limit"
+  },
+  {
+    "file": "go_traversal.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "integer_index.json",
+    "stage": "semantic",
+    "code": "literal_string_key_required"
+  },
+  {
+    "file": "invalid_region_end.json",
+    "stage": "semantic",
+    "code": "invalid_pair_boundaries"
+  },
+  {
+    "file": "legacy_event_fields.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "literal_bool_for_int.json",
+    "stage": "semantic",
+    "code": "literal_type_mismatch"
+  },
+  {
+    "file": "literal_float_for_int.json",
+    "stage": "semantic",
+    "code": "literal_type_mismatch"
+  },
+  {
+    "file": "literal_int_for_float.json",
+    "stage": "semantic",
+    "code": "literal_type_mismatch"
+  },
+  {
+    "file": "literal_type_mismatch.json",
+    "stage": "semantic",
+    "code": "literal_type_mismatch"
+  },
+  {
+    "file": "metric_instrument_conflict.json",
+    "stage": "semantic",
+    "code": "metric_conflict"
+  },
+  {
+    "file": "metric_unit_conflict.json",
+    "stage": "semantic",
+    "code": "metric_conflict"
+  },
+  {
+    "file": "more_than_four_versions.json",
+    "stage": "semantic",
+    "code": "candidate_limit"
+  },
+  {
+    "file": "negative_counter.json",
+    "stage": "semantic",
+    "code": "negative_measurement"
+  },
+  {
+    "file": "nested_event_attribute_literal.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "nested_read_limit.json",
+    "stage": "semantic",
+    "code": "path_limit"
+  },
+  {
+    "file": "nested_read_limit_binding.json",
+    "stage": "semantic",
+    "code": "path_limit"
+  },
+  {
+    "file": "no_owned_span.json",
+    "stage": "semantic",
+    "code": "no_owned_span"
+  },
+  {
+    "file": "node_await_operation.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "node_except_point.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "node_locals_read.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "node_location_point.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "node_python_module.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "non_json_number.json",
+    "stage": "parse",
+    "code": "non_json_number"
+  },
+  {
+    "file": "null_literal_read.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "observation_description_empty.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "observation_description_missing.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "overflowing_integer.json",
+    "stage": "parse",
+    "code": "non_json_number"
+  },
+  {
+    "file": "overflowing_number.json",
+    "stage": "parse",
+    "code": "non_json_number"
+  },
+  {
+    "file": "python_call.json",
+    "stage": "semantic",
+    "code": "unsupported_read"
+  },
+  {
+    "file": "python_node_module.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "required_alias_not_exported.json",
+    "stage": "semantic",
+    "code": "requires_not_selected"
+  },
+  {
+    "file": "required_not_selected.json",
+    "stage": "semantic",
+    "code": "requires_not_selected"
+  },
+  {
+    "file": "reserved_otel_metric_name.json",
+    "stage": "semantic",
+    "code": "reserved_name"
+  },
+  {
+    "file": "reserved_otel_span_name.json",
+    "stage": "semantic",
+    "code": "reserved_name"
+  },
+  {
+    "file": "reserved_struct_attribute.json",
+    "stage": "semantic",
+    "code": "reserved_name"
+  },
+  {
+    "file": "reserved_struct_event_name.json",
+    "stage": "semantic",
+    "code": "reserved_name"
+  },
+  {
+    "file": "reserved_struct_span_update_name.json",
+    "stage": "semantic",
+    "code": "reserved_name"
+  },
+  {
+    "file": "return_at_entry.json",
+    "stage": "semantic",
+    "code": "result_unavailable_in_phase"
+  },
+  {
+    "file": "ruby_unwind.json",
+    "stage": "semantic",
+    "code": "unsupported_on_runtime"
+  },
+  {
+    "file": "span_conflict_same_target.json",
+    "stage": "semantic",
+    "code": "span_conflict"
+  },
+  {
+    "file": "span_update_events_removed.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "start_alias_shadow.json",
+    "stage": "semantic",
+    "code": "capture_shadows_start"
+  },
+  {
+    "file": "string_metric.json",
+    "stage": "semantic",
+    "code": "metric_requires_number"
+  },
+  {
+    "file": "too_many_condition_operations.json",
+    "stage": "semantic",
+    "code": "condition_operation_limit"
+  },
+  {
+    "file": "too_many_links.json",
+    "stage": "semantic",
+    "code": "link_limit"
+  },
+  {
+    "file": "too_many_outputs.json",
+    "stage": "semantic",
+    "code": "output_limit"
+  },
+  {
+    "file": "too_many_read_inputs.json",
+    "stage": "semantic",
+    "code": "read_input_limit"
+  },
+  {
+    "file": "too_many_rules.json",
+    "stage": "semantic",
+    "code": "rule_limit"
+  },
+  {
+    "file": "unknown_alias.json",
+    "stage": "semantic",
+    "code": "unknown_field"
+  },
+  {
+    "file": "unknown_event.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "unknown_event_attribute_alias.json",
+    "stage": "semantic",
+    "code": "unknown_field"
+  },
+  {
+    "file": "unknown_event_severity.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "unknown_root_key.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "unknown_runtime.json",
+    "stage": "schema",
+    "code": "json_schema"
+  },
+  {
+    "file": "unsupported_language.json",
+    "stage": "schema",
+    "code": "json_schema"
+  }
+]

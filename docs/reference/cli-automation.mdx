@@ -1,0 +1,83 @@
+---
+title: 'Automation, output and errors'
+description: 'Use JSON Lines and stable errors in scripts. Select a server and bind environment tokens in CLI 7.0.0.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+CLI scripts should inspect returned state, preserve secrets and recover without repeating unintended writes.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Your agent should relay approval links while a command waits, inspect service errors and verify writes before retrying.
+
+<SetupPrompt
+  prompt={
+    'Make this Struct CLI workflow safe to run from an agent or script, including output handling and recovery. Use https://docs.struct.ai/reference/cli-automation.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Agents and scripts
+
+- Add `--json` for machine-readable output. Stdout is JSON Lines: the final line is the result or `{"error":{"code","message"}}`. Progress goes to stderr.
+- Commands waiting for a person (`init`, `login`, `orgs switch` when it starts a login, `connect <app>` and `connect custom-mcp --auth oauth`) emit a `waiting_for_human` line **before** waiting. Read the stream and relay the link immediately.
+- `struct telemetry query --all --json` prints each page's rows first (one JSON object per line), then a final summary (`{"complete":true,"rows":N,"pages":N}`) or error line (`{"error":{...}}`). Resumable stops include `cursor` and `cursorQuery` inside `error`. Every other command emits one result line.
+- A zero exit code is not always a successful service check. Inspect `ok`/`health` for connection tests, `ok` for `scrape-endpoints test`, `query.error` for monitor previews and `queryError` for monitor charts. Keep configuration, data arrival, evaluation and delivery as separate checks.
+- Never include credentials or private telemetry in logs, source control or an agent's final report. Commands that create ingest/deployment keys print the key once; capture it directly into approved secret storage.
+
+| Exit code | Meaning                                                  |
+| --------- | -------------------------------------------------------- |
+| `0`       | Command completed; inspect the returned result           |
+| `1`       | Operation failed; read the stable error code             |
+| `2`       | Invalid arguments or required input missing              |
+| `3`       | SSH host key needs independent verification before trust |
+| `4`       | Authentication or a different login scope is required    |
+
+Typed server refusals keep their error `code`. Untyped HTTP errors map to `invalid_request` (400/422), `forbidden` (403), `not_found` (404), `conflict` (409), `rate_limited` (429, with `retryAfterSeconds` in `--json` when `Retry-After` contains a nonnegative whole number of seconds), `server_error` (5xx) and `network_error` (no response). Local validation and prompt checks use `usage_error`, `prompt_required` and `cancelled`. Exit `3` errors (`ssh_host_key_needed`, `ssh_host_key_changed`) include `sshHostKeyFingerprint` in `--json`.
+
+Before retrying a write after a lost response, read back its state. For example, list monitors before retrying `create`; update a matching monitor rather than making a duplicate.
+
+## Environment
+
+CLI 6.1.0 uses `STRUCT_API_URL` for Cloud requests. In [CLI 7.0.0](/changelog/cli), a custom origin also requires an explicit mode or a matching saved profile. Flags override environment variables, which override saved values. If an override conflicts with a named profile, the command stops. Use a new name to change servers.
+
+| CLI 7.0.0 flag | Variable | Purpose |
+| --- | --- | --- |
+| `--profile` | `STRUCT_PROFILE` | Select a [named server](/reference/cli#server-profiles). Defaults to `default`. |
+| `--mode` | `STRUCT_MODE` | Choose `cloud` or `self-hosted`. Put the server mode before `notion configure`, which has its own `--mode`. |
+| `--server` | `STRUCT_API_URL` | HTTP(S) origin without a path, query or fragment. Required for self-hosting unless saved in the profile. |
+
+Only the default profile at the built-in Cloud origin accepts `STRUCT_TOKEN` alone in CLI 7. For any other target, set `STRUCT_TOKEN_MODE` and `STRUCT_TOKEN_ORIGIN` to match the selected mode and API origin. If the Cloud profile specifies an observability override, also set `STRUCT_TOKEN_OBSERVABILITY_ORIGIN` to that origin. A mismatch returns `credential_mismatch`.
+
+For example, have the runner supply a self-hosted key with `monitors:read` as `STRUCT_TOKEN`. Run these commands with your server address.
+
+```bash
+export STRUCT_MODE=self-hosted STRUCT_API_URL=https://struct.example.com
+export STRUCT_TOKEN_MODE=self-hosted STRUCT_TOKEN_ORIGIN=https://struct.example.com
+struct profile show --json
+struct monitors list --json
+```
+
+### Environment variables
+
+| Variable                 | Purpose                                                                                                                                                                              |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `STRUCT_API_URL`         | Struct API origin. Cloud defaults to `https://api.struct.ai`                                                                                                                               |
+| `STRUCT_OBSERVABILITY_API_URL` | CLI 7 Cloud only. Set when creating a named profile to send shared observability requests and the Cloud credential to a separate trusted origin. Defaults to `https://obs-api.struct.ai` for the built-in Cloud API and to the API origin for custom servers. Self-hosted mode ignores this variable. |
+| `STRUCT_TOKEN`           | Overrides saved logins, used in memory only. Remove it from the environment when you intend to use a saved login                                                                     |
+| `STRUCT_PROMPT_DISABLED` | Set to a value that, after trimming whitespace and ignoring case, is non-empty and differs from `0` and `false` to refuse interactive prompts and implicit browser approval. Explicit auth commands (`init`, `login`, `connect <app>` and `connect custom-mcp --auth oauth`) still print approval links and wait |
+| `STRUCT_INGEST_KEY`      | Telemetry credential used by `struct collector install` commands (`--no-key` expects an existing key here)                                                                            |
+| `STRUCT_SCRAPE_SECRET`   | Default password or bearer token for `struct scrape-endpoints test` and `add` (override the variable name with `--secret-env`)                                                       |
+| `STRUCT_SCRAPE_USERNAME` | Basic-auth username for `struct scrape-endpoints test` and `add` when the preset does not fix one and `--username` is absent                                                         |
+
+Other commands read specific variables from your environment when set: `CURSOR_API_KEY`, `DEVIN_API_KEY` and `INSPECT_API_KEY` for `struct agent jobs build` (upcoming CLI, `struct build-agent` on 6.1.0), `CODEX_HOME` and `CLAUDE_CONFIG_DIR` for `struct mcp install`, provider variables listed by `struct connections catalog <provider>`, and variables you name with `--header-env`, `--secret-env`, `--from-env` or `--<flag>-env`.
+
+The CLI does not load repository `.env` files. Supply variables through your shell or secret manager. Without a terminal, missing input is an error rather than a prompt. Use explicit arguments and documented stdin/environment inputs. See [Authentication](/reference/cli-auth) for profile storage and recovery.
+
+</div>

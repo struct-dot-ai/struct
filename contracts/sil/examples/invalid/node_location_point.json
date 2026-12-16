@@ -1,0 +1,33 @@
+{
+  "version": "0.1.0",
+  "runtime": "node",
+  "observations": [
+    {
+      "id": "agent.check",
+      "description": "An observation this runtime can't capture.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.prototype.plan"
+            },
+            "at": {
+              "event": "location",
+              "location": {
+                "line": 12,
+                "column": 4,
+                "source_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "planner.checked"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+[package]
+name = "struct-credentials"
+version = "0.1.0"
+description = "Secrets Struct stores for a feature, sealed with a key the operator keeps and bound to what they belong to."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# AES-256-GCM and the system's random generator, as Struct's other crates use them.
+ring = "0.17"
+# The key file's standard base64 and the envelope's URL-safe base64.
+base64 = "0.22"
+# Wipes the key file's text and every opened secret from memory when they are dropped.
+zeroize = "1"

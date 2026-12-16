@@ -1,0 +1,53 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result",
+      "description": "Records a literal attribute whose name is field.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "field": "literal-attribute-value"
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

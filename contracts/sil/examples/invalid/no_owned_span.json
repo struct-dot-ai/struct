@@ -1,0 +1,34 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "checkout.started",
+      "description": "Marks the current span and records an event when checkout starts.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.checkout",
+              "symbol": "checkout"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "emit": {
+              "span_update": {
+                "target": "observation",
+                "attributes": {
+                  "checkout.stage": "started"
+                }
+              },
+              "event": {
+                "name": "checkout.started"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+[package]
+name = "struct-notify"
+version = "0.1.0"
+description = "Struct's alert senders: a signed webhook and Slack, rendered from a self-contained description of one delivery."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+# The HTTP client of both senders: HTTP/1.1 only, rustls with the bundled web roots, no proxy from
+# the environment. A webhook's client is built per send, pinned to the addresses its check allowed.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# HMAC-SHA256 for a webhook's signature.
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Slack's escaping and text limits, shared with the alert templates.
+struct-alerts = { path = "../struct-alerts" }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+tracing = "0.1"
+url = "2"
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The deliver example's log lines.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

@@ -1,0 +1,341 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "Struct",
+  "colors": {
+    "primary": "#eb711f",
+    "light": "#f0903f",
+    "dark": "#d4650e"
+  },
+  "favicon": "/favicon.ico",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get started",
+            "pages": ["index", "quickstart", "reference/security"]
+          },
+          {
+            "group": "Observability",
+            "pages": [
+              "observability/overview",
+              {
+                "group": "Instrument with Struct",
+                "pages": [
+                  "observability/instrumentation",
+                  "observability/instrumentation/python",
+                  "observability/instrumentation/typescript",
+                  "observability/instrumentation/opentelemetry",
+                  "observability/instrumentation/datadog-otlp"
+                ]
+              },
+              "observability/query",
+              "observability/query-language",
+              {
+                "group": "Observations",
+                "pages": [
+                  "observability/observations/overview",
+                  "observability/observations/sil-reference"
+                ]
+              },
+              {
+                "group": "Monitors and alerts",
+                "pages": [
+                  "observability/monitors/overview",
+                  "observability/monitors/create",
+                  "observability/monitors/results-and-delivery"
+                ]
+              }
+            ]
+          },
+          {
+            "group": "Agent",
+            "pages": [
+              "agent/overview",
+              "agent/setup",
+              {
+                "group": "Jobs",
+                "pages": [
+                  "agent/jobs/instrument-and-monitor",
+                  "agent/jobs/triage-alerts",
+                  "agent/jobs/investigate-escalations",
+                  "agent/jobs/fix-issues",
+                  "agent/jobs/issues",
+                  "agent/jobs/incident-channels"
+                ]
+              },
+              "agent/observability-platforms",
+              {
+                "group": "Customize",
+                "pages": ["agent/memories", "agent/skills", "agent/automations"]
+              }
+            ]
+          },
+          {
+            "group": "Integrations",
+            "pages": [
+              "integrations/overview",
+              {
+                "group": "Code",
+                "pages": ["integrations/github"]
+              },
+              {
+                "group": "Collaboration",
+                "pages": [
+                  "integrations/slack",
+                  "integrations/pagerduty",
+                  "integrations/linear",
+                  "integrations/jira",
+                  "integrations/asana"
+                ]
+              },
+              {
+                "group": "Observability",
+                "pages": [
+                  "integrations/sentry",
+                  "integrations/datadog",
+                  "integrations/grafana",
+                  "integrations/aws-cloudwatch",
+                  "integrations/azure-monitor",
+                  "integrations/google-cloud",
+                  "integrations/prometheus",
+                  "integrations/loki",
+                  "integrations/axiom",
+                  "integrations/betterstack",
+                  "integrations/mezmo",
+                  "integrations/sumologic",
+                  "integrations/render",
+                  "integrations/kubernetes"
+                ]
+              },
+              {
+                "group": "Databases",
+                "pages": [
+                  "integrations/postgresql",
+                  "integrations/planetscale",
+                  "integrations/ssh-tunnels",
+                  "integrations/bigquery",
+                  "integrations/snowflake"
+                ]
+              },
+              {
+                "group": "Your own tools",
+                "pages": ["integrations/custom-mcp"]
+              }
+            ]
+          },
+          {
+            "group": "Account",
+            "pages": ["account/settings"]
+          },
+          {
+            "group": "Self-hosting",
+            "pages": [
+              "self-hosting/overview",
+              "self-hosting/quick-start",
+              "self-hosting/first-alert",
+              "self-hosting/running",
+              "self-hosting/keys",
+              "self-hosting/sending-data",
+              "self-hosting/monitors-and-alerts",
+              "self-hosting/mcp",
+              "self-hosting/kafka",
+              "self-hosting/backups-and-upgrades",
+              "self-hosting/settings",
+              "self-hosting/limits"
+            ]
+          },
+          {
+            "group": "CLI",
+            "pages": [
+              "reference/cli",
+              "reference/cli-auth",
+              "reference/cli-connections",
+              "reference/cli-monitoring",
+              "reference/cli-customize",
+              "reference/cli-automation"
+            ]
+          },
+          {
+            "group": "MCP",
+            "pages": [
+              "mcp/overview",
+              "mcp/connect",
+              "mcp/capy",
+              "mcp/authentication",
+              {
+                "group": "Tool reference",
+                "pages": [
+                  "mcp/tools/telemetry",
+                  "mcp/tools/monitors",
+                  "mcp/tools/deployments",
+                  "mcp/tools/issues-and-investigations",
+                  "mcp/tools/monitoring-operations",
+                  "mcp/tools/automations",
+                  "mcp/tools/artifacts",
+                  "mcp/tools/skills",
+                  "mcp/tools/cloud-inventory"
+                ]
+              }
+            ]
+          },
+          {
+            "group": "API",
+            "pages": ["reference/deployments-api"]
+          },
+          {
+            "group": "Changelog",
+            "pages": ["reference/permission-changes", "changelog/cli", "changelog/python-sdk", "changelog/typescript-sdk"]
+          },
+          {
+            "group": "Help",
+            "pages": ["help/troubleshooting", "help/reporting-issues", "help/faq"]
+          }
+        ]
+      }
+    ]
+  },
+  "redirects": [
+    {
+      "source": "/shadow-mode",
+      "destination": "/agent/jobs/triage-alerts"
+    },
+    {
+      "source": "/ask-struct",
+      "destination": "/agent/overview"
+    },
+    {
+      "source": "/auto-investigations",
+      "destination": "/agent/jobs/triage-alerts"
+    },
+    {
+      "source": "/deployment-audits",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/connections",
+      "destination": "/integrations/overview"
+    },
+    {
+      "source": "/open-in-agent",
+      "destination": "/agent/jobs/fix-issues"
+    },
+    {
+      "source": "/build-agent",
+      "destination": "/agent/jobs/fix-issues"
+    },
+    {
+      "source": "/usage-and-credits",
+      "destination": "/account/settings"
+    },
+    {
+      "source": "/troubleshooting",
+      "destination": "/help/troubleshooting"
+    },
+    {
+      "source": "/agent-setup",
+      "destination": "/quickstart"
+    },
+    {
+      "source": "/detect/deploys",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/detect/maintenance",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/detect/overview",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/detect/pull-requests",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/detect/setup",
+      "destination": "/agent/jobs/instrument-and-monitor"
+    },
+    {
+      "source": "/first-monitor",
+      "destination": "/observability/monitors/create"
+    },
+    {
+      "source": "/fix/overview",
+      "destination": "/agent/jobs/fix-issues"
+    },
+    {
+      "source": "/open-issues/overview",
+      "destination": "/agent/jobs/issues"
+    },
+    {
+      "source": "/reference/mcp-server",
+      "destination": "/mcp/overview"
+    },
+    {
+      "source": "/send-your-data",
+      "destination": "/observability/instrumentation"
+    },
+    {
+      "source": "/slack/investigate-on-demand",
+      "destination": "/agent/overview"
+    },
+    {
+      "source": "/slack/overview",
+      "destination": "/agent/overview"
+    },
+    {
+      "source": "/triage/alert-sources",
+      "destination": "/agent/jobs/triage-alerts"
+    },
+    {
+      "source": "/triage/incident-channels",
+      "destination": "/agent/jobs/incident-channels"
+    },
+    {
+      "source": "/triage/investigations",
+      "destination": "/agent/jobs/investigate-escalations"
+    },
+    {
+      "source": "/triage/overview",
+      "destination": "/agent/jobs/triage-alerts"
+    },
+    {
+      "source": "/triage/sensitivity-and-routing",
+      "destination": "/agent/jobs/triage-alerts"
+    }
+  ],
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg"
+  },
+  "navbar": {
+    "links": [
+      {
+        "label": "Support",
+        "href": "mailto:help@struct.ai"
+      }
+    ],
+    "primary": {
+      "type": "button",
+      "label": "Get Started",
+      "href": "https://app.struct.ai"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/struct-dot-ai/struct",
+      "linkedin": "https://linkedin.com/company/structai"
+    }
+  },
+  "fonts": {
+    "heading": {
+      "family": "Geist Mono"
+    },
+    "body": {
+      "family": "Geist"
+    }
+  }
+}

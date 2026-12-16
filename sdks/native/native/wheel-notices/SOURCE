@@ -1,0 +1,36 @@
+Source for the bundled libgcc_s on musllinux
+
+GCC 14.2.0
+https://gcc.gnu.org/pub/gcc/releases/gcc-14.2.0/gcc-14.2.0.tar.xz
+https://ftp.gnu.org/gnu/gcc/gcc-14.2.0/gcc-14.2.0.tar.xz
+SHA-256 a7b39bc69cbf9e25826c5a60ab26477001f7c08d85cec04bc0e29cabed6f3cc9
+
+Alpine 3.22 recipe, all 40 patches and build scripts
+https://github.com/alpinelinux/aports/tree/fbf60319be3bbaf6dd32ef55cc6fb7189e05c266/main/gcc
+
+Download and verify the sources in a new directory with GNU tools.
+
+  set -eu
+  rev=fbf60319be3bbaf6dd32ef55cc6fb7189e05c266
+  curl -fsSLo aports.tar.gz "https://codeload.github.com/alpinelinux/aports/tar.gz/$rev"
+  tar xzf aports.tar.gz --strip-components=3 "aports-$rev/main/gcc"
+  echo '4964b49bca5e2bb15f59a00dc3338417b9fa3c75066a55d367eb008135078e0b  APKBUILD' | sha256sum -c -
+  curl -fsSLO https://gcc.gnu.org/pub/gcc/releases/gcc-14.2.0/gcc-14.2.0.tar.xz
+  awk '/^sha512sums="/ {list=1;next} list && /^"/ {exit} list {print}' APKBUILD > checksums
+  test "$(wc -l < checksums)" -eq 41
+  sha512sum -c checksums
+
+Use Alpine abuild with this recipe on the corresponding architecture.
+APKBUILD specifies the dependencies, patch order, configuration and build.
+Starting with the resulting usr/lib/libgcc_s.so.1, wheel repair uses the
+first eight hex digits of its SHA-256 digest to rename the library and
+updates the extension's DT_NEEDED entry. To repeat with patchelf 0.19.3
+(set EXTENSION to the unpacked extension's path before running):
+
+  original=usr/lib/libgcc_s.so.1
+  soname=libgcc_s-$(sha256sum "$original" | cut -c1-8).so.1
+  cp "$original" "$soname"
+  patchelf --set-soname "$soname" "$soname"
+  patchelf --replace-needed libgcc_s.so.1 "$soname" "$EXTENSION"
+
+For source access assistance, contact support@struct.ai.

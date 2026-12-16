@@ -1,0 +1,79 @@
+---
+title: 'AWS CloudWatch'
+description: 'CloudWatch logs and metrics.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/aws.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+CloudWatch logs and metrics.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect AWS CloudWatch to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/aws-cloudwatch.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect AWS so Struct Agent can query CloudWatch logs and metrics and inspect the permitted infrastructure context. Use the workspace-specific grant instructions and verify the intended account and role.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog aws --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Print the setup material first:
+
+```bash
+struct connect aws --print-commands
+```
+
+An authorized operator runs the generated provider commands after checking the account and scope. Printing them does not apply grants. Preserve generated identifiers (such as an AWS External ID or Snowflake key-pair ID), then run the returned connection command with the real values.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Log groups and streams, CloudWatch Logs Insights queries, metrics, and existing alarms.
+
+## Amazon Managed Service for Prometheus
+
+Struct can discover AMP workspaces and query PromQL through the same assumed-role
+connection. Keep the workspace ARN when reusing a query as evidence or a watch.
+AMP permissions are optional and do not replace CloudWatch permissions. Query
+access needs AMP workspace discovery plus query/label/series permissions; native
+alert management additionally needs rule namespace, Alertmanager, and SNS delivery
+permissions. The connection permission report shows the required actions.
+
+Existing alert and recording rules remain separate. Struct preserves neighboring
+rules and customer notification routes when changing an individual alert, and
+reports incomplete inventories or configuration drift explicitly.
+
+## Permissions
+
+<Permissions />
+
+</div>

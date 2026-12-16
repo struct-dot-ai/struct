@@ -1,0 +1,39 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "store.duplicate",
+      "description": "Counts executions of the duplicate-key handler in store.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.users",
+              "symbol": "store"
+            },
+            "at": {
+              "event": "except",
+              "handler": {
+                "source": "DuplicateException"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "store.duplicate_handler"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "store.duplicate_handler.entries",
+                  "value": 1,
+                  "unit": "{entry}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "queue.depth",
+      "description": "Tracks queue depth with gauge and up-down-counter metrics.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.queue",
+              "symbol": "change"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "delta": {
+                "read": "result['delta']",
+                "type": "int"
+              },
+              "size": {
+                "read": "result['size']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "up_down_counter",
+                  "name": "queue.delta",
+                  "value": {
+                    "field": "delta"
+                  },
+                  "unit": "{item}"
+                },
+                {
+                  "type": "gauge",
+                  "name": "queue.depth",
+                  "value": {
+                    "field": "size"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

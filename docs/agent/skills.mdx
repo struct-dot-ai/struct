@@ -1,0 +1,63 @@
+---
+title: 'Skills'
+description: 'Give Struct Agent Markdown instructions for how your team handles something.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+A skill is Markdown instructions for your agents: a title, a description of when to use it, and whatever they should know or do. It can be an incident procedure, a release checklist, a style guide or anything else your team repeats.
+
+Say when it applies and what good looks like. Your agent can write it up and show you what it saved. A skill is available to every agent unless you scope it to one Slack channel's teammate.
+
+<SetupPrompt
+  prompt={
+    'Create or improve a Struct skill from the instructions I provide. Check for an existing matching skill before creating one. Use https://docs.struct.ai/agent/skills.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+A skill is Markdown instructions that Struct's agents find by search and follow: an incident procedure or anything else a team repeats. Say when it applies and what to do; reuse an existing skill when it covers the same thing.
+
+**CLI compatibility.** Run `struct --help` first. If it lists `agent`, use `struct agent skills` as shown below. This path is new in the upcoming CLI. On CLI 6.1.0, replace `struct agent skills` with `struct skills` and keep the remaining arguments and flags.
+
+## Search before creating
+
+```bash
+struct agent skills search "Redis connection pool" --json
+struct agent skills list --json
+```
+
+`search` covers native skills and every configured external source, such as a Notion parent page. Each result has a `ref`: `struct:ID` for a native skill or `notion:SOURCE_ID:PAGE_ID` for an external one. If the JSON reports `partial: true` or a source notice, results or source coverage may be incomplete; say so instead of concluding that no skill exists. `list` shows native skills only.
+
+Read a match with `struct agent skills show REF --json`. Reuse it when the requested change belongs there. External skills are read-only in Struct: give the person the page URL from `show` and ask them to edit it in Notion.
+
+To use a Notion page tree as a skill source, see [Notion](/integrations/notion) and `struct agent skills sources` in the [CLI reference](/reference/cli-customize).
+
+## Write the skill
+
+Save the skill as plain Markdown in `skill.md`, in whatever shape suits it. Keep secrets out of it.
+
+```bash
+struct agent skills create --title "Redis connection pool exhausted" --description "Connection errors or a sustained pool wait" --file skill.md --json
+```
+
+Creation is not idempotent: after a lost response, search before retrying. To edit a native skill, run `show --json` with its raw ID (the part after `struct:`), take the version and `markdownBody` from that same result, and use `struct agent skills edit SKILL_ID --file skill.md --expected-version VERSION`.
+
+## Choose who can use it
+
+A skill is global by default: every agent can use it, and any member can change it. **Available in the next CLI release:** add `--scope CHANNEL_ID` to `create` or `edit` to keep it to that Slack channel's teammate, and use `edit --global` to undo that. Changing a scoped skill, moving a skill into or out of a scope, or creating a scoped one needs Configure permission and agent customization on the workspace; without them Struct refuses with `configure_required` or `agent_customization_disabled` and saves nothing. Other agents and channels never see a scoped skill. People can read every skill.
+
+MCP clients have the same operations; see [Skills tools](/mcp/tools/skills).
+
+## Verify
+
+Read the saved skill. Try it against an appropriate example without performing unrequested production changes.
+
+</div>

@@ -1,0 +1,349 @@
+---
+covers:
+  - docs/observability/instrumentation/python.mdx
+  - sdks/python/src/struct_sdk/*.py
+  - sdks/python/pyproject.toml
+  - sdks/native/native/src/otlp_encode.rs
+---
+
+# Python SDK initialization and telemetry
+
+The application owns its OpenTelemetry installation. Decide who owns each signal before attaching exporters. Keep telemetry faults separate from the application’s own failures.
+
+## SDK-PY-1 — Contain initialization failures
+
+If setup fails while constructing telemetry components, warn once, disable the SDK and run decorated
+functions normally. A host interrupt during a native proof belongs to the caller. Finish or abandon
+setup before propagating the original exception.
+
+See the test `test_init_otlp_span_exporter_raises`.
+
+Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+## SDK-PY-2 — Keep the first successful configuration
+
+Keep the first successful configuration, even when two threads call `init()` together. Log repeats
+at DEBUG. With `defer_start=True`, save a snapshot of the options without starting workers until
+`start()`. Shutdown before activation cancels the pending start. If activation fails, release
+partially constructed providers so a later `init()` can try again.
+
+See `test_double_init_is_noop` and `test_concurrent_init_calls_only_init_once`.
+
+See `test_deferred_init_has_no_telemetry_side_effects`,
+`test_deferred_start_uses_snapshot_and_is_idempotent`,
+`test_shutdown_before_activation_cancels_start` and
+`test_activation_base_exception_releases_partial_providers`.
+
+Verified by: [sequential calls](../../sdks/python/tests/test_core.py)
+
+Verified by: [concurrent calls](../../sdks/python/tests/test_fault_isolation.py)
+
+Verified by: [activation and cleanup](../../sdks/python/tests/test_worker_lifecycle.py)
+
+## SDK-PY-3 — Message content is off by default
+
+Resolve `content_capture` before the legacy flag. Only `capture_content=True` implies `event_only`.
+Otherwise default to `none` so installing instrumentation cannot expose prompts. When enabled,
+attempt one UserWarning per process, even if warnings raise. Reset the warning state after fork.
+
+See the test `test_default_captures_no_content`.
+
+Verified by: [test_core.py](../../sdks/python/tests/test_core.py)
+
+## SDK-PY-4 — Full-app and AI-only provider ownership
+
+Full-app collection is the default. Leave configured providers in place. With
+`auto_instrument=False`, use SDK-owned trace and log providers without registering globals. Native
+Observation metrics need no meter provider.
+
+See the test `test_full_app_mode_is_the_default`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-19 — Telemetry faults never reach the host and log only at DEBUG
+
+Contain telemetry failures at the instrumentation boundary. Log diagnostics at DEBUG, with the
+traceback on first failure at a site, so a repeated export fault cannot flood application logs.
+
+See the test `test_safe_logs_debug_first_with_traceback_then_terse`.
+
+Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+## SDK-PY-20 — Exit flushing is bounded by shutdown_timeout_seconds
+
+Bound exit work by `shutdown_timeout_seconds` (five seconds by default), even with a hung exporter
+or a processor attached to an application provider. Repeated shutdown must finish quietly.
+Independent exit hooks would defeat the deadline.
+
+See the test `test_shutdown_with_hanging_exporter_returns_within_timeout`.
+
+Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
+
+## SDK-PY-21 — A scope closed on another asyncio task skips the context detach
+
+If another asyncio task closes a scope, skip the detach that would reset a token in the wrong
+context. Close the span without reporting a detach error.
+
+See the test `test_agent_teardown_on_foreign_task_does_not_log_detach_error`.
+
+Verified by: [test_context_lifecycle.py](../../sdks/python/tests/test_context_lifecycle.py)
+
+## SDK-PY-26 — Full-app mode decides each signal on its own
+
+Decide ownership independently for traces, logs and metrics. Install a global provider only for a
+missing signal. For example, an existing tracer provider can receive a processor while Struct
+supplies missing log and metric providers.
+
+See the test `test_owns_global_providers_when_host_has_none`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-27 — Library instrumentation opt-outs
+
+Enable supported instrumentors for installed libraries on owned signals. Respect per-library options
+and `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` so a host can exclude individual libraries.
+
+See the test `test_instrumentation_options_disable_a_library`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-28 — Full-app metrics are process-level, with delta counters and histograms
+
+Export process metrics at `/v1/metrics`. Use delta temporality for counters and histograms so
+successive exports report work in the interval without counting earlier requests again.
+
+See the test `test_request_duration_histogram_uses_delta_temporality`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-29 — Each app log record reaches Struct once, with exportable attributes
+
+Export each application log once with serializable attributes and the current trace context when
+available. Avoid duplicating delivery through a second bridge.
+
+See the test `test_app_logs_exported_with_trace_context`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-30 — The log bridge never changes the app's own logging
+
+Preserve application handlers, levels and record delivery when the log bridge fails. A broken
+exporter must leave the application’s normal logging path usable.
+
+See the test `test_app_logging_survives_a_failing_log_bridge`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-31 — A failing span processor never breaks a traced call
+
+Contain exceptions from span processors, including on completion. A processor failure during a
+Temporal operation must preserve the operation’s result.
+
+See the test `test_temporal_calls_survive_a_failing_span_processor`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-32 — Exporter settings stay isolated
+
+Build exporters with explicit endpoints, headers, timeout and transport settings. Ignore unrelated
+OTLP exporter environment overrides so another backend’s destinations, credentials and compression
+cannot affect these requests.
+
+See the test `test_host_metric_export_env_cannot_break_full_app_setup`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-33 — The Temporal helpers send Core metrics and workflow spans to Struct
+
+After initialization, route Temporal Core metrics through `temporal.telemetry_config()` and use the
+workflow tracing helpers for spans. Keep export work outside deterministic workflow execution.
+
+See the test `test_temporal_telemetry_config_routes_core_metrics_to_struct`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-34 — Every process reports a service.instance.id, and the host's value wins
+
+Set a process instance identifier when absent and preserve a host-supplied `service.instance.id`.
+Distinct workers must be distinguishable even when they share a service name.
+
+See the test `test_init_sets_a_service_instance_id`.
+
+Verified by: [test_core.py](../../sdks/python/tests/test_core.py)
+
+## SDK-PY-35 — Service identity comes from init(), then the standard OpenTelemetry variables, then defaults
+
+Prefer explicit arguments, then `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`, then
+`default-agent`, `0.0.0` and `development`. An explicit environment fills both deployment keys. Fill
+a missing counterpart from the other key and preserve distinct supplied values.
+
+See the test `test_service_identity_comes_from_otel_env_when_not_passed`.
+
+Verified by: [test_core.py](../../sdks/python/tests/test_core.py)
+
+## SDK-PY-36 — Libraries Datadog ddtrace patches are left to it, except AWS clients
+
+In owned mode leave libraries already patched by ddtrace to it, with the AWS client exception.
+Duplicating instrumentation can report the same operation twice.
+
+See the test `test_libraries_ddtrace_instruments_are_left_to_it`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-37 — Redact exported copies only
+
+Replace matched attributes with `[REDACTED]` before export. Apply redaction to Struct’s copy so the
+host retains its original span data.
+
+See the test `test_redacted_attributes_never_leave_the_process`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-38 — Explicit distribution activation
+
+Opt in through `OTEL_PYTHON_DISTRO=struct` for environment-driven full-app startup. Installation by
+itself must leave other OpenTelemetry deployments untouched.
+
+See the test `test_opentelemetry_instrument_with_the_struct_distro_runs_full_app_mode`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-39 — Exporting from a process forked after init() logs one hint
+
+If a process exports after inheriting initialization across fork, emit one diagnostic hint.
+Repeating it for every batch would obscure actual failures.
+
+See the test `test_exporting_from_a_process_forked_after_init_logs_one_hint`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-40 — Thread pool work stays in the caller's trace, and uncaught thread exceptions are exported
+
+Carry trace context into thread pool work and report uncaught thread exceptions without changing the
+application’s exception handling.
+
+See the test `test_thread_pool_work_stays_in_the_callers_trace`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-89 — gcp.instrument() traces each unary Google Cloud gRPC call attempt once, under the caller's span
+
+After `gcp.instrument()`, trace each unary Google Cloud gRPC attempt under the caller’s active span
+on supported channels. Retries are siblings and preserve the original result. Pass streaming RPCs
+through.
+
+See the test `test_retried_attempts_are_sibling_spans_and_the_result_is_unchanged`.
+
+Verified by: [test_gcp.py](../../sdks/python/tests/test_gcp.py)
+
+## SDK-PY-90 — gcp.instrument() turns itself off quietly and never raises
+
+Skip excluded or unavailable instrumentation. A failing propagator or span start must never prevent
+the RPC or replace its exception. Repeating instrumentation must leave one wrapper.
+
+See the test `test_a_failing_propagator_never_reaches_the_call`.
+
+Verified by: [test_gcp.py](../../sdks/python/tests/test_gcp.py)
+
+## SDK-PY-91 — Attach mode copies host metrics and exports Struct's metrics through a separate provider
+
+Attach a single reader for host metrics when supported, avoiding duplicate destinations. On older
+providers without reader registration, warn about `struct_sdk.metric_reader()`. Use a separate
+provider for Struct’s own process metrics.
+
+See the test `test_attach_mode_sends_the_hosts_metrics_through_one_struct_reader`.
+
+Verified by: [test_struct_metrics.py](../../sdks/python/tests/test_struct_metrics.py)
+
+## SDK-PY-92 — Inside a container, every full-app process reports CPU and memory against the container's limits
+
+Use one cgroup sample per collection. Compare CPU time against wall time and quota. Subtract
+inactive file memory for the working set and subtract that working set from the memory limit for
+available bytes.
+
+See the test `test_a_container_reports_cpu_and_memory_against_its_limits`.
+
+Verified by: [test_struct_metrics.py](../../sdks/python/tests/test_struct_metrics.py)
+
+## SDK-PY-93 — Every full-app process reports its event loop's largest delay
+
+Track the initialization loop and asyncio or uvloop loops seen on sampled spans. Post at most one
+outstanding probe per running loop and report the largest delay per collection. An idle stopped loop
+must not look stalled.
+
+See the test `test_owned_mode_reports_the_largest_event_loop_delay`.
+
+Verified by: [test_struct_metrics.py](../../sdks/python/tests/test_struct_metrics.py)
+
+## SDK-PY-94 — Every full-app process reports its SQLAlchemy connection pools
+
+Observe SQLAlchemy pool activity starting with the engine’s first connection after setup, even for a
+pre-existing pool. Count used and idle connections separately. Treat execution-option wrappers as
+the underlying engine to avoid double counting.
+
+See the test `test_a_pool_created_before_init_reports_its_connections`.
+
+Verified by: [test_pool_metrics.py](../../sdks/python/tests/test_pool_metrics.py)
+
+## SDK-PY-95 — Struct's GenAI spans use the host's SDK tracer provider
+
+In full-app mode use the host SDK tracer provider for GenAI spans when available. The active request
+remains the parent and each attached exporter should receive the span once.
+
+See the test `test_ai_spans_use_the_hosts_provider_and_reach_both_backends_once`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-96 — A process forked while Struct is sending exits normally and keeps sending
+
+Use fork-aware HTTP sessions. A child must never wait on a lock inherited from a vanished sending
+thread or reuse the parent’s in-flight connection.
+
+See the test `test_a_child_forked_while_a_thread_holds_the_pool_locks_exits_normally`.
+
+Verified by: [test_fork_safe_http.py](../../sdks/python/tests/test_fork_safe_http.py)
+
+## SDK-PY-110 — Retry silent export attempts within the export budget
+
+Give ordinary telemetry exports a 10-second retry budget. Limit the socket connect wait and each
+read wait to the smaller of three seconds and the remaining budget supplied by the exporter.
+Retry an unanswered attempt while budget remains. A receiver that keeps sending data can keep
+one attempt open longer than three seconds.
+
+See `test_an_attempt_that_gets_no_answer_is_retried_and_the_batch_delivered` and
+`test_an_export_that_never_gets_an_answer_tries_three_times_and_ends_within_10_s`.
+
+Verified by: [test_export_retry.py](../../sdks/python/tests/test_export_retry.py)
+
+See `_AttemptTimeoutAdapter` for the socket limits.
+
+Verified by: [socket timeouts](../../sdks/python/src/struct_sdk/core.py)
+
+## SDK-PY-112 — ddtrace records none of Struct's own requests and adds no headers to them
+
+Keep Struct’s outgoing requests outside ddtrace instrumentation. Exporting spans about export
+traffic would feed the exporter back into itself and could attach application trace headers.
+
+See the test `test_real_ddtrace_traces_the_app_as_without_struct_and_none_of_structs_requests`.
+
+Verified by: [test_ddtrace_own_requests.py](../../sdks/python/tests/test_ddtrace_own_requests.py)
+
+## SDK-PY-113 — ddtrace's OpenTelemetry logs and metrics reach Struct only when the app asks
+
+By default leave ddtrace-installed log and metric providers alone. Only copy their telemetry when
+`copy_ddtrace_otel` opts in or the option is absent and `STRUCT_COPY_DDTRACE_OTEL` enables copying.
+Detect ownership without loading an unused integration.
+
+See the test `test_ddtrace_otel_logs_and_metrics_are_not_copied_by_default`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+## SDK-PY-114 — Native and OpenTelemetry encoder compatibility
+
+Use native encoding for span and log exports when both the compiled module and a compatible byte
+client are available. Preserve OTLP bytes and redaction semantics. Fall back to the OpenTelemetry
+encoder on missing support or an encoder failure.
+
+See the test `test_both_paths_send_the_same_request`.
+
+Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)

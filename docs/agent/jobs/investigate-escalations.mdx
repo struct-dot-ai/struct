@@ -1,0 +1,44 @@
+---
+title: 'Investigate escalations'
+description: 'Ask Struct Agent to measure impact, investigate causes and propose a next step.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Give Struct a symptom, service, time window and relevant links. It can query connected sources, inspect code and work with your team on the explanation.
+
+Once connected, ask Struct directly in Slack or on the relevant Linear, Asana or Jira conversation. Follow up in the same conversation to add evidence or test another explanation.
+
+<SetupPrompt
+  prompt={
+    'Prepare Struct Agent to investigate production escalations from our collaboration surface and verify access to the required evidence. Use https://docs.struct.ai/agent/jobs/investigate-escalations.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Prepare the sources Struct Agent needs to investigate a production symptom, then hand it the service, time window and evidence already available. Inspect its findings before reporting a cause or taking corrective action.
+
+## Prepare the evidence sources
+
+Follow [Set up Struct Agent](/agent/setup), then check the relevant [connections](/reference/cli-connections). Include repository access when the investigation needs code, and telemetry access for the affected service and time.
+
+## Hand off a concrete request
+
+In Slack, mention `@Struct` in a channel it has joined. In Jira or Asana, mention Struct in a comment on the issue or task; in Linear, mention Struct or delegate the issue to it. Ordinary comments that don't mention Struct don't start work. Give Struct the symptom, service, observed time, impact and links already available. Ask for evidence and alternatives before a corrective action. Sending a message or creating an issue is a separate action; obtain the person's direction before using a team surface for a test.
+
+The public MCP server reads [existing investigations](/mcp/tools/issues-and-investigations); it does not start a new investigation. Use the teammate surface or Struct app for that request.
+
+## Assess the result
+
+Look for measured impact, a timeline, likely cause, supporting telemetry or code, confidence and a proposed next step. Missing access or inconclusive evidence should remain visible. A completed conversation does not establish that a fix was applied.
+
+Continue with a specific follow-up in the same conversation. If code needs to change, use [Fix issues](/agent/jobs/fix-issues). If impact remains active, inspect the associated [Issue](/agent/jobs/issues).
+
+</div>

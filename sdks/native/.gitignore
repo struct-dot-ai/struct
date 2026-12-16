@@ -1,0 +1,9 @@
+*.so
+*.dylib
+dist/
+
+# Local builds and Python environments
+native/target/
+.venv/
+__pycache__/
+.pytest_cache/

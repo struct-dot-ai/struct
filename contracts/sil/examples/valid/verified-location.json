@@ -1,0 +1,33 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "checkout.location",
+      "description": "Records when checkout reaches a verified source line.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.checkout",
+              "symbol": "checkout"
+            },
+            "at": {
+              "event": "location",
+              "location": {
+                "line": 12,
+                "column": 4,
+                "source_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "checkout.reached"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

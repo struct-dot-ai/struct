@@ -1,0 +1,32 @@
+{
+  "id": "msg_01MULTITOOL",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3-5-sonnet-20241022",
+  "content": [
+    {
+      "type": "tool_use",
+      "id": "toolu_01SEARCH_A",
+      "name": "search",
+      "input": { "query": "weather SF" }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_01SEARCH_B",
+      "name": "search",
+      "input": { "query": "weather NYC" }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_01CALC_C",
+      "name": "calculate",
+      "input": { "expression": "1+1" }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 200,
+    "output_tokens": 120
+  }
+}

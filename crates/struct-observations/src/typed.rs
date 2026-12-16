@@ -1,0 +1,1523 @@
+//! The typed serialiser: checked events become rows of `observation_events`, checked spans one row
+//! per contribution of `observation_spans`, and the encodings, bindings and resource they name
+//! become rows of the three catalogs, all in `RowBinaryWithNamesAndTypes`.
+//!
+//! Every row starts with the deployment's [`Prefix`] columns, if it has any, then the table's own
+//! columns. One installation's tables have no prefix columns.
+//!
+//! Everything here is a pure function of the batch, its prefix and its definitions, so a replay
+//! cuts at the same records and sends the same event- and span-insert bytes, and ClickHouse drops
+//! the repeat. The ID hashes, the state codes and the row layout are part of [`SERIALISER_VERSION`]:
+//! a change to any of them is a new version, said in the release notes, because a replay across
+//! that release can store rows twice.
+//!
+//! Catalog inserts need not be byte-identical across replays (which rows a batch writes depends
+//! on the writer's cache), and `ReplacingMergeTree(LastSeen)` collapses their repeats.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::ops::Range;
+
+use sha2::{Digest, Sha256};
+use struct_observation_codec::format2::{
+    AttributeView, Attributes, Completion, Header, LogInput, TraceInput,
+};
+use struct_observation_codec::{
+    Binding, EncodingDefinition, FieldValue, SpanDefinition, SpanKind, SpanName, Value, ValueType,
+    SPAN_NAME_FIELD,
+};
+
+/// The serialiser's version: bump it with any change to the bytes a batch writes. 2 adds span rows
+/// and span encodings' catalog columns; event rows and event catalog rows are unchanged.
+pub const SERIALISER_VERSION: u32 = 2;
+/// One insert's cap: whichever binds first.
+pub const MAX_INSERT_BYTES: usize = 16 << 20;
+pub const MAX_INSERT_ROWS: usize = 65_536;
+/// Most record days (partitions of a typed table, `PARTITION BY toDate(Timestamp)`) one
+/// insert touches: ClickHouse refuses an insert over `max_partitions_per_insert_block` (100 by
+/// default), which a batch from a skewed clock could otherwise reach on every retry.
+pub const MAX_INSERT_DAYS: usize = 100;
+/// Slots of each type, and the most fields an encoding can have in the typed tables:
+/// `StatePack` holds [`STATE_BITS`] per field in 32 bits.
+pub const SLOTS_PER_TYPE: usize = 8;
+pub const STATE_BITS: u32 = 4;
+pub const MAX_FIELDS: usize = (u32::BITS / STATE_BITS) as usize;
+/// A field's state code in `StatePack`: 0 captured, the codec's `FieldState` discriminants
+/// (1 `missing` to 7 `invalid_string`), and 8 `truncated`, a string sent cut whose kept start is
+/// in its slot.
+pub const TRUNCATED_STATE: u32 = 8;
+
+pub const EVENTS: &str = "observation_events";
+pub const SPANS: &str = "observation_spans";
+pub const ENCODINGS: &str = "observation_encodings";
+pub const BINDINGS: &str = "observation_bindings";
+pub const RESOURCES: &str = "observation_resources";
+
+const SECONDS_PER_DAY: u64 = 86_400;
+
+// ---------------------------------------------------------------------------------------------
+// RowBinary
+// ---------------------------------------------------------------------------------------------
+
+fn leb128(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn leb128_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn string(out: &mut Vec<u8>, text: &str) {
+    leb128(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn string_len(text: &str) -> usize {
+    leb128_len(text.len() as u64) + text.len()
+}
+
+fn nullable_string(out: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        None => out.push(1),
+        Some(text) => {
+            out.push(0);
+            string(out, text);
+        }
+    }
+}
+
+/// `RowBinaryWithNamesAndTypes`'s header for the prefix's columns, then the table's: the column
+/// count, the names, then the types.
+pub fn names_and_types(prefix: &[(&str, &str)], columns: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    leb128(&mut out, (prefix.len() + columns.len()) as u64);
+    for (name, _) in prefix.iter().chain(columns) {
+        string(&mut out, name);
+    }
+    for (_, kind) in prefix.iter().chain(columns) {
+        string(&mut out, kind);
+    }
+    out
+}
+
+/// The prefix's columns, then the table's: what an insert into it names.
+pub fn columns<'c>(
+    prefix: &[(&'c str, &'c str)],
+    columns: &[(&'c str, &'c str)],
+) -> Vec<(&'c str, &'c str)> {
+    prefix.iter().chain(columns).copied().collect()
+}
+
+/// Columns a deployment writes before every typed row's own, and one batch's values for them,
+/// already in RowBinary. One installation's tables have none ([`Prefix::none`]); a deployment whose
+/// tables lead with more columns passes them here, and the row-building code stays the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prefix {
+    /// Each leading column's name and ClickHouse type.
+    pub columns: &'static [(&'static str, &'static str)],
+    /// This batch's values for them, in column order, in RowBinary.
+    pub values: Vec<u8>,
+}
+
+impl Prefix {
+    /// No leading columns: the tables' own columns only.
+    pub const fn none() -> Self {
+        Self {
+            columns: &[],
+            values: Vec::new(),
+        }
+    }
+}
+
+/// A string as RowBinary writes it, for a deployment's prefix values.
+pub fn rowbinary_string(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    string(&mut out, text);
+    out
+}
+
+/// The `INSERT` statement for `table` with these columns, in the format the body uses.
+pub fn insert_statement(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
+    let names: Vec<String> = columns
+        .iter()
+        .map(|(name, _)| format!("`{name}`"))
+        .collect();
+    format!(
+        "INSERT INTO `{database}`.`{table}` ({}) FORMAT RowBinaryWithNamesAndTypes",
+        names.join(", ")
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// IDs
+// ---------------------------------------------------------------------------------------------
+
+/// `EncodingId`: the first 8 bytes of the 32-byte encoding ID as a little-endian `UInt64`, as the
+/// API reads it.
+pub fn encoding_number(encoding_id: &[u8; 32]) -> u64 {
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&encoding_id[..8]);
+    u64::from_le_bytes(first)
+}
+
+fn first_eight(digest: Sha256) -> u64 {
+    let bytes = digest.finalize();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(first)
+}
+
+/// A length-prefixed piece of a canonical form, so no two sequences of pieces hash alike.
+fn piece(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+fn optional(digest: &mut Sha256, text: Option<&str>) {
+    match text {
+        None => digest.update([0]),
+        Some(text) => {
+            digest.update([1]);
+            piece(digest, text.as_bytes());
+        }
+    }
+}
+
+/// `BindingId`: the first 8 bytes of the SHA-256 of the encoding ID, Observation ID, owner,
+/// publication revision and code location, in this canonical form.
+pub fn binding_id(encoding_id: &[u8; 32], binding: &Binding<'_>) -> u64 {
+    let mut digest = Sha256::new();
+    piece(&mut digest, b"struct.observation.binding.v1");
+    digest.update(encoding_id);
+    piece(&mut digest, binding.observation_id.as_bytes());
+    optional(&mut digest, binding.overlay_id);
+    digest.update(binding.publication_revision.to_le_bytes());
+    optional(&mut digest, binding.code_function_name);
+    optional(&mut digest, binding.code_file_path);
+    match binding.code_line_number {
+        None => digest.update([0]),
+        Some(line) => {
+            digest.update([1]);
+            digest.update(line.to_le_bytes());
+        }
+    }
+    first_eight(digest)
+}
+
+fn canonical_value(digest: &mut Sha256, value: Value<'_>) {
+    match value {
+        Value::Int(number) => {
+            digest.update([ValueType::Int as u8]);
+            digest.update(number.to_le_bytes());
+        }
+        Value::Float(number) => {
+            digest.update([ValueType::Float as u8]);
+            digest.update(number.to_bits().to_le_bytes());
+        }
+        Value::Bool(flag) => digest.update([ValueType::Bool as u8, u8::from(flag)]),
+        Value::Str(text) => {
+            digest.update([ValueType::String as u8]);
+            piece(digest, text.as_bytes());
+        }
+    }
+}
+
+/// Attributes sorted by name (the order they were sent in does not change the ID), each name and
+/// typed value length-prefixed or tagged.
+fn canonical_attributes(digest: &mut Sha256, attributes: &Attributes<'_>) {
+    let mut sorted: Vec<(&str, AttributeView<'_>)> = attributes.iter().collect();
+    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    digest.update((sorted.len() as u64).to_le_bytes());
+    for (name, view) in sorted {
+        piece(digest, name.as_bytes());
+        match view {
+            AttributeView::Scalar(value) => {
+                digest.update([0]);
+                canonical_value(digest, value);
+            }
+            AttributeView::Array(array) => {
+                digest.update([1, array.element() as u8]);
+                digest.update((array.len() as u64).to_le_bytes());
+                for value in array.iter() {
+                    canonical_value(digest, value);
+                }
+            }
+        }
+    }
+}
+
+/// `ResourceId`: the first 8 bytes of the SHA-256 of the resource attributes, the resource schema
+/// URL and the scope block (name, version, schema URL, attributes), so rows that share a resource
+/// but not a scope get different IDs.
+pub fn resource_id(header: &Header<'_>) -> u64 {
+    let mut digest = Sha256::new();
+    piece(&mut digest, b"struct.observation.resource.v1");
+    canonical_attributes(&mut digest, &header.resource);
+    piece(&mut digest, header.resource_schema_url.as_bytes());
+    piece(&mut digest, header.scope.name.as_bytes());
+    piece(&mut digest, header.scope.version.as_bytes());
+    piece(&mut digest, header.scope.schema_url.as_bytes());
+    canonical_attributes(&mut digest, &header.scope.attributes);
+    first_eight(digest)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text, as today's exporter stores an attribute (pcommon `AsString`)
+// ---------------------------------------------------------------------------------------------
+
+/// A double as the collector writes it: shortest round-trip digits (a tie between two shortest
+/// candidates goes to the even one, as Go and Python choose), fixed notation from 1e-6 up to 1e21,
+/// else `1e+21` / `1e-7`; the API and the tables' SQL agree. The format
+/// carries only finite values.
+pub fn float_text(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    let (digits, power) = shortest_digits(magnitude);
+    if (1e-6..1e21).contains(&magnitude) {
+        // Fixed notation: the point goes after digit `power + 1`.
+        let point = power + 1;
+        let text = if point <= 0 {
+            format!("0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+        } else if point as usize >= digits.len() {
+            format!("{digits}{}", "0".repeat(point as usize - digits.len()))
+        } else {
+            format!(
+                "{}.{}",
+                &digits[..point as usize],
+                &digits[point as usize..]
+            )
+        };
+        return format!("{sign}{text}");
+    }
+    let mantissa = if digits.len() > 1 {
+        format!("{}.{}", &digits[..1], &digits[1..])
+    } else {
+        digits
+    };
+    format!(
+        "{sign}{mantissa}e{}{}",
+        if power >= 0 { '+' } else { '-' },
+        power.unsigned_abs()
+    )
+}
+
+/// The shortest digits that read back as `magnitude` (positive, finite), and the power of ten of
+/// the first: `magnitude ≈ d.ddd × 10^power`. Rust's own shortest form can break a tie between
+/// two equally near candidates upwards; this takes the even one.
+fn shortest_digits(magnitude: f64) -> (String, i32) {
+    let split = |text: &str| -> (String, i32) {
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((text, "0"));
+        (mantissa.replace('.', ""), exponent.parse().unwrap_or(0))
+    };
+    let (digits, power) = split(&format!("{magnitude:e}"));
+    // The exact value: a double has at most 767 significant decimal digits.
+    let (exact, exact_power) = split(&format!("{magnitude:.800e}"));
+    let exact = exact.trim_end_matches('0');
+    let n = digits.len();
+    if exact_power != power || exact.len() != n + 1 || !exact.ends_with('5') {
+        return (digits, power);
+    }
+    // A tie: the value is exactly halfway between `floor` and the next number of `n` digits.
+    let floor = exact[..n].to_string();
+    let Some(ceil) = increment(&floor) else {
+        return (digits, power);
+    };
+    let reads_back = |candidate: &str| {
+        format!("0.{candidate}e{}", power + 1).parse::<f64>().ok() == Some(magnitude)
+    };
+    let even = |candidate: &str| candidate.as_bytes()[n - 1].is_multiple_of(2);
+    for candidate in [&floor, &ceil] {
+        if even(candidate) && reads_back(candidate) {
+            return (candidate.trim_end_matches('0').to_string(), power);
+        }
+    }
+    (digits, power)
+}
+
+/// `digits` plus one in its last place, at the same length; `None` when it would carry past the
+/// first digit.
+fn increment(digits: &str) -> Option<String> {
+    let mut bytes = digits.as_bytes().to_vec();
+    for byte in bytes.iter_mut().rev() {
+        if *byte == b'9' {
+            *byte = b'0';
+        } else {
+            *byte += 1;
+            return String::from_utf8(bytes).ok();
+        }
+    }
+    None
+}
+
+fn value_text(value: Value<'_>) -> String {
+    match value {
+        Value::Int(number) => number.to_string(),
+        Value::Float(number) => float_text(number),
+        Value::Bool(flag) => if flag { "true" } else { "false" }.into(),
+        Value::Str(text) => text.to_string(),
+    }
+}
+
+/// A JSON string as Go's `encoding/json` writes it, HTML escaping included.
+fn json_string(out: &mut String, text: &str) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(character));
+            }
+            control if u32::from(control) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", u32::from(control));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+/// An attribute's text: a scalar as its value's text, an array as its JSON text, as the
+/// OpenTelemetry exporter for ClickHouse writes it.
+pub fn attribute_text(view: AttributeView<'_>) -> String {
+    match view {
+        AttributeView::Scalar(value) => value_text(value),
+        AttributeView::Array(array) => {
+            let mut out = String::from("[");
+            for (index, value) in array.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                match value {
+                    Value::Str(text) => json_string(&mut out, text),
+                    other => out.push_str(&value_text(other)),
+                }
+            }
+            out.push(']');
+            out
+        }
+    }
+}
+
+/// The batch's `service.name`, as today's exporter fills `ServiceName`; `''` without one.
+pub fn service_name(header: &Header<'_>) -> String {
+    header
+        .resource
+        .iter()
+        .find(|(name, _)| *name == "service.name")
+        .map(|(_, view)| attribute_text(view))
+        .unwrap_or_default()
+}
+
+fn text_map(attributes: &Attributes<'_>) -> Vec<(String, String)> {
+    attributes
+        .iter()
+        .map(|(name, view)| (name.to_string(), attribute_text(view)))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slots
+// ---------------------------------------------------------------------------------------------
+
+/// Where a field's value goes: the j-th field of a type in slot j (from 1), booleans in bit j-1 of
+/// `Bools`, as the API's slot assignment names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Int(usize),
+    Float(usize),
+    Bool(usize),
+    Str(usize),
+}
+
+impl Slot {
+    /// The name the encoding catalog's `FieldSlots` holds: `Int3`, `Float1`, `Str2`, `Bools.2`.
+    pub fn name(self) -> String {
+        match self {
+            Self::Int(index) => format!("Int{}", index + 1),
+            Self::Float(index) => format!("Float{}", index + 1),
+            Self::Str(index) => format!("Str{}", index + 1),
+            Self::Bool(bit) => format!("Bools.{bit}"),
+        }
+    }
+}
+
+/// Each field's slot, in the encoding's field order; `None` when the encoding has more fields
+/// than `StatePack` holds or more than 8 of one type, which the typed tables cannot store.
+///
+/// Any definition's fields, in order: a span encoding's name carrier keeps its slot and state
+/// position, as the API's slot assignment gives it one.
+pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Vec<Slot>> {
+    if fields.len() > MAX_FIELDS {
+        return None;
+    }
+    let mut counts = [0usize; 4];
+    fields
+        .iter()
+        .map(|(_, kind)| {
+            let count = &mut counts[*kind as usize];
+            let index = *count;
+            *count += 1;
+            (index < SLOTS_PER_TYPE).then_some(match kind {
+                ValueType::Int => Slot::Int(index),
+                ValueType::Float => Slot::Float(index),
+                ValueType::Bool => Slot::Bool(index),
+                ValueType::String => Slot::Str(index),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Event rows
+// ---------------------------------------------------------------------------------------------
+
+/// Every column of `observation_events` but `IngestedAt` (its `DEFAULT`), after the prefix's.
+pub const EVENT_COLUMNS: [(&str, &str); 37] = [
+    ("ServiceName", "LowCardinality(String)"),
+    ("EncodingId", "UInt64"),
+    ("BindingId", "UInt64"),
+    ("ResourceId", "UInt64"),
+    ("Timestamp", "DateTime64(9)"),
+    ("TraceId", "FixedString(16)"),
+    ("SpanId", "FixedString(8)"),
+    ("TraceFlags", "UInt8"),
+    ("EnclosingSpanId", "FixedString(8)"),
+    ("BatchSeed", "FixedString(16)"),
+    ("Position", "UInt16"),
+    ("StatePack", "UInt32"),
+    ("Int1", "Int64"),
+    ("Int2", "Int64"),
+    ("Int3", "Int64"),
+    ("Int4", "Int64"),
+    ("Int5", "Int64"),
+    ("Int6", "Int64"),
+    ("Int7", "Int64"),
+    ("Int8", "Int64"),
+    ("Float1", "Float64"),
+    ("Float2", "Float64"),
+    ("Float3", "Float64"),
+    ("Float4", "Float64"),
+    ("Float5", "Float64"),
+    ("Float6", "Float64"),
+    ("Float7", "Float64"),
+    ("Float8", "Float64"),
+    ("Bools", "UInt8"),
+    ("Str1", "String"),
+    ("Str2", "String"),
+    ("Str3", "String"),
+    ("Str4", "String"),
+    ("Str5", "String"),
+    ("Str6", "String"),
+    ("Str7", "String"),
+    ("Str8", "String"),
+];
+
+fn event_columns() -> &'static [(&'static str, &'static str)] {
+    &EVENT_COLUMNS
+}
+
+/// What every row of one batch shares.
+#[derive(Clone, Debug)]
+pub struct BatchContext {
+    pub prefix: Prefix,
+    pub service_name: String,
+    pub resource_id: u64,
+    pub seed: [u8; 16],
+}
+
+impl BatchContext {
+    pub fn new(prefix: Prefix, header: &Header<'_>) -> Self {
+        Self {
+            prefix,
+            service_name: service_name(header),
+            resource_id: resource_id(header),
+            seed: header.seed,
+        }
+    }
+}
+
+/// One event's values in their slots and its `StatePack`; `None` when its definition does not
+/// fit the typed tables or a value does not match its field's type.
+struct Slotted<'a> {
+    ints: [i64; SLOTS_PER_TYPE],
+    floats: [f64; SLOTS_PER_TYPE],
+    bools: u8,
+    strs: [&'a str; SLOTS_PER_TYPE],
+    state_pack: u32,
+}
+
+fn slotted<'a>(input: &LogInput<'_, 'a>) -> Option<Slotted<'a>> {
+    slotted_values(input.definition.fields(), &input.event.fields)
+}
+
+/// A record's values (an event's, or one span contribution's) in their slots and its `StatePack`;
+/// `None` when the definition does not fit the typed tables or a value does not match its field.
+fn slotted_values<'a>(
+    fields: &[(String, ValueType)],
+    values: &[FieldValue<'a>],
+) -> Option<Slotted<'a>> {
+    let slots = slots_of(fields)?;
+    if slots.len() != values.len() {
+        return None;
+    }
+    let mut out = Slotted {
+        ints: [0; SLOTS_PER_TYPE],
+        floats: [0.0; SLOTS_PER_TYPE],
+        bools: 0,
+        strs: [""; SLOTS_PER_TYPE],
+        state_pack: 0,
+    };
+    for (position, (slot, field)) in slots.iter().zip(values).enumerate() {
+        let state = match (slot, field) {
+            (Slot::Int(index), FieldValue::Value(Value::Int(number))) => {
+                out.ints[*index] = *number;
+                0
+            }
+            (Slot::Float(index), FieldValue::Value(Value::Float(number))) => {
+                out.floats[*index] = *number;
+                0
+            }
+            (Slot::Bool(bit), FieldValue::Value(Value::Bool(flag))) => {
+                out.bools |= u8::from(*flag) << bit;
+                0
+            }
+            (Slot::Str(index), FieldValue::Value(Value::Str(text))) => {
+                out.strs[*index] = text;
+                0
+            }
+            (Slot::Str(index), FieldValue::Truncated(start)) => {
+                out.strs[*index] = start;
+                TRUNCATED_STATE
+            }
+            (_, FieldValue::Unusable(state)) => *state as u32,
+            _ => return None,
+        };
+        out.state_pack |= state << (STATE_BITS * position as u32);
+    }
+    Some(out)
+}
+
+const ZERO_TRACE: [u8; 16] = [0; 16];
+const ZERO_SPAN: [u8; 8] = [0; 8];
+
+/// Append one event's row; `false`, writing nothing, when it cannot be stored (see [`slotted`]).
+fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_, '_>) -> bool {
+    let Some(values) = slotted(input) else {
+        return false;
+    };
+    let event = input.event;
+    out.extend_from_slice(&batch.prefix.values);
+    string(out, &batch.service_name);
+    out.extend_from_slice(&encoding_number(&input.entry.encoding_id).to_le_bytes());
+    out.extend_from_slice(
+        &binding_id(&input.entry.encoding_id, &input.entry.binding).to_le_bytes(),
+    );
+    out.extend_from_slice(&batch.resource_id.to_le_bytes());
+    // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
+    let nanos = i64::try_from(event.time_unix_nano).unwrap_or(i64::MAX);
+    out.extend_from_slice(&nanos.to_le_bytes());
+    match event.trace {
+        Some(trace) => {
+            out.extend_from_slice(&trace.trace_id);
+            out.extend_from_slice(&trace.span_id);
+            out.push(trace.flags);
+        }
+        None => {
+            out.extend_from_slice(&ZERO_TRACE);
+            out.extend_from_slice(&ZERO_SPAN);
+            out.push(0);
+        }
+    }
+    out.extend_from_slice(&event.enclosing_span_id.unwrap_or(ZERO_SPAN));
+    out.extend_from_slice(&batch.seed);
+    // A batch holds at most 4,096 records, so a position always fits.
+    let position = u16::try_from(input.position).unwrap_or(u16::MAX);
+    out.extend_from_slice(&position.to_le_bytes());
+    write_slots(out, &values);
+    true
+}
+
+/// `StatePack`, then the slots in column order.
+fn write_slots(out: &mut Vec<u8>, values: &Slotted<'_>) {
+    out.extend_from_slice(&values.state_pack.to_le_bytes());
+    for number in values.ints {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    for number in values.floats {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    out.push(values.bools);
+    for text in values.strs {
+        string(out, text);
+    }
+}
+
+/// [`write_slots`]'s length.
+fn slots_len(values: &Slotted<'_>) -> usize {
+    4 + 8 * SLOTS_PER_TYPE * 2
+        + 1
+        + values
+            .strs
+            .iter()
+            .map(|text| string_len(text))
+            .sum::<usize>()
+}
+
+/// One event row's length, measured with the code that writes it; `None` when it cannot be
+/// stored.
+fn event_row_len(batch: &BatchContext, input: &LogInput<'_, '_>) -> Option<usize> {
+    let values = slotted(input)?;
+    let fixed = 8 * 3 + 8 + 16 + 8 + 1 + 8 + 16 + 2;
+    Some(batch.prefix.values.len() + string_len(&batch.service_name) + fixed + slots_len(&values))
+}
+
+/// Where each insert of one typed table starts and ends, and which inputs are refused alone. An
+/// input is a record: an event's one row, or all of a span's contribution rows, which are never
+/// split across inserts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InsertPlan {
+    /// Each insert: a range of inputs, skipping any in `refused`.
+    inserts: Vec<Range<usize>>,
+    /// Each insert's body length, header included.
+    bytes: Vec<usize>,
+    /// Inputs whose rows alone are over the cap.
+    too_large: Vec<usize>,
+    /// Inputs the typed tables cannot store: a definition with more fields than `StatePack`
+    /// holds or more than 8 of a type, or a value of another type than its field.
+    unstorable: Vec<usize>,
+}
+
+impl InsertPlan {
+    pub fn insert_count(&self) -> usize {
+        self.inserts.len()
+    }
+
+    /// Insert `index`'s body length, header included, as planned.
+    pub fn insert_bytes(&self, index: usize) -> usize {
+        self.bytes.get(index).copied().unwrap_or(0)
+    }
+
+    pub fn too_large(&self) -> &[usize] {
+        &self.too_large
+    }
+
+    pub fn unstorable(&self) -> &[usize] {
+        &self.unstorable
+    }
+
+    /// Both lists are in input order, so a lookup is a binary search.
+    fn refused(&self, input: usize) -> bool {
+        self.too_large.binary_search(&input).is_ok()
+            || self.unstorable.binary_search(&input).is_ok()
+    }
+
+    /// The inputs insert `index` writes.
+    pub fn insert_inputs(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        self.inserts
+            .get(index)
+            .cloned()
+            .unwrap_or(0..0)
+            .filter(move |input| !self.refused(*input))
+    }
+
+    /// Every input written, across every insert.
+    pub fn written(&self) -> usize {
+        (0..self.inserts.len())
+            .map(|index| self.insert_inputs(index).count())
+            .sum()
+    }
+}
+
+/// Cut the inputs into inserts, in order: a new insert starts at the first input that would take
+/// the current one past `max_bytes` (header included), `max_rows` or [`MAX_INSERT_DAYS`] record
+/// days.
+pub fn plan_events(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    max_bytes: usize,
+    max_rows: usize,
+) -> InsertPlan {
+    plan_inserts(
+        names_and_types(batch.prefix.columns, event_columns()).len(),
+        inputs.iter().map(|input| {
+            event_row_len(batch, input).map(|len| (len, 1, record_day(input.event.time_unix_nano)))
+        }),
+        max_bytes,
+        max_rows,
+    )
+}
+
+/// The cuts for inputs measured as (bytes, rows, record day), `None` for one that cannot be
+/// stored: a new insert starts at the first input that would take the current one past
+/// `max_bytes` (the header included), `max_rows` or [`MAX_INSERT_DAYS`] record days; an input over
+/// either cap alone is refused.
+fn plan_inserts(
+    header: usize,
+    measured: impl Iterator<Item = Option<(usize, usize, u64)>>,
+    max_bytes: usize,
+    max_rows: usize,
+) -> InsertPlan {
+    let mut plan = InsertPlan::default();
+    let mut start = 0;
+    let (mut bytes, mut rows) = (header, 0usize);
+    let mut days: BTreeSet<u64> = BTreeSet::new();
+    let mut count = 0;
+    for (index, measure) in measured.enumerate() {
+        count = index + 1;
+        let Some((len, input_rows, day)) = measure else {
+            plan.unstorable.push(index);
+            continue;
+        };
+        if header + len > max_bytes || input_rows > max_rows {
+            plan.too_large.push(index);
+            continue;
+        }
+        let new_day = !days.contains(&day);
+        if rows > 0
+            && (bytes + len > max_bytes
+                || rows + input_rows > max_rows
+                || (new_day && days.len() + 1 > MAX_INSERT_DAYS))
+        {
+            plan.inserts.push(start..index);
+            plan.bytes.push(bytes);
+            start = index;
+            bytes = header;
+            rows = 0;
+            days.clear();
+        }
+        bytes += len;
+        rows += input_rows;
+        days.insert(day);
+    }
+    if rows > 0 {
+        plan.inserts.push(start..count);
+        plan.bytes.push(bytes);
+    }
+    plan
+}
+
+/// Insert `index`'s body, built now: the same bytes for the same batch every time.
+pub fn write_events(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+) -> Vec<u8> {
+    let mut out = names_and_types(batch.prefix.columns, event_columns());
+    for input in plan.insert_inputs(index) {
+        write_event_row(&mut out, batch, &inputs[input]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Span rows
+// ---------------------------------------------------------------------------------------------
+
+const COMPLETION_TYPE: &str = "Enum8('complete' = 0, 'stopped' = 1, 'expired' = 2, 'shutdown' = 3)";
+
+/// Every column of `observation_spans` but `IngestedAt` (its `DEFAULT`), in the table's order,
+/// after the prefix's.
+pub const SPAN_COLUMNS: [(&str, &str); 47] = [
+    ("ServiceName", "LowCardinality(String)"),
+    ("EncodingId", "UInt64"),
+    ("BindingId", "UInt64"),
+    ("ResourceId", "UInt64"),
+    ("Contribution", "UInt8"),
+    ("Contributions", "UInt16"),
+    ("Timestamp", "DateTime64(9)"),
+    ("Duration", "UInt64"),
+    ("TraceId", "FixedString(16)"),
+    ("SpanId", "FixedString(8)"),
+    ("ParentSpanId", "FixedString(8)"),
+    ("TraceFlags", "UInt8"),
+    ("TraceState", "String"),
+    ("StatusCode", "Enum8('Unset' = 0, 'Ok' = 1, 'Error' = 2)"),
+    ("StatusMessage", "String"),
+    ("Completion", COMPLETION_TYPE),
+    ("ContributionCompletion", COMPLETION_TYPE),
+    ("StatePack", "UInt32"),
+    ("Int1", "Int64"),
+    ("Int2", "Int64"),
+    ("Int3", "Int64"),
+    ("Int4", "Int64"),
+    ("Int5", "Int64"),
+    ("Int6", "Int64"),
+    ("Int7", "Int64"),
+    ("Int8", "Int64"),
+    ("Float1", "Float64"),
+    ("Float2", "Float64"),
+    ("Float3", "Float64"),
+    ("Float4", "Float64"),
+    ("Float5", "Float64"),
+    ("Float6", "Float64"),
+    ("Float7", "Float64"),
+    ("Float8", "Float64"),
+    ("Bools", "UInt8"),
+    ("Str1", "String"),
+    ("Str2", "String"),
+    ("Str3", "String"),
+    ("Str4", "String"),
+    ("Str5", "String"),
+    ("Str6", "String"),
+    ("Str7", "String"),
+    ("Str8", "String"),
+    ("Links.TraceId", "Array(FixedString(16))"),
+    ("Links.SpanId", "Array(FixedString(8))"),
+    ("Links.TraceState", "Array(String)"),
+    (
+        "Links.Attributes",
+        "Array(Map(LowCardinality(String), String))",
+    ),
+];
+
+/// The `Completion` column's code: `complete` for a span its code ended, else why it ended early.
+/// The codec's discriminants are the column's.
+fn completion_code(completion: Completion) -> u8 {
+    completion as u8
+}
+
+/// The most contributions a span's rows can number: `Contribution` is a `UInt8`. The codec
+/// refuses a span with more (`MAX_CONTRIBUTIONS`), so this only guards the cast.
+pub const MAX_SPAN_CONTRIBUTIONS: usize = u8::MAX as usize + 1;
+
+/// One span's contributions in their slots, in contribution order; `None` when any contribution's
+/// definition does not fit the typed tables, a value does not match its field, the span has more
+/// contributions than `Contribution` numbers, or its inputs do not pair up.
+fn slotted_span<'a>(input: &TraceInput<'_, 'a>) -> Option<Vec<Slotted<'a>>> {
+    let contributions = &input.span.contributions;
+    if contributions.len() != input.contributions.len()
+        || contributions.is_empty()
+        || contributions.len() > MAX_SPAN_CONTRIBUTIONS
+    {
+        return None;
+    }
+    input
+        .contributions
+        .iter()
+        .zip(contributions)
+        .map(|((_, definition), contribution)| {
+            slotted_values(definition.fields(), &contribution.fields)
+        })
+        .collect()
+}
+
+/// A link attribute map's text, as the exporter writes it (arrays as their JSON text).
+fn link_attributes(attributes: &Attributes<'_>) -> Vec<(String, String)> {
+    text_map(attributes)
+}
+
+/// Append one span's rows, one per contribution in contribution order (`Contribution` 0 is the
+/// creator's); the span columns repeat on each row and links are on row 0 only. `false`, writing
+/// nothing, when it cannot be stored (see [`slotted_span`]).
+fn write_span_rows(out: &mut Vec<u8>, batch: &BatchContext, input: &TraceInput<'_, '_>) -> bool {
+    let Some(rows) = slotted_span(input) else {
+        return false;
+    };
+    let span = input.span;
+    let count = u16::try_from(rows.len()).unwrap_or(u16::MAX);
+    // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
+    let start = i64::try_from(span.start_unix_nano).unwrap_or(i64::MAX);
+    for (index, (((entry, _), contribution), values)) in input
+        .contributions
+        .iter()
+        .zip(&span.contributions)
+        .zip(&rows)
+        .enumerate()
+    {
+        out.extend_from_slice(&batch.prefix.values);
+        string(out, &batch.service_name);
+        out.extend_from_slice(&encoding_number(&entry.encoding_id).to_le_bytes());
+        out.extend_from_slice(&binding_id(&entry.encoding_id, &entry.binding).to_le_bytes());
+        out.extend_from_slice(&batch.resource_id.to_le_bytes());
+        out.push(u8::try_from(index).unwrap_or(u8::MAX));
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&span.duration_ns.to_le_bytes());
+        out.extend_from_slice(&span.trace_id);
+        out.extend_from_slice(&span.span_id);
+        out.extend_from_slice(&span.parent_span_id.unwrap_or(ZERO_SPAN));
+        // W3C trace flags: OTLP's span flags keep them in their low byte.
+        out.push((span.flags & 0xff) as u8);
+        string(out, span.trace_state);
+        out.push(span.status_code as u8);
+        string(out, span.status_message);
+        out.push(completion_code(span.completion));
+        out.push(completion_code(contribution.completion));
+        write_slots(out, values);
+        let links: &[_] = if index == 0 { &span.links } else { &[] };
+        leb128(out, links.len() as u64);
+        for link in links {
+            out.extend_from_slice(&link.trace_id);
+        }
+        leb128(out, links.len() as u64);
+        for link in links {
+            out.extend_from_slice(&link.span_id);
+        }
+        leb128(out, links.len() as u64);
+        for link in links {
+            string(out, link.trace_state);
+        }
+        leb128(out, links.len() as u64);
+        for link in links {
+            string_map(out, &link_attributes(&link.attributes));
+        }
+    }
+    true
+}
+
+/// One span's rows' length and row count, measured with the code that writes them; `None` when
+/// it cannot be stored.
+fn span_rows_len(batch: &BatchContext, input: &TraceInput<'_, '_>) -> Option<(usize, usize)> {
+    let rows = slotted_span(input)?;
+    let span = input.span;
+    // IDs, contribution numbers, times, trace and span IDs, flags, status and completions.
+    let fixed = 8 * 3 + 1 + 2 + 8 + 8 + 16 + 8 + 8 + 1 + 1 + 1 + 1;
+    let shared = batch.prefix.values.len()
+        + string_len(&batch.service_name)
+        + fixed
+        + string_len(span.trace_state)
+        + string_len(span.status_message);
+    let links = leb128_len(span.links.len() as u64) * 4
+        + span
+            .links
+            .iter()
+            .map(|link| {
+                16 + 8
+                    + string_len(link.trace_state)
+                    + string_map_len(&link_attributes(&link.attributes))
+            })
+            .sum::<usize>();
+    // Rows after the first carry four empty link arrays.
+    let len = rows
+        .iter()
+        .map(|values| shared + slots_len(values))
+        .sum::<usize>()
+        + links
+        + 4 * (rows.len() - 1);
+    Some((len, rows.len()))
+}
+
+/// Cut the spans into inserts, as [`plan_events`] cuts events: a span's rows are measured
+/// together and never split, so every row of a span lands in one insert.
+pub fn plan_spans(
+    batch: &BatchContext,
+    inputs: &[TraceInput<'_, '_>],
+    max_bytes: usize,
+    max_rows: usize,
+) -> InsertPlan {
+    plan_inserts(
+        names_and_types(batch.prefix.columns, &SPAN_COLUMNS).len(),
+        inputs.iter().map(|input| {
+            span_rows_len(batch, input)
+                .map(|(len, rows)| (len, rows, record_day(input.span.start_unix_nano)))
+        }),
+        max_bytes,
+        max_rows,
+    )
+}
+
+/// Span insert `index`'s body, built now: the same bytes for the same batch every time.
+pub fn write_spans(
+    batch: &BatchContext,
+    inputs: &[TraceInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+) -> Vec<u8> {
+    let mut out = names_and_types(batch.prefix.columns, &SPAN_COLUMNS);
+    for input in plan.insert_inputs(index) {
+        write_span_rows(&mut out, batch, &inputs[input]);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Catalogs
+// ---------------------------------------------------------------------------------------------
+
+/// A record time's UTC day, as days since 1970-01-01: its partition of `observation_events`.
+fn record_day(time_unix_nano: u64) -> u64 {
+    // DateTime64(9) stores at most i64::MAX nanoseconds, as `write_event_row` does.
+    time_unix_nano.min(i64::MAX as u64) / 1_000_000_000 / SECONDS_PER_DAY
+}
+
+/// `LastSeen` for a record time: the end of its UTC day (the next midnight), so a catalog row ages
+/// on the same clock as the rows that name it and never expires before any of them.
+///
+/// Capped at [`MAX_LAST_SEEN`]: the catalogs' TTL adds 30 days to `LastSeen`, a `DateTime` that
+/// wraps past 2106, so a record from a broken clock would otherwise give its catalog rows a TTL in
+/// 1970, and `ReplacingMergeTree(LastSeen)` would keep that version and drop it.
+pub fn last_seen(time_unix_nano: u64) -> u32 {
+    let day = record_day(time_unix_nano);
+    u32::try_from((day + 1) * SECONDS_PER_DAY).map_or(MAX_LAST_SEEN, |seen| seen.min(MAX_LAST_SEEN))
+}
+
+/// The latest `LastSeen`: the last midnight whose 30-day TTL (with a day to spare) still fits a
+/// `DateTime`.
+pub const MAX_LAST_SEEN: u32 =
+    ((u32::MAX as u64 - 31 * SECONDS_PER_DAY) / SECONDS_PER_DAY * SECONDS_PER_DAY) as u32;
+
+/// One catalog row a batch needs: its table, ID and `LastSeen` (the writer's cache key, with the
+/// prefix's values), and its bytes, prefix values included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogRow {
+    pub table: &'static str,
+    pub id: u64,
+    pub last_seen: u32,
+    pub row: Vec<u8>,
+}
+
+impl CatalogRow {
+    pub fn key(&self) -> CatalogKey {
+        CatalogKey {
+            table: self.table,
+            id: self.id,
+            last_seen: self.last_seen,
+        }
+    }
+}
+
+/// A catalog row's table, ID and `LastSeen`, without its bytes: what the writer's cache keys and
+/// claims, so a batch holds only these until it builds the rows it inserts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CatalogKey {
+    pub table: &'static str,
+    pub id: u64,
+    pub last_seen: u32,
+}
+
+/// What a catalog row is built from.
+#[derive(Clone, Copy)]
+pub enum CatalogSource<'r> {
+    Encoding(Encoded<'r>),
+    Binding(&'r [u8; 32], &'r Binding<'r>),
+    Resource,
+}
+
+pub const ENCODING_COLUMNS: [(&str, &str); 20] = [
+    ("EncodingId", "UInt64"),
+    ("DefinitionId", "String"),
+    ("OutputId", "String"),
+    ("EventName", "String"),
+    ("SeverityText", "String"),
+    ("SeverityNumber", "UInt8"),
+    ("SpanKind", "String"),
+    ("SpanNameLiteral", "String"),
+    ("SpanNameField", "Int16"),
+    ("MetricName", "String"),
+    ("MetricKind", "LowCardinality(String)"),
+    ("MetricUnit", "String"),
+    ("MetricDescription", "String"),
+    ("AggregationTemporality", "Int32"),
+    ("IsMonotonic", "Bool"),
+    ("ExplicitBounds", "Array(Float64)"),
+    ("FieldNames", "Array(String)"),
+    ("FieldSlots", "Array(LowCardinality(String))"),
+    ("StaticAttributes", "Map(LowCardinality(String), String)"),
+    ("LastSeen", "DateTime"),
+];
+
+pub const BINDING_COLUMNS: [(&str, &str); 9] = [
+    ("BindingId", "UInt64"),
+    ("EncodingId", "UInt64"),
+    ("ObservationId", "String"),
+    ("Owner", "String"),
+    ("PublicationRevision", "UInt64"),
+    ("CodeFunctionName", "Nullable(String)"),
+    ("CodeFilePath", "Nullable(String)"),
+    ("CodeLineNumber", "Nullable(UInt64)"),
+    ("LastSeen", "DateTime"),
+];
+
+pub const RESOURCE_COLUMNS: [(&str, &str); 8] = [
+    ("ResourceId", "UInt64"),
+    ("ResourceSchemaUrl", "String"),
+    ("ResourceAttributes", "Map(LowCardinality(String), String)"),
+    ("ScopeName", "String"),
+    ("ScopeVersion", "String"),
+    ("ScopeSchemaUrl", "String"),
+    ("ScopeAttributes", "Map(LowCardinality(String), String)"),
+    ("LastSeen", "DateTime"),
+];
+
+/// A catalog table's own columns, after the prefix's.
+pub fn catalog_columns(table: &str) -> &'static [(&'static str, &'static str)] {
+    match table {
+        ENCODINGS => &ENCODING_COLUMNS,
+        BINDINGS => &BINDING_COLUMNS,
+        _ => &RESOURCE_COLUMNS,
+    }
+}
+
+fn string_map(out: &mut Vec<u8>, pairs: &[(String, String)]) {
+    leb128(out, pairs.len() as u64);
+    for (key, value) in pairs {
+        string(out, key);
+        string(out, value);
+    }
+}
+
+fn string_map_len(pairs: &[(String, String)]) -> usize {
+    leb128_len(pairs.len() as u64)
+        + pairs
+            .iter()
+            .map(|(key, value)| string_len(key) + string_len(value))
+            .sum::<usize>()
+}
+
+/// An encoding a typed row names: an event's or a span contribution's.
+#[derive(Clone, Copy)]
+pub enum Encoded<'r> {
+    Event(&'r EncodingDefinition),
+    Span(&'r SpanDefinition),
+}
+
+impl Encoded<'_> {
+    fn encoding_id(self) -> [u8; 32] {
+        match self {
+            Self::Event(definition) => definition.encoding_id(),
+            Self::Span(definition) => definition.encoding_id(),
+        }
+    }
+
+    fn fields(&self) -> &[(String, ValueType)] {
+        match self {
+            Self::Event(definition) => definition.fields(),
+            Self::Span(definition) => definition.fields(),
+        }
+    }
+
+    fn statics(&self) -> Vec<(String, String)> {
+        let text = |(name, value): (&str, Value<'_>)| (name.to_string(), value_text(value));
+        match self {
+            Self::Event(definition) => definition.static_attributes().map(text).collect(),
+            Self::Span(definition) => definition.static_attributes().map(text).collect(),
+        }
+    }
+}
+
+/// A span kind as today's exporter stores `SpanKind` (`traceutil.SpanKindStr`): `Server`,
+/// `Client` and the like.
+fn span_kind_text(kind: SpanKind) -> &'static str {
+    match kind {
+        SpanKind::Internal => "Internal",
+        SpanKind::Server => "Server",
+        SpanKind::Client => "Client",
+        SpanKind::Producer => "Producer",
+        SpanKind::Consumer => "Consumer",
+    }
+}
+
+fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<Vec<u8>> {
+    let fields = encoded.fields();
+    let slots = slots_of(fields)?;
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&encoding_number(&encoded.encoding_id()).to_le_bytes());
+    match encoded {
+        Encoded::Event(definition) => {
+            string(&mut out, definition.definition_id());
+            string(&mut out, definition.output_id());
+            string(&mut out, definition.event_name());
+            string(&mut out, definition.severity().text());
+            out.push(definition.severity().number());
+            // Span columns, empty on an event encoding.
+            string(&mut out, "");
+            string(&mut out, "");
+            out.extend_from_slice(&(-1i16).to_le_bytes());
+        }
+        Encoded::Span(definition) => {
+            string(&mut out, definition.definition_id());
+            string(&mut out, definition.output_id());
+            // Event columns, empty on a span encoding.
+            string(&mut out, "");
+            string(&mut out, "");
+            out.push(0);
+            // The creator's kind; an update's encoding has none (the span's is row 0's).
+            string(&mut out, definition.span_kind().map_or("", span_kind_text));
+            let (literal, field) = match definition.span_name() {
+                SpanName::None => ("", -1),
+                SpanName::Literal(name) => (name.as_str(), -1),
+                // The carrier's 0-based position in the encoding's field order.
+                SpanName::Field => (
+                    "",
+                    fields
+                        .iter()
+                        .position(|(name, _)| name == SPAN_NAME_FIELD)
+                        .and_then(|position| i16::try_from(position).ok())
+                        .unwrap_or(-1),
+                ),
+            };
+            string(&mut out, literal);
+            out.extend_from_slice(&field.to_le_bytes());
+        }
+    }
+    // Metric columns, empty on event and span encodings.
+    for _ in 0..4 {
+        string(&mut out, "");
+    }
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.push(0);
+    leb128(&mut out, 0);
+    leb128(&mut out, fields.len() as u64);
+    for (name, _) in fields {
+        string(&mut out, name);
+    }
+    leb128(&mut out, slots.len() as u64);
+    for slot in &slots {
+        string(&mut out, &slot.name());
+    }
+    string_map(&mut out, &encoded.statics());
+    out.extend_from_slice(&last_seen.to_le_bytes());
+    Some(out)
+}
+
+fn binding_row(
+    prefix: &[u8],
+    encoding_id: &[u8; 32],
+    binding: &Binding<'_>,
+    last_seen: u32,
+) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&binding_id(encoding_id, binding).to_le_bytes());
+    out.extend_from_slice(&encoding_number(encoding_id).to_le_bytes());
+    string(&mut out, binding.observation_id);
+    string(&mut out, binding.overlay_id.unwrap_or(""));
+    out.extend_from_slice(&binding.publication_revision.to_le_bytes());
+    nullable_string(&mut out, binding.code_function_name);
+    nullable_string(&mut out, binding.code_file_path);
+    match binding.code_line_number {
+        None => out.push(1),
+        Some(line) => {
+            out.push(0);
+            out.extend_from_slice(&line.to_le_bytes());
+        }
+    }
+    out.extend_from_slice(&last_seen.to_le_bytes());
+    out
+}
+
+fn resource_row(prefix: &[u8], header: &Header<'_>, id: u64, last_seen: u32) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&id.to_le_bytes());
+    string(&mut out, header.resource_schema_url);
+    string_map(&mut out, &text_map(&header.resource));
+    string(&mut out, header.scope.name);
+    string(&mut out, header.scope.version);
+    string(&mut out, header.scope.schema_url);
+    string_map(&mut out, &text_map(&header.scope.attributes));
+    out.extend_from_slice(&last_seen.to_le_bytes());
+    out
+}
+
+/// The catalog rows the written events and spans name, each once, with `LastSeen` from the newest
+/// record that names it (a span's record time is its start, its rows' `Timestamp`): encodings,
+/// then bindings, then the batch's resource. Rows are in the order their IDs first appear, events
+/// before spans; every contribution of a span names its own encoding and binding.
+pub fn catalog_rows<'r>(
+    batch: &BatchContext,
+    header: &Header<'_>,
+    event_inputs: &'r [LogInput<'r, '_>],
+    written_events: impl Iterator<Item = usize>,
+    span_inputs: &'r [TraceInput<'r, '_>],
+    written_spans: impl Iterator<Item = usize>,
+) -> Vec<CatalogRow> {
+    catalog_sources(
+        batch,
+        event_inputs,
+        written_events,
+        span_inputs,
+        written_spans,
+    )
+    .into_iter()
+    .map(|(key, source)| CatalogRow {
+        table: key.table,
+        id: key.id,
+        last_seen: key.last_seen,
+        row: catalog_row(batch, header, key, source),
+    })
+    .collect()
+}
+
+/// What [`catalog_rows`] builds its rows from: each row's key and source, in the same order,
+/// without building a row.
+pub fn catalog_sources<'r>(
+    batch: &BatchContext,
+    event_inputs: &'r [LogInput<'r, '_>],
+    written_events: impl Iterator<Item = usize>,
+    span_inputs: &'r [TraceInput<'r, '_>],
+    written_spans: impl Iterator<Item = usize>,
+) -> Vec<(CatalogKey, CatalogSource<'r>)> {
+    // ID -> (what to write it from, newest LastSeen), in first-seen order.
+    let mut encodings: Vec<(u64, Encoded<'r>, u32)> = Vec::new();
+    let mut bindings: Vec<(u64, &'r [u8; 32], &'r Binding<'r>, u32)> = Vec::new();
+    let mut resource: Option<u32> = None;
+    let mut note =
+        |encoded: Encoded<'r>, encoding_id: &'r [u8; 32], binding: &'r Binding<'r>, seen: u32| {
+            let number = encoding_number(encoding_id);
+            match encodings.iter_mut().find(|(known, _, _)| *known == number) {
+                Some(entry) => entry.2 = entry.2.max(seen),
+                None => encodings.push((number, encoded, seen)),
+            }
+            let id = binding_id(encoding_id, binding);
+            match bindings.iter_mut().find(|(known, _, _, _)| *known == id) {
+                Some(entry) => entry.3 = entry.3.max(seen),
+                None => bindings.push((id, encoding_id, binding, seen)),
+            }
+            resource = Some(resource.map_or(seen, |known: u32| known.max(seen)));
+        };
+    for index in written_events {
+        let input = &event_inputs[index];
+        let seen = last_seen(input.event.time_unix_nano);
+        note(
+            Encoded::Event(input.definition),
+            &input.entry.encoding_id,
+            &input.entry.binding,
+            seen,
+        );
+    }
+    for index in written_spans {
+        let input = &span_inputs[index];
+        let seen = last_seen(input.span.start_unix_nano);
+        for (entry, definition) in input.contributions {
+            note(
+                Encoded::Span(definition),
+                &entry.encoding_id,
+                &entry.binding,
+                seen,
+            );
+        }
+    }
+    let mut sources = Vec::new();
+    for (id, encoded, seen) in encodings {
+        // An encoding whose fields have no slots has no row (`encoding_row`).
+        if slots_of(encoded.fields()).is_some() {
+            sources.push((
+                CatalogKey {
+                    table: ENCODINGS,
+                    id,
+                    last_seen: seen,
+                },
+                CatalogSource::Encoding(encoded),
+            ));
+        }
+    }
+    for (id, encoding_id, binding, seen) in bindings {
+        sources.push((
+            CatalogKey {
+                table: BINDINGS,
+                id,
+                last_seen: seen,
+            },
+            CatalogSource::Binding(encoding_id, binding),
+        ));
+    }
+    if let Some(seen) = resource {
+        sources.push((
+            CatalogKey {
+                table: RESOURCES,
+                id: batch.resource_id,
+                last_seen: seen,
+            },
+            CatalogSource::Resource,
+        ));
+    }
+    sources
+}
+
+/// One catalog row's bytes, prefix values included.
+pub fn catalog_row(
+    batch: &BatchContext,
+    header: &Header<'_>,
+    key: CatalogKey,
+    source: CatalogSource<'_>,
+) -> Vec<u8> {
+    let prefix = &batch.prefix.values;
+    match source {
+        CatalogSource::Encoding(encoded) => {
+            encoding_row(prefix, encoded, key.last_seen).unwrap_or_default()
+        }
+        CatalogSource::Binding(encoding_id, binding) => {
+            binding_row(prefix, encoding_id, binding, key.last_seen)
+        }
+        CatalogSource::Resource => resource_row(prefix, header, key.id, key.last_seen),
+    }
+}
+
+/// One insert body per catalog table, in the table order encodings, bindings, resources. `prefix`
+/// names the leading columns the rows were built with.
+pub fn catalog_inserts(
+    prefix: &[(&str, &str)],
+    rows: &[&CatalogRow],
+) -> Vec<(&'static str, Vec<u8>)> {
+    let mut by_table: BTreeMap<usize, (&'static str, Vec<u8>)> = BTreeMap::new();
+    for row in rows {
+        let order = [ENCODINGS, BINDINGS, RESOURCES]
+            .iter()
+            .position(|table| *table == row.table)
+            .unwrap_or(2);
+        by_table
+            .entry(order)
+            .or_insert_with(|| {
+                (
+                    row.table,
+                    names_and_types(prefix, catalog_columns(row.table)),
+                )
+            })
+            .1
+            .extend_from_slice(&row.row);
+    }
+    by_table.into_values().collect()
+}
+
+#[cfg(test)]
+mod cuts {
+    use super::plan_inserts;
+
+    /// A record's rows (a span's contributions) are cut as one: never split across inserts, and
+    /// refused alone when they are over the row cap by themselves.
+    #[test]
+    fn a_spans_rows_stay_in_one_insert() {
+        // (bytes, rows, day) per record; the header is 10 bytes.
+        let measured = [
+            Some((10, 2, 1)),
+            Some((10, 2, 1)),
+            Some((10, 4, 1)),
+            None,
+            Some((10, 1, 1)),
+        ];
+        let plan = plan_inserts(10, measured.into_iter(), 1_000, 3);
+        assert_eq!(plan.too_large(), [2]);
+        assert_eq!(plan.unstorable(), [3]);
+        let inserts: Vec<Vec<usize>> = (0..plan.insert_count())
+            .map(|index| plan.insert_inputs(index).collect())
+            .collect();
+        assert_eq!(inserts, [vec![0], vec![1, 4]]);
+        // Bytes cut the same way: the third 10-byte record would pass 35 with the header.
+        let plan = plan_inserts(10, [Some((10, 1, 1)); 3].into_iter(), 35, 100);
+        assert_eq!(plan.insert_count(), 2);
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "@struct-ai/sdk-openai-v5-test",
+  "version": "0.0.0",
+  "private": true,
+  "description": "OpenAI v5 compatibility fixture without the unused optional Zod peer",
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "openai": "5.23.2"
+  }
+}

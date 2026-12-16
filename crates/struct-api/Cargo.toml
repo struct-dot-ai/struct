@@ -1,0 +1,62 @@
+[package]
+name = "struct-api"
+version = "0.1.0"
+description = "Struct's observability HTTP API, as a library: its contract, the server, and sign-in with keys"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "matched-path", "original-uri", "tokio", "tracing"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+form_urlencoded = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+# SHA-256 for the stored hash of every key, HMAC-SHA256 for the tag of a signed ingest key, and the
+# system's random generator for every new secret.
+ring = "0.17"
+base64 = "0.22"
+# The SIL compiler, for Observation drafts and publication. Outside this directory until the
+# existing crates move in.
+sil-core = { path = "../sil-core" }
+# The gzip of a built Observation configuration.
+flate2 = "1"
+# PEP 440 versions, which the approved-client policy compares Python SDK releases by.
+pep440_rs = "0.7"
+# Struct QL, the language monitors are written in: admitting a condition on save as the evaluator
+# will run it, the presets, and a monitor's one-line summary. struct-monitors: a monitor's health.
+struct-ql = { path = "../struct-ql" }
+struct-monitors = { path = "../struct-monitors" }
+# The evaluator's host (`join::ProcessHost`, on this server's clock, holding the named sets' members
+# the server is given: `IN catalog('<name>')`), with which a save asks what Struct can't check as the
+# evaluator asks it.
+struct-monitor-evaluator = { path = "../struct-monitor-evaluator" }
+# The telemetry routes read ClickHouse with struct-telemetry's client, through the views its runner
+# keeps.
+struct-telemetry = { path = "../struct-telemetry" }
+# A notification group's test is sent with the evaluator's webhook and Slack senders.
+struct-notify = { path = "../struct-notify" }
+# The alert templates: the create-time requirement for a presentation block, and the block a
+# create without one is refused with, as the hosted API words them (`preview`).
+struct-alerts = { path = "../struct-alerts" }
+
+[dev-dependencies]
+struct-monitors-test-store = { path = "../struct-monitors-test-store" }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
+# Stand-in receivers for the group test's sends: an HTTPS webhook receiver with a certificate
+# authority made for the test, and Slack's Web API over plain HTTP.
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The encodings derived here read back as the codec reads them.
+struct-observation-codec = { path = "../struct-observation-codec" }

@@ -1,0 +1,120 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:fc9ba609cf5de711167600272799ad733ccee65393f44e3b4ce3dd3879d21834",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "amount": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "amount"
+              ]
+            ]
+          },
+          "type": "float"
+        },
+        "count": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "count"
+              ]
+            ]
+          },
+          "type": "int"
+        },
+        "retried": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "retried"
+              ]
+            ]
+          },
+          "type": "bool"
+        },
+        "route": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "route"
+              ]
+            ]
+          },
+          "type": "string"
+        }
+      },
+      "emit": {
+        "metrics": [
+          {
+            "attributes": {
+              "refund.route": {
+                "field": "route"
+              }
+            },
+            "name": "refunds.pending",
+            "type": "up_down_counter",
+            "unit": "{refund}",
+            "value": {
+              "field": "count"
+            }
+          }
+        ]
+      },
+      "target": {
+        "module": "acme.billing",
+        "symbol": "Refunds.settle"
+      }
+    },
+    "definition_id": "def_d7b3d424471d54c399f3f0dc985f97a4",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/metrics/0",
+        "output_id": "out_cb0993583ee9819c1c5edbfe1eeafb54"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "args",
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "output_id": "out_cb0993583ee9819c1c5edbfe1eeafb54",
+  "encoding": {
+    "fields": [
+      {
+        "name": "refund.route",
+        "type": "string"
+      }
+    ],
+    "instrument": "up_down_counter",
+    "kind": "metric",
+    "monotonic": false,
+    "name": "refunds.pending",
+    "static": [],
+    "temporality": "cumulative",
+    "unit": "{refund}",
+    "version": 1
+  },
+  "canonical": "{\"fields\":[{\"name\":\"refund.route\",\"type\":\"string\"}],\"instrument\":\"up_down_counter\",\"kind\":\"metric\",\"monotonic\":false,\"name\":\"refunds.pending\",\"static\":[],\"temporality\":\"cumulative\",\"unit\":\"{refund}\",\"version\":1}",
+  "encoding_id": "05a5e2bb0c9b277a65fbc09377e3d0954b05c68d60a4977aebb5bfbaf3a5bd10"
+}

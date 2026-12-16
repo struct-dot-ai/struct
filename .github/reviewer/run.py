@@ -1,0 +1,197 @@
+"""Struct Review. Only the trusted base checkout runs in this process."""
+
+import base64
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from context import Skip, current_pr, digest, review_context, trigger_id
+from findings import prepare
+from transport import GitHub, publish, review_model
+from verdict import decision_hash, evaluate, md
+
+
+def fingerprint(packet, result=None):
+    # Ordinary CI progress can change while the reviewer runs. It never grants approval.
+    text = json.dumps(result)
+    cited = [row for row in packet["checks"] if row["url"] and row["url"] in text]
+    return digest({**packet, "checks": cited})
+
+
+def payload(revision, current, packet, result, event_id):
+    result = json.loads(json.dumps(result))
+    anchors = {}
+    for decision in result.get("decisions", []):
+        anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
+    recommendation = evaluate(result, packet)
+    body = recommendation["summary"]
+    # No workflow output or model text can supply arbitrary GitHub request fields.
+    fields, unplaced = prepare(
+        revision,
+        current,
+        packet["files"],
+        {
+            "summary": body,
+            "findings": recommendation["findings"],
+        },
+    )
+    prior = {d["key"]: d for d in packet["previous"].get("decisions", [])}
+    # A new decision gets one question in a resolvable inline discussion.
+    # When the anchor is unavailable, keep the question in the summary instead.
+    for decision in recommendation["state"].get("decisions", []):
+        if decision.get("confirmation_comment_id"):
+            continue
+        old = prior.get(decision["key"])
+        if (
+            old
+            and not old.get("confirmation_comment_id")
+            and all(old[k] == decision[k] for k in ("title", "before", "after"))
+        ):
+            continue
+        path, line = anchors.get(decision["key"], ("", 0))
+        if (
+            type(line) != int
+            or line < 1
+            or path not in {f["filename"] for f in packet["files"]}
+        ):
+            continue
+        label = decision["id"]
+        question = next(
+            (s for s in body.splitlines() if f"**{label}** · Should " in s), ""
+        )
+        if question:
+            inline, _ = prepare(
+                revision,
+                current,
+                packet["files"],
+                {
+                    "summary": "Decision",
+                    "findings": [
+                        {
+                            "path": path,
+                            "start_line": line,
+                            "line": line,
+                            "body": question.removeprefix("- "),
+                        }
+                    ],
+                },
+            )
+            if inline["comments"]:
+                inline["comments"][0]["body"] += (
+                    f"\n\n<!-- decision-v1:{decision_hash(decision)} -->"
+                )
+                fields["comments"].extend(inline["comments"])
+                body = body.replace(
+                    question, f"- **{label}** · See the question on the changed line."
+                )
+    notes = []
+    for f in unplaced:
+        notes.append(f"- {md(f['path'])} L{f['line']} — {f['body']}")
+    if len(fields["comments"]) > 40:
+        raise ValueError("Too many inline findings. Require a human review.")
+    saved = {
+        "event": event_id,
+        "base": revision.base,
+        "head": revision.head,
+        "state": recommendation["state"],
+    }
+    marker = base64.urlsafe_b64encode(
+        json.dumps(saved, separators=(",", ":")).encode()
+    ).decode()
+    fields["body"] = "\n\n".join(
+        filter(
+            None,
+            (
+                f"**Struct Review** · Feedback only · reviewed commit \x60{revision.head}\x60",
+                body,
+                "\n".join(notes),
+                "This recommendation does not approve the PR. A human reviews and decides whether to merge.",
+                f"<!-- struct-review-v1:{marker} -->",
+            ),
+        )
+    )
+    if len(fields["body"].encode()) > 64_000:
+        raise ValueError("Review exceeds the single-summary limit")
+    return fields
+
+
+def deliver(api, event, bot, bundle, send=publish):
+    revision, packet = review_context(api, event, bot)
+    if fingerprint(packet, bundle["result"]) != bundle["fingerprint"]:
+        raise Skip("Review inputs changed before delivery")
+    current = current_pr(api, revision.number)
+    fields = payload(
+        revision, current, packet, bundle["result"], trigger_id(event, api.event_id)
+    )
+    response = send(revision.number, fields)
+    if response["commit_id"] != revision.head or response["state"] != "COMMENTED":
+        raise ValueError("Unexpected review receipt")
+    try:
+        latest = current_pr(api, revision.number)
+    except Skip as exc:
+        raise Skip(f"Feedback was delivered. {exc}") from exc
+    if revision != type(revision).from_pr(latest):
+        raise Skip(
+            "Feedback was delivered on a superseded commit. Review the new head."
+        )
+    return response["id"]
+
+
+def main(stage):
+    env = os.environ
+    if env["STRUCT_REVIEW_MODE"] != "feedback" or env["GITHUB_EVENT_NAME"] not in {
+        "issue_comment",
+        "pull_request_target",
+    }:
+        raise Skip("Review is disabled")
+    if env["GITHUB_RUN_ATTEMPT"] != "1":
+        raise Skip("Use a new maintainer /review <full-head-sha> comment to retry")
+    if not re.fullmatch(r"[a-z0-9-]+", env["APP_SLUG"]):
+        raise ValueError("Expected the installed App slug")
+    bot = env["APP_SLUG"] + "[bot]"
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    if (env["GITHUB_EVENT_NAME"] == "issue_comment") != ("issue" in event):
+        raise ValueError("Mismatched event")
+    api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
+    directory = Path(env["RUNNER_TEMP"])
+    packet_file = directory / "packet.json"
+    result_file = directory / "review.json"
+    if stage == "collect":
+        _, packet = review_context(api, event, bot)
+        packet_file.write_text(json.dumps(packet))
+        with open(env["GITHUB_OUTPUT"], "a") as output:
+            print("eligible=true", file=output)
+    elif stage == "analyze":
+        packet = json.loads(packet_file.read_text())
+        result = review_model(packet)
+        if (
+            result.get("head_sha") != packet["head_sha"]
+            or result.get("base_sha") != packet["base_sha"]
+        ):
+            raise ValueError("Model did not review the selected revision")
+        result_file.write_text(
+            json.dumps({"fingerprint": fingerprint(packet, result), "result": result})
+        )
+    elif stage == "deliver":
+        if env["ISSUED_APP_SLUG"] != env["APP_SLUG"]:
+            raise ValueError("Unexpected App identity")
+        review_id = deliver(api, event, bot, json.loads(result_file.read_text()))
+        print(f"Delivered feedback review {int(review_id)}")
+    else:
+        raise ValueError("Unknown stage")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1])
+    except Skip as skipped:
+        print(skipped)
+    except Exception as failure:  # noqa: BLE001 -- do not log request or model data
+        # Avoid putting model content, PR text or service response bodies in Actions logs.
+        print(
+            f"Review could not complete ({type(failure).__name__}). Human review required.",
+            file=sys.stderr,
+        )
+        sys.exit(1)

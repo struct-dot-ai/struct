@@ -1,0 +1,42 @@
+{
+  "version": "0.1.0",
+  "runtime": "node",
+  "observations": [
+    {
+      "id": "agent.check",
+      "description": "An observation this runtime can't capture.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.prototype.plan"
+            },
+            "at": {
+              "event": "except",
+              "handler": {
+                "source": "ValidationError"
+              }
+            },
+            "capture": {
+              "kind": {
+                "read": "exception.type",
+                "type": "string"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "planner.handled",
+                "attributes": {
+                  "planner.error": {
+                    "field": "kind"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

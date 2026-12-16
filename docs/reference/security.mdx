@@ -1,0 +1,38 @@
+---
+title: "Security"
+description: "How Struct handles access and data."
+---
+
+Full documentation, reports, and the data-flow diagram are at [trust.struct.ai](https://trust.struct.ai).
+
+## Compliance
+
+SOC 2 Type II and HIPAA compliant.
+
+## Access
+
+- Access to observability tools, cloud logs, and databases is **read-only**. Struct never modifies your monitoring configuration, log groups, or data. The one exception is Auto Monitors, which needs permission to create and edit the monitors it owns. You grant that separately during setup.
+- On AWS, the setup command also attaches the AWS managed `ViewOnlyAccess` policy and read-only infrastructure actions, so Struct can list your resources, read their configuration, and see recent infrastructure changes. AWS configuration responses can include sensitive values; Struct redacts environment variables and known secret-bearing fields before saving resource snapshots. [AWS CloudWatch](/integrations/aws-cloudwatch#permissions) lists every policy and action.
+- Struct's GitHub App reads code, posts pull request reviews, and opens pull requests on repositories you enable. It does not push to protected branches or merge.
+- Database connections use read-only roles you create. Struct provides the setup SQL.
+
+## Data
+
+- Encrypted in transit and at rest.
+- Logically isolated per customer.
+- **Never used to train models.**
+- Code is read during analysis and indexed for search. Credentials are stored encrypted and are never shown after entry.
+
+## Product feedback
+
+[Reporting issues](/help/reporting-issues) (hosted, unreleased) is separate from telemetry. Only authorized Struct staff can read submitted reports, not workspace admins. Reports expire after 30 days. To request earlier deletion, send the report ID to [help@struct.ai](mailto:help@struct.ai).
+
+An internal Slack notification may include the category, summary, report ID, submission method, workspace and reporter. For members, staff may use the name and verified primary email for follow-up. Key-based reports identify the key type, not a verified contact. Details and evidence stay out of the notification. Deleting a report doesn't immediately remove notification or backup copies.
+
+## Enterprise
+
+SSO/SAML, role-based access control, and deployment options are available on Enterprise plans. Contact [help@struct.ai](mailto:help@struct.ai).
+
+## Vulnerability reporting
+
+To report a security vulnerability in Struct's services, SDKs, or CLI, email [security@struct.ai](mailto:security@struct.ai) with the affected component, reproduction steps, and potential impact. Do not report suspected vulnerabilities in public issues or pull requests. We acknowledge reports promptly and coordinate remediation with you.

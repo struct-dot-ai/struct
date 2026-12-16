@@ -1,0 +1,138 @@
+{
+  "artifact_format": "sil-definition/1",
+  "language_version": "0.1.0",
+  "normalization_version": "sil-normalized/1",
+  "definition_id": "def_ce499dea30cfce118f4fe85da0227e83",
+  "content_digest": "sha256:4f09b58b00d6b8858413f5e44a6beab2e488d434cae49b0718e1fca568c9d698",
+  "definition": {
+    "target": {
+      "module": "acme.query",
+      "symbol": "QueryService.count"
+    },
+    "at": {
+      "event": "return"
+    },
+    "capture": {
+      "limit": {
+        "read": {
+          "root": "args",
+          "steps": [
+            [
+              "key",
+              "limit"
+            ]
+          ]
+        },
+        "type": "int"
+      },
+      "total": {
+        "read": {
+          "if": {
+            "present": {
+              "path": {
+                "root": "result",
+                "steps": [
+                  [
+                    "key",
+                    "count"
+                  ]
+                ]
+              }
+            }
+          },
+          "then": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "count"
+              ]
+            ]
+          },
+          "else": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "total"
+              ]
+            ]
+          }
+        },
+        "type": "int"
+      },
+      "complete": {
+        "read": {
+          "root": "result",
+          "steps": [
+            [
+              "key",
+              "complete"
+            ]
+          ]
+        },
+        "type": "bool"
+      }
+    },
+    "emit": {
+      "event": {
+        "name": "query.count.result",
+        "attributes": {
+          "query.limit": {
+            "field": "limit"
+          },
+          "query.total": {
+            "field": "total"
+          },
+          "query.complete": {
+            "field": "complete"
+          }
+        },
+        "severity": "info",
+        "requires": []
+      },
+      "metrics": [
+        {
+          "type": "counter",
+          "name": "query.count.observed_returns",
+          "value": 1,
+          "unit": "{return}",
+          "attributes": {}
+        },
+        {
+          "type": "histogram",
+          "name": "query.count.result_total",
+          "value": {
+            "field": "total"
+          },
+          "unit": "{item}",
+          "attributes": {}
+        }
+      ]
+    }
+  },
+  "requirements": {
+    "runtime": "python",
+    "points": [
+      "return"
+    ],
+    "read_roots": [
+      "args",
+      "result"
+    ]
+  },
+  "outputs": [
+    {
+      "output_id": "out_ca73fe880340ea4eded8fdea0a15de7c",
+      "action_path": "/emit/event"
+    },
+    {
+      "output_id": "out_651e4acf5e6d9338db0533c2427a1b5e",
+      "action_path": "/emit/metrics/0"
+    },
+    {
+      "output_id": "out_e8c81f62cc2070aa4225f94dc9d9f5a7",
+      "action_path": "/emit/metrics/1"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+Statement {
+    name: "renew_deliveries",
+    form: Form::Run,
+    parameters: &[
+        Parameter { position: 1, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 2, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 3, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 4, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 5, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 6, pg_type: "int4", binding: Binding::Declared, value: Value::Int4(0) },
+        Parameter { position: 7, pg_type: "int4", binding: Binding::Declared, value: Value::Caller },
+        Parameter { position: 8, pg_type: "varchar", binding: Binding::Declared, value: Value::Caller },
+        Parameter { position: 9, pg_type: "uuid[]", binding: Binding::Declared, value: Value::Caller },
+    ],
+    columns: &[
+        Column { name: "lease_token", pg_type: "uuid" },
+        Column { name: "lease_until", pg_type: "timestamptz" },
+    ],
+    parts: &[
+        "UPDATE ",
+        ".monitor_delivery SET lease_until=(clock_timestamp() + make_interval($1::INTEGER, $2::INTEGER, $3::INTEGER, $4::INTEGER, $5::INTEGER, $6::INTEGER, CAST(CAST($7::INTEGER AS INTEGER) AS FLOAT))), updated_at=",
+        ".monitor_delivery.updated_at FROM (SELECT ",
+        ".monitor_delivery.id AS id \nFROM ",
+        ".monitor_delivery \nWHERE ",
+        ".monitor_delivery.lease_owner = CAST($8::VARCHAR AS TEXT) AND ",
+        ".monitor_delivery.lease_token = ANY (CAST($9::UUID[] AS UUID[])) AND ",
+        ".monitor_delivery.lease_until > clock_timestamp() FOR UPDATE SKIP LOCKED) AS live WHERE ",
+        ".monitor_delivery.id = live.id RETURNING ",
+        ".monitor_delivery.lease_token, ",
+        ".monitor_delivery.lease_until\n",
+    ],
+}

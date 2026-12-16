@@ -1,0 +1,1037 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SIL 0.1.0 authoring document",
+  "$comment": "Structure only. sil-core is authoritative for semantic rules; see contracts/sil/README.md. 0.1.0 is a development label, not a stability promise.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "const": "0.1.0"
+    },
+    "runtime": {
+      "enum": [
+        "python",
+        "node",
+        "ruby",
+        "go",
+        "rust"
+      ]
+    },
+    "observations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/observation"
+      },
+      "minItems": 0
+    }
+  },
+  "required": [
+    "version",
+    "runtime",
+    "observations"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "field": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        }
+      },
+      "required": [
+        "field"
+      ],
+      "additionalProperties": false
+    },
+    "operand": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/field"
+        },
+        {
+          "type": [
+            "string",
+            "number",
+            "boolean"
+          ]
+        }
+      ]
+    },
+    "stateOperand": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/field"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "condition": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "eq": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "eq"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ne": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "ne"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "gt": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "gt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ge": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "ge"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "lt": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "lt"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "le": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/operand"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "le"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "and": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/condition"
+              },
+              "minItems": 2
+            }
+          },
+          "required": [
+            "and"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "or": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/condition"
+              },
+              "minItems": 2
+            }
+          },
+          "required": [
+            "or"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/condition"
+            }
+          },
+          "required": [
+            "not"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "present": {
+              "$ref": "#/$defs/stateOperand"
+            }
+          },
+          "required": [
+            "present"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "is_null": {
+              "$ref": "#/$defs/stateOperand"
+            }
+          },
+          "required": [
+            "is_null"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "read": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "object",
+          "properties": {
+            "literal": {
+              "type": [
+                "string",
+                "number",
+                "boolean"
+              ]
+            }
+          },
+          "required": [
+            "literal"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "if": {
+              "$ref": "#/$defs/condition"
+            },
+            "then": {
+              "$ref": "#/$defs/read"
+            },
+            "else": {
+              "$ref": "#/$defs/read"
+            }
+          },
+          "required": [
+            "if",
+            "then",
+            "else"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "capture": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "read": {
+            "$ref": "#/$defs/read"
+          },
+          "type": {
+            "enum": [
+              "bool",
+              "int",
+              "float",
+              "string"
+            ]
+          }
+        },
+        "required": [
+          "read",
+          "type"
+        ],
+        "additionalProperties": false
+      },
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+      }
+    },
+    "attributes": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/operand"
+      },
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "target": {
+      "oneOf": [
+        { "$ref": "#/$defs/importTarget" },
+        { "$ref": "#/$defs/rubyMethodTarget" },
+        { "$ref": "#/$defs/rustEntryTarget" }
+      ]
+    },
+    "rustEntryTarget": {
+      "type": "object",
+      "properties": {
+        "cargo_target": { "type": "string", "pattern": "^(bin|lib):[A-Za-z_][A-Za-z0-9_]*$" },
+        "module": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z_][A-Za-z0-9_]*)*$" },
+        "symbol": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+      },
+      "required": ["cargo_target", "module", "symbol"],
+      "additionalProperties": false
+    },
+    "importTarget": {
+      "type": "object",
+      "$comment": "module is a Python dotted import path (acme.jobs), a Node package and file (@acme/agent/src/planner.ts), or a Go package import path (acme.example/checkout/internal/order). sil-core refuses the form the document's runtime doesn't use.",
+      "properties": {
+        "module": {
+          "type": "string",
+          "pattern": "^([A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*|(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*(/[A-Za-z0-9._~()\\[\\]@+$-]+)+)$"
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+        }
+      },
+      "required": [
+        "module",
+        "symbol"
+      ],
+      "additionalProperties": false
+    },
+    "rubyMethodTarget": {
+      "type": "object",
+      "properties": {
+        "module": {
+          "type": "string",
+          "pattern": "^app/([A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\\.rb$",
+          "maxLength": 255
+        },
+        "symbol": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Za-z0-9_]*(::[A-Z][A-Za-z0-9_]*)*#[a-z_][A-Za-z0-9_]*[!?]?$",
+          "maxLength": 256
+        },
+        "source_proof": {
+          "type": "object",
+          "properties": {
+            "image_manifest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "gem_sha256": { "$ref": "#/$defs/rubyProofDigest" },
+            "file_sha256": { "$ref": "#/$defs/rubyProofDigest" },
+            "site_sha256": { "$ref": "#/$defs/rubyProofDigest" }
+          },
+          "required": ["image_manifest", "gem_sha256", "file_sha256", "site_sha256"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["module", "symbol", "source_proof"],
+      "additionalProperties": false
+    },
+    "rubyProofDigest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "operation": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "const": "await_assignment"
+        },
+        "call": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+        },
+        "assign_to": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        }
+      },
+      "required": [
+        "kind",
+        "call",
+        "assign_to"
+      ],
+      "additionalProperties": false
+    },
+    "location": {
+      "type": "object",
+      "properties": {
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "line",
+        "column",
+        "source_digest"
+      ],
+      "additionalProperties": false
+    },
+    "point": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "enum": [
+                "enter",
+                "return",
+                "unwind"
+              ]
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "except"
+            },
+            "handler": {
+              "type": "object",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*$"
+                }
+              },
+              "required": [
+                "source"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "event",
+            "handler"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "enum": [
+                "before",
+                "after"
+              ]
+            },
+            "operation": {
+              "$ref": "#/$defs/operation"
+            }
+          },
+          "required": [
+            "event",
+            "operation"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "location"
+            },
+            "location": {
+              "$ref": "#/$defs/location"
+            }
+          },
+          "required": [
+            "event",
+            "location"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "phasePoint": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/point"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "event": {
+              "const": "after"
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "spanContext": {
+      "type": "object",
+      "properties": {
+        "trace_id": {
+          "$ref": "#/$defs/operand"
+        },
+        "span_id": {
+          "$ref": "#/$defs/operand"
+        },
+        "trace_flags": {
+          "$ref": "#/$defs/operand"
+        },
+        "tracestate": {
+          "$ref": "#/$defs/operand"
+        },
+        "remote": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "trace_id",
+        "span_id",
+        "trace_flags",
+        "remote"
+      ],
+      "additionalProperties": false
+    },
+    "link": {
+      "type": "object",
+      "properties": {
+        "context": {
+          "$ref": "#/$defs/spanContext"
+        },
+        "attributes": {
+          "$ref": "#/$defs/attributes"
+        }
+      },
+      "required": [
+        "context"
+      ],
+      "additionalProperties": false
+    },
+    "status": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "enum": [
+            "unset",
+            "ok",
+            "error"
+          ]
+        },
+        "description": {
+          "$ref": "#/$defs/operand"
+        }
+      },
+      "required": [
+        "code"
+      ],
+      "additionalProperties": false
+    },
+    "spanUpdate": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "enum": [
+            "current",
+            "observation"
+          ]
+        },
+        "attributes": {
+          "$ref": "#/$defs/attributes"
+        },
+        "status": {
+          "$ref": "#/$defs/status"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/link"
+          },
+          "minItems": 1
+        },
+        "name": {
+          "$ref": "#/$defs/operand"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "attributes"
+          ]
+        },
+        {
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "required": [
+            "links"
+          ]
+        },
+        {
+          "required": [
+            "name"
+          ]
+        }
+      ]
+    },
+    "span": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "internal",
+            "server",
+            "client",
+            "producer",
+            "consumer"
+          ]
+        },
+        "parent": {
+          "oneOf": [
+            {
+              "enum": [
+                "current",
+                "root"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "context": {
+                  "$ref": "#/$defs/spanContext"
+                }
+              },
+              "required": [
+                "context"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        },
+        "attributes": {
+          "$ref": "#/$defs/attributes"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/link"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "name",
+        "kind",
+        "parent"
+      ],
+      "additionalProperties": false
+    },
+    "severity": {
+      "enum": [
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "fatal"
+      ],
+      "default": "info"
+    },
+    "event": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "$ref": "#/$defs/severity"
+        },
+        "attributes": {
+          "$ref": "#/$defs/attributes"
+        },
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "metric": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": [
+            "counter",
+            "up_down_counter",
+            "histogram",
+            "gauge"
+          ]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unit": {
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/operand"
+        },
+        "attributes": {
+          "$ref": "#/$defs/attributes"
+        },
+        "when": {
+          "$ref": "#/$defs/condition"
+        }
+      },
+      "required": [
+        "type",
+        "name",
+        "unit",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "outputs": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/event"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          },
+          "minItems": 1
+        },
+        "span_update": {
+          "$ref": "#/$defs/spanUpdate"
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "startOutputs": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/event"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/metric"
+          },
+          "minItems": 1
+        },
+        "span_update": {
+          "$ref": "#/$defs/spanUpdate"
+        },
+        "span": {
+          "$ref": "#/$defs/span"
+        }
+      },
+      "required": [],
+      "additionalProperties": false,
+      "minProperties": 1
+    },
+    "rule": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/phasePoint"
+        },
+        "capture": {
+          "$ref": "#/$defs/capture"
+        },
+        "when": {
+          "$ref": "#/$defs/condition"
+        },
+        "emit": {
+          "$ref": "#/$defs/outputs"
+        }
+      },
+      "required": [
+        "at",
+        "emit"
+      ],
+      "additionalProperties": false
+    },
+    "start": {
+      "type": "object",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/point"
+        },
+        "capture": {
+          "$ref": "#/$defs/capture"
+        },
+        "when": {
+          "$ref": "#/$defs/condition"
+        }
+      },
+      "required": [
+        "at"
+      ],
+      "additionalProperties": false
+    },
+    "end": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "oneOf": [
+            {
+              "const": [
+                "return",
+                "unwind"
+              ]
+            },
+            {
+              "const": [
+                "after",
+                "unwind"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "events"
+      ],
+      "additionalProperties": false
+    },
+    "pointDefinition": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "at": {
+          "$ref": "#/$defs/point"
+        },
+        "capture": {
+          "$ref": "#/$defs/capture"
+        },
+        "when": {
+          "$ref": "#/$defs/condition"
+        },
+        "emit": {
+          "$ref": "#/$defs/outputs"
+        }
+      },
+      "required": [
+        "target",
+        "at",
+        "emit"
+      ],
+      "additionalProperties": false
+    },
+    "pairedDefinition": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/target"
+        },
+        "start": {
+          "$ref": "#/$defs/start"
+        },
+        "end": {
+          "$ref": "#/$defs/end"
+        },
+        "emit": {
+          "$ref": "#/$defs/startOutputs"
+        },
+        "on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/rule"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "target",
+        "start",
+        "end"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "emit"
+          ]
+        },
+        {
+          "required": [
+            "on"
+          ]
+        }
+      ]
+    },
+    "definition": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/pointDefinition"
+        },
+        {
+          "$ref": "#/$defs/pairedDefinition"
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "properties": {
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "definition": {
+          "$ref": "#/$defs/definition"
+        },
+        "retire_at": {
+          "type": "string",
+          "pattern": "Z$"
+        }
+      },
+      "required": [
+        "definition"
+      ],
+      "additionalProperties": false
+    },
+    "observation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "$ref": "#/$defs/description"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/candidate"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "id",
+        "description",
+        "versions"
+      ],
+      "additionalProperties": false
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    }
+  },
+  "$id": "https://struct.ai/schemas/sil/0.1.0/sil.schema.json"
+}

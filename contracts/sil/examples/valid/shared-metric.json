@@ -1,0 +1,76 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result_size",
+      "description": "Records how many items count returns.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": "result['total']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.result_size",
+                  "unit": "{item}",
+                  "value": {
+                    "field": "total"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.search.result_size",
+      "description": "Records how many items search returns, into the same instrument as float values.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.search"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": "result['total']",
+                "type": "float"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.result_size",
+                  "unit": "{item}",
+                  "value": {
+                    "field": "total"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

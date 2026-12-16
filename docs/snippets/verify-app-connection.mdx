@@ -1,0 +1,9 @@
+Use the returned connection ID:
+
+```bash
+struct connections show CONNECTION_ID --json
+```
+
+Inspect `health` and any missing access, not only the exit code. Struct has no saved-connection test for this app (`struct connections test` returns `test_not_supported`), so confirm access with the check below. If the approval link expired, start the connection command again and use the new link. Do not reconnect to a different account silently.
+
+Connection health proves checked access; it does not prove an investigation or alert delivery.

@@ -1,0 +1,37 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+The service account needs the BigQuery Data Viewer and Job User roles, plus BigQuery Connection User if you query through BigQuery Connections. The setup command grants all three.
+
+### Read-only queries
+
+Run read-only SQL during investigations and measure the impact of open issues.
+
+| Granted by | Used for |
+| --- | --- |
+| **BigQuery Data Viewer** (`roles/bigquery.dataViewer`) | Reading tables |
+| **BigQuery Job User** (`roles/bigquery.jobUser`) | Running query jobs |
+
+### BigQuery Connections
+
+Only if you query through BigQuery Connections (federated queries to Cloud SQL, Postgres and others).
+
+Granted by: **BigQuery Connection User** (`roles/bigquery.connectionUser`).
+
+- Struct rejects project-level BigQuery write permissions when its connection check can verify them.
+- The setup command grants BigQuery Data Viewer on the whole project. To limit Struct to the datasets you choose, grant Data Viewer on those datasets instead. Job User stays at the project level.
+
+### How to grant
+
+<Accordion title="Grant the roles">
+
+```bash
+gcloud projects add-iam-policy-binding <project-id> --member "serviceAccount:<service-account-email>" --role roles/bigquery.dataViewer &&
+gcloud projects add-iam-policy-binding <project-id> --member "serviceAccount:<service-account-email>" --role roles/bigquery.jobUser &&
+gcloud projects add-iam-policy-binding <project-id> --member "serviceAccount:<service-account-email>" --role roles/bigquery.connectionUser
+```
+
+</Accordion>
+
+Replace the values in angle brackets.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

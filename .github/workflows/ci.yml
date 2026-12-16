@@ -1,0 +1,190 @@
+name: CI
+on:
+  # A required check must run even when a PR changes no documentation.
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+concurrency:
+  # Only new pushes to the same PR share a group. Keep manual retries and other events independent.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sdk: ${{ steps.paths.outputs.sdk }}
+      native: ${{ steps.paths.outputs.native }}
+      stores: ${{ steps.paths.outputs.stores }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: python3 .github/scripts/ci_scope.py >> "$GITHUB_OUTPUT"
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_release*.py'
+
+  licenses:
+    uses: ./.github/workflows/licenses.yml
+
+  stores:
+    needs: scope
+    if: needs.scope.outputs.stores == 'true'
+    uses: ./.github/workflows/integration.yml
+
+  sdk:
+    needs: scope
+    if: needs.scope.outputs.sdk == 'true'
+    uses: ./.github/workflows/sdk-rehearsal.yml
+
+  parity:
+    needs: scope
+    if: needs.scope.outputs.sdk == 'true'
+    uses: ./.github/workflows/sdk-integration.yml
+
+  native:
+    needs: scope
+    if: needs.scope.outputs.native == 'true'
+    uses: ./.github/workflows/native-wheels.yml
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - run: npm ci --prefix docs-tests --ignore-scripts
+      - run: npm test --prefix docs-tests
+      - run: python3 docs-tests/check_download.py
+      - run: python3 docs-tests/check_guides.py
+      - name: Validate the Mintlify site and links
+        working-directory: docs
+        run: |
+          npx --yes mint@4.3.171 validate --telemetry=false --format json
+          npx --yes mint@4.3.171 broken-links --telemetry=false
+      - name: Validate engineering pages and review helpers
+        run: |
+          python3 -I .github/reviewer/mapper.py check --root .
+          python3 -B -m unittest discover -s .github/reviewer
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        run: |
+          test -f rust-toolchain.toml
+          rustup toolchain install --no-self-update
+      - name: Fetch locked dependencies and check Rust with loopback only
+        shell: bash
+        run: |
+          root=$(mktemp -d "$RUNNER_TEMP/rust.XXXXXXXX")
+          trap 'rm -rf "$root"' EXIT
+          test "$(id -u)" -ne 0
+          toolchain=$(rustc --print sysroot)
+          CARGO_HOME="$root/cargo" cargo fetch --locked
+          mkdir -p "$root"/{src,docker}
+          tar --exclude=.git -cf - . | tar -C "$root/src" -xf -
+          printf 'hosts: files\n' > "$root/nsswitch.conf"
+          printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/hosts"
+          : > "$root/resolv.conf"
+
+          docker --config "$root/docker" run --rm --network=none --user "$(id -u):$(id -g)" \
+            --cap-drop=ALL --security-opt=no-new-privileges --read-only \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
+            --mount "type=bind,src=$root/src,dst=/src" \
+            --mount "type=bind,src=$root/cargo,dst=/cargo" \
+            --mount "type=bind,src=$toolchain,dst=/rust,readonly" \
+            --mount "type=bind,src=$root/nsswitch.conf,dst=/etc/nsswitch.conf,readonly" \
+            --mount "type=bind,src=$root/hosts,dst=/etc/hosts,readonly" \
+            --mount "type=bind,src=$root/resolv.conf,dst=/etc/resolv.conf,readonly" \
+            rust:1.99.1-bookworm@sha256:4715c3ad743951a3cea90e8b432f2a17e0ef5f3f3c3abf75108879e783b396f0 \
+            /usr/bin/env -i HOME=/tmp PATH=/rust/bin:/usr/bin:/bin \
+            CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=3 \
+            CARGO_HOME=/cargo CARGO_NET_OFFLINE=true RUSTUP_AUTO_INSTALL=0 bash -euc '
+          cd /src
+          cargo fmt --all --check
+          df -h .
+          cargo build --workspace --all-targets --all-features --locked --offline
+          df -h .
+          cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+          df -h .
+          cargo test --workspace --all-features --locked --offline --no-fail-fast
+          bash .github/scripts/verify-codec.sh
+          '
+
+  cli:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Detect the CLI and reject removal of required build inputs
+        id: source
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -d cli ]] || git cat-file -e "$BASE:cli/package.json" 2>/dev/null; then
+            for path in cli/package.json cli/package-lock.json contracts/cli/{cloud,core}.json; do
+              test -s "$path"
+            done
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        if: steps.source.outputs.enabled == 'true'
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Compile both contracts and the consuming CLI, then install the tarball
+        if: steps.source.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          cd contracts/cli
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+          cd ../../cli
+          npm ci --ignore-scripts
+          npm test
+          npm run test:pack
+
+  # Each selected workflow must succeed. A skip is valid only outside the selected scope.
+  ci:
+    name: CI Status
+    runs-on: ubuntu-latest
+    needs: [docs, rust, licenses, cli, scope, stores, sdk, parity, native]
+    if: always()
+    timeout-minutes: 2
+    steps:
+      - name: Require all jobs to pass
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            . as $jobs |
+            .scope.outputs as $scope |
+            all(["docs", "rust", "licenses", "cli", "scope"][]; $jobs[.].result == "success") and
+            all(["stores", "sdk", "parity", "native"][];
+                $scope[if . == "parity" then "sdk" else . end] as $required |
+                ($required == "true" and $jobs[.].result == "success") or
+                ($required == "false" and $jobs[.].result == "skipped"))
+          ' <<< "$NEEDS"

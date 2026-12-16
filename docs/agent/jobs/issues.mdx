@@ -1,0 +1,60 @@
+---
+title: 'Issues'
+description: 'Track measured production problems through recovery and resolution.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Alerts tell you something fired. Issues tell you what is wrong. **Issues** brings together the production problems Struct has identified and the evidence used to track their impact.
+
+Use the Issues board to see what remains broken, the evidence behind it and related investigations. Ask Struct to explain an issue or re-check it; dismiss or extend an issue when your team needs to.
+
+<SetupPrompt
+  prompt={
+    'Help me use Struct Issues to track production impact and verify recovery. Use https://docs.struct.ai/agent/jobs/issues.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Use Issues to find production problems Struct has already identified and inspect the evidence behind their impact. Read existing findings before starting a duplicate investigation, and distinguish observed recovery from a proposed fix.
+
+## Read the issue and its evidence
+
+Use the [MCP issue tools](/mcp/tools/issues-and-investigations) to search existing issues, inspect impact and follow linked investigations, PRs and deploys. Search before assuming a symptom represents a new issue.
+
+The CLI does not expose Issue lifecycle controls. Use the Struct app for dismissal, expiration changes and re-check requests, or ask the person for the specific action. Do not manufacture an unsupported CLI command.
+
+## What an issue is
+
+An issue is a real, measured impact. Struct opens one when an investigation finds a query-backed signal that something is wrong, whether that came from an Auto Monitor, an existing alert, or an investigation someone asked for. Alerts that share a cause roll up into one issue.
+
+Each issue has:
+
+- A **title and summary** in plain language, updated as Struct learns more.
+- **Impact**, measured by a live query against your telemetry, shown as a chart.
+- **Episodes**, the windows of time the impact was actually happening.
+- **Links** to the alerts, investigations, pull requests, and deploys involved. A PR is marked as having caused the issue or fixed it.
+- **Citations.** Hover any claim to see the query snapshot behind it, or click through to run it yourself.
+
+## How issues close
+
+Struct keeps watching each open issue and re-runs its impact query on an interval. An issue resolves as:
+
+| Resolution      | Meaning                                                                                              |
+| --------------- | ---------------------------------------------------------------------------------------------------- |
+| **Recovered**   | The impact signal has stayed healthy through a hold period. Struct confirms this, not a human guess. |
+| **Expired**     | The issue reached its expiration without further activity.                                           |
+| **Dismissed**   | A person dismissed it. Struct will not reopen a dismissed issue on its own.                          |
+| **Superseded**  | It was merged into another issue with the same cause.                                                |
+| **Invalidated** | Struct determined the original signal was not real impact.                                           |
+
+If the impact comes back after recovery, Struct reopens the issue rather than opening a new one.
+
+</div>

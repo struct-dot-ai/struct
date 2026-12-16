@@ -1,0 +1,82 @@
+# Showing that a change works
+
+Use a local candidate build and synthetic data. You can contribute without a hosted
+account. In the PR or a linked comment, explain how someone else can repeat the check.
+Identify the commit or package digest, relevant environment, commands and inputs.
+Compare the expected result with what you observed. Include a failure case or boundary
+when relevant and say what remains unverified.
+
+An existing CI run can supply this evidence. Link the exact step and point to the assertion
+or output demonstrating the behavior. For a change to docs, tests, comments or formatting
+alone, explain why runtime proof is unnecessary and say what you checked.
+
+For the optional review trial, put the full commit SHA or successful Actions step
+link and the observed result on one line, with the result last. For example,
+replace the placeholder in `<full-head-sha> Shutdown took 4.99 seconds.` with the
+tested commit and report your own measurement. Put earlier measurements and
+planned checks on separate lines. A review submitted on that commit can supply
+the revision through GitHub's review metadata.
+
+For a deadline, use the same subject in the expectation and the result.
+For example, pair `shutdown within five seconds` with `Shutdown took 4.99 seconds.`
+Use seconds or milliseconds and write one unqualified measurement per line.
+The reviewer leaves ambiguous comparisons open for a maintainer.
+
+## Pick the shortest useful example
+
+| Change | What to show |
+| --- | --- |
+| Compiler or query engine | Run valid and invalid inputs through the changed path. Compare output or diagnostics with the expected result. |
+| Observation codec | Encode and decode a known batch. Show a rejected input and whether subsequent records still decode. |
+| Ingest or processing | Send a synthetic batch to a local receiver. Inspect the resulting records and exercise invalid input or receiver failure. |
+| SDK | Install the candidate package in a clean project. Trigger capture and inspect the records at a local receiver. |
+| CLI | Run the packed command against a local endpoint. Show its exit status, output and observable effect. |
+| Server, image or migration | Start disposable services, exercise the request or upgrade and inspect the resulting state. Demonstrate recovery if the operation can fail midway. |
+| Docs site | Check the affected links and build the site. Include before and after screenshots for a visual change. |
+| CI workflow | Link a run that exercised the changed step and show its outcome. |
+
+## When you push another commit
+
+A new push cancels older automatic CI and CLI contract runs on the same PR.
+Check the results for the latest commit. Manual retries run independently, as do
+checks on other PRs, pushes to `main` and merge queue entries.
+
+## Try the codec example
+
+With the repository's [pinned Rust toolchain](../rust-toolchain.toml), run these commands
+from the repository root.
+
+```sh
+cargo fetch --locked
+bash .github/scripts/verify-codec.sh
+```
+
+After the fetch, the [script](scripts/verify-codec.sh) runs two examples offline with
+synthetic inputs. [The batch example](../crates/struct-observation-codec/examples/live_check.rs)
+rebuilds OTLP and tries a batch truncated by one byte. The script compares the rebuilt
+size with the prediction and checks that the truncated batch is refused.
+[The replay example](../crates/struct-observation-codec/examples/format2_replay.rs)
+damages one record. The script checks that record 3 is refused for a value type mismatch
+and record 4 is accepted. On success it prints
+
+```text
+Codec example passed. OTLP size matched, truncated input was refused, and decoding continued after a bad record.
+```
+
+The [Rust CI job](workflows/ci.yml) runs this script in the step **Fetch locked dependencies
+and check Rust with loopback only**. This check covers the codec. For changes to ingestion
+or storage, also demonstrate the result at the receiver or database.
+
+## Share safe evidence
+
+Use invented values. Remove headers, credentials, real traces, account identifiers,
+customer data and private links. Inspect logs and screenshots before posting. Keep
+sensitive reports out of public threads.
+
+If a dependency is unavailable, run the closest local simulation and say exactly what was
+simulated. For Cloud-only compatibility, ask a maintainer to run a separate private check.
+Share only a sanitized result tied to the commit or package digest.
+
+If a reviewer identifies a gap, reply in the thread with the missing scenario, result and
+revision. Explain which earlier evidence still applies. The [review guide](REVIEW.md)
+describes how to request another pass and resolve disagreements.

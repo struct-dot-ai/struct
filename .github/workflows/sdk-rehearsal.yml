@@ -1,0 +1,118 @@
+name: SDK rehearsal
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  # Node 24 can abort a Vitest worker during garbage collection in the transform
+  # suite. Run both suites on 26.14.0 and keep packaging and consumer checks on 24.
+  node-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [vitest.config.ts, vitest.openai-v5.config.ts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sdks/node
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '26.14.0'
+          package-manager-cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: npm ci --ignore-scripts
+      - run: npm run install:compat
+      - run: npm run build
+      - run: ./node_modules/.bin/vitest run --config "${{ matrix.config }}"
+
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: sdks/node
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: npm ci --ignore-scripts
+      - run: npm run install:compat
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Check package identity, checksum and consumer imports
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          archive="$temp/$(npm pack --ignore-scripts --silent --pack-destination "$temp")"
+          version=$(node -p "require('./package.json').version")
+          tag="struct-sdk-typescript-v$version"
+          digest=$(sha256sum "$archive" | cut -d ' ' -f1)
+          verify=../../.github/scripts/verify-node-release.py
+          python3 "$verify" "$archive" "$tag" "$digest"
+          python3 ../../.github/scripts/release_archives.py node "$archive"
+          if python3 "$verify" "$archive" "${tag}0" "$digest" 2>/dev/null; then
+            echo "A mismatched version was accepted"
+            exit 1
+          fi
+          cp "$archive" "$temp/modified.tgz"
+          printf changed >> "$temp/modified.tgz"
+          if python3 "$verify" "$temp/modified.tgz" "$tag" "$digest" 2>/dev/null; then
+            echo "A modified package was accepted"
+            exit 1
+          fi
+          cd "$temp"
+          npm install --ignore-scripts "$archive"
+          node --input-type=module -e 'import { struct } from "@struct-ai/sdk"; if (typeof struct.init !== "function") process.exit(1)'
+          node -e 'if (typeof require("@struct-ai/sdk").struct.init !== "function") process.exit(1)'
+      - run: node scripts/observations-esbuild-smoke/run.mjs
+      - name: Check Sentry and Datadog compatibility with the installed vendor fixtures
+        run: npm run test:vendors
+
+  native-and-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: python3 contracts/sil/check_contracts.py
+      - name: Exercise shared Rust crates
+        working-directory: sdks/native/native
+        run: cargo test --locked -p struct-capture-core -p struct-delivery-core -p struct-observation-core
+      - name: Verify and install the Python SDK with its candidate fallback
+        run: |
+          temp=$(mktemp -d)
+          mkdir "$temp/sdk" "$temp/fallback"
+          uv build --no-sources --out-dir "$temp/sdk" sdks/python
+          uv build --no-sources --wheel --out-dir "$temp/fallback" sdks/native
+          python3 .github/scripts/release_archives.py python "$temp/sdk/"*.whl "$temp/sdk/"*.tar.gz
+          python3 .github/scripts/release_archives.py native "$temp/fallback/"*.whl
+          uvx --from twine==7.0.0 twine check --strict "$temp/sdk/"*.whl "$temp/sdk/"*.tar.gz "$temp/fallback/"*.whl
+          uv venv --python 3.12 "$temp/venv"
+          python="$temp/venv/bin/python"
+          uv pip install --python "$python" "$temp/sdk/"*.whl "$temp/fallback/"*.whl \
+            pytest opentelemetry-instrumentation-requests opentelemetry-instrumentation-urllib3
+          uv pip check --python "$python"
+          "$python" -I - <<'PY'
+          import struct_sdk_native
+          assert struct_sdk_native.capability_report().reason == "native_module_missing"
+          PY
+          "$python" -I -m pytest -q sdks/python/tests/test_observation_init.py sdks/python/tests/test_export_retry.py

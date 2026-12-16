@@ -1,0 +1,70 @@
+---
+title: 'Kubernetes'
+description: 'Read pod logs, events, and metrics directly from a cluster API server.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/kubernetes.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Read pod logs, events, and metrics directly from a cluster API server.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Kubernetes to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/kubernetes.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Kubernetes so Struct Agent can read pod logs, events and metrics from the intended cluster. Verify the API endpoint and the requested read access.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog kubernetes --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `K8S_TOKEN`, `KUBECONFIG_YAML`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Print the setup material first:
+
+```bash
+struct connect kubernetes --print-commands
+```
+
+An authorized operator runs the generated provider commands after checking the account and scope. Printing them does not apply grants. Preserve generated identifiers (such as an AWS External ID or Snowflake key-pair ID), then run the returned connection command with the real values.
+
+Use a ServiceAccount token or kubeconfig with static credentials. For a self-signed cluster, supply its CA certificate through the catalog's file input. On GKE DNS endpoints, the cluster must permit Kubernetes tokens through DNS; otherwise the connection returns `credentials_rejected`. Check reachability as well as RBAC.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Pod logs, Kubernetes events such as restarts and OOM kills, and pod status by namespace. Pod CPU and memory also need [Metrics Server](https://github.com/kubernetes-sigs/metrics-server) in the cluster; without it, the metrics tool returns `available: false` with a reason.
+
+## Permissions
+
+<Permissions />
+
+</div>

@@ -1,0 +1,104 @@
+# Struct CLI
+
+`@struct-ai/cli` 7.0.0 provides one command, `struct`, for Struct Cloud and self-hosted Struct. Run it with Node.js 18 or newer. Use `--json` for scripts. Results go to stdout and progress goes to stderr. Commands that wait for approval or stream rows can print multiple JSON lines. The last line contains the result or error.
+
+## Struct Cloud
+
+Without overrides the target is Struct Cloud at `https://api.struct.ai`. Shared observability operations use `https://obs-api.struct.ai`. Account, Agent and other Cloud operations use the main API.
+
+```sh
+struct profile show
+struct quickstart
+struct docs cli/auth
+struct login
+struct whoami
+struct orgs list
+struct agent jobs build settings show
+struct agent automations list
+```
+
+Use `struct login --device` on a machine without a browser. The CLI keeps separate workspace logins, refreshes OAuth grants under a lock and revokes its own grant on logout. A token piped into `struct login --with-token` remains under its issuer's control. Use `struct agent --help` for jobs, memory, skills, automations and artifacts. Use `struct mcp install --help` to configure an MCP client.
+
+## Self-hosted Struct
+
+Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`.
+
+```sh
+struct login --profile local --mode self-hosted --server http://localhost:8080
+struct --profile local --help
+struct --profile local docs keys
+struct --profile local telemetry services
+struct --profile local monitors list --json
+struct --profile local logout
+```
+
+Self-hosted commands cover telemetry, monitors, notification groups, keys and Observations. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+
+## Save an Observation baseline snapshot
+
+Use `struct observations scopes` to find a service and environment. In Cloud or self-hosted mode,
+run `struct observations status <scope-id> --snapshot` for counts or add `--json` to export
+the enabled baselines at one revision. The JSON contains the exact SIL source. Keep it private.
+
+Follow each Observation's ordered `definitionIds` in `definitions` to get its source and digest.
+Temporary overlays are excluded. The `skipped` list explains stopped, overlay-only and empty
+entries. Check the exit code before using the result. If a page is stale or incomplete, retry
+the whole command. The snapshot supports up to 10,000 Observations and 32 MiB of unique
+definition records. Use `struct observations verify <scope-id>` to check live delivery.
+
+## Moving to CLI 7
+
+For MCP setup, replace bare `struct connect` or `struct connect --agent claude_code` with `struct mcp install --client claude --print`. Replace `struct connect --agent cursor` with `struct mcp install --client cursor --print`. Omit `--print` to apply the configuration. Replace `struct connect --agent other_mcp` with `struct mcp url` and enter the URL in your client. Use `struct connect <provider>` for Cloud integrations.
+
+If you previously saved a single server key in `~/.struct/key.json`, sign in again with a named profile using the self-hosted login command above. CLI 7 leaves that file untouched and never reads it.
+
+Recovery commands include the selected profile or the custom server and mode. For example, if
+`struct --profile work whoami` needs a new login, run `struct --profile work login`.
+If a new Cloud profile uses a separate observability server, the retry command includes
+`STRUCT_OBSERVABILITY_API_URL` until login saves both server addresses.
+
+In the default Cloud profile, `struct logout` and `struct logout --all` also check for earlier
+single-login files (`~/.struct/config.json` and `~/.struct/mcp-config.json`). Only recognized
+Cloud logins for the selected origin are revoked and removed. A failed revocation exits 1 even
+when the local copy was removed. Named profiles, self-hosted mode and `logout --org` leave
+these files alone.
+
+## Choosing a target
+
+Flags override environment settings, which override the saved profile. An override that conflicts with a named profile fails. Use `struct profile add --profile work --mode cloud --server https://struct.example.com` to bind a name before login. Select it with `--profile work` or `STRUCT_PROFILE=work`. Names are immutable and a named login leaves the default unchanged. Put the server mode before `notion configure`, which has its own `--mode` option.
+
+| Flag | Environment | Default |
+| --- | --- | --- |
+| `--profile` | `STRUCT_PROFILE` | `default` |
+| `--mode` | `STRUCT_MODE` | Cloud for the built-in target. Choose explicitly for a new profile or a custom origin. |
+| `--server` | `STRUCT_API_URL` | Built-in API for Cloud. Required for self-hosting. |
+
+Custom Cloud origins serve both APIs by default. To use a separate observability API, set `STRUCT_OBSERVABILITY_API_URL` when creating a named Cloud profile. This server receives the Cloud credential. Self-hosted mode ignores that setting. Requests never switch modes on failure.
+
+Named profiles store their target and owner-only credential files under `~/.struct/servers/<name>/`. The default Cloud profile uses the existing per-origin workspace store under `~/.struct/`. Self-hosted saved keys require a named profile. Do not copy session files between profiles.
+
+`STRUCT_TOKEN` overrides saved credentials in memory. Only the default profile at the built-in Cloud origin accepts an unqualified token. Otherwise supply a matching `STRUCT_TOKEN_MODE` and `STRUCT_TOKEN_ORIGIN`. If a named Cloud profile specifies an observability override, also set `STRUCT_TOKEN_OBSERVABILITY_ORIGIN` to that origin. A mismatch stops the command. For example, with a self-hosted key supplied as `STRUCT_TOKEN` by your secret store, run
+
+```sh
+export STRUCT_MODE=self-hosted STRUCT_API_URL=https://struct.example.com
+export STRUCT_TOKEN_MODE=self-hosted STRUCT_TOKEN_ORIGIN=https://struct.example.com
+struct monitors list --json
+```
+
+## Build and verify
+
+Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. No server checkout, service account or running server is needed.
+
+Offline guides come from the public docs tree (`../docs` when unified, otherwise `../external-docs` and `../docs/self-hosting`). Set `STRUCT_CLI_DOCS` to build against another reviewed public docs root. The public SIL reference supplies the worked examples. Generated files stay out of version control.
+
+```sh
+npm ci --ignore-scripts
+npm test
+npm run test:pack
+```
+
+Tests run against local fixtures and temporary home directories. The pack check builds the tarball, installs it offline in a temporary directory using the lockfile and tarballs cached by `npm ci` and runs the installed `struct` against loopback servers.
+
+## License
+
+[MIT](LICENSE) © 2026 VillageAI Inc.

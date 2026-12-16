@@ -1,0 +1,36 @@
+[package]
+name = "struct-observation-core"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "The runtime-neutral Observation pieces every capture core links: plan lowering, selection, event layout and compact encoding, the event ring, configuration parsing and budgets"
+
+[features]
+# Private switches the CPython adapter tests drive. Never enabled for a published build;
+# `struct-sdk-native`'s `adapter-test-surface` turns it on.
+adapter-test-surface = []
+# The fixtures and helpers this crate's own tests use, for the tests of a crate that links it.
+test-support = []
+
+[dependencies]
+sil-core = { path = "../../../../crates/sil-core" }
+struct-capture-core = { path = "../capture-core" }
+struct-observation-codec = { path = "../../../../crates/struct-observation-codec" }
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11.1"
+getrandom = "=0.4.3"
+
+# The CPython build inflates configuration packages with zlib, as it always has. A WebAssembly
+# build has no C library, so it uses zlib-rs, the Rust port of zlib, which reads gzip the same way.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+libc = "0.2"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+[dev-dependencies]
+opentelemetry-proto = { version = "=0.32.0", default-features = false, features = ["gen-tonic-messages", "logs"] }
+prost = "0.14"

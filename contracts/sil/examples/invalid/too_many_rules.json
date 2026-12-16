@@ -1,0 +1,363 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.rules",
+      "description": "Has 33 rules, one more than the limit.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_0"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_1"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_2"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_3"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_4"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_5"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_6"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_7"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_8"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_9"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_10"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_11"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_12"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_13"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_14"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_15"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_16"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_17"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_18"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_19"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_20"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_21"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_22"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_23"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_24"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_25"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_26"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_27"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_28"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_29"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_30"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_31"
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_32"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+name: Store integration
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stores:
+    name: PostgreSQL, PgBouncer and ClickHouse
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      OPENSSL_NO_VENDOR: '1'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: python3 .github/scripts/test_store_tests.py
+      - run: rustup toolchain install --no-self-update
+      - name: Run ignored tests against disposable stores
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group) scripts/store-tests.sh --quick ;;
+            *) scripts/store-tests.sh ;;
+          esac

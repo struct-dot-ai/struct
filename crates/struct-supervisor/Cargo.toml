@@ -1,0 +1,10 @@
+[package]
+name = "struct-supervisor"
+version = "0.1.0"
+description = "Starts, watches and stops the processes of the Struct image."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"

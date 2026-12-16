@@ -1,0 +1,232 @@
+{
+  "description": "Observation health under the two built-in definitions, which every receiver knows without a lookup: a condition of one Observation and its representative ID, a condition of the process (no Observation ID) with an overflow count, a recovery and a stop. Rebuilt, each record carries the batch's stream ID and no binding attributes; a condition is WARN unless its reason is recovered, stopped or expired.",
+  "definitions": [],
+  "builtin_definitions": [
+    {
+      "name": "condition",
+      "canonical": "{\"definition_id\":\"struct.builtin.health.condition\",\"event_name\":\"struct.observations.health\",\"fields\":[{\"name\":\"struct.observations.observation_id\",\"type\":\"string\"},{\"name\":\"struct.observations.condition_key\",\"type\":\"string\"},{\"name\":\"struct.observations.reason\",\"type\":\"string\"},{\"name\":\"struct.observations.code\",\"type\":\"string\"},{\"name\":\"struct.observations.process_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.overflow_count\",\"type\":\"int\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.health\",\"severity\":\"WARN\",\"static\":[],\"version\":1}",
+      "encoding_id": "7cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63"
+    },
+    {
+      "name": "representative_id",
+      "canonical": "{\"definition_id\":\"struct.builtin.health.representative_id\",\"event_name\":\"struct.observations.health.representative_id\",\"fields\":[{\"name\":\"struct.observations.condition_key\",\"type\":\"string\"},{\"name\":\"struct.observations.process_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.observation_id\",\"type\":\"string\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.health\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+      "encoding_id": "d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c8188"
+    }
+  ],
+  "batch_hex": "534f4332070707070707070707070707070707072a090909090909090909090909090909090000b49376e2fa18030c736572766963652e6e616d65030861636d652d6170690b70726f636573732e70696400a4421470726f636573732e636f6d6d616e645f617267730403030867756e69636f726e022d7701342768747470733a2f2f6f70656e74656c656d657472792e696f2f736368656d61732f312e33372e300e7374727563742e63617074757265000000000000027cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63000603030303000000000000d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c81880003030003000000000005004c00000000000c6f62735f636865636b6f7574001162696e643a6f62735f636865636b6f7574000c696e636f6d70617469626c650013706172616d657465725f6e6f745f666f756e6400180000002701020000001162696e643a6f62735f636865636b6f75740018000c6f62735f636865636b6f7574003c000400000000000d636f6e66696775726174696f6e0017636f6e66696775726174696f6e5f666f7262696464656e0008687474705f343033001a0004003600060000000c6f62735f636865636b6f7574001162696e643a6f62735f636865636b6f757400097265636f76657265640000001c0000003000080000000a6f62735f7265706f7274000f62696e643a6f62735f7265706f7274000773746f707065640000001e0000",
+  "header": {
+    "stream_id": "07070707070707070707070707070707",
+    "sequence": 42,
+    "seed": "09090909090909090909090909090909",
+    "base_time_ns": 1800000000000000000,
+    "tick_age_ns": null,
+    "swap_age_ns": null,
+    "resource": [
+      {
+        "name": "service.name",
+        "value": {
+          "string": "acme-api"
+        }
+      },
+      {
+        "name": "process.pid",
+        "value": {
+          "int": 4242
+        }
+      },
+      {
+        "name": "process.command_args",
+        "value": {
+          "array_of": "string",
+          "values": [
+            {
+              "string": "gunicorn"
+            },
+            {
+              "string": "-w"
+            },
+            {
+              "string": "4"
+            }
+          ]
+        }
+      }
+    ],
+    "resource_schema_url": "https://opentelemetry.io/schemas/1.37.0",
+    "scope": {
+      "name": "struct.capture",
+      "version": "",
+      "schema_url": "",
+      "attributes": []
+    },
+    "refusal_reasons": [],
+    "refusal_counters": []
+  },
+  "entries": [
+    {
+      "encoding_id": "7cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63",
+      "kind": "event",
+      "signature": [
+        "string",
+        "string",
+        "string",
+        "string",
+        "int",
+        "int"
+      ],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    },
+    {
+      "encoding_id": "d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c8188",
+      "kind": "event",
+      "signature": [
+        "string",
+        "int",
+        "string"
+      ],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    }
+  ],
+  "traces": [],
+  "records": [
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1800000000000000000,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "obs_checkout"
+        },
+        {
+          "string": "bind:obs_checkout"
+        },
+        {
+          "string": "incompatible"
+        },
+        {
+          "string": "parameter_not_found"
+        },
+        {
+          "int": 12
+        },
+        {
+          "int": 0
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 1,
+      "time_unix_nano": 1800000000000000001,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "bind:obs_checkout"
+        },
+        {
+          "int": 12
+        },
+        {
+          "string": "obs_checkout"
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1800000000000000002,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": ""
+        },
+        {
+          "string": "configuration"
+        },
+        {
+          "string": "configuration_forbidden"
+        },
+        {
+          "string": "http_403"
+        },
+        {
+          "int": 13
+        },
+        {
+          "int": 2
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1800000000000000003,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "obs_checkout"
+        },
+        {
+          "string": "bind:obs_checkout"
+        },
+        {
+          "string": "recovered"
+        },
+        {
+          "string": ""
+        },
+        {
+          "int": 14
+        },
+        {
+          "int": 0
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1800000000000000004,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "obs_report"
+        },
+        {
+          "string": "bind:obs_report"
+        },
+        {
+          "string": "stopped"
+        },
+        {
+          "string": ""
+        },
+        {
+          "int": 15
+        },
+        {
+          "int": 0
+        }
+      ]
+    }
+  ],
+  "otlp_logs_requests_hex": [
+    "0aaf120a630a1a0a0c736572766963652e6e616d65120a0a0861636d652d6170690a120a0b70726f636573732e70696412031892210a310a1470726f636573732e636f6d6d616e645f6172677312192a170a0a0a0867756e69636f726e0a040a022d770a030a0134129e110a100a0e7374727563742e6361707475726512d803090000b49376e2fa18100d1a045741524e32340a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120e0a0c6f62735f636865636b6f757432380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f7574322c0a1a7374727563742e6f62736572766174696f6e732e726561736f6e120e0a0c696e636f6d70617469626c6532310a187374727563742e6f62736572766174696f6e732e636f646512150a13706172616d657465725f6e6f745f666f756e64322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180c32280a227374727563742e6f62736572766174696f6e732e6f766572666c6f775f636f756e741202180032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203131613633623336653833633433333761363465343064383065626632313636590000b49376e2fa18621a7374727563742e6f62736572766174696f6e732e6865616c746812df02090100b49376e2fa1810091a04494e464f32380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f7574322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180c32340a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120e0a0c6f62735f636865636b6f757432430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203630363837663934313032623464353439343736666530333066356464653962590100b49376e2fa18622c7374727563742e6f62736572766174696f6e732e6865616c74682e726570726573656e7461746976655f696412c803090200b49376e2fa18100d1a045741524e32280a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f696412020a0032340a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b6579120f0a0d636f6e66696775726174696f6e32370a1a7374727563742e6f62736572766174696f6e732e726561736f6e12190a17636f6e66696775726174696f6e5f666f7262696464656e32260a187374727563742e6f62736572766174696f6e732e636f6465120a0a08687474705f343033322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180d32280a227374727563742e6f62736572766174696f6e732e6f766572666c6f775f636f756e741202180232430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203035366438653338393335323439343238386135613634633462366565663336590200b49376e2fa18621a7374727563742e6f62736572766174696f6e732e6865616c746812c203090300b49376e2fa1810091a04494e464f32340a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120e0a0c6f62735f636865636b6f757432380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f757432290a1a7374727563742e6f62736572766174696f6e732e726561736f6e120b0a097265636f7665726564321e0a187374727563742e6f62736572766174696f6e732e636f646512020a00322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180e32280a227374727563742e6f62736572766174696f6e732e6f766572666c6f775f636f756e741202180032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203766396463326137313331323435643762366361393832303538316437656137590300b49376e2fa18621a7374727563742e6f62736572766174696f6e732e6865616c746812bc03090400b49376e2fa1810091a04494e464f32320a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120c0a0a6f62735f7265706f727432360a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912110a0f62696e643a6f62735f7265706f727432270a1a7374727563742e6f62736572766174696f6e732e726561736f6e12090a0773746f70706564321e0a187374727563742e6f62736572766174696f6e732e636f646512020a00322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180f32280a227374727563742e6f62736572766174696f6e732e6f766572666c6f775f636f756e741202180032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203961613435303063663963333437393138646330616236643737636538613265590400b49376e2fa18621a7374727563742e6f62736572766174696f6e732e6865616c74681a2768747470733a2f2f6f70656e74656c656d657472792e696f2f736368656d61732f312e33372e30"
+  ]
+}

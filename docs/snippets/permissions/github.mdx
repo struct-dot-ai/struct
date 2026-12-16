@@ -1,0 +1,35 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Install the Struct GitHub App on the repositories Struct should read and approve its requested permissions.
+
+### Code and pull requests
+
+Read code, open fix branches and pull requests, and review pull requests.
+
+| Permission | Used for |
+| --- | --- |
+| `contents: write` | Reading code and pushing fix branches |
+| `pull_requests: write` | Opening fix pull requests and posting reviews |
+| `issues: write` | Assigning pull requests (GitHub assignees use the Issues API) |
+| `metadata: read` | Listing repositories |
+| `checks: read` | Reading CI results on Struct's pull requests |
+| `actions: read` | Reading workflow runs and deployment environments |
+
+### Deployments
+
+Know when a change reached production, so Auto Monitors can verify the deploy.
+
+| Permission | Used for |
+| --- | --- |
+| `deployments: read` | Also needs the Deployment statuses webhook event. Existing installations are asked to approve it once. |
+
+### Repository webhooks
+
+Add a deployment webhook to a repository. Only needed if you set up deploy detection that way.
+
+Permissions: `repository_hooks: write`.
+
+- Struct does not push to protected branches or merge.
+- Struct receives these webhook events: pull requests, pull request reviews and review comments, issue comments, installations and deployment statuses.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

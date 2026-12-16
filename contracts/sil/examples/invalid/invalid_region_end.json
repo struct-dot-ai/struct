@@ -1,0 +1,115 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "github.body_read",
+      "description": "Shows whether webhook requests stall while reading the body.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "routes.webhook_routes",
+              "symbol": "github_webhook"
+            },
+            "start": {
+              "at": {
+                "event": "before",
+                "operation": {
+                  "kind": "await_assignment",
+                  "call": "request.body",
+                  "assign_to": "body"
+                }
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "github.body_read",
+                "kind": "internal",
+                "parent": "current"
+              },
+              "event": {
+                "name": "github.body_read.started"
+              }
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "after"
+                },
+                "capture": {
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "event": {
+                    "name": "github.body_read.completed",
+                    "attributes": {
+                      "github.body_read.duration_s": {
+                        "field": "elapsed"
+                      }
+                    }
+                  },
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "github.body_read.duration",
+                      "value": {
+                        "field": "elapsed"
+                      },
+                      "unit": "s"
+                    }
+                  ]
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "capture": {
+                  "error_type": {
+                    "read": "exception.type",
+                    "type": "string"
+                  },
+                  "cancelled": {
+                    "read": "exception.is_cancellation",
+                    "type": "bool"
+                  }
+                },
+                "emit": {
+                  "event": {
+                    "name": "github.body_read.interrupted",
+                    "attributes": {
+                      "error.type": {
+                        "field": "error_type"
+                      },
+                      "github.body_read.cancelled": {
+                        "field": "cancelled"
+                      }
+                    }
+                  },
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "error.type": {
+                        "field": "error_type"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

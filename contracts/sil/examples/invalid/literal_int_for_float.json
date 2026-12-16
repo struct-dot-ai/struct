@@ -1,0 +1,394 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.fallback_zero",
+      "description": "Falls back to an explicit zero when the count is missing.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": {
+                    "literal": 0
+                  }
+                },
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.count.total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.nested_fallback",
+      "description": "Tries count, then total, then an explicit zero.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": {
+                    "if": {
+                      "present": {
+                        "path": "result['total']"
+                      }
+                    },
+                    "then": "result['total']",
+                    "else": {
+                      "literal": 0
+                    }
+                  }
+                },
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.total": {
+                    "field": "total"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.conditional_read",
+      "description": "Reads total only when the query says it completed.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "eq": [
+                      {
+                        "field": "complete"
+                      },
+                      true
+                    ]
+                  },
+                  "then": "result['total']",
+                  "else": {
+                    "literal": 0
+                  }
+                },
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.conditional",
+                "attributes": {
+                  "query.total": {
+                    "field": "total"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.literal_bool",
+      "description": "Records a fixed true flag.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "sampled": {
+                "read": {
+                  "literal": true
+                },
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.flagged",
+                "attributes": {
+                  "query.sampled": {
+                    "field": "sampled"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.literal_string",
+      "description": "Records a fixed source label.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "source": {
+                "read": {
+                  "literal": "synthetic"
+                },
+                "type": "string"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.labelled",
+                "attributes": {
+                  "query.source": {
+                    "field": "source"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.predicate_only",
+      "description": "Reads the count only when the caller passed a fallback argument.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "args['fallback']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": {
+                    "literal": 0
+                  }
+                },
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.predicated",
+                "attributes": {
+                  "query.total": {
+                    "field": "total"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.literal_float",
+      "description": "Records a fixed float weight.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "weight": {
+                "read": {
+                  "literal": 1
+                },
+                "type": "float"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.count.weight",
+                  "value": {
+                    "field": "weight"
+                  },
+                  "unit": "1"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.int_one",
+      "description": "Records the integer one, to pin integer identity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {},
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.count.one",
+                  "value": 1,
+                  "unit": "1"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.float_one",
+      "description": "Records the float one, which has a different identity from the integer.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {},
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "query.count.one",
+                  "value": 1.0,
+                  "unit": "1"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.count.signed_zero",
+      "description": "Compares against negative zero, which has its own identity.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "weight": {
+                "read": "result['weight']",
+                "type": "float"
+              }
+            },
+            "when": {
+              "lt": [
+                {
+                  "field": "weight"
+                },
+                -0.0
+              ]
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.negative"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

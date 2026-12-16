@@ -1,0 +1,63 @@
+---
+title: 'Skills'
+description: 'Browse, read, write and edit the Markdown instructions your agents follow.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import McpInputsAndVerification from '/snippets/mcp-inputs-and-verification.mdx';
+
+Browse, read, write and edit the Markdown instructions your agents follow.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect your coding agent to Struct MCP and ask it for the task you need. Its available tools depend on the workspace and the permissions you approve.
+
+<SetupPrompt
+  prompt={
+    'Use Struct MCP to help with skills. Start by inspecting existing state and show the evidence for the result. Use https://docs.struct.ai/mcp/tools/skills.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Tools
+
+| Tool           | OAuth scope | Purpose                                                   |
+| -------------- | ----------- | --------------------------------------------------------- |
+| `list_skills`  | read        | Browse or search skills, filtered by scope.               |
+| `read_skill`   | read        | Read a skill's Markdown, scope and version.               |
+| `create_skill` | write       | Create a native skill, global unless you give it a scope. |
+| `update_skill` | write       | Change a native skill with a version check.               |
+
+`create_skill` and `update_skill` return the skill's `ref`, `title`, `nativeVersion`, `scope` and `url`, not its body. Use `read_skill` to see the saved Markdown.
+
+## Use this family
+
+A skill is Markdown instructions that Struct's agents find by search and follow. These tools act as the person who approved the connection. Machine and agent credentials cannot use them.
+
+Search before creating. Pass `query` to `list_skills` to search native skills and external sources such as Notion; leave it out to browse. `scope` is `all` (default), `global`, `channel:CHANNEL_ID` (skills scoped to that Slack channel) or `available:CHANNEL_ID` (what that channel's teammate can use: global skills and its own). A `partial: true` result or source notice means results or source coverage may be incomplete; inspect source states and continuation fields.
+
+`read_skill` returns a chunk at a time. When `nextOffset` is set, read again with that `offset` and the same `revision` before relying on the whole skill.
+
+`create_skill` takes `skill` with `title`, `markdownBody`, and optional `description` and `scope`. Calling it twice makes two skills, so after a lost response, search before retrying.
+
+`update_skill` takes `skill_ref` and `changes`. Send the skill's `nativeVersion` as `changes.version`; a stale version saves nothing and returns `skill_version_conflict`. An omitted field stays as it is, and an unknown field is refused so a misspelling never saves silently. `markdownBody` replaces the whole body. A null `description` clears it, and a null `scope` makes the skill global. Notion skills are refused with `external_skill_read_only` and the page URL: ask the person to edit them there.
+
+Any member can change a global skill. A scoped skill, or any change of scope, also needs Configure permission and agent customization on the workspace, and is otherwise refused with `configure_required` or `agent_customization_disabled`. A scope is:
+
+```json
+{ "agentType": "slack_channel_teammate", "scopeType": "slack_channel", "scopeId": "C0123456789" }
+```
+
+To delete a skill, use the Skills page or `struct agent skills delete` (upcoming CLI, `struct skills delete` on 6.1.0); see [Skills](/agent/skills).
+
+## Inputs and verification
+
+<McpInputsAndVerification />
+
+</div>

@@ -1,0 +1,32 @@
+{
+  "version": "0.1.0",
+  "runtime": "rust",
+  "observations": [
+    {
+      "id": "acme.retry.enter",
+      "description": "Read the retry count when scheduling the next attempt.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "cargo_target": "lib:acme_jobs",
+              "module": "acme_jobs::retry",
+              "symbol": "next_attempt_in"
+            },
+            "at": { "event": "enter" },
+            "capture": {
+              "retry_count": { "read": "args['attempts']", "type": "int" }
+            },
+            "emit": {
+              "event": {
+                "name": "acme.retry.scheduled",
+                "requires": ["retry_count"],
+                "attributes": { "retry.count": { "field": "retry_count" } }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+name: Struct Review
+on:
+  # Never check out the PR head, merge ref or any contributor-provided action here.
+  pull_request_target:
+    branches: [main]
+    types: [opened, ready_for_review, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  feedback:
+    if: >-
+      github.repository == 'struct-dot-ai/struct' && vars.STRUCT_REVIEW_MODE == 'feedback' &&
+      github.run_attempt == 1 &&
+      ((github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        github.event.pull_request.draft == false && github.event.pull_request.state == 'open' &&
+        github.event.sender.type == 'User' && github.event.pull_request.user.type == 'User' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/review ') && github.event.sender.type == 'User' &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+    # Coalesce duplicate requests only. An older event must never cancel a newer head.
+    # Stale heads are discarded on collection and immediately before delivery.
+    concurrency:
+      group: struct-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id }}
+      cancel-in-progress: false
+    environment: struct-review
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    env:
+      STRUCT_REVIEW_MODE: ${{ vars.STRUCT_REVIEW_MODE }}
+      APP_SLUG: ${{ vars.STRUCT_REVIEW_APP_SLUG }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - id: collect
+        name: Check eligibility and collect static evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/reviewer/run.py collect
+      - name: Analyze data without repository credentials or tools
+        if: steps.collect.outputs.eligible == 'true'
+        env:
+          AZURE_RESOURCE: ${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}
+          AZURE_DEPLOYMENT: ${{ vars.STRUCT_REVIEW_AZURE_DEPLOYMENT }}
+          AZURE_OPENAI_KEY: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
+        run: python3 -B .github/reviewer/run.py analyze
+      - id: app
+        if: steps.collect.outputs.eligible == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.STRUCT_REVIEW_CLIENT_ID }}
+          private-key: ${{ secrets.STRUCT_REVIEW_PRIVATE_KEY }}
+          repositories: struct
+          permission-pull-requests: write
+      - name: Recheck the revision and post feedback only
+        if: steps.collect.outputs.eligible == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_TOKEN: ${{ steps.app.outputs.token }}
+          ISSUED_APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: python3 -B .github/reviewer/run.py deliver

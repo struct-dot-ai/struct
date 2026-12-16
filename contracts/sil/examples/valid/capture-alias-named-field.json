@@ -1,0 +1,42 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result",
+      "description": "Records a capture alias that happens to be named field.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "field": {
+                "read": "result['total']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.total": {
+                    "field": "field"
+                  }
+                },
+                "requires": [
+                  "field"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

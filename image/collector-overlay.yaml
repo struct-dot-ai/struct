@@ -1,0 +1,36 @@
+# The image's changes to the collector's configuration, which is the telemetry crate's
+# (struct/crates/struct-telemetry/collector/config.yaml): the collector reads that file first and
+# this one over it. Only what one container needs differs:
+#
+# - OTLP in and the health check on 127.0.0.1 only. Telemetry comes in through the Struct binary,
+#   which checks keys, and the supervisor reads the health check.
+# - An absolute memory limit. The collector shares the container's memory with PostgreSQL,
+#   ClickHouse and the Struct binary, so a share of the memory it can see would be all of it.
+#   STRUCT_COLLECTOR_MEMORY_LIMIT_MIB sets it: the hard limit is 75% of it and the spike allowance
+#   15%, so new data is refused above 60%; GOMEMLIMIT is 80% of it.
+# - No metrics endpoint of the collector's own: nothing in the image reads one, and it would be
+#   one more port in the container.
+#
+# The image's supervisor sets every ${env:...} here and in the telemetry crate's file.
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: ${env:OTLP_ENDPOINT}
+
+processors:
+  memory_limiter:
+    limit_percentage: 0
+    spike_limit_percentage: 0
+    limit_mib: ${env:MEMORY_LIMIT_MIB}
+    spike_limit_mib: ${env:MEMORY_SPIKE_LIMIT_MIB}
+
+extensions:
+  health_check:
+    endpoint: ${env:HEALTH_ENDPOINT}
+
+service:
+  telemetry:
+    metrics:
+      level: none

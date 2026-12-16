@@ -1,0 +1,26 @@
+---
+title: 'Observability'
+description: 'Dynamic observability: query traces, logs and metrics, add live Observations without redeploys, and keep watching production with monitors.'
+---
+
+Struct provides dynamic observability — queryable application traces, logs and metrics, live Observations added without redeploys, and scheduled monitors in one workspace. Use it to follow a request across services, connect an error to its logs, inspect live function behavior, understand an AI call, or watch a production signal over time.
+
+## Collect the signals you need
+
+[Instrument with Struct](/observability/instrumentation) using Struct's open-source Python or TypeScript/Node.js SDKs, or any existing OpenTelemetry exporter or collector. Keep useful service names and emit the signals your application needs; an AI span alone does not establish coverage of HTTP requests, application logs or metrics.
+
+## Add live Observations without redeploying
+
+[Observations](/observability/observations/overview) let you capture targeted spans, events and metrics from running Python and Node.js services using [SIL](/observability/observations/sil-reference), verify that live rows arrive (with `struct observations verify` in CLI 6.1.0 or newer), and stop noisy captures anytime.
+
+## Ask questions of real data
+
+[Query and explore telemetry](/observability/query) through the CLI, MCP or the Struct app. Bound each query to a time window and service, follow interesting records to their details, and preserve timestamps when sharing evidence.
+
+## Keep watching
+
+[Monitors](/observability/monitors/overview) evaluate telemetry on a schedule. Preview a condition before saving it, inspect its results and configure where alerts go. These threshold checks do not require an AI investigation for every evaluation.
+
+## Choose how to do the work
+
+Use the [CLI](/reference/cli) or [MCP server](/mcp/overview) directly from Claude Code, Cursor, Codex, or any compatible coding agent to instrument services, publish Observations, query telemetry, and manage monitors. Configure [Struct Agent](/agent/overview) only when the team also wants an optional ongoing teammate for production jobs. If telemetry already lives elsewhere, [connect that system](/agent/observability-platforms) too.

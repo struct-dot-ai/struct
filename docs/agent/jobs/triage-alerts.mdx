@@ -1,0 +1,87 @@
+---
+title: 'Triage alerts'
+description: 'Have Struct Agent assess incoming alerts and bring useful findings to the team.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Struct Agent can assess incoming alerts against production evidence, distinguish expected behavior from a problem, and explain what needs attention.
+
+Start with one high-signal source. Choose the channels, teams or projects Struct should watch and the audience that should hear the results. The sensitivity controls help each channel receive the right level of detail.
+
+<SetupPrompt
+  prompt={
+    'Configure Struct Agent to triage the alert sources I choose, with appropriate filters and notification routing. Use https://docs.struct.ai/agent/jobs/triage-alerts.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Configure which incoming alerts Struct Agent should assess and which connected sources it can use to verify them. Your setup determines where it looks for problems; a connected source alone does not enable triage.
+
+**CLI compatibility.** Run `struct --help` first. If it lists `agent`, use `struct agent jobs triage` as shown below. This path is new in the upcoming CLI. On CLI 6.1.0, replace `struct agent jobs triage` with `struct triage` and keep the remaining arguments and flags.
+
+## Inspect and configure Slack sources
+
+Connect [Slack](/integrations/slack) and the [observability source](/agent/observability-platforms) needed to verify alerts.
+
+```bash
+struct agent jobs triage get slack --json
+struct agent jobs triage slack add '#production-alerts'
+struct agent jobs triage slack set '#production-alerts' --investigate on --include 'production,critical' --exclude 'staging,test,resolved'
+struct agent jobs triage get slack --json
+```
+
+Replace the channel and filters with the person's selection. Adding a channel enables investigation unless `--no-investigate` is supplied. Public channels are joined automatically; private channels need an invitation. In teammate channels the investigation setting is shown as Ambient in the app.
+
+## Tracker sources
+
+Connect [Linear](/integrations/linear), [Jira](/integrations/jira) or [Asana](/integrations/asana) for the team's workspace. Select the relevant teams or projects and automatic investigation settings in Struct's source settings; these selections are not currently exposed by `struct agent jobs triage`. Ask the person for that specific step if you cannot perform it with an authorized interface.
+
+Treat these as teammate surfaces: keep the current request and follow-up conversation in context. Do not assume installing an integration enables automatic work on every new item.
+
+## Filters and routing
+
+Include/exclude keyword matching is case-insensitive, supports substrings and `*`, and excludes win over includes. Use empty filters only deliberately. Read back the configuration.
+
+### Notification routing
+
+Struct posts alerts only to channels you turn on. For each channel, write a plain-language description of what belongs there, for example "customer-facing payment failures" or "background job health". Struct routes each alert to the channel whose description fits best.
+
+Manage channels on the **Triage** page, where you can also create a new Slack channel for Struct alerts.
+
+### Sensitivity
+
+Each channel has one sensitivity level. It sets what posts on a problem's first occurrence.
+
+| Level                  | Never posts    | Struct decides  | Always posts      |
+| ---------------------- | -------------- | --------------- | ----------------- |
+| **Everything**         | Nothing        | Ungraded alerts | Every grade       |
+| **Chatty**             | Nothing        | Low             | Medium and above  |
+| **Balanced** (default) | Low            | Ungraded alerts | Medium and above  |
+| **Quiet**              | Low            | Medium          | High and Critical |
+| **Critical only**      | Low and Medium | High            | Critical          |
+
+Critical always posts, at every level. Repeats of a known problem follow a stricter rule than first occurrences: they re-post only when the problem is materially different, has gotten worse, or a recorded fix did not hold.
+
+### Preview sensitivity
+
+The sensitivity tuner replays the last 30 days of alerts routed to a channel at any level, so you can see how the channel would have looked before you change it. Open it from the channel's settings on the **Triage** page.
+
+### Duplicates
+
+Turn on **Suppress replies to duplicates** to have Struct skip replying when a new alert is a repeat of one it already answered in the same channel.
+
+These sensitivity, replay and duplicate-reply controls use the app; do not invent CLI flags for them.
+
+## Verify the job
+
+Use an approved test alert in the configured source and inspect the resulting response and evidence. Confirm that excluded messages remain excluded and that the destination is correct. A successful source connection alone does not prove triage is running.
+
+</div>

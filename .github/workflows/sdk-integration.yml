@@ -1,0 +1,280 @@
+name: SDK integration
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: TypeScript and Python span parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - run: python3 .github/scripts/test_sdk_parity.py
+      - run: npm ci --prefix sdks/node --ignore-scripts
+      - name: Compare LangChain and Vercel AI spans
+        working-directory: sdks/node
+        env:
+          UV_PYTHON: '3.12'
+          UV_LOCKED: 'true'
+        run: npm run test:parity -- --strict
+
+  python:
+    name: Python SDK (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    defaults:
+      run:
+        working-directory: sdks/python
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - run: uv run --locked pytest -q -m 'not integration'
+      - name: Test the pure Python fallback without a compiled extension
+        if: matrix.python == '3.12'
+        working-directory: sdks/native
+        run: uv run --locked pytest -q tests
+      - name: Check source distribution for inherited ignore files
+        if: matrix.python == '3.12'
+        run: |
+          uv build --sdist --no-sources --out-dir "$RUNNER_TEMP/python-sdk"
+          python3 - <<'PY'
+          import os
+          import tarfile
+          from pathlib import Path
+
+          [archive] = (Path(os.environ["RUNNER_TEMP"]) / "python-sdk").glob("*.tar.gz")
+          with tarfile.open(archive) as package:
+              for member in package:
+                  local = Path(Path(member.name).name)
+                  if local.name not in {".gitignore", ".hgignore"}:
+                      continue
+                  if (not member.isfile() or not local.is_file()
+                          or package.extractfile(member).read() != local.read_bytes()):
+                      raise SystemExit(f"Unexpected ignore file in source distribution {member.name}")
+          PY
+      - name: Test LiteLLM and LlamaIndex with OpenAI below 3
+        env:
+          STRUCT_SDK_OPENAI2_SUITES: '1'
+        run: uv run --locked --no-default-groups --group openai2 pytest -q tests/test_litellm.py tests/test_llamaindex.py
+      - name: Test ddtrace request isolation and OpenTelemetry forwarding
+        env:
+          STRUCT_DDTRACE_REQUIRED: '1'
+        run: |
+          for version in 3.19.9 4.15.0 4.17.2; do
+            uv run --locked --with "ddtrace==$version" pytest -q tests/test_ddtrace_own_requests.py tests/test_ddtrace_otel_copy.py
+          done
+
+  compiled-python:
+    name: Compiled Python SDK (CPython ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
+    defaults:
+      run:
+        shell: bash
+        working-directory: sdks/native
+    env:
+      UV_PYTHON_DOWNLOADS: never
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: interpreter
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Use the selected interpreter for uv and PyO3
+        env:
+          INTERPRETER: ${{ steps.interpreter.outputs.python-path }}
+        run: |
+          echo "UV_PYTHON=$INTERPRETER" >> "$GITHUB_ENV"
+          echo "PYO3_PYTHON=$INTERPRETER" >> "$GITHUB_ENV"
+          "$INTERPRETER" -VV
+          rustup toolchain install --no-self-update
+          # GITHUB_ENV only applies to later steps. Override the project pin here too.
+          uv sync --locked --python "$INTERPRETER"
+          actual=$(.venv/bin/python -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+          test "$actual" = "${{ matrix.python }}"
+      - name: Check SDK metadata, locks, Python lint and types
+        if: matrix.python == '3.12'
+        run: |
+          python ../../.github/scripts/test_python_sdk_metadata.py
+          # The audited symbol table is intentionally a multiline string split into names.
+          .venv/bin/ruff check --extend-per-file-ignores 'tests/test_adapter_audit.py:SIM905' native/python/ tests/
+          TY_MAX_PARALLELISM=2 .venv/bin/ty check --extra-search-path native/python native/python/
+      - name: Check the CPython adapter and its Rust tests
+        working-directory: sdks/native/native
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --exclude struct-sdk-native-ruby --all-targets -- -D warnings
+          cargo test --locked -p struct-sdk-native
+      - name: Build and require the adapter test surface and compiled SIL binding
+        env:
+          STRUCT_SDK_NATIVE_REQUIRE_ADAPTER: '1'
+          STRUCT_SDK_NATIVE_REQUIRE_COMPILED: '1'
+        run: |
+          uv run --locked --with maturin==1.16.0 maturin develop --manifest-path native/Cargo.toml --release --locked --features adapter-test-surface
+          .venv/bin/python -m pytest -q -rs tests
+      # Both builds place the extension next to the Python sources. Use an editable
+      # pair in a separate venv so policy dependency changes cannot affect SDK tests.
+      - name: Install the local SDK pair and check the adapter loaded by the SDK
+        run: |
+          uv venv "$RUNNER_TEMP/sdk"
+          sdk="$RUNNER_TEMP/sdk/bin/python"
+          uv pip install --python "$sdk" -e . -e ../python pytest opentelemetry-instrumentation-requests opentelemetry-instrumentation-urllib3
+          uv pip check --python "$sdk"
+          "$sdk" - <<'PY'
+          from pathlib import Path
+          from struct_sdk_native import _native, capability_report
+          report = capability_report()
+          assert report.available and report.package_version == report.native_version, report
+          assert Path(_native.__file__).resolve().parent == Path("native/python/struct_sdk_native").resolve()
+          assert hasattr(_native, "_adapter_read") and hasattr(_native, "_installer_counts")
+          PY
+      - name: Exercise compact events, spans, metrics, tick batching and delivery
+        if: matrix.python == '3.12'
+        working-directory: sdks/python
+        env:
+          STRUCT_OBSERVATIONS_REQUIRE_NATIVE: '1'
+          STRUCT_SDK_NATIVE_REQUIRE_ADAPTER: '1'
+        run: |
+          "$RUNNER_TEMP/sdk/bin/python" -m pytest -q -rs \
+            tests/test_observation_compact_events.py tests/test_observation_events_native.py \
+            tests/test_observation_spans_native.py tests/test_observation_native_metrics.py \
+            tests/test_observation_init_native.py::test_a_faulted_native_event_is_refused_and_counted_never_sent_another_way \
+            tests/test_observation_init_native.py::test_every_fork_moves_the_generation_even_with_no_owner_alive \
+            tests/test_observation_tick_native.py::test_layouts_are_prepared_in_batches_the_registry_could_take \
+            tests/test_observation_rust_delivery.py tests/test_native_otlp_export.py tests/test_export_retry.py
+      - name: Check native policy, trace context and OTLP encoding with real libraries
+        env:
+          STRUCT_SDK_NATIVE_REQUIRE_OTEL: '1'
+          STRUCT_SDK_NATIVE_REQUIRE_ADAPTER: '1'
+        run: |
+          uv pip install --python .venv opentelemetry-api==1.45.1 opentelemetry-sdk==1.45.1 opentelemetry-exporter-otlp-proto-common==1.45.1 temporalio==1.34.0
+          .venv/bin/python -m pytest -q tests/test_policy_native.py tests/test_context_native.py -k 'not bridge'
+          .venv/bin/python -m pytest -q tests/test_otlp_encode.py
+          uv pip install --python .venv temporalio==1.11.0
+          .venv/bin/python -m pytest -q tests/test_policy_native.py -k 'not bridge'
+          versions=(3.19.9 4.14.2 4.15.7 4.17.0)
+          if [[ "${{ matrix.python }}" == 3.12 ]]; then
+            versions=(2.11.8 2.17.5 "${versions[@]}")
+          fi
+          for version in "${versions[@]}"; do
+            uv pip install --python .venv "ddtrace==$version" opentelemetry-api==1.45.1
+            STRUCT_DDTRACE_REQUIRED=1 .venv/bin/python -m pytest -q tests/test_policy_native.py -k bridge
+          done
+      - name: Rebuild without the adapter test surface and check the shipping stub
+        run: |
+          uv run --locked --with maturin==1.16.0 maturin develop --manifest-path native/Cargo.toml --release --locked
+          "$RUNNER_TEMP/sdk/bin/python" -c 'from struct_sdk_native import _native; assert not hasattr(_native, "_adapter_read")'
+          .venv/bin/python -m mypy.stubtest struct_sdk_native._native
+      - name: Exercise the public SDK with the shipping extension
+        working-directory: sdks/python
+        env:
+          STRUCT_OBSERVATIONS_REQUIRE_NATIVE: '1'
+        run: |
+          suites=(
+            tests/test_observation_init.py tests/test_observation_init_native.py
+            tests/test_observation_outputs_native.py tests/test_observation_suspension_native.py
+            tests/test_observation_compact_events.py
+          )
+          if [[ "${{ matrix.python }}" == 3.12 ]]; then
+            sudo apt-get install -y --no-install-recommends libjemalloc2
+            export STRUCT_FORK_GATE_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
+            test -r "$STRUCT_FORK_GATE_PRELOAD"
+            suites+=(
+              tests/test_observation_events_native.py tests/test_observation_spans_native.py
+              tests/test_observation_native_metrics.py tests/test_observation_tick_native.py
+              tests/test_observation_fork_gate_native.py tests/test_observation_rearm_native.py
+              tests/test_observation_config.py tests/test_observation_config_native.py
+              tests/test_observation_health.py tests/test_observation_uwsgi_native.py
+            )
+          fi
+          "$RUNNER_TEMP/sdk/bin/python" -m pytest -q -rs "${suites[@]}"
+      - name: Exercise FastAPI streaming disconnects and ddtrace trace sources
+        if: matrix.python == '3.12'
+        working-directory: sdks/python
+        env:
+          STRUCT_OBSERVATIONS_REQUIRE_NATIVE: '1'
+          STRUCT_DDTRACE_REQUIRED: '1'
+        run: |
+          # FastAPI passes positional logger options that OpenTelemetry 1.46 rejects.
+          uv venv "$RUNNER_TEMP/streaming"
+          sdk="$RUNNER_TEMP/streaming/bin/python"
+          uv pip install --python "$sdk" -e . -e ../native pytest \
+            "fastapi>=0.115.0" httpx ddtrace==4.17.0 "opentelemetry-api<1.46"
+          uv pip check --python "$sdk"
+          "$sdk" -c 'import fastapi, httpx, ddtrace'
+          "$sdk" -m pytest -q tests/test_observation_suspension_native.py -k 'streaming or ddtrace_run'
+          for version in 2.21.12 3.19.9 4.17.0; do
+            uv pip install --python "$sdk" "ddtrace==$version"
+            "$sdk" -m pytest -q tests/test_observation_ddtrace_source.py
+          done
+
+  observations:
+    name: Node 22 Observations
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: sdks/node
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: npm ci --ignore-scripts
+      - run: npm run install:compat
+      - run: npm run build
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22.23.5'
+          package-manager-cache: false
+      - run: ./node_modules/.bin/vitest run test/observations
+      - run: node scripts/observations-packed-smoke/run.mjs
+      - run: node scripts/observations-post-build-smoke/run.mjs
+      - run: node scripts/observations-vite-smoke/run.mjs
+      - name: Test the Node capture core on the host and in WebAssembly
+        working-directory: sdks/native/native
+        run: |
+          cargo test --locked -p struct-observation-wasm
+          cargo clippy --locked -p struct-observation-wasm --target wasm32-unknown-unknown -- -D warnings
+          bash observation-wasm/node/run-node-harness.sh

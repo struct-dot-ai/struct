@@ -1,0 +1,119 @@
+---
+title: 'Read results and configure delivery'
+description: 'Separate monitor configuration, evaluation and notification evidence.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+Monitor history tells you when a condition fired; delivery sends that result to the destination your team chose.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Choose who should receive alerts: a Slack channel, email or webhook on the monitor itself, or a notification group your team shares across monitors (**Monitors → Notifications**). Your agent checks evaluation and delivery separately, and reports any missing access or consent.
+
+<SetupPrompt
+  prompt={
+    'Check this monitor and configure its alert delivery to the destination I choose. Use https://docs.struct.ai/observability/monitors/results-and-delivery.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Inspect the monitor first
+
+```bash
+struct monitors get MONITOR_ID --json
+struct monitors chart MONITOR_ID --window 6h --bucket 5m --json
+struct monitors firings MONITOR_ID --json
+```
+
+Read `queryError` even when the command exits successfully. Firings are condition crossings, not a log of every successful evaluation. Use pagination when reviewing older firings.
+
+## Configure delivery
+
+The workspace must be claimed. [Connect Slack](/integrations/slack) and confirm the destination with the person. Read the existing monitor before changing its delivery list: supplying `deliveryConfigs` replaces that list, so retain any destinations that should stay.
+
+For a monitor that should deliver only to the selected Slack channel, save `delivery.json`:
+
+```json
+{
+  "deliveryConfigs": [
+    {
+      "type": "slack",
+      "config": { "channel": "#production-alerts" }
+    }
+  ]
+}
+```
+
+Replace the example channel with its approved name, link or ID. Struct saves a name or link as the channel's ID; if Slack can't find it, the update is refused with `channel_not_found` and the monitor is unchanged. Invite Struct to a private channel first, then apply and read back:
+
+```bash
+struct monitors update MONITOR_ID --file delivery.json --json
+struct monitors get MONITOR_ID --json
+```
+
+Email delivery uses `type: "email"` and `config: { "to": ["oncall@example.com"] }`, with at most 20 combined `to` and `cc` recipients. Webhook delivery uses `type: "webhook"` and an HTTPS `config.url`; optional `hmacSecret` and `headers` configure authentication. Inspect the [MCP monitor schema](/mcp/tools/monitors) for the current input contract. Do not copy masked webhook credentials into a new destination or put real credentials in a checked-in JSON file. Use protected temporary input when required.
+
+## Send to a notification group
+
+A notification group is a named set of Slack channels and webhooks that several monitors share. Firings and repeats go to the groups' destinations as well as the monitor's own `deliveryConfigs`; a destination listed twice gets one message. All-clears go only to destinations that received that firing and are still configured. People manage groups in the web app on the **Monitors** page's **Notifications** tab.
+
+> `struct notification-groups` needs CLI **3.1.0 or newer**. If `struct notification-groups --help` fails, use the [MCP notification group tools](/mcp/tools/monitors#notification-groups), or ask the person to use Monitors → Notifications.
+
+Reuse a group that already covers the right destinations before creating one:
+
+```bash
+struct notification-groups list --query on-call --json
+struct notification-groups create --name "On-call" --channel '#on-call' --repeat 1h --json
+```
+
+Slack destinations accept a channel ID (`C0123ABCDE`), `#name` (`#on-call`) or Slack link; Struct resolves and stores the canonical channel ID (invite Struct to private channels first, or pass their channel ID/link). `--repeat` sets how often a still-firing alert is sent again: at least `1m` (at least `15m` for iMessage), at most 3 reminders. Notification groups also support:
+
+- **Webhooks** (`--file` JSON with an `https` URL resolving to a public address, optional `hmacSecret` and `headers`).
+- **PagerDuty** (`--pagerduty-service <service-id>` after `struct connect pagerduty`, discovering services with `struct notification-groups pagerduty-services --json`, or a manual 32-character Events API v2 `routingKey` with `region` `"us"`/`"eu"` via `--file` JSON). Struct triggers an incident on firing and auto-resolves it on all-clear using `dedup_key = struct:firing:<firing_id>`.
+- **iMessage** (`--imessage <email>` / `--imessage-chat <chat-id>`, optional `--investigate`): requires iMessage enabled on the workspace, an active pairing (**Settings → Account → iMessage**) for person recipients, and an existing group chat containing Struct and the editor for chat recipients. Discover eligible recipients and chat IDs first with `struct notification-groups imessage-recipients --json`.
+- **SMS** (`--sms <E.164>`): each person verifies their own number first. Start with `struct phone-numbers add <E.164>`, then complete it with `struct phone-numbers verify <E.164> --code <code>`. You can also do this in **Settings → Account → Phone numbers**, from an MCP client with `add_my_phone_number`, or by asking Struct in a direct message. A workspace admin can add a member's number with `struct phone-numbers add <E.164> --for <email>`, under **Monitors → Notifications → Members' phone numbers**, or with `add_member_phone_number`. Struct texts nothing until that member verifies it from the link the admin sends them; the link works only for them, for 7 days.
+
+Attach groups to a monitor with `notificationGroupIds`. It replaces the monitor's list of groups, so read the monitor first and keep any that should stay. Save `groups.json`:
+
+```json
+{ "notificationGroupIds": ["GROUP_ID"] }
+```
+
+```bash
+struct monitors update MONITOR_ID --file groups.json --json
+struct monitors get MONITOR_ID --json
+```
+
+A group reaches at most 20 Slack channels, webhooks, iMessage recipients and SMS numbers. A monitor together with all its groups reaches at most 20 distinct receivers; each Slack channel, webhook URL, iMessage recipient, SMS number and email `to`/`cc` set counts once. A monitor that sends to Struct triage (`"type": "managed_monitors"`) can't also use groups. A group that a monitor still uses can't be deleted; remove it from those monitors first. Creating, changing, testing and deleting groups needs the configure permission.
+
+## Prove the path
+
+In **Monitors → Notifications**, open a group: **Used by** lists the monitors that send to it. The CLI equivalent is `struct notification-groups usage GROUP_ID`. Choose **Send test** in the group's panel or use the command below.
+
+Test every configured destination in a notification group without forcing a real monitor to fire:
+
+```bash
+struct notification-groups test GROUP_ID --json
+```
+
+`test` requests a clearly marked `[Test]` notification for every configured Slack channel, webhook, iMessage recipient and SMS number in the group (claimed workspaces only) and returns per-destination `{type, target, ok, error, errorCode}` outcomes. Confirm `ok: true` for every destination, then confirm the actual test notification arrived at each destination before calling alert routing complete. For iMessage, success means the alert was handed to the teammate; for SMS, it means the provider accepted the message. A saved destination or successful monitor preview alone does not establish delivery.
+
+Choose **No outbound delivery** in the alert editor to keep recording firings for polling. You can enable delivery later by choosing a group or adding a complete destination.
+
+## Silence or resolve
+
+```bash
+struct monitors silence MONITOR_ID --for 2h --reason "Planned maintenance"
+struct monitors unsilence MONITOR_ID
+struct monitors resolve MONITOR_ID FIRING_ID --reason "Verified recovery"
+```
+
+Only silence or resolve when requested. After an uncertain write response, read the monitor or firing before retrying. Closing a firing does not repair the application.
+
+</div>

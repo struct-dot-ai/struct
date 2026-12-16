@@ -1,0 +1,74 @@
+---
+title: 'Azure Monitor'
+description: 'Azure logs and metrics.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/azure.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Azure logs and metrics.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Azure Monitor to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/azure-monitor.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Azure so Struct Agent can query the requested logs and metrics. Inspect the catalog and verify the intended tenant, subscription and granted access.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog azure --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `AZURE_CLIENT_SECRET`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Print the setup material first:
+
+```bash
+struct connect azure --print-commands
+```
+
+An authorized operator runs the generated provider commands after checking the account and scope. Printing them does not apply grants. Preserve generated identifiers (such as an AWS External ID or Snowflake key-pair ID), then run the returned connection command with the real values.
+
+After connection, use Struct's **Azure sources** panel to select subscriptions, Log Analytics workspaces and Azure Monitor workspaces. The CLI does not yet expose all discovered-source selection controls. Source selection controls discovery and direct targets; Azure role assignments enforce data access boundaries. Private endpoints also require a network path.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+- Log Analytics tables through KQL: application logs, diagnostic logs, and resource logs from App Service, Functions, AKS, and other services.
+- Metrics and existing alert rules through Monitoring Reader, in every selected subscription.
+- Managed Prometheus series through PromQL, such as AKS container metrics or Temporal task queue backlog, from each selected Azure Monitor workspace.
+
+Auto Monitors can create Prometheus rule groups for signals that live in Managed Prometheus. Each group is created in the Struct resource group, evaluated by Azure against the selected workspace, and notifies Struct through the same action group as other alert rules.
+
+## Permissions
+
+<Permissions />
+
+</div>

@@ -1,0 +1,72 @@
+---
+title: 'Snowflake'
+description: 'Read-only SQL across your databases, plus query history and telemetry.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/snowflake.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Read-only SQL across your databases, plus query history and telemetry.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Snowflake to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/snowflake.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Snowflake so Struct Agent can run read-only queries and inspect the permitted query history and telemetry. Verify the intended account, role and data scope.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog snowflake --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Print the setup material first:
+
+```bash
+struct connect snowflake --print-commands --account myorg-myaccount --user STRUCT_READER --warehouse COMPUTE_WH
+```
+
+An authorized operator runs the generated provider commands after checking the account and scope. Printing them does not apply grants. Preserve generated identifiers (such as an AWS External ID or Snowflake key-pair ID), then run the returned connection command with the real values.
+
+Each connection needs its own service user. The generated setup SQL includes only the public key; Struct keeps the private key. Run all setup statements with an authorized Snowflake admin, then use the printed `sfk_…` key-pair ID within 24 hours. If a grant is missing, apply it and retry with the same key pair.
+
+For rotation, `struct connections rotate CONNECTION_ID --print-commands` creates a new public key for the unused key slot. Apply that SQL, then run `struct connections rotate CONNECTION_ID --key-pair KEY_PAIR_ID`. Verify the old fingerprint before removing its key slot. Preserve the user's other key.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+- **Event tables.** Logs, traces, and metrics from stored procedures, UDFs, Snowpark, tasks, and dynamic tables.
+- **Query history.** Failed loads, pipeline errors, and slow queries from the last 7 days.
+- **Read-only SQL** against the tables you grant.
+
+## Permissions
+
+<Permissions />
+
+</div>

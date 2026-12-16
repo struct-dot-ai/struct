@@ -1,0 +1,106 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.duration_s",
+      "description": "Records query time in seconds.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "query.count.duration",
+                      "unit": "s",
+                      "value": {
+                        "field": "elapsed"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "query.search.duration_ns",
+      "description": "Records search time in nanoseconds, under the same metric name.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.search"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "elapsed": {
+                    "read": "duration_ns",
+                    "type": "int"
+                  }
+                },
+                "emit": {
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "query.count.duration",
+                      "unit": "ns",
+                      "value": {
+                        "field": "elapsed"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

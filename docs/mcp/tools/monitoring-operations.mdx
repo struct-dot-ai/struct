@@ -1,0 +1,52 @@
+---
+title: 'Monitoring operations and alert context'
+description: 'Inspect and change managed provider monitoring with current context.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import McpInputsAndVerification from '/snippets/mcp-inputs-and-verification.mdx';
+
+Inspect and change managed provider monitoring with current context.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect your coding agent to Struct MCP and ask it for the task you need. Its available tools depend on the workspace and the permissions you approve.
+
+<SetupPrompt
+  prompt={
+    'Use Struct MCP to help with monitoring operations and alert context. Start by inspecting existing state and show the evidence for the result. Use https://docs.struct.ai/mcp/tools/monitoring-operations.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Tools
+
+| Tool                                    | OAuth scope | Purpose                                                       |
+| --------------------------------------- | ----------- | ------------------------------------------------------------- |
+| `get_managed_monitor_alert_context`     | read        | Read an alert’s monitor, episode and available actions.       |
+| `read_managed_monitor_operator_notes`   | read        | Read guidance saved for one managed monitor.                  |
+| `search_managed_monitor_operator_notes` | read        | Find relevant saved guidance across monitors.                 |
+| `record_managed_monitor_feedback`       | write       | Record feedback about an alert assessment.                    |
+| `record_managed_monitor_operator_note`  | write       | Save standing guidance about a monitor.                       |
+| `revoke_managed_monitor_operator_note`  | write       | Retire guidance that no longer applies.                       |
+| `get_monitoring_context`                | write       | Inspect current monitors, instructions and edit revisions.    |
+| `apply_monitoring_actions`              | write       | Apply requested managed-monitor changes; inspect each result. |
+| `retire_managed_monitor`                | write       | Retire obsolete or duplicate managed coverage with evidence.  |
+| `get_monitoring_action`                 | write       | Read a change or recent change history.                       |
+| `undo_monitoring_action`                | write       | Undo a change without overwriting intervening edits.          |
+
+## Use this family
+
+Read current context and revisions before changing managed monitors. `get_monitoring_context` and action history require write scope. Creation through `apply_monitoring_actions` creates managed coverage, not a native threshold monitor. Check every result in a batch; partial success is not complete success. Revise existing coverage for retuning and retire it only when obsolete or duplicate. Read back provider state before retrying an uncertain write.
+
+## Inputs and verification
+
+<McpInputsAndVerification />
+
+</div>

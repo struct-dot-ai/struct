@@ -1,0 +1,34 @@
+---
+title: "Notion"
+description: "Notion connection permissions for Struct's private preview."
+---
+
+import NotionPermissions from "/snippets/permissions/notion.mdx";
+
+Notion support is in private preview. Struct connects through Notion's hosted MCP
+service, using the permissions of the person who authorizes the connection.
+
+Notion's OAuth grant can read and write, but Struct exposes only supported read
+tools for Notion. Struct's page and tool settings restrict how it uses that grant;
+they do not change its permissions inside Notion.
+
+Open **Connections → Notion → Manage** after connecting. Use the searchable page
+picker to explore and select the pages Struct may access, including their descendants.
+**Read** and **Write** are independent controls; **Write** has no effect for Notion
+because no write tools are available. Custom read choices remain unchanged when
+you click **Write**. Choose individual tools for **Custom**.
+Tools required to enforce the connection's scope cannot be disabled. Unsupported
+tools are omitted. Save applies page access and tools together; Cancel discards changes.
+
+Search and page reads happen on demand. Results include source links and mark
+incomplete content; long pages provide offsets so agents can read the remainder.
+
+On **Skills**, choose **Add external source**, select Notion, then choose a parent
+page within the connection's allowed scope. All child pages are skill candidates.
+You can add multiple sources; an already configured parent cannot be selected again.
+External skills are read-only in Struct and must be edited in Notion.
+
+Disconnecting removes the stored credential from Struct. To revoke the grant
+at Notion as well, remove Struct from your Notion connection settings.
+
+<NotionPermissions />

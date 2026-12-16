@@ -1,0 +1,30 @@
+# Builds the platform wheels (cp312-cp312-*). Only release builds, server image
+# and CI builds, and people working on the Rust code use this file. Building
+# needs ../../../crates/sil-core, ../../../crates/struct-observation-codec and ../../../contracts/sil/schema. The metadata below must match
+# ../pyproject.toml, because installers treat every wheel of a version as
+# carrying the same metadata.
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "struct-sdk-native"
+dynamic = ["version"]
+description = "Native capture runtime for the Struct observability SDK"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+# The Alpine notices apply only when wheel repair bundles libgcc_s.
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "wheel-notices/*"]
+authors = [{ name = "Struct", email = "support@struct.ai" }]
+dependencies = ["bytecode==0.19.2; python_version >= '3.12' and python_version < '3.15'"]
+
+[project.urls]
+Homepage = "https://struct.ai"
+Documentation = "https://docs.struct.ai/observability/instrumentation/python"
+Issues = "https://struct.ai/help"
+
+[tool.maturin]
+python-source = "python"
+module-name = "struct_sdk_native._native"
+features = ["pyo3/extension-module"]

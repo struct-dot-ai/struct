@@ -1,0 +1,56 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.duration",
+      "description": "Measures query duration without creating a span.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "query.count.duration",
+                      "value": {
+                        "field": "elapsed"
+                      },
+                      "unit": "s"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

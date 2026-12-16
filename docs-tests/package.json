@@ -1,0 +1,7 @@
+{
+  "name": "struct-docs-tests",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test *.test.mjs" },
+  "devDependencies": { "happy-dom": "21.0.4" }
+}

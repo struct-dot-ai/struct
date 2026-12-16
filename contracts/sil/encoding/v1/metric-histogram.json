@@ -1,0 +1,120 @@
+{
+  "artifact": {
+    "artifact_format": "sil-definition/1",
+    "content_digest": "sha256:322938593a0720b74cec1d52fa988a267e19251827ee453ac189990e25c000ed",
+    "definition": {
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "amount": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "amount"
+              ]
+            ]
+          },
+          "type": "float"
+        },
+        "count": {
+          "read": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "count"
+              ]
+            ]
+          },
+          "type": "int"
+        },
+        "retried": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "retried"
+              ]
+            ]
+          },
+          "type": "bool"
+        },
+        "route": {
+          "read": {
+            "root": "args",
+            "steps": [
+              [
+                "key",
+                "route"
+              ]
+            ]
+          },
+          "type": "string"
+        }
+      },
+      "emit": {
+        "metrics": [
+          {
+            "attributes": {
+              "refund.route": {
+                "field": "route"
+              }
+            },
+            "name": "refunds.amount",
+            "type": "histogram",
+            "unit": "EUR",
+            "value": {
+              "field": "amount"
+            }
+          }
+        ]
+      },
+      "target": {
+        "module": "acme.billing",
+        "symbol": "Refunds.settle"
+      }
+    },
+    "definition_id": "def_bdf7d1758ff6b2fea720563bcf3e7eee",
+    "language_version": "0.1.0",
+    "normalization_version": "sil-normalized/1",
+    "outputs": [
+      {
+        "action_path": "/emit/metrics/0",
+        "output_id": "out_01d15e370876c7ae41aa62fe562349ca"
+      }
+    ],
+    "requirements": {
+      "points": [
+        "return"
+      ],
+      "read_roots": [
+        "args",
+        "result"
+      ],
+      "runtime": "python"
+    }
+  },
+  "output_id": "out_01d15e370876c7ae41aa62fe562349ca",
+  "encoding": {
+    "fields": [
+      {
+        "name": "refund.route",
+        "type": "string"
+      }
+    ],
+    "instrument": "histogram",
+    "kind": "metric",
+    "monotonic": false,
+    "name": "refunds.amount",
+    "static": [],
+    "temporality": "delta",
+    "unit": "EUR",
+    "version": 1
+  },
+  "canonical": "{\"fields\":[{\"name\":\"refund.route\",\"type\":\"string\"}],\"instrument\":\"histogram\",\"kind\":\"metric\",\"monotonic\":false,\"name\":\"refunds.amount\",\"static\":[],\"temporality\":\"delta\",\"unit\":\"EUR\",\"version\":1}",
+  "encoding_id": "6106feab4d1af55c29cedc3395b687b3c3927a772c4cdea6420d18923ec26bc2"
+}

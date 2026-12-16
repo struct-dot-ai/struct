@@ -1,0 +1,76 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "limit": {
+                "read": "args['limit']",
+                "type": "int"
+              },
+              "total": {
+                "read": {
+                  "if": {
+                    "present": {
+                      "path": "result['count']"
+                    }
+                  },
+                  "then": "result['count']",
+                  "else": "result['total']"
+                },
+                "type": "int"
+              },
+              "complete": {
+                "read": "result['complete']",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.count.result",
+                "attributes": {
+                  "query.limit": {
+                    "field": "limit"
+                  },
+                  "query.total": {
+                    "field": "total"
+                  },
+                  "query.complete": {
+                    "field": "complete"
+                  }
+                }
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.observed_returns",
+                  "value": 1,
+                  "unit": "{return}"
+                },
+                {
+                  "type": "histogram",
+                  "name": "query.count.result_total",
+                  "value": {
+                    "field": "total"
+                  },
+                  "unit": "{item}"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

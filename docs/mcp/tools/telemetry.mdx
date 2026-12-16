@@ -1,0 +1,48 @@
+---
+title: 'Telemetry'
+description: 'Query bounded application data and inspect the exact records behind a result.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import McpInputsAndVerification from '/snippets/mcp-inputs-and-verification.mdx';
+
+Query bounded application data and inspect the exact records behind a result.
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect your coding agent to Struct MCP and ask it for the task you need. Its available tools depend on the workspace and the permissions you approve.
+
+<SetupPrompt
+  prompt={
+    'Use Struct MCP to help with telemetry. Start by inspecting existing state and show the evidence for the result. Use https://docs.struct.ai/mcp/tools/telemetry.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+## Tools
+
+| Tool                     | OAuth scope | Purpose                                                 |
+| ------------------------ | ----------- | ------------------------------------------------------- |
+| `describe_telemetry`     | read        | List the services, fields and metrics a query can name. |
+| `condition_guide`        | read        | Read the query language's guide, or one worked example. |
+| `query_telemetry` | read        | Run a query document over Struct telemetry.             |
+
+## Use this family
+
+Write a [query document](/observability/query-language) with a bounded range and the correct service. To read one span or log in full, run a `raw` query with `"select": ["*"]` filtered to it. Follow [Query and explore telemetry](/observability/query); a query error or empty window is not proof of health.
+
+`query_telemetry` and `describe_telemetry` count against the workspace's [query limits](/observability/query#limits), 300 calls a minute, shared with the CLI and the API, and 4 running at once, shared with the CLI (a fifth waits up to 10 seconds for one of them to finish). Past them, a call returns an error that says how long to wait; wait that long before calling again, and make fewer calls at once. A `telemetry_query_busy: …` error means Struct's telemetry reads were busy for a moment; try again in 5 seconds.
+
+## Inputs and verification
+
+Pass a Struct QL `document` to `query_telemetry`. The tool schema includes the available fields and a runnable example. Use `describe_telemetry` for the field and metric names in your workspace.
+
+<McpInputsAndVerification />
+
+</div>

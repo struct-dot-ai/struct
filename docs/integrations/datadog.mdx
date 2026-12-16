@@ -1,0 +1,72 @@
+---
+title: 'Datadog'
+description: 'Datadog logs, monitors, metrics, dashboards, and APM traces.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/datadog.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Datadog logs, monitors, metrics, dashboards, and APM traces.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Datadog to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/datadog.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Datadog so Struct Agent can query logs, metrics, traces and monitoring context. Check the permissions needed for the requested job; monitor changes require the corresponding write access.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog datadog --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `DATADOG_API_KEY`, `DATADOG_APP_KEY`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect datadog --site us1
+```
+
+Choose the correct site, for example `--site us5`. A 403 for metrics while logs work can indicate missing `timeseries_query`. Check the permission report rather than granting a broad role blindly.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Metrics, monitors and their history, APM traces by trace ID, logs, dashboards, and events such as deploys and config changes.
+
+## What Struct writes
+
+With Auto Monitors on, Struct creates and maintains its own monitors, plus one webhook that sends their alerts back to Struct.
+
+## Permissions
+
+<Permissions />
+
+</div>

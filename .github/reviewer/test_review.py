@@ -1,0 +1,564 @@
+"""Exercise real review control flow without external services or installation credentials."""
+
+import copy
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import context
+import run
+import transport
+from findings import Revision, prepare, right_hunks
+
+BASE, HEAD = "a" * 40, "b" * 40
+BOT = "example[bot]"
+REPO = {"id": 42, "full_name": context.REPOSITORY, "default_branch": "main"}
+AUTHOR = {"login": "alex", "type": "User", "id": 4}
+OWNER = {"login": "owner", "type": "User", "id": 5}
+FILE = {
+    "filename": "src/task.py",
+    "status": "modified",
+    "additions": 1,
+    "deletions": 1,
+    "patch": "@@ -5,2 +5,2 @@\n before\n-old\n+new",
+}
+PR = {
+    "number": 3,
+    "base": {"repo": REPO, "sha": BASE, "ref": "main"},
+    "head": {"repo": REPO, "sha": HEAD},
+    "state": "open",
+    "draft": False,
+    "user": AUTHOR,
+    "title": "Restore a guarantee",
+    "body": "Synthetic example",
+    "changed_files": 1,
+}
+
+
+class Service:
+    base = BASE
+    event_id = "100"
+
+    def __init__(self):
+        self.main = BASE
+        self.bases = {}
+        self.pr = copy.deepcopy(PR)
+        self.rows = {
+            "pulls/3/reviews": [],
+            "issues/3/comments": [],
+            "pulls/3/comments": [],
+            "pulls/3/files": [dict(FILE)],
+        }
+        self.roles = {"alex": "write", "owner": "maintain"}
+
+    def get(self, path):
+        if path == "pulls/3":
+            return self.pr
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": self.main}}
+        if path.startswith("compare/"):
+            return {"merge_base_commit": {"sha": self.bases[path]}}
+        login = path.split("/")[1]
+        return {
+            "role_name": self.roles[login],
+            "user": OWNER if login == "owner" else AUTHOR,
+        }
+
+    def pages(self, path):
+        return self.rows[path]
+
+    def threads(self, number):
+        return []
+
+    def checks(self, head):
+        return []
+
+
+def command(user=OWNER, head=HEAD):
+    return {
+        "repository": REPO,
+        "action": "created",
+        "sender": user,
+        "issue": {"number": 3, "pull_request": {}},
+        "comment": {"id": 80, "user": user, "body": f"/review {head}"},
+    }
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.api = Service()
+        self.event = {
+            "repository": REPO,
+            "action": "opened",
+            "pull_request": PR,
+            "sender": AUTHOR,
+        }
+
+    def collect(self, event=None):
+        return context.review_context(self.api, event or self.event, BOT)
+
+    def test_cached_base_with_same_diff_uses_current_policy_through_delivery(self):
+        old = "d" * 40
+        self.api.pr["base"]["sha"] = old
+        for base in (BASE, old):
+            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = old
+        revision, packet = self.collect(command())
+        self.assertEqual((revision.base, packet["base_sha"]), (BASE, BASE))
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        receipt = {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
+        self.assertEqual(run.deliver(self.api, command(), BOT, bundle, lambda *_: receipt), 9)
+        self.assertEqual(self.api.pr["base"]["sha"], old)
+
+    def test_cached_base_with_changed_or_unknown_diff_requires_update(self):
+        old = "d" * 40
+        self.api.pr["base"]["sha"] = old
+        self.api.bases[f"compare/{old}...{HEAD}?per_page=1"] = old
+        path = f"compare/{BASE}...{HEAD}?per_page=1"
+        self.api.bases[path] = "e" * 40
+        with self.assertRaisesRegex(context.Skip, "diff changed"):
+            self.collect()
+        self.api.bases[path] = "?"
+        with self.assertRaises(ValueError):
+            self.collect()
+
+    def test_live_main_moves_while_pr_base_stays_cached(self):
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.api.main = "e" * 40
+        with self.assertRaisesRegex(context.Skip, "Main changed"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+
+    def test_main_advances_at_final_delivery_check(self):
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        get = self.api.get
+        reads = 0
+
+        def advance(path):
+            nonlocal reads
+            if path == "git/ref/heads/main":
+                reads += 1
+                if reads == 3:
+                    self.api.main = "e" * 40
+            return get(path)
+
+        self.api.get = advance
+        with self.assertRaisesRegex(context.Skip, "Main changed"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+
+    def test_inactive_pr_skips_before_comparison(self):
+        self.api.pr["base"]["sha"] = "c" * 40
+        for draft, state in [(True, "open"), (False, "closed")]:
+            self.api.pr.update(draft=draft, state=state)
+            with self.assertRaisesRegex(context.Skip, "ready PR"):
+                self.collect()
+
+    def test_compare_races_stop_feedback(self):
+        old = "d" * 40
+        self.api.pr["base"]["sha"] = old
+        for base in (BASE, old):
+            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = old
+        get = self.api.get
+        for target in ("main", "head"):
+            self.api.main = BASE
+            self.api.pr["head"]["sha"] = HEAD
+
+            def advance(path):
+                result = get(path)
+                if path == f"compare/{BASE}...{HEAD}?per_page=1":
+                    if target == "main":
+                        self.api.main = "e" * 40
+                    else:
+                        self.api.pr["head"]["sha"] = "f" * 40
+                return result
+
+            self.api.get = advance
+            with self.assertRaisesRegex(context.Skip, "changed"):
+                context.current_pr(self.api, 3)
+
+    def test_main_moves_at_post_reports_delivery(self):
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+
+        def send(number, fields):
+            self.api.main = "e" * 40
+            return {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
+
+        with self.assertRaisesRegex(context.Skip, "delivered.*Main changed"):
+            run.deliver(self.api, self.event, BOT, bundle, send)
+
+    def test_fork_needs_independent_authorization(self):
+        self.api.pr["head"]["repo"] = {"id": 100}
+        with self.assertRaises(context.Skip):
+            self.collect()
+        with self.assertRaises(context.Skip):
+            self.collect(command(AUTHOR))
+        _, packet = self.collect(command())
+        self.assertFalse(packet["trusted"])
+
+    def test_fork_request_does_not_authorize_the_next_push(self):
+        self.api.pr["head"]["repo"] = {"id": 100}
+        self.collect(command())
+        self.api.pr["head"]["sha"] = "c" * 40
+        with self.assertRaisesRegex(context.Skip, "maintainer request"):
+            self.collect(dict(self.event, pull_request=self.api.pr, action="synchronize"))
+
+    def test_queued_request_cannot_follow_a_push_before_collection(self):
+        self.api.pr["head"]["repo"] = {"id": 100}
+        queued = command()
+        new_head = "c" * 40
+        self.api.pr["head"]["sha"] = new_head
+        with self.assertRaisesRegex(context.Skip, "stale"):
+            self.collect(queued)
+        fresh = command(head=new_head)
+        fresh["comment"]["id"] += 1
+        self.api.rows["issues/3/comments"].append(fresh["comment"])
+        _, packet = self.collect(fresh)
+        self.assertEqual(packet["head_sha"], new_head)
+        self.assertEqual(packet["comments"], [])
+
+    def test_manual_command_rechecked_before_delivery(self):
+        event = command()
+        _, packet = self.collect(event)
+        self.api.pr["head"]["sha"] = "c" * 40
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        with self.assertRaisesRegex(context.Skip, "stale"):
+            run.deliver(self.api, event, BOT, bundle, self.fail)
+
+    def test_write_allows_automatic_same_repo_review_but_not_paid_reruns(self):
+        _, packet = self.collect()
+        self.assertTrue(packet["trusted"])
+        with self.assertRaisesRegex(context.Skip, "maintainer"):
+            self.collect(command(AUTHOR))
+        self.api.roles["alex"] = "read"
+        with self.assertRaisesRegex(context.Skip, "maintainer request"):
+            self.collect()
+
+    def test_no_paid_review_for_draft_or_stale_event(self):
+        for key, value in [("draft", True), ("state", "closed")]:
+            self.api.pr = copy.deepcopy(PR)
+            self.api.pr[key] = value
+            with self.assertRaises(context.Skip):
+                self.collect(command())
+        self.api.pr = copy.deepcopy(PR)
+        self.api.pr["head"]["sha"] = "f" * 40
+        with self.assertRaises(context.Skip):
+            self.collect()
+
+    def test_no_bot_loop_or_incidental_commands(self):
+        for comment in (
+            {"body": "/review"},
+            {"body": f"/review {HEAD[:12]}"},
+            {"body": f"/review {HEAD}\nextra"},
+            {"body": f"/review {HEAD} {BASE}"},
+            {"body": "say /review"},
+            {"body": "/review now"},
+            {"performed_via_github_app": {"id": 4}},
+            {"user": AUTHOR},
+        ):
+            event = command()
+            event["comment"].update(comment)
+            with self.assertRaises(context.Skip):
+                self.collect(event)
+        with self.assertRaises(context.Skip):
+            self.collect(command({**OWNER, "type": "Bot"}))
+
+    def test_check_current_permissions_and_identity(self):
+        for role in ["read", "triage", "write", "other"]:
+            self.api.roles["owner"] = role
+            with self.assertRaises(context.Skip):
+                self.collect(command())
+        self.api.roles["owner"] = "admin"
+        with self.assertRaises(context.Skip):
+            self.collect(command({**OWNER, "id": 151}))
+
+    def test_comment_metadata(self):
+        self.api.roles["alex"] = "admin"
+        rows = self.api.rows["issues/3/comments"]
+        for i, user in enumerate([OWNER, AUTHOR, OWNER, OWNER], 1):
+            rows.append(
+                {
+                    "id": i,
+                    "author_association": "MEMBER",
+                    "body": "I confirm P1.",
+                    "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-{i}",
+                    "user": user,
+                }
+            )
+        rows[2]["performed_via_github_app"] = {"id": 1}
+        rows[3]["author_association"] = "NONE"
+        self.assertEqual(
+            [c["maintainer"] for c in self.collect()[1]["comments"]],
+            [True, False, False, False],
+        )
+
+    def test_push_during_review_and_context_change(self):
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.api.pr["body"] = "different evidence"
+        with self.assertRaises(context.Skip):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+        self.api.pr["head"]["sha"] = "f" * 40
+        with self.assertRaises(context.Skip):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+        with self.assertRaises(ValueError):
+            Revision.from_pr(PR).check_current(self.api.pr)
+
+    def test_replay_and_malformed_result_are_never_approval(self):
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+
+        def send(number, fields):
+            self.assertNotIn("event", fields)
+            self.assertIn("Incomplete", fields["body"])
+            row = {
+                **fields,
+                "id": 55,
+                "user": {"type": "Bot", "login": BOT},
+                "state": "COMMENTED",
+            }
+            self.api.rows["pulls/3/reviews"].append(row)
+            return row
+
+        self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send), 55)
+        with self.assertRaises(context.Skip):
+            self.collect()
+        self.api.event_id = "101"
+        with self.assertRaises(context.Skip):
+            self.collect()
+        self.assertEqual(self.collect(command())[1]["prior_review_id"], 55)
+
+    def test_partial_files(self):
+        self.api.pr["changed_files"] = 2
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            self.collect()
+
+    def test_outage_and_write_scope(self):
+        with (
+            patch.dict(
+                os.environ,
+                AZURE_RESOURCE="example",
+                AZURE_DEPLOYMENT="example",
+                AZURE_OPENAI_KEY="test",
+                REVIEW_TOKEN="test",
+            ),
+            patch("transport.request") as req,
+        ):
+            req.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                transport.review_model({})
+            self.assertEqual(req.call_count, 1)
+            req.side_effect = None
+            transport.publish(3, {"commit_id": HEAD, "comments": [], "body": "OK"})
+            self.assertEqual(req.call_args.args[-1]["event"], "COMMENT")
+            with self.assertRaises(ValueError):
+                transport.publish(
+                    3,
+                    {
+                        "commit_id": HEAD,
+                        "comments": [],
+                        "body": "OK",
+                        "event": "APPROVE",
+                    },
+                )
+
+    def test_base_mapping_overrides_proposed_removal(self):
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            page = root / "engineering/product/task.md"
+            page.parent.mkdir(parents=True)
+            page.write_text(
+                "---\ncovers:\n  - src/task.py\n---\n# Task\nA prior guarantee."
+            )
+            data = context.references(
+                root,
+                [
+                    FILE,
+                    {"filename": "engineering/product/task.md", "status": "removed"},
+                ],
+            )
+            self.assertEqual(
+                data["mapped_pages"]["src/task.py"], ["engineering/product/task.md"]
+            )
+            self.assertIn(
+                "A prior guarantee.",
+                data["base_content"]["engineering/product/task.md"],
+            )
+
+    def test_diff_hunks(self):
+        data = "@@ -1,2 +1,2 @@\n---literal\n+++literal\n ok\n@@ -10 +10 @@\n-old\n+new\n\\ No newline at end of file"
+        self.assertEqual(right_hunks(data), [(1, 3, {1}), (10, 11, {10})])
+        self.assertFalse(right_hunks(data.split("+new")[0]))
+        self.assertFalse(right_hunks(None))
+        findings = [
+            {
+                "path": FILE["filename"],
+                "start_line": start,
+                "line": end,
+                "body": "Question",
+            }
+            for start, end in [(1, 1), (1, 10), (2, 2)]
+        ]
+        fields, elsewhere = prepare(
+            Revision.from_pr(PR),
+            PR,
+            [{**FILE, "patch": data}],
+            {"summary": "Check", "findings": findings},
+        )
+        self.assertEqual(fields["comments"][0]["line"], 1)
+        self.assertEqual(elsewhere, findings[1:])
+
+    def test_confirmed_decision_gets_one_review_thread(self):
+        from test_verdict import sample_result
+
+        result = sample_result()
+        result["requirements"][0].update(change="changed", decision_key="timeout")
+        choice = {
+            "key": "timeout",
+            "kind": "product",
+            "title": "Timeout",
+            "before": "Fixed at five seconds",
+            "after": "Configurable timeout, default 5 seconds",
+            "confirmation_comment_id": 0,
+            "confirmation_quote": "",
+            "path": FILE["filename"],
+            "line": 6,
+        }
+        result["decisions"] = [choice]
+        revision, packet = self.collect()
+        first = run.payload(revision, PR, packet, result, "1")
+        self.assertEqual(len(first["comments"]), 1, first["body"][:260])
+        self.assertIn("I confirm P1.", first["comments"][0]["body"])
+        self.assertNotIn("I confirm P1.", first["body"])
+        packet["previous"] = context.history(first["body"])["state"]
+        again = run.payload(revision, PR, packet, result, "2")
+        self.assertFalse(again["comments"])
+        packet["comments"] = [
+            {
+                "author": "owner",
+                "maintainer": True,
+                "id": 124,
+                "body": "I confirm P1.",
+                "url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-124",
+            }
+        ]
+        choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
+        done = run.payload(revision, PR, packet, result, "3")
+        self.assertIn("Confirmed by owner", done["body"])
+        self.assertFalse(done["comments"])
+        packet["previous"] = context.history(done["body"])["state"]
+        choice["after"] = "Configurable timeout, default 10 seconds"
+        changed = run.payload(revision, PR, packet, result, "4")
+        self.assertNotIn("Confirmed by owner", changed["body"])
+        self.assertEqual(len(changed["comments"]), 1)
+
+    def test_manual_comment_replay_and_distinct_request(self):
+        event = command()
+        rev, data = self.collect(event)
+        fields = run.payload(rev, PR, data, {}, context.trigger_id(event, "first"))
+        self.api.rows["pulls/3/reviews"].append(
+            {
+                **fields,
+                "state": "COMMENTED",
+                "id": 9,
+                "user": {"login": BOT, "type": "Bot"},
+            }
+        )
+        self.api.event_id = "new-run"
+        with self.assertRaises(context.Skip):
+            self.collect(event)
+        event["comment"]["id"] += 1
+        self.assertEqual(self.collect(event)[1]["prior_review_id"], 9)
+
+    def test_push_at_delivery(self):
+        _, packet = self.collect()
+
+        def publish(number, fields):
+            self.api.pr["head"]["sha"] = "d" * 40
+            return {"id": 6, "commit_id": HEAD, "state": "COMMENTED"}
+
+        with self.assertRaisesRegex(context.Skip, "superseded"):
+            run.deliver(
+                self.api,
+                self.event,
+                BOT,
+                {"result": {}, "fingerprint": run.fingerprint(packet)},
+                publish,
+            )
+
+    def test_cited_check_must_still_match(self):
+        _, packet = self.collect()
+        url = "https://github.com/struct-dot-ai/struct/actions/runs/123/job/456"
+        row = {"url": url, "conclusion": "success"}
+        packet["checks"] = [row]
+        cited = {"summary": url + "#step:4:2"}
+        before = run.fingerprint(packet, cited)
+        other = run.fingerprint(packet, {})
+        row["conclusion"] = "failure"
+        self.assertNotEqual(before, run.fingerprint(packet, cited))
+        self.assertEqual(other, run.fingerprint(packet, {}))
+
+    def test_reply_bound_to_the_question_and_app(self):
+        notes = self.api.rows["pulls/3/comments"]
+        for i, login in enumerate([BOT, BOT, "unrelated[bot]"], 1):
+            notes.append(
+                {
+                    "id": i,
+                    "user": {"type": "Bot", "id": i + 50, "login": login},
+                    "body": f"<!-- decision-v1:{str(i) * 64} -->",
+                    "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r{i}",
+                }
+            )
+            notes.append(
+                {
+                    "id": 10 + i,
+                    "user": OWNER,
+                    "body": "I confirm P1.",
+                    "in_reply_to_id": i,
+                    "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r{10 + i}",
+                    "author_association": "MEMBER",
+                }
+            )
+        _, packet = self.collect()
+        replies = [n for n in packet["comments"] if n["maintainer"]]
+        self.assertEqual(
+            [n["decision_hash"] for n in replies], ["1" * 64, "2" * 64, ""]
+        )
+
+    def test_base_excerpts_retain_change_and_test_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            page = root / "engineering/product/task.md"
+            page.parent.mkdir(parents=True)
+            page.write_text(
+                "---\ncovers:\n  - src/task.py\n---\n# Task\n\nSee the test `test_delay`.\n\nVerified by: [test.py](../../test.py)"
+            )
+            (root / "src").mkdir()
+            (root / "src/task.py").write_text(
+                "\n" * 4 + "timeout = 5\n" + "# padding\n" * 8000
+            )
+            (root / "test.py").write_text(
+                "# padding\n" * 8000 + "def test_delay():\n    assert timeout == 5\n"
+            )
+            result = context.references(root, [FILE])
+            self.assertIn("timeout = 5", result["base_excerpts"]["src/task.py"])
+            self.assertIn("assert timeout == 5", result["base_excerpts"]["test.py"])
+            self.assertEqual(set(result["omitted_files"]), {"src/task.py", "test.py"})
+
+    def test_server_evidence_from_multiline_citation(self):
+        packet = context.references(
+            context.ROOT,
+            [
+                {
+                    "filename": "crates/struct-server/src/main.rs",
+                    "patch": "@@ -30 +30 @@",
+                }
+            ],
+        )
+        path = "crates/struct-server/tests/server.rs"
+        selected = packet["base_content"].get(path) or packet["base_excerpts"].get(
+            path, ""
+        )
+        self.assertIn("each_role_runs_only_its_own_part", selected)

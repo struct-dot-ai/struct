@@ -1,0 +1,73 @@
+---
+title: 'GitHub'
+description: 'Connect repository context, PR monitoring and code fixes.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyAppConnection from '/snippets/verify-app-connection.mdx';
+
+import Permissions from '/snippets/permissions/github.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect repository context, PR monitoring and code fixes.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect GitHub to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/github.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect GitHub to give Struct Agent repository context for investigations, PR monitoring and configured fixes. Inspect the installation and restrict setup to the repositories the person intends to use.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog github --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Relay the `waiting_for_human` URL immediately while reading JSON Lines. The person approves the intended provider account in a browser signed in to Struct as the CLI user.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect github --no-browser --json
+```
+
+After consent, choose the installation repositories and verify the default:
+
+```bash
+struct github repos --json
+struct github set-repo your-org/your-repo
+```
+
+Only select a repository the app can access. GitHub is needed for repository context and fixes, not for using Struct as standalone observability. See [monitoring](/agent/jobs/instrument-and-monitor) and [fixes](/agent/jobs/fix-issues).
+
+## Verify and recover
+
+<VerifyAppConnection />
+
+Confirm that the repository you selected appears in `struct github repos --json`.
+
+## Permissions
+
+<Permissions />
+
+</div>

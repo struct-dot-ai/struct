@@ -1,0 +1,1128 @@
+import {
+  SpanKind,
+  SpanStatusCode,
+  context as otelContext,
+  trace,
+  type Span,
+  type Tracer,
+} from "@opentelemetry/api";
+import type { Logger } from "@opentelemetry/api-logs";
+
+import {
+  ensurePendingToolCallsSlot,
+  getAgentSpan,
+  getSessionId,
+  propagateProviderToParent,
+  isGenAiSuppressed,
+  pushPendingToolCalls,
+  runWithContext,
+  runWithStore,
+  snapshotStore,
+} from "../context.js";
+
+function childParentContext() {
+  const agentSpan = getAgentSpan();
+  return agentSpan
+    ? trace.setSpan(otelContext.active(), agentSpan)
+    : otelContext.active();
+}
+import { safe, type StructSDK } from "../core.js";
+import {
+  detectProviderFromResource,
+  isBedrockHost,
+  isSnowflakeHost,
+  isVertexHost,
+  recordSpanError,
+  type ProviderClassNameRule,
+  type ProviderHostRule,
+} from "../genai-content.js";
+import {
+  emitAnthropicChoiceEvent,
+  emitAnthropicMessageEvents,
+} from "../events.js";
+import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from "../genai-content.js";
+import { instrumentCall } from "../instrument.js";
+import { loadCopies, loadOptionalCopies } from "./load.js";
+import { createOwnershipSlot } from "./shared-ownership.js";
+import { getSharedRegistry } from "./weak-registry.js";
+import {
+  GEN_AI,
+  STRUCT,
+} from "../semconv.js";
+import {
+  iterToolUses,
+  lastUserMessageParts,
+  safeJsonForTool,
+  toInputMessages,
+  toOutputMessages,
+  toSystemInstructions,
+} from "./anthropic-content.js";
+
+const STRUCT_WRAPPED = Symbol.for("struct.wrapped");
+const STRUCT_ORIGINAL = Symbol.for("struct.original");
+
+interface WrappableMethod {
+  [STRUCT_WRAPPED]?: true;
+  [STRUCT_ORIGINAL]?: Function;
+}
+
+interface PatchContext {
+  tracer: Tracer;
+  sdk: StructSDK;
+  logger: Logger | undefined;
+}
+
+const patchSlot = createOwnershipSlot<PatchContext>("anthropic");
+
+const activePatchCtx = {
+  get value(): PatchContext | undefined {
+    return patchSlot.get();
+  },
+  set value(ctx: PatchContext | undefined) {
+    patchSlot.set(ctx);
+  },
+};
+
+interface CreateParams {
+  model?: string;
+  max_tokens?: number;
+  temperature?: number;
+  top_p?: number;
+  top_k?: number;
+  stop_sequences?: string[];
+  messages?: unknown[];
+  system?: unknown;
+  tools?: unknown[];
+  stream?: boolean;
+}
+
+interface ResponseMessage {
+  id?: string;
+  model?: string;
+  stop_reason?: string | null;
+  content?: unknown;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_input_tokens?: number;
+    cache_creation_input_tokens?: number;
+  };
+}
+
+function setActiveContext(sdk: StructSDK): void {
+  activePatchCtx.value = {
+    tracer: sdk.getTracer("struct-sdk-anthropic"),
+    sdk,
+    logger: sdk.emitEvents ? sdk.getLogger("struct-sdk-anthropic") : undefined,
+  };
+}
+
+/** Patch one already-loaded `@anthropic-ai/*` module copy synchronously. */
+export function patchCopy(sdk: StructSDK, anthropicMod: unknown): boolean {
+  const classes = collectMessagesClasses(anthropicMod);
+  if (classes.length === 0) return false;
+  setActiveContext(sdk);
+  if ((typeof anthropicMod === "object" || typeof anthropicMod === "function") && anthropicMod !== null) {
+    getSharedRegistry<object>("anthropic").add(anthropicMod as object);
+  }
+  const patchedProtos = getSharedRegistry<Record<string, unknown>>("anthropic:patchedProtos");
+  let wrappedAny = false;
+  for (const cls of classes) {
+    patchedProtos.add(cls.prototype);
+    try {
+      wrapMethod(cls.prototype, "create", false);
+      wrappedAny = true;
+    } catch {
+      /* frozen or non-writable create — skip without throwing */
+    }
+    try {
+      wrapMethod(cls.prototype, "stream", true);
+      wrappedAny = true;
+    } catch {
+      /* frozen or non-writable stream — skip without throwing */
+    }
+  }
+  return wrappedAny;
+}
+
+/** Rebind any previously patched Anthropic copies or live patched prototypes to a newly initialized SDK without importing. */
+export function rebind(sdk: StructSDK): boolean {
+  const copies = getSharedRegistry<object>("anthropic").values();
+  const hasLiveProtos = getSharedRegistry<Record<string, unknown>>("anthropic:patchedProtos").hasAny();
+  if (copies.length === 0 && !hasLiveProtos) return false;
+  setActiveContext(sdk);
+  let patched = hasLiveProtos;
+  for (const anthropicMod of copies) {
+    if (patchCopy(sdk, anthropicMod)) patched = true;
+  }
+  return patched;
+}
+
+/**
+ * Deactivate active Anthropic instrumentation. When `owner` is supplied (on shutdown),
+ * only deactivates if `owner` is still the active SDK so another active SDK is untouched.
+ */
+export function deactivate(owner?: StructSDK): void {
+  if (owner === undefined || activePatchCtx.value?.sdk === owner) {
+    activePatchCtx.value = undefined;
+  }
+}
+
+export async function patch(sdk: StructSDK): Promise<void> {
+  // Every copy the app can call: in a CommonJS app, `require("@anthropic-ai/sdk")` is a
+  // different copy from the one `import()` loads.
+  const copies = await loadCopies("@anthropic-ai/sdk");
+  setActiveContext(sdk);
+
+  for (const anthropicMod of copies) {
+    patchCopy(sdk, anthropicMod);
+  }
+
+  // Best-effort: also patch bedrock + vertex packages if installed.
+  await tryPatchCompanion(sdk, "@anthropic-ai/bedrock-sdk");
+  await tryPatchCompanion(sdk, "@anthropic-ai/vertex-sdk");
+}
+
+export async function unpatch(): Promise<void> {
+  activePatchCtx.value = undefined;
+  const patchedProtos = getSharedRegistry<Record<string, unknown>>("anthropic:patchedProtos");
+  for (const proto of patchedProtos.values()) {
+    try {
+      restoreMethod(proto, "create");
+      restoreMethod(proto, "stream");
+    } catch {
+      /* frozen prototype */
+    }
+  }
+  patchedProtos.clear();
+}
+
+function collectMessagesClasses(
+  copy: unknown
+): Array<{ prototype: Record<string, unknown> }> {
+  const classes: Array<{ prototype: Record<string, unknown> }> = [];
+  if ((typeof copy !== "object" && typeof copy !== "function") || copy === null) return classes;
+  const mod = copy as Record<string, unknown>;
+  // An ESM namespace or CommonJS exports object, or a CommonJS `module.exports = Anthropic`.
+  const Anthropic =
+    (mod as { default?: unknown }).default ?? mod.Anthropic ?? (typeof copy === "function" ? copy : undefined);
+  if (typeof Anthropic === "function") {
+    const ctor = Anthropic as { Messages?: Function; Beta?: { Messages?: Function } };
+    if (typeof ctor.Messages === "function") {
+      classes.push(ctor.Messages as unknown as { prototype: Record<string, unknown> });
+    }
+    if (ctor.Beta && typeof ctor.Beta.Messages === "function") {
+      classes.push(ctor.Beta.Messages as unknown as { prototype: Record<string, unknown> });
+    }
+  }
+  return classes;
+}
+
+async function tryPatchCompanion(sdk: StructSDK, moduleName: string): Promise<void> {
+  try {
+    for (const mod of await loadOptionalCopies(moduleName)) {
+      patchCopy(sdk, mod);
+    }
+  } catch {
+    /* not installed */
+  }
+}
+
+function wrapMethod(
+  proto: Record<string, unknown>,
+  methodName: string,
+  isStream: boolean
+): void {
+  const original = proto[methodName] as unknown;
+  if (typeof original !== "function") return;
+  const existing = original as WrappableMethod;
+  if (existing[STRUCT_WRAPPED]) return;
+
+  const wrapper = isStream
+    ? wrapStream(original as StreamMethod)
+    : wrapCreate(original as CreateMethod);
+
+  (wrapper as WrappableMethod)[STRUCT_WRAPPED] = true;
+  (wrapper as WrappableMethod)[STRUCT_ORIGINAL] = original as Function;
+
+  proto[methodName] = wrapper;
+}
+
+function restoreMethod(proto: Record<string, unknown>, methodName: string): void {
+  const current = proto[methodName] as WrappableMethod | undefined;
+  if (current && current[STRUCT_WRAPPED] && current[STRUCT_ORIGINAL]) {
+    proto[methodName] = current[STRUCT_ORIGINAL];
+  }
+}
+
+type CreateMethod = (this: unknown, params: CreateParams, opts?: unknown) => unknown;
+type StreamMethod = (this: unknown, params: CreateParams, opts?: unknown) => unknown;
+
+// Exact client class names per platform (prototype chain covers subclasses)
+// and official endpoint host shapes only — a generic cloud host (API-gateway,
+// storage, arbitrary *.amazonaws.com/*.googleapis.com proxies) is NOT
+// platform routing and must stay on the fallback. Parity: python anthropic.py.
+const CLASS_NAME_RULES: readonly ProviderClassNameRule[] = [
+  // Mantle flavor extends BaseMantleClient, NOT the plain Bedrock base, so it
+  // needs its own names; default endpoint bedrock-mantle.{region}.api.aws.
+  [
+    new Set([
+      "AnthropicBedrock",
+      "BaseAnthropicBedrock",
+      "AnthropicBedrockMantle",
+      "BaseMantleClient",
+    ]),
+    "aws.bedrock",
+  ],
+  [new Set(["AnthropicVertex", "BaseAnthropicVertex"]), "gcp.vertex_ai"],
+];
+
+// Vendors that serve an ANTHROPIC-compatible Messages surface on their own
+// host; without these the call is attributed to first-party "anthropic", which
+// is wrong for both the platform breakdown and lifecycle dates. Exact host
+// match, so a lookalike still falls back. From Baseten's own docs, 2026-11-16,
+// verbatim: "Set the Anthropic SDK's base URL to https://inference.baseten.co"
+// — the same host openai.ts maps for its Model APIs.
+// Parity: python anthropic.py's _ANTHROPIC_COMPATIBLE_HOSTS.
+const ANTHROPIC_COMPATIBLE_HOSTS: ReadonlyMap<string, string> = new Map([
+  ["inference.baseten.co", "baseten"],
+  // ---- added 2026-11-17, row-for-row with python anthropic.py -----------
+  // REGISTRY values: these vendors serve the Messages API on their own
+  // first-party host, so the call is the VENDOR's, not Anthropic's.
+  //   DeepSeek, verbatim: "the base_url being https://api.deepseek.com/anthropic".
+  ["api.deepseek.com", "deepseek"],
+  //   Moonshot (Kimi), verbatim: "ANTHROPIC_BASE_URL":
+  //   "https://api.moonshot.ai/anthropic".
+  //   api.moonshot.cn ADDED 2026-11-29: this comment used to say the .cn
+  //   platform "documents no Anthropic surface today", and that is no longer
+  //   true. platform.moonshot.cn/docs/api/overview prints, verbatim:
+  //     Anthropic Messages | https://api.moonshot.cn/anthropic | /messages |
+  //     Anthropic 官方 SDK、Claude Code 等工具
+  //   Until this entry those calls were attributed to `anthropic`.
+  ["api.moonshot.ai", "moonshot_ai"],
+  ["api.moonshot.cn", "moonshot_ai"],
+  // Open-enum EXTENSION: MiniMax calls its Anthropic-compatible endpoint the
+  // "recommended" one, verbatim "https://api.minimax.io/anthropic"; its China
+  // platform serves the same product on api.minimax.cn.
+  ["api.minimax.io", "minimax"],
+  ["api.minimax.cn", "minimax"],
+]);
+
+const HOST_RULES: readonly ProviderHostRule[] = [
+  [isBedrockHost, "aws.bedrock"],
+  [isVertexHost, "gcp.vertex_ai"],
+  [isSnowflakeHost, "snowflake"],
+  // One (predicate, provider) entry per fixed vendor host — the detector
+  // returns the first matching rule's value.
+  ...[...ANTHROPIC_COMPATIBLE_HOSTS].map(
+    ([vendorHost, provider]): ProviderHostRule => [
+      (host: string) => host === vendorHost,
+      provider,
+    ]
+  ),
+];
+
+function detectProvider(resource: unknown): string {
+  return detectProviderFromResource(
+    resource,
+    CLASS_NAME_RULES,
+    HOST_RULES,
+    "anthropic"
+  );
+}
+
+/** @internal */
+export const _detectProviderForTest = detectProvider;
+/** @internal */
+export const _setChatRequestAttrsForTest = (
+  span: Span,
+  params: CreateParams | undefined,
+  sdk: StructSDK,
+  logger: Logger | undefined,
+  provider?: string
+): void => setChatRequestAttrs(span, params, sdk, logger, provider);
+
+export function wrapCreate(original: CreateMethod): CreateMethod {
+  return function wrappedCreate(
+    this: unknown,
+    params: CreateParams,
+    opts?: unknown
+  ): unknown {
+    const patchCtx = activePatchCtx.value;
+    if (!patchCtx) {
+      return (original as Function).call(this, params, opts);
+    }
+    // CLASS RULE: detection => propagation, immediately and on EVERY path
+    // (see openai.ts). Guarded; write-once makes repeats harmless.
+    const provider = detectProvider(this);
+    propagateProviderToParent(provider);
+    if (isGenAiSuppressed()) {
+      // A framework layer owns this chat span — run the call, emit no span.
+      return (original as Function).call(this, params, opts);
+    }
+    // Preflight reads touch CALLER-owned `params` — a Proxy / lazy request
+    // object can have throwing getters; a throw here would prevent the API
+    // call. Degrade: exactly one plain, uninstrumented original.call.
+    let streaming = false;
+    let model = "unknown";
+    try {
+      streaming = !!(params && params.stream === true);
+      model = params?.model ?? "unknown";
+    } catch {
+      return (original as Function).call(this, params, opts);
+    }
+    // If params.stream is true, Messages.create delegates to the streaming path.
+    // We still need to instrument the returned stream like we do in messages.stream.
+    if (streaming) {
+      return wrapStream(original as StreamMethod).call(
+        this as object,
+        params,
+        opts
+      );
+    }
+
+    const { tracer, sdk, logger } = patchCtx;
+
+    // All host-boundary safety lives in the shared instrumentCall harness: the
+    // host call runs exactly once, nothing host-controllable wraps it, and every
+    // telemetry side-effect degrades via safe(). Log-record→span linkage is
+    // carried by the explicit span passed to the emitters, so no
+    // `otelContext.with(...)` is needed around the call.
+    return instrumentCall(() => (original as Function).call(this, params, opts), {
+      tracer,
+      spanName: `chat ${model}`,
+      spanKind: SpanKind.CLIENT,
+      parentContext: childParentContext,
+      sitePrefix: "anthropic.create",
+      internalLogger: sdk.getInternalLogger(),
+      onStart: (span) => setChatRequestAttrs(span, params, sdk, logger, provider),
+      onSuccess: (span, result) =>
+        setChatResponseAttrs(span, sdk, result as ResponseMessage, logger, provider),
+      onError: (span, err) => recordSpanError(span, err, sdk.emitSpanContent),
+    });
+  };
+}
+
+export function wrapStream(original: StreamMethod): StreamMethod {
+  return function wrappedStream(
+    this: unknown,
+    params: CreateParams,
+    opts?: unknown
+  ): unknown {
+    const patchCtx = activePatchCtx.value;
+    if (!patchCtx) {
+      return (original as Function).call(this, params, opts);
+    }
+    // CLASS RULE: detection => propagation, immediately and on EVERY path —
+    // when suppressed (langchain owns the span), the raw client here is the
+    // only layer that can detect the real platform for the agent span.
+    const streamProvider = detectProvider(this);
+    propagateProviderToParent(streamProvider);
+    if (isGenAiSuppressed()) {
+      // A framework layer owns this chat span — run the call, emit no span.
+      return (original as Function).call(this, params, opts);
+    }
+    const { tracer, sdk, logger } = patchCtx;
+    const internalLogger = sdk.getInternalLogger();
+    // Preflight read of CALLER-owned params — a throwing `model` getter must
+    // degrade to one plain uninstrumented call, never block the stream.
+    let model = "unknown";
+    try {
+      model = params?.model ?? "unknown";
+    } catch {
+      return (original as Function).call(this, params, opts);
+    }
+
+    // Span creation itself can fail. If it does, fall through to calling
+    // `original` directly so the user's stream call always runs. Mirrors
+    // the Python `_wrap_stream` fall-through pattern.
+    let span: Span | undefined;
+    let ctx: ReturnType<typeof trace.setSpan> | undefined;
+    safe(
+      () => {
+        const parentCtx = childParentContext();
+        span = tracer.startSpan(
+          `chat ${model}`,
+          { kind: SpanKind.CLIENT },
+          parentCtx
+        );
+        ctx = trace.setSpan(parentCtx, span);
+      },
+      "anthropic.stream.start_span",
+      internalLogger
+    );
+
+    if (!span || !ctx) {
+      return (original as Function).call(this, params, opts);
+    }
+
+    const liveSpan: Span = span;
+    const liveCtx = ctx;
+    const storeSnapshot = snapshotStore();
+
+    let finalized = false;
+    const finalize = (result: ResponseMessage | undefined, err: unknown) => {
+      if (finalized) return;
+      finalized = true;
+      runWithStore(storeSnapshot, () => {
+        if (err) {
+          safe(
+            () => recordSpanError(liveSpan, err, sdk.emitSpanContent),
+            "anthropic.stream.record_error",
+            internalLogger
+          );
+        } else if (result) {
+          safe(
+            () =>
+              otelContext.with(liveCtx, () =>
+                setChatResponseAttrs(liveSpan, sdk, result, logger, streamProvider)
+              ),
+            "anthropic.stream.set_response_attrs",
+            internalLogger
+          );
+          safe(
+            () => liveSpan.setStatus({ code: SpanStatusCode.OK }),
+            "anthropic.stream.set_ok_status",
+            internalLogger
+          );
+        } else {
+          safe(
+            () => liveSpan.setStatus({ code: SpanStatusCode.OK }),
+            "anthropic.stream.set_ok_status",
+            internalLogger
+          );
+        }
+        safe(
+          () => liveSpan.end(),
+          "anthropic.stream.span_end",
+          internalLogger
+        );
+      });
+    };
+
+    // Enter the span's context BEFORE request-side log emission so logs
+    // link back to the chat span via TraceId. Same rationale as wrapCreate.
+    // @anthropic-ai/sdk's `stream()` returns a MessageStream synchronously,
+    // but `messages.create({stream:true})` (delegated here from wrapCreate)
+    // returns an APIPromise-like thenable resolving to a raw event Stream —
+    // both shapes are handled below.
+    //
+    // Suppress nested instrumentation: the real `Messages.prototype.stream()`
+    // (`original` here) internally calls `MessageStream.createMessage`, whose
+    // executor synchronously invokes `messages.create({ ...params, stream:
+    // true }, ...)` — on the SAME patched `Messages` prototype — before its
+    // first `await` yields control. That resolves to our `wrapCreate`
+    // wrapper, which would otherwise see `params.stream === true` and
+    // re-delegate to a brand-new `wrapStream(original)`, instrumenting the
+    // same underlying raw stream a second time (2 chat spans, same
+    // gen_ai.response.id). `runWithContext({ suppressGenAi: true }, ...)`
+    // scopes an ALS store patch around exactly this synchronous call (plus
+    // any promise chain it kicks off internally, since AsyncLocalStorage
+    // propagates into `.then` continuations created within the `run()`
+    // callback) — `wrapCreate` checks `isGenAiSuppressed()` before its
+    // `stream === true` branch and, when suppressed, falls through to
+    // calling the TRUE raw `create` directly (no span, no re-wrap). This
+    // must NOT leak into user code: the store patch is popped the instant
+    // `original.call(...)` returns (it returns the MessageStream
+    // synchronously), so by the time control returns to the caller of
+    // `.stream()`, suppression is already off again — user code that later
+    // iterates the stream, or that itself calls `messages.create`/`.stream`,
+    // runs with a clean (unsuppressed) ALS store.
+    let stream: unknown;
+    try {
+      safe(
+        () => setChatRequestAttrs(liveSpan, params, sdk, logger, streamProvider),
+        "anthropic.stream.set_request_attrs",
+        internalLogger
+      );
+      // `suppressGenAi` is ALS-based (`als.run`), NOT host-controllable, so it
+      // may wrap the original stream call. We deliberately do NOT wrap it in
+      // `otelContext.with(liveCtx, ...)`: a customer's global ContextManager
+      // could throw there and block the stream (host-fault). Log-record→span
+      // linkage is carried by the explicit span passed inside
+      // setChatRequestAttrs, not by ambient context.
+      stream = runWithContext({ suppressGenAi: true }, () =>
+        (original as Function).call(this, params, opts)
+      );
+    } catch (err) {
+      // Sync throw from the original call would otherwise leak the span —
+      // no stream/promise is ever produced to drive finalize() below.
+      finalize(undefined, err);
+      throw err;
+    }
+
+    // The entire branch-dispatch region below — reading `ee.on`/`.then`/
+    // `Symbol.asyncIterator`, registering `.on(...)` listeners, invoking
+    // `.then(...)`, and calling `instrumentSyncIterable` — runs SYNCHRONOUSLY
+    // on the success path of the customer's `.stream()`/`.create()` call, and
+    // was previously unguarded (round-4 only hardened the ASYNC observer
+    // callbacks registered inside it, e.g. the onFulfilled/onRejected
+    // handlers below). A hostile/broken stream-like object — a throwing
+    // `.on`/`.then`/`Symbol.asyncIterator` getter, or a `.on()` registration
+    // call that itself throws — would throw synchronously OUT of the
+    // customer's call. Wrap the whole dispatch in try/catch so a successful
+    // request never becomes a hard failure purely because OUR observer
+    // wiring couldn't attach: degrade to no telemetry and hand back the
+    // ORIGINAL stream object unchanged.
+    try {
+      const ee = stream as unknown as {
+        on?: (event: string, cb: (arg?: unknown) => void) => unknown;
+        then?: (
+          onFulfilled: (v: unknown) => unknown,
+          onRejected: (e: unknown) => unknown
+        ) => unknown;
+        [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+      };
+
+      // Emitter path wins first — a real MessageStream (`.on`) is never
+      // thenable, but check `.on` before `.then` defensively in case some
+      // future stream shape exposes both.
+      if (ee && typeof ee.on === "function") {
+        ee.on("finalMessage", (msg: unknown) => {
+          finalize(msg as ResponseMessage, undefined);
+        });
+        ee.on("error", (err: unknown) => {
+          finalize(undefined, err);
+        });
+        // Abort fires before "end" on an aborted stream — without this
+        // listener the "end" handler below finalizes with OK status even
+        // though the request was aborted. `finalized` makes the subsequent
+        // "end" a no-op.
+        ee.on("abort", (err: unknown) => {
+          finalize(undefined, err ?? new Error("aborted"));
+        });
+        // If the stream is created and never iterated / finalized, at least
+        // don't hang on test exit — "end" fires after iteration completes.
+        ee.on("end", () => {
+          // Only fires if no finalMessage / error / abort fired first (rare
+          // path for a healthy, fully-drained stream).
+          finalize(undefined, undefined);
+        });
+      } else if (ee && typeof ee.then === "function") {
+        // `create({stream:true})` shape: an APIPromise-like thenable that
+        // resolves to a raw event Stream (no `.on`, no synchronous
+        // asyncIterator until resolved). Observe the resolution to instrument
+        // the resolved Stream BY MUTATION, but return the ORIGINAL thenable —
+        // Anthropic's APIPromise exposes methods like `.withResponse()` /
+        // `.asResponse()` that a native `Promise.resolve(...).then(...)` would
+        // strip, breaking customer code only when instrumentation is enabled.
+        // Our observer registers synchronously here, before the caller can
+        // await, so instrumentRawStream mutates the same resolved object the
+        // caller receives, before they iterate it.
+        const thenable = stream as PromiseLike<unknown>;
+        const observerChain = thenable.then(
+          (raw) => {
+            // instrumentRawStream can itself throw at points outside its OWN
+            // internal try/catch (e.g. a hostile `Symbol.asyncIterator`
+            // getter, read before that internal guard) — this must not
+            // escape THIS onFulfilled callback: an uncaught throw here
+            // becomes an unhandled rejection on the promise `.then()`
+            // returns, even though the customer's original APIPromise
+            // resolved successfully — a successful request must never crash
+            // the host. Degrade: end the span with no telemetry and swallow.
+            try {
+              instrumentRawStream(raw);
+            } catch {
+              finalize(undefined, undefined);
+            }
+          },
+          (err) => {
+            // Observe the rejection to finalize the span, but do NOT rethrow:
+            // this observer branch must never surface as an unhandled
+            // rejection. The original thenable still rejects to the caller
+            // independently.
+            finalize(undefined, err);
+          }
+        ) as PromiseLike<unknown> & { catch?: (onRejected: (e: unknown) => void) => unknown };
+        // Belt-and-suspenders: both branches above are already guarded to
+        // never throw/reject, so this derived promise should never reject —
+        // but chain a no-op `.catch` anyway so this internal observer chain
+        // can NEVER become an unhandled-rejection source, even under future
+        // edits to the branches above.
+        observerChain.catch?.(() => {});
+        return stream;
+      } else if (ee && typeof ee[Symbol.asyncIterator] === "function") {
+        // Wrap the async iterator so each .next() runs inside the captured
+        // ALS store.
+        instrumentSyncIterable(ee);
+      }
+
+      return stream;
+    } catch {
+      finalize(undefined, undefined);
+      return stream;
+    }
+
+    function instrumentRawStream(raw: unknown): unknown {
+      const it = raw as {
+        [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+      };
+      if (!it || typeof it[Symbol.asyncIterator] !== "function") {
+        finalize(undefined, undefined); // not iterable — end the span rather than leak it
+        return raw;
+      }
+      // A raw stream that is awaited but never iterated would otherwise leak
+      // its span — finalize() only fires through the iterator hooks below.
+      // Anthropic's Stream carries an AbortController; close the span if the
+      // request is aborted before/without iteration. Residual (documented,
+      // accepted): a stream awaited, never iterated, AND never aborted stays
+      // open until process exit — no lifecycle signal exists to close it.
+      //
+      // This whole section reads a `controller` getter and calls
+      // `addEventListener` on whatever object the SDK (or a hostile/broken
+      // caller-supplied stand-in) hands us — both are fallible and, unlike
+      // the `Symbol.asyncIterator` assignment below, were previously
+      // unguarded. Wrap it so a throwing getter degrades to "no abort-driven
+      // finalize wiring" rather than aborting instrumentRawStream entirely
+      // (which would also skip the Symbol.asyncIterator instrumentation
+      // below and lose the whole stream's telemetry, not just the abort
+      // hook). The caller (the observer's onFulfilled, or the synchronous
+      // `.on()`/asyncIterator paths in wrapStream) also guards its own call
+      // to instrumentRawStream, so this is defense-in-depth, not the only
+      // guard.
+      try {
+        const ctrl = (raw as { controller?: { signal?: AbortSignal } }).controller;
+        const sig = ctrl?.signal;
+        if (sig) {
+          if (sig.aborted) {
+            finalize(undefined, (sig as { reason?: unknown }).reason ?? new Error("aborted"));
+          } else {
+            sig.addEventListener(
+              "abort",
+              () =>
+                finalize(
+                  undefined,
+                  (sig as { reason?: unknown }).reason ?? new Error("aborted")
+                ),
+              { once: true }
+            );
+          }
+        }
+      } catch {
+        // Swallow — no abort-driven finalize wiring for this stream, but
+        // fall through to installing the Symbol.asyncIterator override
+        // below so normal iteration still drives accumulate()/finalize().
+      }
+      const acc: {
+        id?: string;
+        model?: string;
+        inputTokens?: number;
+        outputTokens?: number;
+        stopReason?: string;
+      } = {};
+      const originalIter = it[Symbol.asyncIterator]!.bind(it);
+      try {
+        it[Symbol.asyncIterator] = () => {
+          const inner = originalIter();
+          return {
+            next: () =>
+              runWithStore(storeSnapshot, () =>
+                inner.next().then(
+                  (res) => {
+                    // accumulate()/accToResponseMessage() inspect provider-owned
+                    // values (a proxy getter can throw; accToResponseMessage
+                    // JSON.parses input_json_delta, which may be malformed). A
+                    // successfully yielded item must NEVER become a rejected
+                    // next(): on any instrumentation failure, degrade telemetry
+                    // (finalize with no result) and return the original res.
+                    try {
+                      if (!res.done) accumulate(acc, res.value);
+                      else finalize(accToResponseMessage(acc), undefined);
+                    } catch {
+                      finalize(undefined, undefined);
+                    }
+                    return res;
+                  },
+                  (err) => {
+                    finalize(undefined, err);
+                    throw err;
+                  }
+                )
+              ),
+            return: (v?: unknown) =>
+              runWithStore(storeSnapshot, () => {
+                // Settle the inner iterator's cleanup BEFORE finalizing, so a
+                // cleanup rejection is recorded as ERROR rather than the span
+                // being closed OK while the caller receives a rejection.
+                const ret = inner.return
+                  ? inner.return(v)
+                  : Promise.resolve({ value: v, done: true as const });
+                return Promise.resolve(ret).then(
+                  (res) => {
+                    finalize(accToResponseMessage(acc), undefined); // early break — close OK
+                    return res;
+                  },
+                  (err) => {
+                    finalize(undefined, err); // cleanup rejected — record ERROR
+                    throw err; // propagate the original rejection unchanged
+                  }
+                );
+              }),
+            throw: (e?: unknown) =>
+              runWithStore(storeSnapshot, () => {
+                // The thrown value IS the error condition, so finalize ERROR
+                // with it regardless of the inner iterator's cleanup outcome.
+                finalize(undefined, e);
+                return inner.throw ? inner.throw(e) : Promise.reject(e);
+              }),
+          };
+        };
+      } catch {
+        // The resolved stream object is frozen/sealed or the property is
+        // non-writable — assigning Symbol.asyncIterator threw. A successful
+        // request must never become a rejected promise because OUR
+        // instrumentation couldn't attach; degrade gracefully (end the span
+        // with no telemetry) and hand back the untouched object. No Proxy
+        // fallback — that would change the stream's identity, which is its
+        // own hazard.
+        finalize(undefined, undefined);
+      }
+      return raw;
+    }
+
+    function instrumentSyncIterable(target: {
+      [Symbol.asyncIterator]?: () => AsyncIterator<unknown>;
+    }): void {
+      const originalIter = target[Symbol.asyncIterator]!.bind(target);
+      try {
+        target[Symbol.asyncIterator] = () => {
+          const inner = originalIter();
+          const wrapped: AsyncIterator<unknown> = {
+            next() {
+              return runWithStore(storeSnapshot, () => inner.next());
+            },
+            return(value?: unknown) {
+              return runWithStore(storeSnapshot, () =>
+                inner.return
+                  ? inner.return(value)
+                  : Promise.resolve({ value, done: true })
+              );
+            },
+            throw(err?: unknown) {
+              return runWithStore(storeSnapshot, () =>
+                inner.throw ? inner.throw(err) : Promise.reject(err)
+              );
+            },
+          };
+          return wrapped;
+        };
+      } catch {
+        // Same hazard class as instrumentRawStream above: the target is
+        // frozen/sealed or the property is non-writable. This call happens
+        // synchronously inside wrapStream itself (not inside a promise
+        // callback), so an uncaught throw here would surface as a
+        // SYNCHRONOUS exception out of the user's `.stream()`/`.create()`
+        // call — turning a successful request into a hard failure. Degrade
+        // gracefully instead: end the span with no telemetry and leave the
+        // iterable completely untouched (the failed assignment never took
+        // effect).
+        finalize(undefined, undefined);
+      }
+    }
+
+    function accumulate(acc: Record<string, unknown>, ev: unknown): void {
+      const e = ev as {
+        type?: string;
+        index?: number;
+        message?: ResponseMessage;
+        content_block?: { type?: string; id?: string; name?: string; text?: string };
+        delta?: {
+          type?: string;
+          stop_reason?: string;
+          text?: string;
+          partial_json?: string;
+        };
+        usage?: { output_tokens?: number };
+      };
+      if (e?.type === "message_start" && e.message) {
+        acc.id = e.message.id;
+        acc.model = e.message.model;
+        acc.inputTokens = e.message.usage?.input_tokens;
+        // Cached `create({stream:true})` requests carry cache token counts
+        // on message_start's usage (never on message_delta's) — without
+        // these, the synthesized ResponseMessage under-reports input usage
+        // (setChatResponseAttrs adds them into the total) and omits both
+        // cache attributes entirely, unlike the non-streaming and
+        // MessageStream (`.on("finalMessage")`) paths, which pass the SDK's
+        // own parsed usage straight through.
+        acc.cacheReadTokens = e.message.usage?.cache_read_input_tokens;
+        acc.cacheCreationTokens = e.message.usage?.cache_creation_input_tokens;
+      } else if (e?.type === "content_block_start" && typeof e.index === "number") {
+        // Assemble content blocks so the synthesized response carries
+        // `content` — without it, setChatResponseAttrs's `if (response.content)`
+        // block never runs on this raw-stream path, dropping
+        // gen_ai.output.messages, the gen_ai.choice event, and (critically)
+        // recordPendingToolCalls, so a streamed tool_use never links to its
+        // execute_tool span. Mirrors MessageStream's finalMessage assembly,
+        // minimally: text blocks and tool_use blocks only.
+        const blocks = (acc.blocks ??= {}) as Record<number, RawBlock>;
+        const cb = e.content_block;
+        if (cb?.type === "tool_use") {
+          blocks[e.index] = {
+            type: "tool_use",
+            id: cb.id,
+            name: cb.name,
+            jsonBuf: "",
+          };
+        } else if (cb?.type === "text") {
+          blocks[e.index] = { type: "text", text: cb.text ?? "" };
+        } else if (cb?.type) {
+          blocks[e.index] = { type: cb.type };
+        }
+      } else if (e?.type === "content_block_delta" && typeof e.index === "number") {
+        const blocks = (acc.blocks ??= {}) as Record<number, RawBlock>;
+        const b = blocks[e.index];
+        if (!b) return;
+        if (e.delta?.type === "text_delta" && typeof e.delta.text === "string") {
+          b.text = (b.text ?? "") + e.delta.text;
+        } else if (
+          e.delta?.type === "input_json_delta" &&
+          typeof e.delta.partial_json === "string"
+        ) {
+          b.jsonBuf = (b.jsonBuf ?? "") + e.delta.partial_json;
+        }
+      } else if (e?.type === "content_block_stop" && typeof e.index === "number") {
+        const blocks = (acc.blocks ??= {}) as Record<number, RawBlock>;
+        const b = blocks[e.index];
+        if (b?.type === "tool_use") {
+          // Parse the accumulated partial_json into the tool_use input; fall
+          // back to the raw string if the model streamed malformed JSON (the
+          // block still links via id/name, which is what tool-call linkage
+          // needs).
+          try {
+            b.input = b.jsonBuf ? JSON.parse(b.jsonBuf) : {};
+          } catch {
+            b.input = b.jsonBuf;
+          }
+        }
+      } else if (e?.type === "message_delta") {
+        if (e.delta?.stop_reason) acc.stopReason = e.delta.stop_reason;
+        if (e.usage?.output_tokens !== undefined) {
+          acc.outputTokens = e.usage.output_tokens;
+        }
+      }
+    }
+
+    // NOTE (parity, intentional divergence — self-audit round 5, item G):
+    // this synthesizes a FULL ResponseMessage (content, usage, stop_reason,
+    // id, model) from the raw SSE event stream, matching what the
+    // non-streaming `create()` path and `MessageStream`'s `finalMessage`
+    // event already carry. struct-sdk-python's `create(stream=True)` raw
+    // path does NOT do this reconstruction yet and emits none of these
+    // response-side attributes for that one call shape. This is TS being
+    // MORE complete than Python here, not a TS bug — do not remove it to
+    // "match" Python. Bringing Python's raw-stream path up to parity is a
+    // separate, independent follow-up.
+    function accToResponseMessage(
+      acc: Record<string, unknown>
+    ): ResponseMessage | undefined {
+      const blocks = acc.blocks as Record<number, RawBlock> | undefined;
+      if (acc.id === undefined && acc.inputTokens === undefined && !blocks) {
+        return undefined;
+      }
+      // Rebuild content in ascending block index, shaped like the SDK's own
+      // parsed message content so setChatResponseAttrs / iterToolUses read it
+      // identically to the non-streaming path.
+      let content: Array<Record<string, unknown>> | undefined;
+      if (blocks) {
+        content = Object.keys(blocks)
+          .map((k) => Number(k))
+          .sort((a, b) => a - b)
+          .map((i) => {
+            const b = blocks[i];
+            if (b.type === "tool_use") {
+              return { type: "tool_use", id: b.id, name: b.name, input: b.input ?? {} };
+            }
+            if (b.type === "text") {
+              return { type: "text", text: b.text ?? "" };
+            }
+            return { type: b.type };
+          });
+      }
+      return {
+        id: acc.id as string | undefined,
+        model: acc.model as string | undefined,
+        stop_reason: acc.stopReason as string | undefined,
+        content: content as ResponseMessage["content"],
+        usage: {
+          input_tokens: acc.inputTokens as number | undefined,
+          output_tokens: acc.outputTokens as number | undefined,
+          // Raw fields only — setChatResponseAttrs remains the single place
+          // that adds these into the reported total, matching the
+          // non-streaming/MessageStream contract exactly.
+          cache_read_input_tokens: acc.cacheReadTokens as number | undefined,
+          cache_creation_input_tokens: acc.cacheCreationTokens as
+            | number
+            | undefined,
+        },
+      };
+    }
+  };
+}
+
+interface RawBlock {
+  type: string;
+  id?: string;
+  name?: string;
+  text?: string;
+  jsonBuf?: string;
+  input?: unknown;
+}
+
+function setChatRequestAttrs(
+  span: Span,
+  params: CreateParams | undefined,
+  sdk: StructSDK,
+  logger: Logger | undefined,
+  provider = "anthropic"
+): void {
+  span.setAttribute(GEN_AI.OPERATION_NAME, "chat");
+  span.setAttribute(GEN_AI.PROVIDER_NAME, provider);
+
+  const model = params?.model ?? "unknown";
+  span.setAttribute(GEN_AI.REQUEST_MODEL, model);
+
+  const sessionId = getSessionId();
+  if (sessionId) {
+    span.setAttribute(GEN_AI.CONVERSATION_ID, sessionId);
+  }
+
+  if (params?.max_tokens !== undefined) {
+    span.setAttribute(GEN_AI.REQUEST_MAX_TOKENS, params.max_tokens);
+  }
+  if (params?.temperature !== undefined) {
+    span.setAttribute(GEN_AI.REQUEST_TEMPERATURE, params.temperature);
+  }
+  if (params?.top_p !== undefined) {
+    span.setAttribute(GEN_AI.REQUEST_TOP_P, params.top_p);
+  }
+  if (params?.top_k !== undefined) {
+    span.setAttribute(GEN_AI.REQUEST_TOP_K, params.top_k);
+  }
+  if (params?.stop_sequences && params.stop_sequences.length > 0) {
+    span.setAttribute(GEN_AI.REQUEST_STOP_SEQUENCES, params.stop_sequences);
+  }
+
+  if (Array.isArray(params?.messages)) {
+    span.setAttribute(STRUCT.INPUT_MESSAGE_COUNT, params.messages.length);
+    // Parent-prompt preview is CONTENT — never emit it in ContentCaptureMode.None.
+    // Deliberately kept in EventOnly: shipped behavior in both
+    // SDKs and what the waterfall UI reads.
+    if (sdk.captureContent) {
+      sharedPropagateUserPromptToParent(lastUserMessageParts(params.messages));
+    }
+  }
+
+  if (sdk.emitEvents && logger && Array.isArray(params?.messages)) {
+    emitAnthropicMessageEvents(logger, params.messages, params.system, span, provider);
+  }
+
+  if (sdk.emitSpanContent) {
+    if (Array.isArray(params?.messages)) {
+      span.setAttribute(GEN_AI.INPUT_MESSAGES, toInputMessages(params.messages));
+    }
+    if (params?.system) {
+      span.setAttribute(
+        GEN_AI.SYSTEM_INSTRUCTIONS,
+        toSystemInstructions(params.system)
+      );
+    }
+    if (params?.tools && Array.isArray(params.tools)) {
+      span.setAttribute(GEN_AI.TOOL_DEFINITIONS, safeJsonForTool(params.tools));
+    }
+  }
+}
+
+function setChatResponseAttrs(
+  span: Span,
+  sdk: StructSDK,
+  response: ResponseMessage,
+  logger: Logger | undefined,
+  provider = "anthropic"
+): void {
+  const usage = response.usage;
+  if (usage) {
+    const inputTokens = usage.input_tokens ?? 0;
+    const outputTokens = usage.output_tokens ?? 0;
+    const cacheRead = usage.cache_read_input_tokens ?? 0;
+    const cacheCreation = usage.cache_creation_input_tokens ?? 0;
+    // Anthropic's input_tokens excludes cached tokens — add them back for the true total.
+    span.setAttribute(
+      GEN_AI.USAGE_INPUT_TOKENS,
+      inputTokens + cacheRead + cacheCreation
+    );
+    span.setAttribute(GEN_AI.USAGE_OUTPUT_TOKENS, outputTokens);
+    if (cacheRead) {
+      span.setAttribute(GEN_AI.USAGE_CACHE_READ_INPUT_TOKENS, cacheRead);
+    }
+    if (cacheCreation) {
+      span.setAttribute(
+        GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS,
+        cacheCreation
+      );
+    }
+  }
+
+  if (response.model) {
+    span.setAttribute(GEN_AI.RESPONSE_MODEL, response.model);
+  }
+  if (response.stop_reason) {
+    span.setAttribute(GEN_AI.RESPONSE_FINISH_REASONS, [response.stop_reason]);
+  }
+  if (response.id) {
+    span.setAttribute(GEN_AI.RESPONSE_ID, response.id);
+  }
+
+  if (response.content) {
+    // Always runs — populates pending queue regardless of content-capture mode.
+    recordPendingToolCalls(response.content);
+
+    if (sdk.emitEvents && logger) {
+      emitAnthropicChoiceEvent(logger, response.content, response.stop_reason, span, provider);
+    }
+    if (sdk.emitSpanContent) {
+      span.setAttribute(
+        GEN_AI.OUTPUT_MESSAGES,
+        toOutputMessages(response.content, response.stop_reason)
+      );
+    }
+  }
+}
+
+function recordPendingToolCalls(contentBlocks: unknown): void {
+  const pairs = iterToolUses(contentBlocks);
+  if (pairs.length === 0) return;
+  // Ensure the current store has a slot — initializes a transient dict if we're
+  // not inside a struct.agent() scope (matches Python behavior).
+  ensurePendingToolCallsSlot();
+  pushPendingToolCalls(pairs);
+}
+
+
+// ---------------------------------------------------------------------------
+// Test-only exports — fault-isolation tests drive the wrappers directly
+// with a chosen tracer / sdk / logger triple. Not part of the public API
+// surface (consumers access these only through the patched Anthropic
+// prototype). Mirrors the Python `_wrap_create` / `_wrap_stream` private
+// helpers used in `tests/test_fault_isolation.py`.
+// ---------------------------------------------------------------------------
+
+/** @internal */
+export type _PatchContextForTest = PatchContext;
+
+/** @internal */
+export function _wrapCreateForTest(original: CreateMethod): CreateMethod {
+  return wrapCreate(original);
+}
+
+/** @internal */
+export function _wrapStreamForTest(original: StreamMethod): StreamMethod {
+  return wrapStream(original);
+}
+
+/** @internal */
+export function _setActivePatchCtxForTest(
+  ctx: PatchContext | undefined
+): void {
+  activePatchCtx.value = ctx;
+}

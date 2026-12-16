@@ -1,0 +1,51 @@
+[package]
+name = "struct-monitors"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+description = "One monitor check of the Struct monitor evaluator, from its claim to its last write-back, without I/O"
+
+[lib]
+path = "src/installed.rs"
+
+[dependencies]
+# The condition language supplies the read protocol, ordered JSON with distinct integer and float
+# types, Python-compatible float formatting and UTC timestamps with microsecond precision.
+struct-ql = { path = "../struct-ql" }
+# SHA-256 fingerprints for firings, each-new-row batches and `band_version` must match the stored
+# digests byte for byte.
+sha2 = "0.11.1"
+
+[dev-dependencies]
+# The in-memory store of one installation's tables the tests check monitors against. A test-only crate:
+# nothing but these tests depends on it.
+struct-monitors-test-store = { path = "../struct-monitors-test-store" }
+
+[[test]]
+name = "refusal"
+path = "tests/installed/refusal.rs"
+
+[[test]]
+name = "check"
+path = "tests/installed/check.rs"
+
+[[test]]
+name = "write_slot"
+path = "tests/installed/write_slot.rs"
+
+[[test]]
+name = "evaluation_cost"
+path = "tests/installed/evaluation_cost.rs"
+
+[[test]]
+name = "page_wait"
+path = "tests/installed/page_wait.rs"
+
+[[test]]
+name = "failure_lines"
+path = "tests/installed/failure_lines.rs"
+
+[[test]]
+name = "words"
+path = "tests/installed/words.rs"

@@ -1,0 +1,613 @@
+//! The Observation pipeline through the HTTP API, in memory: a draft is created and published, its
+//! configuration is built, an SDK pulls it with a signed ingest key and downloads the package, and
+//! the Observation consumer reads the encodings its batches name. A server put together without the
+//! Observation services answers their routes 500, after each route's own checks.
+
+use std::io::Read;
+use std::sync::Arc;
+
+use axum::body::Body;
+use http::Request;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use struct_api::auth::bootstrap::{ensure_admin_key, AdminKeySource};
+use struct_api::auth::signing::SigningSecret;
+use struct_api::observations::{
+    encodings_by_id, MemoryObservations, Observations, ObservationsConfig,
+};
+use struct_api::store::telemetry::{MemoryTelemetry, Telemetry};
+use struct_api::store::MemoryStore;
+use struct_api::time::{Clock, FixedClock, SystemClock};
+use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
+use tower::ServiceExt;
+
+const DOCUMENT: &str = r#"{"version": "0.1.0", "runtime": "python", "observations": [
+  {"id": "job.done", "description": "When a job finishes", "versions": [{"definition": {
+    "target": {"module": "acme.jobs", "symbol": "run"}, "at": {"event": "return"},
+    "capture": {"status": {"read": "result", "type": "int"}},
+    "emit": {"event": {"name": "job.done", "attributes": {"job.status": {"field": "status"}}},
+             "metrics": [{"type": "counter", "name": "jobs.finished", "unit": "{job}", "value": 1}]}}}]}]}"#;
+
+const CLIENT: [(&str, &str); 3] = [
+    ("X-Struct-Client", "struct-sdk-python/0.6.0"),
+    ("X-Struct-Native", "struct-sdk-native/0.1.13; module=0.1.13"),
+    (
+        "X-Struct-Capabilities",
+        "config:struct-config/1 artifact:sil-definition/1 native:cpython312 remote-disable",
+    ),
+];
+
+struct Server {
+    app: App,
+    admin: String,
+}
+
+impl Server {
+    async fn start() -> Self {
+        Self::start_with(Arc::new(SystemClock)).await
+    }
+
+    async fn start_with(clock: Arc<dyn Clock>) -> Self {
+        Self::start_with_installation(clock, ApiConfig::default().installation_id).await
+    }
+
+    async fn start_with_installation(clock: Arc<dyn Clock>, installation_id: String) -> Self {
+        let Self { app, admin } =
+            Self::without_observations_in(clock.clone(), installation_id).await;
+        let app = app.with_observations(Observations::new(
+            Arc::new(MemoryObservations::new(clock)),
+            ObservationsConfig {
+                build_in_background: false,
+                ..ObservationsConfig::default()
+            },
+        ));
+        Self { app, admin }
+    }
+
+    /// The key store and its administrator key, and no Observation services.
+    async fn without_observations(clock: Arc<dyn Clock>) -> Self {
+        Self::without_observations_in(clock, ApiConfig::default().installation_id).await
+    }
+
+    async fn without_observations_in(clock: Arc<dyn Clock>, installation_id: String) -> Self {
+        let store = Arc::new(MemoryStore::new());
+        let dir =
+            std::env::temp_dir().join(format!("struct-api-observations-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("admin-key");
+        ensure_admin_key(
+            store.as_ref(),
+            clock.as_ref(),
+            AdminKeySource::WriteTo(file.clone()),
+        )
+        .await
+        .unwrap();
+        let admin = std::fs::read_to_string(&file).unwrap().trim().to_owned();
+        std::fs::remove_dir_all(&dir).ok();
+        let app = App::new(AppParts {
+            store,
+            clock,
+            signing_secret: SigningSecret::generate("k1").unwrap(),
+            verify_only: Vec::new(),
+            config: ApiConfig {
+                installation_id,
+                ..ApiConfig::default()
+            },
+        });
+        Self { app, admin }
+    }
+
+    async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        key: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> (u16, Vec<u8>, http::HeaderMap) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "localhost")
+            .header("authorization", format!("Bearer {key}"));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = match body {
+            Some(json) => {
+                request = request.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&json).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = router(InstallationKeys::new(self.app.clone()), Limits::default())
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes, headers)
+    }
+
+    async fn json(&self, method: &str, uri: &str, key: &str, body: Option<Value>) -> (u16, Value) {
+        let (status, bytes, _) = self.call(method, uri, key, body, &[]).await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+}
+
+#[tokio::test]
+async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
+    let server = Server::start().await;
+    let admin = server.admin.clone();
+
+    // A draft, then its publication.
+    let (status, draft) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &admin,
+            Some(json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+                        "expectedTargetRevision": 0, "document": DOCUMENT,
+                        "operations": [{"kind": "addObservation", "observationId": "job.done"}]})),
+        )
+        .await;
+    assert_eq!(status, 201, "{draft}");
+    assert_eq!(draft["validation"]["findings"], json!([]));
+    let definition_id = draft["definitions"][0]["definitionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let draft_id = draft["id"].as_str().unwrap();
+    let (status, receipt) = server
+        .json(
+            "POST",
+            &format!("/api/observations/drafts/{draft_id}/publish"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["publicationRevision"], 1);
+    let scope_id = receipt["scopeId"].as_str().unwrap().to_owned();
+    // A retry returns the same receipt.
+    let (_, again) = server
+        .json(
+            "POST",
+            &format!("/api/observations/drafts/{draft_id}/publish"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(again, receipt);
+
+    // The configuration is preparing until it is built.
+    let (_, status_before) = server
+        .json(
+            "GET",
+            &format!("/api/observations/scopes/{scope_id}/publications/1"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status_before["deliveryStatus"], "preparing");
+    server.app.observations().unwrap().builder().drain().await;
+    let (_, status_after) = server
+        .json(
+            "GET",
+            &format!("/api/observations/scopes/{scope_id}/publications/1"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status_after["deliveryStatus"], "ready");
+
+    // The definition reads back with its authoring source.
+    let (_, definitions) = server
+        .json(
+            "GET",
+            &format!("/api/observations/definitions?id={definition_id}"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(definitions["missing"], json!([]));
+    assert!(definitions["definitions"][0]["source"]
+        .as_str()
+        .unwrap()
+        .contains("\"read\":\"result\""));
+
+    // An SDK pulls the configuration with a signed ingest key.
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &admin,
+            Some(json!({"name": "sdk"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{key}");
+    let ingest = key["token"].as_str().unwrap().to_owned();
+    let pair = "service=checkout&environment=production";
+    let (status, body, headers) = server
+        .call(
+            "GET",
+            &format!("/api/observations/runtime/config?{pair}"),
+            &ingest,
+            None,
+            &CLIENT,
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let descriptor: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(descriptor["kind"], "full");
+    assert_eq!(descriptor["scope"]["scopeId"], "local");
+    assert_eq!(descriptor["result"]["revision"], 1);
+    let artifact_id = descriptor["result"]["artifactId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
+    // A repeat poll holding the package is answered 304.
+    let mut conditional = CLIENT.to_vec();
+    conditional.push(("if-none-match", &etag));
+    conditional.push(("x-struct-base-artifact", &artifact_id));
+    let (status, _, _) = server
+        .call(
+            "GET",
+            &format!("/api/observations/runtime/config?{pair}"),
+            &ingest,
+            None,
+            &conditional,
+        )
+        .await;
+    assert_eq!(status, 304);
+
+    // It downloads the package: the definition with its encodings, and the Observation.
+    let (status, payload, headers) = server
+        .call(
+            "GET",
+            &format!("/api/observations/runtime/artifacts/{artifact_id}?{pair}"),
+            &ingest,
+            None,
+            &CLIENT,
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(headers.get("content-type").unwrap(), "application/gzip");
+    assert_eq!(
+        payload.len() as u64,
+        descriptor["compressedBytes"].as_u64().unwrap()
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(payload.as_slice())
+        .read_to_string(&mut text)
+        .unwrap();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{text}");
+    assert_eq!(records[0]["kind"], "definition");
+    assert_eq!(
+        records[0]["artifact"]["definition_id"],
+        definition_id.as_str()
+    );
+    let encodings = records[0]["encodings"].as_array().unwrap();
+    assert_eq!(encodings.len(), 2, "an event and a metric encoding");
+    assert_eq!(records[1]["kind"], "observation");
+    assert_eq!(records[1]["observationId"], "job.done");
+    assert!(records[1].get("description").is_none());
+
+    // The consumer reads the encodings a batch names, by ID; an unknown ID is left out.
+    let ids: Vec<[u8; 32]> = encodings
+        .iter()
+        .map(|item| {
+            let hex = item["id"].as_str().unwrap();
+            let mut id = [0u8; 32];
+            for (index, byte) in id.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap();
+            }
+            id
+        })
+        .chain([[7u8; 32]])
+        .collect();
+    let found = encodings_by_id(server.app.observations().unwrap().store(), &ids)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    for (id, text) in &found {
+        let parsed = struct_observation_codec::Definition::from_json(text.as_bytes()).unwrap();
+        assert_eq!(&parsed.encoding_id(), id);
+    }
+}
+
+#[tokio::test]
+async fn an_api_key_publishes_only_its_own_additions() {
+    let server = Server::start().await;
+    let admin = server.admin.clone();
+    let (_, key) = server
+        .json(
+            "POST",
+            "/api/api-keys/",
+            &admin,
+            Some(json!({"name": "agent", "scopes": ["observations:publish"]})),
+        )
+        .await;
+    let api = key["token"].as_str().unwrap().to_owned();
+    let body = json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+                      "expectedTargetRevision": 0, "document": DOCUMENT,
+                      "operations": [{"kind": "addObservation", "observationId": "job.done"}]});
+    let (_, by_admin) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &admin,
+            Some(body.clone()),
+        )
+        .await;
+    let (status, refused) = server
+        .json(
+            "POST",
+            &format!(
+                "/api/observations/drafts/{}/publish",
+                by_admin["id"].as_str().unwrap()
+            ),
+            &api,
+            None,
+        )
+        .await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        refused["detail"]["code"],
+        "api_key_observation_draft_not_permitted"
+    );
+    let (status, own) = server
+        .json("POST", "/api/observations/drafts", &api, Some(body))
+        .await;
+    assert_eq!(status, 201);
+    assert_eq!(own["createdBy"]["kind"], "api_key");
+    let (status, receipt) = server
+        .json(
+            "POST",
+            &format!(
+                "/api/observations/drafts/{}/publish",
+                own["id"].as_str().unwrap()
+            ),
+            &api,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{receipt}");
+}
+
+/// Entries written at one instant are listed by their IDs, newest first, and a page of one at a
+/// time, each continued from its cursor, gives the whole listing, every entry once.
+#[tokio::test]
+async fn history_pages_entries_of_one_instant_by_their_ids() {
+    let at = chrono::DateTime::parse_from_rfc3339("2026-12-03T14:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let server = Server::start_with(Arc::new(FixedClock::new(at))).await;
+    let admin = server.admin.clone();
+    let draft = |expected: i64| {
+        json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+               "expectedTargetRevision": expected, "document": DOCUMENT,
+               "operations": [{"kind": "addObservation", "observationId": "job.done"}]})
+    };
+    let (status, first) = server
+        .json("POST", "/api/observations/drafts", &admin, Some(draft(0)))
+        .await;
+    assert_eq!(status, 201, "{first}");
+    let publish = format!(
+        "/api/observations/drafts/{}/publish",
+        first["id"].as_str().unwrap()
+    );
+    let (status, receipt) = server.json("POST", &publish, &admin, None).await;
+    assert_eq!(status, 200, "{receipt}");
+    let (status, pending) = server
+        .json("POST", "/api/observations/drafts", &admin, Some(draft(1)))
+        .await;
+    assert_eq!(status, 201, "{pending}");
+
+    let listing = "/api/observations/history?includeDrafts=true";
+    let (status, all) = server.json("GET", listing, &admin, None).await;
+    assert_eq!(status, 200, "{all}");
+    let entries = all["entries"].as_array().unwrap();
+    let ids: Vec<&str> = entries.iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 2, "{all}");
+    assert!(entries.iter().all(|e| e["at"] == entries[0]["at"]), "{all}");
+    let mut by_id = ids.clone();
+    by_id.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(ids, by_id);
+
+    let mut paged: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(cursor) => format!("{listing}&limit=1&cursor={cursor}"),
+            None => format!("{listing}&limit=1"),
+        };
+        let (status, page) = server.json("GET", &uri, &admin, None).await;
+        assert_eq!(status, 200, "{page}");
+        for entry in page["entries"].as_array().unwrap() {
+            paged.push(entry["id"].as_str().unwrap().to_owned());
+        }
+        match page["nextCursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+        assert!(
+            paged.len() <= ids.len(),
+            "the pages repeat entries: {paged:?}"
+        );
+    }
+    assert_eq!(paged, ids);
+}
+
+/// A server put together without the Observation services: each Observation route makes its own
+/// checks first (the key, the input, an ingest key's pair), then answers 500, and no services are
+/// made for it in memory.
+#[tokio::test]
+async fn without_the_observation_services_their_routes_answer_500_after_their_own_checks() {
+    let Server { app, admin } = Server::without_observations(Arc::new(SystemClock)).await;
+    // Telemetry is there, so the scope check gets as far as the Observations.
+    let app = app.with_telemetry(Telemetry::new(Arc::new(MemoryTelemetry::default())));
+    let server = Server { app, admin };
+    let admin = server.admin.clone();
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &admin,
+            Some(json!({"name": "sdk", "observationGrants": [{"serviceName": "checkout", "environment": "production"}]})),
+        )
+        .await;
+    assert_eq!(status, 200, "{key}");
+    let ingest = key["token"].as_str().unwrap().to_owned();
+    let adding = json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+                        "expectedTargetRevision": 0, "document": DOCUMENT,
+                        "operations": [{"kind": "addObservation", "observationId": "job.done"}]});
+
+    let internal = json!({"detail": "Internal Server Error"});
+    for (method, uri, key, body) in [
+        ("GET", "/api/observations/previews", &admin, None),
+        ("GET", "/api/observations/scopes", &admin, None),
+        ("GET", "/api/observations", &admin, None),
+        (
+            "GET",
+            "/api/observations/scopes/scope-1/verify",
+            &admin,
+            None,
+        ),
+        (
+            "POST",
+            "/api/observations/drafts",
+            &admin,
+            Some(adding.clone()),
+        ),
+        (
+            "GET",
+            "/api/observations/runtime/config?service=checkout&environment=production",
+            &ingest,
+            None,
+        ),
+    ] {
+        // Asked twice: the second request finds no services made by the first.
+        for _ in 0..2 {
+            let (status, answer) = server.json(method, uri, key, body.clone()).await;
+            assert_eq!((status, &answer), (500, &internal), "{method} {uri}");
+        }
+    }
+    assert!(server.app.observations().is_none());
+
+    // What a route checks before it reads the services answers as it does with them.
+    let (status, _) = server
+        .json("POST", "/api/observations/drafts", "", Some(adding))
+        .await;
+    assert_eq!(status, 401);
+    let (status, invalid) = server
+        .json("POST", "/api/observations/drafts", &admin, Some(json!({})))
+        .await;
+    assert_eq!(status, 422, "{invalid}");
+    let (status, denied) = server
+        .json(
+            "GET",
+            "/api/observations/runtime/config?service=billing&environment=production",
+            &ingest,
+            None,
+        )
+        .await;
+    assert_eq!(status, 403, "{denied}");
+    assert_eq!(
+        denied["detail"]["code"],
+        "observation_configuration_not_permitted"
+    );
+    assert!(server.app.observations().is_none());
+}
+
+#[tokio::test]
+async fn runtime_descriptors_emit_the_configured_installation_scope_id() {
+    let server = Server::start_with_installation(Arc::new(SystemClock), "prod-eu".into()).await;
+    let admin = server.admin.clone();
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &admin,
+            Some(json!({"name": "sdk"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{key}");
+    let ingest = key["token"].as_str().unwrap().to_owned();
+    let uri = "/api/observations/runtime/config?service=checkout&environment=production";
+
+    // Unpublished empty full descriptor.
+    let (status, body, _) = server.call("GET", uri, &ingest, None, &CLIENT).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let empty: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(empty["kind"], "full");
+    assert_eq!(empty["scope"]["scopeId"], "prod-eu");
+
+    // Unapproved client disabled descriptor.
+    let (status, body, _) = server.call("GET", uri, &ingest, None, &[]).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let unapproved: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(unapproved["kind"], "disabled");
+    assert_eq!(unapproved["reason"]["code"], "client_not_approved");
+    assert_eq!(unapproved["scope"]["scopeId"], "prod-eu");
+
+    // Published full descriptor.
+    let (status, draft) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &admin,
+            Some(json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+                        "expectedTargetRevision": 0, "document": DOCUMENT,
+                        "operations": [{"kind": "addObservation", "observationId": "job.done"}]})),
+        )
+        .await;
+    assert_eq!(status, 201, "{draft}");
+    let draft_id = draft["id"].as_str().unwrap();
+    let (status, receipt) = server
+        .json(
+            "POST",
+            &format!("/api/observations/drafts/{draft_id}/publish"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{receipt}");
+    server.app.observations().unwrap().builder().drain().await;
+    let (status, body, _) = server.call("GET", uri, &ingest, None, &CLIENT).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let published: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(published["kind"], "full");
+    assert_eq!(published["result"]["revision"], 1);
+    assert_eq!(published["scope"]["scopeId"], "prod-eu");
+
+    // Switch routes are removed (404).
+    let (status, _) = server
+        .json("GET", "/api/observations/switch", &admin, None)
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = server
+        .json(
+            "PUT",
+            "/api/observations/switch",
+            &admin,
+            Some(json!({"enabled": false, "reason": "maintenance"})),
+        )
+        .await;
+    assert_eq!(status, 404);
+}

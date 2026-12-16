@@ -1,0 +1,211 @@
+# What the collector adds to config.yaml when Struct runs with a Kafka or Redpanda: it reads the
+# OTLP topics ingest writes to and inserts what it reads into the tables.
+#
+#   otelcol-contrib --config config.yaml --config kafka.yaml
+#
+# Set KAFKA_BROKERS to the brokers as a YAML list, such as ["kafka-1:9092","kafka-2:9092"], and
+# KAFKA_TOPIC_PREFIX to the Struct binary's STRUCT_KAFKA_TOPIC_PREFIX (struct- by default). For TLS
+# or a login, add a file of your own that sets `tls` and `auth.sasl` on each receiver; the Struct
+# image writes one from its STRUCT_KAFKA_* settings.
+#
+# A record's offset is committed only once ClickHouse has stored it, so a collector that stops or
+# dies, or a ClickHouse that does not answer, leaves the records it has not stored in the topic, and
+# the next collector of the group reads them again. Each copy of Struct runs a collector that joins
+# the same consumer groups, and the copies share the partitions.
+#
+# A receiver decodes a topic with one encoding, so there is one topic per signal and encoding, and
+# each receiver has its own consumer group: a rebalance of one never pauses the others.
+
+receivers:
+  kafka/traces_proto:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-traces-proto
+    # When a collector joins or leaves, only the partitions that change owner move.
+    group_rebalance_strategies: &rebalance [cooperative-sticky]
+    # A new group starts at the oldest record kept, so nothing ingest wrote before the first
+    # collector joined is skipped.
+    initial_offset: earliest
+    traces:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-traces-proto
+      encoding: otlp_proto
+    # Up to 16 records of a partition are inserted at once, each its own INSERT that waits for
+    # ClickHouse. The receiver commits only the run of finished records at the front, so a record
+    # is committed once it and every record before it in its partition are stored. bytes bounds
+    # what a partition holds behind a record that is still being retried. One slow partition does
+    # not hold up the others.
+    partition_processing: &partitions
+      independent: true
+      max_prefetch:
+        batches: 1
+      max_in_flight:
+        records: 16
+        bytes: 262144
+        window: cross_fetch
+    autocommit: &autocommit
+      enable: true
+      interval: 1s
+    message_marking: &marking
+      # Commit a record only after its INSERT returned (wait_for_result, below). A failure that
+      # may pass is retried with no end: the partition waits, and nothing is dropped.
+      after: true
+      on_error: false
+      # A permanent failure is a record the collector cannot decode as OTLP of its topic's
+      # encoding: it is skipped, and the receiver counts it. Ingest checks JSON's top level and
+      # protobuf's message structure before it writes, so only a deeper decoding error gets here.
+      on_permanent_error: true
+    # Every field is set: the receiver gives none of them a default.
+    error_backoff: &backoff
+      enabled: true
+      initial_interval: 1s
+      multiplier: 1.5
+      randomization_factor: 0.5
+      max_interval: 30s
+      max_elapsed_time: 0s
+
+  kafka/traces_json:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-traces-json
+    group_rebalance_strategies: *rebalance
+    initial_offset: earliest
+    traces:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-traces-json
+      encoding: otlp_json
+    partition_processing: *partitions
+    autocommit: *autocommit
+    message_marking: *marking
+    error_backoff: *backoff
+
+  kafka/metrics_proto:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-metrics-proto
+    group_rebalance_strategies: *rebalance
+    initial_offset: earliest
+    metrics:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-metrics-proto
+      encoding: otlp_proto
+    partition_processing: *partitions
+    autocommit: *autocommit
+    message_marking: *marking
+    error_backoff: *backoff
+
+  kafka/metrics_json:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-metrics-json
+    group_rebalance_strategies: *rebalance
+    initial_offset: earliest
+    metrics:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-metrics-json
+      encoding: otlp_json
+    partition_processing: *partitions
+    autocommit: *autocommit
+    message_marking: *marking
+    error_backoff: *backoff
+
+  kafka/logs_proto:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-logs-proto
+    group_rebalance_strategies: *rebalance
+    initial_offset: earliest
+    logs:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-logs-proto
+      encoding: otlp_proto
+    partition_processing: *partitions
+    autocommit: *autocommit
+    message_marking: *marking
+    error_backoff: *backoff
+
+  kafka/logs_json:
+    brokers: ${env:KAFKA_BROKERS}
+    client_id: struct-collector
+    group_id: ${env:KAFKA_TOPIC_PREFIX}collector-logs-json
+    group_rebalance_strategies: *rebalance
+    initial_offset: earliest
+    logs:
+      topics:
+        - ${env:KAFKA_TOPIC_PREFIX}otlp-logs-json
+      encoding: otlp_json
+    partition_processing: *partitions
+    autocommit: *autocommit
+    message_marking: *marking
+    error_backoff: *backoff
+
+processors:
+  # A metric with no data (no gauge, sum, histogram or summary) passes ingest's checks, and the
+  # exporter refuses every INSERT of a record that holds one, with an error it is never told is
+  # permanent: the record would be retried for ever and hold up its partition. Dropping that metric
+  # alone lets the rest of the record be written, including records already in the topics.
+  filter/untyped_metrics:
+    error_mode: ignore
+    metrics:
+      metric:
+        - type == METRIC_DATA_TYPE_NONE
+
+exporters:
+  # An exporter of its own, because it must not return until ClickHouse has the rows: the queue
+  # holds each record's pipeline call open until its INSERT is done (wait_for_result), and
+  # wait_for_async_insert makes ClickHouse answer only once the rows are written. The batch
+  # processor of config.yaml's pipelines is left out of these for the same reason.
+  #
+  # Each record is its own INSERT per table (min_size 0), or several in order when it holds more
+  # than 2,000 items, never merged with another record. A record read again after a crash or a
+  # rebalance is then sent as the same INSERTs, which ClickHouse drops while they are within the
+  # tables' deduplication window.
+  clickhouse/kafka:
+    endpoint: "${env:CLICKHOUSE_ENDPOINT}"
+    database: "${env:CLICKHOUSE_DATABASE}"
+    username: "${env:CLICKHOUSE_USERNAME}"
+    password: "${env:CLICKHOUSE_PASSWORD}"
+    create_schema: false
+    async_insert: true
+    connection_params:
+      wait_for_async_insert: "1"
+      async_insert_deduplicate: "1"
+      # The insert-time views count an INSERT the table dropped as a repeat only with this.
+      deduplicate_blocks_in_dependent_materialized_views: "1"
+      # A client option, read from the address: each signal's exporter opens at most this many
+      # connections, one for each insert in flight.
+      max_open_conns: "16"
+    compress: lz4
+    timeout: 30s
+    sending_queue:
+      enabled: true
+      wait_for_result: true
+      block_on_overflow: true
+      num_consumers: 16
+      queue_size: 64
+      # flush_timeout must be positive; with min_size 0 nothing waits for it.
+      batch:
+        flush_timeout: 100ms
+        sizer: items
+        min_size: 0
+        max_size: 2000
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 10s
+      max_elapsed_time: 60s
+
+service:
+  pipelines:
+    traces/kafka:
+      receivers: [kafka/traces_proto, kafka/traces_json]
+      processors: [memory_limiter]
+      exporters: [clickhouse/kafka]
+    metrics/kafka:
+      receivers: [kafka/metrics_proto, kafka/metrics_json]
+      processors: [memory_limiter, filter/untyped_metrics]
+      exporters: [clickhouse/kafka]
+    logs/kafka:
+      receivers: [kafka/logs_proto, kafka/logs_json]
+      processors: [memory_limiter]
+      exporters: [clickhouse/kafka]

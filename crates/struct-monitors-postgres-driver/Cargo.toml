@@ -1,0 +1,29 @@
+[package]
+name = "struct-monitors-postgres"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+publish = false
+description = "The PostgreSQL MonitorStore of the Rust monitor evaluator: every read and fenced write of one check, as the Python repositories run them"
+
+[lib]
+path = "src/installed.rs"
+
+[dependencies]
+# The check this store serves: the `MonitorStore` trait, its rows and outcomes, and the pure parts
+# of the latest-outcome record and Python-compatible JSON formatting.
+struct-monitors = { path = "../struct-monitors" }
+# Ordered JSON with integers apart from floats, and UTC microsecond times.
+struct-ql = { path = "../struct-ql" }
+# Use the same sqlx driver as struct-ingest for PostgreSQL and PgBouncer.
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+# The write guard's connection slots (`tokio::sync::Semaphore`); sqlx already runs on tokio.
+tokio = { version = "1", features = ["sync"] }
+struct-monitors-postgres-core = { path = "../struct-monitors-postgres" }
+
+[dev-dependencies]
+struct-monitors-postgres-core = { path = "../struct-monitors-postgres" }
+# `net` and `io-util`: the meter's unit tests answer sqlx from a stand-in server.
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+# Apply the struct-store migrations to the PostgreSQL test schema (`MONITOR_STORE_TEST_SCHEMA`).
+struct-store = { path = "../struct-store" }

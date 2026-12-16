@@ -1,0 +1,66 @@
+---
+title: 'Render'
+description: 'Render logs.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/render.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Render logs.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect Render to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/render.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect Render so Struct Agent can read logs for the selected services. Verify the intended account and service scope.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog render --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `RENDER_API_KEY`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect render
+```
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct reads
+
+Application logs from your Render services and deploy events, so errors can be matched to the deploy that introduced them.
+
+## Permissions
+
+<Permissions />
+
+</div>

@@ -1,0 +1,119 @@
+"""Synthetic round trip through collection, evaluation and delivery. Run to print both reviews."""
+
+import unittest
+
+import context
+import run
+from test_review import AUTHOR, BOT, FILE, HEAD, OWNER, PR, REPO, Service, command
+from test_verdict import NATURAL, OBSERVATION, cell, live_detail, sample_result
+
+
+def trial():
+    api = Service()
+    event = {
+        "repository": REPO,
+        "action": "opened",
+        "sender": AUTHOR,
+        "pull_request": PR,
+    }
+    results = []
+    row = sample_result()
+    row.update(routine=False, summary="Shutdown now accepts a timeout override.")
+    choice = {
+        "key": "timeout",
+        "kind": "product",
+        "title": "Timeout",
+        "before": "Fixed at five seconds",
+        "after": "Configurable timeout, default 5 seconds",
+        "confirmation_comment_id": 0,
+        "confirmation_quote": "",
+        "path": FILE["filename"],
+        "line": 6,
+    }
+    row["decisions"] = [choice]
+    requirement = row["requirements"][0]
+    requirement.update(
+        change="changed",
+        decision_key="timeout",
+        code=cell("covered", "src/task.py uses the supplied timeout when set."),
+        product=cell(
+            "updated", "The shutdown guide documents the override and default."
+        ),
+        live=cell(
+            "missing",
+            "Install this SDK and delay the receiver for ten seconds. "
+            "Check that shutdown without an override returns within five seconds.",
+        ),
+    )
+
+    def send(number, fields):
+        results.append(fields)
+        review = {
+            **fields,
+            "id": len(results),
+            "user": {"type": "Bot", "login": BOT, "id": 15},
+            "state": "COMMENTED",
+        }
+        api.rows["pulls/3/reviews"].append(review)
+        for comment in fields["comments"]:
+            api.rows["pulls/3/comments"].append(
+                {**comment, "id": 30, "user": review["user"]}
+            )
+        return review
+
+    def deliver(trigger):
+        _, packet = context.review_context(api, trigger, BOT)
+        run.deliver(
+            api,
+            trigger,
+            BOT,
+            {"fingerprint": run.fingerprint(packet, row), "result": row},
+            send,
+        )
+
+    deliver(event)
+    api.rows["pulls/3/comments"].append(
+        {
+            "id": 31,
+            "user": OWNER,
+            "author_association": "MEMBER",
+            "in_reply_to_id": 30,
+            "body": NATURAL,
+            "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r31",
+            "created_at": "2026-01-01T11:00:00Z",
+            "updated_at": "2026-01-01T11:00:00Z",
+            "commit_id": HEAD,
+            "pull_request_review_id": 8,
+        }
+    )
+    api.pr["body"] = (
+        f"Delayed the receiver for 10 s.\nInstalled the candidate built at {HEAD}. {OBSERVATION}"
+    )
+    choice.update(confirmation_comment_id=31, confirmation_quote=NATURAL)
+    requirement["live"] = cell("pass", live_detail())
+    deliver(command())
+    return results
+
+
+class Trial(unittest.TestCase):
+    def test_round_trip(self):
+        first, second = trial()
+        self.assertEqual(len(first["comments"]), 1)
+        self.assertIn("Changes requested", first["body"])
+        self.assertFalse(second["comments"])
+        self.assertIn("Confirmed by owner", second["body"])
+        self.assertIn("live evidence addressed", second["body"])
+        self.assertIn("Human review required", second["body"])
+        for review in first, second:
+            self.assertEqual(set(review), {"commit_id", "body", "comments"})
+
+
+if __name__ == "__main__":
+    print(
+        "# Example feedback\n\nSynthetic input and output. The accounts, paths, links, measurements and commits are illustrative.\n"
+    )
+    for review in trial():
+        print(review["body"].split("<!--", 1)[0])
+        for comment in review["comments"]:
+            print("Inline question on the changed line\n")
+            print(comment["body"].split("<!--", 1)[0])

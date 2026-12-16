@@ -1,0 +1,27 @@
+[package]
+name = "struct-alerts"
+version = "0.1.0"
+description = "Struct's alert templates: the words, small lines and Slack text of an alert, as pure functions with no I/O."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Areas are added in parallel, each in files of its own: they change neither this manifest nor a
+# lock file. A crate one needs that is not here is a question for review first, because it enters
+# the image's list of crates too (image/licenses/rust-crates.tsv).
+[dependencies]
+# A firing's instants are UTC times, as in struct-notify. No `clock` feature: the caller passes the
+# time, so nothing here reads one.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+# Time zones as Python's zoneinfo reads them (`zone`), from the IANA rules compiled into the crate:
+# no file of the machine is read. Pinned exactly, so the rules change only with a reviewed bump;
+# 0.10.4 holds the IANA release 2025b.
+chrono-tz = "=0.10.4"
+# hashlib's SHA-256, which the card's digest is made with (`py::sha256_hex`): the version
+# struct-telemetry already builds.
+sha2 = "0.10"
+# The monitor document, its presentation and its units come from Struct QL, and so does the JSON
+# value the areas read and write as Python's json module does (`struct_ql::json::Json`: objects
+# keep their order, integers stay apart from floats, a float is read from its own text). The
+# golden replays read every recorded case with it.
+struct-ql = { path = "../struct-ql" }

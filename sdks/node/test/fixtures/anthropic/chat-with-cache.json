@@ -1,0 +1,17 @@
+{
+  "id": "msg_01CACHE1234",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-3-5-sonnet-20241022",
+  "content": [
+    { "type": "text", "text": "Using cached context." }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 100,
+    "cache_read_input_tokens": 200,
+    "cache_creation_input_tokens": 50,
+    "output_tokens": 30
+  }
+}

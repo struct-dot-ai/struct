@@ -1,0 +1,68 @@
+---
+title: 'BigQuery'
+description: 'Connect BigQuery for read-only querying during investigations.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/bigquery.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect BigQuery for read-only querying during investigations.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect BigQuery to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/bigquery.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect BigQuery so Struct Agent can run read-only queries during investigations. Verify the requested dataset access and preserve read-only grants.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog bigquery --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `BIGQUERY_CREDENTIALS_JSON`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect bigquery --project <project-id> --key-file <key-file>
+```
+
+Use a dedicated service account with read access to the selected data. Supply its JSON key with `--key-file` or `GOOGLE_APPLICATION_CREDENTIALS`; keep the file outside source control. BigQuery requires the Pro plan. Struct rejects project-level BigQuery write access when its check can verify it. `--dataset` and `--location` are optional.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct does with it
+
+Answers data questions during investigations and measures the impact of [Issues](/agent/jobs/issues) with live queries you can inspect.
+
+## Permissions
+
+<Permissions />
+
+</div>

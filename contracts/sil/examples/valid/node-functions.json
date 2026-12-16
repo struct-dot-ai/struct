@@ -1,0 +1,258 @@
+{
+  "version": "0.1.0",
+  "runtime": "node",
+  "observations": [
+    {
+      "id": "planner.plan.started",
+      "description": "Each plan an instance starts, with its receiver's ID and its step limit.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.prototype.plan"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "capture": {
+              "planner": {
+                "read": "args['this'].id",
+                "type": "string"
+              },
+              "limit": {
+                "read": "args['maxSteps']",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "planner.plan.started",
+                "attributes": {
+                  "planner.id": {
+                    "field": "planner"
+                  },
+                  "planner.max_steps": {
+                    "field": "limit"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "planner.plan.steps",
+      "description": "How many steps the static factory of the same name plans.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.plan"
+            },
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "steps": {
+                "read": "result.steps.length",
+                "type": "int"
+              }
+            },
+            "emit": {
+              "metrics": [
+                {
+                  "type": "histogram",
+                  "name": "planner.plan.steps",
+                  "unit": "{step}",
+                  "value": {
+                    "field": "steps"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent.validate.failed",
+      "description": "Each failure of the validator nested in createAgent.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/agent.ts",
+              "symbol": "createAgent.validate"
+            },
+            "at": {
+              "event": "unwind"
+            },
+            "capture": {
+              "kind": {
+                "read": "exception.type",
+                "type": "string"
+              },
+              "message": {
+                "read": "exception.message",
+                "type": "string"
+              },
+              "cancelled": {
+                "read": "exception.is_cancellation",
+                "type": "bool"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "agent.validate.failed",
+                "severity": "error",
+                "attributes": {
+                  "agent.failure.kind": {
+                    "field": "kind"
+                  },
+                  "agent.failure.message": {
+                    "field": "message"
+                  },
+                  "agent.failure.cancelled": {
+                    "field": "cancelled"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "agent.search.trace",
+      "description": "Traces the search tool held in an object literal, with its query and result count.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/tools/search.ts",
+              "symbol": "agent.tools.search.execute"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              },
+              "capture": {
+                "query": {
+                  "read": "args['query']",
+                  "type": "string"
+                }
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "agent.search",
+                "kind": "internal",
+                "parent": "current",
+                "attributes": {
+                  "search.query": {
+                    "field": "query"
+                  }
+                }
+              }
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "count": {
+                    "read": "result['hits'].length",
+                    "type": "int"
+                  }
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "attributes": {
+                      "search.results": {
+                        "field": "count"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "span_update": {
+                    "target": "observation",
+                    "status": {
+                      "code": "error"
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "jobs.run.duration",
+      "description": "How long each run of the job's top-level function takes, in an unscoped package.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "jobs/src/run.js",
+              "symbol": "run"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "elapsed": {
+                    "read": "duration_s",
+                    "type": "float"
+                  }
+                },
+                "emit": {
+                  "metrics": [
+                    {
+                      "type": "histogram",
+                      "name": "jobs.run.duration",
+                      "unit": "s",
+                      "value": {
+                        "field": "elapsed"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

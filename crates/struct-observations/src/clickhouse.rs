@@ -1,0 +1,426 @@
+//! The typed writer's ClickHouse client: inserts over HTTP(S) as the writer's login, with the
+//! writer's insert settings, at most [`INSERTS_IN_FLIGHT`] at once per process; and the cache of
+//! catalog rows already written.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::sync::{watch, Semaphore};
+
+/// Inserts one process holds in flight, whatever it reads; a login's concurrency caps derive from
+/// it. Each insert waits for its flush, up to [`FLUSH_WINDOW_MS`], holding its permit and its
+/// connection, so a process writes at most this many inserts per window when every permit is
+/// taken: 64, the collector's connections per signal.
+pub const INSERTS_IN_FLIGHT: usize = 64;
+/// Bytes of insert bodies one process holds at once: an insert reserves its planned size before
+/// its body is built and releases it with its permit. Four inserts at the 16 MiB cap
+/// (`typed::MAX_INSERT_BYTES`), as many as the consumer held in flight before the fixed window:
+/// ClickHouse holds about 49 MiB for each such insert while it waits in its window, so two
+/// replicas stay under the writer login's 512 MB per server (revision 040), the same replicas x
+/// per-process rule as its query cap. It bounds only when bodies are built, never their bytes or
+/// their cuts.
+pub const INSERT_BYTES_IN_FLIGHT: usize = 64 << 20;
+/// How long ClickHouse holds a table's asynchronous insert buffer before it writes it as a part:
+/// fixed, the collector's window, so one part takes every insert of the window.
+pub const FLUSH_WINDOW_MS: &str = "3000";
+/// The typed writer's insert settings (the writer's settings profile may hold them too; sending
+/// them keeps an insert the same under any profile): deduplicated asynchronous inserts, flushed
+/// a fixed [`FLUSH_WINDOW_MS`] after the buffer's first insert (the adaptive timer, which flushes
+/// sooner when inserts are sparse, is off). Every insert into a table sends the same query and
+/// settings, so ClickHouse buffers them together.
+/// Also `throw_on_max_partitions_per_insert_block = 0`: inserts are cut at 100 record days
+/// (`typed::MAX_INSERT_DAYS`), but an asynchronous flush can join several inserts into one block,
+/// and a block over `max_partitions_per_insert_block` must not refuse every insert in it forever.
+pub const INSERT_SETTINGS: [(&str, &str); 6] = [
+    ("async_insert", "1"),
+    ("wait_for_async_insert", "1"),
+    ("async_insert_busy_timeout_max_ms", FLUSH_WINDOW_MS),
+    ("async_insert_use_adaptive_busy_timeout", "0"),
+    ("async_insert_deduplicate", "1"),
+    ("throw_on_max_partitions_per_insert_block", "0"),
+];
+/// One insert attempt, flush wait included, before it is given up and retried.
+pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
+pub const CATALOG_CACHE_ENTRIES: u64 = 200_000;
+/// How long past its record day's end a cache entry is kept: a late record of that day still
+/// finds it, and an entry for a past day is dropped before any current one is evicted.
+pub const CATALOG_CACHE_GRACE: Duration = Duration::from_secs(3_600);
+
+/// Where and as whom the typed writer inserts.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// e.g. `https://host:8443`.
+    pub endpoint: String,
+    pub username: String,
+    pub password: String,
+    pub database: String,
+    pub timeout: Duration,
+}
+
+impl Settings {
+    /// `CLICKHOUSE_ENDPOINT`, `CLICKHOUSE_USERNAME` (`observation_writer`), `CLICKHOUSE_PASSWORD`,
+    /// `CLICKHOUSE_DATABASE` (default `default`) and `OBSERVATION_CLICKHOUSE_TIMEOUT_MS`
+    /// (default 30 000), as the collector names the first four.
+    pub fn from_env() -> Result<Self, String> {
+        let required = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("{name} must be set for typed output"))
+        };
+        let timeout = match std::env::var("OBSERVATION_CLICKHOUSE_TIMEOUT_MS") {
+            Err(_) => DEFAULT_INSERT_TIMEOUT,
+            Ok(text) => Duration::from_millis(
+                text.parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms > 0)
+                    .ok_or_else(|| {
+                        format!("OBSERVATION_CLICKHOUSE_TIMEOUT_MS must be a positive count of milliseconds, not {text:?}")
+                    })?,
+            ),
+        };
+        Ok(Self {
+            endpoint: required("CLICKHOUSE_ENDPOINT")?
+                .trim_end_matches('/')
+                .to_string(),
+            username: required("CLICKHOUSE_USERNAME")?,
+            password: required("CLICKHOUSE_PASSWORD")?,
+            database: std::env::var("CLICKHOUSE_DATABASE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "default".into()),
+            timeout,
+        })
+    }
+}
+
+/// The HTTP client, with the in-flight bound. A clone shares the client and the bound.
+#[derive(Clone)]
+pub struct ClickHouse {
+    client: reqwest::Client,
+    settings: Settings,
+    permits: Arc<Semaphore>,
+    /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
+    kib: Arc<Semaphore>,
+    kib_total: u32,
+}
+
+impl ClickHouse {
+    /// A client holding at most [`INSERTS_IN_FLIGHT`] inserts in flight: the typed writer's.
+    pub fn new(settings: Settings) -> Result<Self, String> {
+        Self::with_permits(settings, INSERTS_IN_FLIGHT)
+    }
+
+    /// A client holding at most `permits` inserts in flight.
+    pub fn with_permits(settings: Settings, permits: usize) -> Result<Self, String> {
+        Self::with_bounds(settings, permits, INSERT_BYTES_IN_FLIGHT)
+    }
+
+    /// A client holding at most `permits` inserts and `bytes` of their bodies at once.
+    pub fn with_bounds(settings: Settings, permits: usize, bytes: usize) -> Result<Self, String> {
+        let kib_total = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
+        let client = http_client(settings.timeout, &[])?;
+        Ok(Self {
+            client,
+            settings,
+            permits: Arc::new(Semaphore::new(permits)),
+            kib: Arc::new(Semaphore::new(kib_total as usize)),
+            kib_total,
+        })
+    }
+
+    /// This client, its TLS trusting `roots` as well as the public certificate authorities built
+    /// in: for a ClickHouse whose certificate a private authority signed. Its connections are made
+    /// afresh; its bounds stay as they were, shared with its clones.
+    pub fn trusting(mut self, roots: &[reqwest::Certificate]) -> Result<Self, String> {
+        self.client = http_client(self.settings.timeout, roots)?;
+        Ok(self)
+    }
+
+    /// One insert attempt into `table`, whose body is `bytes` long. It waits for one of the
+    /// process's [`INSERTS_IN_FLIGHT`] permits and for `bytes` of [`INSERT_BYTES_IN_FLIGHT`]
+    /// before calling `body`, and releases both before the caller's backoff. The live writer
+    /// builds every body, catalog, event and span, only inside `body`; the replay's catalog
+    /// bodies are built beforehand and copied per attempt.
+    pub async fn insert(
+        &self,
+        table: &str,
+        columns: &[(&str, &str)],
+        bytes: usize,
+        body: impl FnOnce() -> Vec<u8>,
+    ) -> Result<(), String> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| "insert permits closed".to_string())?;
+        let kib = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.kib_total);
+        let _bytes = self
+            .kib
+            .acquire_many(kib)
+            .await
+            .map_err(|_| "insert permits closed".to_string())?;
+        let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
+        let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
+        query.extend(INSERT_SETTINGS);
+        let response = self
+            .client
+            .post(format!("{}/", self.settings.endpoint))
+            .basic_auth(&self.settings.username, Some(&self.settings.password))
+            .query(&query)
+            .body(body())
+            .send()
+            .await
+            .map_err(|error| format!("insert into {table}: {error}"))?;
+        let status = response.status();
+        let exception = response
+            .headers()
+            .get("x-clickhouse-exception-code")
+            .and_then(|code| code.to_str().ok())
+            .map(str::to_string);
+        if status.is_success() && exception.is_none() {
+            // Read the (empty) body to its end, so the connection goes back to the pool rather
+            // than being closed when a late final chunk is still in flight.
+            response
+                .bytes()
+                .await
+                .map_err(|error| format!("insert into {table}: {error}"))?;
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        let text: String = text.chars().take(500).collect();
+        Err(format!(
+            "insert into {table}: ClickHouse answered {status}{}: {}",
+            exception
+                .map(|code| format!(" (code {code})"))
+                .unwrap_or_default(),
+            text.trim()
+        ))
+    }
+}
+
+/// The HTTP client: each insert answered within `timeout`, its TLS trusting `roots` as well as the
+/// public certificate authorities built in.
+fn http_client(
+    timeout: Duration,
+    roots: &[reqwest::Certificate],
+) -> Result<reqwest::Client, String> {
+    roots
+        .iter()
+        .fold(reqwest::Client::builder(), |builder, root| {
+            builder.add_root_certificate(root.clone())
+        })
+        .timeout(timeout)
+        // Under ClickHouse's keep-alive timeout (10 s by default), so a quiet partition never
+        // sends an insert on a connection the server has closed.
+        .pool_idle_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|error| format!("ClickHouse client: {error}"))
+}
+
+/// A catalog row this process has had acknowledged: (its prefix values, table, ID, `LastSeen`).
+/// Rows with other prefix values are other rows.
+pub type CacheKey = (Vec<u8>, &'static str, u64, u32);
+
+struct UntilDayEnds;
+
+impl moka::Expiry<CacheKey, ()> for UntilDayEnds {
+    fn expire_after_create(
+        &self,
+        key: &CacheKey,
+        _value: &(),
+        _created_at: std::time::Instant,
+    ) -> Option<Duration> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // The record day's end plus the grace, as a wall-clock deadline.
+        let deadline = u64::from(key.3) + CATALOG_CACHE_GRACE.as_secs();
+        Some(Duration::from_secs(deadline.saturating_sub(now)))
+    }
+}
+
+/// The catalog rows already written by this process: written at most once per ID and record day.
+/// An entry is added only once its insert is acknowledged; an evicted one only costs a repeat
+/// insert, which `ReplacingMergeTree(LastSeen)` collapses. A row another batch in flight is
+/// inserting is waited for, not inserted again ([`CatalogCache::claim`]): after a restart every
+/// batch in flight needs the same rows, and each insert waits out the flush window.
+pub struct CatalogCache {
+    written: moka::sync::Cache<CacheKey, ()>,
+    /// Rows a batch is inserting now. Each waiter's receiver turns `true` once that insert is
+    /// acknowledged, and closes still `false` if the batch's claim ends without it.
+    inserting: Mutex<HashMap<CacheKey, watch::Sender<bool>>>,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self::new(CATALOG_CACHE_ENTRIES)
+    }
+}
+
+/// A batch's catalog rows, sorted: those it inserts itself, and the inserts of other batches it
+/// waits for before its event and span rows, each with its row.
+pub struct Claimed<'c, 'r> {
+    pub mine: Vec<&'r crate::typed::CatalogKey>,
+    pub claim: Claim<'c>,
+    pub others: Vec<(&'r crate::typed::CatalogKey, watch::Receiver<bool>)>,
+}
+
+/// The rows a batch is inserting. [`Claim::acknowledged`] tells the batches waiting on them that
+/// they are written, whatever the cache keeps (a past day's entry expires at once); dropped
+/// unacknowledged, it tells them to insert the rows themselves.
+pub struct Claim<'c> {
+    cache: &'c CatalogCache,
+    keys: Vec<CacheKey>,
+}
+
+impl Claim<'_> {
+    /// Every claimed row's insert is acknowledged.
+    pub fn acknowledged(mut self) {
+        let mut inserting = self
+            .cache
+            .inserting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in self.keys.drain(..) {
+            if let Some(insert) = inserting.remove(&key) {
+                insert.send_replace(true);
+            }
+        }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut inserting = self
+            .cache
+            .inserting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in &self.keys {
+            inserting.remove(key);
+        }
+    }
+}
+
+impl CatalogCache {
+    pub fn new(capacity: u64) -> Self {
+        Self {
+            written: moka::sync::Cache::builder()
+                .max_capacity(capacity)
+                .expire_after(UntilDayEnds)
+                .build(),
+            inserting: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Sort `rows`, written after `prefix`, into those already acknowledged (left out), those
+    /// another batch is inserting (waited for) and the rest, which the caller inserts.
+    pub fn claim<'r>(
+        &self,
+        prefix: &[u8],
+        rows: impl IntoIterator<Item = &'r crate::typed::CatalogKey>,
+    ) -> Claimed<'_, 'r> {
+        let mut inserting = self
+            .inserting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut claimed = Claimed {
+            mine: Vec::new(),
+            claim: Claim {
+                cache: self,
+                keys: Vec::new(),
+            },
+            others: Vec::new(),
+        };
+        for row in rows {
+            let key = Self::key(prefix, row);
+            if self.written.contains_key(&key) {
+                continue;
+            }
+            if let Some(insert) = inserting.get(&key) {
+                claimed.others.push((row, insert.subscribe()));
+                continue;
+            }
+            inserting.insert(key.clone(), watch::channel(false).0);
+            claimed.claim.keys.push(key);
+            claimed.mine.push(row);
+        }
+        claimed
+    }
+
+    fn key(prefix: &[u8], row: &crate::typed::CatalogKey) -> CacheKey {
+        (prefix.to_vec(), row.table, row.id, row.last_seen)
+    }
+
+    /// Whether `row`, written after `prefix` (its prefix's values), is already acknowledged.
+    pub fn written(&self, prefix: &[u8], row: &crate::typed::CatalogKey) -> bool {
+        self.written.contains_key(&Self::key(prefix, row))
+    }
+
+    pub fn acknowledged(&self, prefix: &[u8], row: &crate::typed::CatalogKey) {
+        self.written.insert(Self::key(prefix, row), ());
+    }
+
+    /// Rows other batches are waiting for, counted once per waiting batch.
+    pub fn waiting(&self) -> usize {
+        self.inserting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(watch::Sender::receiver_count)
+            .sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::typed::CatalogKey;
+
+    /// A catalog row of a day long past: its cache entry expires as soon as it is added.
+    fn old_row() -> CatalogKey {
+        CatalogKey {
+            table: "observation_encodings",
+            id: 7,
+            last_seen: 1_600_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiter_knows_an_acknowledged_insert_even_when_the_cache_has_let_it_go() {
+        let cache = CatalogCache::default();
+        let row = old_row();
+        let owner = cache.claim(b"t", [&row]);
+        assert_eq!(owner.mine.len(), 1);
+        let waiter = cache.claim(b"t", [&row]);
+        assert!(waiter.mine.is_empty());
+        cache.acknowledged(b"t", &row);
+        owner.claim.acknowledged();
+        assert!(
+            !cache.written(b"t", &row),
+            "a past day's entry expires at once"
+        );
+        for (_, mut insert) in waiter.others {
+            assert!(insert.wait_for(|written| *written).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiter_inserts_a_row_whose_owner_ended_unacknowledged() {
+        let cache = CatalogCache::default();
+        let row = old_row();
+        let owner = cache.claim(b"t", [&row]);
+        let waiter = cache.claim(b"t", [&row]);
+        drop(owner);
+        for (_, mut insert) in waiter.others {
+            assert!(insert.wait_for(|written| *written).await.is_err());
+        }
+        let again = cache.claim(b"t", [&row]);
+        assert_eq!(again.mine.len(), 1, "the row is claimed again");
+    }
+}

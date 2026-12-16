@@ -1,0 +1,256 @@
+{
+  "templates": {
+    "templates": [
+      {
+        "id": "conversation_turns",
+        "displayName": "Conversation turns",
+        "description": "Monitor the number of turns per conversation using a maximum, average or percentile.",
+        "category": "agent_pathology",
+        "paramSchema": {
+          "type": "object",
+          "properties": {
+            "min_turns_to_alert": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 0,
+              "default": 0,
+              "description": "Omit this parameter or set it to 0. To apply a minimum turn count per conversation, write a condition monitor that filters the conversations it reads."
+            },
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "max",
+                "avg",
+                "p99",
+                "p95",
+                "p90",
+                "p50"
+              ],
+              "default": "max",
+              "description": "Choose max, avg, p99, p95, p90 or p50. Omit aggregation to use max."
+            }
+          },
+          "required": []
+        },
+        "recommendedThreshold": {
+          "comparator": "gt",
+          "value": 30
+        },
+        "recommendedCadenceSeconds": 60,
+        "recommendedEvaluationWindowSeconds": 300,
+        "recommendedNoDataBehavior": "ignore",
+        "naturalGroupBy": null,
+        "recommendedScopeMode": "across_all"
+      },
+      {
+        "id": "token_usage",
+        "displayName": "Token usage",
+        "description": "Track token usage for input, output, cache creation or cache reads. You can specify a model.",
+        "category": "cost",
+        "paramSchema": {
+          "type": "object",
+          "properties": {
+            "dimension": {
+              "type": "string",
+              "enum": [
+                "input",
+                "output",
+                "cache_read",
+                "cache_creation"
+              ],
+              "default": "output",
+              "description": "Choose input, output, cache_read or cache_creation. Omit dimension to track output tokens."
+            },
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "sum",
+                "max",
+                "avg",
+                "p99",
+                "p95",
+                "p90",
+                "p50"
+              ],
+              "default": "sum",
+              "description": "Choose sum, max, avg, p99, p95, p90 or p50. Omit aggregation to use sum."
+            },
+            "model": {
+              "type": "string",
+              "description": "Enter a nonblank model name of up to 200 characters, or omit it to leave the model unspecified."
+            }
+          },
+          "required": []
+        },
+        "recommendedThreshold": {
+          "comparator": "gt",
+          "value": 1000000
+        },
+        "recommendedCadenceSeconds": 60,
+        "recommendedEvaluationWindowSeconds": 300,
+        "recommendedNoDataBehavior": "ignore",
+        "naturalGroupBy": "gen_ai.request.model",
+        "recommendedScopeMode": "across_all"
+      },
+      {
+        "id": "llm_latency",
+        "displayName": "LLM latency",
+        "description": "Monitor how long LLM calls take using a maximum, average or percentile.",
+        "category": "reliability",
+        "paramSchema": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Enter a nonblank provider name of up to 100 characters, or omit it to leave the provider unspecified."
+            },
+            "aggregation": {
+              "type": "string",
+              "enum": [
+                "max",
+                "avg",
+                "p99",
+                "p95",
+                "p90",
+                "p50"
+              ],
+              "default": "p95",
+              "description": "Choose max, avg, p99, p95, p90 or p50. Omit aggregation to use p95."
+            }
+          },
+          "required": []
+        },
+        "recommendedThreshold": {
+          "comparator": "gt",
+          "value": 5000
+        },
+        "recommendedCadenceSeconds": 60,
+        "recommendedEvaluationWindowSeconds": 300,
+        "recommendedNoDataBehavior": "ignore",
+        "naturalGroupBy": "gen_ai.provider.name",
+        "recommendedScopeMode": "fan_out"
+      },
+      {
+        "id": "llm_error_rate",
+        "displayName": "LLM error rate",
+        "description": "Track how often LLM calls fail. You can specify a provider.",
+        "category": "reliability",
+        "paramSchema": {
+          "type": "object",
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Enter a nonblank provider name of up to 100 characters, or omit it to leave the provider unspecified."
+            }
+          },
+          "required": []
+        },
+        "recommendedThreshold": {
+          "comparator": "gt",
+          "value": 0.05
+        },
+        "recommendedCadenceSeconds": 60,
+        "recommendedEvaluationWindowSeconds": 300,
+        "recommendedNoDataBehavior": "ignore",
+        "naturalGroupBy": "gen_ai.provider.name",
+        "recommendedScopeMode": "fan_out"
+      },
+      {
+        "id": "tool_error_rate",
+        "displayName": "Tool error rate",
+        "description": "Track how often tool calls fail. You can name a tool and exclude specific error types.",
+        "category": "reliability",
+        "paramSchema": {
+          "type": "object",
+          "properties": {
+            "tool_name": {
+              "type": "string",
+              "description": "Enter a nonblank tool name of up to 200 characters, or omit it to leave the tool unspecified."
+            },
+            "excluded_error_types": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "List up to 50 error types to exclude. Each entry must be a nonblank string of at most 200 characters."
+            }
+          },
+          "required": []
+        },
+        "recommendedThreshold": {
+          "comparator": "gt",
+          "value": 0.1
+        },
+        "recommendedCadenceSeconds": 60,
+        "recommendedEvaluationWindowSeconds": 300,
+        "recommendedNoDataBehavior": "ignore",
+        "naturalGroupBy": "gen_ai.tool.name",
+        "recommendedScopeMode": "fan_out"
+      }
+    ]
+  },
+  "presets": {
+    "presets": [
+      {
+        "id": "llm_error_rate",
+        "version": 2,
+        "form": null
+      },
+      {
+        "id": "llm_latency",
+        "version": 2,
+        "form": null
+      },
+      {
+        "id": "token_usage",
+        "version": 2,
+        "form": null
+      },
+      {
+        "id": "tool_error_rate",
+        "version": 2,
+        "form": null
+      },
+      {
+        "id": "conversation_turns",
+        "version": 2,
+        "form": null
+      },
+      {
+        "id": "observation_health",
+        "version": 2,
+        "form": {
+          "id": "observation_health",
+          "displayName": "Observation health",
+          "category": "observations",
+          "description": "Monitor the latest severity for Observations in one service and environment. The condition checks whether severity is above INFO.",
+          "paramSchema": {
+            "type": "object",
+            "properties": {
+              "service_name": {
+                "type": "string"
+              },
+              "environment": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "service_name",
+              "environment"
+            ],
+            "additionalProperties": false
+          },
+          "recommendedThreshold": {
+            "comparator": "gt",
+            "value": 9
+          },
+          "recommendedCadenceSeconds": 60,
+          "recommendedEvaluationWindowSeconds": 300,
+          "recommendedNoDataBehavior": "ignore",
+          "naturalGroupBy": null,
+          "recommendedScopeMode": "across_all"
+        }
+      }
+    ]
+  }
+}

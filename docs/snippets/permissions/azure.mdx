@@ -1,0 +1,99 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+The app registration needs Log Analytics Reader and Monitoring Reader at subscription scope (workspace scope is not enough), plus Monitoring Contributor on the resource group for Struct's alert rules if Auto Monitors is on. Managed Prometheus uses Monitoring Data Reader on each selected Azure Monitor workspace.
+
+### Infrastructure inventory
+
+List resources in every selected subscription.
+
+Granted by: `Monitoring Reader`.
+
+Permissions Struct uses: `Microsoft.Resources/subscriptions/resources/read`.
+
+### Resource configuration
+
+Read resource configuration through ARM and Resource Graph.
+
+Granted by: `Monitoring Reader`.
+
+Permissions Struct uses: `*/read`.
+
+### Metrics
+
+Read metric definitions and time series.
+
+Granted by: `Monitoring Reader`.
+
+Permissions Struct uses: `Microsoft.Insights/metricDefinitions/read`, `Microsoft.Insights/metrics/read`.
+
+### Logs
+
+Query the primary and selected Log Analytics workspaces with KQL.
+
+| Granted by | Used for |
+| --- | --- |
+| `Monitoring Reader` |  |
+| `Log Analytics Reader` | At subscription scope: Struct lists the subscription's workspaces to find yours. |
+
+Permissions Struct uses: `Microsoft.OperationalInsights/workspaces/query/read`.
+
+### Infrastructure change history
+
+Read subscription Activity Log management events.
+
+Granted by: `Monitoring Reader`.
+
+Permissions Struct uses: `Microsoft.Insights/eventtypes/values/read`.
+
+### Managed Prometheus metrics
+
+Only needed for selected Azure Monitor workspaces: run PromQL. Struct checks each workspace with a live read and asks for a data grant where Azure denies it.
+
+Granted by: `Monitoring Data Reader`.
+
+Permissions Struct uses: `Microsoft.Monitor/accounts/data/metrics/read`.
+
+### Manage Prometheus alerts
+
+Only needed for Managed Prometheus: manage native rule groups in the alert resource group.
+
+Granted by: `Monitoring Contributor`.
+
+Permissions Struct uses: `Microsoft.AlertsManagement/prometheusRuleGroups/write`, `Microsoft.AlertsManagement/prometheusRuleGroups/delete`.
+
+### Manage monitoring
+
+Manage Struct's alert rules and the action group that delivers alerts to Struct, in the resource group you choose.
+
+| Granted by | Used for |
+| --- | --- |
+| `Monitoring Contributor` | At the resource group where Struct's alert rules should live. |
+
+Permissions Struct uses: `Microsoft.Insights/metricAlerts/write`, `Microsoft.Insights/metricAlerts/delete`, `Microsoft.Insights/scheduledQueryRules/write`, `Microsoft.Insights/scheduledQueryRules/delete`, `Microsoft.Insights/actionGroups/write`.
+
+- The two reader roles must be at subscription scope: Struct lists the subscription's workspaces and reads alert rules across the subscription. Only the write role is narrowed to a resource group.
+- Managed Prometheus is optional. Apply its workspace data grant once for each selected Azure Monitor workspace. The Azure sources panel checks actual PromQL access and shows source-specific grant commands when needed.
+
+### How to grant
+
+<Accordion title="Assign the roles (Azure CLI)">
+
+```bash
+az role assignment create --assignee <client-id> --role "Log Analytics Reader" --scope "/subscriptions/<subscription-id>" &&
+az role assignment create --assignee <client-id> --role "Monitoring Reader" --scope "/subscriptions/<subscription-id>" &&
+az role assignment create --assignee <client-id> --role "Monitoring Contributor" --scope "/subscriptions/<subscription-id>/resourceGroups/<resource-group>"
+```
+
+</Accordion>
+
+<Accordion title="Grant a selected Prometheus workspace">
+
+```bash
+az role assignment create --assignee <client-id> --role "Monitoring Data Reader" --scope "<prometheus-workspace-id>"
+```
+
+</Accordion>
+
+Replace the values in angle brackets.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

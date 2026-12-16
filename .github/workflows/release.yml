@@ -1,0 +1,517 @@
+name: Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Component tag to rehearse without publication
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      product: ${{ steps.info.outputs.product }}
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: info
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: python3 .github/scripts/release.py "$TAG" >> "$GITHUB_OUTPUT"
+      - name: Require the protected tag, main ancestry and a successful main build
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ steps.info.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = struct-dot-ai/struct
+          test "$PRERELEASE" = false
+          test "$GITHUB_REF" = "refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          gh run list --workflow ci.yml --event push --branch main --commit "$GITHUB_SHA" \
+            --limit 1 --json conclusion,headSha | jq -e --arg sha "$GITHUB_SHA" \
+              '.[0] | .headSha == $sha and .conclusion == "success"'
+
+      - name: Reject an occupied package version and fail closed on a registry error
+        if: github.event_name == 'release' && steps.info.outputs.product != 'image'
+        env:
+          NAME: ${{ steps.info.outputs.name }}
+          VERSION: ${{ steps.info.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$NAME" == @* ]]; then
+            url="https://registry.npmjs.org/${NAME//\//%2f}/$VERSION"
+          else
+            url="https://pypi.org/pypi/$NAME/$VERSION/json"
+          fi
+          test "$(curl --retry 3 -sS -o /dev/null -w '%{http_code}' "$url")" = 404
+
+  native:
+    needs: plan
+    if: needs.plan.outputs.product == 'native'
+    uses: ./.github/workflows/native-wheels.yml
+
+  binaries:
+    needs: plan
+    if: needs.plan.outputs.product == 'image'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build the server, supervisor and Rust notices on native hardware
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker buildx build --platform "linux/$ARCH" -f image/Dockerfile \
+            --target export-binaries --output type=local,dest=out .
+          cd out
+          ./struct-server --version
+          ./struct-supervisor --version
+          test -s rust-crates-licences.txt
+          sha256sum struct-server struct-supervisor rust-crates-licences.txt > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: struct-binaries-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  candidate:
+    needs: [plan, native, binaries]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      ((needs.plan.outputs.product == 'image' && needs.binaries.result == 'success') ||
+      (needs.plan.outputs.product != 'image' && needs.binaries.result == 'skipped')) &&
+      (needs.native.result == 'success' ||
+      (needs.plan.outputs.product != 'native' && needs.native.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PRODUCT: ${{ needs.plan.outputs.product }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    outputs:
+      artifact: ${{ steps.bundle.outputs.artifact-id }}
+      checksum: ${{ steps.seal.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: env.PRODUCT == 'native'
+        with:
+          pattern: struct-sdk-native-wheels-*
+          merge-multiple: true
+          path: dist
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        if: env.PRODUCT == 'python'
+        with:
+          version: '0.12.19'
+          enable-cache: false
+      - name: Build both Python distributions and install with public dependencies
+        if: env.PRODUCT == 'python'
+        run: |
+          set -euo pipefail
+          mkdir dist
+          (cd sdks/python && uv build --no-sources --out-dir "$RUNNER_TEMP/packages")
+          cp "$RUNNER_TEMP/packages/"*.{whl,tar.gz} dist/
+          uv venv "$RUNNER_TEMP/sdk" --python 3.12
+          python="$RUNNER_TEMP/sdk/bin/python"
+          uv pip install --python "$python" dist/*.whl pytest pytest-asyncio \
+            opentelemetry-instrumentation-requests opentelemetry-instrumentation-urllib3
+          uv pip check --python "$python"
+          "$python" -I -m pytest -q sdks/python/tests/test_observation_config.py
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        if: env.PRODUCT == 'node' || env.PRODUCT == 'cli'
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Test the npm archive from a clean consumer
+        if: env.PRODUCT == 'node' || env.PRODUCT == 'cli'
+        run: |
+          set -euo pipefail
+          mkdir dist
+          if [[ "$PRODUCT" == node ]]; then
+            cd sdks/node
+          else
+            cd cli
+          fi
+          npm ci --ignore-scripts
+          if [[ "$PRODUCT" == node ]]; then npm run install:compat; fi
+          npm run build
+          npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/dist"
+          cd "$(mktemp -d)"
+          npm install --ignore-scripts "$GITHUB_WORKSPACE"/dist/*.tgz
+          if [[ "$PRODUCT" == node ]]; then
+            node -e 'if (typeof require("@struct-ai/sdk").struct.init !== "function") process.exit(1)'
+            node --input-type=module -e 'import {struct} from "@struct-ai/sdk"; if (typeof struct.init !== "function") process.exit(1)'
+          else
+            ./node_modules/.bin/struct --help
+            ./node_modules/.bin/struct agent jobs --help
+          fi
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        if: env.PRODUCT == 'image'
+        with:
+          pattern: struct-binaries-*
+          path: inputs
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        if: env.PRODUCT == 'image'
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        if: env.PRODUCT == 'image'
+      - name: Export one multi-platform OCI index
+        if: env.PRODUCT == 'image'
+        run: |
+          set -euo pipefail
+          mkdir dist
+          sudo apt-get update -qq && sudo apt-get install -y skopeo
+          for arch in amd64 arm64; do
+            test -s "inputs/struct-binaries-$arch/SHA256SUMS"
+            mv "inputs/struct-binaries-$arch" "inputs/$arch"
+            (cd "inputs/$arch" && sha256sum -c SHA256SUMS)
+          done
+          # BuildKit needs an image name to bind the SBOM and provenance to their subjects.
+          docker buildx build --platform linux/amd64,linux/arm64 -f image/Dockerfile \
+            --tag "ghcr.io/struct-dot-ai/struct:${TAG#struct-v}" \
+            --build-arg STRUCT_BINARIES=native --build-context struct-prebuilt=./inputs \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --provenance=true --sbom=true \
+            --output type=oci,dest=dist/struct.oci .
+          skopeo inspect --raw oci-archive:dist/struct.oci > dist/index.json
+      - id: seal
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/release.py "$TAG" --sha "$GITHUB_SHA"
+          sha256sum -c SHA256SUMS
+          sha256sum manifest.json SHA256SUMS > receipt
+          echo "checksum=$(sha256sum receipt | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          cat manifest.json >> "$GITHUB_STEP_SUMMARY"
+          sha256sum receipt >> "$GITHUB_STEP_SUMMARY"
+      - id: bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            dist/
+            manifest.json
+            SHA256SUMS
+            receipt
+
+  verify:
+    needs: [plan, candidate]
+    if: >-
+      !cancelled() && needs.candidate.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.plan.outputs.product == 'image' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+      - name: Rehearse the handoff on a fresh runner
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          printf '%s  receipt\n' "$CHECKSUM" | sha256sum -c -
+          sha256sum -c receipt
+          sha256sum -c SHA256SUMS
+          diff -u <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find dist -mindepth 1 | LC_ALL=C sort)
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" \
+            '.revision == $sha and .tag == $tag' manifest.json
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: needs.plan.outputs.product == 'image'
+        with:
+          path: source
+          persist-credentials: false
+      - name: Boot the downloaded image and check the installed notices on native hardware
+        if: needs.plan.outputs.product == 'image'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y skopeo
+          skopeo inspect --raw oci-archive:dist/struct.oci | cmp dist/index.json -
+          arch=$(dpkg --print-architecture)
+          tag="struct-proof:$arch"
+          skopeo --override-os linux --override-arch "$arch" copy oci-archive:dist/struct.oci "docker-daemon:$tag"
+          test "$(docker image inspect "$tag" --format '{{.Architecture}}')" = "$arch"
+          test "$(docker image inspect "$tag" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          id=$(docker run -d --platform "linux/$arch" "$tag")
+          trap 'docker rm -fv "$id"' EXIT
+          docker cp "$id:/usr/share/struct/licenses" installed
+          for file in source/image/THIRD_PARTY_NOTICES.md source/image/licenses/*; do
+            cmp "$file" "installed/${file##*/}"
+          done
+          for file in postgresql-16.copyright postgresql-client-16.copyright libpq5.copyright \
+              postgres-packages.tsv debian-base.tsv clickhouse-libraries.tsv rust-crates-licences.txt; do
+            test -s "installed/$file"
+          done
+          docker exec "$id" dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' > packages.tsv
+          test -s packages.tsv
+          cmp installed/debian-runtime.tsv packages.tsv
+          docker exec -i "$id" sh -ec '
+            while read -r package rest; do
+              test -s "/usr/share/doc/${package%%:*}/copyright" || { echo "Missing copyright for $package"; exit 1; }
+            done
+          ' < packages.tsv
+          docker exec "$id" sha256sum /usr/local/bin/otelcol-contrib /usr/bin/clickhouse \
+            /usr/local/lib/libpq.so.5 > binaries.sha256
+          case "$arch" in
+            amd64) collector=b90f3e7f3b31c2eaea2403a51b5e55d4f5dbe9a98f1255c9d3fc63144db29035 ;;
+            arm64) collector=09de3320d28da3e9b80a6d26b1bc864cc2684bf4ac531825ad502c31ede68024 ;;
+            *) exit 1 ;;
+          esac
+          test "$(awk '$2 == "/usr/local/bin/otelcol-contrib" {print $1}' binaries.sha256)" = "$collector"
+          docker exec "$id" clickhouse local --query "SELECT library_name, license_type, license_path, license_text
+            FROM system.licenses ORDER BY library_name FORMAT TSVWithNames" > target.tsv
+          LC_ALL=C sort target.tsv | cmp - <(LC_ALL=C sort installed/clickhouse-libraries.tsv)
+          sha256sum manifest.json receipt SHA256SUMS binaries.sha256 packages.tsv installed/* > evidence.sha256
+          docker exec "$id" curl -fsS --retry 90 --retry-delay 3 --retry-connrefused \
+            --max-time 10 http://localhost:8080/readyz >/dev/null
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.plan.outputs.product == 'image'
+        with:
+          name: image-licenses-${{ matrix.runner }}
+          if-no-files-found: error
+          path: |
+            manifest.json
+            receipt
+            SHA256SUMS
+            binaries.sha256
+            evidence.sha256
+            packages.tsv
+            installed/
+
+  npm:
+    needs: [plan, candidate, verify]
+    if: >-
+      !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
+      github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
+      github.event.repository.visibility == 'public' &&
+      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
+      (needs.plan.outputs.product == 'node' || needs.plan.outputs.product == 'cli')
+    concurrency: publish-${{ needs.plan.outputs.product }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-${{ needs.plan.outputs.product }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Require independent approval of this exact CLI candidate
+        if: needs.plan.outputs.product == 'cli'
+        env:
+          APPROVED: ${{ vars.CLI_APPROVED_RECEIPT }}
+          ACTUAL: ${{ needs.candidate.outputs.checksum }}
+        run: test -n "$APPROVED" && test "$APPROVED" = "$ACTUAL"
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify the exact file set without running project code
+        env:
+          CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          printf '%s  receipt\n' "$CHECKSUM" | sha256sum -c -
+          sha256sum -c receipt
+          sha256sum -c SHA256SUMS
+          diff -u <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find dist -mindepth 1 | LC_ALL=C sort)
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
+            '.revision == $sha and .tag == $tag' manifest.json
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Publish through npm trusted publishing and verify content before promotion
+        run: |
+          set -euo pipefail
+          npm --version | node -e 'const [a,b,c]=require("fs").readFileSync(0,"utf8").trim().split(".").map(Number);if(!(a>11||a===11&&(b>5||b===5&&c>=1)))process.exit(1)'
+          spec=$(jq -r '.name + "@" + .version' manifest.json)
+          integrity="sha512-$(openssl dgst -sha512 -binary dist/*.tgz | openssl base64 -A)"
+          name=$(jq -r .name manifest.json)
+          version=$(jq -r .version manifest.json)
+          latest=$(npm view "$name" dist-tags --json --prefer-online | jq -r '.latest // ""')
+          npm publish dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
+          for _ in {1..12}; do
+            if [[ "$(npm view "$spec" dist.integrity --prefer-online)" == "$integrity" ]] &&
+                npm view "$name" dist-tags --json --prefer-online | jq -e --arg latest "$latest" --arg v "$version" \
+                  '.candidate == $v and (.latest // "") == $latest'; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+
+  pypi:
+    needs: [plan, candidate, verify]
+    if: >-
+      !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
+      github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
+      github.event.repository.visibility == 'public' &&
+      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
+      (needs.plan.outputs.product == 'python' || needs.plan.outputs.product == 'native')
+    concurrency: publish-${{ needs.plan.outputs.product }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: pypi-${{ needs.plan.outputs.product }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify the exact file set without running project code
+        env:
+          CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          printf '%s  receipt\n' "$CHECKSUM" | sha256sum -c -
+          sha256sum -c receipt
+          sha256sum -c SHA256SUMS
+          diff -u <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find dist -mindepth 1 | LC_ALL=C sort)
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
+            '.revision == $sha and .tag == $tag' manifest.json
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          attestations: true
+          skip-existing: false
+      - name: Require the complete set of published hashes
+        run: |
+          set -euo pipefail
+          url=$(jq -r '"https://pypi.org/pypi/" + .name + "/" + .version + "/json"' manifest.json)
+          for _ in {1..12}; do
+            if curl -fsS "$url" | jq -e --slurpfile m manifest.json \
+                'all(.urls[]; .yanked == false) and
+                 ([.urls[] | {key: .filename, value: .digests.sha256}] | sort_by(.key)) ==
+                 ($m[0].files | to_entries | sort_by(.key))'; then exit 0; fi
+            sleep 5
+          done
+          exit 1
+
+  image:
+    needs: [plan, candidate, verify]
+    if: >-
+      !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
+      github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
+      github.event.repository.visibility == 'public' &&
+      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
+      needs.plan.outputs.product == 'image' && vars.DOCKERHUB_REPOSITORY != ''
+    concurrency: publish-${{ needs.plan.outputs.product }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: container
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact }}
+          merge-multiple: true
+      - name: Verify the exact file set without running project code
+        env:
+          CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+        run: |
+          set -euo pipefail
+          printf '%s  receipt\n' "$CHECKSUM" | sha256sum -c -
+          sha256sum -c receipt
+          sha256sum -c SHA256SUMS
+          diff -u <(cut -c67- SHA256SUMS | LC_ALL=C sort) <(find dist -mindepth 1 | LC_ALL=C sort)
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
+            '.revision == $sha and .tag == $tag' manifest.json
+      - run: sudo apt-get update -qq && sudo apt-get install -y skopeo
+      - name: Copy one verified index to both registries without promoting latest
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          HUB: ${{ vars.DOCKERHUB_REPOSITORY }}
+          HUB_USER: ${{ vars.DOCKERHUB_USER }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$HUB" =~ ^[a-z0-9_-]+/struct$ ]]
+          auth="$RUNNER_TEMP/registry.json"
+          trap 'unlink "$auth"' EXIT
+          echo "$HUB_TOKEN" | skopeo login --authfile "$auth" --username "$HUB_USER" --password-stdin docker.io
+          echo "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          digest=$(jq -r .index manifest.json)
+          pending=()
+          for repo in ghcr.io/struct-dot-ai/struct "docker.io/$HUB"; do
+            target="docker://$repo:$VERSION"
+            if skopeo inspect --authfile "$auth" --raw "$target" > existing.json 2> failure; then
+              echo "${digest#sha256:}  existing.json" | sha256sum -c -
+              continue
+            fi
+            grep -iE 'manifest unknown|manifest_unknown' failure
+            pending+=("$target")
+          done
+          # Both destinations have been inspected before writing either one.
+          for target in "${pending[@]}"; do
+            skopeo copy --authfile "$auth" --all --preserve-digests oci-archive:dist/struct.oci "$target"
+            skopeo inspect --authfile "$auth" --raw "$target" > published.json
+            echo "${digest#sha256:}  published.json" | sha256sum -c -
+          done
+
+
+  outcome:
+    if: always()
+    needs: [plan, candidate, verify, npm, pypi, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Distinguish rehearsals from verified publication
+        env:
+          PRODUCT: ${{ needs.plan.outputs.product }}
+          BUILT: ${{ needs.candidate.result }}
+          VERIFIED: ${{ needs.verify.result }}
+          WRITERS: ${{ needs.npm.result }}:${{ needs.pypi.result }}:${{ needs.image.result }}
+          SELECTED_TAG: ${{ vars.STRUCT_RELEASE_TAG }}
+          SELECTED_SHA: ${{ vars.STRUCT_RELEASE_SHA }}
+        run: |
+          set -euo pipefail
+          report() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit "$2"; }
+          [[ "$BUILT:$VERIFIED" == success:success ]] || report 'Candidate or handoff failed' 1
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$WRITERS" = skipped:skipped:skipped
+            report 'Rehearsal verified. Nothing uploaded to registries.' 0
+          fi
+          if [[ -z "$SELECTED_TAG$SELECTED_SHA" ]]; then
+            test "$WRITERS" = skipped:skipped:skipped
+            report 'Publishing disabled. No registry release.' 0
+          fi
+          [[ "$SELECTED_TAG" == "$GITHUB_REF_NAME" && "$SELECTED_SHA" == "$GITHUB_SHA" ]] ||
+            report 'Release selection does not match the published tag and commit' 1
+          case "$PRODUCT:$WRITERS" in
+            node:success:skipped:skipped|cli:success:skipped:skipped|python:skipped:success:skipped|native:skipped:success:skipped|image:skipped:skipped:success)
+              report 'Publication and registry readback verified' 0 ;;
+            *) report 'Publication blocked or incomplete. Reconcile the retained candidate before retrying.' 1 ;;
+          esac

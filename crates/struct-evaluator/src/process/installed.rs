@@ -1,0 +1,138 @@
+//! The evaluator's process on one installation, on its own: [`build`] opens the installation's
+//! store once, on the configured schema, and builds the control statements, the checks and the
+//! sender on what that store opened.
+
+use struct_monitor_evaluator::postgres::InstalledControl;
+
+include!("shared.rs");
+
+/// The evaluator, built on what `settings` name and connected to ClickHouse, sending through
+/// `notifier`; refused when it can't run.
+pub async fn build(
+    settings: &Settings,
+    notifier: struct_notify::Notifier,
+) -> Result<BuiltEvaluator, String> {
+    let (config, scope) = configured_scope(settings);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let signals = Signals::new(None, config.replica.clone());
+    if settings.kafka_brokers.is_some() {
+        tracing::warn!(
+            "struct_evaluator.kafka_lag_not_read: STRUCT_KAFKA_BROKERS is set, but this build doesn't read \
+             Kafka's consumer lag yet; checks assume {} s of lag",
+            settings.assumed_lag_seconds
+        );
+    }
+    let watermark = Arc::new(TelemetryWatermarkService::new(
+        Arc::new(UnreadableConsumerLag),
+        clock.clone(),
+        settings.assumed_lag_seconds,
+    )?);
+    let options = struct_monitors_postgres::connect_options(&settings.postgres_url)
+        .map_err(|error| format!("STRUCT_POSTGRES_URL: {error}"))?
+        .application_name(&config.replica);
+    let pool = |size: u32| {
+        PgPoolOptions::new()
+            .max_connections(size)
+            .min_connections(0)
+            .acquire_timeout(Duration::from_secs(POOL_TIMEOUT_SECONDS))
+            .connect_lazy_with(options.clone())
+    };
+    let work = pool(settings.postgres_connections);
+    let control = pool(CONTROL_CONNECTIONS);
+    let load = Arc::new(PostgresLoad::new());
+    for (name, watched) in [("work", work.clone()), ("control", control.clone())] {
+        load.watch(name, Box::new(move || Some(exec::checked_out(&watched))));
+    }
+    let check_signals = Arc::new(CheckSignals {
+        signals: signals.clone(),
+    });
+    let store = Arc::new(
+        PgStore::open_installed(work.clone(), &settings.schema)?
+            .with_signals(check_signals.clone())
+            .with_meter(Arc::new(exec::Meter {
+                load: Some(load.clone()),
+                pool: "work",
+            })),
+    );
+    let repository = Arc::new(InstalledControl::open(
+        control,
+        store.clone(),
+        &config.pipeline,
+        load.clone(),
+    )?);
+    let clickhouse = struct_monitor_evaluator::clickhouse::Settings {
+        host: settings.clickhouse.host.clone(),
+        port: settings.clickhouse.port,
+        database: settings.clickhouse.database.clone(),
+        username: settings.clickhouse.user.clone(),
+        password: settings.clickhouse.password.clone(),
+        login: Login::Shared,
+        secure: settings.clickhouse.secure,
+    };
+    let authorities = clickhouse_authorities(settings)?;
+    let reader = Arc::new(
+        Reader::connect_trusting(
+            clickhouse,
+            Admission::monitor(),
+            authorities.certificates(),
+            scope,
+        )
+        .await
+        .map_err(|error| format!("ClickHouse: {error}"))?,
+    );
+    let parser = struct_ql::TextParser::shared();
+    // Struct holds no named set's members (`IN catalog('<name>')`): a check of a condition that
+    // reads one fails, saying so, and band training leaves such a filter out.
+    let checks = Arc::new(JoinedChecks::new(
+        store.clone(),
+        reader.clone(),
+        parser.clone(),
+        clock.clone(),
+        check_signals,
+        &config,
+        None,
+        settings.clickhouse.database.clone(),
+    ));
+    let schema = struct_store::Schema::new(store.catalog().schema())
+        .map_err(|error| format!("STRUCT_POSTGRES_SCHEMA: {error}"))?;
+    let band_store = Arc::new(struct_store::PgBandTrainingStore::new(
+        work.clone(),
+        schema.clone(),
+    ));
+    let band_trainer = Arc::new(BandTrainer::new(
+        band_store,
+        reader,
+        parser,
+        clock.clone(),
+        BandTrainingConfig::new(
+            settings.clickhouse.database.clone(),
+            Duration::from_secs_f64(settings.band_training_interval_seconds),
+        ),
+    ));
+    let sender = Arc::new(NativeSender::new(
+        work,
+        &schema,
+        notifier,
+        settings.web_url.clone(),
+    ));
+    let parts = Parts {
+        schema: schema.name().to_owned(),
+        repository,
+        runner: checks.clone(),
+        sender,
+        watermark,
+        metrics: None,
+        load,
+        clock,
+    };
+    let evaluator = parts.into_evaluator(config);
+    checks.connect_delivery_loop(&evaluator.delivery_loop);
+    Ok(BuiltEvaluator {
+        evaluator,
+        band_trainer,
+    })
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

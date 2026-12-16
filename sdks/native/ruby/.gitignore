@@ -1,0 +1,6 @@
+/.bundle/
+/vendor/
+/tmp/
+/pkg/
+/lib/struct_sdk_native/**/*.so
+/lib/struct_sdk_native/**/*.bundle

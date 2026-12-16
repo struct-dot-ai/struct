@@ -1,0 +1,53 @@
+[package]
+name = "struct-monitor-evaluator"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Runs monitor checks and delivers alerts for a Struct installation."
+
+[lib]
+name = "struct_monitor_evaluator"
+path = "src/installed.rs"
+
+[dependencies]
+struct-monitors-postgres-core = { path = "../struct-monitors-postgres" }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: the ClickHouse reader's tests compare floats parsed from recorded JSON bit for bit
+# (Struct QL no longer switches it on for the whole build).
+serde_json = { version = "1", features = ["float_roundtrip"] }
+futures = "0.3"
+# sqlx decodes lease times, due points and watermarks from PostgreSQL timestamptz into chrono.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Lease tokens are uuid columns (gen_random_uuid()).
+uuid = { version = "1", features = ["v4"] }
+# Use rustls with the ring crypto provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The ClickHouse reader's and the send route's HTTP client. 0.12, as ingest and the consumer.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+# reqwest's own HTTP/1 client, named to tell a server that closed a kept-alive connection (retried, as
+# clickhouse-connect retries it) from a refused or timed-out one (never retried).
+hyper = { version = "1", default-features = false }
+# Observe reqwest's connection setup, including a cancelled handshake.
+tower = { version = "0.5", features = ["util"] }
+# Struct QL describes the reads that the ClickHouse client executes.
+struct-ql = { path = "../struct-ql" }
+# One check, from claim to its last write-back (the state machine over Struct QL), and its PostgreSQL
+# store: path dependencies built from the repository root, as Struct QL is.
+struct-monitors = { path = "../struct-monitors" }
+struct-monitors-postgres = { path = "../struct-monitors-postgres-driver" }
+# Control statements use the same sqlx driver as the store and ingest for PgBouncer compatibility.
+# chrono and uuid decode the timestamptz and uuid columns.
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid"] }
+log = "0.4"
+# The manifest's digests: a statement file that changes fails a test until its binding is reviewed.
+sha2 = "0.11.1"
+bytes = "1"
+http = "1"
+async-trait = "0.1"
+
+[dev-dependencies]
+struct-monitors-test-store = { path = "../struct-monitors-test-store" }
+tokio = { version = "1", features = ["full", "test-util"] }

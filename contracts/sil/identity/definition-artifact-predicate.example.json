@@ -1,0 +1,76 @@
+{
+  "artifact_format": "sil-definition/1",
+  "language_version": "0.1.0",
+  "normalization_version": "sil-normalized/1",
+  "definition_id": "def_5f2b9323c39ee3c861a7b382d205c3d3",
+  "content_digest": "sha256:7f1498262516345ad6281d64c06314484bd32414b2226c447c672ebabfccd827",
+  "definition": {
+    "target": {
+      "module": "acme.query",
+      "symbol": "QueryService.count"
+    },
+    "at": {
+      "event": "return"
+    },
+    "capture": {
+      "total": {
+        "read": {
+          "if": {
+            "present": {
+              "path": {
+                "root": "args",
+                "steps": [
+                  [
+                    "key",
+                    "fallback"
+                  ]
+                ]
+              }
+            }
+          },
+          "then": {
+            "root": "result",
+            "steps": [
+              [
+                "key",
+                "count"
+              ]
+            ]
+          },
+          "else": {
+            "literal": 0
+          }
+        },
+        "type": "int"
+      }
+    },
+    "emit": {
+      "event": {
+        "name": "query.count.predicated",
+        "attributes": {
+          "query.total": {
+            "field": "total"
+          }
+        },
+        "severity": "info",
+        "requires": []
+      }
+    }
+  },
+  "requirements": {
+    "runtime": "python",
+    "points": [
+      "return"
+    ],
+    "read_roots": [
+      "args",
+      "result"
+    ]
+  },
+  "outputs": [
+    {
+      "output_id": "out_a31d112870761f795a6538de88ba8d02",
+      "action_path": "/emit/event"
+    }
+  ]
+}

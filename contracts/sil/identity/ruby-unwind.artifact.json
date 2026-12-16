@@ -1,0 +1,63 @@
+{
+  "artifact_format": "sil-definition/1",
+  "content_digest": "sha256:c3528e5e047d0e7a301b9f0937fb13ea57769294d279b232fcd650241745d9d5",
+  "definition": {
+    "at": {
+      "event": "unwind"
+    },
+    "capture": {
+      "error_class": {
+        "read": {
+          "root": "exception",
+          "steps": [
+            [
+              "stored",
+              "type"
+            ]
+          ]
+        },
+        "type": "string"
+      }
+    },
+    "emit": {
+      "event": {
+        "attributes": {
+          "acme.error_class": {
+            "field": "error_class"
+          }
+        },
+        "name": "acme.checkout.failed",
+        "requires": [],
+        "severity": "info"
+      }
+    },
+    "target": {
+      "module": "app/services/acme/checkout.rb",
+      "source_proof": {
+        "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      },
+      "symbol": "Acme::Checkout#quote"
+    }
+  },
+  "definition_id": "def_96ec84e1d061094369ec78b4d5c2974f",
+  "language_version": "0.1.0",
+  "normalization_version": "sil-normalized/1",
+  "outputs": [
+    {
+      "action_path": "/emit/event",
+      "output_id": "out_67e8929d2ac32f378d21a4266df8f553"
+    }
+  ],
+  "requirements": {
+    "points": [
+      "unwind"
+    ],
+    "read_roots": [
+      "exception"
+    ],
+    "runtime": "ruby"
+  }
+}

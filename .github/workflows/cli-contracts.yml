@@ -1,0 +1,43 @@
+name: CLI contracts
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+concurrency:
+  # Only new pushes to the same PR share a group. Keep manual retries and other events independent.
+  group: >-
+    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: contracts/cli
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Compile both contracts once synchronized
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -e cloud.json || -e core.json || -e ../../cli/package.json ]] ||
+              git cat-file -e "$BASE:contracts/cli/core.json" 2>/dev/null; then
+            npm run build
+          else
+            echo 'Waiting for the first contract pair'
+          fi

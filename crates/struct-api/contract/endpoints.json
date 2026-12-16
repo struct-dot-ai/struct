@@ -1,0 +1,233 @@
+{
+  "format": "struct-api-contract/1",
+  "base_path": "/api",
+  "api_key_scopes": [
+    "deployments:write",
+    "telemetry:write",
+    "observations:read",
+    "telemetry:read",
+    "monitors:read",
+    "monitors:write",
+    "observations:publish",
+    "dashboards:read",
+    "dashboards:write"
+  ],
+  "errors": [
+    {
+      "status": 401,
+      "body": {
+        "detail": "Unauthorized"
+      },
+      "when": "No key, a key this server does not know or that has expired, or a kind of key the route does not take."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "api_key_scope_required",
+          "message": "This API key does not have the scope this route needs. Create a key that has it."
+        }
+      },
+      "when": "A key:<scope> route, called with an API key that has another of the scopes that open routes (telemetry:read, monitors:read, monitors:write, observations:publish, dashboards:read, dashboards:write) but not this one. An API key with none of those scopes gets 401."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "observation_configuration_not_permitted",
+          "message": "This key cannot read configured observations for this service and environment. Use a signed ingest key (pk-v2.) that reads them, or an API key (sk-) with the observations:read scope and a grant for the pair."
+        }
+      },
+      "when": "A config_reader route, called with a key that may not read the pair asked for."
+    },
+    {
+      "status": 404,
+      "body": {
+        "detail": "Not Found"
+      },
+      "when": "No route has this path."
+    },
+    {
+      "status": 405,
+      "body": {
+        "detail": "Method Not Allowed"
+      },
+      "when": "A route has this path but not this method. The Allow header names the method of the first route listed with this path."
+    },
+    {
+      "status": 307,
+      "body": null,
+      "when": "The path differs from a route's path only by a trailing slash. Location names the route's path, with the same query."
+    },
+    {
+      "status": 413,
+      "body": {
+        "detail": {
+          "code": "request_too_large",
+          "message": "The request body is larger than this server accepts."
+        }
+      },
+      "when": "The body is over the configured limit. Nothing was read past it."
+    },
+    {
+      "status": 422,
+      "body": {
+        "detail": [
+          {
+            "type": "missing",
+            "loc": [
+              "body",
+              "name"
+            ],
+            "msg": "Field required",
+            "input": {}
+          }
+        ]
+      },
+      "when": "The request does not match the route's parameters or body. Each problem has the type, loc, msg, input and, for some types, ctx that the hosted API gives."
+    },
+    {
+      "status": 500,
+      "body": {
+        "detail": "Internal Server Error"
+      },
+      "when": "An unexpected failure. The body never carries its detail."
+    },
+    {
+      "status": 501,
+      "body": {
+        "detail": {
+          "code": "not_built_yet",
+          "message": "This route is not built yet: GET /api/monitors/."
+        }
+      },
+      "when": "A first_release or later route this server has not built yet."
+    },
+    {
+      "status": 503,
+      "body": {
+        "detail": {
+          "code": "credential_store_unavailable",
+          "message": "Struct could not check this key right now. Retry later."
+        }
+      },
+      "when": "The key store could not be read. Retry."
+    },
+    {
+      "status": 503,
+      "body": {
+        "detail": {
+          "code": "server_busy",
+          "message": "Struct is busy. Retry later."
+        }
+      },
+      "when": "The server is at its limit of requests in flight. Retry-After says when to retry. Nothing ran."
+    },
+    {
+      "status": 503,
+      "body": {
+        "detail": "Request timed out"
+      },
+      "when": "The request ran longer than the configured limit and was stopped. A change may have been saved before it stopped."
+    }
+  ],
+  "endpoints": [
+    {"method": "GET", "path": "/metric-scrape-endpoints", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "GET", "path": "/metric-scrape-endpoints/presets", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "POST", "path": "/metric-scrape-endpoints/test", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "POST", "path": "/metric-scrape-endpoints", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "PATCH", "path": "/metric-scrape-endpoints/{endpoint_id}", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "DELETE", "path": "/metric-scrape-endpoints/{endpoint_id}", "group": "metric-scrape-endpoints", "status": "later", "reason": "Scraping Prometheus endpoints from the server follows the first release. Until then, an OpenTelemetry Collector run beside Struct can scrape them and send the metrics to ingest over OTLP; the collector inside the image does not scrape.", "credential": "admin"},
+    {"method": "GET", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "POST", "path": "/synthetic-monitors/test", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "POST", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "GET", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "PATCH", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "DELETE", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "POST", "path": "/synthetic-monitors/{monitor_id}/run", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "GET", "path": "/dashboards", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:read"},
+    {"method": "POST", "path": "/dashboards", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:write"},
+    {"method": "GET", "path": "/dashboards/{dashboard_id}", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:read"},
+    {"method": "PUT", "path": "/dashboards/{dashboard_id}", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:write"},
+    {"method": "PUT", "path": "/dashboards/{dashboard_id}/panels/{panel_id}", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:write"},
+    {"method": "GET", "path": "/dashboards/{dashboard_id}/versions", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:read"},
+    {"method": "GET", "path": "/dashboards/{dashboard_id}/versions/{version}", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:read"},
+    {"method": "GET", "path": "/dashboards/{dashboard_id}/diff", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:read"},
+    {"method": "POST", "path": "/dashboards/{dashboard_id}/versions/{version}/restore", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "key:dashboards:write"},
+    {"method": "PUT", "path": "/dashboards/{dashboard_id}/visibility", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "DELETE", "path": "/dashboards/{dashboard_id}", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "POST", "path": "/dashboards/{dashboard_id}/restore", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "GET", "path": "/dashboard-home", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "PUT", "path": "/dashboard-home", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "GET", "path": "/dashboard-folders", "group": "dashboards", "status": "later", "reason": "Dashboards follow the first release.", "credential": "admin"},
+    {"method": "POST", "path": "/ingest-keys/", "group": "ingest-keys", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/ingest-keys/", "group": "ingest-keys", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/ingest-keys/{key_id}", "group": "ingest-keys", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/ingest-keys/{key_id}/observation-grants", "group": "ingest-keys", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/ingest-keys/{key_id}/observation-grants/{grant_id}", "group": "ingest-keys", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/api-keys/", "group": "api-keys", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/api-keys/", "group": "api-keys", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/api-keys/{key_id}", "group": "api-keys", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/api-keys/{key_id}/observation-grants", "group": "api-keys", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/api-keys/{key_id}/observation-grants/{grant_id}", "group": "api-keys", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/me", "group": "me", "status": "first_release", "credential": "any_key"},
+    {"method": "GET", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
+    {"method": "POST", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
+    {"method": "POST", "path": "/observations/validate", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "POST", "path": "/observations/drafts", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/drafts/{draft_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/drafts/{draft_id}/diff", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/history", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/drafts/{draft_id}/diff/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "PUT", "path": "/observations/scopes/{scope_id}/archive", "group": "observations", "status": "later", "credential": "admin", "reason": "First release can read archive state but does not change it."},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}/observations/{observation_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/definitions", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "POST", "path": "/observations/drafts/{draft_id}/publish", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "POST", "path": "/observations/drafts/{draft_id}/preview", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/previews", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "POST", "path": "/observations/previews/{preview_id}/stop", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/previews/{preview_id}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}/publications/{revision}", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/guide", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/scopes/{scope_id}/verify", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},
+    {"method": "GET", "path": "/observations/runtime/config", "group": "observations", "status": "first_release", "credential": "config_reader"},
+    {"method": "GET", "path": "/observations/runtime/artifacts/{artifact_id}", "group": "observations", "status": "first_release", "credential": "config_reader"},
+    {"method": "POST", "path": "/monitors/evaluations/latest/query", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/firings", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/firings/summary", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "POST", "path": "/monitors/", "group": "monitors", "status": "first_release", "credential": "key:monitors:write"},
+    {"method": "POST", "path": "/monitors/preview", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/templates", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/presets", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/monitors/presets/expand", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/monitors/{monitor_id}", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "PUT", "path": "/monitors/{monitor_id}", "group": "monitors", "status": "first_release", "credential": "key:monitors:write"},
+    {"method": "DELETE", "path": "/monitors/{monitor_id}", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/monitors/{monitor_id}/silence", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/monitors/{monitor_id}/silence", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/monitors/{monitor_id}/firings/{firing_id}/resolve", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/monitors/{monitor_id}/firings/{firing_id}/redispatch", "group": "monitors", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/monitors/{monitor_id}/firings", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/{monitor_id}/firings/{firing_id}", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/monitors/{monitor_id}/timeseries", "group": "monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "GET", "path": "/notification-groups/", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/notification-groups/", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/notification-groups/{group_id}", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/notification-groups/{group_id}/monitors", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "PATCH", "path": "/notification-groups/{group_id}", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/notification-groups/{group_id}", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/notification-groups/{group_id}/move-and-delete", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/notification-groups/{group_id}/test", "group": "notification-groups", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/telemetry/sessions/filter-options", "group": "telemetry", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/telemetry/services", "group": "telemetry", "status": "first_release", "credential": "key:telemetry:read"},
+    {"method": "POST", "path": "/telemetry/query", "group": "telemetry", "status": "first_release", "credential": "key:telemetry:read"},
+    {"method": "GET", "path": "/telemetry/describe", "group": "telemetry", "status": "first_release", "credential": "key:telemetry:read"},
+    {"method": "POST", "path": "/telemetry/metric-labels", "group": "telemetry", "status": "first_release", "credential": "key:telemetry:read"},
+    {"method": "GET", "path": "/telemetry/guide", "group": "telemetry", "status": "first_release", "credential": "key:telemetry:read"}
+  ]
+}

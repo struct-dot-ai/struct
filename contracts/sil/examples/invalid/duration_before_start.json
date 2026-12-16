@@ -1,0 +1,39 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.result",
+      "description": "Records each query count result and its metrics.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "at": {
+              "event": "enter"
+            },
+            "capture": {
+              "elapsed": {
+                "read": "duration_s",
+                "type": "float"
+              }
+            },
+            "emit": {
+              "event": {
+                "name": "query.started",
+                "attributes": {
+                  "elapsed": {
+                    "field": "elapsed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

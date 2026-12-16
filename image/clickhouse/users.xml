@@ -1,0 +1,26 @@
+<!--
+  The bundled ClickHouse's one login, default, reachable from loopback only. Its password is
+  made afresh at every start of the container and handed to the collector and the Struct
+  binary; only its SHA-256 is here, through from_env. `docker exec <container> clickhouse
+  client` signs in with the client login the supervisor writes for the image's user.
+-->
+<clickhouse>
+    <profiles>
+        <default/>
+    </profiles>
+    <users>
+        <default>
+            <password_sha256_hex from_env="CH_PASSWORD_SHA256"/>
+            <networks>
+                <ip>127.0.0.1</ip>
+                <ip>::1</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+        </default>
+    </users>
+    <quotas>
+        <default/>
+    </quotas>
+</clickhouse>

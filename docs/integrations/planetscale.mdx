@@ -1,0 +1,68 @@
+---
+title: 'PlanetScale'
+description: 'Connect PlanetScale for read-only querying during investigations.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+import VerifyConnection from '/snippets/verify-connection.mdx';
+
+import Permissions from '/snippets/permissions/planetscale.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+Connect PlanetScale for read-only querying during investigations.
+
+Your agent can inspect the current setup, prepare the connection and test access. You choose the account and resource scope, approve provider consent when needed, and authorize any required grants.
+
+<SetupPrompt
+  prompt={
+    'Connect PlanetScale to our Struct workspace for the jobs we choose. Use https://docs.struct.ai/integrations/planetscale.md. Inspect and reuse existing configuration. Use the Struct CLI where supported. Ask me for access, approval or a configuration choice only when needed. Keep credentials out of chat and source control. Verify the result and report what remains.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Connect PlanetScale so Struct Agent can query application data during investigations. Use the documented read access and verify the selected database and connection type.
+
+## Inspect access and existing connections
+
+Use a claimed workspace with permission to configure connections.
+
+```bash
+struct whoami --json
+struct connections catalog planetscale --json
+struct connections list --json
+```
+
+Use the catalog's current fields, choices and permission requirements. Reuse an existing healthy connection instead of creating a duplicate.
+
+## Connect with the CLI
+
+Supply credentials from approved secret storage through `PLANETSCALE_PASSWORD`. The catalog describes which are needed for the selected authentication method. Do not put literal secrets in shell arguments or chat.
+
+Replace example values with the intended resource:
+
+```bash
+struct connect planetscale --engine postgres --host <host> --database <database> --user <username>
+```
+
+Create a read-only password for the selected branch and supply it through `PLANETSCALE_PASSWORD`. The engine defaults to Postgres (port 6432); use `--engine vitess` for MySQL (port 3306). SSH tunnels support the Postgres engine only. Use `--test-only` and inspect `ok` before saving when testing credentials.
+
+## Verify and recover
+
+<VerifyConnection />
+
+## What Struct does with it
+
+Answers data questions during investigations and measures the impact of [Issues](/agent/jobs/issues) with live queries you can inspect.
+
+## Permissions
+
+<Permissions />
+
+</div>

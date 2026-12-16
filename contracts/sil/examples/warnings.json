@@ -1,0 +1,67 @@
+[
+  {
+    "file": "bounded-exception-evidence.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/emit/event/attributes/exception.message"
+  },
+  {
+    "file": "bounded-exception-evidence.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/emit/event/attributes/exception.stacktrace"
+  },
+  {
+    "file": "bounded-exception-evidence.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/emit/event/attributes/exception.type"
+  },
+  {
+    "file": "function-span.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/3/emit/event/attributes/exception.type"
+  },
+  {
+    "file": "function-span.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/3/emit/span_update/attributes/error.type"
+  },
+  {
+    "file": "mvp-review-rollout.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/4/emit/event/attributes/exception.type"
+  },
+  {
+    "file": "mvp-review-rollout.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/4/emit/span_update/attributes/error.type"
+  },
+  {
+    "file": "mvp-review-rollout.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/1/definition/on/4/emit/event/attributes/exception.type"
+  },
+  {
+    "file": "mvp-review-rollout.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/1/definition/on/4/emit/span_update/attributes/error.type"
+  },
+  {
+    "file": "mvp-review.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/4/emit/event/attributes/exception.type"
+  },
+  {
+    "file": "mvp-review.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/4/emit/span_update/attributes/error.type"
+  },
+  {
+    "file": "webhook-region.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/1/emit/event/attributes/error.type"
+  },
+  {
+    "file": "webhook-region.json",
+    "code": "standard_name",
+    "path": "/observations/0/versions/0/definition/on/1/emit/span_update/attributes/error.type"
+  }
+]

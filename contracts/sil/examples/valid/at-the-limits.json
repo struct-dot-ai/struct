@@ -1,0 +1,829 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.at_the_limits",
+      "description": "Reaches every per-definition limit exactly: eight reads, 32 condition operations at one point, conditions 16 deep, eight outputs from one trigger, four links and 32 rules.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "acme.query",
+              "symbol": "QueryService.count"
+            },
+            "start": {
+              "at": {
+                "event": "enter"
+              },
+              "capture": {
+                "limit": {
+                  "read": "args['limit']",
+                  "type": "int"
+                },
+                "trace_id": {
+                  "read": "args['parent']['trace_id']",
+                  "type": "string"
+                },
+                "span_id": {
+                  "read": "args['parent']['span_id']",
+                  "type": "string"
+                },
+                "flags": {
+                  "read": "args['parent']['trace_flags']",
+                  "type": "int"
+                }
+              },
+              "when": {
+                "and": [
+                  {
+                    "not": {
+                      "not": {
+                        "not": {
+                          "not": {
+                            "not": {
+                              "not": {
+                                "not": {
+                                  "not": {
+                                    "not": {
+                                      "not": {
+                                        "not": {
+                                          "not": {
+                                            "not": {
+                                              "not": {
+                                                "present": {
+                                                  "path": "args['limit']"
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      0
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      1
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      2
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      3
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      4
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      5
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      6
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      7
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      8
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      9
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      10
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      11
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      12
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      13
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      14
+                    ]
+                  },
+                  {
+                    "ge": [
+                      {
+                        "field": "limit"
+                      },
+                      15
+                    ]
+                  }
+                ]
+              }
+            },
+            "end": {
+              "events": [
+                "return",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "query.count",
+                "kind": "internal",
+                "parent": "current",
+                "links": [
+                  {
+                    "context": {
+                      "trace_id": {
+                        "field": "trace_id"
+                      },
+                      "span_id": {
+                        "field": "span_id"
+                      },
+                      "trace_flags": {
+                        "field": "flags"
+                      },
+                      "remote": true
+                    }
+                  },
+                  {
+                    "context": {
+                      "trace_id": {
+                        "field": "trace_id"
+                      },
+                      "span_id": {
+                        "field": "span_id"
+                      },
+                      "trace_flags": {
+                        "field": "flags"
+                      },
+                      "remote": true
+                    }
+                  },
+                  {
+                    "context": {
+                      "trace_id": {
+                        "field": "trace_id"
+                      },
+                      "span_id": {
+                        "field": "span_id"
+                      },
+                      "trace_flags": {
+                        "field": "flags"
+                      },
+                      "remote": true
+                    }
+                  },
+                  {
+                    "context": {
+                      "trace_id": {
+                        "field": "trace_id"
+                      },
+                      "span_id": {
+                        "field": "span_id"
+                      },
+                      "trace_flags": {
+                        "field": "flags"
+                      },
+                      "remote": true
+                    }
+                  }
+                ]
+              },
+              "event": {
+                "name": "query.count.started"
+              },
+              "metrics": [
+                {
+                  "type": "counter",
+                  "name": "query.count.started_0",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.started_1",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.started_2",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.started_3",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.started_4",
+                  "unit": "{call}",
+                  "value": 1
+                },
+                {
+                  "type": "counter",
+                  "name": "query.count.started_5",
+                  "unit": "{call}",
+                  "value": 1
+                }
+              ]
+            },
+            "on": [
+              {
+                "at": {
+                  "event": "return"
+                },
+                "capture": {
+                  "r0": {
+                    "read": "result['total']",
+                    "type": "int"
+                  },
+                  "r1": {
+                    "read": "result['page']",
+                    "type": "int"
+                  },
+                  "r2": {
+                    "read": "result['pages']",
+                    "type": "int"
+                  },
+                  "r3": {
+                    "read": "result['skipped']",
+                    "type": "int"
+                  }
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.result",
+                    "attributes": {
+                      "query.r0": {
+                        "field": "r0"
+                      },
+                      "query.r1": {
+                        "field": "r1"
+                      },
+                      "query.r2": {
+                        "field": "r2"
+                      },
+                      "query.r3": {
+                        "field": "r3"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_1",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_2",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_3",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_4",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_5",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_6",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_7",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_8",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_9",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_10",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_11",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_12",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_13",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_14",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_15",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_16",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_17",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_18",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_19",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_20",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_21",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_22",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_23",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_24",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_25",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_26",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_27",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_28",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_29",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "unwind"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_30",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "at": {
+                  "event": "return"
+                },
+                "emit": {
+                  "event": {
+                    "name": "query.count.rule_31",
+                    "attributes": {
+                      "query.limit": {
+                        "field": "limit"
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

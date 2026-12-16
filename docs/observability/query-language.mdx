@@ -1,0 +1,705 @@
+---
+title: 'Query language'
+description: 'Write query documents over your traces, logs and metrics: fields, filters, aggregations, formulas and result shapes.'
+---
+
+A query is one JSON document: which rows to read, how to combine them, over what time range, and what shape to return. The same language defines [monitor conditions](/observability/monitors/create).
+
+<div className="struct-agent-content">
+
+## A first query
+
+The 10 routes with the most 5xx responses in the last hour:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "table",
+  "queries": [
+    {
+      "name": "errors",
+      "signal": "traces",
+      "filter": "service.name = 'checkout-api' AND http.response.status_code >= 500",
+      "aggregation": "count()",
+      "groupBy": ["http.route"],
+      "order": [{ "by": "errors", "direction": "desc" }],
+      "limit": 10
+    }
+  ]
+}
+```
+
+Run it with `struct telemetry query --file query.json --json` or the [`query_telemetry` MCP tool](/mcp/tools/telemetry). Struct checks each field and metric name the document uses against the telemetry your workspace sent in the last 7 days, and every error says how to fix the document. A name Struct can't check within 2 seconds is listed in `namesUnchecked` (`names_unchecked` from the MCP tool) with the reason, and the query runs anyway; the CLI names it on stderr. Before you read an empty result as no data, confirm those names with `struct telemetry describe`.
+
+Find real names first. Do not guess them:
+
+```bash
+struct telemetry describe traces --search route --json
+struct telemetry describe metrics --search "queue age" --json
+struct telemetry describe logs --field severity_text --json
+```
+
+`struct telemetry guide` prints a compact guide, and `struct telemetry guide top_n` prints a worked example.
+
+## Document
+
+| Key        | Meaning                                                                                                   |
+| ---------- | --------------------------------------------------------------------------------------------------------- |
+| `kind`     | `"query"`.                                                                                                |
+| `queries`  | The queries to run. Each has a `name` that formulas, `output` and `order` refer to. Optional for `trace`. |
+| `formulas` | Optional arithmetic over queries.                                                                         |
+| `derived`  | Optional text computed from one field of each row, used as a field. See [Derived fields](#derived-fields). |
+| `range`    | `{"last": "1h"}`, `{"start": ..., "end": ...}` in ISO 8601, or a deployment. See [Around a deployment](#around-a-deployment). |
+| `result`   | The shape to return. See [Results](#results).                                                             |
+| `output`   | Which query or formula to return. By default, the last formula or the only query.                         |
+| `step`     | Top-level bucket width for `time_series`, such as `"5m"`, or each column's width for a `distribution` heatmap. |
+| `field`    | Top-level numeric field name for `distribution`, such as `"duration"`.                                    |
+| `buckets`  | Top-level integer count from `2` to `100` for `distribution` (equal-width linear buckets).                |
+| `scale`    | Top-level `"log"` for a `distribution` of `duration` on an ungrouped `traces` query; omit `buckets` and `step`. |
+| `traceId`  | Top-level trace ID string for `trace` (1–128 `[A-Za-z0-9_-]`; OpenTelemetry uses 32 lowercase hex).       |
+| `version`  | Optional. Defaults to the current language version, `struct-condition/1`.                                 |
+
+## Queries
+
+| Key           | Meaning                                                                                                                                                                             |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `signal`      | `traces` (a row per span), `logs` (a row per log line) or `metrics`.                                                                                                                |
+| `filter`      | Which rows to keep. See [Filters](#filters). Leave it out to match everything.                                                                                                      |
+| `aggregation` | Traces and logs: `count()`, `count_distinct(f)`, `sum(f)`, `avg(f)`, `min(f)`, `max(f)`, a [percentile](#percentiles) such as `p95(f)` or `p99.9(f)`, `rate()` (per second), `max(timestamp)`, `max_by(value, ordering_field)`. |
+| `groupBy`     | Up to 4 fields. One result per combination.                                                                                                                                         |
+| `having`      | Drops groups by their aggregated value, such as `"count() >= 100"`.                                                                                                                 |
+| `shift`       | Reads the same range this long ago. `"1d"` compares with the same time yesterday.                                                                                                   |
+| `perEntity`   | Aggregates per entity first, then across entities: `"perEntity": {"by": ["gen_ai.conversation.id"], "aggregation": "count()"}, "aggregation": "max()"`.                             |
+| `select`      | `raw` and `fields` results: the fields to return. On `raw`, `"attributes"` is the whole attribute map. See [Fields](#fields).                                                       |
+| `order`       | `[{"by": "errors", "direction": "desc"}]`, by a field or an output name.                                                                                                            |
+| `limit`       | At most 1000. On a `fields` result, the top values per field (default 10).                                                                                                          |
+| `cursor`      | A result's `nextCursor`, to read the rows after it. See [Read the next page](#read-the-next-page).                                                                                  |
+| `metric`      | Metrics only. See [Metrics](#metrics).                                                                                                                                              |
+
+## Fields
+
+| Signal  | Standard fields                                                                                                                                                                                                                    |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Traces  | `service.name`, `span.name`, `kind` (`server`, `client`, `internal`, `producer`, `consumer`), `status` (`ok`, `error`, `unset`), `status.message`, `duration` (milliseconds), `trace_id`, `span_id`, `parent_span_id`, `timestamp` |
+| Logs    | `service.name`, `severity_text`, `severity_number` (17 and above is an error), `body`, `trace_id`, `span_id`, `timestamp`                                                                                                          |
+| Metrics | The metric's labels and `service.name`                                                                                                                                                                                             |
+
+The instrumentation scope fields `scope.name` and `scope.version` are also standard for all three signals. Any other name is an attribute, so `http.route` reads the span attribute `http.route`. `attributes.<key>` is always an attribute and `resource.<key>` is always a resource attribute.
+
+## Filters
+
+| Form                                  | Example                          |
+| ------------------------------------- | -------------------------------- |
+| Comparison                            | `duration > 2000`                |
+| `LIKE`, `ILIKE` (`%` is the wildcard) | `span.name LIKE 'POST %'`        |
+| `REGEXP`, `CONTAINS`                  | `body CONTAINS 'timeout'`        |
+| `BETWEEN`                             | `duration BETWEEN 100 AND 500`   |
+| `IN`                                  | `kind IN ('server', 'consumer')` |
+| `EXISTS`                              | `http.route EXISTS`              |
+| `has`, `hasAny`                       | `hasAny(tags, ['a', 'b'])`       |
+| `hasToken` (one whole word)           | `hasToken(body, 'timeout')`      |
+| Another query's groups                | `trace_id IN query('slow')`      |
+
+Negate a whole expression with `NOT (duration > 2000)` or `NOT hasAny(tags, ['a', 'b'])`; keyword operators also accept forms such as `kind NOT IN ('server', 'consumer')`. In logs, a bare quoted string searches the body: `'timeout'`. `NOT` binds tighter than `AND`, and `AND` tighter than `OR`, so write `a AND (b OR c)`.
+
+### Searching log bodies
+
+`hasToken(body, 'timeout')` matches one whole word, case-sensitively (`Timeout` is another word), and skips blocks of logs that the body's word index says don't contain it: the rarer the word, the more it skips. The word can't contain spaces or punctuation. Bare text, `CONTAINS` and `ILIKE` can't use that index, and neither can `LIKE` or `REGEXP` unless the pattern holds a word with a separator on each side, such as `body LIKE '% timeout %'`: they read every log body in the time they search.
+
+## Metrics
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "table",
+  "queries": [
+    {
+      "name": "backlog",
+      "signal": "metrics",
+      "metric": { "metric": "queue_depth", "time": "latest", "space": "max" },
+      "groupBy": ["queue"]
+    }
+  ]
+}
+```
+
+`time` reduces each series over the range, and `space` combines the series in each group. A metric's value is in its own unit. `struct telemetry describe metrics --field <name> --json` lists a metric's type and labels.
+
+| Type                                         | `time`                                                                         | `space`                                                         |
+| -------------------------------------------- | ------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Gauge (a current value)                      | `latest`, `avg`, `min`, `max`, `sum`, `count`                                  | `sum`, `avg`, `min`, `max`, a percentile such as `p95`          |
+| Counter (a running total)                    | `increase`, `rate` (per second; resets handled), `latest` (most recent sample) | `sum`, `avg`, `min`, `max`, a percentile such as `p95`          |
+| `updown_counter` (a total that can decrease) | `latest`, `avg`, `min`, `max`, `sum`, `count`, `increase`, `rate`              | `sum`, `avg`, `min`, `max`, a percentile such as `p95`          |
+| Histogram                                    | Leave it out                                                                   | A percentile such as `p99.9` (pooled), `avg`, `max`, `min`      |
+
+Histogram `max` and `min` require delta temporality and recorded, non-negative minimum and maximum values. Otherwise, the query is refused; use a percentile or `avg` instead. Check temporality with `struct telemetry describe metrics --field <name> --json`.
+
+### Percentiles
+
+A percentile is `p` and a number strictly between 0 and 100 with at most two decimals: `p50`, `p95`, `p99`, `p99.9`, `p99.99`, `p12.5` or `p0.5`. Write each one one way: `p5`, not `p05`, and `p99.9`, not `p99.90`. It works anywhere an aggregation or a metric's `space` does: `p99.9(duration)`, `"having": "p99.9(duration) > 2000"`, `"aggregation": "p99.9()"` across entities, and `"space": "p99.9"`. `p0`, `p100` and `p99.999` are refused with the form to write; use `min` and `max` for the extremes.
+
+- On traces and logs, a percentile is exact: the value at that rank among the matching rows. It reads raw rows, never Struct's hourly summaries, so it reaches back at most 30 days.
+- On a histogram, a percentile is interpolated within the bucket that holds its rank. A tail percentile is only as fine as the buckets around it. With explicit bucket bounds, a percentile past the last bound reads that bound.
+
+## Formulas
+
+Error rate per route, as a percentage:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "15m" },
+  "result": "table",
+  "queries": [
+    {
+      "name": "A",
+      "signal": "traces",
+      "filter": "kind = 'server' AND status = 'error'",
+      "aggregation": "count()",
+      "groupBy": ["http.route"]
+    },
+    {
+      "name": "B",
+      "signal": "traces",
+      "filter": "kind = 'server'",
+      "aggregation": "count()",
+      "groupBy": ["http.route"],
+      "having": "count() >= 100"
+    }
+  ],
+  "formulas": [{ "name": "F1", "expression": "A / B * 100", "unit": "%" }]
+}
+```
+
+Formulas use `+ - * /`, parentheses, numbers, query and formula names, `abs()`, `min(x, y)`, `max(x, y)` and `now()`. `unit` is required and declares the result's unit; nothing is converted. Queries in a formula use the same `groupBy`, or none.
+
+Where a query has no row for a group, `count()`, `count_distinct()` and `rate()` read 0. Anything else has no value, so the formula has no value there. Division by zero has no value.
+
+## Results
+
+| `result`       | Returns                                            | Top-level keys beside `result`                                                      |
+| -------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `scalar`       | One number per group.                              |                                                                                     |
+| `table`        | Top N rows, using the query's `order` and `limit`. |                                                                                     |
+| `time_series`  | Points per group.                                  | `step` (duration such as `"5m"`)                                                    |
+| `raw`          | The rows' `select` fields, newest 100 by default.  |                                                                                     |
+| `trace`        | One trace's spans, parents first.                  | `traceId` (string, 1–128 `[A-Za-z0-9_-]`; OTel uses 32 lowercase hex)               |
+| `distribution` | Equal-width linear value histogram, logarithmic duration histogram, or a heatmap with `step`. An explicit-bucket histogram metric uses its own bounds. | For a numeric `field`: `buckets` (integer count `2`–`100`) with optional `step`, or `scale: "log"` as described below |
+| `fields`       | Field names and their top values; with `select`, those fields with counts and shares. |                                                                  |
+
+A `raw` result ordered by time reads its range from the end it starts at, the newest data unless `order` says oldest first, and stops once it has its rows. A search for the newest matches over a long range reads only as far back as it needs to. One that matches few rows or none reads the whole range, so narrow its range or filter, or search for a word with `hasToken`.
+
+`raw` requires a `traces` or `logs` output query. A `distribution` of an explicit-bucket histogram metric takes no `field`, `buckets`, or `scale`; it reads the metric's own bounds. A `fields` result on a metrics query lists the labels of its metric's points in the range.
+
+### Distribution
+
+`field` and `buckets` are **top-level keys** on the query document beside `result` (not inside `queries`).
+
+- `field`: non-empty string, with no leading or trailing whitespace, naming a numeric field on the output query's `traces` or `logs` signal, such as `"duration"`, `"severity_number"`, or a numeric attribute like `"http.response.status_code"`. Standard non-numeric fields such as `status` or `body` are rejected; non-numeric attribute values are skipped at read time.
+- `buckets`: whole number (integer) from `2` to `100`. By default it is a **count** of **equal-width linear** buckets spanning the matching values' `[min, max]`, not explicit bucket edges. Empty buckets are returned with `count: 0`; if no rows have a numeric value, `buckets` is `[]`.
+
+Duration distribution of `checkout-api` server spans over the last hour, in 20 equal-width linear buckets (`struct telemetry guide distribution`):
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "distribution",
+  "field": "duration",
+  "buckets": 20,
+  "queries": [
+    {
+      "name": "checkout_latency",
+      "signal": "traces",
+      "filter": "service.name = 'checkout-api' AND kind = 'server'"
+    }
+  ]
+}
+```
+
+Returns `{"buckets": [{"lower": ..., "upper": ..., "count": ...}, ...]}`.
+
+#### Logarithmic duration distribution
+
+To keep both fast spans and a long tail visible, use `"version": "struct-condition/1"`,
+`"field": "duration"`, and `"scale": "log"` on an ungrouped, unaggregated `traces` query.
+Omit `buckets` and `step`. Positive buckets use powers of two in milliseconds: a bucket
+from 64 to 128 ms includes 64 ms and excludes 128 ms. This also applies to the last bucket.
+The response keeps empty buckets between occupied positive buckets and counts exact zeros
+separately with `lower: 0` and `upper: 0`. With `"count": "traces"`, the same buckets count
+one duration per matching trace rather than per span.
+
+#### Heatmap
+
+Add a top-level `step` to count the same buckets per time step:
+
+- `buckets` takes the same `2`–`100` as without `step`. Its edges come from the whole range's `[min, max]`, so every step shares them, and its counts cover the whole range.
+- `steps` lists every step in the range, aligned to the Unix epoch like `time_series` buckets, as `{"bucket": "<step start>", "counts": [...]}`, with one count per bucket and `0` for an empty one. When no rows have a numeric value, `buckets` and `steps` are both `[]`.
+- A heatmap has at most 1,500 steps and 60,000 cells (steps × `buckets`). When the range needs more, Struct uses the finest wider step that fits from `1s`, `2s`, `5s`, `10s`, `15s`, `30s`, `1m`, `2m`, `5m`, `10m`, `15m`, `30m`, `1h`, `2h`, `3h`, `6h`, `12h` and `1d`, then whole days (`10s` over `24h` becomes `1m`, and `1m` over `24h` with 100 buckets becomes `5m`). It returns that step as `step`, and the step you asked for as `requestedStep`.
+- A `shift` on the output query reads the earlier range, and the steps keep their unshifted labels, as in `time_series`. The shift must be a whole number of the step used, including a widened one; otherwise the query returns `ok: false` before reading distribution rows.
+
+Duration heatmap of `POST /checkout` server spans over the last 3 hours, in 5-minute steps of 10 buckets:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "3h" },
+  "result": "distribution",
+  "field": "duration",
+  "buckets": 10,
+  "step": "5m",
+  "queries": [
+    {
+      "name": "checkout_latency",
+      "signal": "traces",
+      "filter": "http.route = 'POST /checkout' AND kind = 'server'"
+    }
+  ]
+}
+```
+
+Returns `{"buckets": [...], "step": "5m", "steps": [{"bucket": "2026-11-24T07:05:00Z", "counts": [0, 3, ...]}, ...]}`.
+
+### Fields
+
+A `fields` result lists every field key on the matching rows with its top values, most frequent first, then by text (a number field, such as `duration`, by value). The output query's `limit` sets how many values each field keeps: 10 by default, up to 1,000. When a field has more values than that, the result has `truncated: true`.
+
+On a metrics output query, the rows are the points of the query's `metric` in the range. The result lists their labels, `resource.` keys, `service.name`, `scope.name` and `scope.version`; a point's time is not exposed as a standard `timestamp` field, and a label named `timestamp` stays text (`attributes.timestamp` in a full listing). A known metric with no points in the range returns empty values; a metric name with no samples at all returns `ok: false` with `unknown metric`.
+
+Add `select` to the output query to return only the fields you name:
+
+- Select 1–100 distinct field names, with fields × `limit` at most 10,000 values. `"*"`, `"attributes"`, `struct.observation.id` and a log's `id` aren't accepted.
+- Fields come back in `select` order, each one present even when it has no values.
+- An unknown name returns `ok: false` with a did-you-mean suggestion, as anywhere else in the document.
+- A field reads the same value a filter on that name reads, so filtering by an untruncated scalar top value matches its count. For a logs or traces `timestamp`, convert the displayed ISO-8601 value to Unix seconds before using it in an equality filter; a metric label named `timestamp` is text, so filter on it as shown.
+- On Observation records, `struct.capture.refs` and `struct.capture.field_states` have no top values. Matching OpenTelemetry rows can contribute their values, but once a signal has Observations these fields allow only `EXISTS` and `NOT EXISTS` filters.
+
+The top 3 routes and exception types of error spans over the last 24 hours (`struct telemetry guide top_values`):
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "24h" },
+  "result": "fields",
+  "queries": [
+    {
+      "name": "errors",
+      "signal": "traces",
+      "filter": "status = 'error'",
+      "select": ["http.route", "exception.type"],
+      "limit": 3
+    }
+  ]
+}
+```
+
+Returns:
+
+```json Result
+{
+  "fields": {
+    "http.route": ["POST /checkout", "GET /cart", "GET /product/{id}"],
+    "exception.type": ["TimeoutError", "PaymentDeclined", "KeyError"]
+  },
+  "matched": 314,
+  "top": {
+    "http.route": [
+      { "value": "POST /checkout", "count": 131, "share": 0.4172 },
+      { "value": "GET /cart", "count": 80, "share": 0.2548 },
+      { "value": "GET /product/{id}", "count": 62, "share": 0.1975 }
+    ],
+    "exception.type": [
+      { "value": "TimeoutError", "count": 187, "share": 0.5955 },
+      { "value": "PaymentDeclined", "count": 96, "share": 0.3057 },
+      { "value": "KeyError", "count": 31, "share": 0.0987 }
+    ]
+  }
+}
+```
+
+`matched` is the number of rows the query matched. `share` is `count / matched`, rounded to 4 decimal places, and a row without the field still counts toward `matched`, so a field's shares can sum to less than 1. Without `select`, the result has only `fields`.
+
+### Trace
+
+`traceId` is a **top-level key** on the query document beside `result` (not inside `queries`). `queries` is optional for `trace` and does not select its spans; supplied queries still undergo validation. Omit it or pass `[]`.
+
+- `traceId`: non-empty string of 1–128 ASCII letters, digits, `_` or `-`, matched verbatim against stored `trace_id` values within `range`. OpenTelemetry trace IDs are 32 lowercase hex characters (16 bytes), such as `"4bf92f3577b34da6a3ce929d0e0e4736"`, which also enables the byte bloom-filter lookup on typed Observation spans; other stored IDs match as exact text.
+
+All spans of one trace within the last hour (`struct telemetry guide trace`):
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "trace",
+  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736"
+}
+```
+
+Returns `{"spans": [{"id": ..., "parent": ..., "name": ..., "service": ..., "start": ..., "duration": ..., "status": ...}, ...]}` ordered parent before child, then start time, then span ID. `start` is the span's start time (ISO-8601 UTC, to the microsecond) and `duration` its length in milliseconds, so the spans can be laid out in time.
+
+A trace returns every distinct span, at most 100,000 distinct span IDs from each source (ordinary spans and Observation spans), the earliest by start time. If a span was stored more than once (for example, a batch sent twice), it is returned once. Copies of a batch sent twice are identical. If different writes stored the same span ID with different values, the trace shows one copy, the same one on every read; for an Observation span that was updated after it started, which of the differing values it shows isn't defined. `"truncated": true` means the trace has more spans in `range` than were returned, and `totalSpans` says how many distinct span IDs it has, counted per source and summed across both sources; a span whose parent wasn't returned is listed as a root. Narrow `range` to read a later part of the trace.
+
+For `scalar`, `table` and `time_series`, `output` can list several names sharing a `groupBy`, to return them side by side:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "6h" },
+  "result": "time_series",
+  "step": "5m",
+  "output": ["requests", "errors", "p95_ms"],
+  "queries": [
+    {
+      "name": "requests",
+      "signal": "traces",
+      "filter": "kind = 'server'",
+      "aggregation": "count()",
+      "groupBy": ["service.name"]
+    },
+    {
+      "name": "errors",
+      "signal": "traces",
+      "filter": "kind = 'server' AND status = 'error'",
+      "aggregation": "count()",
+      "groupBy": ["service.name"]
+    },
+    {
+      "name": "p95_ms",
+      "signal": "traces",
+      "filter": "kind = 'server'",
+      "aggregation": "p95(duration)",
+      "groupBy": ["service.name"]
+    }
+  ]
+}
+```
+
+A response has `ok`, `errors`, `result` and `plan`, which says where each query read from. The tool returns the whole result: a `raw` or `table` result holds up to the query's `limit` (100 rows by default for `raw`, at most 1,000). Values selected by name keep their full length; with `select: ["*"]`, strings over 100,000 characters still return as `{content, truncated, original_length}`. When more rows matched, `truncated` is `true`.
+
+## Read the next page
+
+A `raw` or `table` result that its `limit` cut has `nextCursor`. Run the same document again with that value as `cursor` in one of its queries:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "raw",
+  "queries": [
+    {
+      "name": "errors",
+      "signal": "logs",
+      "filter": "severity_number >= 17",
+      "select": ["timestamp", "body"],
+      "limit": 200,
+      "cursor": "eyJ2IjoxLCJkIjoi…"
+    }
+  ]
+}
+```
+
+Repeat while a result has `nextCursor`. Each page starts after the last row the previous one returned, so no row is skipped or repeated. If a result has `truncated: true` without `nextCursor`, more rows matched but continuation is unavailable; narrow the filter or range to retrieve them.
+
+- Change nothing but `cursor`. A cursor works only with the document that returned it; with another filter, order, limit or range the response is `ok: false` and says so.
+- Every page reads the first page's time range. With `"range": {"last": "1h"}`, the hour ends when the first page ran, however much later the next page runs.
+- A table computes its groups again for each page. One ordered by a value, such as a count, pages exactly while those values stay the same; if new data changes them between pages, a group near a page boundary can be skipped or repeated. Order by the group field, or use a range that has ended, when that matters.
+- The cursor is opaque text. Don't build or edit one.
+- In CLI 6.1.0 or newer, `struct telemetry query --all` does this for you and prints each page's rows, one JSON object per line. Its last stderr line says whether it read to the end or where it stopped, with the cursor to continue from when there is one.
+
+Only `raw` and `table` results have pages. For other results, narrow the range or add filters.
+
+A result holds at most 1,000 groups. A `scalar`, a `table` without a `limit` or a `time_series` with more groups returns `ok: false`, and its error says what to do. To read every group, use a `table` with a `limit` (at most 1000) on the output query and read its pages as above: each group comes back once. A formula takes no `limit`: list one of its queries with the same `groupBy` in `output` beside it and put the `limit` on that query. A `time_series` has no pages: filter it to the groups you need, or group by fewer fields.
+
+## How far back a query reads
+
+Struct keeps raw traces, logs and metric points for 30 days. Span and log counts (`count()` and `rate()`), and span durations such as `avg(duration)`, can read older time from hourly summaries. Each summary hour is kept 365 days, and a workspace's summaries start at the first hour Struct summarized for it. A query can use them when it filters and groups only by fields the summaries keep:
+
+- Spans: `service.name`, `span.name`, `kind`, `status`, `http.route`, `http.response.status_code`, `http.request.method`, `resource.deployment.environment`, `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.operation.name` and `gen_ai.tool.name`.
+- Logs: `service.name`, `severity_text`, `severity_number`, `scope.name` and `log.event_name`.
+
+A field added to the summaries later, such as `http.response.status_code` or `log.event_name`, is summarized only from when Struct began recording it; earlier time reads raw rows.
+
+Everything else reads raw rows, so it reaches back 30 days: metric queries, percentiles, distinct counts, full-text search, other fields, and `raw`, `trace`, `distribution` and `fields` results. `plan` says what each query read.
+
+When part of a query's range is older than Struct holds in full, the answer may be incomplete: a count may be too low, and a table may have fewer groups. Its plan entry has `history`, with the `missing` parts and `completeFrom`, the end of the last missing or unchecked part. If Struct cannot check the older hourly summaries, `history.unchecked` lists those parts. `plan.historyNotes` has one line per affected plan entry (a query read two ways can have two). The CLI prints those lines on stderr.
+
+A query document gets 60 seconds in all, shared by every query in it. When they run out, it returns an error instead of a partial answer: shorten the range, add a `service.name` filter, or filter and group by fields the hourly summaries keep.
+
+## Around a deployment
+
+A `range` can name one of the workspace's recorded deployments and read the time around it: `[deployed at - before, deployed at + after)`. The errors in the 30 minutes before and the 30 minutes after checkout's latest production deployment, in one document:
+
+```json
+{
+  "kind": "query",
+  "range": {
+    "deployment": { "repository": "acme/checkout", "environment": "production" },
+    "after": "30m"
+  },
+  "result": "scalar",
+  "output": ["before", "after"],
+  "queries": [
+    {
+      "name": "after",
+      "signal": "logs",
+      "filter": "service.name = 'checkout' AND severity_number >= 17",
+      "aggregation": "count()"
+    },
+    {
+      "name": "before",
+      "signal": "logs",
+      "filter": "service.name = 'checkout' AND severity_number >= 17",
+      "aggregation": "count()",
+      "shift": "30m"
+    }
+  ]
+}
+```
+
+`after` reads the 30 minutes from the deployment, and `before`, shifted by the same 30 minutes, reads the 30 minutes up to it.
+
+| Key                     | Meaning                                                                                                                                    |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `deployment.id`         | One deployment, by the `id` that `struct deploys list` or `GET /api/deployments` shows. Any status.                                       |
+| `deployment.repository` | With `environment`: the latest successful deployment of this repository (`owner/name`, any letter case) to this environment (exact).       |
+| `deployment.nth`        | With `repository` and `environment`: the nth most recent successful deployment instead. `1`, the default, is the latest; at most `100`.    |
+| `before`, `after`       | How long before the deployment the range starts and how long after it the range ends. One or both; together at most 366 days.             |
+
+The response's `range` says what was read, to cite: the deployment's `id`, `repository`, `environment`, `sha`, `status` and `deployedAt`, and the exact `start` and `end`.
+
+```text
+{
+  "start": "2026-11-17T11:00:00.000000Z",
+  "end": "2026-11-17T11:30:00.000000Z",
+  "deployment": {
+    "id": "6f1d2c3b-1a2b-4c3d-8e9f-0123456789ab",
+    "repository": "acme/checkout",
+    "environment": "production",
+    "sha": "a1b2c3d",
+    "status": "success",
+    "deployedAt": "2026-11-17T11:00:00.000000Z"
+  },
+  "clamped": false
+}
+```
+
+- A range never reaches past the time the query ran. When `after` does, the range ends then, `clamped` is `true` and `note` says why: `after` covers less than asked, and a query shifted by `after` covers the same shorter length starting that long before the deployment. Run it again once `after` has passed for the full comparison. A deployment stamped later than that time is anchored at that time. An `after`-only range whose deployment is at or after that time is empty: the response is `ok: false`, and nothing is read; add `before`, or run it again later.
+- A deployment recorded with a time so early that its range would start before 1970 is refused with `ok: false`; check its time with `struct deploys list`, or use `start` and `end`.
+- A deployment the workspace doesn't have, by id or by repository and environment, is `ok: false` with the fix. A deployment of another workspace gets exactly the same answer.
+- The pages of a `raw` or `table` result keep the deployment their first page read, even after a newer one arrives. Without a cursor, the same document reads the latest again.
+- Monitors, saved queries and dashboards read their own windows, so they refuse a deployment `range`.
+- For the trend around a deployment, use a `time_series` over `before` and `after`. Its buckets align to `step`, not to the deployment.
+
+## Use one query's groups in another
+
+`field IN query('Q')` keeps rows whose `field` is one of query `Q`'s group values. What the checkout service logged during its slow requests:
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "raw",
+  "output": "logs",
+  "queries": [
+    {
+      "name": "slow",
+      "signal": "traces",
+      "filter": "service.name = 'checkout-api' AND kind = 'server' AND duration > 2000",
+      "groupBy": ["trace_id"]
+    },
+    {
+      "name": "logs",
+      "signal": "logs",
+      "filter": "service.name = 'checkout-api' AND trace_id IN query('slow')",
+      "select": ["timestamp", "trace_id", "severity_text", "body"]
+    }
+  ]
+}
+```
+
+`Q` groups by exactly one field, of the same type as `field`, and uses no semijoin itself. `NOT IN query('Q')` keeps the rows outside `Q`'s groups.
+
+## Find traces by their shape
+
+Semijoins find spans by their direct children and traces by the spans they hold. Traces of the last hour where a `checkout-api` span has a failing database call as a direct child, one row per trace (`struct telemetry guide trace_shape`):
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "table",
+  "output": "checkout",
+  "queries": [
+    {
+      "name": "failed_db_parents",
+      "signal": "traces",
+      "filter": "db.system.name EXISTS AND status = 'error'",
+      "aggregation": "count()",
+      "groupBy": ["parent_span_id"]
+    },
+    {
+      "name": "failed_db_traces",
+      "signal": "traces",
+      "filter": "db.system.name EXISTS AND status = 'error'",
+      "aggregation": "count()",
+      "groupBy": ["trace_id"]
+    },
+    {
+      "name": "checkout",
+      "signal": "traces",
+      "filter": "service.name = 'checkout-api' AND span_id IN query('failed_db_parents') AND trace_id IN query('failed_db_traces')",
+      "aggregation": "count()",
+      "groupBy": ["trace_id"]
+    }
+  ]
+}
+```
+
+- `failed_db_parents` returns the parents of failing database spans, so `span_id IN query('failed_db_parents')` keeps the `checkout-api` spans that have one as a direct child.
+- `trace_id IN query('failed_db_traces')` keeps only traces that also hold a failing database span, so a span ID reused by an unrelated trace doesn't match. It can't pair the two IDs: a reused span ID in a trace with a failing database span elsewhere still matches.
+- Each row's `group` is `trace_id=<trace ID>`, with its count of matching `checkout-api` spans in `values.checkout`. For the spans themselves, use `"result": "raw"`, remove every `aggregation`, and give `checkout` a `select`.
+- In a monitor, keep `count()` on every query, remove `checkout`'s `groupBy`, and fire when `checkout` is above 0. Give `checkout` a longer `window` than the other two (`"30m"` under a monitor `"window": "15m"`), so a parent that started before its child's window is still read.
+- For traces that hold one kind of span and another, group both queries by `trace_id` and filter `trace_id IN query('X') AND trace_id IN query('Y')`. Use `OR` for either, and `trace_id IN query('X') AND trace_id NOT IN query('Y')` for X without Y.
+- A grandchild or deeper descendant can't be found this way: the parents' query would need `IN query(...)` itself, and semijoins don't nest. Neither can the order of spans in time.
+
+## Read one record in full
+
+To read every stored column of a row, run a `raw` query with `"select": ["*"]`: every stored column, such as `SpanAttributes`, `Events.*` and `Links.*` for a span or `Body` and `LogAttributes` for a log, each value up to 100,000 characters. `"*"` stands alone in `select`.
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1h" },
+  "result": "raw",
+  "queries": [
+    {
+      "name": "span",
+      "signal": "traces",
+      "filter": "trace_id = '4bf92f3577b34da6a3ce929d0e0e4736' AND span_id = '00f067aa0ba902b7'",
+      "select": ["*"],
+      "limit": 1
+    }
+  ]
+}
+```
+
+A span's logs are a second query: the same filter with `"signal": "logs"`. To read one log row again, filter by the `id` a raw logs row returns: `"filter": "id = 'ROW_ID'"`. The CLI does both:
+
+```bash
+struct telemetry span TRACE_ID SPAN_ID --json
+struct telemetry log ROW_ID --json
+```
+
+`span` looks back 24 hours and `log` 1 hour by default; pass `--since` (at most 30 days) for an older span, and `--at TIMESTAMP` (the row's `timestamp`) for an older log row. A log lookup by `id` reads every log in its range, so keep that range narrow: a few hours, not days.
+
+## Derived fields
+
+`derived` declares text the query computes from one field of each row. Queries of its `signal` then use its `#name` like any field: in `filter` (on either side of `IN query('Q')`), `groupBy`, `select`, `order`, an aggregation's field such as `count_distinct(#template)`, and a distribution's `field`.
+
+| Key      | Meaning                                                                                                  |
+| -------- | -------------------------------------------------------------------------------------------------------- |
+| `name`   | `#` then a letter, then letters, digits or `_` (at most 32 after `#`). Unique in the document.           |
+| `signal` | `traces` or `logs`.                                                                                      |
+| `field`  | The stored field it reads, such as `body`, `status.message` or an attribute. Not another derived field.  |
+| `kind`   | `extract`, `map` or `template`, with the keys below.                                                     |
+
+| `kind`     | Keys                                                                                         | Value                                                                                                     |
+| ---------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `extract`  | `pattern`: a regular expression (RE2 syntax, at most 256 characters) with one capture group  | The text the group matched, or `''` when nothing matched                                                  |
+| `map`      | `values`: up to 200 entries, each at most 128 characters; optional `default`                 | The value's replacement. A value not in `values` reads `default`, or keeps its own text without one       |
+| `template` | `version`: `1`, the default                                                                  | The text with variable parts masked, so one kind of message is one value; cut to 1,024 characters         |
+
+Version 1 of `template` masks, in this order: UUIDs as `<uuid>`; IPv4 addresses, with an optional port, as `<ip>`; then every word holding a digit as `<*>` (numbers, hex ids, codes such as `E1001`, `3000ms`). `user 8f14e45f-ceea-467f-a0c3-6c2d5e6d7e1e from 10.0.3.17:5432 failed code=E1001 after 3000ms` reads `user <uuid> from <ip> failed code=<*> after <*>`. Words without a digit are kept as written.
+
+Error messages that are new today: each template's count, first and last time seen, for templates the day before never logged.
+
+```json
+{
+  "kind": "query",
+  "range": { "last": "1d" },
+  "result": "table",
+  "output": ["new", "first_seen", "last_seen"],
+  "derived": [{ "name": "#template", "signal": "logs", "kind": "template", "field": "body" }],
+  "queries": [
+    {
+      "name": "before",
+      "signal": "logs",
+      "filter": "service.name = 'checkout-api' AND severity_number >= 17",
+      "aggregation": "count()",
+      "groupBy": ["#template"],
+      "shift": "1d"
+    },
+    {
+      "name": "new",
+      "signal": "logs",
+      "filter": "service.name = 'checkout-api' AND severity_number >= 17 AND #template NOT IN query('before')",
+      "aggregation": "count()",
+      "groupBy": ["#template"],
+      "order": [{ "by": "new", "direction": "desc" }],
+      "limit": 50
+    },
+    {
+      "name": "first_seen",
+      "signal": "logs",
+      "filter": "service.name = 'checkout-api' AND severity_number >= 17 AND #template NOT IN query('before')",
+      "aggregation": "min(timestamp)",
+      "groupBy": ["#template"]
+    },
+    {
+      "name": "last_seen",
+      "signal": "logs",
+      "filter": "service.name = 'checkout-api' AND severity_number >= 17 AND #template NOT IN query('before')",
+      "aggregation": "max(timestamp)",
+      "groupBy": ["#template"]
+    }
+  ]
+}
+```
+
+Count errors by the code in their message with `{"name": "#code", "signal": "logs", "kind": "extract", "field": "body", "pattern": "code=(E[0-9]+)"}` and `"groupBy": ["#code"]`. Group by a customer's tier with `{"name": "#tier", "signal": "logs", "kind": "map", "field": "customer.id", "values": {"c-1": "gold", "c-2": "silver"}, "default": "free"}`.
+
+- A row whose value is `''` is in no group.
+- A `#name` the document doesn't declare is an attribute, as before. `attributes.#name` always reads the attribute.
+- A pattern is checked before the query runs. Look-around, back-references, possessive repetitions, POSIX classes such as `[:alpha:]`, counts above 1,000 and two or more capture groups are refused, with the fix.
+- A derived field reads raw rows and is computed for every row in the range that the other filters keep. Filter on stored fields such as `service.name` and `severity_number`, and keep the range short. A template is the costliest function; runtime depends on the data and the server, and the [query limits](/observability/query#limits) apply.
+- Grouping by a value unique to each row, such as a whole message, can exhaust the query's memory limit. How many groups fit depends on their size.
+- `IN query('before')` sends `before`'s values to the database in one parameter, which the database caps in size. How many templates fit depends on their length, so filter the baseline query too.
+- A pattern runs with RE2's meaning: `\w`, `\d`, `\s` and `\b` match ASCII only, so `(\w+)` takes `caf` from `café`.
+- `having` can't name a derived field. Monitors, saved queries and dashboards don't accept `derived` yet.
+
+## What the language can't express
+
+- Fields of logs and spans combined in one row. Run two queries, or use `IN query('Q')` to link them.
+- Arithmetic on a field before grouping, and a derived field computed from another one. [Derived fields](#derived-fields) cover a regular expression's capture, a lookup table and a message template.
+- Funnels and sequences in time, and spans and logs in one timeline. A span's direct children and the spans a trace holds can be expressed: see [Find traces by their shape](#find-traces-by-their-shape).
+
+The telemetry query tools and CLI accept only query documents. When a question falls outside the language, split it into questions the language can answer, or report what you couldn't answer.
+
+## Errors
+
+| Outcome                                                                         | CLI                                    | Next step                                                                                                                 |
+| ------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `ok: false`: the document is invalid                                            | Exit 1, `query_invalid`                | Apply the fix in `errors`, then run it again.                                                                             |
+| `error`: the document is valid, the read failed                                 | Exit 1, `telemetry_query_rejected`     | Narrow the range, add filters, or read fewer rows. Then run it again.                                                     |
+| HTTP 429: the workspace is past its [query limits](/observability/query#limits) | Exit 1, `telemetry_query_rate_limited` | Wait `retryAfterSeconds`, then run it again. If the message names the concurrency limit, also send fewer queries at once. |
+| HTTP 503: Struct's telemetry reads are busy for a moment                        | Exit 1, `telemetry_query_busy`         | Wait 5 seconds (`Retry-After`), then run it again unchanged.                                                              |
+
+</div>
+
+
+## Value at the greatest ordering field
+
+`max_by(value, ordering_field)` returns a numeric value from the row with the
+greatest numeric ordering field or timestamp in each group and window. For example,
+`max_by(duration, timestamp)` returns the latest span's duration, while
+`max_by(severity_number, struct.observations.process_sequence)` follows report sequence.
+Equal ordering values select the higher result. Missing or invalid numeric inputs
+are skipped; no matching valid rows means no data. This reads raw records and uses
+the existing query limits. Text results and forecasting over `max_by` are not supported.
+
+Use `condition_guide` topics `observation_health` and `observation_health_reports`
+for an Observation-health monitor and an inspection query. Health reports describe
+configured Observations; they do not prove application telemetry is arriving.

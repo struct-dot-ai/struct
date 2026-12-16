@@ -1,0 +1,37 @@
+{
+  "health_reasons": [
+    "target_pending",
+    "incompatible",
+    "runtime_conflict",
+    "capacity_rejected",
+    "installation_failed",
+    "configuration_forbidden",
+    "configuration_unavailable",
+    "stopped",
+    "expired",
+    "recovered"
+  ],
+  "bind_code_to_reason": {
+    "pending_import": "target_pending",
+    "parameter_not_found": "incompatible",
+    "source_required": "incompatible",
+    "source_code_mismatch": "incompatible",
+    "operation_ambiguous": "incompatible",
+    "unsupported_capability": "incompatible",
+    "span_conflict": "runtime_conflict",
+    "install_failed": "installation_failed"
+  },
+  "prepare_outcome_to_reason": {
+    "selected": null,
+    "unavailable": "incompatible",
+    "pending": "target_pending",
+    "conflict": "runtime_conflict",
+    "capacity": "capacity_rejected",
+    "stopped": "stopped",
+    "no_offered_version": null
+  },
+  "no_health_condition": [
+    "superseded_before_install",
+    "no_offered_version"
+  ]
+}

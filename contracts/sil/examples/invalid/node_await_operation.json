@@ -1,0 +1,43 @@
+{
+  "version": "0.1.0",
+  "runtime": "node",
+  "observations": [
+    {
+      "id": "agent.check",
+      "description": "An observation this runtime can't capture.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "@acme/agent/src/planner.ts",
+              "symbol": "Planner.prototype.plan"
+            },
+            "start": {
+              "at": {
+                "event": "before",
+                "operation": {
+                  "kind": "await_assignment",
+                  "call": "client.send",
+                  "assign_to": "reply"
+                }
+              }
+            },
+            "end": {
+              "events": [
+                "after",
+                "unwind"
+              ]
+            },
+            "emit": {
+              "span": {
+                "name": "planner.send",
+                "kind": "client",
+                "parent": "current"
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

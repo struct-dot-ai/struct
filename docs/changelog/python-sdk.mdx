@@ -1,0 +1,32 @@
+---
+title: 'Python SDK releases'
+description: 'Published struct-sdk releases for Python and what each one changed.'
+---
+
+## 0.5.34 — not yet published
+
+- **Observations poll `https://obs-api.struct.ai`.** With Struct's default ingest endpoint and no `api_url` or `STRUCT_API_URL`, the SDK now fetches Observation configuration and definitions from Struct's observability API, `https://obs-api.struct.ai`, instead of `https://api.struct.ai`. An `api_url` or `STRUCT_API_URL` you set is used as before. If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
+
+## 0.5.33
+
+Requires `struct-sdk-native` 0.2.4. This update includes runtime notices and source instructions for Alpine Linux wheels. The default Observation API remains `https://api.struct.ai`.
+
+## 0.5.32
+
+Requires `struct-sdk-native` 0.2.3, which pip installs with it.
+
+- **Observations opt-out and configurable poll interval:** pass `observations=False` to `struct.init()` (or set `STRUCT_OBSERVATIONS=off`, `false`, or `0`) to disable Observations without starting Observation threads, fork hooks, or native ring/delivery threads. Pass `observations_poll_interval_seconds` (or set `STRUCT_OBSERVATIONS_POLL_INTERVAL_SECONDS`) to tune config polling (default `2.0` s, clamped to `0.5`–`300.0` s, failure backoff ceiling `max(30.0, configured_interval)` s, with server `Retry-After` honored up to `300.0` s). See [Observations options](/observability/instrumentation/python#observations-options).
+- **GenAI auto-instrumentation opt-out:** pass `instrumentation_options={"genai": {"enabled": False}}` to disable all GenAI auto-instrumentation in any mode, with optional per-library re-enabling such as `{"openai": {"enabled": True}}`. `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` now also accepts `genai`, individual GenAI integration names, and `*` (which also disables full-app instrumentation). See [Disable GenAI auto-instrumentation](/observability/instrumentation/python#disable-genai-auto-instrumentation).
+- **Fewer idle daemon threads at startup:** `struct-sdk-shutdown` now spawns lazily when shutdown (or failed Observation startup cleanup) runs instead of idling from `struct.init()`. Removed the unused standalone `struct-observation-health` thread; health collection runs in the existing 1 Hz `struct-observations` controller loop.
+- **Observation metric label masking and content-capture notice:** `redact_attributes` and `STRUCT_REDACT_ATTRIBUTES` now also mask Observation metric labels at bind time (dropping matched dynamic labels from series keys and emitting them as redacted; refusing matching static metric attributes). Content capture remains off by default (`ContentCaptureMode.NONE`), and explicitly enabling it emits a one-time `UserWarning` per process (contained so `init()` never raises).
+- **Fix (`pydantic-ai` in `NONE` mode):** Struct's `pydantic-ai` instrumentation now drops `pydantic-ai`'s message structure, tool definitions, and run history from spans when `content_capture` is `ContentCaptureMode.NONE`.
+- **Config descriptors and package metadata:** Observation config descriptors accept opaque `scopeId` alongside `tenantId`. Updated PyPI description, keywords, and issue tracker URL (`https://struct.ai/help`).
+
+## 0.5.31
+
+Requires `struct-sdk-native` 0.2.2, which pip installs with it.
+
+**Behavior change:** next to Datadog's ddtrace with `DD_LOGS_OTEL_ENABLED=true` or `DD_METRICS_OTEL_ENABLED=true`, Struct no longer uploads its own copy of the logs and metrics ddtrace exports through OpenTelemetry. That copy cost about 9% of one CPU core at 1,000 logs a second in Struct's lab. With ddtrace's defaults nothing changes. To keep the copy, for example when you can't run a Struct Collector, pass `copy_ddtrace_otel=True` to `struct.init()` or set `STRUCT_COPY_DDTRACE_OTEL=true`. See [Running next to Datadog](/observability/instrumentation/python#running-next-to-datadog-ddtrace).
+
+- **Lower overhead.** With the compiled native module on CPython 3.12, 3.13 and 3.14, Struct encodes its copy of your spans and logs in Rust: about 3 µs per span and 2 µs per log record, against 28 and 17 µs before. Python's global lock is held for about a tenth as long, so your request threads wait less behind Struct's export. Struct's work on your request thread for each span and log is also smaller. What Struct sends is unchanged. Other Python versions and platforms without the compiled module keep OpenTelemetry's encoder.
+- **Fix:** a process could crash with a segmentation fault as it exited on CPython 3.12 or 3.13, right after Struct shut down. Shutdown now uses its remaining `shutdown_timeout_seconds` budget to wait for Struct's native cleanup worker to end.

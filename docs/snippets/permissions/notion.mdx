@@ -1,0 +1,16 @@
+{/* Generated from the connection permission catalog. Update the catalog first. */}
+
+Connect Notion with the access of the person authorizing it. Struct limits use to configured pages and tools.
+
+### MCP authorization
+
+Read and write access under the authorizing user's Notion permissions.
+
+| Scope | Used for |
+| --- | --- |
+| `default` | Notion's hosted MCP grant permits writes. Struct's tool settings restrict usage, not this grant. |
+
+- Struct only supports scoped page reads and content search for Notion.
+- Disconnect removes the credential from Struct. Remove the connection in Notion settings to revoke the grant.
+
+Permission catalog version `2026-12-09.1`. See [permission changes](/reference/permission-changes).

@@ -1,0 +1,52 @@
+{
+  "version": "0.1.0",
+  "runtime": "ruby",
+  "observations": [
+    {
+      "id": "checkout.request_items",
+      "description": "Records how many items are in the required items argument when the Ruby method starts.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "app/services/acme/checkout.rb",
+              "symbol": "Acme::Checkout#quote",
+              "source_proof": {
+                "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "at": { "event": "enter" },
+            "capture": { "item_count": { "read": "args['items'].count", "type": "int" } },
+            "emit": { "event": { "name": "acme.checkout.request_items", "attributes": { "acme.item_count": { "field": "item_count" } } } }
+          }
+        }
+      ]
+    },
+    {
+      "id": "checkout.produced_items",
+      "description": "Records how many items are in the collection the Ruby method body produced.",
+      "versions": [
+        {
+          "definition": {
+            "target": {
+              "module": "app/services/acme/checkout.rb",
+              "symbol": "Acme::Checkout#quote",
+              "source_proof": {
+                "image_manifest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "gem_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "file_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "site_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            },
+            "at": { "event": "return" },
+            "capture": { "item_count": { "read": "result.count", "type": "int" } },
+            "emit": { "event": { "name": "acme.checkout.produced_items", "attributes": { "acme.item_count": { "field": "item_count" } } } }
+          }
+        }
+      ]
+    }
+  ]
+}

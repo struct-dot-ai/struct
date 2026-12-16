@@ -1,0 +1,11 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.count.started",
+      "description": "Records when a query count starts.",
+      "versions": []
+    }
+  ]
+}
