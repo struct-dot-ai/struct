@@ -86,6 +86,26 @@ def command(user=OWNER, head=HEAD):
     }
 
 
+class TrialEvents(unittest.TestCase):
+    def test_only_new_comment_events_can_start_the_trial(self):
+        for event in ("pull_request_target", "pull_request", "push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                env = {"STRUCT_REVIEW_MODE": "feedback", "GITHUB_EVENT_NAME": event}
+                with patch.dict(os.environ, env, clear=True), self.assertRaises(context.Skip):
+                    run.main("collect")
+
+    def test_trial_requires_feedback_mode_and_the_first_attempt(self):
+        for mode, attempt in (("", "1"), ("feedback", "2")):
+            with self.subTest(mode=mode, attempt=attempt):
+                env = {
+                    "STRUCT_REVIEW_MODE": mode,
+                    "GITHUB_EVENT_NAME": "issue_comment",
+                    "GITHUB_RUN_ATTEMPT": attempt,
+                }
+                with patch.dict(os.environ, env, clear=True), self.assertRaises(context.Skip):
+                    run.main("collect")
+
+
 class Flow(unittest.TestCase):
     def setUp(self):
         self.api = Service()

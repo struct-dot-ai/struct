@@ -42,14 +42,15 @@ and updates the matrix. Both reviews remain comments.
 
 ## Verify event delivery
 
-On open, ready-for-review and push events the job condition skips forks, drafts,
-bots and unrelated authors before assigning a runner. GitHub may show a skipped run.
-The collector then verifies that the author and sender both have write, maintain or
-admin access. A maintainer or admin can request one pass with a new top-level
+The trial uses only new PR comments. Keep GitHub's default restrictions on
+`pull_request_target`. Opening a PR, marking it ready and pushing commits never request a
+review. Unrelated comments may appear as skipped workflow runs. The collector checks
+the requester's current repository role before analysis. A maintainer or admin can
+request one pass with a new top-level
 `/review <full-head-sha>` comment. Use the PR's full 40-character lowercase head
 SHA. GitHub's comment event omits the head, so the collector requires the SHA in
 the original command and checks it against the live head at collection and
-delivery. A later push needs a new manual request for a fork. A workflow approval
+delivery. A later push needs a new request on every PR. A workflow approval
 for fork CI does not request a review.
 
 Use a disposable branch and synthetic input. Check the Actions run, App identity, comment
@@ -57,7 +58,8 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 
 | Case | Expected outcome |
 | --- | --- |
-| Trusted author and sender, open ready PR to main | One feedback review for the base and head pair |
+| Open a ready PR to main or push another commit | No review requested |
+| Maintainer or admin requests the current head | One feedback review for the base and head pair |
 | Draft, bot, unrelated comment, stale event or replay | No paid review |
 | External contributor or fork | Wait for a maintainer or admin to comment `/review <full-head-sha>`. Require human review |
 | Bare command, abbreviated SHA or push before the queued request starts | Skip before analysis |

@@ -78,9 +78,9 @@ Reply in the same thread with the fix or new evidence and identify the revision.
 If you disagree, explain the competing interpretation with a link or counterexample and
 ask a maintainer to decide. Resolve the thread after addressing the concern.
 
-During the trial, a ready PR from a trusted collaborator in this repository can start
-review automatically. For an external contribution, or after a reply or new evidence,
-ask an authorized maintainer to post a new top-level PR comment containing only
+The trial is opt-in for every PR, including a maintainer's own branch. Opening a PR,
+marking it ready or pushing commits does not request feedback. For each pass,
+ask someone with Maintain or Admin access to post a new top-level PR comment containing only
 `/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
 40-character SHA. A bare `/review` cannot identify the intended revision. After
 a push, use a new comment with the new SHA if another manual pass is needed.
