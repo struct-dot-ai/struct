@@ -153,3 +153,24 @@ See `a_version_published_during_the_check_runs_it_again_with_the_new_encodings` 
 `an_each_new_row_check_whose_encodings_can_t_be_loaded_keeps_its_cursor`.
 
 Verified by: [typed_reads.rs](../../crates/struct-api/tests/typed_reads.rs)
+
+## OBS-READ-5 — Let ClickHouse flush the server's inserts adaptively
+
+The server's Observation writer sends each insert through ClickHouse's asynchronous insert buffer,
+using ClickHouse's adaptive timer. The buffer is written as a part within
+`STRUCT_CLICKHOUSE_FLUSH_MAX_MS` (1 s by default, 1 to 10,000 ms), or as soon as it holds
+`STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` (64 MiB by default, 16 MiB to 1 GiB). The timer writes sooner when
+inserts are sparse. Other callers of the shared writer keep the fixed 3 s window unless they choose a
+flush. Keep the wait well inside the writer's 30 s insert timeout, because an insert waits for its
+flush. Keep the size threshold at or above the largest insert, so that no single insert is written
+outside the buffer.
+
+Each insert stays open through its flush and its part write. The bundled ClickHouse allows 4,000
+queries at once instead of ClickHouse's default 1,000, so several writers sharing it are not refused at
+high rates. The [running guide](../../docs/self-hosting/running.md) shows the same setting for an
+outside ClickHouse.
+
+See `an_adaptive_flush_replaces_the_fixed_window_in_every_insert`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [config.rs](../../crates/struct-server/src/config.rs)

@@ -80,6 +80,7 @@ fn writers(config: &Config) -> Result<(TypedWriter, ClickHouseDeadLetters), Star
     let typed = TypedWriter {
         clickhouse: ClickHouse::new(settings.clone())
             .and_then(|clickhouse| clickhouse.trusting(roots))
+            .map(|clickhouse| clickhouse.flushing(config.clickhouse.flush))
             .map_err(|error| failed("ClickHouse client", error))?,
         catalogs: CatalogCache::default(),
     };
