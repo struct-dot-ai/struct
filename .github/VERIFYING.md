@@ -80,3 +80,20 @@ Share only a sanitized result tied to the commit or package digest.
 If a reviewer identifies a gap, reply in the thread with the missing scenario, result and
 revision. Explain which earlier evidence still applies. The [review guide](REVIEW.md)
 describes how to request another pass and resolve disagreements.
+
+## How CI chooses jobs
+
+Every PR runs the scope tests, reviewer checks, repository link and navigation checks,
+and the required **CI Status**. CI compares the tested merge with its first parent.
+Both paths of a rename count. An unknown input or unavailable comparison runs the full suite.
+
+- Site changes validate the docs. Pages and snippets that may ship in the CLI also run its
+  tests and package installation. Engineering pages run the mapping checks.
+- CLI and API contract changes compile and test both contracts in the CLI job before
+  testing the packaged CLI.
+- SDK changes run packaging, parity and license checks. Python and native changes also
+  run native qualification.
+- Server crates run Rust, database and license checks. Shared codec, language, toolchain
+  and CI inputs run the full suite.
+
+A selected job must succeed. CI Status also checks that every other job was skipped.

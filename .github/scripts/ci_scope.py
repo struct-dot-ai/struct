@@ -1,49 +1,76 @@
-"""Route changes using git objects, including deletions and both sides of renames."""
+"""Select CI jobs from the actual merge diff. Unclassified inputs run everything."""
 
 import os
 import subprocess
 
+ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "native"})
+
 
 def scope(paths):
-    all_jobs = {"stores", "sdk", "native"}
     selected = set()
     for path in paths:
-        if path.startswith(
-            (
-                ".github/",
-                "rust-toolchain",
-                "Cargo.",
-                ".cargo/",
-                "scripts/",
-                "contracts/sil/",
-                "crates/sil-core/",
-                "crates/struct-observation-codec/",
-            )
-        ):
-            return all_jobs
-        if path.startswith(("contracts/", "crates/", "image/")):
-            selected.add("stores")
-        if path.startswith("sdks/"):
-            selected.add("sdk")
-        if path.startswith(("sdks/native/", "sdks/python/")):
-            selected.add("native")
+        # The scope job always checks engineering mappings, reviewer behavior,
+        # repository links and the self-hosting navigation.
+        if path.startswith(("engineering/", ".github/reviewer/")) or path in {
+            "AGENTS.md", "SECURITY.md", ".github/REVIEW.md", ".github/VERIFYING.md",
+            ".github/RELEASING.md", ".github/pull_request_template.md",
+        }:
+            continue
+        if path.startswith("docs-tests/") or path in {"README.md", "CONTRIBUTING.md"}:
+            selected.add("docs")
+        elif path.startswith("docs/"):
+            selected.add("docs")
+            if path == "docs/LICENSE":
+                selected.add("licenses")
+            # Offline CLI topics, imported snippets and guide links are build inputs.
+            # Keep new content areas in scope unless known to be site-only.
+            if not path.startswith((
+                "docs/account/", "docs/agent/", "docs/changelog/", "docs/downloads/",
+                "docs/help/", "docs/logo/", "docs/skill-bundles/",
+            )):
+                selected.add("cli")
+        elif path.startswith(("cli/", "contracts/cli/")):
+            selected.add("cli")
+        elif path.startswith(("sdks/python/", "sdks/native/")):
+            selected.update(("licenses", "sdk", "native"))
+        elif path.startswith("sdks/node/"):
+            selected.update(("licenses", "sdk"))
+        elif path.startswith(("crates/sil-core/", "crates/struct-observation-codec/")):
+            return ALL
+        elif path.startswith("crates/"):
+            selected.update(("rust", "stores", "licenses"))
+        elif path.startswith("image/"):
+            selected.update(("stores", "licenses"))
+        else:
+            # Includes shared contracts, toolchains, locks, workflow and policy changes.
+            return ALL
     return selected
 
 
-def changes(base):
-    if not base or base == "0" * 40:
-        return [".github/"]
-    # A rewritten base can be absent. Run the full suite in that case.
+def changes(base, pr_head=None):
     try:
+        if pr_head is not None:
+            # A rerun may be checking a different merge base than the event payload.
+            # Compare the tested tree to its own first parent, never the PR fork point.
+            parents = subprocess.check_output(
+                ["git", "show", "-s", "--format=%P", "HEAD"]
+            ).decode("ascii").split()
+            if len(parents) != 2 or parents[1] != pr_head:
+                return None
+            base = parents[0]
+        if not base or base == "0" * 40:
+            return None
         data = subprocess.check_output(
             ["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD", "--"]
         )
     except subprocess.CalledProcessError:
-        return [".github/"]
-    return os.fsdecode(data).split("\0")
+        return None
+    return [os.fsdecode(path) for path in data.split(b"\0") if path]
 
 
 if __name__ == "__main__":
-    jobs = scope(changes(os.environ.get("BASE")))
-    for job in ("stores", "sdk", "native"):
+    head = os.environ.get("PR_HEAD", "") if os.environ["GITHUB_EVENT_NAME"] == "pull_request" else None
+    paths = changes(os.environ.get("BASE"), head)
+    jobs = ALL if paths is None else scope(paths)
+    for job in sorted(ALL):
         print(f"{job}={str(job in jobs).lower()}")
