@@ -1,5 +1,6 @@
 """Offline review policy. The caller supplies a trusted snapshot and checks it again before posting."""
 
+import fnmatch
 import hashlib
 import html
 import json
@@ -127,6 +128,29 @@ def complete_patch(patch, counts):
     return old == new == 0 and (additions, deletions) == counts and sum(counts) > 0
 
 
+def owned(path, owners):
+    """Match the base policy conservatively. Unknown syntax requires human review."""
+    parts = path.split("/")
+    for line in owners.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern = line.split()[0]
+        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern):
+            return True
+        if pattern.startswith("/"):
+            # Include everything under a matching root directory.
+            pattern = pattern[1:].rstrip("/")
+            if any(fnmatch.fnmatchcase("/".join(parts[:i]), pattern)
+                   for i in range(1, len(parts) + 1)):
+                return True
+        else:
+            name = pattern.removeprefix("**/").rstrip("/")
+            if "/" in name or any(fnmatch.fnmatchcase(item, name) for item in parts):
+                return True
+    return False
+
+
 def eligibility(c, result):
     reasons = []
     if not c["trusted"]:
@@ -149,6 +173,8 @@ def eligibility(c, result):
     if any(r["change"] == "unclear" for r in result["requirements"]):
         reasons.append("unclear intent")
 
+    owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
+    require(bool(owners.strip()))
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
@@ -172,26 +198,18 @@ def eligibility(c, result):
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
             reasons.append("missing or incomplete diff")
-        prose = True
         for path in paths:
             lower = path.casefold()
-            if PROTECTED.search(lower):
+            if owned(path, owners) or PROTECTED.search(lower):
                 reasons.append("protected or sensitive path")
             docs = lower.startswith(
                 ("docs/", "external-docs/", "engineering/product/", "engineering/architecture/")
             )
-            if not docs or not lower.endswith((".md", ".rst", ".txt")):
-                prose = False
             if docs and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh", ".mdx")):
                 reasons.append("executable documentation content")
-            if re.search(r"(^|[/_.-])(generated|dist|vendor|min)([/_.-]|$)", lower):
-                prose = False
-        if re.search(r"(?im)^[+-](?:#!|.*(?:@generated|auto-generated|do not edit))", patch):
-            prose = False
-        if not prose:
-            lines += sum(counts)
+        lines += sum(counts)
     if lines > 1000:
-        reasons.append(f"{lines:,} non-documentation lines exceed the 1,000-line limit")
+        reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
     return names, list(dict.fromkeys(reasons))
 
 
@@ -666,6 +684,12 @@ def observed_result(scenario, expected, observed):
             return actual < maximum
         return actual <= maximum
     if DURATION.search(expected) or re.search(r"\b(?:minutes?|hours?|deadline|milliseconds?|seconds?)\b", expected, re.I):
+        return False
+    # Repeated nouns cannot establish that an expected count or status was met.
+    # Leave ranges, unknown units and ambiguous numeric claims to a human.
+    numbers = r"(?<!\w)[+-]?\d+(?:[.,]\d+)*(?!\w)"
+    expected_numbers = re.findall(numbers, expected)
+    if expected_numbers and expected_numbers != re.findall(numbers, observed):
         return False
     return True
 

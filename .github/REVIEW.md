@@ -104,8 +104,8 @@ green workflow run. The verdict, required
 conversation resolution are separate. Obtain human code-owner approval for protected
 paths. Check each requirement on the current PR before a maintainer merges it.
 
-The delivery code checks the verdict and effective branch rules before approving.
-Only routine changes from trusted contributors with at most 1,000 non-documentation lines
+The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
+Only routine changes from trusted contributors with at most 1,000 lines
 added and deleted **combined** qualify. Inspect generated and executable content
 regardless of directory. External submissions, protected paths, major architectural changes,
 authentication, migrations, release infrastructure, unclear intent and larger changes

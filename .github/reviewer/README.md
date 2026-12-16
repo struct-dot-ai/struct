@@ -33,7 +33,9 @@ and updates the matrix. Both reviews remain comments.
    Confirm the installation owner, identity and repository selection before testing.
 3. Use an approved Azure OpenAI resource with a deployment named `gpt-6.2-sol`.
    Set `STRUCT_REVIEW_AZURE_RESOURCE` to the resource name and store its key as
-   `STRUCT_REVIEW_AZURE_KEY` in the environment. The Action receives the model
+   `STRUCT_REVIEW_AZURE_KEY` in the environment. Actions logs are public and can include Codex's commands, excerpts and final output.
+   Use public repository evidence only. Keep private evidence and credentials out of prompts.
+   The Action receives the model
    key only for the read-only review. The posting token is minted afterward.
 4. Set the repository variable `STRUCT_REVIEW_MODE` to `approve` for eligible
    approvals, or `feedback` to allow comments only. Unset it and cancel outstanding
@@ -102,8 +104,11 @@ Run this read-only preflight with an account that can read effective rules.
 gh api repos/struct-dot-ai/struct/rules/branches/main | python3 .github/reviewer/rollout.py
 ```
 
-In approval mode the delivery step checks the current rules for each eligible review.
-It posts a comment for an ineligible change or incomplete protections. A failed API
+In approval mode the delivery step requires a successful GitHub Actions CI Status on the
+reviewed head and checks the current rules for each eligible review.
+It posts a comment for an ineligible change or incomplete protections. If this App
+already approved the same commit, a later adverse verdict requests changes so the
+older approval cannot stand. A failed API
 request stops delivery. A green workflow alone never counts as an approval. Confirm
 the App's `APPROVED` receipt names the current head. Human review remains mandatory for
 protected changes. No contributor code or model output selects the GitHub event.

@@ -236,14 +236,17 @@ def review_context(api, event, bot, *, root=ROOT):
     reviews = api.pages(f"pulls/{number}/reviews")
     previous = {}
     prior_id = 0
+    approved = False
     for review in sorted(reviews, key=lambda x: x["id"]):
         if (
             not review["user"]
             or review["user"]["type"] != "Bot"
             or review["user"]["login"] != bot
-            or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED"}
+            or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED", "CHANGES_REQUESTED"}
         ):
             continue
+        if review.get("commit_id") == revision.head and review["state"] != "COMMENTED":
+            approved = review["state"] == "APPROVED"
         saved = history(review["body"] or "")
         if saved:
             previous = saved["state"]
@@ -336,6 +339,7 @@ def review_context(api, event, bot, *, root=ROOT):
         previous=previous,
         comments=discussion,
         prior_review_id=prior_id,
+        prior_approval=approved,
         threads=threads,
         checks=api.checks(revision.head),
         incomplete=any(not f.get("patch") for f in files),

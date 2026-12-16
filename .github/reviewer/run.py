@@ -31,7 +31,11 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     reason = "Feedback only"
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
-        if missing:
+        checks = [row.get("conclusion") for row in packet["checks"]
+                  if row.get("name") == "CI Status" and row.get("app_id") == 15368]
+        if checks != ["success"]:
+            reason = "Waiting for successful CI Status on this commit. Request another review after CI."
+        elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:
             reason = "Approved"
@@ -140,10 +144,15 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
     # Branch rules and context collection can take several requests.
     revision.check_current(current_pr(api, revision.number))
     if approve:
+        expected = "APPROVED"
         response = send(revision.number, fields, approve=True)
+    elif approvals and packet.get("prior_approval"):
+        # A comment alone leaves a previous approval on this commit effective.
+        expected = "CHANGES_REQUESTED"
+        response = send(revision.number, fields, supersede=True)
     else:
+        expected = "COMMENTED"
         response = send(revision.number, fields)
-    expected = "APPROVED" if approve else "COMMENTED"
     if response["commit_id"] != revision.head or response["state"] != expected:
         raise ValueError("Unexpected review receipt")
     try:

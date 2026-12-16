@@ -23,6 +23,8 @@ RULES = [
 
 class Delivery(unittest.TestCase):
     def submit(self, *, enabled=True, rules=RULES, result=None, receipt=None, **changes):
+        changes.setdefault("checks", [{"name": "CI Status", "app_id": 15368,
+                                      "url": "https://example.org/check", "conclusion": "success"}])
         packet = snapshot(number=3, **changes)
         result = sample_result() if result is None else result
         bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
@@ -34,11 +36,11 @@ class Delivery(unittest.TestCase):
                     raise AssertionError(path)
                 return rules
 
-        def send(number, fields, *, approve=False):
+        def send(number, fields, *, approve=False, supersede=False):
             self.assertEqual(fields["commit_id"], HEAD)
             self.assertNotIn("event", fields)
-            submitted.append(approve)
-            return {"state": receipt or ("APPROVED" if approve else "COMMENTED"),
+            submitted.append("superseded" if supersede else approve)
+            return {"state": receipt or ("APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"),
                     "commit_id": HEAD, "id": 20}
 
         with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
@@ -55,8 +57,25 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.submit(receipt="COMMENTED")
 
+    def test_later_warning_replaces_an_approval_on_the_same_commit(self):
+        self.assertEqual(self.submit(prior_approval=True, result=dict(
+            sample_result(), findings=[finding()])), "superseded")
+
+    def test_head_change_before_approval_prevents_write(self):
+        packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
+                                          "url": "", "conclusion": "success"}])
+        result = sample_result()
+        bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
+        newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
+        with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
+                patch("run.current_pr", side_effect=[PR, newer]), \
+                patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
+            api.get.return_value = RULES
+            run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
+
     def test_ineligible_requests_only_comment(self):
         for change in (
+            dict(checks=[]), dict(checks=[{"name": "CI Status", "app_id": 1, "url": "", "conclusion": "success"}]),
             dict(trusted=False), dict(incomplete=True), dict(description=""),
             dict(files=[file(".github/workflows/release.yml")]),
             dict(files=[file(lines=1000)]), dict(threads=[{"isResolved": False}]),

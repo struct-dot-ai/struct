@@ -7,6 +7,7 @@ import ssl
 from pathlib import Path
 
 from context import REPOSITORY
+from verdict import SCHEMA, validate
 
 
 class HTTPFailure(RuntimeError):
@@ -79,6 +80,7 @@ class GitHub:
                 {
                     "name": row["name"],
                     "app": row["app"]["slug"],
+                    "app_id": row["app"]["id"],
                     "conclusion": row["conclusion"],
                     "url": row["html_url"],
                 }
@@ -158,13 +160,27 @@ def read_result(path, packet):
         result.get(key) != packet[key] for key in ("base_sha", "head_sha")
     ):
         raise ValueError("Model did not review the selected revision")
+    # Decision anchors extend the local contract for inline placement only.
+    checked = dict(result, decisions=[])
+    if not isinstance(result.get("decisions"), list):
+        raise ValueError("Missing decisions")
+    for row in result["decisions"]:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid decision")
+        item = row.copy()
+        validate(item.pop("path", None), {"type": "string", "maxLength": 512})
+        validate(item.pop("line", None), {"type": "integer", "minimum": 0, "maximum": 10_000_000})
+        checked["decisions"].append(item)
+    validate(checked, SCHEMA)
     return result
 
 
-def publish(number, fields, *, approve=False):
+def publish(number, fields, *, approve=False, supersede=False):
     # Only the trusted policy can select the event. Reject extra model fields.
     if (
         type(approve) is not bool
+        or type(supersede) is not bool
+        or (supersede and approve)
         or type(number) is not int
         or number < 1
         or set(fields) != {"commit_id", "body", "comments"}
@@ -174,5 +190,5 @@ def publish(number, fields, *, approve=False):
         "api.github.com",
         f"/repos/{REPOSITORY}/pulls/{number}/reviews",
         {"Authorization": "Bearer " + os.environ["REVIEW_TOKEN"]},
-        {**fields, "event": "APPROVE" if approve else "COMMENT"},
+        {**fields, "event": "APPROVE" if approve else "REQUEST_CHANGES" if supersede else "COMMENT"},
     )

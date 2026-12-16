@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import run
 import transport
+from test_verdict import sample_result
 
 
 class ResponseTests(unittest.TestCase):
@@ -36,8 +37,13 @@ class ResponseTests(unittest.TestCase):
                 path.write_text(value)
                 with self.assertRaises(ValueError):
                     transport.read_result(path, packet)
-            path.write_text(json.dumps(packet))
-            self.assertEqual(transport.read_result(path, packet), packet)
+            for result in (packet, dict(sample_result(), summary="s" * 1201),
+                           dict(sample_result(), decisions=[{"line": -1, "path": ""}])):
+                path.write_text(json.dumps(result))
+                with self.assertRaises(ValueError):
+                    transport.read_result(path, packet)
+            path.write_text(json.dumps(sample_result()))
+            self.assertEqual(transport.read_result(path, packet), sample_result())
 
     def check_schema(self, schema):
         if isinstance(schema, dict):
