@@ -696,10 +696,11 @@ def observed_result(scenario, expected, observed):
                  dropped="drop", drops="drop", emitted="emit", emits="emit")
 
     def claim(text):
-        return [forms.get(token, WORDS.get(token, token) if token in number_words else token)
-                for token in re.findall(r"[+-]?\d+(?:[.,]\d+)*|[a-z]+", text.casefold())]
+        # Keep comparison signs and units. Only normalize known equivalent words.
+        return re.sub(r"\b[a-z]+\b", lambda match: forms.get(match[0], match[0]),
+                      " ".join(text.casefold().strip(" .").split()))
 
-    number_words = {word for word, value in WORDS.items() if value.isdigit()}
+    forms.update({word: value for word, value in WORDS.items() if value.isdigit()})
     return claim(expected) == claim(observed)
 
 

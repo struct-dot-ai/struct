@@ -66,7 +66,9 @@ class Delivery(unittest.TestCase):
 
     def test_test_claim_and_administrative_holds(self):
         self.assertFalse(self.submit(result=sample_result()))
-        for name in ("licenses / licenses", "scope", "cli", "rust", "docs"):
+        for name in ("licenses / licenses", "scope", "cli", "rust", "docs", "native / generic",
+                     "sdk / node", "sdk / node-tests (vitest.config.ts)", "parity / Node 22 Observations",
+                     "native / verify (arm64-darwin, Ruby 3.3)"):
             self.assertFalse(self.submit(checks=[
                 {"name": "CI Status", "app_id": 15368, "url": "", "conclusion": "success"},
                 {"name": name, "app_id": 15368, "url": JOB, "conclusion": "success"},

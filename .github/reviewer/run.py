@@ -23,22 +23,41 @@ def fingerprint(packet, result=None):
 
 def verified_tests(result, packet):
     """Require a successful test job for an affected component on this commit."""
-    families = set()
-    for change in packet["files"]:
-        for path in (change["filename"], change.get("previous_filename", "")):
-            if path.startswith(("cli/", "contracts/cli/")):
-                families.add("cli")
-            if path.startswith(("docs/", "docs-tests/")):
-                families.update(("docs", "cli"))
-            if path.startswith(("crates/", "contracts/sil/")):
-                families.update(("rust", "stores"))
-            if path.startswith("sdks/"):
-                families.update(("sdk", "native", "parity"))
+    paths = tuple(path for change in packet["files"]
+                  for path in (change["filename"], change.get("previous_filename", "")))
+
+    def affected(*roots):
+        return any(path.startswith(roots) for path in paths)
+
+    def relevant(name):
+        if name == "cli":
+            return affected("cli/", "contracts/cli/", "docs/", "crates/struct-api/")
+        if name == "docs":
+            return affected("docs/", "docs-tests/")
+        if name == "rust" or name.startswith("stores / "):
+            return affected("crates/", "contracts/sil/")
+        if name == "parity / TypeScript and Python span parity":
+            return affected("sdks/node/", "sdks/python/")
+        if name == "sdk / node" or name.startswith(("sdk / node-tests (", "parity / Node ")):
+            return affected("sdks/node/", "sdks/native/native/observation-wasm/")
+        if name == "sdk / native-and-python" or name.startswith((
+            "parity / Python SDK (", "parity / Compiled Python SDK (", "native / qualify (",
+        )):
+            return affected("sdks/python/", "sdks/native/native/", "sdks/native/scripts/",
+                            "sdks/native/tests/") and not all(
+                path.startswith("sdks/native/native/ruby-ext/") for path in paths if path
+            )
+        if name.startswith("native / ruby-tests") or (
+            name.startswith("native / verify (") and ", Ruby " in name
+        ):
+            return affected("sdks/native/ruby/", "sdks/native/native/ruby-ext/")
+        return False
+
     jobs = {
         row["url"] for row in packet["checks"]
         if row.get("url") and row.get("app_id") == 15368
         and row.get("conclusion") == "success"
-        and row.get("name", "").split(" / ")[0] in families
+        and relevant(row.get("name", ""))
     }
     for item in result["requirements"]:
         detail = item["tests"]["detail"]
