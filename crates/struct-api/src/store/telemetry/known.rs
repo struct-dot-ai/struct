@@ -950,7 +950,10 @@ mod tests {
             let missing = describe(&telemetry, Typed::default(), &detail)
                 .await
                 .unwrap();
-            assert!(missing["error"].as_str().unwrap().contains("no metric named"));
+            assert!(missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("no metric named"));
             let reads = reader.reads().len();
             received.store(true, Ordering::SeqCst);
 
