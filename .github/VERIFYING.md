@@ -37,7 +37,7 @@ The reviewer leaves ambiguous comparisons open for a maintainer.
 
 ## When you push another commit
 
-A new push cancels older automatic CI and CLI contract runs on the same PR.
+A new push cancels older automatic CI runs on the same PR, including CLI contract checks.
 Check the results for the latest commit. Manual retries run independently, as do
 checks on other PRs, pushes to `main` and merge queue entries.
 
@@ -92,7 +92,9 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
 - CLI and API contract changes compile and test both contracts in the CLI job before
   testing the packaged CLI.
 - SDK changes run packaging, parity and license checks. Python and native changes also
-  run native qualification.
+  run native qualification. For single-family PRs the selector requests only wheels
+  for `sdks/python/` or only gems for `sdks/native/ruby/`. The native workflow runs
+  both suites for shared or mixed native changes and on main and merge groups.
 - Server crates run Rust, database and license checks. Shared codec, language, toolchain
   and CI inputs run the full suite.
 

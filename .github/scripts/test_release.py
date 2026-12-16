@@ -110,6 +110,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(ci_scope.scope([path]), {"docs", "cli"})
         self.assertEqual(ci_scope.scope([".github/reviewer/run.py"]), set())
         self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"rust", "stores", "licenses", "cli"})
+        self.assertIn("cli", ci_scope.scope(["crates/struct-api/contract/openapi.json"]))
         self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "native", "licenses"})
         self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
