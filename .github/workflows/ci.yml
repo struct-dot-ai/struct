@@ -69,6 +69,9 @@ jobs:
     needs: scope
     if: needs.scope.outputs.native == 'true'
     uses: ./.github/workflows/native-wheels.yml
+    with:
+      python: ${{ needs.scope.outputs.native_python != 'false' }}
+      ruby: ${{ needs.scope.outputs.native_ruby != 'false' }}
 
   docs:
     needs: scope
