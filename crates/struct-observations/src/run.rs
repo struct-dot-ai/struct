@@ -28,6 +28,7 @@ use futures::{FutureExt, StreamExt};
 use struct_observation_codec::Definition;
 
 use crate::clickhouse::{CatalogCache, ClickHouse};
+use crate::combine;
 use crate::definitions::LookupFailed;
 use crate::process::{self, Letter, Processed};
 use crate::settings;
@@ -100,6 +101,15 @@ impl<N> Shared<'_, N> {
 pub struct Window {
     pub per_partition: usize,
     pub bytes_per_partition: usize,
+}
+
+impl Window {
+    /// No window: every batch the source hands out starts at once. For a source that already
+    /// bounds what its batches hold, as one installation's in-process queue does by its bytes.
+    pub const UNBOUNDED: Window = Window {
+        per_partition: usize::MAX,
+        bytes_per_partition: usize::MAX,
+    };
 }
 
 impl Default for Window {
@@ -568,35 +578,106 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
     let event_columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
     let span_columns = typed::columns(prefix.columns, &typed::SPAN_COLUMNS);
     let (event_columns, span_columns) = (&event_columns, &span_columns);
-    let events = (0..processed.event_insert_count()).map(|index| {
-        futures::future::Either::Left(until_ok_since(
-            started,
-            "insert into observation_events",
-            move || {
+    let events = |count: usize| {
+        (0..count).map(move |index| {
+            until_ok_since(started, "insert into observation_events", move || {
                 writer.clickhouse.insert(
                     typed::EVENTS,
                     event_columns,
                     processed.event_insert_bytes(index),
                     move || processed.event_insert(index),
                 )
-            },
-        ))
-    });
+            })
+        })
+    };
     let spans = (0..processed.span_insert_count()).map(|index| {
-        futures::future::Either::Right(until_ok_since(
-            started,
-            "insert into observation_spans",
-            move || {
-                writer.clickhouse.insert(
-                    typed::SPANS,
-                    span_columns,
-                    processed.span_insert_bytes(index),
-                    move || processed.span_insert(index),
-                )
-            },
-        ))
+        until_ok_since(started, "insert into observation_spans", move || {
+            writer.clickhouse.insert(
+                typed::SPANS,
+                span_columns,
+                processed.span_insert_bytes(index),
+                move || processed.span_insert(index),
+            )
+        })
     });
-    futures::future::join_all(events.chain(spans)).await;
+    // One installation's server without Kafka sends a batch's events, when they are one insert,
+    // through the combined writer, once per batch seed. A batch ClickHouse holds only some rows
+    // of is written through its own inserts, which ClickHouse recognises, and then remembered.
+    // The rows are built only once the bytes they hold are reserved, and they keep them until
+    // their group's insert ends.
+    let combined = match writer.clickhouse.combiner() {
+        Some(combiner) if processed.event_insert_count() == 1 => {
+            let held = until_ok_since(started, "reserve event rows", || {
+                writer.clickhouse.reserve(processed.event_insert_bytes(0))
+            })
+            .await;
+            processed.event_rows().map(|mut rows| {
+                rows.held = Some(held);
+                (combiner, rows)
+            })
+        }
+        _ => None,
+    };
+    let Some((combiner, rows)) = combined else {
+        let events = events(processed.event_insert_count()).map(futures::future::Either::Left);
+        let spans = spans.map(futures::future::Either::Right);
+        futures::future::join_all(events.chain(spans)).await;
+        return;
+    };
+    let seed = rows.seed;
+    let (written, _) = futures::future::join(
+        combiner.write(event_columns, rows),
+        futures::future::join_all(spans),
+    )
+    .await;
+    if let combine::Written::Separately(recovery) = written {
+        write_missing(writer, combiner, processed, event_columns, seed, started).await;
+        recovery.stored();
+    }
+}
+
+/// Write the rows of a batch ClickHouse stores only in part: read the positions it holds once,
+/// then insert the rest as one body, sent unchanged on every attempt. When ClickHouse answers a
+/// retry it already stored with its empty-flush error, the positions are read again, and the
+/// batch is written once none is missing.
+async fn write_missing(
+    writer: &TypedWriter,
+    combiner: &combine::Combiner,
+    processed: &Processed<'_>,
+    columns: &[(&str, &str)],
+    seed: [u8; 16],
+    started: Instant,
+) {
+    let clickhouse = &writer.clickhouse;
+    let stored = until_ok_since(started, "read stored positions", || {
+        combiner.stored_positions(clickhouse, seed)
+    })
+    .await;
+    let Some(body) = processed.missing_event_rows(&stored) else {
+        return;
+    };
+    let body = &body;
+    until_ok_since(
+        started,
+        "insert into observation_events (missing rows)",
+        || async move {
+            match clickhouse
+                .insert(typed::EVENTS, columns, body.len(), || body.clone())
+                .await
+            {
+                Err(error) if combine::dropped_as_stored(&error) => {
+                    let stored = combiner.stored_positions(clickhouse, seed).await?;
+                    if processed.missing_event_rows(&stored).is_none() {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                }
+                other => other,
+            }
+        },
+    )
+    .await;
 }
 
 /// Insert the catalog rows of `keys` a batch owns, one insert per table, in parallel, each
@@ -875,8 +956,9 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 let Some(lane) = lanes.get_mut(&partition) else {
                     continue;
                 };
-                if let Some(slot) = lane.batches.iter_mut().find(|(taken, _)| *taken == id) {
-                    slot.1 = Some(batch);
+                // A lane holds its batches in the order they were taken, so by ascending ID.
+                if let Ok(slot) = lane.batches.binary_search_by_key(&id, |(taken, _)| *taken) {
+                    lane.batches[slot].1 = Some(batch);
                 }
                 // Acknowledge the partition's written batches up to the first that is not.
                 while lane.batches.front().is_some_and(|(_, batch)| batch.is_some()) {

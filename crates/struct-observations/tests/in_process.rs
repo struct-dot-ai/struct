@@ -17,6 +17,7 @@ use struct_observations::clickhouse::{
     CatalogCache, ClickHouse, Flush, Settings, INSERTS_IN_FLIGHT, INSERT_BYTES_IN_FLIGHT,
 };
 use struct_observations::collector::CollectorSink;
+use struct_observations::combine::Combine;
 use struct_observations::dead_letter_table::{self, ClickHouseDeadLetters};
 use struct_observations::deadletter::{self, Kept, Reader};
 use struct_observations::installation::{Installation, InstallationCounts};
@@ -66,6 +67,18 @@ struct Stand {
     gate: Arc<Semaphore>,
     holding: Arc<AtomicUsize>,
     most_held: Arc<AtomicUsize>,
+    /// The seeds, in hex, the combined writer's start-up read finds stored.
+    stored_seeds: Arc<Mutex<Vec<String>>>,
+    /// What a refused insert's answer says, and the rows each count of stored seeds finds, in
+    /// turn (the last one again once they run out).
+    refusal: Arc<Mutex<String>>,
+    stored_rows: Arc<Mutex<Vec<String>>>,
+    counts: Arc<AtomicUsize>,
+    /// Whole answers to the seed read and to the start-up check, in turn, before the defaults.
+    seed_reads: Arc<Mutex<Vec<String>>>,
+    busy: Arc<Mutex<Vec<String>>>,
+    /// Answers to the stored-positions read, in turn; the last repeats.
+    positions: Arc<Mutex<Vec<String>>>,
 }
 
 impl Stand {
@@ -77,6 +90,13 @@ impl Stand {
             gate: Arc::new(Semaphore::new(0)),
             holding: Arc::default(),
             most_held: Arc::default(),
+            stored_seeds: Arc::default(),
+            refusal: Arc::default(),
+            stored_rows: Arc::new(Mutex::new(vec!["0".into()])),
+            counts: Arc::default(),
+            seed_reads: Arc::default(),
+            busy: Arc::default(),
+            positions: Arc::default(),
         }
     }
 
@@ -204,15 +224,54 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     let _ = stand.gate.acquire().await;
                     stand.holding.fetch_sub(1, Ordering::SeqCst);
                 }
-                let status = if !stand.fails(&key) {
-                    stand.received.lock().unwrap().push(request);
-                    "200 OK"
-                } else if request.table().is_some() {
-                    "500 Internal Server Error"
+                // The combined writer's start-up reads: nothing in flight, and the stored seeds.
+                let text = if request.body.starts_with(b"SELECT (SELECT count()") {
+                    let mut busy = stand.busy.lock().unwrap();
+                    if busy.is_empty() {
+                        "0\n".to_string()
+                    } else {
+                        busy.remove(0)
+                    }
+                } else if request.body.starts_with(b"SELECT hex(BatchSeed)") {
+                    let mut reads = stand.seed_reads.lock().unwrap();
+                    if reads.is_empty() {
+                        stand.stored_seeds.lock().unwrap().join("\n")
+                    } else {
+                        reads.remove(0)
+                    }
+                } else if request.body.starts_with(b"SELECT DISTINCT Position") {
+                    let mut positions = stand.positions.lock().unwrap();
+                    if positions.len() > 1 {
+                        positions.remove(0)
+                    } else {
+                        positions.first().cloned().unwrap_or_default()
+                    }
+                } else if request.body.starts_with(b"SELECT count() FROM") {
+                    stand.counts.fetch_add(1, Ordering::SeqCst);
+                    let mut rows = stand.stored_rows.lock().unwrap();
+                    if rows.len() > 1 {
+                        rows.remove(0)
+                    } else {
+                        rows[0].clone()
+                    }
                 } else {
-                    "503 Service Unavailable"
+                    String::new()
                 };
-                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                let (status, text) = if !stand.fails(&key) {
+                    stand.received.lock().unwrap().push(request);
+                    ("200 OK", text)
+                } else if request.table().is_some() {
+                    (
+                        "500 Internal Server Error",
+                        stand.refusal.lock().unwrap().clone(),
+                    )
+                } else {
+                    ("503 Service Unavailable", String::new())
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{text}",
+                    text.len()
+                );
                 if stream.get_mut().write_all(answer.as_bytes()).await.is_err() {
                     return;
                 }
@@ -388,8 +447,26 @@ fn batch(definition: &str, statuses: &[i64]) -> Vec<u8> {
 
 /// [`batch`], its events at `time_unix_nano`.
 fn batch_at(definition: &str, statuses: &[i64], time_unix_nano: u64) -> Vec<u8> {
+    batch_with(&header(), definition, statuses, time_unix_nano)
+}
+
+/// [`batch`] under its own `seed`, as each batch an SDK sends has.
+fn seeded(seed: u8, statuses: &[i64]) -> Vec<u8> {
+    let header = BatchHeader {
+        seed: [seed; 16],
+        ..header()
+    };
+    batch_with(&header, ONE_INT, statuses, BASE)
+}
+
+fn batch_with(
+    header: &BatchHeader<'_>,
+    definition: &str,
+    statuses: &[i64],
+    time_unix_nano: u64,
+) -> Vec<u8> {
     let definition = EncodingDefinition::from_json(definition.as_bytes()).unwrap();
-    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let mut encoder = BatchEncoder::new(header).unwrap();
     let slot = encoder
         .add_event_definition(&definition, &binding("obs_one"))
         .unwrap();
@@ -751,6 +828,628 @@ async fn an_adaptive_flush_replaces_the_fixed_window_in_every_insert() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_typed(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed,
+        std::future::pending(),
+    );
+    stand.hold("observation_events");
+    // More than the default window's 16 batches and the writer's 64 inserts.
+    let batches = 80;
+    let mut sent = Vec::new();
+    for status in 0..batches {
+        sent.push(
+            sender
+                .send(batch(ONE_INT, &[300 + status]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == batches as usize).await;
+    stand.release();
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        batches as usize
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 20).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_typed(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed,
+        std::future::pending(),
+    );
+    stand.hold("observation_events");
+    let batches = 30;
+    let mut sent = Vec::new();
+    for status in 0..batches {
+        sent.push(
+            sender
+                .send(batch(ONE_INT, &[300 + status]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == 20).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stand.holding(), 20, "no more inserts than the cap");
+    stand.release();
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        batches as usize
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// A writer combining event rows by `combine`, with no window: one installation's server.
+fn combining(stand_endpoint: &str, combine: Combine) -> Arc<TypedWriter> {
+    Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(stand_endpoint), 1_024)
+            .unwrap()
+            .combining(combine),
+        catalogs: CatalogCache::default(),
+    })
+}
+
+/// The open-source combining, waiting `wait` for a group.
+fn waiting(wait: Duration) -> Combine {
+    Combine {
+        wait,
+        ..Combine::OPEN_SOURCE
+    }
+}
+
+/// The consumer on `typed`, with no window.
+fn consume_combined(
+    endpoint: &str,
+    source: ChannelSource,
+    typed: Arc<TypedWriter>,
+) -> JoinHandle<()> {
+    consume_typed(
+        endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed,
+        std::future::pending(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(500))),
+    );
+    let mut sent = Vec::new();
+    for seed in 1..=3 {
+        let body = seeded(seed, &[200 + i64::from(seed)]);
+        sent.push(sender.send(body, 1_800_000_000_000).await.unwrap());
+    }
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1, "three batches, one events insert");
+    let header = column_names(&inserts[0].body);
+    assert!(header.contains(&"BatchSeed".to_string()));
+    // The same batch again, as an SDK resends it: acknowledged, never inserted again.
+    let again = sender
+        .send(seeded(2, &[202]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn combined_rows_are_built_only_within_the_writers_byte_bound() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    // A bound of one KiB, the least a body takes: one batch's rows at a time.
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1_024, 1)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_combined(&endpoint, source, typed);
+    let warm = sender
+        .send(seeded(60, &[260]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    stand.hold("observation_events");
+    let mut written = Vec::new();
+    for seed in 61..=63 {
+        let batch = seeded(seed, &[i64::from(seed) + 200]);
+        written.push(tokio::spawn(
+            sender.send(batch, 1_800_000_000_000).await.unwrap(),
+        ));
+    }
+    until(|| stand.holding() == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stand.holding(), 1, "the other batches wait for bytes");
+    assert!(written.iter().all(|written| !written.is_finished()));
+    stand.release();
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 4, "one batch per insert, warm-up included");
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(200))),
+    );
+    // Catalog rows first, so only the events insert is held below.
+    let warm = sender
+        .send(seeded(20, &[220]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    stand.hold("observation_events");
+    let first = sender
+        .send(seeded(21, &[221]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    // The copy and another batch arrive only once the original's insert is in ClickHouse.
+    until(|| stand.holding() == 1).await;
+    let copy = sender
+        .send(seeded(21, &[221]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    let other = sender
+        .send(seeded(22, &[222]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    until(|| stand.holding() == 2).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stand.holding(), 2, "the copy makes no insert of its own");
+    let (first, copy, other) = (tokio::spawn(first), tokio::spawn(copy), tokio::spawn(other));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !first.is_finished() && !copy.is_finished(),
+        "both wait for the insert"
+    );
+    stand.release();
+    for written in [first, copy, other] {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    assert_eq!(stand.inserts_into("observation_events").len(), 3);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seed_past_its_retention_is_written_again() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let combine = Combine {
+        wait: Duration::from_millis(20),
+        retain: Duration::from_millis(300),
+        keep: 0,
+        ..Combine::OPEN_SOURCE
+    };
+    let consumer = consume_combined(&endpoint, source, combining(&endpoint, combine));
+    let first = sender
+        .send(seeded(30, &[230]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(first).await, Ok(()));
+    let within_retention = sender
+        .send(seeded(30, &[230]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(within_retention).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = sender
+        .send(seeded(30, &[230]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(after).await, Ok(()));
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        2,
+        "the deduplication is bounded by the retention"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are(
+) {
+    let (stand, endpoint) = stand().await;
+    *stand.refusal.lock().unwrap() = "Code: 49. DB::Exception: Invalid partition key size: 0: \
+        While executing WaitForAsyncInsert. (LOGICAL_ERROR)"
+        .into();
+    // The first count finds none of the rows, so the insert is sent again; the second finds both.
+    *stand.stored_rows.lock().unwrap() = vec!["0".into(), "2".into()];
+    stand.fail_next("observation_events", 2);
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(
+        stand.failures_left("observation_events"),
+        0,
+        "refused twice"
+    );
+    assert_eq!(stand.counts.load(Ordering::SeqCst), 2);
+    assert!(
+        stand.inserts_into("observation_events").is_empty(),
+        "no third insert"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_too_many_seeds_for_one_query_is_counted_in_bounded_queries() {
+    let (stand, endpoint) = stand().await;
+    let one_event = |index: u16| {
+        let mut seed = [0u8; 16];
+        seed[..2].copy_from_slice(&index.to_be_bytes());
+        seed[15] = 1;
+        let header = BatchHeader { seed, ..header() };
+        batch_with(&header, ONE_INT, &[i64::from(index)], BASE)
+    };
+    // One batch alone gives the header's and one row's bytes, so the group below closes exactly
+    // when its 6,100th batch arrives, however long they take to arrive.
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let alone = sender
+        .send(one_event(6_100), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(alone).await, Ok(()));
+    drop(sender);
+    within(consumer).await.unwrap();
+    let body = stand.inserts_into("observation_events")[0].body.clone();
+    let header_bytes = header_len(&body);
+    let row_bytes = body.len() - header_bytes;
+    *stand.refusal.lock().unwrap() = "Code: 49. DB::Exception: Invalid partition key size: 0: \
+        While executing WaitForAsyncInsert. (LOGICAL_ERROR)"
+        .into();
+    let mut counts = vec!["1000".to_string(); 6];
+    counts.push("100".into());
+    *stand.stored_rows.lock().unwrap() = counts;
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(256 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(
+            &endpoint,
+            Combine {
+                wait: Duration::from_secs(600),
+                max_bytes: header_bytes + 6_100 * row_bytes,
+                ..Combine::OPEN_SOURCE
+            },
+        ),
+    );
+    let mut written = Vec::new();
+    for index in 0..6_100u16 {
+        written.push(tokio::spawn(
+            sender
+                .send(one_event(index), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let queries: Vec<usize> = stand
+        .received()
+        .iter()
+        .filter(|request| request.body.starts_with(b"SELECT count() FROM"))
+        .map(|request| request.body.len())
+        .collect();
+    assert_eq!(queries.len(), 7, "6,100 seeds in queries of at most 1,000");
+    assert!(
+        queries.iter().all(|&bytes| bytes < 64 * 1024),
+        "{queries:?}"
+    );
+    assert_eq!(
+        stand.failures_left("observation_events"),
+        0,
+        "one refused group"
+    );
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        1,
+        "only the batch alone: the group is not sent again"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// The bytes of a `RowBinaryWithNamesAndTypes` body's header: the column count, names and types.
+fn header_len(body: &[u8]) -> usize {
+    let mut reader = Reader(body);
+    let count = reader.varint().unwrap();
+    for _ in 0..2 * count {
+        reader.text().unwrap();
+    }
+    body.len() - reader.0.len()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started() {
+    let (stand, endpoint) = stand().await;
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([9u8; 16])));
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let stored = sender
+        .send(seeded(9, &[209]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(stored).await, Ok(()));
+    assert!(stand.inserts_into("observation_events").is_empty());
+    // Fewer seeds than it keeps: the read went four times further back each time, up to a week.
+    let reads: Vec<String> = stand
+        .received()
+        .iter()
+        .filter(|request| request.body.starts_with(b"SELECT hex(BatchSeed)"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    for (read, back) in reads
+        .iter()
+        .zip([300, 1_200, 4_800, 19_200, 76_800, 307_200, 604_800])
+    {
+        assert!(read.contains(&format!("INTERVAL {back} SECOND")), "{read}");
+    }
+    assert_eq!(reads.len(), 7);
+    let new = sender
+        .send(seeded(10, &[210]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(new).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seed_read_cut_short_by_a_late_exception_is_read_again_before_any_event_insert() {
+    let (stand, endpoint) = stand().await;
+    let (stored, other) = (hex::encode_upper([40u8; 16]), hex::encode_upper([41u8; 16]));
+    *stand.seed_reads.lock().unwrap() = vec![
+        format!("{other}\t1\t0\nCode: 241. DB::Exception: memory limit exceeded"),
+        format!("{other}\t1\t0\n{stored}\t1\t0\n"),
+    ];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    // Missing from the first, cut-short read: written again had that read been used.
+    let resent = sender
+        .send(seeded(40, &[240]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(resent).await, Ok(()));
+    assert!(stand.seed_reads.lock().unwrap().is_empty(), "read twice");
+    assert!(stand.inserts_into("observation_events").is_empty());
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_inserts_wait_until_clickhouse_holds_no_insert_into_the_table() {
+    let (stand, endpoint) = stand().await;
+    *stand.busy.lock().unwrap() = vec!["2\n".into(), "1\n".into()];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(50, &[250]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    let received = stand.received();
+    let checks: Vec<usize> = received
+        .iter()
+        .enumerate()
+        .filter(|(_, request)| request.body.starts_with(b"SELECT (SELECT count()"))
+        .map(|(index, _)| index)
+        .collect();
+    let insert = received
+        .iter()
+        .position(|request| request.table() == Some("observation_events"))
+        .unwrap();
+    assert_eq!(checks.len(), 3, "checked until nothing was pending");
+    assert!(insert > checks[2], "the event insert came after");
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written() {
+    let (stand, endpoint) = stand().await;
+    // Position 0 of the batch's two rows is stored: an earlier insert stored only part of it.
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([12u8; 16])));
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let partial = sender
+        .send(seeded(12, &[212, 213]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(partial).await, Ok(()));
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1, "one insert of the missing row");
+    let body = &inserts[0].body;
+    let has = |value: i64| body.windows(8).any(|bytes| bytes == value.to_le_bytes());
+    assert!(has(213) && !has(212), "only position 1's row");
+    let again = sender
+        .send(seeded(12, &[212, 213]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_of_a_batch_stored_in_part_wait_for_the_one_writing_its_missing_rows() {
+    let (stand, endpoint) = stand().await;
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([13u8; 16])));
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let warm = sender
+        .send(seeded(14, &[214]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    stand.hold("observation_events");
+    let first = tokio::spawn(
+        sender
+            .send(seeded(13, &[213, 214]), 1_800_000_000_000)
+            .await
+            .unwrap(),
+    );
+    until(|| stand.holding() == 1).await;
+    let copy = tokio::spawn(
+        sender
+            .send(seeded(13, &[213, 214]), 1_800_000_000_000)
+            .await
+            .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stand.holding(), 1, "the copy makes no insert of its own");
+    assert!(!first.is_finished() && !copy.is_finished());
+    stand.release();
+    assert_eq!(within(first).await.unwrap(), Ok(()));
+    assert_eq!(within(copy).await.unwrap(), Ok(()));
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        2,
+        "the warm-up and the missing row"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_rows_clickhouse_answers_with_its_empty_flush_error_are_written_once_all_are_there()
+{
+    let (stand, endpoint) = stand().await;
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([15u8; 16])));
+    // Position 1 is missing when first read; after the refused insert, both are there.
+    *stand.positions.lock().unwrap() = vec!["0\n".into(), "0\n1\n".into()];
+    *stand.refusal.lock().unwrap() = "Code: 49. DB::Exception: Invalid partition key size: 0: \
+        While executing WaitForAsyncInsert. (LOGICAL_ERROR)"
+        .into();
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(15, &[215, 216]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.failures_left("observation_events"), 0, "refused once");
+    assert!(
+        stand.inserts_into("observation_events").is_empty(),
+        "not sent again"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batches_in_flight_insert_a_catalog_row_once() {
     let (stand, endpoint) = stand().await;
     let (sender, source) = channel(1 << 20);
@@ -936,4 +1635,69 @@ async fn a_send_after_the_consumer_is_gone_fails() {
         Some(SendError::Closed)
     );
     assert!(sender.is_closed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(64 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(5))),
+    );
+    let batch = |index: u16| {
+        let mut seed = [0u8; 16];
+        seed[..2].copy_from_slice(&index.to_be_bytes());
+        seed[15] = 9;
+        let header = BatchHeader { seed, ..header() };
+        batch_with(&header, ONE_INT, &[i64::from(index), 1], BASE)
+    };
+    let warm = sender
+        .send(batch(u16::MAX), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    // Every batch's rows have the same bytes: the warm-up's two rows give their size.
+    let warm = stand.inserts_into("observation_events")[0].body.clone();
+    let row_bytes = (warm.len() - header_len(&warm)) / 2;
+    stand.hold("observation_events");
+    const BATCHES: u16 = 600;
+    let mut written = Vec::new();
+    // Every batch, then a copy of each while their groups are formed and held in ClickHouse.
+    for round in 0..2 {
+        for index in 0..BATCHES {
+            written.push(tokio::spawn(
+                sender.send(batch(index), 1_800_000_000_000).await.unwrap(),
+            ));
+            if round == 0 && index % 50 == 49 {
+                tokio::time::sleep(Duration::from_millis(7)).await;
+            }
+        }
+        until(|| stand.holding() > 0).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stand.release();
+    // And a copy of each again once they are stored.
+    for index in 0..BATCHES {
+        written.push(tokio::spawn(
+            sender.send(batch(index), 1_800_000_000_000).await.unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let inserts = stand.inserts_into("observation_events");
+    assert!(inserts.len() > 2, "the batches went in several groups");
+    let rows: usize = inserts
+        .iter()
+        .map(|insert| (insert.body.len() - header_len(&insert.body)) / row_bytes)
+        .sum();
+    assert_eq!(
+        rows,
+        2 + 2 * usize::from(BATCHES),
+        "each batch's two rows once"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
 }
