@@ -60,7 +60,7 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | --- | --- |
 | Open a ready PR to main or push another commit | No review requested |
 | Maintainer or admin requests the current head | One feedback review for the base and head pair |
-| Draft, bot, unrelated comment, stale event or replay | No paid review |
+| Draft, bot requester, unrelated comment, stale event or replay | No paid review |
 | External contributor or fork | Wait for a maintainer or admin to comment `/review <full-head-sha>`. Require human review |
 | Bare command, abbreviated SHA or push before the queued request starts | Skip before analysis |
 | Change to `engineering/` or rename out of that directory | Require human review |

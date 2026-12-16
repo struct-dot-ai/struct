@@ -1,6 +1,7 @@
 """Exercise real review control flow without external services or installation credentials."""
 
 import copy
+import json
 import os
 import tempfile
 import unittest
@@ -87,6 +88,34 @@ def command(user=OWNER, head=HEAD):
 
 
 class TrialEvents(unittest.TestCase):
+    def test_collect_current_comment_for_both_origins(self):
+        for repo_id in (REPO["id"], 100):
+            with self.subTest(repo_id=repo_id), tempfile.TemporaryDirectory() as temp:
+                api = Service()
+                api.pr["head"]["repo"] = {"id": repo_id}
+                directory = Path(temp)
+                path = directory / "event.json"
+                path.write_text(json.dumps(command()))
+                env = {
+                    "STRUCT_REVIEW_MODE": "feedback",
+                    "GITHUB_EVENT_NAME": "issue_comment",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "APP_SLUG": "example",
+                    "GITHUB_EVENT_PATH": str(path),
+                    "GITHUB_SHA": BASE,
+                    "GITHUB_RUN_ID": "100",
+                    "RUNNER_TEMP": temp,
+                    "GITHUB_OUTPUT": str(directory / "output"),
+                }
+                with patch.dict(os.environ, env, clear=True), patch.object(
+                    run, "GitHub", return_value=api
+                ):
+                    run.main("collect")
+                packet = json.loads((directory / "packet.json").read_text())
+                self.assertEqual(packet["head_sha"], HEAD)
+                self.assertEqual(packet["trusted"], repo_id == REPO["id"])
+                self.assertEqual((directory / "output").read_text(), "eligible=true\n")
+
     def test_only_new_comment_events_can_start_the_trial(self):
         for event in ("pull_request_target", "pull_request", "push", "workflow_dispatch"):
             with self.subTest(event=event):
@@ -109,12 +138,8 @@ class TrialEvents(unittest.TestCase):
 class Flow(unittest.TestCase):
     def setUp(self):
         self.api = Service()
-        self.event = {
-            "repository": REPO,
-            "action": "opened",
-            "pull_request": PR,
-            "sender": AUTHOR,
-        }
+        self.event = command()
+        self.event["comment"]["id"] = 79
 
     def collect(self, event=None):
         return context.review_context(self.api, event or self.event, BOT)
@@ -212,7 +237,7 @@ class Flow(unittest.TestCase):
     def test_fork_needs_independent_authorization(self):
         self.api.pr["head"]["repo"] = {"id": 100}
         with self.assertRaises(context.Skip):
-            self.collect()
+            self.collect({"repository": REPO, "action": "opened", "pull_request": self.api.pr})
         with self.assertRaises(context.Skip):
             self.collect(command(AUTHOR))
         _, packet = self.collect(command())
@@ -223,7 +248,7 @@ class Flow(unittest.TestCase):
         self.collect(command())
         self.api.pr["head"]["sha"] = "c" * 40
         with self.assertRaisesRegex(context.Skip, "maintainer request"):
-            self.collect(dict(self.event, pull_request=self.api.pr, action="synchronize"))
+            self.collect({"repository": REPO, "action": "synchronize", "pull_request": self.api.pr})
 
     def test_queued_request_cannot_follow_a_push_before_collection(self):
         self.api.pr["head"]["repo"] = {"id": 100}
@@ -247,14 +272,13 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(context.Skip, "stale"):
             run.deliver(self.api, event, BOT, bundle, self.fail)
 
-    def test_write_allows_automatic_same_repo_review_but_not_paid_reruns(self):
+    def test_write_marks_trusted_but_only_maintainers_can_request(self):
         _, packet = self.collect()
         self.assertTrue(packet["trusted"])
         with self.assertRaisesRegex(context.Skip, "maintainer"):
             self.collect(command(AUTHOR))
         self.api.roles["alex"] = "read"
-        with self.assertRaisesRegex(context.Skip, "maintainer request"):
-            self.collect()
+        self.assertFalse(self.collect()[1]["trusted"])
 
     def test_no_paid_review_for_draft_or_stale_event(self):
         for key, value in [("draft", True), ("state", "closed")]:
@@ -477,7 +501,7 @@ class Flow(unittest.TestCase):
     def test_manual_comment_replay_and_distinct_request(self):
         event = command()
         rev, data = self.collect(event)
-        fields = run.payload(rev, PR, data, {}, context.trigger_id(event, "first"))
+        fields = run.payload(rev, PR, data, {}, context.trigger_id(event))
         self.api.rows["pulls/3/reviews"].append(
             {
                 **fields,

@@ -123,7 +123,7 @@ def deliver(api, event, bot, bundle, send=publish):
         raise Skip("Review inputs changed before delivery")
     current = current_pr(api, revision.number)
     fields = payload(
-        revision, current, packet, bundle["result"], trigger_id(event, api.event_id)
+        revision, current, packet, bundle["result"], trigger_id(event)
     )
     response = send(revision.number, fields)
     if response["commit_id"] != revision.head or response["state"] != "COMMENTED":
