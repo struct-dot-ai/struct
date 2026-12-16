@@ -213,6 +213,34 @@ pub fn binding_id(encoding_id: &[u8; 32], binding: &Binding<'_>) -> u64 {
     first_eight(digest)
 }
 
+/// The binding last hashed, kept while a batch's rows are written: its rows almost always name
+/// one binding, so [`binding_id`] runs once for them, not once per row.
+struct LastBinding<'a> {
+    encoding_id: [u8; 32],
+    binding: Binding<'a>,
+    id: u64,
+}
+
+/// [`binding_id`], reusing `last` when the encoding and binding are the ones it was computed for.
+fn binding_id_reusing<'a>(
+    last: &mut Option<LastBinding<'a>>,
+    encoding_id: &[u8; 32],
+    binding: &Binding<'a>,
+) -> u64 {
+    match last {
+        Some(known) if known.encoding_id == *encoding_id && known.binding == *binding => known.id,
+        _ => {
+            let id = binding_id(encoding_id, binding);
+            *last = Some(LastBinding {
+                encoding_id: *encoding_id,
+                binding: *binding,
+                id,
+            });
+            id
+        }
+    }
+}
+
 fn canonical_value(digest: &mut Sha256, value: Value<'_>) {
     match value {
         Value::Int(number) => {
@@ -465,30 +493,51 @@ impl Slot {
     }
 }
 
+/// Each field's slot, in the encoding's field order: at most [`MAX_FIELDS`], held in place so a
+/// row's slots cost no allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slots {
+    slots: [Slot; MAX_FIELDS],
+    len: usize,
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [Slot];
+
+    fn deref(&self) -> &[Slot] {
+        &self.slots[..self.len]
+    }
+}
+
 /// Each field's slot, in the encoding's field order; `None` when the encoding has more fields
 /// than `StatePack` holds or more than 8 of one type, which the typed tables cannot store.
 ///
 /// Any definition's fields, in order: a span encoding's name carrier keeps its slot and state
 /// position, as the API's slot assignment gives it one.
-pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Vec<Slot>> {
+pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Slots> {
     if fields.len() > MAX_FIELDS {
         return None;
     }
+    let mut out = Slots {
+        slots: [Slot::Int(0); MAX_FIELDS],
+        len: fields.len(),
+    };
     let mut counts = [0usize; 4];
-    fields
-        .iter()
-        .map(|(_, kind)| {
-            let count = &mut counts[*kind as usize];
-            let index = *count;
-            *count += 1;
-            (index < SLOTS_PER_TYPE).then_some(match kind {
-                ValueType::Int => Slot::Int(index),
-                ValueType::Float => Slot::Float(index),
-                ValueType::Bool => Slot::Bool(index),
-                ValueType::String => Slot::Str(index),
-            })
-        })
-        .collect()
+    for (position, (_, kind)) in fields.iter().enumerate() {
+        let count = &mut counts[*kind as usize];
+        let index = *count;
+        *count += 1;
+        if index >= SLOTS_PER_TYPE {
+            return None;
+        }
+        out.slots[position] = match kind {
+            ValueType::Int => Slot::Int(index),
+            ValueType::Float => Slot::Float(index),
+            ValueType::Bool => Slot::Bool(index),
+            ValueType::String => Slot::Str(index),
+        };
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -625,7 +674,12 @@ const ZERO_TRACE: [u8; 16] = [0; 16];
 const ZERO_SPAN: [u8; 8] = [0; 8];
 
 /// Append one event's row; `false`, writing nothing, when it cannot be stored (see [`slotted`]).
-fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_, '_>) -> bool {
+fn write_event_row<'a>(
+    out: &mut Vec<u8>,
+    batch: &BatchContext,
+    input: &LogInput<'_, 'a>,
+    last_binding: &mut Option<LastBinding<'a>>,
+) -> bool {
     let Some(values) = slotted(input) else {
         return false;
     };
@@ -634,7 +688,8 @@ fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_,
     string(out, &batch.service_name);
     out.extend_from_slice(&encoding_number(&input.entry.encoding_id).to_le_bytes());
     out.extend_from_slice(
-        &binding_id(&input.entry.encoding_id, &input.entry.binding).to_le_bytes(),
+        &binding_id_reusing(last_binding, &input.entry.encoding_id, &input.entry.binding)
+            .to_le_bytes(),
     );
     out.extend_from_slice(&batch.resource_id.to_le_bytes());
     // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
@@ -828,8 +883,9 @@ pub fn write_events(
     index: usize,
 ) -> Vec<u8> {
     let mut out = names_and_types(batch.prefix.columns, event_columns());
+    let mut last_binding = None;
     for input in plan.insert_inputs(index) {
-        write_event_row(&mut out, batch, &inputs[input]);
+        write_event_row(&mut out, batch, &inputs[input], &mut last_binding);
     }
     out
 }
@@ -1287,7 +1343,7 @@ fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<V
         string(&mut out, name);
     }
     leb128(&mut out, slots.len() as u64);
-    for slot in &slots {
+    for slot in slots.iter() {
         string(&mut out, &slot.name());
     }
     string_map(&mut out, &encoded.statics());
@@ -1375,6 +1431,7 @@ pub fn catalog_sources<'r>(
     let mut encodings: Vec<(u64, Encoded<'r>, u32)> = Vec::new();
     let mut bindings: Vec<(u64, &'r [u8; 32], &'r Binding<'r>, u32)> = Vec::new();
     let mut resource: Option<u32> = None;
+    let mut last_binding = None;
     let mut note =
         |encoded: Encoded<'r>, encoding_id: &'r [u8; 32], binding: &'r Binding<'r>, seen: u32| {
             let number = encoding_number(encoding_id);
@@ -1382,7 +1439,7 @@ pub fn catalog_sources<'r>(
                 Some(entry) => entry.2 = entry.2.max(seen),
                 None => encodings.push((number, encoded, seen)),
             }
-            let id = binding_id(encoding_id, binding);
+            let id = binding_id_reusing(&mut last_binding, encoding_id, binding);
             match bindings.iter_mut().find(|(known, _, _, _)| *known == id) {
                 Some(entry) => entry.3 = entry.3.max(seen),
                 None => bindings.push((id, encoding_id, binding, seen)),
@@ -1519,5 +1576,74 @@ mod cuts {
         // Bytes cut the same way: the third 10-byte record would pass 35 with the header.
         let plan = plan_inserts(10, [Some((10, 1, 1)); 3].into_iter(), 35, 100);
         assert_eq!(plan.insert_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use struct_observation_codec::{Binding, ValueType};
+
+    use super::{binding_id, binding_id_reusing, slots_of, Slot};
+
+    fn binding(observation_id: &str, line: Option<u64>) -> Binding<'_> {
+        Binding {
+            observation_id,
+            overlay_id: None,
+            publication_revision: 3,
+            code_function_name: Some("charge"),
+            code_file_path: Some("app/pay.py"),
+            code_line_number: line,
+        }
+    }
+
+    /// Rows alternating between encodings and bindings each get their own binding's ID.
+    #[test]
+    fn a_reused_binding_id_is_the_binding_s_own() {
+        let (one, two) = ([1u8; 32], [2u8; 32]);
+        let rows = [
+            (one, binding("obs_a", Some(10))),
+            (one, binding("obs_a", Some(10))),
+            (one, binding("obs_a", Some(11))),
+            (two, binding("obs_a", Some(11))),
+            (two, binding("obs_b", Some(11))),
+            (one, binding("obs_a", Some(10))),
+        ];
+        let mut last = None;
+        for (encoding_id, row) in &rows {
+            assert_eq!(
+                binding_id_reusing(&mut last, encoding_id, row),
+                binding_id(encoding_id, row)
+            );
+        }
+    }
+
+    #[test]
+    fn slots_are_numbered_per_type_in_field_order() {
+        let fields: Vec<(String, ValueType)> = [
+            ValueType::String,
+            ValueType::Int,
+            ValueType::Bool,
+            ValueType::Int,
+            ValueType::Float,
+            ValueType::String,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| (format!("f{i}"), kind))
+        .collect();
+        assert_eq!(
+            &slots_of(&fields).unwrap()[..],
+            [
+                Slot::Str(0),
+                Slot::Int(0),
+                Slot::Bool(0),
+                Slot::Int(1),
+                Slot::Float(0),
+                Slot::Str(1),
+            ]
+        );
+        let nine_ints: Vec<(String, ValueType)> =
+            (0..9).map(|i| (format!("i{i}"), ValueType::Int)).collect();
+        assert_eq!(slots_of(&nine_ints), None);
     }
 }
