@@ -9,7 +9,7 @@ from pathlib import Path
 
 from context import Skip, current_pr, digest, review_context, trigger_id
 from findings import prepare
-from transport import GitHub, publish, review_model
+from transport import GitHub, HTTPFailure, publish, review_model
 from verdict import decision_hash, evaluate, md
 
 
@@ -180,11 +180,17 @@ def main(stage):
         raise ValueError("Unknown stage")
 
 
-if __name__ == "__main__":
+def entrypoint(stage):
     try:
-        main(sys.argv[1])
+        main(stage)
     except Skip as skipped:
         print(skipped)
+    except HTTPFailure as failure:
+        print(
+            f"Review could not complete (HTTP {failure.status}). Human review required.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except Exception as failure:  # noqa: BLE001 -- do not log request or model data
         # Avoid putting model content, PR text or service response bodies in Actions logs.
         print(
@@ -192,3 +198,7 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    entrypoint(sys.argv[1])

@@ -33,9 +33,13 @@ and updates the matrix. Both reviews remain comments.
 3. Approve a provider and its data handling before enabling feedback. This adapter sends
    bounded PR content, discussion, relevant source and tests to the selected Azure OpenAI
    deployment. Set `STRUCT_REVIEW_AZURE_RESOURCE` to the resource name,
-   `STRUCT_REVIEW_AZURE_DEPLOYMENT` to a deployment supporting strict structured chat
-   completions and `STRUCT_REVIEW_AZURE_KEY` as an environment secret. Keep these
-   credentials out of contributor CI. There is no provider fallback.
+   `STRUCT_REVIEW_AZURE_DEPLOYMENT` to a Responses API deployment supporting strict
+   structured outputs and `STRUCT_REVIEW_AZURE_KEY` as an environment secret. Keep these
+   credentials out of contributor CI. The reviewer uses `/openai/v1/responses` with storage
+   disabled and no provider fallback. HTTP errors report only the status code. For 401
+   or 403, verify access to the configured resource. For 404, check the deployment name
+   and API support. For 400, check structured output support and input limits. For 429,
+   wait for capacity before requesting another review.
 4. Once the trusted workflow is on main, set the **repository variable**
    `STRUCT_REVIEW_MODE` to `feedback`. Unset it to stop new runs. Cancel any remaining
    jobs if stopping the trial. No setting enables approval.
