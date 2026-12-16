@@ -220,7 +220,7 @@ the final ID to span segments. Keep static GET routes for phone numbers and Page
 on the main API even though they resemble notification group IDs. Cloud-only operations such
 as telemetry usage also stay there. Core uses a single origin without this adapter.
 
-See `isObservabilityRoute`, `every shared operation has a Cloud observability route`,
+See `isObservabilityRoute`, `route every projected operation to the correct Cloud origin`,
 `sign-in, /me, MCP and the later operations stay on the API server` and
 `each call reaches its server with the login and the CLI’s version`.
 
