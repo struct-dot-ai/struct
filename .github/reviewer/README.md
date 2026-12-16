@@ -66,7 +66,7 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Bare command, abbreviated SHA or push before the queued request starts | Skip before analysis |
 | Change to `engineering/` or rename out of that directory | Require human review |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
-| Independent maintainer replies and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
+| Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
 | Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
 | Provider outage, excessive diff or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |

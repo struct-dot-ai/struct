@@ -361,8 +361,33 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, False, False, False],
+            [True, True, False, False],
         )
+
+    def test_author_confirmation_requires_current_role_and_direct_reply(self):
+        note = {
+            "id": 17,
+            "author_association": "MEMBER",
+            "body": "I confirm P1.",
+            "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-17",
+            "user": AUTHOR,
+        }
+        self.api.rows["issues/3/comments"].append(note)
+
+        def can_confirm():
+            return self.collect()[1]["comments"][0]["maintainer"]
+
+        for role in ("maintain", "admin", "write", "triage", "read", "none"):
+            with self.subTest(role=role):
+                self.api.roles["alex"] = role
+                self.assertEqual(can_confirm(), role in {"maintain", "admin"})
+
+        self.api.roles["alex"] = "maintain"
+        note["performed_via_github_app"] = {"id": 4}
+        self.assertFalse(can_confirm())
+        del note["performed_via_github_app"]
+        note["user"] = {**AUTHOR, "id": 151}
+        self.assertFalse(can_confirm())
 
     def test_push_during_review_and_context_change(self):
         _, packet = self.collect()

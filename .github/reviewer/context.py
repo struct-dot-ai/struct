@@ -279,9 +279,10 @@ def review_context(api, event, bot, *, root=ROOT):
             or COMMAND.fullmatch(note["body"].strip())
         ):
             continue
-        independent = (
-            user["id"] != pr["user"]["id"]
-            and user["type"] == "User"
+        # Confirming intent is separate from approving code. The author may
+        # confirm a decision under the same role and identity checks as anyone else.
+        can_confirm = (
+            user["type"] == "User"
             and not note.get("performed_via_github_app")
             and note.get("author_association") in {"MEMBER", "OWNER", "COLLABORATOR"}
             and role(user) in MAINTAINERS
@@ -292,7 +293,7 @@ def review_context(api, event, bot, *, root=ROOT):
                 "author": user["login"],
                 "body": note["body"],
                 "url": note["html_url"],
-                "maintainer": independent,
+                "maintainer": can_confirm,
                 "kind": kind,
                 "in_reply_to_id": note.get("in_reply_to_id"),
                 "decision_hash": questions.get(note.get("in_reply_to_id"), ""),

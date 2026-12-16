@@ -564,9 +564,26 @@ class ConfirmationTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.review(reply(body))["verdict"], "REQUEST_CHANGES")
 
+    def test_maintainer_author_can_confirm_but_cannot_self_approve(self):
+        for kind, label, change in (("product", "P1", "changed"), ("architecture", "A1", "architecture")):
+            with self.subTest(kind=kind):
+                self.decision.update(kind=kind, confirmation_comment_id=0, confirmation_quote="")
+                self.result["requirements"][0].update(
+                    change=change, architecture=cell("accurate", "docs/design.md describes deadline ownership.")
+                )
+                pending = evaluate(self.result, snapshot())
+                self.assertEqual(pending["verdict"], "REQUEST_CHANGES")
+                note = reply(f"I confirm {label}.", author="contributor")
+                confirmed = self.review(note, pending["state"])
+                self.assertIn("Confirmed by contributor", confirmed["summary"])
+                self.assertIn("Human review required", confirmed["summary"])
+                self.assertEqual(confirmed["verdict"], "COMMENT")
+                revoked = self.review(dict(note, maintainer=False), confirmed["state"])
+                self.assertEqual(revoked["verdict"], "REQUEST_CHANGES")
+
     def test_association_authority_and_comment_integrity(self):
         for changes in (
-            {"author": "Contributor"},
+            {"author": "Contributor", "maintainer": False},
             {"author": "review[bot]"},
             {"maintainer": False},
             {"maintainer": "true"},

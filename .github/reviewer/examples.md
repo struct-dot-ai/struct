@@ -28,7 +28,7 @@ This recommendation does not approve the PR. A human reviews and decides whether
 
 Inline question on the changed line
 
-⚠️ **WARNING** **P1** · Should Timeout change from “Fixed at five seconds” to “Configurable timeout, default 5 seconds”? An independent maintainer can reply “I confirm P1.”
+⚠️ **WARNING** **P1** · Should Timeout change from “Fixed at five seconds” to “Configurable timeout, default 5 seconds”? A maintainer, including the PR author, can reply “I confirm P1.”
 
 **Struct Review** · Feedback only · reviewed commit `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
 
