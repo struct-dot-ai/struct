@@ -1,9 +1,6 @@
 name: Struct Review
 on:
-  # Never check out the PR head, merge ref or any contributor-provided action here.
-  pull_request_target:
-    branches: [main]
-    types: [opened, ready_for_review, synchronize]
+  # Use the default branch workflow and policy. Never check out the proposed revision.
   issue_comment:
     types: [created]
 
@@ -18,18 +15,13 @@ jobs:
     if: >-
       github.repository == 'struct-dot-ai/struct' && vars.STRUCT_REVIEW_MODE == 'feedback' &&
       github.run_attempt == 1 &&
-      ((github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main' &&
-        github.event.pull_request.head.repo.id == github.event.repository.id &&
-        github.event.pull_request.draft == false && github.event.pull_request.state == 'open' &&
-        github.event.sender.type == 'User' && github.event.pull_request.user.type == 'User' &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)) ||
-       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
-        startsWith(github.event.comment.body, '/review ') && github.event.sender.type == 'User' &&
-        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)))
+      github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/review ') && github.event.sender.type == 'User' &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
     # Coalesce duplicate requests only. An older event must never cancel a newer head.
     # Stale heads are discarded on collection and immediately before delivery.
     concurrency:
-      group: struct-review-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.pull_request.head.sha || github.event.comment.id }}
+      group: struct-review-${{ github.event.issue.number }}-${{ github.event.comment.id }}
       cancel-in-progress: false
     environment: struct-review
     runs-on: ubuntu-latest

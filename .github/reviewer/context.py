@@ -31,10 +31,8 @@ def history(body):
     return json.loads(base64.urlsafe_b64decode(match[1])) if match else None
 
 
-def trigger_id(event, run_id):
-    if "issue" in event:
-        return f"command-{event['repository']['id']}-{event['issue']['number']}-{int(event['comment']['id'])}"
-    return run_id
+def trigger_id(event):
+    return f"command-{event['repository']['id']}-{event['issue']['number']}-{int(event['comment']['id'])}"
 
 
 def visible_file(root, path, limit=60_000):
@@ -188,25 +186,20 @@ def review_context(api, event, bot, *, root=ROOT):
     repo = event["repository"]
     if repo["full_name"] != REPOSITORY or repo["default_branch"] != "main":
         raise Skip("Unsupported repository or default branch")
-    manual = "issue" in event
-    if manual:
-        # issue_comment has no head snapshot. A later PR read or a commit timestamp
-        # cannot establish which revision the maintainer intended to review.
-        request = COMMAND.fullmatch(event["comment"]["body"].strip())
-        if (
-            "pull_request" not in event["issue"]
-            or event["action"] != "created"
-            or not request
-            or event["comment"]["user"]["id"] != event["sender"]["id"]
-        ):
-            raise Skip("Expected /review followed by the full PR head SHA")
-        number = event["issue"]["number"]
-        requested_head = request[1]
-    else:
-        if event["action"] not in {"opened", "ready_for_review", "synchronize"}:
-            raise Skip("Unhandled pull request event")
-        number = event["pull_request"]["number"]
-        requested_head = event["pull_request"]["head"]["sha"]
+    if "issue" not in event or "comment" not in event:
+        raise Skip("A maintainer request is required")
+    # issue_comment has no head snapshot. A later PR read or a commit timestamp
+    # cannot establish which revision the maintainer intended to review.
+    request = COMMAND.fullmatch(event["comment"]["body"].strip())
+    if (
+        "pull_request" not in event["issue"]
+        or event["action"] != "created"
+        or not request
+        or event["comment"]["user"]["id"] != event["sender"]["id"]
+    ):
+        raise Skip("Expected /review followed by the full PR head SHA")
+    number = event["issue"]["number"]
+    requested_head = request[1]
     if type(number) is not int or number <= 0:
         raise ValueError("Invalid pull request number")
     pr = current_pr(api, number)
@@ -230,7 +223,7 @@ def review_context(api, event, bot, *, root=ROOT):
         actor_id, name = roles[login]
         return name if actor_id == user["id"] else None
 
-    if manual and (
+    if (
         event["comment"].get("performed_via_github_app")
         or role(event["sender"]) not in MAINTAINERS
     ):
@@ -239,8 +232,6 @@ def review_context(api, event, bot, *, root=ROOT):
         (pr["head"].get("repo") or {}).get("id") == repo["id"]
         and role(pr["user"]) in TRUSTED
     )
-    if not manual and (not trusted or role(event["sender"]) not in TRUSTED):
-        raise Skip("External or automated submissions require a maintainer request")
 
     reviews = api.pages(f"pulls/{number}/reviews")
     previous = {}
@@ -257,11 +248,7 @@ def review_context(api, event, bot, *, root=ROOT):
         if saved:
             previous = saved["state"]
             prior_id = review["id"]
-            if saved["event"] == trigger_id(event, api.event_id) or (
-                not manual
-                and saved["head"] == revision.head
-                and saved["base"] == revision.base
-            ):
+            if saved["event"] == trigger_id(event):
                 raise Skip("Review already delivered")
 
     discussion = []

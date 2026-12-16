@@ -123,7 +123,7 @@ def deliver(api, event, bot, bundle, send=publish):
         raise Skip("Review inputs changed before delivery")
     current = current_pr(api, revision.number)
     fields = payload(
-        revision, current, packet, bundle["result"], trigger_id(event, api.event_id)
+        revision, current, packet, bundle["result"], trigger_id(event)
     )
     response = send(revision.number, fields)
     if response["commit_id"] != revision.head or response["state"] != "COMMENTED":
@@ -141,10 +141,7 @@ def deliver(api, event, bot, bundle, send=publish):
 
 def main(stage):
     env = os.environ
-    if env["STRUCT_REVIEW_MODE"] != "feedback" or env["GITHUB_EVENT_NAME"] not in {
-        "issue_comment",
-        "pull_request_target",
-    }:
+    if env["STRUCT_REVIEW_MODE"] != "feedback" or env["GITHUB_EVENT_NAME"] != "issue_comment":
         raise Skip("Review is disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
         raise Skip("Use a new maintainer /review <full-head-sha> comment to retry")
@@ -152,7 +149,7 @@ def main(stage):
         raise ValueError("Expected the installed App slug")
     bot = env["APP_SLUG"] + "[bot]"
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
-    if (env["GITHUB_EVENT_NAME"] == "issue_comment") != ("issue" in event):
+    if "issue" not in event or "comment" not in event:
         raise ValueError("Mismatched event")
     api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
     directory = Path(env["RUNNER_TEMP"])
