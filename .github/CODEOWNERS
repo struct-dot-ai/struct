@@ -1,0 +1,22 @@
+# Human approval for changes to project policy and CI, including this file.
+/.github/          @nimeshmc @harshpatel333 @deepanmehta
+/engineering/      @nimeshmc @harshpatel333 @deepanmehta
+/CONTRIBUTING.md   @nimeshmc @harshpatel333 @deepanmehta
+/SECURITY.md       @nimeshmc @harshpatel333 @deepanmehta
+/AGENTS.md         @nimeshmc @harshpatel333 @deepanmehta
+/.husky/           @nimeshmc @harshpatel333 @deepanmehta
+turbo.json         @nimeshmc @harshpatel333 @deepanmehta
+pnpm-workspace.yaml @nimeshmc @harshpatel333 @deepanmehta
+
+# Runtime, database and authentication changes.
+**/Dockerfile*      @nimeshmc @harshpatel333 @deepanmehta
+**/*entrypoint*.sh  @nimeshmc @harshpatel333 @deepanmehta
+**/migrations/      @nimeshmc @harshpatel333 @deepanmehta
+/cli/src/auth/      @nimeshmc @harshpatel333 @deepanmehta
+
+# Environment and credential files.
+**/.env*            @nimeshmc @harshpatel333 @deepanmehta
+**/*.pem            @nimeshmc @harshpatel333 @deepanmehta
+**/*.key            @nimeshmc @harshpatel333 @deepanmehta
+**/*.p12            @nimeshmc @harshpatel333 @deepanmehta
+**/*.pfx            @nimeshmc @harshpatel333 @deepanmehta
