@@ -4,18 +4,14 @@ import unittest
 
 import context
 import run
-from test_review import AUTHOR, BOT, FILE, HEAD, OWNER, PR, REPO, Service, command
+from test_review import BOT, FILE, HEAD, OWNER, Service, command
 from test_verdict import NATURAL, OBSERVATION, cell, live_detail, sample_result
 
 
 def trial():
     api = Service()
-    event = {
-        "repository": REPO,
-        "action": "opened",
-        "sender": AUTHOR,
-        "pull_request": PR,
-    }
+    event = command()
+    event["comment"]["id"] = 79
     results = []
     row = sample_result()
     row.update(routine=False, summary="Shutdown now accepts a timeout override.")

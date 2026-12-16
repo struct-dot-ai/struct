@@ -190,6 +190,31 @@ fn quoted_escape_rejects_unicode_endpoints() {
 }
 
 #[test]
+fn argument_errors_follow_validation_order_after_syntax_checks() {
+    let scope = "search() reads only the log body; drop the scope, or compare a field, \
+                 e.g. resource.host CONTAINS 'term'";
+    let overflow = "the number 1e400 is out of range; use a finite number";
+    let field = "first argument must be a field";
+    let long = format!("search({}, resource)", "9".repeat(65));
+    for (text, pos, hint) in [
+        ("search(1e400, resource)", 14, scope),
+        ("search(1e400, body, resource)", 20, scope),
+        (long.as_str(), 74, scope),
+        ("search(1e400, body)", 7, overflow),
+        ("search(1e400)", 7, overflow),
+        ("has(1e400, 1)", 4, field),
+        ("hasAny([1e400], [1])", 7, field),
+        ("x=1e400 AND search(1e400, resource)", 2, overflow),
+        ("search(1e400, resource", 22, "missing ')'"),
+    ] {
+        assert_eq!(
+            parse_filter(text).unwrap_err(),
+            Unparsed::Syntax(crate::errors::ParseError::new("filter", text, pos, hint))
+        );
+    }
+}
+
+#[test]
 fn membership_diagnostic_names_the_leading_operator() {
     for (text, pos, hint) in [
         ("a NOT IN OR b=1", 9, "unexpected 'OR', expected not"),
