@@ -1346,9 +1346,13 @@ async fn restart_recognises_a_seed_among_the_newest_even_after_eight_days() {
     assert_eq!(reads.len(), 2, "{reads:?}");
     assert!(reads[0].contains("WHERE IngestedAt >= now64(9) - INTERVAL 300 SECOND"));
     let order = "GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed";
-    assert!(reads[0].contains(&format!("{order} LIMIT 50001 SETTINGS max_rows_to_group_by")));
+    assert!(reads[0].contains(&format!(
+        "{order} LIMIT 50001 SETTINGS max_rows_to_group_by"
+    )));
     assert!(!reads[1].contains("WHERE"), "the floor covers every age");
-    assert!(reads[1].contains(&format!("{order} LIMIT 10000 SETTINGS max_rows_to_group_by")));
+    assert!(reads[1].contains(&format!(
+        "{order} LIMIT 10000 SETTINGS max_rows_to_group_by"
+    )));
     let positions = stand.queries(b"SELECT DISTINCT Position");
     assert_eq!(positions.len(), 1);
     assert!(positions[0].contains(&seed));

@@ -548,7 +548,7 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
                     body: block.into(),
                     native: true,
                     _held: permits,
-                }
+                };
             }
             Err(pieces) => {
                 held = permits;
