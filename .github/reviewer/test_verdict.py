@@ -363,6 +363,20 @@ class PolicyTests(unittest.TestCase):
                 again = evaluate(self.result, snapshot(previous=over["state"]))
                 self.assertEqual(again["verdict"], "REQUEST_CHANGES")
 
+    def test_placeholder_cannot_retire_decision_or_incomplete_report(self):
+        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
+        previous = evaluate(dict(sample_result(), decisions=[decision]), snapshot())["state"]
+        for key in ("deadline", "review-overflow-0"):
+            if key != "deadline":
+                previous = evaluate(dict(sample_result(), findings=[
+                    dict(finding("ERROR", ""), key=key),
+                ]), snapshot())["state"]
+            result = dict(sample_result(), resolved=[dict(key=key, evidence=".")])
+            response = evaluate(result, snapshot(previous=previous))
+            self.assertNotEqual(response["verdict"], "APPROVE")
+            self.assertEqual(response["state"], previous)
+
     def test_omitted_decision_keeps_prior_state_and_ignores_resolutions(self):
         decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
                         after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")

@@ -36,7 +36,9 @@ permissions, collects the base and head, and rechecks them before posting.
 the model. For a complete eligible review, delivery checks current WARNING and
 ERROR findings, including those outside the diff, and outstanding decision
 confirmations. The reviewer evaluates evidence and reports substantive gaps as
-findings. Wording in the verification table and CI job names do not select the
+findings. If a report marks evidence missing or failed, or marks intent unclear,
+without a blocking finding, delivery surfaces the contradiction as a warning.
+Wording in the verification table and CI job names do not select the
 review event. A complete re-review reassesses the current code.
 
 [Audit main protections](reviewer/rollout.py) separately. GitHub enforces configured

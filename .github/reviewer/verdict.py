@@ -601,8 +601,11 @@ def decisions(result, old, state, comments, warnings, context):
 
 
 def matrix(result, old, state, warnings, updates):
-    """Render the reviewer's evidence. Only decision references affect eligibility here."""
+    """Render the reviewer's evidence. Surface contradictory output as a warning."""
     repo = state["repository"]
+    # A missing finding must not turn the reviewer's explicit failure into
+    # approval. Use only typed results. The explanatory text is for readers.
+    has_blocker = any(f["severity"] != "INFO" for f in result["findings"])
     prior = index(old.get("requirements", []))
     by_key = index(state["decisions"])
     rows = []
@@ -627,6 +630,9 @@ def matrix(result, old, state, warnings, updates):
                 gaps.append(field)
             display = "N/A" if status == "na" else status.capitalize()
             columns.append(f"{'⚠️ ' if field in gaps else ''}{display} · {evidence(detail, repo)}")
+        if not has_blocker and (gaps or change == "unclear"):
+            issue = "missing or failed evidence for " + ", ".join(gaps) if gaps else "unclear intent"
+            warnings.append(f"{title} · The reviewer reported {issue}. See Verification.")
         for field in prior.get(key, {}).get("gaps", []):
             if field not in gaps:
                 updates.append(f"{title} · {field} evidence reassessed.")
@@ -795,8 +801,13 @@ def evaluate(result, context, *, run_id=0):
         require(resolved.keys() <= old.keys() - new.keys())
         for key, section in old.items():
             require(key not in new or new[key] == section)
-            if section == "decisions" and key not in new and key not in resolved:
-                return partial_review(result, context, previous, run_id, omitted=key)
+            if section == "decisions" or key.startswith("review-overflow-"):
+                # Withdrawals of confirmed rules or incomplete reports must
+                # explain the change. A marker alone cannot retire them.
+                if key in resolved and len(terms(resolved[key]["evidence"])) < 2:
+                    return partial_review(result, context, previous, run_id, omitted=key)
+                if section == "decisions" and key not in new and key not in resolved:
+                    return partial_review(result, context, previous, run_id, omitted=key)
 
         seen, comments = replies(context, previous)
         state = {key: context[key] for key in ("repository", "number", "base_sha", "head_sha")}

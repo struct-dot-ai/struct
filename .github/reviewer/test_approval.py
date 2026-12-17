@@ -95,6 +95,20 @@ class Delivery(unittest.TestCase):
             self.assertTrue(self.submit(result=result, checks=[]))
             self.assertFalse(self.submit(result=dict(result, findings=[finding()]), checks=[]))
 
+    def test_inconsistent_report_cannot_approve_or_leave_prior_approval(self):
+        from test_verdict import cell
+        for field in ("tests", "live", "product", "change"):
+            with self.subTest(field=field):
+                result = sample_result()
+                row = result["requirements"][0]
+                if field == "change":
+                    row[field] = "unclear"
+                else:
+                    row[field] = cell("fail" if field == "tests" else "missing", "Requires follow-up.")
+                self.assertFalse(self.submit(result=result))
+                result["findings"] = [finding("INFO", "")]
+                self.assertEqual(self.submit(result=result, prior_approval=True), "superseded")
+
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")
