@@ -102,7 +102,7 @@ export function useGroupMonitors(id: string, enabled = true) {
     queryFn: async ({ signal }) => {
       session.signal.throwIfAborted();
       const answer = await apiRequest<{ monitors: MonitorTarget[] }>(
-        session.key,
+        session.csrf,
         `${groupPath(id)}/monitors`,
         { signal }
       );

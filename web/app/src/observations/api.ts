@@ -27,10 +27,10 @@ function checkCursor(next: string | null | undefined, current?: string | null) {
   if (next != null && (typeof next !== 'string' || !next || next === current)) invalid();
 }
 
-export function observationApi(key: string): ObservationApi {
+export function observationApi(csrf: string): ObservationApi {
   function read<T>(path: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
-    return apiRequest<T>(key, path, { signal });
+    return apiRequest<T>(csrf, path, { signal });
   }
 
   return {
@@ -130,7 +130,7 @@ export function observationApi(key: string): ObservationApi {
     },
     query: async (document, signal) => {
       signal.throwIfAborted();
-      const data = await apiRequest<Answer<'query'>>(key, '/telemetry/query', {
+      const data = await apiRequest<Answer<'query'>>(csrf, '/telemetry/query', {
         method: 'POST',
         body: { document },
         signal,
@@ -165,13 +165,13 @@ export function failure(error: unknown) {
   return { status, code, detail, missing };
 }
 
-export function observationChanges(key: string, signal: AbortSignal): ObservationChanges {
+export function observationChanges(csrf: string, signal: AbortSignal): ObservationChanges {
   return {
     signal,
     message: (error) => failure(error).detail,
     createDraft: async (body) => {
       const draft = await apiRequest<{ id: string; serviceName: string; environment: string }>(
-        key,
+        csrf,
         '/observations/drafts',
         { method: 'POST', body, signal }
       );
@@ -186,7 +186,7 @@ export function observationChanges(key: string, signal: AbortSignal): Observatio
     publish: async (id) => {
       if (!validId(id)) invalid();
       const receipt = await apiRequest<{ draftId: string; publicationRevision: number }>(
-        key,
+        csrf,
         `/observations/drafts/${id}/publish`,
         { method: 'POST', signal }
       );

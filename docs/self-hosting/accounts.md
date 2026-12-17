@@ -16,8 +16,11 @@ A member who calls a route that needs an admin gets `403` with the code `admin_r
 
 ## Make the first admin
 
-The administrator key makes the first account, once. Use the CLI, logged in with the
-administrator key:
+The administrator key makes the first account, once. The easiest way is the web app: open Struct
+in a browser while it has no account, and it asks for the administrator key, your name, your email
+address and a password. The key is used for that step only; the page does not keep it.
+
+Or use the CLI, logged in with the administrator key:
 
 ```bash
 struct --profile local setup admin --email ada@example.com --name Ada
@@ -56,6 +59,9 @@ privately: anyone with the link can use it once.
 struct --profile local members invite grace@example.com --role member
 ```
 
+In the web app, an admin opens **Members** from the account menu, chooses **Invite**, and copies the
+link. The page shows it once. Admins also change roles, revoke invitations and remove people there.
+
 The person opens the link and chooses a password. The link works for 7 days.
 `struct members invites list` shows pending invitations and `struct members invites revoke <id>`
 stops one at once.
@@ -80,6 +86,8 @@ admin (`409 last_admin`).
 ```bash
 struct --profile local members reset-password grace@example.com
 ```
+
+In the web app, an admin chooses **Reset password** next to the person on **Members**.
 
 This prints a one-time link that works for 7 days. Using it sets a new password and ends all of
 that person's sessions. People who know their password can change it with

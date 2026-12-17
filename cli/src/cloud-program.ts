@@ -1697,8 +1697,8 @@ const dashboards = program
     `
 Every save checks the document and runs each panel's queries once, then reports each panel:
 has_data, empty, error, timed_out or not_run. A panel without data never blocks the save; an
-invalid document does (dashboard_invalid, with each problem at its JSON Pointer). Saved
-dashboards are in preview: a workspace without them gets dashboards_disabled.`
+invalid document does (dashboard_invalid, with each problem at its JSON Pointer).
+During preview, dashboard availability depends on your workspace.`
   );
 dashboards
   .command('list')
