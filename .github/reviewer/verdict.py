@@ -314,7 +314,6 @@ def replies(c, old):
         if (
             comment["maintainer"] is True
             and LOGIN.fullmatch(author)
-            and author != c["author"].casefold()
             and not author.endswith("bot")
             and author not in {"codex", "copilot", "dependabot", "github-actions"}
         ):
@@ -550,12 +549,12 @@ def decisions(result, old, state, comments, warnings):
             confirmation = f"[Confirmed by {reply['author']}]({reply['url']})"
         elif same and not last["confirmation_comment_id"]:
             confirmation = "Pending · awaiting the earlier confirmation"
-            warnings.append(f"**{label}** · Still awaiting independent confirmation.")
+            warnings.append(f"**{label}** · Still awaiting maintainer confirmation.")
         else:
             confirmation = "Pending"
             warnings.append(
                 f"**{label}** · Should {md(item['title'])} change from “{md(item['before'])}” "
-                f"to “{md(item['after'])}”? An independent maintainer can reply “I confirm {label}.”"
+                f"to “{md(item['after'])}”? A maintainer, including the PR author, can reply “I confirm {label}.”"
             )
         rows.append(
             f"| {label} · {md(item['title'])} | {md(item['before'])} | {md(item['after'])} | {confirmation} |"

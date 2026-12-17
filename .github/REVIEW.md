@@ -32,9 +32,9 @@ preserve the rationale. Contributors need no separate decision record or special
 
 ## Confirm a decision in the discussion
 
-Look for an explicit reply from an **authorized human maintainer other than the PR
-author**, even when the author is a maintainer or code owner. If confirmation is missing,
-ask one focused question in an open thread. A plain-language reply in that thread is
+Look for an explicit, direct reply from a human with **Maintain or Admin** access.
+This includes the PR author. Authorship alone grants no authority to confirm a choice.
+If confirmation is missing, ask one focused question in an open thread. A plain-language reply is
 enough. For example, if the reviewer asks whether a new timeout option should also change
 the default, a maintainer could reply
 
@@ -47,7 +47,7 @@ repository permissions. Link the reply in the next review summary. A resolved th
 authorship, an unrelated reply or an agent's assertion cannot confirm intent. If authority
 or meaning is unclear, ask for independent human review. Keep the confirmation across
 revisions unless the decision changes materially. Then ask again about the changed choice.
-Intent confirmation is separate from code review and any required code-owner approval.
+Confirming intent never counts as an independent review or a required code-owner approval.
 
 ## Read and respond to feedback
 
