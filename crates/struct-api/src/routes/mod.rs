@@ -24,6 +24,12 @@ pub(crate) mod observations;
 mod observations_previews;
 mod observations_reads;
 mod observations_runtime;
+mod slos;
+mod slos_alerts;
+mod slos_budget;
+mod slos_burn;
+mod slos_ownership;
+mod slos_reads;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
@@ -75,7 +81,7 @@ pub fn built() -> &'static [Built] {
             responses,
         };
         let publish = |body, responses| scoped(Scope::ObservationsPublish, body, responses);
-        vec![
+        let mut built = vec![
             Built {
                 method: Method::POST,
                 path: "/ingest-keys/",
@@ -562,7 +568,9 @@ pub fn built() -> &'static [Built] {
                     responses: &[(200, "MonitorEvaluationQueryResult")],
                 },
             },
-        ]
+        ];
+        built.extend(slos::routes());
+        built
     })
 }
 

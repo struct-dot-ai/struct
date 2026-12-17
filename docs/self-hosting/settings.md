@@ -82,7 +82,7 @@ No log line shows a password or a key.
 |---|---|---|
 | `STRUCT_POSTGRES_URL` | Unset: the PostgreSQL inside the image runs | An outside PostgreSQL, as a `postgres://` or `postgresql://` URL with its user, password, host, port and database. The database must exist. When set, the PostgreSQL inside does not run |
 | `STRUCT_POSTGRES_SCHEMA` | `struct` | The schema that holds Struct's tables, made if it is missing: 1 to 63 lowercase letters, digits and underscores, not starting with a digit or with `pg_` |
-| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server opens to PostgreSQL, 1 to 1000. Monitor checks open their own besides (see `STRUCT_EVALUATOR_POSTGRES_CONNECTIONS`) |
+| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server opens to PostgreSQL, 1 to 1000. Monitor checks open their own besides (see `STRUCT_EVALUATOR_POSTGRES_CONNECTIONS`). A change of an SLO holds one connection while it writes on another, so with `1` every SLO change is refused as busy (`409`) |
 
 ## ClickHouse
 

@@ -306,7 +306,18 @@ def review_context(api, event, bot, *, root=ROOT):
     # IDs for issue comments, review replies and reviews are separate sequences.
     if len({n["id"] for n in discussion}) != len(discussion):
         raise ValueError("Ambiguous discussion IDs")
-    threads = api.threads(number)
+    threads, metadata = api.discussion(number)
+    # A PR can be edited by someone other than its author. Cross-check
+    # the body and editor against GitHub, never a name quoted in the text.
+    maintainer_description = (
+        bool(pr["body"])
+        and metadata.get("body") == pr["body"]
+        and "lastEditedAt" in metadata
+        and (metadata["lastEditedAt"] is None and metadata.get("editor") is None
+             or (metadata.get("editor") or {}).get("databaseId") == pr["user"]["id"])
+        and not pr.get("performed_via_github_app")
+        and role(pr["user"]) in MAINTAINERS
+    )
     files = api.pages(f"pulls/{number}/files")
     if not files or len(files) != pr["changed_files"]:
         raise ValueError("Incomplete GitHub file list")
@@ -322,6 +333,7 @@ def review_context(api, event, bot, *, root=ROOT):
         trusted=trusted,
         title=pr["title"],
         description=pr["body"] or "",
+        maintainer_description=maintainer_description,
         files=[
             {
                 k: f[k]

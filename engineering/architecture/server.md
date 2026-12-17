@@ -12,12 +12,17 @@ covers:
   - docs/self-hosting/*.md
   - crates/struct-api/src/*.rs
   - crates/struct-api/src/routes/mod.rs
+  - crates/struct-api/src/routes/slos*.rs
+  - crates/struct-api/src/store/slos.rs
   - crates/struct-api/src/store/mod.rs
   - crates/struct-api/src/store/memory.rs
   - crates/struct-api/examples/serve.rs
   - crates/struct-api/contract/**
   - crates/struct-api/tests/sign_in.rs
   - crates/struct-api/tests/openapi.rs
+  - crates/struct-api/src/dashboards/**
+  - crates/struct-api/src/store/dashboards/**
+  - crates/struct-api/tests/saved_dashboards.rs
   - crates/struct-api/tests/support/**
 ---
 # Process lifecycle and trust boundaries
@@ -135,8 +140,27 @@ credentials and implementation status. For implemented operations compare declar
 shapes against the contract. Check error bodies and HTTP statuses together because clients use both to
 decide how to recover.
 
+The seven SLO operations under `/api/slos` are first-release entries in the served contract, with
+the keys it declares, and the router serves them from the SLO store the server is given
+(`App::with_slos`). A server without that store does not start. Once it has one, the monitor
+routes refuse to create, change or delete an SLO's burn alert except through its SLO.
+
+Verified by: [SLO routes served](../../crates/struct-api/src/routes/slos_tests.rs#the_slo_routes_are_built_and_served_with_their_keys)
+Verified by: [SLO store required](../../crates/struct-server/src/api.rs#an_api_without_its_stores_is_refused_by_name_and_one_with_them_is_not)
+Verified by: [burn alert ownership](../../crates/struct-api/src/routes/slos_ownership.rs#only_the_owning_slo_writes_its_alerts)
+Verified by: [burn alert creation](../../crates/struct-api/src/routes/slos_tests.rs#an_slo_is_made_with_its_two_burn_alerts)
+
 See `the_document_lists_every_served_route_and_no_other`,
 `every_built_route_declares_what_the_contract_says` and
 `the_errors_the_contract_documents_are_the_errors_the_server_gives`.
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
+
+The saved dashboard library does not register handlers. The 15 dashboard operations still check
+the caller's key and return `501` to authorized callers. The library checks the full default filter
+before probing panels or saving a version. If omitting a predicate would exceed 10,000 characters,
+the save probe keeps the valid first expansion. This fallback does not change viewer selections.
+
+Verified by: [dashboard route isolation](../../crates/struct-api/tests/saved_dashboards.rs#library_does_not_register_dashboard_routes)
+Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
+Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)

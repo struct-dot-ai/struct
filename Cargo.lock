@@ -2531,6 +2531,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "wiremock",
+ "zlib-rs",
 ]
 
 [[package]]

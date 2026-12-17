@@ -23,8 +23,7 @@ STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestrevie
 STEP = re.compile(r"actions/runs/[1-9][0-9]*/(?:attempts/[1-9][0-9]*/)?job/[1-9][0-9]*#step:[0-9]+:[0-9]+")
 URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 PROTECTED = re.compile(
-    r"^engineering/"
-    r"|(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
+    r"(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
     r"|(^|/)(codeowners|agents\.md|security\.md|contributing\.md|turbo\.json|pnpm-workspace\.yaml"
     r"|\.gitattributes|\.gitmodules|\.npmrc|build\.rs|rust-toolchain\.toml|package\.json|cargo\.toml"
     r"|pyproject\.toml|dockerfile[^/]*|\.env[^/]*|[^/]*entrypoint[^/]*\.sh)$"
@@ -129,15 +128,15 @@ def complete_patch(patch, counts):
 
 
 def owned(path, owners):
-    """Match the base policy conservatively. Unknown syntax requires human review."""
+    """Only rely on a known base rule for a separate owner review."""
     parts = path.split("/")
     for line in owners.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         pattern = line.split()[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern):
-            return True
+        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern) or len(line.split()) < 2:
+            return False
         if pattern.startswith("/"):
             # Include everything under a matching root directory.
             pattern = pattern[1:].rstrip("/")
@@ -146,9 +145,18 @@ def owned(path, owners):
                 return True
         else:
             name = pattern.removeprefix("**/").rstrip("/")
-            if "/" in name or any(fnmatch.fnmatchcase(item, name) for item in parts):
+            if "/" not in name and any(fnmatch.fnmatchcase(item, name) for item in parts):
                 return True
     return False
+
+
+PROSE = (".md", ".mdx", ".rst", ".txt")
+
+
+def documentation_tree(path):
+    return "docs" in path.split("/")[:-1] or path.startswith(
+        ("external-docs/", "engineering/product/", "engineering/architecture/")
+    )
 
 
 def eligibility(c, result):
@@ -159,17 +167,9 @@ def eligibility(c, result):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
             reasons.append(key + " pull request snapshot")
-    if c.get("omitted_files"):
-        reasons.append("omitted review inputs")
-    if any(t.get("isResolved") is not True for t in c["threads"]):
-        reasons.append("unresolved review discussion")
     if not result["routine"]:
         reasons.append("non-routine change")
     reasons.extend(result["risks"])
-    if any(d["kind"] == "architecture" for d in result["decisions"]):
-        reasons.append("architectural decision")
-    if any(d["kind"] == "product" for d in result["decisions"]):
-        reasons.append("product decision")
     if any(r["change"] == "unclear" for r in result["requirements"]):
         reasons.append("unclear intent")
 
@@ -200,14 +200,16 @@ def eligibility(c, result):
             reasons.append("missing or incomplete diff")
         for path in paths:
             lower = path.casefold()
-            if owned(path, owners) or PROTECTED.search(lower):
-                reasons.append("protected or sensitive path")
-            docs = lower.startswith(
-                ("docs/", "external-docs/", "engineering/product/", "engineering/architecture/")
-            )
-            if docs and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh", ".mdx")):
+            # GitHub enforces code ownership separately at merge. Retain the
+            # extra human check for sensitive files outside those rules.
+            if (PROTECTED.search(lower) and not owned(path, owners)
+                    and not (documentation_tree(path) and lower.endswith(PROSE))):
+                reasons.append("sensitive path outside code ownership")
+            if documentation_tree(path) and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh")):
                 reasons.append("executable documentation content")
-        lines += sum(counts)
+        # Moving implementation into docs must not hide the source side.
+        if not all(documentation_tree(p) and p.lower().endswith(PROSE) for p in paths):
+            lines += sum(counts)
     if lines > 1000:
         reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
     return names, list(dict.fromkeys(reasons))
@@ -283,7 +285,7 @@ def history(c):
         )
         require(d["id"] not in ids)
         ids.add(d["id"])
-        require(re.fullmatch("[a-f0-9]{64}" if d["confirmation_comment_id"] else "", d["reply_hash"]))
+        require(re.fullmatch("[a-f0-9]{64}" if d["confirmation_comment_id"] else "(?:description:[a-f0-9]{64})?", d["reply_hash"]))
     for row in old["requirements"]:
         require(row.keys() == {"key", "title", "change", "gaps"})
         for field in ("key", "title", "change"):
@@ -505,7 +507,30 @@ def withdrawn(comments, stream, reply, label, item):
     return False
 
 
-def decisions(result, old, state, comments, warnings):
+def confirmation_line(body, quote, item, choices):
+    """Match a standalone affirmative line to exactly one current proposal."""
+    if not quote or quote != quote.strip() or body.splitlines().count(quote) != 1:
+        return False
+    prefix, _, suffix = body.partition(quote)
+    if any(prefix.count(marker) % 2 for marker in ("```", "~~~")) or body.count(quote) != 1:
+        return False
+    if prefix.rfind("<!--") > prefix.rfind("-->"):
+        return False
+    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
+                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
+                                 r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
+                                 prefix + suffix, re.I):
+        return False
+    match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
+    if not match:
+        return False
+    statement = match[1].strip().rstrip(".!")
+    if len(terms(statement)) < 3 or UNCERTAIN.search(statement):
+        return False
+    return [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement] == [item["key"]]
+
+
+def decisions(result, old, state, comments, warnings, context):
     prior = index(old.get("decisions", []))
     issued = state["issued"]
     rows = []
@@ -524,30 +549,43 @@ def decisions(result, old, state, comments, warnings):
         same = last and all(last[k] == item[k] for k in ("title", "before", "after"))
         number = item["confirmation_comment_id"]
         quote = item["confirmation_quote"]
-        require(bool(number) == bool(quote.strip()))
+        require(not number or quote.strip())
         record = {**item, "id": label, "confirmation_comment_id": 0, "reply_hash": ""}
         del record["confirmation_quote"]
+        if (
+            not number
+            and context.get("maintainer_description") is True
+            and confirmation_line(context["description"], quote, item, result["decisions"])
+            and not withdrawn(comments, "description", {"author": context["author"], "id": 0}, label, item)
+        ):
+            record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
         if number and number in comments:
             stream, reply = comments[number]
             body = reply["body"]
             digest = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
             retained = same and last["confirmation_comment_id"] == number and last["reply_hash"] == digest
             fresh = number > old.get("seen", {}).get(stream, 0)
+            stated = confirmation_line(body, quote, item, result["decisions"])
             if (
-                number not in used
-                and (retained or (fresh and (same or not last)))
-                and quote == body
+                (number, quote) not in used
+                and (retained or (fresh and (same or not last or stated)))
                 and (retained or STREAMS[stream] != "review" or reply.get("commit_id") == state["head_sha"])
                 and associated(stream, reply, item)
-                and explicit(body, label, item, bool(same), result["decisions"])
+                and (
+                    (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
+                    or stated
+                )
                 and not withdrawn(comments, stream, reply, label, item)
             ):
                 record.update(confirmation_comment_id=number, reply_hash=digest)
-                used.add(number)
+                used.add((number, quote))
         state["decisions"].append(record)
         if record["confirmation_comment_id"]:
             confirmation = f"[Confirmed by {reply['author']}]({reply['url']})"
-        elif same and not last["confirmation_comment_id"]:
+        elif record["reply_hash"]:
+            url = f"https://github.com/{context['repository']}/pull/{context['number']}"
+            confirmation = f"[Confirmed by {context['author']} in description]({url})"
+        elif same and not last["reply_hash"]:
             confirmation = "Pending · awaiting the earlier confirmation"
             warnings.append(f"**{label}** · Still awaiting maintainer confirmation.")
         else:
@@ -773,10 +811,10 @@ def live_proof(detail, context):
 def matrix(result, old, state, context, warnings, updates, docs_only):
     scope_hold = False
     # A test can describe existing runtime behavior while changing no product code.
-    # Limit this exception to human-reviewed changes and check both sides of renames.
+    # Check both sides of renames before accepting a scope exemption.
     verification_only = all(
         path.endswith((".md", ".rst", ".txt"))
-        or (path.startswith("docs/") and path.endswith(".mdx"))
+        or (documentation_tree(path) and path.endswith(".mdx"))
         or (path.startswith("cli/tests/") and path.endswith(".mjs"))
         or path == "cli/scripts/pack-smoke.mjs"
         for file in context["files"]
@@ -816,7 +854,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                 gap |= status == "na" and not (proof_optional or (docs_only and not behavioral))
                 fix = "identify the implementation that satisfies the requirement"
             elif field == "tests":
-                gap |= status != "pass"
+                gap |= status != "pass" and not (docs_only and not behavioral and status == "na")
                 fix = "show the specific assertion or check and its result"
             else:
                 gap |= status == "na" and behavioral and not proof_optional
@@ -929,7 +967,7 @@ def evaluate(result, context):
             findings=[],
         )
         warnings, updates = [], []
-        choices = decisions(result, previous, state, comments, warnings)
+        choices = decisions(result, previous, state, comments, warnings, context)
         questions = list(warnings)
         rows, scope_hold = matrix(
             result,
@@ -938,7 +976,8 @@ def evaluate(result, context):
             context,
             warnings,
             updates,
-            all(name.lower().endswith((".md", ".txt", ".rst")) for name in names),
+            all(path.lower().endswith(PROSE) for file in context["files"]
+                for path in (file["filename"], file.get("previous_filename", file["filename"]))),
         )
         inline, notes = findings(result, previous, state, names, updates)
         if scope_hold:

@@ -137,7 +137,10 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(ci_scope.scope([f".github/workflows/{name}"]), expected)
 
         review = ".github/workflows/struct-review.yml"
-        self.assertEqual(ci_scope.scope([review, ".github/reviewer/README.md"]), set())
+        policy = ".github/PR_REVIEW_POLICY.md"
+        self.assertEqual(ci_scope.scope([review, policy, ".github/reviewer/README.md"]), set())
+        self.assertEqual(ci_scope.scope([policy, "cli/src/index.ts"]), {"cli"})
+        self.assertEqual(ci_scope.scope([policy, ".github/scripts/ci_scope.py"]), ci_scope.ALL)
         self.assertEqual(ci_scope.scope([review, "cli/src/index.ts"]), {"cli"})
         self.assertEqual(ci_scope.scope([".github/workflows/integration.yml", review,
                                          ".github/workflows/licenses.yml"]), {"stores", "licenses"})

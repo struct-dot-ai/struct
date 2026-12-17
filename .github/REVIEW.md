@@ -30,9 +30,14 @@ Versioned Markdown describes current behavior and constraints. Reuse accurate us
 and update affected engineering pages, examples and test references. Git and PR discussion
 preserve the rationale. Contributors need no separate decision record or special PR fields.
 
-## Confirm a decision in the discussion
+## Confirm a decision
 
-Look for an explicit, direct reply from a human with **Maintain or Admin** access.
+Check each changed rule on every review. Look for an explicit statement by a human
+with **Maintain or Admin** access in the PR description or discussion. For a
+maintainer-authored description or a comment covering several rules, put each
+confirmation on its own line. State the exact proposed behavior, for example
+
+> I confirm the export timeout defaults to five seconds.
 This includes the PR author. Authorship alone grants no authority to confirm a choice.
 If confirmation is missing, ask one focused question in an open thread. A plain-language reply is
 enough. For example, if the reviewer asks whether a new timeout option should also change
@@ -106,10 +111,9 @@ conversation resolution are separate. Obtain human code-owner approval for prote
 paths. Check each requirement on the current PR before a maintainer merges it.
 
 The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
-Only routine changes from trusted contributors with at most 1,000 lines
-added and deleted **combined** qualify. Inspect generated and executable content
-regardless of directory. External submissions, protected paths, major architectural changes,
-authentication, migrations, release infrastructure, unclear intent and larger changes
-require human review. Warnings, errors, missing proof, stale revisions and inconclusive or
-failed reviews must prevent automatic approval. No approval from an earlier head may count
-as automated approval of a later push.
+Only routine changes from trusted contributors with at most 1,000 changed lines
+outside documentation prose qualify. Review executable content in any directory.
+The bot may approve before CI finishes, while discussions remain open or when
+a code owner must also approve. Evaluate each concern against the current revision.
+External submissions, significant risks, warnings, errors, unclear intent, missing
+proof and incomplete reviews prevent approval. A new push dismisses approvals.

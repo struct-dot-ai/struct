@@ -8,7 +8,7 @@ Shutdown now accepts a timeout override.
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
 
-**Human review required** · non-routine change, product decision.
+**Human review required** · non-routine change.
 
 | Decision | Before | After | Confirmation |
 | --- | --- | --- | --- |
@@ -33,7 +33,7 @@ Shutdown now accepts a timeout override.
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
 
-**Human review required** · non-routine change, product decision.
+**Human review required** · non-routine change.
 
 | Decision | Before | After | Confirmation |
 | --- | --- | --- | --- |

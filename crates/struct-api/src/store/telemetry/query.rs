@@ -45,7 +45,7 @@ use struct_ql::limits::{deadline_settings, time_budget_error, CONDITION_TIME_BUD
 use struct_ql::results::{
     Measured, QueryAnswer, QueryAsk, QueryEnd, QueryOptions, QueryReply, QueryRun, QueryStep,
 };
-use struct_ql::rollups::Routing;
+use struct_ql::rollups::{RollupSpec, Routing};
 use struct_ql::scope::ReadScope;
 use struct_ql::validate::{catalog_lookups, validate_condition, Catalog, Document};
 use struct_ql::{
@@ -229,16 +229,51 @@ fn sanitized(message: &str) -> String {
 /// read indices count too), whether its last failed read was refused for capacity, and what a log
 /// line says of that failure ([`super::QueryReadError::logged`]): never ClickHouse's words, which the
 /// answer carries.
-struct Ran {
-    end: QueryEnd,
-    planned: Vec<PlannedRead>,
+pub(crate) struct Ran {
+    pub(crate) end: QueryEnd,
+    pub(crate) planned: Vec<PlannedRead>,
     asked: Vec<Option<ReadRequest>>,
     busy: bool,
     logged: Option<String>,
 }
 
-/// The document's run, read by read, under the 60-second budget, with the members of the named sets
+/// `run_query_document(doc, eval_time=now, catalog=catalog, budget_seconds=budget_seconds)`, for a
+/// caller that reads a document's result its own way: the document run read by read under its own
+/// budget, over the rollups in `catalog` (none: raw rows only), with the members of the named sets
 /// it reads and the installation's Observation encodings when the telemetry has a source of them.
+/// Refused as the query route refuses what the engine can't run.
+pub(crate) async fn run_document(
+    telemetry: &Telemetry,
+    installation: &str,
+    doc: QueryDoc,
+    now: DateTime<Utc>,
+    catalog: Vec<RollupSpec>,
+    budget_seconds: f64,
+) -> Result<Ran, ApiError> {
+    let named_sets = named_sets::of_queries(telemetry.named_sets(), &doc.queries, now, &*parser())
+        .map_err(|reason| not_built(format_args!("{reason}.")))?;
+    let now = Timestamp::from_unix_micros(now.timestamp_micros()).ok_or_else(ApiError::internal)?;
+    let routing = Routing { catalog, now };
+    let scope = telemetry.scope().clone();
+    let ran = run(
+        telemetry,
+        installation,
+        scope,
+        doc,
+        now,
+        routing,
+        named_sets,
+        budget_seconds,
+    )
+    .await?;
+    super::rollup_log::plans(&ran.planned);
+    Ok(ran)
+}
+
+/// The document's run, read by read, under its budget (the query route's is 60 seconds), with the
+/// members of the named sets it reads and the installation's Observation encodings when the
+/// telemetry has a source of them.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     telemetry: &Telemetry,
     installation: &str,
@@ -247,6 +282,7 @@ async fn run(
     now: Timestamp,
     routing: Routing,
     named_sets: HashMap<String, Vec<String>>,
+    budget_seconds: f64,
 ) -> Result<Ran, ApiError> {
     let encodings = telemetry.encodings();
     let options = QueryOptions {
@@ -256,16 +292,16 @@ async fn run(
         ..QueryOptions::default()
     };
     let mut query = QueryRun::new(doc, now, scope, installation, options, parser());
-    let deadline = Instant::now() + Duration::from_secs_f64(CONDITION_TIME_BUDGET_SECONDS);
+    let deadline = Instant::now() + Duration::from_secs_f64(budget_seconds);
     let budget_error = || ReadError {
-        message: time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
+        message: time_budget_error(budget_seconds),
         type_name: "ConditionTimeBudgetError".into(),
     };
     // An encodings read past the budget raises the budget's own error (`_encodings_read`): the
     // document's error, with no plan.
     let past_budget = |asked: Vec<Option<ReadRequest>>| Ran {
         end: QueryEnd::Raised(struct_ql::ConditionError::new(
-            time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
+            time_budget_error(budget_seconds),
             "",
         )),
         planned: Vec::new(),
@@ -299,7 +335,7 @@ async fn run(
                 let outcome = match deadline_settings(
                     &request.settings,
                     left.as_secs_f64(),
-                    CONDITION_TIME_BUDGET_SECONDS,
+                    budget_seconds,
                 ) {
                     Err(_) => ReadOutcome::Failed(budget_error()),
                     Ok(settings) => {
@@ -340,7 +376,7 @@ async fn run(
                     telemetry.reader.as_ref(),
                     statements,
                     deadline,
-                    CONDITION_TIME_BUDGET_SECONDS,
+                    budget_seconds,
                 )
                 .await;
                 query.resume_measured(
@@ -395,12 +431,9 @@ async fn run(
             QueryStep::Done(outcome) => {
                 // The final check: the work after the last read counts toward the budget too.
                 let end = match outcome.end {
-                    QueryEnd::Result { .. } if Instant::now() >= deadline => {
-                        QueryEnd::Raised(struct_ql::ConditionError::new(
-                            time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
-                            "",
-                        ))
-                    }
+                    QueryEnd::Result { .. } if Instant::now() >= deadline => QueryEnd::Raised(
+                        struct_ql::ConditionError::new(time_budget_error(budget_seconds), ""),
+                    ),
                     end => end,
                 };
                 return Ok(Ran {
@@ -569,6 +602,7 @@ async fn answer(
         now_ts,
         routing,
         named_sets,
+        CONDITION_TIME_BUDGET_SECONDS,
     )
     .await?;
     super::rollup_log::plans(&ran.planned);
