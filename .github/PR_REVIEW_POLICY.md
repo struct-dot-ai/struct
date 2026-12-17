@@ -33,11 +33,17 @@ The author cannot mark a change as standard. All of these conditions must hold.
 The [workflow](workflows/struct-review.yml) checks the requester's identity and
 permissions, collects the base and head, and rechecks them before posting.
 [Eligibility](reviewer/verdict.py) and [delivery](reviewer/run.py) are separate from
-the model. Approval mode requires [effective main protections](reviewer/rollout.py)
-for a review, code owners, stale approval dismissal, resolved conversations and the
-required GitHub Actions CI Status. The bot may approve before CI finishes. GitHub enforces
-CI, thread resolution and human owner approval separately at merge. A later adverse review supersedes an earlier approval of the same
-commit by requesting changes. GitHub enforces those rules at merge. Missing
+the model. For a complete eligible review, delivery checks current WARNING and
+ERROR findings, including those outside the diff, and outstanding decision
+confirmations. The reviewer evaluates evidence and reports substantive gaps as
+findings. Wording in the verification table and CI job names do not select the
+review event. A complete re-review reassesses the current code.
+
+[Audit main protections](reviewer/rollout.py) separately. GitHub enforces configured
+CI, conversation and owner requirements at merge. Check that the approved commit
+is still current, especially when stale review dismissal is disabled. A later
+adverse review supersedes an earlier approval of the same commit by requesting
+changes. Missing
 permissions, incomplete review or an outage cannot grant approval.
 
 Search for `label:ai-approved` to find previously approved PRs. A successful PR Review
