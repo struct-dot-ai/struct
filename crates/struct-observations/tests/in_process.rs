@@ -2444,6 +2444,32 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
         .await
         .unwrap();
     assert_eq!(inserts.trim(), "5");
+
+    // A 16 MiB writer admits 4 MiB groups. A larger batch must go
+    // through as one direct RowBinary insert without waiting for workspace.
+    let limited = ClickHouse::with_bounds(settings.clone(), 2, 16 << 20)
+        .unwrap()
+        .combining(Combine::OPEN_SOURCE.within(16 << 20));
+    let mut wide = mixed_events(10, 2, 4 << 20);
+    assert!(wide.rows.len() > 4 << 20);
+    let bytes = wide.rows.capacity() + wide.header.capacity();
+    wide.held = Some(limited.reserve(bytes).await.unwrap());
+    let combiner = limited.combiner().unwrap();
+    let result = within(combiner.write(&EVENT_COLUMNS, wide)).await;
+    assert!(matches!(result, Written::Stored));
+    drop(within(limited.reserve(16 << 20)).await.unwrap());
+    let saved = combiner.stored_positions(&limited, [10; 16]).await.unwrap();
+    assert_eq!(saved, [0, 1].into_iter().collect());
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let direct = writer
+        .select(&format!(
+            "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
+             AND position(query, 'FORMAT RowBinaryWithNamesAndTypes') > 0 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(direct.trim(), "1");
     writer
         .select(&format!("DROP DATABASE {db} SYNC"))
         .await
@@ -2468,8 +2494,13 @@ async fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
     let bytes = input.rows.capacity() + input.header.capacity();
     input.held = Some(writer.reserve(bytes).await.unwrap());
     let worker = writer.clone();
-    let producer =
-        tokio::spawn(async move { worker.combiner().unwrap().write(&EVENT_COLUMNS, input).await });
+    let producer = tokio::spawn(async move {
+        worker
+            .combiner()
+            .unwrap()
+            .write(&EVENT_COLUMNS, input)
+            .await
+    });
     until(|| stand.holding() == 1).await;
     producer.abort();
     assert!(matches!(producer.await, Err(error) if error.is_cancelled()));
