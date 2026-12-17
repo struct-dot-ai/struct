@@ -82,16 +82,14 @@ def unchanged_scope(api, pr, current):
     # Match CI's cross-directory dependencies, including offline CLI topics
     # and the Rust API. Load only the helper from the pinned trusted checkout.
     scope = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/ci_scope.py"))["scope"]
+
     def consumers(names):
         jobs = set(scope(names))
-        # The standalone image embeds both the web build and Rust binaries
-        # even when CI exercises these parts with separate jobs.
-        if any(name.startswith(("web/", "image/", "crates/")) for name in names):
+        # Self-hosting guides describe the image, its embedded web app and
+        # Rust services. For example, the recovery SQL depends on the lock
+        # table in struct-telemetry and is checked by the image smoke test.
+        if any(name.startswith(("web/", "image/", "crates/", "docs/self-hosting/")) for name in names):
             jobs.add("standalone-image")
-        # The image smoke test checks the exact recovery commands in this guide.
-        if ("docs/self-hosting/backups-and-upgrades.md" in names
-                or any(name.startswith("image/") for name in names)):
-            jobs.add("migration-guide")
         return jobs
 
     return consumers(changed).isdisjoint(consumers(reviewed))

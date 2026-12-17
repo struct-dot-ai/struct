@@ -17,6 +17,7 @@ from test_verdict import file, sample_result
 
 GUIDE = "docs/self-hosting/backups-and-upgrades.md"
 SMOKE = "image/tests/smoke.sh"
+LOCK = "crates/struct-telemetry/src/lock.rs"
 
 
 class Workflow(unittest.TestCase):
@@ -32,7 +33,16 @@ class Workflow(unittest.TestCase):
         for ref in ("begin.outputs.target", "begin.outputs.reaction", "progress.outputs.check",
                     "feedback.outputs.skip_code", "feedback.outputs.review_state"):
             self.assertIn("needs." + ref, finish)
+        # PR reactions and labels failed with an issues-only write token.
+        for job in (begin, finish):
+            self.assertIn("      pull-requests: write", job)
+            self.assertIn("      issues: write", job)
+        self.assertNotIn("pull-requests: write", progress)
+        self.assertNotIn("issues: write", progress)
         for job in (begin, progress, finish):
+            self.assertNotIn("contents: write", job)
+            self.assertIn("persist-credentials: false", job)
+            self.assertIn("ref: ${{ github.sha }}", job)
             self.assertNotIn("secrets.", job)
             self.assertNotIn("environment: struct-review", job)
         # The analysis job inherits read-only workflow permissions. Only
@@ -70,8 +80,8 @@ class Workflow(unittest.TestCase):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
-            # Exercise both directions of the image test's dependency on the guide.
-            for reviewed, changed in ((GUIDE, SMOKE), (SMOKE, GUIDE)):
+            # The guide depends on both the smoke test and the lock implementation.
+            for reviewed, changed in ((GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE)):
                 git("switch", "--detach", "-q", event_sha)
                 path = root / reviewed
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -184,4 +194,4 @@ class Workflow(unittest.TestCase):
                 reason = "cancelled" if case == "cancel" else "head" if case in ("push", "lost-check") else "base"
                 for expected in (status.REASONS[reason], "#issuecomment-80", "actions/runs/100"):
                     self.assertIn(expected, calls[-1][2]["body"])
-            print(f"Review rehearsal {case} {reviewed} delivered={delivered} check=100 eyes=cleared")
+            print(f"Review rehearsal {case} {reviewed} vs {changed} delivered={delivered} check=100 eyes=cleared")

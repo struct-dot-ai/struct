@@ -29,7 +29,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      # Reactions and labels on PRs can require PR write even with issues write.
+      pull-requests: write
       issues: write
     outputs:
       target: ${{ steps.start.outputs.target }}
@@ -187,7 +188,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      # Reactions and labels on PRs can require PR write even with issues write.
+      pull-requests: write
       issues: write
       checks: write
     steps:

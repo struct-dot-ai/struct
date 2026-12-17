@@ -5,9 +5,11 @@ the Azure OpenAI Responses API. The reviewer reads the three-dot diff and follow
 A separate policy validates the output and decides whether the GitHub App may
 approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 
-The progress jobs use the workflow token on separate runners, with permission to
-update checks, reactions, labels and failure comments. They check out only trusted
-workflow code and have no environment credentials. The analysis job retains read-only
+The first and final jobs use the workflow token with issue and pull request
+write permissions for reactions, labels and status comments. The check job
+uses checks write and contents read. The final job can also close the check.
+All three run only trusted workflow code on separate runners without environment
+credentials. The analysis job retains read-only
 workflow permissions. The first runner checks the requester, selects the head
 and tries to add 👀 to the command. If GitHub denies the reaction, it tries
 to post a short acknowledgment linking the run. GitHub can queue this first
