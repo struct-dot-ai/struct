@@ -407,6 +407,8 @@ impl<'b> Processed<'b> {
             header,
             rows,
             held: None,
+            partition: self.origin.partition,
+            batch_bytes: self.bytes.len(),
         })
     }
 

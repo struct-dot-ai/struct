@@ -25,6 +25,7 @@ use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::process::{self, Origin, Processed};
 use struct_observations::run::{self, TypedWriter};
 use struct_observations::shared::{BoxFuture, Elsewhere, SharedSeeds};
+use struct_observations::source::BatchSource;
 use struct_observations::store::MemoryEncodings;
 use struct_observations::typed::Prefix;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1032,6 +1033,98 @@ async fn combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_on
     within(consumer).await.unwrap();
 }
 
+/// A channel whose partitions were, once, just handed to this consumer by another.
+struct HandedOver {
+    channel: ChannelSource,
+    moved: std::sync::atomic::AtomicBool,
+}
+
+impl BatchSource for HandedOver {
+    type Context = ();
+    type Batch<'a> = <ChannelSource as BatchSource>::Batch<'a>;
+
+    async fn next(&self) -> Result<Option<Self::Batch<'_>>, String> {
+        self.channel.next().await
+    }
+
+    fn acknowledge(&self, batch: &Self::Batch<'_>) {
+        self.channel.acknowledge(batch);
+    }
+
+    fn handed_over(&self) -> bool {
+        self.moved.swap(false, Ordering::SeqCst)
+    }
+
+    fn stopping(&self) {
+        self.channel.stopping();
+    }
+
+    fn stop(&self) {
+        self.channel.stop();
+    }
+}
+
+/// After its source reports a handover, the consumer's writer checks a seed it does not remember
+/// against the table before combining it: another writer stored it, so it is not inserted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_handover_a_batch_another_writer_stored_is_not_inserted_again() {
+    let (stand, endpoint) = stand().await;
+    let (sender, channel) = channel(1 << 20);
+    let source = HandedOver {
+        channel,
+        moved: false.into(),
+    };
+    let source = Arc::new(source);
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let task = {
+        let consuming = source.clone();
+        let collector = CollectorSink::new(&endpoint).unwrap();
+        let dead_letters = ClickHouseDeadLetters::new(settings(&endpoint)).unwrap();
+        let store = MemoryEncodings::new();
+        store.insert(ONE_INT).unwrap();
+        tokio::spawn(async move {
+            run::run_window(
+                &*consuming,
+                &Installation::new(store),
+                &collector,
+                &dead_letters,
+                &mut InstallationCounts::default(),
+                &typed,
+                run::Window::default(),
+                std::future::pending(),
+            )
+            .await;
+        })
+    };
+    let send = |seed: u8| {
+        let sender = sender.clone();
+        async move {
+            let written = sender
+                .send(seeded(seed, &[300 + i64::from(seed)]), 1_800_000_000_000)
+                .await
+                .unwrap();
+            assert_eq!(within(written).await, Ok(()));
+        }
+    };
+    send(1).await;
+    assert!(stand.queries(b"SELECT DISTINCT hex(BatchSeed)").is_empty());
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+
+    // Another writer stored seed 2; its partition is now this consumer's.
+    *stand.older_seeds.lock().unwrap() = vec![hex::encode_upper([2u8; 16])];
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    source.moved.store(true, Ordering::SeqCst);
+    send(2).await;
+    assert_eq!(stand.queries(b"SELECT DISTINCT hex(BatchSeed)").len(), 1);
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        1,
+        "found stored: not inserted again"
+    );
+    drop(sender);
+    within(task).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversized_singleton_does_not_wait_or_allocate_a_native_block() {
     let (stand, endpoint) = stand().await;
@@ -1054,6 +1147,65 @@ async fn an_oversized_singleton_does_not_wait_or_allocate_a_native_block() {
         .contains("FORMAT RowBinaryWithNamesAndTypes"));
     drop(sender);
     within(consumer).await.unwrap();
+}
+
+/// A group waiting ten minutes closes as soon as one partition's batches in it reach its share, by
+/// count or by bytes, and carries every partition's batches it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_closes_once_one_partitions_share_is_full() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let (stand, endpoint) = stand().await;
+    let writer = ClickHouse::with_inserts(settings(&endpoint), 64)
+        .unwrap()
+        .combining(Combine {
+            wait: Duration::from_secs(600),
+            partition_batches: 3,
+            partition_bytes: 1_000,
+            ..Combine::OPEN_SOURCE
+        });
+    let send = |seed: u8, partition: u64, batch_bytes: usize| {
+        let writer = writer.clone();
+        async move {
+            let batch = seeded(seed, &[400 + i64::from(seed)]);
+            let events = checked_with(&batch, &[ONE_INT]);
+            let held = writer.reserve(events.event_insert_bytes(0)).await.unwrap();
+            let mut rows = events.event_rows().unwrap();
+            rows.held = Some(held);
+            rows.partition = partition;
+            rows.batch_bytes = batch_bytes;
+            writer.combiner().unwrap().write(&EVENT_COLUMNS, rows).await
+        }
+    };
+    // Three partitions with two batches each, then a third batch of partition 7: by count.
+    let mut sent = Vec::new();
+    for (seed, partition) in [(1, 7), (2, 8), (3, 9), (4, 8), (5, 9), (6, 7)] {
+        sent.push(tokio::spawn(send(seed, partition, 10)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        stand.inserts_into("observation_events").is_empty(),
+        "no partition's share is full yet"
+    );
+    sent.push(tokio::spawn(send(7, 7, 10)));
+    for written in sent {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        1,
+        "one group of 7"
+    );
+
+    // By bytes: two batches of one partition reach 1,000 bytes.
+    let first = tokio::spawn(send(8, 3, 600));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    assert!(matches!(within(send(9, 3, 400)).await, Written::Stored));
+    assert!(matches!(within(first).await.unwrap(), Written::Stored));
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2399,6 +2551,85 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .unwrap();
 }
 
+/// Two copies of the server combine into one table, each remembering only the seeds it stored or
+/// read at its start. When a Kafka partition moves from one copy to the other (a restart, a scale
+/// change), batches the first copy stored after the second started arrive at a writer that never
+/// saw them. Told of the handover, the second writer checks such a batch's seed against the table,
+/// so a resend is stored once.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_batch_resent_to_another_writer_after_a_handover_is_stored_once() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let settings = store_settings("handover");
+    let connect = || {
+        ClickHouse::with_inserts(settings.clone(), 8)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(100)))
+    };
+    let db = &settings.database;
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    admin
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_events");
+    admin
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
+        ))
+        .await
+        .unwrap();
+    async fn send(writer: &ClickHouse, seed: u8) -> Written {
+        let batch = seeded(seed, &[201, 202]);
+        let events = checked_with(&batch, &[ONE_INT]);
+        let held = writer.reserve(events.event_insert_bytes(0)).await.unwrap();
+        let mut rows = events.event_rows().unwrap();
+        rows.held = Some(held);
+        within(writer.combiner().unwrap().write(&EVENT_COLUMNS, rows)).await
+    }
+    // Both copies are running: each has read the (empty) table at its start.
+    let first = connect();
+    let second = connect();
+    assert!(matches!(send(&first, 30).await, Written::Stored));
+    assert!(matches!(send(&second, 31).await, Written::Stored));
+    // The first copy stores a batch from a partition it owns, in a group with another, so the
+    // resend's insert body differs and ClickHouse's own body-hash check cannot drop it...
+    let (a, b) = tokio::join!(send(&first, 32), send(&first, 33));
+    assert!(matches!(a, Written::Stored) && matches!(b, Written::Stored));
+    // ...the partition moves to the second copy, and the batch is resent to it.
+    second.combiner().unwrap().handed_over();
+    if let Written::Separately(recovery) = send(&second, 32).await {
+        let saved = second
+            .combiner()
+            .unwrap()
+            .stored_positions(&second, recovery.seed())
+            .await
+            .unwrap();
+        assert_eq!(saved, [0, 1].into_iter().collect(), "already stored whole");
+        recovery.stored(false);
+    }
+    let rows = admin
+        .select(&format!(
+            "SELECT count() FROM {table} WHERE BatchSeed = unhex('{}') FORMAT TSV",
+            hex::encode([32_u8; 16])
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rows.trim(), "2", "the batch's two rows, once");
+    admin.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}
+
 /// Use ClickHouse's own RowBinary decoder as the reference for every column.
 /// Service cardinalities straddle both dictionary index width changes. The
 /// default empty entry also takes a slot in the Native dictionary.
@@ -2449,6 +2680,8 @@ fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::com
         header: names_and_types(&[], &EVENT_COLUMNS),
         rows,
         held: None,
+        partition: 0,
+        batch_bytes: 0,
     }
 }
 

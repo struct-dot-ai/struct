@@ -36,6 +36,7 @@ use struct_observations::dead_letter_table::ClickHouseDeadLetters;
 use struct_observations::definitions::{Lookup, LookupFailed};
 use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::run::{self, TypedWriter};
+use struct_observations::settings;
 use struct_store::Schema;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -67,12 +68,16 @@ fn failed(what: &str, error: String) -> StartError {
     StartError::Other(format!("the Observation consumer's {what}: {error}"))
 }
 
-/// How the consumer on Kafka combines: as without Kafka, but a group waits at most 50 ms. The
-/// consumer holds a window of batches per partition in flight ([`run::Window`]), and each is
-/// answered only after its group's insert, so a longer wait would cap a partition's batches per
-/// second at its window over the wait.
+/// How the consumer on Kafka combines: as without Kafka, but a group waits up to 3 s, and closes
+/// sooner once one partition's batches in it reach half the window the consumer holds in flight
+/// per partition ([`run::Window`]). Each batch is answered only after its group's insert, so a
+/// group holding a whole window would stop its partition until the insert ends; with half, the
+/// next group fills while this one is inserted. A busy partition therefore closes its groups early,
+/// and a quiet one waits for more batches, making fewer parts.
 const KAFKA_COMBINE: Combine = Combine {
-    wait: Duration::from_millis(50),
+    wait: Duration::from_secs(3),
+    partition_batches: settings::BATCHES_IN_FLIGHT / 2,
+    partition_bytes: settings::BATCH_BYTES_IN_FLIGHT / 2,
     ..Combine::OPEN_SOURCE
 };
 
@@ -81,7 +86,8 @@ const KAFKA_COMBINE: Combine = Combine {
 /// `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts and `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`
 /// bytes of their bodies. Either way its event rows go through one combined writer, once per batch
 /// seed this process remembers ([`Combine`]): on Kafka, a batch sent again is keyed to the
-/// partition, and so the consumer, that read it first.
+/// partition that read it first, and after partitions move to this consumer its writer checks the
+/// seeds it does not remember against the table for a while ([`struct_observations::combine::Combiner::handed_over`]).
 fn writers(
     config: &Config,
     bounded: bool,

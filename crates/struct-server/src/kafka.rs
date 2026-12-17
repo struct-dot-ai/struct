@@ -31,7 +31,9 @@ use std::time::Duration;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::consumer::{
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
+};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
@@ -140,6 +142,8 @@ pub fn client_config(kafka: &Kafka) -> ClientConfig {
 #[derive(Clone, Default)]
 pub struct Reports {
     last: Arc<Mutex<Option<String>>>,
+    /// A consumer's: partitions were assigned to it since [`KafkaSource::handed_over`] last asked.
+    assigned: Arc<AtomicBool>,
 }
 
 impl Reports {
@@ -152,7 +156,13 @@ impl Reports {
     }
 }
 
-impl ConsumerContext for Reports {}
+impl ConsumerContext for Reports {
+    fn post_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        if let Rebalance::Assign(_) = rebalance {
+            self.assigned.store(true, Ordering::Release);
+        }
+    }
+}
 
 impl ClientContext for Reports {
     fn error(&self, error: KafkaError, reason: &str) {
@@ -586,14 +596,16 @@ impl OtlpSink<()> for KafkaQueue {
 pub struct KafkaSource {
     /// Taken only to be closed, on a thread of its own.
     consumer: Option<StreamConsumer<Reports>>,
+    reports: Reports,
     topic: String,
 }
 
 impl KafkaSource {
     /// Join the group and subscribe to the batch topic.
     pub fn subscribe(kafka: &Kafka) -> Result<KafkaSource, String> {
+        let reports = Reports::default();
         let consumer: StreamConsumer<Reports> = source_config(kafka)
-            .create_with_context(Reports::default())
+            .create_with_context(reports.clone())
             .map_err(|error| unusable(kafka, error))?;
         let topic = format!("{}{}", kafka.topic_prefix, native_batches::TOPIC);
         consumer
@@ -601,6 +613,7 @@ impl KafkaSource {
             .map_err(|error| format!("subscribing to {topic}: {error}"))?;
         Ok(KafkaSource {
             consumer: Some(consumer),
+            reports,
             topic,
         })
     }
@@ -747,6 +760,11 @@ impl BatchSource for KafkaSource {
                 "an Observation batch was written but its offset was not committed: it may be read again"
             );
         }
+    }
+
+    /// A rebalance assigns partitions within a read, before their first record is handed out.
+    fn handed_over(&self) -> bool {
+        self.reports.assigned.swap(false, Ordering::AcqRel)
     }
 
     fn stop(&self) {

@@ -1080,7 +1080,14 @@ pub async fn run_window<'s, S, D, O, L, N>(
             }
             received = source.next(), if ending.is_none() && waiting.is_none() && !read_paused => {
                 match received {
-                    Ok(Some(batch)) => waiting = Some(batch),
+                    Ok(Some(batch)) => {
+                        if source.handed_over() {
+                            if let Some(combiner) = typed.clickhouse.combiner() {
+                                combiner.handed_over();
+                            }
+                        }
+                        waiting = Some(batch);
+                    }
                     Ok(None) => ending = Some("Observation consumer stopping: its source has ended"),
                     Err(error) => {
                         tracing::warn!(%error, "Observation consumer read failed");

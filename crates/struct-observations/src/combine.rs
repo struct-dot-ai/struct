@@ -64,6 +64,13 @@ pub struct Combine {
     pub retain: Duration,
     /// How many of the most recently stored seeds are remembered whatever their age.
     pub keep: usize,
+    /// A group also closes once the batches of one source partition in it reach this many, or
+    /// their bytes as the source handed them out reach `partition_bytes`. Unbounded without a
+    /// queue. On a queue that holds a window of batches per partition in flight, half of it: the
+    /// group being filled never holds more than half a partition's window, so `wait` can be long
+    /// at low rates without capping a busy partition's batches per second.
+    pub partition_batches: usize,
+    pub partition_bytes: usize,
 }
 
 impl Combine {
@@ -78,6 +85,8 @@ impl Combine {
         native: true,
         retain: Duration::from_secs(300),
         keep: 10_000,
+        partition_batches: usize::MAX,
+        partition_bytes: usize::MAX,
     };
 
     /// Limit grouping to one quarter of the writer's byte budget. A larger individual batch
@@ -105,6 +114,10 @@ pub struct Rows {
     /// The bytes these rows hold in the writer's bound ([`ClickHouse::reserve`]), taken before
     /// they were built and kept until their group's insert ends.
     pub held: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The batch's partition in its source, and its bytes as the source handed it out
+    /// ([`Combine::partition_batches`]).
+    pub partition: u64,
+    pub batch_bytes: usize,
 }
 
 /// What [`Combiner::write`] did with a batch.
@@ -301,6 +314,9 @@ struct Seen {
     overflow: Option<Instant>,
     rebuilding: bool,
     evicted: bool,
+    /// Until when batches another writer stored may arrive here unremembered: a queue moved some
+    /// of its partitions to this writer ([`Combiner::handed_over`]).
+    handed_over: Option<Instant>,
 }
 
 impl Seen {
@@ -313,6 +329,7 @@ impl Seen {
             overflow: None,
             rebuilding: false,
             evicted: false,
+            handed_over: None,
         }
     }
 
@@ -426,6 +443,8 @@ impl Combiner {
             header: Vec::new(),
             rows: Vec::new(),
             held: Some(held),
+            partition: 0,
+            batch_bytes: 0,
         };
         self.claim(&[], rows, false).await
     }
@@ -519,6 +538,15 @@ impl Combiner {
             }
             assert!(rows.is_some(), "the combined writer stopped");
         }
+    }
+
+    /// A queue moved partitions to this writer: batches another writer stored, which this one never
+    /// saw, can now arrive here. For the retention interval, each group's seeds this writer does
+    /// not remember are checked against the table before they are combined, as once its memory
+    /// overflows.
+    pub fn handed_over(&self) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.handed_over = Some(Instant::now() + seen.retain);
     }
 
     /// Recover every stored position, including seeds older than the recent window.
@@ -693,8 +721,12 @@ async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
 }
 
 async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: &mut Vec<Job>) {
-    if !seen.lock().unwrap_or_else(PoisonError::into_inner).evicted {
-        return;
+    {
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let handed_over = seen.handed_over.is_some_and(|until| Instant::now() < until);
+        if !seen.evicted && !handed_over {
+            return;
+        }
     }
     let batch = jobs.as_slice();
     let found = crate::run::until_ok_since(Instant::now(), "check evicted seeds", || {
@@ -730,6 +762,10 @@ async fn serve(
     load(&clickhouse, &seen, combine).await;
     let _ = loaded.send(true);
     let mut carry: Option<Job> = None;
+    // How long the last shared check took: it runs before each insert, in this loop, so it comes
+    // out of the next group's wait.
+    let mut checking = Duration::ZERO;
+    let mut partitions: HashMap<u64, (usize, usize)> = HashMap::new();
     loop {
         let first = match carry.take() {
             Some(job) => job,
@@ -738,12 +774,14 @@ async fn serve(
                 None => return,
             },
         };
-        let deadline = tokio::time::Instant::now() + combine.wait;
+        let deadline = tokio::time::Instant::now() + combine.wait.saturating_sub(checking);
         let mut bytes = first.rows.header.len() + first.rows.rows.len();
         let mut count = first.rows.count;
         let mut days = first.rows.days.clone();
+        partitions.clear();
+        let mut full = fills_partition(&mut partitions, &first.rows, &combine);
         let mut group = vec![first];
-        while bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
+        while !full && bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
             match tokio::time::timeout_at(deadline, jobs.recv()).await {
                 Ok(Some(job))
                     if job.rows.header == group[0].rows.header
@@ -753,6 +791,7 @@ async fn serve(
                 {
                     bytes += job.rows.rows.len();
                     count += job.rows.count;
+                    full = fills_partition(&mut partitions, &job.rows, &combine);
                     group.push(job);
                 }
                 Ok(Some(job)) => {
@@ -763,7 +802,9 @@ async fn serve(
             }
         }
         if let Some((shared, requeue)) = &shared {
+            let asked = Instant::now();
             ask_shared(shared, requeue, &seen, &mut group).await;
+            checking = asked.elapsed();
             if group.is_empty() {
                 continue;
             }
@@ -790,6 +831,18 @@ async fn serve(
         let group = assemble(&clickhouse, native, scratch, group).await;
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
+}
+
+/// Count `rows` in its partition's share of the group: whether that share is now full.
+fn fills_partition(
+    partitions: &mut HashMap<u64, (usize, usize)>,
+    rows: &Rows,
+    combine: &Combine,
+) -> bool {
+    let (batches, bytes) = partitions.entry(rows.partition).or_default();
+    *batches += 1;
+    *bytes += rows.batch_bytes;
+    *batches >= combine.partition_batches || *bytes >= combine.partition_bytes
 }
 
 /// Reuse the original allocation for one batch. The encoder drained the header,

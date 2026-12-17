@@ -63,6 +63,14 @@ pub trait BatchSource {
     /// one after it.
     fn resume(&self, _partition: u64) {}
 
+    /// Whether partitions were handed to this consumer since the last call: batches another
+    /// consumer took, and may have stored, can arrive now. The consumer asks after each batch it
+    /// takes, before writing it. A source without partitions shared between consumers answers
+    /// `false`.
+    fn handed_over(&self) -> bool {
+        false
+    }
+
     /// The consumer was told to stop: it takes no new batch and finishes the batches in flight.
     /// A source that admits batches stops admitting them now, before those batches give back
     /// their room.
