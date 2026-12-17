@@ -625,6 +625,76 @@ async fn the_last_batch_is_written_and_acknowledged_before_the_loop_ends() {
     assert_eq!(failed_writes, 2);
 }
 
+/// Log lines written while a test runs, as text.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_waiting_on_one_held_dead_letter_alerts_once_writing_has_waited_five_minutes() {
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let stalled = || {
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        text.lines()
+            .filter(|line| {
+                line.contains("ERROR") && line.contains("stalled: writes not acknowledged")
+            })
+            .count()
+    };
+    let log: Log = Arc::default();
+    let (release, held) = oneshot::channel();
+    // One dead letter is held; the queue never fills, so only the wait for it can alert.
+    let otlp = FakeOtlp(Script::new(Vec::new(), 0, &log));
+    let dead_letters = FakeDeadLetters(Script::new(vec![Plan::Hold(held)], 0, &log));
+    let source = FiniteSource {
+        queued: Mutex::new(VecDeque::from([FakeBatch {
+            payload: batch(),
+            partition: 0,
+            offset: 0,
+            skipped: false,
+        }])),
+        log: log.clone(),
+    };
+    let mut counts = LoggedCounts(log.clone());
+    let typed = typed();
+    let looping = run::run(
+        &source,
+        &NothingPublished,
+        &otlp,
+        &dead_letters,
+        &mut counts,
+        &typed,
+        std::future::pending(),
+    );
+    let checks = async {
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert_eq!(stalled(), 0, "alerted before five minutes");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(stalled(), 1, "no alert after five minutes");
+        assert!(acknowledged(&log).is_empty());
+        release.send(true).unwrap();
+    };
+    futures::future::join(looping, checks).await;
+    assert_eq!(acknowledged(&log), [0]);
+}
+
 fn acknowledged(log: &Log) -> Vec<u64> {
     log.lock()
         .unwrap()

@@ -380,28 +380,32 @@ struct Pending {
     failed: Vec<Item>,
     /// When the batch's writing began, for the stall alert.
     started: Instant,
-    next_alert: Instant,
+    /// The same moment and the next alert, on the runtime's clock.
+    began: tokio::time::Instant,
+    next_alert: tokio::time::Instant,
 }
 
 impl Pending {
     /// Deliveries of a batch whose writing began at `started`: the stall alert counts from then,
     /// across the typed inserts before them too.
     fn since(started: Instant) -> Self {
+        let began = tokio::time::Instant::from_std(started);
         Self {
             deliveries: FuturesUnordered::new(),
             failed: Vec::new(),
             started,
-            next_alert: started + settings::ALERT_AFTER,
+            began,
+            next_alert: began + settings::ALERT_AFTER,
         }
     }
 
     /// Log the stall at ERROR, at most every [`settings::BACKOFF_CAP`], once the batch's writing
     /// has waited past [`settings::ALERT_AFTER`].
     fn waiting(&mut self, what: &str) {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         if now >= self.next_alert {
             tracing::error!(
-                waited_s = self.started.elapsed().as_secs(),
+                waited_s = now.duration_since(self.began).as_secs(),
                 "Observation consumer stalled: {what}"
             );
             self.next_alert = now + settings::BACKOFF_CAP;
@@ -422,14 +426,20 @@ impl Pending {
         }
     }
 
-    /// Wait for every delivery; the items that were not acknowledged.
+    /// Wait for every delivery; the items that were not acknowledged. A wait past
+    /// [`settings::ALERT_AFTER`] is logged at ERROR, however few deliveries remain.
     async fn finish(mut self) -> Vec<Item> {
-        while let Some((item, delivered)) = self.deliveries.next().await {
-            if !delivered {
-                self.failed.push(item);
+        loop {
+            match tokio::time::timeout_at(self.next_alert, self.deliveries.next()).await {
+                Ok(Some((item, delivered))) => {
+                    if !delivered {
+                        self.failed.push(item);
+                    }
+                }
+                Ok(None) => return self.failed,
+                Err(_) => self.waiting("writes not acknowledged"),
             }
         }
-        self.failed
     }
 }
 
@@ -939,7 +949,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     // A stop starts nothing more; the source's end still writes every batch it handed out.
     let mut stopping = false;
     let mut read_paused_until: Option<tokio::time::Instant> = None;
-    let mut last_totals = Instant::now();
+    let mut last_totals = tokio::time::Instant::now();
     let mut stop = std::pin::pin!(stop);
     loop {
         // A stop that arrived meanwhile (during an acknowledgement, say: a Kafka commit runs then)
@@ -1012,7 +1022,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 return;
             }
         }
-        let next_totals = tokio::time::Instant::from_std(last_totals + settings::TOTALS_INTERVAL);
+        let next_totals = last_totals + settings::TOTALS_INTERVAL;
         let read_paused = read_paused_until.is_some();
         tokio::select! {
             biased;
@@ -1043,7 +1053,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
             // An idle source still logs the last batches' totals on time.
             () = tokio::time::sleep_until(next_totals) => {
                 counts.with(|counts| counts.log_and_clear());
-                last_totals = Instant::now();
+                last_totals = tokio::time::Instant::now();
             }
             () = tokio::time::sleep_until(read_paused_until.unwrap_or_else(tokio::time::Instant::now)), if read_paused => {
                 read_paused_until = None;

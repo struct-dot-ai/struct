@@ -4,12 +4,15 @@
 //! A dead letter is acknowledged when its insert is: the writer's deduplicated asynchronous
 //! insert, waited for. Letters handed over while others wait share one insert: each insert waits
 //! out its flush window, so one insert per letter would write only a few letters a second. If the
-//! table cannot be written, the insert is sent again, the same bytes, until it is acknowledged, as
-//! the consumer retries any write: a dead letter is never dropped once admitted. Dead letters are
-//! written at least once, as on the cloud's topic: an insert retried within one process is the
-//! same bytes, which ClickHouse drops, but a batch sent again after the consumer died carries its new arrival
-//! time and place in the channel, so its dead letters are stored again. Telling them apart needs
-//! an identity for the batch that survives a resend, which the sender would supply.
+//! table cannot be written, the insert is sent again, the same bytes, until it is acknowledged,
+//! with the consumer's backoff: the wait doubles from one second to thirty, each sleep a random
+//! half to all of it, and each failure is logged at WARN, or at ERROR once its oldest letter has
+//! waited [`settings::ALERT_AFTER`]. A dead letter is never dropped once admitted, and a retry
+//! takes none of the next minute's allowance: it writes rows already counted, and ClickHouse drops
+//! the same bytes sent again. Dead letters are written at least once, as on the cloud's topic: a
+//! batch sent again after the consumer died carries its new arrival time and place in the channel,
+//! so its dead letters are stored again. Telling them apart needs an identity for the batch that
+//! survives a resend, which the sender would supply.
 //!
 //! Each row keeps the whole dead letter in its `SDL3` envelope
 //! ([`crate::deadletter::envelope`]), which decodes alone; the other columns are for finding rows.
@@ -17,12 +20,14 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::AbortHandle;
 
 use crate::clickhouse::{ClickHouse, Settings};
 use crate::deadletter::{self, DeadLetter};
+use crate::run;
 use crate::settings;
 use crate::sink::{DeadLetterSink, Refused};
 use crate::typed;
@@ -83,9 +88,10 @@ fn row(letter: &DeadLetter<'_>) -> Vec<u8> {
 /// A dead letter handed to the table: resolves to whether its insert was acknowledged.
 pub type Inserted = Pin<Box<dyn Future<Output = bool> + Send>>;
 
-/// A letter handed over: its row, who waits for its insert, and its place in [`QUEUED`].
+/// A letter handed over: its row, when, who waits for its insert, and its place in [`QUEUED`].
 struct Waiting {
     row: Vec<u8>,
+    submitted: Instant,
     done: oneshot::Sender<bool>,
     _queued: OwnedSemaphorePermit,
 }
@@ -103,6 +109,8 @@ pub struct ClickHouseDeadLetters {
     queued: Arc<Semaphore>,
     rows: Arc<Rows>,
     writer: OnceLock<Writer>,
+    /// How long a letter waits for its insert before a failure is logged at ERROR.
+    alert_after: Duration,
 }
 
 impl ClickHouseDeadLetters {
@@ -113,6 +121,7 @@ impl ClickHouseDeadLetters {
             queued: Arc::new(Semaphore::new(QUEUED)),
             rows: Arc::default(),
             writer: OnceLock::new(),
+            alert_after: settings::ALERT_AFTER,
         })
     }
 
@@ -120,8 +129,12 @@ impl ClickHouseDeadLetters {
     fn start_writer(&self) {
         self.writer.get_or_init(|| {
             Writer(
-                tokio::spawn(write_waiting(self.clickhouse.clone(), self.rows.clone()))
-                    .abort_handle(),
+                tokio::spawn(write_waiting(
+                    self.clickhouse.clone(),
+                    self.rows.clone(),
+                    self.alert_after,
+                ))
+                .abort_handle(),
             )
         });
     }
@@ -151,6 +164,7 @@ impl<C: ?Sized + Sync> DeadLetterSink<C> for ClickHouseDeadLetters {
             .unwrap_or_else(PoisonError::into_inner)
             .push(Waiting {
                 row: row(letter),
+                submitted: Instant::now(),
                 done,
                 _queued: permit,
             });
@@ -181,7 +195,7 @@ impl Drop for Writer {
 
 /// Write waiting letters, at most [`INSERTS_IN_FLIGHT`] inserts at once, each taking every letter
 /// waiting when its permit is free, up to [`INSERT_BYTES`].
-async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>) {
+async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>, alert_after: Duration) {
     let inserts = Arc::new(Semaphore::new(INSERTS_IN_FLIGHT));
     loop {
         // The semaphore is never closed.
@@ -196,7 +210,7 @@ async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>) {
             }
             ready.await;
         };
-        tokio::spawn(write_group(clickhouse.clone(), group, permit));
+        tokio::spawn(write_group(clickhouse.clone(), group, permit, alert_after));
     }
 }
 
@@ -218,23 +232,40 @@ fn take(rows: &Rows) -> Vec<Waiting> {
 }
 
 /// Insert `group`'s rows as one insert, sent again (the same bytes) until it is acknowledged, then
-/// acknowledge each letter.
-async fn write_group(clickhouse: ClickHouse, group: Vec<Waiting>, _permit: OwnedSemaphorePermit) {
+/// acknowledge each letter. A failure is logged at ERROR once the group's oldest letter has waited
+/// `alert_after`.
+async fn write_group(
+    clickhouse: ClickHouse,
+    group: Vec<Waiting>,
+    _permit: OwnedSemaphorePermit,
+    alert_after: Duration,
+) {
     let mut body = typed::names_and_types(&[], &COLUMNS);
     for letter in &group {
         body.extend_from_slice(&letter.row);
     }
+    let oldest = group.iter().map(|letter| letter.submitted).min();
     let mut wait = settings::BACKOFF_FIRST;
     while let Err(error) = clickhouse
         .insert(TABLE, &COLUMNS, body.len(), || body.clone())
         .await
     {
-        tracing::warn!(
-            %error,
-            letters = group.len(),
-            "Observation consumer retrying: write to {TABLE}"
-        );
-        tokio::time::sleep(wait).await;
+        let waited = oldest.map_or(Duration::ZERO, |oldest| oldest.elapsed());
+        if waited >= alert_after {
+            tracing::error!(
+                waited_s = waited.as_secs(),
+                %error,
+                letters = group.len(),
+                "Observation consumer stalled: write to {TABLE}"
+            );
+        } else {
+            tracing::warn!(
+                %error,
+                letters = group.len(),
+                "Observation consumer retrying: write to {TABLE}"
+            );
+        }
+        tokio::time::sleep(wait.mul_f64(run::jitter())).await;
         wait = (wait * 2).min(settings::BACKOFF_CAP);
     }
     for letter in group {
@@ -247,6 +278,85 @@ mod tests {
     use super::*;
     use crate::deadletter::Kept;
     use crate::process::Origin;
+
+    /// Log lines written while a test runs, as text.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_insert_that_keeps_failing_is_sent_again_and_alerts_once_its_letter_has_waited() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        // Nothing listens at the endpoint, so every insert fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut table = ClickHouseDeadLetters::new(Settings {
+            endpoint,
+            username: "default".to_string(),
+            password: String::new(),
+            database: "default".to_string(),
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        table.alert_after = Duration::from_secs(2);
+        let letter = DeadLetter {
+            reason: "unreadable_batch",
+            origin: Origin {
+                partition: 0,
+                offset: 9,
+                arrival_time_unix_ms: 1_800_000_000_123,
+            },
+            kept: Kept::Batch(b"not a batch"),
+        };
+        let mut inserted = DeadLetterSink::<()>::submit(&table, &(), &letter).unwrap();
+        // The retries back off from one second (each sleep half to all of it), so the third
+        // attempt starts after at least 1.5 s and the fourth after at least 2.5 s.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(6), &mut inserted)
+                .await
+                .is_err(),
+            "acknowledged while every insert fails"
+        );
+        let text = lines.text();
+        let retrying = text
+            .lines()
+            .filter(|line| line.contains("WARN") && line.contains("retrying: write to"))
+            .count();
+        let stalled: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("ERROR") && line.contains("stalled: write to"))
+            .collect();
+        assert!(retrying >= 1, "{text}");
+        assert!(!stalled.is_empty(), "{text}");
+        assert!(
+            stalled.iter().all(|line| line.contains("letters=1")),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_dead_letters_row_holds_its_envelope() {
