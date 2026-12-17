@@ -139,6 +139,15 @@ def node_notice(apache):
         == "sha512-/F3BZ89+CJQnZkMh2tCrtcdB+XT2Dxhj4FFE+WPQ//413hmFL0/RfEX6vgOIWGhiSzrkHWTK3+6SiT7K5/g/jQ==",
         "Review the bundled OpenTelemetry package and its license",
     )
+    exporter_name = "@opentelemetry/exporter-metrics-otlp-http"
+    exporter = packages["node_modules/" + exporter_name]
+    require(
+        exporter["version"] == "0.222.0"
+        and exporter["license"] == "Apache-2.0"
+        and exporter["integrity"]
+        == "sha512-6Ko+0bgNP6V4G/RsmNBSk5lO1B/lo9z6tvLpFY3ykPPevXNzFmOW3C9hEmTt0zKCvHovyrol3TYlg4HVb5gwjg==",
+        "Review the bundled OpenTelemetry metric exporter and its license",
+    )
     esbuild = packages["node_modules/esbuild"]
     require(
         esbuild["version"] == "0.28.2"
@@ -153,8 +162,11 @@ def node_notice(apache):
     )
     bundler = (NODE / "scripts/bundle-otlp-serializers.mjs").read_text()
     modification = "Modified by Struct to bundle only the OTLP trace and log serializers."
+    metric_modification = "Modified by Struct to bundle the OTLP metric serializer and exporter base."
     require(
         name in bundler
+        and exporter_name in bundler
+        and metric_modification in bundler
         and "/*! Copyright The OpenTelemetry Authors" in bundler
         and "SPDX-License-Identifier: Apache-2.0" in bundler
         and modification in bundler
@@ -164,12 +176,16 @@ def node_notice(apache):
     return f"""The ESM and CommonJS otlp-serializers.js bundles include the trace and
 log serializers from {name} {dep["version"]}.
 {modification}
+The otel-bindings.cjs bundles include the metric serializer from
+{name} {dep["version"]} and the exporter base and
+temporality preference from {exporter_name} {exporter["version"]}.
+{metric_modification}
 Copyright The OpenTelemetry Authors. Licensed under Apache-2.0.
 https://github.com/open-telemetry/opentelemetry-js
 
 {apache.rstrip()}
 
-The CommonJS otlp-serializers.js bundle includes runtime helpers from
+The CommonJS otlp-serializers.js and otel-bindings.cjs bundles include runtime helpers from
 esbuild {esbuild["version"]}.
 https://github.com/evanw/esbuild
 

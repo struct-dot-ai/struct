@@ -8,20 +8,27 @@ docs = Path(__file__).resolve().parents[1] / 'docs'
 bundle = docs / 'skill-bundles' / 'struct-observability'
 version = json.loads((bundle / 'plugin.json').read_text())['version']
 archive = docs / 'downloads' / f'struct-observability-{version}.zip'
-link = f'](/downloads/{archive.name})'
-if link not in (docs / 'quickstart.mdx').read_text():
-    raise SystemExit(f'Quickstart must link to {archive.name}')
-# Previously distributed ZIPs are immutable. Their license ships alongside them.
+# The docs host may not serve ZIP and text files. Link the exact historical bytes.
+mirror = 'https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/'
+quickstart = (docs / 'quickstart.mdx').read_text()
+if '](/mcp/plugin)' not in quickstart or f']({mirror}{archive.name})' not in quickstart:
+    raise SystemExit('Quickstart must link to the plugin guide and the pinned legacy download')
 notice = docs / 'downloads' / 'struct-observability-LICENSE.txt'
 if notice.read_bytes() != (docs.parent / 'LICENSE').read_bytes():
     raise SystemExit('The standalone skill notice must match the project license')
-if f'](/downloads/{notice.name})' not in (docs / 'quickstart.mdx').read_text():
-    raise SystemExit('The quickstart must link to the standalone skill notice')
+for guide in (quickstart, (docs / 'mcp/capy.mdx').read_text()):
+    if f']({mirror}{notice.name})' not in guide or '](/downloads/struct-observability' in guide:
+        raise SystemExit('Link the pinned skill notice and avoid local download links')
 historical = {
     '0.3.0': 'ad4f1f2ffadb63c69230b0ea536a9a4e42e4dc7f178e9dd2c258fab4cc49da0c',
     '0.3.1': 'b0260ed6a503f6de4dafd73450dba7d992257714917e865b608334c271b902f1',
     '0.3.2': 'a165c4d5420dafba6f93e66a0a2a39b6051177c2f53051295f7aa5cfd8fe2594',
 }
+redirects = json.loads((docs / 'docs.json').read_text())['redirects']
+for name in [notice.name, *(f'struct-observability-{v}.zip' for v in historical)]:
+    targets = [r['destination'] for r in redirects if r['source'] == f'/downloads/{name}']
+    if targets != [mirror + name]:
+        raise SystemExit(f'Expected one version-preserving redirect for {name}')
 legacy = set()
 for release, expected in historical.items():
     path = notice.parent / f'struct-observability-{release}.zip'

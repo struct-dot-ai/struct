@@ -1,6 +1,6 @@
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { toast } from 'sonner';
 import { AuthLayout } from 'struct-web-ui/auth';
 import { DevicePage } from './accounts/DevicePage';
@@ -12,7 +12,7 @@ import { readSession, readSetupRequired, signOut as endSession } from './account
 import { SetupPage, SignInPage } from './accounts/SignIn';
 import { problemText } from './accounts/problems';
 import { ApiError, readMe } from './api';
-import { DashboardsPage } from './dashboards/DashboardsPage';
+import { DashboardPage, DashboardsPage, HomePage } from './dashboards/DashboardsPage';
 import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { MonitorFormPage } from './monitors/form';
 import { MonitorPage, MonitorsPage } from './monitors';
@@ -172,10 +172,11 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
           <Routes>
             <Route path="device" element={<DevicePage />} />
             <Route element={<Shell />}>
-              <Route index element={<Navigate to="/services" replace />} />
+              <Route index element={<HomePage />} />
               <Route path="services" element={<ServicesPage />} />
               <Route path="services/:serviceName" element={<ServicePage />} />
               <Route path="dashboards" element={<DashboardsPage />} />
+              <Route path="dashboards/:dashboardId" element={<DashboardPage />} />
               <Route path="explore" element={<ExplorePage />} />
               <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
