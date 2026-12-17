@@ -496,7 +496,7 @@ impl Slot {
 /// Each field's slot, in the encoding's field order: at most [`MAX_FIELDS`], held in place so a
 /// row's slots cost no allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slots {
+struct Slots {
     slots: [Slot; MAX_FIELDS],
     len: usize,
 }
@@ -514,7 +514,11 @@ impl std::ops::Deref for Slots {
 ///
 /// Any definition's fields, in order: a span encoding's name carrier keeps its slot and state
 /// position, as the API's slot assignment gives it one.
-pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Slots> {
+pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Vec<Slot>> {
+    inline_slots(fields).map(|slots| slots.to_vec())
+}
+
+fn inline_slots(fields: &[(String, ValueType)]) -> Option<Slots> {
     if fields.len() > MAX_FIELDS {
         return None;
     }
@@ -629,7 +633,7 @@ fn slotted_values<'a>(
     fields: &[(String, ValueType)],
     values: &[FieldValue<'a>],
 ) -> Option<Slotted<'a>> {
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     if slots.len() != values.len() {
         return None;
     }
@@ -1337,7 +1341,7 @@ fn span_kind_text(kind: SpanKind) -> &'static str {
 
 fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<Vec<u8>> {
     let fields = encoded.fields();
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     let mut out = prefix.to_vec();
     out.extend_from_slice(&encoding_number(&encoded.encoding_id()).to_le_bytes());
     match encoded {
@@ -1518,7 +1522,7 @@ pub fn catalog_sources<'r>(
     let mut sources = Vec::new();
     for (id, encoded, seen) in encodings {
         // An encoding whose fields have no slots has no row (`encoding_row`).
-        if slots_of(encoded.fields()).is_some() {
+        if inline_slots(encoded.fields()).is_some() {
             sources.push((
                 CatalogKey {
                     table: ENCODINGS,
@@ -1722,37 +1726,30 @@ mod cuts {
 mod reuse {
     use struct_observation_codec::{Binding, ValueType};
 
-    use super::{binding_id, binding_id_reusing, slots_of, Slot};
+    use super::{binding_id_reusing, slots_of, Slot};
 
-    fn binding(observation_id: &str, line: Option<u64>) -> Binding<'_> {
-        Binding {
-            observation_id,
+    // Only the last byte of the encoding changes. Comparing the UInt64 catalog
+    // number alone would incorrectly reuse the first ID. These are fixed v1 hashes.
+    #[test]
+    fn reuse_checks_all_32_encoding_bytes() {
+        let binding = Binding {
+            observation_id: "obs_a",
             overlay_id: None,
             publication_revision: 3,
             code_function_name: Some("charge"),
             code_file_path: Some("app/pay.py"),
-            code_line_number: line,
-        }
-    }
-
-    /// Rows alternating between encodings and bindings each get their own binding's ID.
-    #[test]
-    fn a_reused_binding_id_is_the_binding_s_own() {
-        let (one, two) = ([1u8; 32], [2u8; 32]);
-        let rows = [
-            (one, binding("obs_a", Some(10))),
-            (one, binding("obs_a", Some(10))),
-            (one, binding("obs_a", Some(11))),
-            (two, binding("obs_a", Some(11))),
-            (two, binding("obs_b", Some(11))),
-            (one, binding("obs_a", Some(10))),
-        ];
+            code_line_number: Some(10),
+        };
         let mut last = None;
-        for (encoding_id, row) in &rows {
-            assert_eq!(
-                binding_id_reusing(&mut last, encoding_id, row),
-                binding_id(encoding_id, row)
-            );
+        let mut encoding = [1; 32];
+        for (tail, expected) in [
+            (1, 5_694_780_865_990_317_780),
+            (1, 5_694_780_865_990_317_780),
+            (2, 4_886_148_383_612_810_756),
+            (1, 5_694_780_865_990_317_780),
+        ] {
+            encoding[31] = tail;
+            assert_eq!(binding_id_reusing(&mut last, &encoding, &binding), expected);
         }
     }
 
@@ -1770,8 +1767,9 @@ mod reuse {
         .enumerate()
         .map(|(i, kind)| (format!("f{i}"), kind))
         .collect();
+        let slots: Vec<Slot> = slots_of(&fields).unwrap();
         assert_eq!(
-            &slots_of(&fields).unwrap()[..],
+            slots,
             [
                 Slot::Str(0),
                 Slot::Int(0),
