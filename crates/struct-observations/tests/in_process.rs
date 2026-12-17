@@ -2212,13 +2212,6 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     assert_eq!(saved, [0, 1].into_iter().collect());
     recovery.stored(false);
     assert!(matches!(send(&writer, 20).await, Written::Stored));
-    let actual = writer
-        .select(&format!(
-            "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
-        ))
-        .await
-        .unwrap();
-    assert_eq!(actual.trim(), "4\t4");
     // Check the combined transport by its stored rows, independent of its wire format.
     let rows = writer
         .select(&format!(
@@ -2237,6 +2230,13 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         }
     }
     assert_eq!(rows, expected.concat());
+    let actual = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(actual.trim(), "4\t4");
     // Rebuild with one cache slot. The other seed can still be in the
     // table's deduplication window. Never mix it with a fresh batch.
     drop(writer);
