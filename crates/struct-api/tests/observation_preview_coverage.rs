@@ -169,6 +169,7 @@ struct Receipt {
     code: &'static str,
     covered_to: DateTime<Utc>,
     matches: i64,
+    hooks: i64,
     unavailable: i64,
     sequence: i64,
     received: i128,
@@ -184,6 +185,7 @@ fn receipt(instance: &str, stream: &str, covered_to: DateTime<Utc>, matches: i64
         code: "",
         covered_to,
         matches,
+        hooks: matches.saturating_mul(3),
         unavailable: 0,
         sequence: 1,
         received: 1,
@@ -211,7 +213,7 @@ impl Receipt {
                     field("covered_from_unix_ms", millis(published()).to_string()),
                     field("covered_to_unix_ms", millis(self.covered_to).to_string()),
                     field("matches", self.matches.to_string()),
-                    field("hook_calls", (self.matches * 3).to_string()),
+                    field("hook_calls", self.hooks.to_string()),
                     field("unavailable_observations", self.unavailable.to_string()),
                     field("receipt_sequence", self.sequence.to_string()),
                     field("final", self.last.to_string()),
@@ -531,6 +533,77 @@ async fn a_final_status_flags_a_process_whose_receipts_report_more_than_arrived(
     assert_eq!(process(&answer, "i-1")["countsIncomplete"], false);
 }
 
+/// One process with a final stream and a stale one, and zero-match streams cut exactly 150 and
+/// 151 seconds before the read.
+fn freshness_receipts(now: DateTime<Utc>) -> Vec<Receipt> {
+    let mut last = receipt("i-1", "a", now - Span::seconds(30), 4);
+    last.state = "removed";
+    last.reason = "ended";
+    last.last = true;
+    let lagging = receipt("i-1", "b", now - Span::seconds(151), 2);
+    vec![
+        last,
+        lagging,
+        receipt("i-2", "c", now - Span::seconds(150), 0),
+        receipt("i-3", "d", now - Span::seconds(151), 0),
+    ]
+}
+
+fn assert_freshness(answer: &Value, now: DateTime<Utc>) {
+    let mixed = process(answer, "i-1");
+    assert_eq!(mixed["coverage"], "not_reported", "{mixed}");
+    assert_eq!(mixed["matchesReported"], 6);
+    let lagging = (now - Span::seconds(151)).to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+    assert_eq!(mixed["coveredTo"], lagging.as_str());
+    assert_eq!(process(answer, "i-2")["coverage"], "reported_zero");
+    assert_eq!(process(answer, "i-3")["coverage"], "not_reported");
+}
+
+#[tokio::test]
+async fn a_stale_stream_outranks_a_final_one_and_staleness_starts_after_150_seconds() {
+    let now = at(240);
+    let receipts = freshness_receipts(now).iter().map(Receipt::row).collect();
+    let (code, answer) = status(now, Arc::new(reads(Vec::new(), receipts))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_freshness(&answer, now);
+}
+
+/// Two final streams of one process, each with totals at `i64::MAX` and three in four of a huge
+/// sequence missing.
+fn huge_receipts() -> Vec<Receipt> {
+    ["a", "b"]
+        .into_iter()
+        .map(|stream| {
+            let mut huge = receipt("i-1", stream, at(300), i64::MAX);
+            huge.hooks = i64::MAX;
+            huge.sequence = i64::MAX;
+            huge.state = "removed";
+            huge.reason = "ended";
+            huge.last = true;
+            huge
+        })
+        .collect()
+}
+
+fn assert_huge(answer: &Value) {
+    let huge = process(answer, "i-1");
+    let twice = 2 * u64::try_from(i64::MAX).unwrap();
+    assert_eq!(huge["matchesReported"], twice, "{huge}");
+    assert_eq!(huge["hookCalls"], twice);
+    assert_eq!(huge["missingReceipts"], twice - 2);
+    assert_eq!(huge["countsIncomplete"], true);
+    assert_eq!(huge["coverage"], "counted");
+}
+
+#[tokio::test]
+async fn totals_near_the_64_bit_limit_add_up_without_wrapping() {
+    let receipts = huge_receipts().iter().map(Receipt::row).collect();
+    let (code, answer) = status(at(601), Arc::new(reads(Vec::new(), receipts))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer["final"], true);
+    assert_huge(&answer);
+}
+
 #[tokio::test]
 async fn ten_thousand_receipt_streams_are_complete_and_one_more_is_not() {
     for (streams, complete) in [(MAX_ROWS, true), (MAX_ROWS + 1, false)] {
@@ -788,4 +861,305 @@ async fn ten_thousand_stored_receipt_streams_are_complete_and_one_more_is_not() 
         assert_eq!(truncated, !complete);
         done(&client, &database).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn stored_streams_keep_their_precedence_freshness_finality_and_wide_totals() {
+    // Freshness and precedence, read at 04:00.
+    let now = at(240);
+    let logs: Vec<Value> = freshness_receipts(now)
+        .iter()
+        .map(|receipt| stored(receipt, PREVIEW, "production"))
+        .collect();
+    let (client, database, reader) = holding("fresh", &[], &logs).await;
+    let (code, answer) = status(now, reader).await;
+    println!("freshness: {code} {}", answer["processes"]);
+    assert_eq!(code, 200, "{answer}");
+    assert_freshness(&answer, now);
+    done(&client, &database).await;
+
+    // 9 reported against 7 counted: flagged only once the status is final.
+    let mut last = receipt("i-1", "q1", at(300), 9);
+    last.state = "removed";
+    last.reason = "ended";
+    last.last = true;
+    let logs = [stored(&last, PREVIEW, "production")];
+    let points = [point("i-1", 7.0, at(300))];
+    let (client, database, reader) = holding("loss", &points, &logs).await;
+    for (now, flagged) in [(at(320), false), (at(601), true)] {
+        let (code, answer) = status(now, reader.clone()).await;
+        let counted = process(&answer, "i-1");
+        println!(
+            "9 reported, 7 counted, read at {now}: {code}, final {}, countsIncomplete {}",
+            answer["final"], counted["countsIncomplete"]
+        );
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(answer["final"], flagged);
+        assert_eq!(counted["countsIncomplete"], flagged);
+        assert_eq!(answer["coverage"]["countsIncomplete"], u64::from(flagged));
+    }
+    done(&client, &database).await;
+
+    // Totals at the 64-bit limit.
+    let logs: Vec<Value> = huge_receipts()
+        .iter()
+        .map(|receipt| stored(receipt, PREVIEW, "production"))
+        .collect();
+    let (client, database, reader) = holding("huge", &[], &logs).await;
+    let (code, answer) = status(at(601), reader).await;
+    println!("wide totals: {code} {}", process(&answer, "i-1"));
+    assert_eq!(code, 200, "{answer}");
+    assert_huge(&answer);
+    done(&client, &database).await;
+}
+
+/// What the proxy does with the status reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// Relays every read.
+    Pass,
+    /// Relays the receipt read to ClickHouse but never its answer.
+    HoldReceipts,
+    /// Drops the receipt read's connection at once, and never relays the other two answers.
+    FailReceiptsHoldOthers,
+}
+
+/// A TCP proxy in front of ClickHouse that can withhold or drop answers.
+struct Proxy {
+    address: std::net::SocketAddr,
+    fault: Arc<Mutex<Fault>>,
+    /// Connections open now.
+    open: Arc<AtomicUsize>,
+    /// Withheld connections the client has closed.
+    closed: Arc<AtomicUsize>,
+}
+
+async fn proxy(upstream: String) -> Proxy {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = Proxy {
+        address: listener.local_addr().unwrap(),
+        fault: Arc::new(Mutex::new(Fault::Pass)),
+        open: Arc::new(AtomicUsize::new(0)),
+        closed: Arc::new(AtomicUsize::new(0)),
+    };
+    let (fault, open, closed) = (
+        proxy.fault.clone(),
+        proxy.open.clone(),
+        proxy.closed.clone(),
+    );
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (fault, open, closed, upstream) = (
+                fault.clone(),
+                open.clone(),
+                closed.clone(),
+                upstream.clone(),
+            );
+            tokio::spawn(async move {
+                open.fetch_add(1, Ordering::SeqCst);
+                relay(client, &upstream, fault, closed).await;
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    proxy
+}
+
+async fn relay(
+    client: tokio::net::TcpStream,
+    upstream: &str,
+    fault: Arc<Mutex<Fault>>,
+    closed: Arc<AtomicUsize>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let to_server = {
+        let held = held.clone();
+        async move {
+            let mut buffer = vec![0u8; 1 << 16];
+            loop {
+                let read = match client_read.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let text = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let fault = *fault.lock().unwrap();
+                let receipts = text.contains("preview.receipt");
+                let others =
+                    text.contains("metrics_sum") || text.contains("struct.observations.health");
+                if fault == Fault::FailReceiptsHoldOthers && receipts {
+                    // The read fails: its connection goes before any answer.
+                    return false;
+                }
+                if (fault == Fault::HoldReceipts && receipts)
+                    || (fault == Fault::FailReceiptsHoldOthers && others)
+                {
+                    held.store(true, Ordering::SeqCst);
+                }
+                if server_write.write_all(&buffer[..read]).await.is_err() {
+                    break;
+                }
+            }
+            true
+        }
+    };
+    let to_client = {
+        let held = held.clone();
+        async move {
+            let mut buffer = vec![0u8; 1 << 16];
+            loop {
+                let read = match server_read.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                if !held.load(Ordering::SeqCst)
+                    && client_write.write_all(&buffer[..read]).await.is_err()
+                {
+                    break;
+                }
+            }
+            // ClickHouse answered: keep the client's side until the client closes it.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        client_closed = to_server => {
+            if client_closed && held.load(Ordering::SeqCst) {
+                closed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        _ = to_client => {}
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn a_held_failed_or_abandoned_receipt_read_leaves_no_connection_or_query_behind() {
+    let logs = [stored(
+        &receipt("i-1", "r1", at(50), 1),
+        PREVIEW,
+        "production",
+    )];
+    let points = [point("i-1", 1.0, at(50))];
+    let (client, database, _) = holding("faults", &points, &logs).await;
+    let upstream = connection()
+        .endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_owned();
+    let proxy = proxy(upstream).await;
+    let through = Connection {
+        endpoint: format!("http://{}", proxy.address),
+        ..connection()
+    };
+    let reader: Arc<dyn TelemetryReader> = Arc::new(ClickHouseTelemetry::new(
+        ClickHouse::new(through).unwrap(),
+        &database,
+    ));
+    let running = |client: &ClickHouse| {
+        let client = client.clone();
+        async move {
+            #[derive(serde::Deserialize)]
+            struct Count {
+                n: u64,
+            }
+            let rows: Vec<Count> = client
+                .rows(
+                    "SELECT count() AS n FROM system.processes \
+                     WHERE query LIKE '%observation_preview%' AND query NOT LIKE '%system.processes%'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            rows[0].n
+        }
+    };
+    // (fault, how long the request may run before it is abandoned, held connections it leaves)
+    for (fault, abandon, held) in [
+        (Fault::HoldReceipts, None, 1),
+        (Fault::HoldReceipts, None, 1),
+        (Fault::FailReceiptsHoldOthers, None, 2),
+        (Fault::FailReceiptsHoldOthers, None, 2),
+        (Fault::HoldReceipts, Some(Duration::from_secs(2)), 1),
+        (Fault::HoldReceipts, Some(Duration::from_secs(2)), 1),
+    ] {
+        *proxy.fault.lock().unwrap() = fault;
+        let closed_before = proxy.closed.load(Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
+        let outcome = match abandon {
+            None => Some(status(at(60), reader.clone()).await),
+            Some(after) => tokio::time::timeout(after, status(at(60), reader.clone()))
+                .await
+                .ok(),
+        };
+        let answered = tokio::time::Instant::now();
+        let took = answered - started;
+        match (abandon, &outcome) {
+            (None, Some((code, answer))) => {
+                assert_eq!(*code, 503, "{fault:?}: {answer}");
+                assert_eq!(answer["detail"]["code"], "telemetry_unavailable");
+                if fault == Fault::HoldReceipts {
+                    assert!(
+                        took >= Duration::from_secs(30) && took < Duration::from_secs(32),
+                        "{took:?}"
+                    );
+                } else {
+                    assert!(took < Duration::from_secs(2), "{took:?}");
+                }
+            }
+            (Some(_), None) => {}
+            _ => panic!("{fault:?}: unexpected outcome {outcome:?}"),
+        }
+        // The held connections close with the request, not left waiting.
+        let mut waited = Duration::ZERO;
+        while proxy.closed.load(Ordering::SeqCst) < closed_before + held
+            && waited < Duration::from_secs(5)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waited += Duration::from_millis(50);
+        }
+        assert_eq!(
+            proxy.closed.load(Ordering::SeqCst),
+            closed_before + held,
+            "{fault:?}"
+        );
+        let queries = running(&client).await;
+        let drained = tokio::time::Instant::now();
+        while running(&client).await > 0 && drained.elapsed() < Duration::from_secs(21) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let left = running(&client).await;
+        let draining = drained.elapsed();
+        // A pooled connection idle for the client's 5-second timeout closes at the pool's next
+        // sweep, which runs once per timeout: within 10 s of its last use.
+        let idle = tokio::time::Instant::now();
+        while proxy.open.load(Ordering::SeqCst) > 0 && idle.elapsed() < Duration::from_secs(12) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let open = proxy.open.load(Ordering::SeqCst);
+        println!(
+            "{fault:?}{}: {} after {took:?}; {held} held connection(s) closed within {waited:?}; \
+             {queries} preview reads running then, {left} after {:?}; {open} proxy connections open after {:?}",
+            if abandon.is_some() { ", abandoned after 2 s" } else { "" },
+            outcome.as_ref().map_or("abandoned".to_owned(), |(code, _)| code.to_string()),
+            draining,
+            idle.elapsed()
+        );
+        assert_eq!(left, 0, "{fault:?}");
+        assert_eq!(open, 0, "{fault:?}: {open} connections open");
+    }
+    *proxy.fault.lock().unwrap() = Fault::Pass;
+    let (code, answer) = status(at(60), reader).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer["coverage"]["counted"], 1);
+    println!(
+        "Pass: 200, {} proxy connections open",
+        proxy.open.load(Ordering::SeqCst)
+    );
+    done(&client, &database).await;
 }

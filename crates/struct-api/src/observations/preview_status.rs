@@ -89,8 +89,9 @@ pub struct ObservationPreviewProcess {
     /// `counted`, `reported_zero`, `unavailable`, `not_reported`, or `unknown` when counts arrived
     /// with no receipt.
     pub coverage: &'static str,
-    pub matches_reported: Option<i64>,
-    pub hook_calls: Option<i64>,
+    /// Sums of each stream's running totals, wide enough that no two `i64` totals overflow.
+    pub matches_reported: Option<i128>,
+    pub hook_calls: Option<i128>,
     #[serde(serialize_with = "serialize_optional_datetime")]
     pub covered_from: Option<DateTime<Utc>>,
     #[serde(serialize_with = "serialize_optional_datetime")]
@@ -98,7 +99,7 @@ pub struct ObservationPreviewProcess {
     pub unavailable_observations: Option<i64>,
     pub reason: Option<String>,
     pub code: Option<String>,
-    pub missing_receipts: Option<i64>,
+    pub missing_receipts: Option<i128>,
     pub counts_incomplete: bool,
 }
 
@@ -687,9 +688,13 @@ fn process_view(
             && (receipt.state == "unavailable"
                 || (receipt.state == "counting" && receipt.unavailable_observations != 0))
     });
-    let reported: i64 = receipts().map(|receipt| receipt.matches).sum();
+    let reported: i128 = receipts().map(|receipt| i128::from(receipt.matches)).sum();
     view.matches_reported = Some(reported);
-    view.hook_calls = Some(receipts().map(|receipt| receipt.hook_calls).sum());
+    view.hook_calls = Some(
+        receipts()
+            .map(|receipt| i128::from(receipt.hook_calls))
+            .sum(),
+    );
     view.covered_from = receipts().map(|receipt| receipt.covered_from).min();
     view.covered_to = lagging.or_else(|| receipts().map(|receipt| receipt.covered_to).max());
     view.unavailable_observations = receipts().map(|r| r.unavailable_observations).max();
@@ -699,10 +704,10 @@ fn process_view(
         .filter(|code| !code.is_empty());
     view.missing_receipts = Some(
         receipts()
-            .map(|receipt| (receipt.sequence - receipt.received).max(0))
+            .map(|receipt| (i128::from(receipt.sequence) - i128::from(receipt.received)).max(0))
             .sum(),
     );
-    view.counts_incomplete = is_final && reported > matches;
+    view.counts_incomplete = is_final && reported > i128::from(matches);
     view
 }
 

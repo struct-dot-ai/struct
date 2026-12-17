@@ -103,16 +103,26 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 ## OBS-9 — Say whether each process counted a preview
 
 A preview's status lists each process with a `coverage` state, read from the coverage receipts SDKs
-send for the preview (`struct.observations.preview.receipt` records in `logs`):
+send for the preview (`struct.observations.preview.receipt` records in `logs`). Each receipt stream's
+latest receipt is classified first:
 
-- `counted`: the process matched at least once.
-- `reported_zero`: the process ran the preview and saw no match. Without receipts such a process sends
-  nothing and is not listed.
-- `unavailable`: the process could not run the preview; `reason` and `code` say why.
-- `not_reported`: a receipt stream stopped. Its latest receipt is more than 150 seconds old, or the
-  preview ended without its final receipt. `coveredTo` is that stream's last cut.
-- `unknown`: counts arrived with no receipt, as from an SDK that sends none. Such processes keep
-  today's answer.
+- A zero-match `unavailable` receipt makes the stream unavailable; `reason` and `code` say why.
+- A nonfinal stream becomes not reported when its cut is more than 150 seconds old or the preview
+  ends. Its cut at exactly 150 seconds still counts as current. Final receipts never become stale.
+- Otherwise the stream counted if it reports matches, and reported zero if it doesn't.
+
+A process (a service and `service.instance.id`) then takes its state from its streams:
+
+- `not_reported` when any stream is not reported. This takes precedence, so a process with matches
+  can be `not_reported`; `coveredTo` is then the lagging stream's last cut.
+- Otherwise `counted` when counter points or receipts report matches.
+- Otherwise `reported_zero` when a stream reported zero, even beside unavailable streams.
+- Otherwise `unavailable`, when all its streams are unavailable.
+- `unknown` when counts arrived with no receipt, as from an SDK that sends none. Such processes keep
+  today's answer. Without receipts, a process that saw no match sends nothing and is not listed.
+
+`matchesReported`, `hookCalls` and `missingReceipts` add up the streams' values without overflow, even
+for totals near the 64-bit limit.
 
 Each receipt carries the stream's running totals and a sequence, so the status reads one latest receipt
 per stream: a receipt stored twice changes nothing, and `missingReceipts` counts the sequences that never
@@ -130,7 +140,9 @@ receipt totals appear only in `matchesReported` and `hookCalls`. The receipt rea
 
 See `each_process_is_listed_with_its_coverage_and_the_summary_counts_them`,
 `receipts_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
-`a_final_status_flags_a_process_whose_receipts_report_more_than_arrived` and
+`a_final_status_flags_a_process_whose_receipts_report_more_than_arrived`,
+`a_stale_stream_outranks_a_final_one_and_staleness_starts_after_150_seconds`,
+`totals_near_the_64_bit_limit_add_up_without_wrapping` and
 `ten_thousand_receipt_streams_are_complete_and_one_more_is_not`.
 
 Verified by: [observation_preview_coverage.rs](../../crates/struct-api/tests/observation_preview_coverage.rs)
