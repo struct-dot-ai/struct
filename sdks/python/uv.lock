@@ -5639,7 +5639,7 @@ test = [
 
 [[package]]
 name = "struct-sdk-native"
-version = "0.2.4"
+version = "0.2.5"
 source = { editable = "../native" }
 dependencies = [
     { name = "bytecode", marker = "python_full_version >= '3.12' and python_full_version < '3.15'" },
