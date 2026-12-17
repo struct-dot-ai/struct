@@ -2919,12 +2919,16 @@ def test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+    import struct_sdk.openai as struct_openai
+
     from ._loopback import LoopbackServer
 
     # ddtrace will patch requests, not openai; the app imported openai before Struct started.
     finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
     caplog.set_level(logging.DEBUG)
     import openai
+
+    struct_openai.unpatch()  # an earlier test's SDK may have wrapped it
 
     later: list[str] = []
     _init(sdk)
@@ -2958,6 +2962,7 @@ def test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap
             )
     finally:
         server.close()
+        struct_openai.unpatch()
 
     assert response.choices[0].message.content == "pong"
     [chat] = [s for s in exporter.get_finished_spans() if s.name != "app.work"]
