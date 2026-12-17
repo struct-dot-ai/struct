@@ -224,8 +224,8 @@ pub struct Processed<'b> {
     bytes: &'b [u8],
     origin: Origin,
     batch: Option<Batch<'b>>,
-    /// Accepted records under the codec's built-in health definitions, which stay OTLP, and
-    /// their logs requests' cuts.
+    /// Accepted records under the codec's built-in event definitions (health and preview
+    /// receipts), which stay OTLP, and their logs requests' cuts.
     accepted: Vec<Checked<'b>>,
     plan: Option<LogsPlan>,
     points: Vec<CheckedPoint<'b>>,
@@ -290,7 +290,7 @@ impl<'b> Processed<'b> {
             .map_or_else(Vec::new, |batch| log_inputs(batch, &self.typed_accepted))
     }
 
-    /// How many `ExportLogsServiceRequest`s the accepted health records make.
+    /// How many `ExportLogsServiceRequest`s the accepted built-in event records make.
     pub fn request_count(&self) -> usize {
         self.plan.as_ref().map_or(0, LogsPlan::request_count)
     }
@@ -459,8 +459,8 @@ impl<'b> Processed<'b> {
     }
 
     /// The batch's typed-row prefix; `None` when processing stopped before building typed plans
-    /// (an unreadable batch, or one refused whole). A batch of only health records or metric
-    /// points has one too, so this does not tell whether there are typed rows.
+    /// (an unreadable batch, or one refused whole). A batch of only built-in event records or
+    /// metric points has one too, so this does not tell whether there are typed rows.
     pub fn prefix(&self) -> Option<&Prefix> {
         self.context.as_ref().map(|context| &context.prefix)
     }
@@ -679,7 +679,8 @@ pub(crate) fn process_for_delivery<'b>(
     }
     let context = BatchContext::new(prefix, &batch.header);
     let mut refused: Vec<(usize, &'static str, [u8; 32])> = Vec::new();
-    // Records under built-in health definitions stay OTLP; every other event becomes a row.
+    // Records under built-in event definitions (health and preview receipts) stay OTLP; every
+    // other event becomes a row.
     let (health, rows): (Vec<_>, Vec<_>) = std::mem::take(&mut processed.accepted)
         .into_iter()
         .partition(|checked| health::builtin(&checked.definition.encoding_id()).is_some());
@@ -716,7 +717,8 @@ pub(crate) fn process_for_delivery<'b>(
     processed.span_plan = Some(span_plan);
     processed.context = Some(context);
     if processed.accepted.is_empty() && processed.points.is_empty() {
-        // Nothing goes to OTLP (no health record or metric point), so OTLP's limits don't apply.
+        // Nothing goes to OTLP (no built-in event record or metric point), so OTLP's limits
+        // don't apply.
         processed.batch = Some(batch);
         return processed;
     }

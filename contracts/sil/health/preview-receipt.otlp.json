@@ -1,0 +1,316 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "acme-api"
+            }
+          },
+          {
+            "key": "deployment.environment.name",
+            "value": {
+              "stringValue": "production"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "pod-c"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "struct.capture"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1797076980000000000",
+              "observedTimeUnixNano": "1797076980000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "struct.observations.preview.receipt",
+              "attributes": [
+                {
+                  "key": "struct.observations.preview_id",
+                  "value": {
+                    "stringValue": "preview-dft_9-1"
+                  }
+                },
+                {
+                  "key": "struct.observations.config_revision",
+                  "value": {
+                    "intValue": "41"
+                  }
+                },
+                {
+                  "key": "struct.observations.state",
+                  "value": {
+                    "stringValue": "counting"
+                  }
+                },
+                {
+                  "key": "struct.observations.reason",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "struct.observations.code",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_from_unix_ms",
+                  "value": {
+                    "intValue": "1797076804000"
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_to_unix_ms",
+                  "value": {
+                    "intValue": "1797076980000"
+                  }
+                },
+                {
+                  "key": "struct.observations.matches",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.hook_calls",
+                  "value": {
+                    "intValue": "25"
+                  }
+                },
+                {
+                  "key": "struct.observations.unavailable_observations",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.receipt_sequence",
+                  "value": {
+                    "intValue": "3"
+                  }
+                },
+                {
+                  "key": "struct.observations.final",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "07070707070707070707070707070707"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "11a63b36e83c4337a64e40d80ebf2166"
+                  }
+                }
+              ]
+            },
+            {
+              "timeUnixNano": "1797076980000000000",
+              "observedTimeUnixNano": "1797076980000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "struct.observations.preview.receipt",
+              "attributes": [
+                {
+                  "key": "struct.observations.preview_id",
+                  "value": {
+                    "stringValue": "preview-dft_12-1"
+                  }
+                },
+                {
+                  "key": "struct.observations.config_revision",
+                  "value": {
+                    "intValue": "41"
+                  }
+                },
+                {
+                  "key": "struct.observations.state",
+                  "value": {
+                    "stringValue": "unavailable"
+                  }
+                },
+                {
+                  "key": "struct.observations.reason",
+                  "value": {
+                    "stringValue": "incompatible"
+                  }
+                },
+                {
+                  "key": "struct.observations.code",
+                  "value": {
+                    "stringValue": "parameter_not_found"
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_from_unix_ms",
+                  "value": {
+                    "intValue": "1797076805000"
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_to_unix_ms",
+                  "value": {
+                    "intValue": "1797076980000"
+                  }
+                },
+                {
+                  "key": "struct.observations.matches",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.hook_calls",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.unavailable_observations",
+                  "value": {
+                    "intValue": "1"
+                  }
+                },
+                {
+                  "key": "struct.observations.receipt_sequence",
+                  "value": {
+                    "intValue": "3"
+                  }
+                },
+                {
+                  "key": "struct.observations.final",
+                  "value": {
+                    "boolValue": false
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "07070707070707070707070707070707"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "60687f94102b4d549476fe030f5dde9b"
+                  }
+                }
+              ]
+            },
+            {
+              "timeUnixNano": "1797076980000000000",
+              "observedTimeUnixNano": "1797076980000000000",
+              "severityNumber": 9,
+              "severityText": "INFO",
+              "eventName": "struct.observations.preview.receipt",
+              "attributes": [
+                {
+                  "key": "struct.observations.preview_id",
+                  "value": {
+                    "stringValue": "preview-dft_8-1"
+                  }
+                },
+                {
+                  "key": "struct.observations.config_revision",
+                  "value": {
+                    "intValue": "41"
+                  }
+                },
+                {
+                  "key": "struct.observations.state",
+                  "value": {
+                    "stringValue": "removed"
+                  }
+                },
+                {
+                  "key": "struct.observations.reason",
+                  "value": {
+                    "stringValue": "ended"
+                  }
+                },
+                {
+                  "key": "struct.observations.code",
+                  "value": {
+                    "stringValue": ""
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_from_unix_ms",
+                  "value": {
+                    "intValue": "1797076500000"
+                  }
+                },
+                {
+                  "key": "struct.observations.covered_to_unix_ms",
+                  "value": {
+                    "intValue": "1797076980000"
+                  }
+                },
+                {
+                  "key": "struct.observations.matches",
+                  "value": {
+                    "intValue": "100"
+                  }
+                },
+                {
+                  "key": "struct.observations.hook_calls",
+                  "value": {
+                    "intValue": "140"
+                  }
+                },
+                {
+                  "key": "struct.observations.unavailable_observations",
+                  "value": {
+                    "intValue": "0"
+                  }
+                },
+                {
+                  "key": "struct.observations.receipt_sequence",
+                  "value": {
+                    "intValue": "9"
+                  }
+                },
+                {
+                  "key": "struct.observations.final",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "struct.observations.stream_id",
+                  "value": {
+                    "stringValue": "07070707070707070707070707070707"
+                  }
+                },
+                {
+                  "key": "log.record.uid",
+                  "value": {
+                    "stringValue": "056d8e389352494288a5a64c4b6eef36"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -6,11 +6,13 @@
 //! ```text
 //! cargo run -p struct-server --example observation_batch -- \
 //!     <package.gz> <service> <observation id> <publication revision> <count> [--unknown] [--health]
+//!     [--receipt]
 //! ```
 //!
 //! `--unknown` adds `count` events under an encoding the installation lacks: the package's first,
 //! under another definition ID. The consumer dead-letters each as `unknown_definition`. `--health`
-//! adds one record under the built-in health condition definition, which the consumer writes as an
+//! adds one record under the built-in health condition definition, and `--receipt` one counting
+//! receipt under the built-in preview coverage receipt definition. The consumer writes each as an
 //! OTLP log record.
 //!
 //! The end-to-end proof, `tests/end_to_end.sh`, sends what it writes, and the image's acceptance
@@ -23,7 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::read::GzDecoder;
 use serde_json::Value as Json;
 use struct_observation_codec::format2::{
-    health, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
+    health, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope,
+    Trailer,
 };
 use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value, ValueType};
 
@@ -32,10 +35,11 @@ use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value, V
 struct Extras {
     unknown: bool,
     health: bool,
+    receipt: bool,
 }
 
 const USAGE: &str = "usage: observation_batch <package.gz> <service> <observation id> \
-                     <publication revision> <count> [--unknown] [--health]";
+                     <publication revision> <count> [--unknown] [--health] [--receipt]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -48,6 +52,7 @@ fn main() -> ExitCode {
         match option.as_str() {
             "--unknown" => extras.unknown = true,
             "--health" => extras.health = true,
+            "--receipt" => extras.receipt = true,
             _ => {
                 eprintln!("observation_batch: {option:?} is not an option\n{USAGE}");
                 return ExitCode::from(2);
@@ -165,6 +170,35 @@ fn build(
             FieldValue::Value(Value::Str("proof")),
             FieldValue::Value(Value::Int(1)),
             FieldValue::Value(Value::Int(0)),
+        ];
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: now,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &fields,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    if extras.receipt {
+        let slot = encoder
+            .add_event_definition(preview::receipt(), &health::BINDING)
+            .map_err(|error| format!("{error:?}"))?;
+        let now_ms = i64::try_from(now / 1_000_000).map_err(|error| error.to_string())?;
+        let fields = [
+            FieldValue::Value(Value::Str("preview-proof-1")),
+            FieldValue::Value(Value::Int(1)),
+            FieldValue::Value(Value::Str("counting")),
+            FieldValue::Value(Value::Str("")),
+            FieldValue::Value(Value::Str("")),
+            FieldValue::Value(Value::Int(now_ms - 60_000)),
+            FieldValue::Value(Value::Int(now_ms)),
+            FieldValue::Value(Value::Int(0)),
+            FieldValue::Value(Value::Int(25)),
+            FieldValue::Value(Value::Int(0)),
+            FieldValue::Value(Value::Int(1)),
+            FieldValue::Value(Value::Bool(false)),
         ];
         encoder
             .add_event(&Event {

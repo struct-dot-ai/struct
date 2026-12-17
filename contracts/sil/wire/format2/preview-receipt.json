@@ -1,0 +1,216 @@
+{
+  "description": "Preview coverage receipts under the built-in receipt definition, which every receiver knows without a lookup. One process stream sends a receipt for each of three previews at the same collection cut: one counting (installed, its code reached 25 times and matched none yet), one unavailable (it could not be installed: incompatible, parameter_not_found) and the final receipt of a preview that left the configuration (removed, ended, 100 matches). Rebuilt, each record carries the batch's stream ID and no binding attributes, and is INFO. A resent batch is the same bytes, so it repeats the same receipts: the same stream ID, preview ID and receipt sequence.",
+  "definitions": [],
+  "builtin_definitions": [
+    {
+      "name": "receipt",
+      "canonical": "{\"definition_id\":\"struct.builtin.preview.receipt\",\"event_name\":\"struct.observations.preview.receipt\",\"fields\":[{\"name\":\"struct.observations.preview_id\",\"type\":\"string\"},{\"name\":\"struct.observations.config_revision\",\"type\":\"int\"},{\"name\":\"struct.observations.state\",\"type\":\"string\"},{\"name\":\"struct.observations.reason\",\"type\":\"string\"},{\"name\":\"struct.observations.code\",\"type\":\"string\"},{\"name\":\"struct.observations.covered_from_unix_ms\",\"type\":\"int\"},{\"name\":\"struct.observations.covered_to_unix_ms\",\"type\":\"int\"},{\"name\":\"struct.observations.matches\",\"type\":\"int\"},{\"name\":\"struct.observations.hook_calls\",\"type\":\"int\"},{\"name\":\"struct.observations.unavailable_observations\",\"type\":\"int\"},{\"name\":\"struct.observations.receipt_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.final\",\"type\":\"bool\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.preview\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+      "encoding_id": "7d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6"
+    }
+  ],
+  "batch_hex": "534f43320707070707070707070707070707070707090909090909090909090909090909090088eef2fd7ff018030c736572766963652e6e616d65030861636d652d6170691b6465706c6f796d656e742e656e7669726f6e6d656e742e6e616d65030a70726f64756374696f6e13736572766963652e696e7374616e63652e69640305706f642d63000e7374727563742e63617074757265000000000000017d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6000c030003030300000000000002000000000003003d00000000000f707265766965772d6466745f392d3100520008636f756e74696e670000000000c086ffa1cd6800c0c494a2cd68000000320000000600000060000000000010707265766965772d6466745f31322d310052000b756e617661696c61626c65000c696e636f6d70617469626c650013706172616d657465725f6e6f745f666f756e64009096ffa1cd6800c0c494a2cd6800000000000200060000004300000000000f707265766965772d6466745f382d310052000772656d6f7665640005656e646564000000c0f8d9a1cd6800c0c494a2cd6800c801009802000000120001",
+  "header": {
+    "stream_id": "07070707070707070707070707070707",
+    "sequence": 7,
+    "seed": "09090909090909090909090909090909",
+    "base_time_ns": 1797076980000000000,
+    "tick_age_ns": null,
+    "swap_age_ns": null,
+    "resource": [
+      {
+        "name": "service.name",
+        "value": {
+          "string": "acme-api"
+        }
+      },
+      {
+        "name": "deployment.environment.name",
+        "value": {
+          "string": "production"
+        }
+      },
+      {
+        "name": "service.instance.id",
+        "value": {
+          "string": "pod-c"
+        }
+      }
+    ],
+    "resource_schema_url": "",
+    "scope": {
+      "name": "struct.capture",
+      "version": "",
+      "schema_url": "",
+      "attributes": []
+    },
+    "refusal_reasons": [],
+    "refusal_counters": []
+  },
+  "entries": [
+    {
+      "encoding_id": "7d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6",
+      "kind": "event",
+      "signature": [
+        "string",
+        "int",
+        "string",
+        "string",
+        "string",
+        "int",
+        "int",
+        "int",
+        "int",
+        "int",
+        "int",
+        "bool"
+      ],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    }
+  ],
+  "traces": [],
+  "records": [
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1797076980000000000,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "preview-dft_9-1"
+        },
+        {
+          "int": 41
+        },
+        {
+          "string": "counting"
+        },
+        {
+          "string": ""
+        },
+        {
+          "string": ""
+        },
+        {
+          "int": 1797076804000
+        },
+        {
+          "int": 1797076980000
+        },
+        {
+          "int": 0
+        },
+        {
+          "int": 25
+        },
+        {
+          "int": 0
+        },
+        {
+          "int": 3
+        },
+        {
+          "bool": false
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1797076980000000000,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "preview-dft_12-1"
+        },
+        {
+          "int": 41
+        },
+        {
+          "string": "unavailable"
+        },
+        {
+          "string": "incompatible"
+        },
+        {
+          "string": "parameter_not_found"
+        },
+        {
+          "int": 1797076805000
+        },
+        {
+          "int": 1797076980000
+        },
+        {
+          "int": 0
+        },
+        {
+          "int": 0
+        },
+        {
+          "int": 1
+        },
+        {
+          "int": 3
+        },
+        {
+          "bool": false
+        }
+      ]
+    },
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1797076980000000000,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [
+        {
+          "string": "preview-dft_8-1"
+        },
+        {
+          "int": 41
+        },
+        {
+          "string": "removed"
+        },
+        {
+          "string": "ended"
+        },
+        {
+          "string": ""
+        },
+        {
+          "int": 1797076500000
+        },
+        {
+          "int": 1797076980000
+        },
+        {
+          "int": 100
+        },
+        {
+          "int": 140
+        },
+        {
+          "int": 0
+        },
+        {
+          "int": 9
+        },
+        {
+          "bool": true
+        }
+      ]
+    }
+  ],
+  "otlp_logs_requests_hex": [
+    "0ad6110a690a1a0a0c736572766963652e6e616d65120a0a0861636d652d6170690a2b0a1b6465706c6f796d656e742e656e7669726f6e6d656e742e6e616d65120c0a0a70726f64756374696f6e0a1e0a13736572766963652e696e7374616e63652e696412070a05706f642d6312e8100a100a0e7374727563742e6361707475726512b705090088eef2fd7ff01810091a04494e464f32330a1e7374727563742e6f62736572766174696f6e732e707265766965775f696412110a0f707265766965772d6466745f392d3132290a237374727563742e6f62736572766174696f6e732e636f6e6669675f7265766973696f6e1202182932270a197374727563742e6f62736572766174696f6e732e7374617465120a0a08636f756e74696e6732200a1a7374727563742e6f62736572766174696f6e732e726561736f6e12020a00321e0a187374727563742e6f62736572766174696f6e732e636f646512020a0032330a287374727563742e6f62736572766174696f6e732e636f76657265645f66726f6d5f756e69785f6d73120718a0c3ffd0a63432310a267374727563742e6f62736572766174696f6e732e636f76657265645f746f5f756e69785f6d73120718a0a28ad1a63432210a1b7374727563742e6f62736572766174696f6e732e6d6174636865731202180032240a1e7374727563742e6f62736572766174696f6e732e686f6f6b5f63616c6c731202181932320a2c7374727563742e6f62736572766174696f6e732e756e617661696c61626c655f6f62736572766174696f6e7312021800322a0a247374727563742e6f62736572766174696f6e732e726563656970745f73657175656e636512021803321f0a197374727563742e6f62736572766174696f6e732e66696e616c1202100032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203131613633623336653833633433333761363465343064383065626632313636590088eef2fd7ff01862237374727563742e6f62736572766174696f6e732e707265766965772e7265636569707412da05090088eef2fd7ff01810091a04494e464f32340a1e7374727563742e6f62736572766174696f6e732e707265766965775f696412120a10707265766965772d6466745f31322d3132290a237374727563742e6f62736572766174696f6e732e636f6e6669675f7265766973696f6e12021829322a0a197374727563742e6f62736572766174696f6e732e7374617465120d0a0b756e617661696c61626c65322c0a1a7374727563742e6f62736572766174696f6e732e726561736f6e120e0a0c696e636f6d70617469626c6532310a187374727563742e6f62736572766174696f6e732e636f646512150a13706172616d657465725f6e6f745f666f756e6432330a287374727563742e6f62736572766174696f6e732e636f76657265645f66726f6d5f756e69785f6d7312071888cbffd0a63432310a267374727563742e6f62736572766174696f6e732e636f76657265645f746f5f756e69785f6d73120718a0a28ad1a63432210a1b7374727563742e6f62736572766174696f6e732e6d6174636865731202180032240a1e7374727563742e6f62736572766174696f6e732e686f6f6b5f63616c6c731202180032320a2c7374727563742e6f62736572766174696f6e732e756e617661696c61626c655f6f62736572766174696f6e7312021801322a0a247374727563742e6f62736572766174696f6e732e726563656970745f73657175656e636512021803321f0a197374727563742e6f62736572766174696f6e732e66696e616c1202100032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203630363837663934313032623464353439343736666530333066356464653962590088eef2fd7ff01862237374727563742e6f62736572766174696f6e732e707265766965772e7265636569707412bc05090088eef2fd7ff01810091a04494e464f32330a1e7374727563742e6f62736572766174696f6e732e707265766965775f696412110a0f707265766965772d6466745f382d3132290a237374727563742e6f62736572766174696f6e732e636f6e6669675f7265766973696f6e1202182932260a197374727563742e6f62736572766174696f6e732e737461746512090a0772656d6f76656432250a1a7374727563742e6f62736572766174696f6e732e726561736f6e12070a05656e646564321e0a187374727563742e6f62736572766174696f6e732e636f646512020a0032330a287374727563742e6f62736572766174696f6e732e636f76657265645f66726f6d5f756e69785f6d73120718a0fcecd0a63432310a267374727563742e6f62736572766174696f6e732e636f76657265645f746f5f756e69785f6d73120718a0a28ad1a63432210a1b7374727563742e6f62736572766174696f6e732e6d6174636865731202186432250a1e7374727563742e6f62736572766174696f6e732e686f6f6b5f63616c6c731203188c0132320a2c7374727563742e6f62736572766174696f6e732e756e617661696c61626c655f6f62736572766174696f6e7312021800322a0a247374727563742e6f62736572766174696f6e732e726563656970745f73657175656e636512021809321f0a197374727563742e6f62736572766174696f6e732e66696e616c1202100132430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203035366438653338393335323439343238386135613634633462366565663336590088eef2fd7ff01862237374727563742e6f62736572766174696f6e732e707265766965772e72656365697074"
+  ]
+}

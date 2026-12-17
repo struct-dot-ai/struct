@@ -255,8 +255,8 @@ fn write_record(out: &mut impl Out, header: &Header<'_>, input: &LogInput<'_, '_
         }
     }
     if health::is_builtin(definition) {
-        // A health record names no Observation binding or code location: its stream says
-        // which SDK start sent it.
+        // A built-in record (health or a preview receipt) names no Observation binding or
+        // code location: its stream says which SDK start sent it.
         attribute(
             out,
             LOG_ATTRIBUTES,

@@ -8,8 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use prost::Message;
 use struct_observation_codec::format2::{
-    AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
+    health, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope,
+    Trailer,
 };
 use struct_observation_codec::{Binding, Definition, EncodingDefinition, FieldValue, Value};
 use struct_observations::channel::{channel, ChannelSource, NotAcknowledged, SendError};
@@ -20,6 +23,7 @@ use struct_observations::collector::CollectorSink;
 use struct_observations::combine::Combine;
 use struct_observations::dead_letter_table::{self, ClickHouseDeadLetters};
 use struct_observations::deadletter::{self, Kept, Reader};
+use struct_observations::definitions::built_in;
 use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::process::{self, Origin, Processed};
 use struct_observations::run::{self, TypedWriter};
@@ -1526,6 +1530,71 @@ fn checked_with<'a>(batch: &'a [u8], known: &[&str]) -> Processed<'a> {
         &definitions,
         struct_observation_codec::MAX_OTLP_BYTES,
     )
+}
+
+/// A preview coverage receipt is a built-in event, as health is: it needs no lookup and is
+/// rebuilt as an OTLP log with the batch's stream ID, never written as a typed row.
+#[test]
+fn a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup() {
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let slot = encoder
+        .add_event_definition(preview::receipt(), &health::BINDING)
+        .unwrap();
+    let text = |text| FieldValue::Value(Value::Str(text));
+    let int = |value| FieldValue::Value(Value::Int(value));
+    let fields = [
+        text("preview-dft_9-1"),
+        int(41),
+        text("counting"),
+        text(""),
+        text(""),
+        int(1_797_076_804_000),
+        int(1_797_076_980_000),
+        int(0),
+        int(25),
+        int(0),
+        int(3),
+        FieldValue::Value(Value::Bool(false)),
+    ];
+    encoder
+        .add_event(&Event {
+            slot,
+            time_unix_nano: BASE,
+            trace: None,
+            enclosing_span_id: None,
+            fields: &fields,
+        })
+        .unwrap();
+    let batch = encoder.finish(&Trailer::default()).unwrap();
+    let definitions = process::encoding_ids(&batch)
+        .into_iter()
+        .map(|id| (id, built_in(&id).unwrap()))
+        .collect();
+    let processed = process::process(
+        &batch,
+        Origin::default(),
+        Prefix::none(),
+        &definitions,
+        struct_observation_codec::MAX_OTLP_BYTES,
+    );
+    assert_eq!(processed.accepted(), 1);
+    assert_eq!(processed.event_insert_count(), 0);
+    assert_eq!(processed.request_count(), 1);
+    let request =
+        ExportLogsServiceRequest::decode(processed.request(0).unwrap().as_slice()).unwrap();
+    let log = &request.resource_logs[0].scope_logs[0].log_records[0];
+    assert_eq!(log.event_name, preview::RECEIPT_EVENT_NAME);
+    assert_eq!(log.severity_text, "INFO");
+    let names: Vec<_> = log
+        .attributes
+        .iter()
+        .map(|item| item.key.as_str())
+        .collect();
+    assert_eq!(names.len(), 14);
+    assert_eq!(names[0], "struct.observations.preview_id");
+    assert_eq!(names[11], "struct.observations.final");
+    assert_eq!(names[12], health::STREAM_ID);
+    assert_eq!(names[13], "log.record.uid");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

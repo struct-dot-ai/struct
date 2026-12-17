@@ -4,8 +4,8 @@
 //! until evicted; an ID the lookup does not have is not cached, so it costs a lookup each time.
 //! Every definition a lookup answers is parsed and its hash checked against the ID asked for: a
 //! mismatch is a failed lookup, never "not found". Stored definitions describe events, metrics or
-//! spans. The codec's built-in health and self-metric definitions belong to every batch and are
-//! never looked up.
+//! spans. The codec's built-in event definitions (health and the preview coverage receipt) and
+//! self-metric definitions belong to every batch and are never looked up.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,9 +16,9 @@ use struct_observation_codec::Definition;
 
 use crate::settings;
 
-/// The codec's built-in health and self-metric definitions, shared by every batch.
+/// The codec's built-in event and self-metric definitions, shared by every batch.
 static BUILT_IN: LazyLock<Vec<Arc<Definition>>> = LazyLock::new(|| {
-    [health::condition(), health::representative_id()]
+    health::all()
         .into_iter()
         .map(|definition| Definition::Event(definition.clone()))
         .chain(metrics::all().iter().cloned().map(Definition::Metric))
@@ -130,6 +130,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
+    use struct_observation_codec::format2::preview;
+
     use super::*;
 
     pub const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
@@ -185,12 +187,22 @@ mod tests {
     #[tokio::test]
     async fn built_in_definitions_are_never_asked_for() {
         let condition = health::condition().encoding_id();
+        let representative_id = health::representative_id().encoding_id();
+        let receipt = preview::receipt().encoding_id();
         let refused = metrics::named("struct.capture.refused")
             .unwrap()
             .encoding_id();
         let definitions = Definitions::new(fake(Ok(Vec::new())));
-        let resolved = definitions.resolve(&[condition, refused]).await.unwrap();
-        assert!(resolved.contains_key(&condition));
+        let resolved = definitions
+            .resolve(&[condition, representative_id, receipt, refused])
+            .await
+            .unwrap();
+        for event in [condition, representative_id, receipt] {
+            assert!(matches!(
+                resolved.get(&event).map(|d| d.as_ref()),
+                Some(Definition::Event(_))
+            ));
+        }
         assert!(matches!(
             resolved.get(&refused).map(|d| d.as_ref()),
             Some(Definition::Metric(_))

@@ -14,7 +14,8 @@ use crate::deadletter::DeadLetter;
 /// An OTLP request's signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
-    /// An `ExportLogsServiceRequest`: health records.
+    /// An `ExportLogsServiceRequest`: records under the built-in event definitions (health and
+    /// preview receipts).
     Logs,
     /// An `ExportMetricsServiceRequest`: metric points, or the header's counts and ages.
     Metrics,

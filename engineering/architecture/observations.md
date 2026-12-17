@@ -109,6 +109,40 @@ See `framing_failures_refuse_the_batch` and
 
 Verified by: [malformed.rs](../../crates/struct-observation-codec/tests/format2/malformed.rs)
 
+## OBS-WIRE-4 — Know the built-in event definitions without a lookup
+
+The codec defines three built-in event definitions that every batch may use and the consumer knows
+without a lookup: the health condition (`struct.builtin.health.condition`), its representative ID
+(`struct.builtin.health.representative_id`) and the preview coverage receipt
+(`struct.builtin.preview.receipt`). A receipt reports what one preview covered in one process
+stream, or that the stream could not install it. It carries 12 fields in a fixed order: preview ID,
+configuration revision, state, reason, code, covered from and to (Unix milliseconds), matches, hook
+calls, unavailable Observations, receipt sequence and a final flag. The field order is part of the
+receipt's encoding ID, `7d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6`.
+
+`health::all` lists the three definitions. The consumer's built-in list and the rebuild both read
+from it. A record under any of them stays OTLP and becomes one log row, never a typed row. The
+rebuild replaces the binding attributes with `struct.observations.stream_id`, the batch's stream ID.
+A receipt is always INFO, while a health condition takes its severity from its reason. A stored
+definition whose text names a built-in still needs a lookup, because its server-minted ID differs.
+A consumer that predates a built-in definition refuses its records as unknown, so an SDK must not
+send receipts to a consumer without this definition.
+
+The shared vectors `contracts/sil/wire/format2/health.json` and `preview-receipt.json` carry each
+built-in's canonical JSON and ID, a batch and the OTLP it rebuilds to. The codec writes both vectors,
+and with `STRUCT_WRITE_VECTORS=1` the same tests rewrite them. Other implementations check their
+bytes against them. `contracts/sil/health/preview-receipt.otlp.json` shows the same receipts as
+OTLP/JSON log records, as an SDK's OTel logs path sends them.
+
+See `the_receipt_has_its_published_encoding_id`, `the_health_vector_is_what_the_codec_writes`,
+`the_preview_receipt_vector_is_what_the_codec_writes`, `built_in_definitions_are_never_asked_for`
+and `a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup`.
+
+Verified by: [preview.rs](../../crates/struct-observation-codec/src/format2/preview.rs)
+Verified by: [vectors.rs](../../crates/struct-observation-codec/tests/format2/vectors.rs)
+Verified by: [definitions.rs](../../crates/struct-observations/src/definitions.rs)
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
 ## OBS-READ-1 — Cache only verified definitions
 
 Cache a successful lookup by encoding ID. Look up a missing ID again next time because its definition

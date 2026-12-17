@@ -17,8 +17,9 @@
 //!   [`plan_metrics`] and [`write_metrics`] checked metric points into OTLP metrics requests, and
 //!   [`plan_traces`] and [`write_traces`] checked spans into OTLP traces requests, each within a
 //!   byte cap, cut at the same records every time.
-//! - [`health`] holds the two built-in health definitions, and [`metrics`] the built-in
-//!   self-metric definitions, that the consumer knows without a lookup.
+//! - [`health`] holds the two built-in health definitions and the list of every built-in event
+//!   definition ([`health::all`]), [`preview`] the built-in preview coverage receipt, and
+//!   [`metrics`] the built-in self-metric definitions, that the consumer knows without a lookup.
 //!
 //! Format 1 stays beside it until the SDK and ingest switch; nothing here changes what format 1
 //! means.
@@ -29,6 +30,7 @@ mod logs;
 mod metric_otlp;
 pub mod metrics;
 mod parse;
+pub mod preview;
 mod record;
 mod traces;
 

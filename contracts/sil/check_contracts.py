@@ -805,6 +805,83 @@ def check_health(scope: dict) -> None:
         require(health_value_problems(broken) != [], f"health: the type check accepts {key} as {wrong}")
 
 
+PREVIEW_RECEIPT_FIELDS = {
+    "preview_id": "stringValue", "config_revision": "intValue", "state": "stringValue", "reason": "stringValue",
+    "code": "stringValue", "covered_from_unix_ms": "intValue", "covered_to_unix_ms": "intValue",
+    "matches": "intValue", "hook_calls": "intValue", "unavailable_observations": "intValue",
+    "receipt_sequence": "intValue", "final": "boolValue",
+}
+
+
+def receipt_value_problems(record: dict) -> list[str]:
+    """What is wrong with a preview receipt's attribute value types, if anything."""
+    wrappers = {"struct.observations." + name: wrapper for name, wrapper in PREVIEW_RECEIPT_FIELDS.items()}
+    problems = []
+    for item in record["attributes"]:
+        key, value = item["key"], item["value"]
+        wrapper = wrappers.get(key, "stringValue")
+        inner = value.get(wrapper) if set(value) == {wrapper} else None
+        if wrapper == "intValue":
+            ok = isinstance(inner, str) and re.fullmatch(r"-?[0-9]+", inner) is not None and -(2**63) <= int(inner) < 2**63
+        elif wrapper == "boolValue":
+            ok = isinstance(inner, bool)
+        else:
+            ok = isinstance(inner, str)
+        if not ok:
+            problems.append(f"preview receipt: {key} is a {wrapper}")
+    return problems
+
+
+def check_preview_receipt(scope: dict) -> None:
+    """Preview coverage receipts as the consumer rebuilds them under the built-in receipt
+    definition, and as an SDK's OTel logs path sends them: the twelve fields in order, then the
+    stream ID and the event ID. Always INFO."""
+    reasons = set(load(ROOT / "health/reason-mapping.json")["health_reasons"])
+    path = ROOT / "health/preview-receipt.otlp.json"
+    document = load(path)
+    check_names(path, document)
+    check_resources(path, document, scope)
+    for instrumentation in [n["scope"] for n in walk(document) if isinstance(n, dict) and "scope" in n]:
+        require(instrumentation["name"] == "struct.capture", f"{path.name}: instrumentation scope (R36)")
+        require(not instrumentation.get("version"), f"{path.name}: receipt scope has no version")
+    states = set()
+    for batch in records_in(document, "logRecords"):
+        for record in batch:
+            require(record["eventName"] == "struct.observations.preview.receipt", "preview receipt: event name")
+            require(record["severityNumber"] == 9 and record["severityText"] == "INFO", "preview receipt: always INFO")
+            names = [item["key"] for item in record["attributes"]]
+            require(names == ["struct.observations." + name for name in PREVIEW_RECEIPT_FIELDS]
+                    + ["struct.observations.stream_id", "log.record.uid"],
+                    "preview receipt: exactly the built-in definition's fields, the stream ID and the event ID")
+            problems = receipt_value_problems(record)
+            for problem in problems:
+                require(False, problem)
+            if problems:
+                continue
+            values = attribute_map(record["attributes"])
+            for name in ("struct.observations.stream_id", "log.record.uid"):
+                require(re.fullmatch(r"[0-9a-f]{32}", values[name]) is not None, f"preview receipt: {name} is 32 lowercase hex")
+            state, reason = values["struct.observations.state"], values["struct.observations.reason"]
+            states.add(state)
+            allowed = {"counting": reasons | {""}, "unavailable": reasons, "removed": {"ended", "shutdown"}}
+            require(reason in allowed.get(state, set()), f"preview receipt: reason {reason!r} for state {state!r}")
+            if state == "unavailable":
+                require(values["struct.observations.matches"] == "0" and values["struct.observations.hook_calls"] == "0",
+                        "preview receipt: an unavailable stream counts nothing")
+            require(int(values["struct.observations.covered_from_unix_ms"]) <= int(values["struct.observations.covered_to_unix_ms"]),
+                    "preview receipt: coverage starts before it ends")
+            require(int(values["struct.observations.receipt_sequence"]) >= 1, "preview receipt: sequence starts at 1")
+            require(int(record["timeUnixNano"]) == int(values["struct.observations.covered_to_unix_ms"]) * 1_000_000,
+                    "preview receipt: the record time is the end of what it covers")
+    require(states == {"counting", "unavailable", "removed"}, "preview receipt: one example of each state")
+    sample = next(record for batch in records_in(document, "logRecords") for record in batch)
+    for key, wrong in (("struct.observations.matches", {"stringValue": "1"}),
+                       ("struct.observations.final", {"stringValue": "true"})):
+        broken = json.loads(json.dumps(sample))
+        next(item for item in broken["attributes"] if item["key"] == key)["value"] = wrong
+        require(receipt_value_problems(broken) != [], f"preview receipt: the type check accepts {key} as {wrong}")
+
+
 def check_selection(validator) -> None:
     mapping = load(ROOT / "health/reason-mapping.json")
     names = set()
@@ -945,7 +1022,11 @@ def check_encoding() -> None:
         require(vector["encoding_id"] == hashlib.sha256(text.encode("utf-8")).hexdigest(), f"{name}: encoding ID")
 
 
-WIRE_FORMAT2_VECTORS = ("events.json", "health.json", "invalid.json", "spans-and-metric-points.json")
+WIRE_FORMAT2_VECTORS = (
+    "events.json", "health.json", "invalid.json", "preview-receipt.json", "spans-and-metric-points.json",
+)
+# Vectors whose entries name the codec's built-in definitions, which travel in the vector.
+WIRE_FORMAT2_BUILTIN_VECTORS = ("health.json", "preview-receipt.json")
 WIRE_FORMAT2_KEYS = [
     "batch_hex", "definitions", "description", "entries", "header", "otlp_logs_requests_hex", "records", "traces",
 ]
@@ -993,11 +1074,11 @@ def check_wire_format2() -> None:
                 require(case["refused"] in ("batch", "record 0"), f"{name}: {case['name']}: refused")
             continue
         builtins = vector.get("builtin_definitions", [])
-        expected_keys = sorted(WIRE_FORMAT2_KEYS + (["builtin_definitions"] if name == "health.json" else []))
+        expected_keys = sorted(WIRE_FORMAT2_KEYS + (["builtin_definitions"] if name in WIRE_FORMAT2_BUILTIN_VECTORS else []))
         require(sorted(vector) == expected_keys, f"{name}: keys")
         batch_hex(vector["batch_hex"], name)
         ids = {}
-        # The built-in health definitions travel in the vector: their ID is the SHA-256 of their
+        # The built-in definitions travel in the vector: their ID is the SHA-256 of their
         # canonical JSON, as for any definition, and the canonical text is the sorted, compact form.
         for builtin in builtins:
             canonical = builtin["canonical"]
@@ -1039,6 +1120,7 @@ def main() -> int:
             overlays[record["overlayId"]] = record["expiresAt"]
     check_records(states, scope, overlays)
     check_health(scope)
+    check_preview_receipt(scope)
     check_selection(validator)
     check_encoding()
     check_wire_format2()

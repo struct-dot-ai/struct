@@ -133,3 +133,17 @@ shared accounting or block on an inherited lock.
 See the test `test_a_forked_child_records_nothing_through_its_parents_runtime`.
 
 Verified by: [native_test.rb](../../sdks/native/ruby/test/native_test.rb)
+
+## NATIVE-CORE-13 — Match the built-in record vectors
+
+Health records and preview coverage receipts use the codec's built-in event definitions. An SDK
+that sends them must encode the inputs in `contracts/sil/wire/format2/health.json` and
+`preview-receipt.json` to the same batch bytes. An SDK that sends them as OTel logs must match the
+records in `contracts/sil/health/`. The codec writes the vectors, and `check_contracts.py` checks the
+encoding IDs and each receipt's field order, value types and INFO severity. A field added, moved or
+retyped changes the encoding ID, and the consumer refuses the record as unknown.
+
+See the tests `the_health_vector_is_what_the_codec_writes` and
+`the_preview_receipt_vector_is_what_the_codec_writes`.
+
+Verified by: [vectors.rs](../../crates/struct-observation-codec/tests/format2/vectors.rs)

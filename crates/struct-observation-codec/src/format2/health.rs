@@ -13,6 +13,10 @@
 //! record of either gets `struct.observations.stream_id` (the batch's stream ID: each SDK start
 //! and each re-armed fork has its own) in place of the binding attributes, and a condition's
 //! severity comes from its reason ([`severity`]).
+//!
+//! [`all`] lists every built-in event definition: these two and the preview coverage receipt
+//! ([`super::preview::receipt`]). [`builtin`] finds one of them by encoding ID, and the rebuild
+//! treats a record of any of them as described here.
 
 use std::sync::LazyLock;
 
@@ -87,9 +91,15 @@ pub fn representative_id() -> &'static EncodingDefinition {
     &REPRESENTATIVE_ID
 }
 
-/// The built-in definition with this encoding ID, if it is one.
+/// Every built-in event definition: the health condition, the representative ID and the preview
+/// coverage receipt. The consumer knows each without a lookup.
+pub fn all() -> [&'static EncodingDefinition; 3] {
+    [condition(), representative_id(), super::preview::receipt()]
+}
+
+/// The built-in event definition with this encoding ID, if it is one.
 pub fn builtin(encoding_id: &[u8; 32]) -> Option<&'static EncodingDefinition> {
-    [condition(), representative_id()]
+    all()
         .into_iter()
         .find(|definition| definition.encoding_id() == *encoding_id)
 }
@@ -119,7 +129,7 @@ mod tests {
 
     #[test]
     fn the_built_ins_are_valid_definitions() {
-        for definition in [condition(), representative_id()] {
+        for definition in all() {
             let parsed = EncodingDefinition::from_json(definition.canonical_bytes()).unwrap();
             assert_eq!(&parsed, definition);
         }
@@ -133,7 +143,14 @@ mod tests {
             representative_id().event_name(),
             REPRESENTATIVE_ID_EVENT_NAME
         );
-        assert_eq!(builtin(&condition().encoding_id()), Some(condition()));
+        for definition in all() {
+            assert_eq!(builtin(&definition.encoding_id()), Some(definition));
+        }
+        let ids: std::collections::HashSet<_> = all()
+            .iter()
+            .map(|definition| definition.encoding_id())
+            .collect();
+        assert_eq!(ids.len(), all().len());
         assert_eq!(builtin(&[0; 32]), None);
     }
 }
