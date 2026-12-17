@@ -125,11 +125,12 @@ const V1_NO_LIMIT: u64 = 1 << 62;
 /// mount that shows them, from `/proc/self/cgroup` and `/proc/self/mountinfo`: v2's `memory.max`
 /// under `cgroup2` mounts, or v1's `memory.limit_in_bytes` under mounts of the `memory`
 /// controller. A mount's root is the part of the cgroup path the mount does not show; a mount
-/// whose root does not contain the path shows none of its cgroups. When no mount contains it (a
-/// cgroup namespace whose root the mount table names from outside), the path is read below each
-/// mount where it leads to the process's own cgroup (`is_own`: its `cgroup.procs` lists the
-/// process), with the cgroups above it up to the mount, and the other mounts are not read. Only
-/// when it leads to the process's cgroup below no mount is each mount's own directory read.
+/// whose root does not contain the path shows none of its cgroups. Where the path leads to the
+/// process's own cgroup (`is_own`: its `cgroup.procs` lists the process), either below a mount
+/// whose root contains it or, in a cgroup namespace whose root the mount table names from outside,
+/// below the mount itself, only those mounts are read, each with the cgroups above it up to the
+/// mount. Otherwise every mount whose root contains the path is read; and when none does, each
+/// mount's own directory.
 fn limit_files_seen(cgroup: &str, mountinfo: &str, is_own: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for line in cgroup.lines() {
@@ -161,18 +162,31 @@ fn limit_files_seen(cgroup: &str, mountinfo: &str, is_own: impl Fn(&Path) -> boo
                 rest.map(|rest| (rest, mount.as_str()))
             })
             .collect();
-        if shown.is_empty() {
-            let own: Vec<&str> = mounts
-                .iter()
-                .map(|(_, mount)| mount.as_str())
-                .filter(|mount| is_own(&below(mount, path)))
-                .collect();
-            if own.is_empty() {
-                files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
+        // Where the path leads to the process's own cgroup, through a mount that names it or
+        // below a namespace's mount, only those are read: a mount whose root merely precedes the
+        // path textually (a full hierarchy bound beside a namespace's) may show other cgroups.
+        let own_shown: Vec<(&str, &str)> = shown
+            .iter()
+            .copied()
+            .filter(|(rest, mount)| is_own(&below(mount, rest)))
+            .collect();
+        let own_below: Vec<&str> = mounts
+            .iter()
+            .map(|(_, mount)| mount.as_str())
+            .filter(|mount| is_own(&below(mount, path)))
+            .filter(|mount| !own_shown.iter().any(|(_, shown)| shown == mount))
+            .collect();
+        if !own_shown.is_empty() || !own_below.is_empty() {
+            for (rest, mount) in own_shown {
+                up_to(&mut files, mount, rest, file);
             }
-            for mount in own {
+            for mount in own_below {
                 up_to(&mut files, mount, path, file);
             }
+            continue;
+        }
+        if shown.is_empty() {
+            files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
             continue;
         }
         for (rest, mount) in shown {
@@ -403,6 +417,31 @@ mod tests {
         assert_eq!(
             limit_files("0::/\n", mountinfo),
             [PathBuf::from("/sys/fs/cgroup/memory.max")]
+        );
+    }
+
+    #[test]
+    fn a_full_hierarchy_bind_does_not_hide_the_namespace_mount_that_holds_the_process() {
+        // The process's namespace root is `/kubepods/pod1`, which its own mount shows; a bind of
+        // the whole hierarchy (root `/`) matches the path textually but shows another cgroup.
+        let namespace = "1000 999 0:26 /kubepods/pod1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let host = "41 23 0:26 / /host-cgroup rw - cgroup2 cgroup2 rw\n";
+        let own = |dir: &Path| dir == Path::new("/sys/fs/cgroup/worker");
+        for mountinfo in [format!("{namespace}{host}"), format!("{host}{namespace}")] {
+            assert_eq!(
+                limit_files_seen("0::/worker\n", &mountinfo, own),
+                [
+                    "/sys/fs/cgroup/worker/memory.max",
+                    "/sys/fs/cgroup/memory.max"
+                ]
+                .map(PathBuf::from)
+            );
+        }
+        // Where the full bind does lead to the process's cgroup, it is read with its ancestors.
+        let own = |dir: &Path| dir == Path::new("/host-cgroup/worker");
+        assert_eq!(
+            limit_files_seen("0::/worker\n", host, own),
+            ["/host-cgroup/worker/memory.max", "/host-cgroup/memory.max"].map(PathBuf::from)
         );
     }
 
