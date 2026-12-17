@@ -678,9 +678,39 @@ async fn write_missing(
                 started,
                 "insert into observation_events (missing rows)",
                 || async move {
-                    let attempt = body.clone().into();
-                    let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
-                    let result = combine::send_events(clickhouse, send).await;
+                    // The attempt runs to its end in a task of its own, holding the seed and its
+                    // bytes, even if this repair's caller is cancelled: no other writer takes the
+                    // seed and reads its positions while this insert can still commit.
+                    let attempt: reqwest::Body = body.clone().into();
+                    let (writer, keep) = (clickhouse.clone(), recovery.keep());
+                    let owned: Vec<(String, String)> = columns
+                        .iter()
+                        .map(|(name, kind)| (name.to_string(), kind.to_string()))
+                        .collect();
+                    let result = tokio::spawn(async move {
+                        let columns: Vec<(&str, &str)> = owned
+                            .iter()
+                            .map(|(name, kind)| (name.as_str(), kind.as_str()))
+                            .collect();
+                        let send = |query_id: String| {
+                            let (writer, columns) = (&writer, &columns);
+                            async move {
+                                writer
+                                    .insert_held_as(
+                                        Some(&query_id),
+                                        typed::EVENTS,
+                                        columns,
+                                        attempt,
+                                    )
+                                    .await
+                            }
+                        };
+                        let result = combine::send_events(&writer, send).await;
+                        drop(keep);
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("repair insert task: {error}")));
                     let Err(error) = result else {
                         return Ok(None);
                     };

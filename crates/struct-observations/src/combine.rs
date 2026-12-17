@@ -130,70 +130,104 @@ fn signature(positions: &[u16]) -> Signature {
 /// Own a position check and any repair. The input rows are discarded before
 /// rebuilding, but their reservation stays with this claim until it finishes.
 pub struct Recovery {
-    seed: [u8; 16],
-    previous: Option<State>,
-    signature: Signature,
-    seen: Arc<Mutex<Seen>>,
-    claim: Option<watch::Sender<Option<Signature>>>,
+    hold: Arc<Hold>,
     pub(crate) positions: Vec<u16>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    /// The seed, as the writers sharing the table gave it to this one, until the repair ends.
-    taken: Option<Taken>,
-    /// Where a repair dropped before it ends drains its inserts before giving the seed back.
-    drain_on: Option<Arc<ClickHouse>>,
+    /// The seed, as the writers sharing the table gave it to this one, until the repair and any
+    /// insert attempt it started have ended.
+    taken: Option<Arc<Taken>>,
 }
 
 impl Recovery {
-    pub fn seed(&self) -> [u8; 16] {
-        self.seed
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        seed: [u8; 16],
+        previous: Option<State>,
+        signature: Signature,
+        seen: Arc<Mutex<Seen>>,
+        claim: watch::Sender<Option<Signature>>,
+        positions: Vec<u16>,
+        held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        taken: Option<Arc<Taken>>,
+    ) -> Recovery {
+        Recovery {
+            hold: Arc::new(Hold {
+                seed,
+                signature,
+                seen,
+                open: Mutex::new(Some((previous, claim))),
+            }),
+            positions,
+            _held: held,
+            taken,
+        }
     }
 
-    pub fn stored(mut self, inserted: bool) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let prior = self.previous.as_ref().and_then(State::since);
+    pub fn seed(&self) -> [u8; 16] {
+        self.hold.seed
+    }
+
+    /// What one insert attempt of this repair holds until it ends, even if the repair is dropped
+    /// first: this process's claim on the seed, the seed as the writers sharing the table gave
+    /// it, and the reserved bytes.
+    pub(crate) fn keep(&self) -> Keep {
+        Keep {
+            _hold: self.hold.clone(),
+            _taken: self.taken.clone(),
+            _held: self._held.clone(),
+        }
+    }
+
+    pub fn stored(self, inserted: bool) {
+        let hold = &self.hold;
+        let Some((previous, claim)) = hold
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let mut seen = hold.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let prior = previous.as_ref().and_then(State::since);
         if let Some(at) = prior {
-            seen.order.remove(&(at, self.seed));
+            seen.order.remove(&(at, hold.seed));
         }
         let now = Instant::now();
         if let Some(at) = if inserted { Some(now) } else { prior } {
-            seen.remember(self.seed, State::Stored(at, self.signature));
+            seen.remember(hold.seed, State::Stored(at, hold.signature));
         } else {
             // An overflow lookup found old data. A read is not a fresh insert:
             // leave it uncached rather than displacing a newer stored seed.
             seen.evicted = true;
-            seen.states.remove(&self.seed);
+            seen.states.remove(&hold.seed);
         }
-        if let Some(claim) = self.claim.take() {
-            let _ = claim.send(Some(self.signature));
-        }
+        let _ = claim.send(Some(hold.signature));
     }
 }
 
-impl std::fmt::Debug for Recovery {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Recovery")
-            .field("seed", &hex::encode(self.seed))
-            .finish_non_exhaustive()
-    }
+/// This process's claim on a seed under repair: a copy of the batch waits for it. A repair dropped
+/// before [`Recovery::stored`] gives it up only once every insert attempt it started has ended.
+struct Hold {
+    seed: [u8; 16],
+    signature: Signature,
+    seen: Arc<Mutex<Seen>>,
+    open: Mutex<Option<Open>>,
 }
 
-impl Drop for Recovery {
+/// An unsettled claim: the seed's state before it, and the sender its waiters watch.
+type Open = (Option<State>, watch::Sender<Option<Signature>>);
+
+impl Drop for Hold {
     fn drop(&mut self) {
-        if self.claim.is_some() {
-            // A repair's insert may already be on its way. The other writers get the seed back
-            // only once this database holds no event insert, so none of them reads its stored
-            // positions while that insert can still commit.
-            if let (Some(taken), Some(clickhouse)) = (self.taken.take(), self.drain_on.take()) {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _draining = clickhouse.event_writes.write().await;
-                        drain(&clickhouse).await;
-                        drop(taken);
-                    });
-                }
-            }
+        let open = self
+            .open
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((previous, _claim)) = open {
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(previous) = self.previous.take() {
+            if let Some(previous) = previous {
                 seen.remember(self.seed, previous);
             } else {
                 // A cancelled repair may have committed a subset.
@@ -201,6 +235,21 @@ impl Drop for Recovery {
                 seen.states.remove(&self.seed);
             }
         }
+    }
+}
+
+/// One repair insert attempt's hold on its claim, its seed and its bytes ([`Recovery::keep`]).
+pub(crate) struct Keep {
+    _hold: Arc<Hold>,
+    _taken: Option<Arc<Taken>>,
+    _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl std::fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recovery")
+            .field("seed", &hex::encode(self.hold.seed))
+            .finish_non_exhaustive()
     }
 }
 
@@ -309,7 +358,6 @@ impl Seen {
 
 /// The process's combined writer. Its task starts with it, on the caller's runtime.
 pub struct Combiner {
-    clickhouse: Arc<ClickHouse>,
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
@@ -341,7 +389,7 @@ impl Combiner {
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
         tokio::spawn(serve(
-            clickhouse.clone(),
+            clickhouse,
             receiver,
             seen.clone(),
             loaded_tx,
@@ -349,7 +397,6 @@ impl Combiner {
             shared.clone().map(|shared| (shared, jobs.downgrade())),
         ));
         Self {
-            clickhouse: Arc::new(clickhouse),
             jobs,
             seen,
             loaded,
@@ -433,17 +480,16 @@ impl Combiner {
                         let (claim, receiver) = watch::channel(None);
                         let previous = seen.states.insert(seed, State::Writing(receiver));
                         let rows = rows.take().expect("recovery owns the input");
-                        Err(Recovery {
+                        Err(Recovery::new(
                             seed,
                             previous,
                             signature,
-                            seen: self.seen.clone(),
-                            claim: Some(claim),
-                            positions: rows.positions,
-                            _held: rows.held.map(Arc::new),
-                            taken: None,
-                            drain_on: None,
-                        })
+                            self.seen.clone(),
+                            claim,
+                            rows.positions,
+                            rows.held.map(Arc::new),
+                            None,
+                        ))
                     }
                 }
             };
@@ -452,18 +498,14 @@ impl Combiner {
                 Err(mut recovery) => {
                     // The repair checks stored positions, so only another writer's write waits.
                     if let Some(shared) = &self.shared {
-                        recovery.taken = Some(take(shared, seed).await);
-                        recovery.drain_on = Some(self.clickhouse.clone());
+                        recovery.taken = Some(Arc::new(take(shared, seed).await));
                     }
                     return Written::Separately(recovery);
                 }
             };
             if let Some(rx) = repair {
                 let result = rx.await;
-                if let Ok(mut recovery) = result {
-                    if recovery.taken.is_some() {
-                        recovery.drain_on = Some(self.clickhouse.clone());
-                    }
+                if let Ok(recovery) = result {
                     return Written::Separately(recovery);
                 }
             }
@@ -541,17 +583,16 @@ fn hand_back(
     seen: &Arc<Mutex<Seen>>,
     held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) {
-    let recovery = Recovery {
-        seed: job.rows.seed,
-        previous: None,
-        signature: job.signature,
-        seen: seen.clone(),
-        claim: Some(job.claim),
-        positions: job.rows.positions,
-        _held: held.or_else(|| job.rows.held.map(Arc::new)),
-        taken: job.taken,
-        drain_on: None,
-    };
+    let recovery = Recovery::new(
+        job.rows.seed,
+        None,
+        job.signature,
+        seen.clone(),
+        job.claim,
+        job.rows.positions,
+        held.or_else(|| job.rows.held.map(Arc::new)),
+        job.taken.map(Arc::new),
+    );
     let _ = job.repair.send(recovery);
 }
 
@@ -869,37 +910,49 @@ async fn assemble(
     }
 }
 
-/// A timeout can leave later partitions of a block committing after the
-/// first are already visible. Do not split it into repairs during that gap.
-/// Normal writes share the lock. An uncertain result takes it exclusively
-/// so a steady stream of new groups cannot prevent the table from draining.
-pub(crate) async fn send_events(
-    clickhouse: &ClickHouse,
-    send: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let result = {
-        let _writing = clickhouse.event_writes.read().await;
-        send.await
-    };
+/// One events insert attempt, sent by `send` with the query ID it is given. A timeout can leave
+/// later partitions of a block committing after the first are already visible, so after an
+/// uncertain result this waits until ClickHouse no longer holds that attempt, queued or running,
+/// before anything reads its positions. Other inserts into the table, this process's or another
+/// writer's, do not hold it up.
+pub(crate) async fn send_events<F, Fut>(clickhouse: &ClickHouse, send: F) -> Result<(), String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let query_id = attempt_id();
+    let result = send(query_id.clone()).await;
     if result.is_err() {
-        let _draining = clickhouse.event_writes.write().await;
-        drain(clickhouse).await;
+        let sql = attempt_query(&query_id);
+        crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
+            let held = clickhouse.select(&sql).await?;
+            if held.trim() == "0" {
+                Ok(())
+            } else {
+                Err(format!("insert {query_id} still in ClickHouse"))
+            }
+        })
+        .await;
     }
     result
 }
 
-/// Wait until ClickHouse holds no insert into this database's events table, queued or running.
-async fn drain(clickhouse: &ClickHouse) {
-    let sql = busy_query(clickhouse.database());
-    crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
-        let busy = clickhouse.select(&sql).await?;
-        if busy.trim() == "0" {
-            Ok(())
-        } else {
-            Err(format!("pending event inserts: {}", busy.trim()))
-        }
-    })
-    .await;
+/// A query ID no other insert attempt shares: this process's random prefix and a count.
+fn attempt_id() -> String {
+    static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let process = *PROCESS.get_or_init(rand::random);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("struct-observations-{process:016x}-{count}")
+}
+
+/// Whether ClickHouse still holds the insert `query_id`: running, or queued for an asynchronous
+/// flush.
+fn attempt_query(query_id: &str) -> String {
+    format!(
+        "SELECT (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
+         (SELECT count() FROM system.asynchronous_inserts WHERE has(entries.query_id, '{query_id}'))"
+    )
 }
 
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
@@ -925,8 +978,12 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         started,
         "insert into observation_events (combined)",
         || async move {
-            let attempt = payload.clone().into();
-            let send = clickhouse.insert_direct(typed::EVENTS, columns, native, attempt);
+            let attempt: reqwest::Body = payload.clone().into();
+            let send = |query_id: String| async move {
+                clickhouse
+                    .insert_direct_as(Some(&query_id), typed::EVENTS, columns, native, attempt)
+                    .await
+            };
             match send_events(clickhouse, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's

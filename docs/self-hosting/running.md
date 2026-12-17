@@ -202,7 +202,9 @@ There were six monitors, and failed spans went to each copy in turn for seven mi
 - Every span a copy answered with `200` was stored once, with the one exception below.
 - An Observation batch is stored at least once. A batch an SDK sends again to a different copy,
   for example after a timeout, can be stored twice: each copy remembers only the batches it
-  stored itself. A batch sent again to the same copy is stored once.
+  stored itself. A batch sent again to the same copy is stored once if it comes within 300 seconds
+  of being stored, or while it is among that copy's 10,000 most recently stored batches. Outside
+  both, it can be stored again.
 - Each monitor was checked once a minute by one copy, never by two. Each alert was sent once: one
   `firing` alert for each monitor, and one `resolved` alert for each monitor whose failed spans
   stopped.

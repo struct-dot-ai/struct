@@ -162,15 +162,27 @@ pub struct ClickHouse {
     settings: Settings,
     permits: Arc<Semaphore>,
     reads: Arc<Semaphore>,
-    pub(crate) event_writes: Arc<tokio::sync::RwLock<()>>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
     flush: Flush,
     /// The combined event writer, started on first use: one installation's server without Kafka.
-    combine: Option<(Combine, Arc<OnceLock<Combiner>>)>,
-    /// What the combined writer shares with other writers of the same tables, if any.
-    shared: Option<Arc<dyn SharedSeeds>>,
+    combine: Option<(Combine, Arc<Combining>)>,
+}
+
+/// One combined writer, shared by a client and its clones: what it shares with other writers of
+/// the same tables, and the writer once started. Setting what it shares and starting it take the
+/// same lock, so a writer never starts without what was set before it.
+#[derive(Default)]
+struct Combining {
+    shared: Mutex<Sharing>,
+    writer: OnceLock<Combiner>,
+}
+
+#[derive(Default)]
+struct Sharing {
+    with: Option<Arc<dyn SharedSeeds>>,
+    started: bool,
 }
 
 impl ClickHouse {
@@ -200,12 +212,10 @@ impl ClickHouse {
             settings,
             permits: Arc::new(Semaphore::new(permits)),
             reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
-            event_writes: Arc::default(),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
             combine: None,
-            shared: None,
         })
     }
 
@@ -228,25 +238,54 @@ impl ClickHouse {
     /// ([`crate::combine`]). Exact for a process that sees every batch, such as one installation's
     /// server without Kafka; writers that share the table also need [`ClickHouse::sharing`].
     pub fn combining(mut self, combine: Combine) -> Self {
-        self.combine = Some((combine, Arc::new(OnceLock::new())));
+        self.combine = Some((combine, Arc::default()));
         self
     }
 
-    /// This client's combined writer, asking `shared` about each group's seeds before its insert
-    /// ([`crate::shared`]): for several writers combining into one table.
-    pub fn sharing(mut self, shared: Arc<dyn SharedSeeds>) -> Self {
-        self.shared = Some(shared);
+    /// This client's combined writer, and its clones', asking `shared` about each group's seeds
+    /// before its insert ([`crate::shared`]): for several writers combining into one table. Set it
+    /// after [`ClickHouse::combining`] and before the writer starts, on first use.
+    ///
+    /// # Panics
+    ///
+    /// Without [`ClickHouse::combining`], once the writer has started, or when it already shares.
+    pub fn sharing(self, shared: Arc<dyn SharedSeeds>) -> Self {
+        let (_, combining) = self
+            .combine
+            .as_ref()
+            .expect("sharing configures the combined writer: call combining first");
+        let mut sharing = combining
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !sharing.started,
+            "set sharing before the combined writer starts"
+        );
+        assert!(
+            sharing.with.is_none(),
+            "the combined writer already shares seeds"
+        );
+        sharing.with = Some(shared);
+        drop(sharing);
         self
     }
 
     /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.
     pub fn combiner(&self) -> Option<&Combiner> {
-        let (combine, combiner) = self.combine.as_ref()?;
-        Some(combiner.get_or_init(|| {
+        let (combine, combining) = self.combine.as_ref()?;
+        Some(combining.writer.get_or_init(|| {
             let mut plain = self.clone();
             plain.combine = None;
-            plain.shared = None;
-            match self.shared.clone() {
+            let shared = {
+                let mut sharing = combining
+                    .shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                sharing.started = true;
+                sharing.with.clone()
+            };
+            match shared {
                 Some(shared) => Combiner::start_sharing(plain, *combine, shared),
                 None => Combiner::start(plain, *combine),
             }
@@ -333,6 +372,17 @@ impl ClickHouse {
         columns: &[(&str, &str)],
         body: reqwest::Body,
     ) -> Result<(), String> {
+        self.insert_held_as(None, table, columns, body).await
+    }
+
+    /// [`ClickHouse::insert_held`], with the attempt's own `query_id` when given.
+    pub(crate) async fn insert_held_as(
+        &self,
+        query_id: Option<&str>,
+        table: &str,
+        columns: &[(&str, &str)],
+        body: reqwest::Body,
+    ) -> Result<(), String> {
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         let flush = self.flush.settings();
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
@@ -342,6 +392,7 @@ impl ClickHouse {
                 .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
         );
         query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
+        query.extend(query_id.map(|id| ("query_id", id)));
         self.send(table, &query, body).await
     }
 
@@ -356,12 +407,26 @@ impl ClickHouse {
         native: bool,
         body: reqwest::Body,
     ) -> Result<(), String> {
+        self.insert_direct_as(None, table, columns, native, body)
+            .await
+    }
+
+    /// [`ClickHouse::insert_direct`], with the attempt's own `query_id` when given.
+    pub(crate) async fn insert_direct_as(
+        &self,
+        query_id: Option<&str>,
+        table: &str,
+        columns: &[(&str, &str)],
+        native: bool,
+        body: reqwest::Body,
+    ) -> Result<(), String> {
         let mut statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         if native {
             statement = statement.replace("FORMAT RowBinaryWithNamesAndTypes", "FORMAT Native");
         }
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
         query.extend(DIRECT_INSERT_SETTINGS);
+        query.extend(query_id.map(|id| ("query_id", id)));
         self.send(table, &query, body).await
     }
 
