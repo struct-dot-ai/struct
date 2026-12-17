@@ -14,43 +14,71 @@ def change(method, path, **data):
     args = ["gh", "api", "-X", method, f"repos/{REPOSITORY}/{path}"]
     if data:
         args += ["--input", "-"]
-    response = subprocess.run(args, input=json.dumps(data), text=True, capture_output=True)
+    response = subprocess.run(args, input=json.dumps(data), text=True, capture_output=True, timeout=30)
     if response.returncode:
         raise RuntimeError(f"GitHub could not update {path}")
     return json.loads(response.stdout or "{}")
 
 
-def begin(api, event, url):
+def begin(api, event, url, emit=lambda **values: None):
     try:
         _, revision, _ = authorize(api, event)
     except Skip:
         return {}
+    emit(target=revision.head)
     result = {"head": revision.head}
     check = change("POST", "check-runs", name="PR Review", head_sha=revision.head,
                    status="in_progress", details_url=url)
     result["check"] = int(check["id"])
+    emit(check=result["check"])
     try:
-        reaction = change("POST", f"issues/{revision.number}/reactions", content="eyes")
+        # Scope reactions to the triggering comment so simultaneous reviews
+        # cannot clear one another's progress.
+        path = f"issues/comments/{int(event['comment']['id'])}/reactions"
+        reaction = change("POST", path, content="eyes")
         if reaction.get("id"):
             result["reaction"] = int(reaction["id"])
-    except RuntimeError:
+    except (RuntimeError, subprocess.TimeoutExpired):
         print("::warning::Could not add the review reaction")
+    emit(head=revision.head, reaction=result.get("reaction", ""))
     return result
 
 
+def recover_check(env, url):
+    # A runner can die after the API creates a check and before it exports
+    # the ID. Match only this workflow run's check on the authorized SHA.
+    for page in range(1, 11):
+        rows = change("GET", f"commits/{env['TARGET']}/check-runs"
+                      f"?check_name=PR%20Review&filter=all&per_page=100&page={page}")["check_runs"]
+        for row in rows:
+            if (row["app"]["id"] == 15368 and row["details_url"] == url
+                    and row["head_sha"] == env["TARGET"] and row["name"] == "PR Review"):
+                return int(row["id"])
+        if len(rows) < 100:
+            break
+    return None
+
+
 def finish(number, url, env):
-    check = int(env["CHECK_ID"])
+    check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
+    if not check:
+        return
     issue = f"issues/{number}"
     state = env["REVIEW_STATE"]
     failed = env["JOB_RESULT"] == "failure"
     delivered = state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
-    if env.get("REACTION_ID"):
-        try:
-            change("DELETE", f"{issue}/reactions/{int(env['REACTION_ID'])}")
-        except RuntimeError:
-            print("::warning::Could not clear the review reaction")
+    reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
+    try:
+        if env.get("REACTION_ID"):
+            change("DELETE", f"{reactions}/{int(env['REACTION_ID'])}")
+        else:
+            for row in change("GET", reactions + "?content=eyes&per_page=100"):
+                if row["user"]["login"] == "github-actions[bot]":
+                    change("DELETE", f"{reactions}/{int(row['id'])}")
+    except (RuntimeError, subprocess.TimeoutExpired):
+        print("::warning::Could not clear the review reaction")
     if failed:
         change("POST", f"{issue}/comments", body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
     elif delivered:
@@ -63,7 +91,7 @@ def finish(number, url, env):
                 # Already present, or unavailable. Attaching the label must succeed.
                 pass
             change("POST", f"{issue}/labels", labels=["ai-approved"])
-        change("POST", f"{issue}/reactions", content="+1")
+        change("POST", reactions, content="+1")
 
 
 if __name__ == "__main__":
@@ -74,9 +102,10 @@ if __name__ == "__main__":
         raise ValueError("Unexpected repository or replay")
     if sys.argv[1] == "begin":
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
-        result = begin(api, event, url)
-        with open(env["GITHUB_OUTPUT"], "a") as output:
-            for key, value in result.items():
-                print(f"{key}={value}", file=output)
+        def emit(**values):
+            with open(env["GITHUB_OUTPUT"], "a") as output:
+                for key, value in values.items():
+                    print(f"{key}={value}", file=output)
+        begin(api, event, url, emit)
     elif sys.argv[1] == "finish":
         finish(int(event["issue"]["number"]), url, env)

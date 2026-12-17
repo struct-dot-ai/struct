@@ -33,6 +33,7 @@ jobs:
       issues: write
       checks: write
     outputs:
+      target: ${{ steps.start.outputs.target }}
       head: ${{ steps.start.outputs.head }}
       check: ${{ steps.start.outputs.check }}
       reaction: ${{ steps.start.outputs.reaction }}
@@ -50,7 +51,7 @@ jobs:
 
   feedback:
     needs: begin
-    if: needs.begin.outputs.head != '' && github.run_attempt == 1
+    if: needs.begin.result == 'success' && needs.begin.outputs.head != '' && github.run_attempt == 1
     outputs:
       review_state: ${{ steps.deliver.outputs.review_state }}
     environment: struct-review
@@ -122,7 +123,7 @@ jobs:
 
   finish:
     needs: [begin, feedback]
-    if: always() && github.run_attempt == 1 && needs.begin.outputs.check != ''
+    if: always() && github.run_attempt == 1 && needs.begin.outputs.target != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -138,6 +139,8 @@ jobs:
       - name: Report the verified outcome on the PR
         env:
           GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.begin.outputs.target }}
+          COMMENT_ID: ${{ github.event.comment.id }}
           CHECK_ID: ${{ needs.begin.outputs.check }}
           REACTION_ID: ${{ needs.begin.outputs.reaction }}
           JOB_RESULT: ${{ needs.feedback.result }}

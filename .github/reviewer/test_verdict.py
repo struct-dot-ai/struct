@@ -496,6 +496,33 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(set(comment), {"path", "start_line", "line", "body"})
                     self.assertIn(f"**{severity}**", comment["body"])
 
+    def test_partial_reviews_retain_blockers_until_a_complete_resolution(self):
+        resolution = [{"key": "late-flush", "evidence": "test_stalled_receiver now asserts the deadline."}]
+        for summary_only in (True, False):
+            for level in ("WARNING", "ERROR"):
+                result = dict(self.result, complete=summary_only, findings=[finding(level)])
+                first = evaluate(result, snapshot(summary_only=summary_only))
+                self.assertEqual(first["verdict"], "REQUEST_CHANGES")
+                self.assertEqual(first["state"]["requirements"], [])
+                self.assertEqual(first["state"]["decisions"], [])
+                prior = snapshot(previous=first["state"])
+                partial = evaluate(dict(self.result, complete=False, resolved=resolution), prior)
+                self.assertEqual(partial["state"], first["state"])
+                for current in ([], [finding("INFO")]):
+                    again = evaluate(dict(self.result, findings=current), prior)
+                    self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+                    self.assertEqual(again["state"]["findings"], [finding(level)])
+                done = evaluate(dict(self.result, resolved=resolution), prior)
+                self.assertEqual(done["verdict"], "APPROVE")
+
+    def test_partial_review_retains_prior_findings_and_requirements(self):
+        old = evaluate(dict(self.result, findings=[finding("INFO")]), snapshot())["state"]
+        result = dict(self.result, complete=False, findings=[finding("ERROR")])
+        state = evaluate(result, snapshot(previous=old))["state"]
+        self.assertEqual(state["requirements"], old["requirements"])
+        self.assertEqual(state["findings"], [finding("ERROR")])
+        self.assertEqual(evaluate(self.result, snapshot(previous=state))["verdict"], "REQUEST_CHANGES")
+
     def test_open_findings_survive_omissions_and_do_not_repeat_inline(self):
         self.result["findings"] = [finding()]
         old = evaluate(self.result, snapshot())["state"]

@@ -213,7 +213,10 @@ def history(c):
     require(
         old["repository"] == c["repository"] and type(old["number"]) is int and old["number"] == c["number"]
     )
-    require(type(old["requirements"]) is list and 1 <= len(old["requirements"]) <= 30)
+    require(type(old["requirements"]) is list and len(old["requirements"]) <= 30)
+    # A first partial pass can establish blockers, never verified requirements.
+    if not old["requirements"]:
+        require(not old["decisions"] and any(f["severity"] != "INFO" for f in old["findings"]))
     require(type(old["decisions"]) is list and len(old["decisions"]) <= 20)
     for key in ("base_sha", "head_sha"):
         validate(old[key], DEFS["sha"])
@@ -884,16 +887,29 @@ def partial_review(result, context, previous):
               if context.get("summary_only") else "Review coverage is incomplete.")
     lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
              reason + " Human review required."]
-    adverse = False
+    # An incomplete pass cannot certify, retract or downgrade anything.
+    # Keep prior decision IDs, requirement gaps and confirmation watermarks.
+    pending = index(previous.get("findings", []))
     for item in result["findings"]:
         severity = item["severity"]
-        adverse |= severity != "INFO"
+        if severity != "INFO":
+            if pending.get(item["key"], {}).get("severity") != "ERROR":
+                pending[item["key"]] = item.copy()
         location = f" · {md(item['path'])} L{item['line']}" if item["path"] else ""
         lines.append(f"- {LEVELS[severity]} {evidence(item['body'], context['repository'])}{location}")
+    adverse = any(f["severity"] != "INFO" for f in pending.values())
+    state = previous
+    if adverse:
+        state = dict(previous) if previous else {
+            **{key: context[key] for key in ("repository", "number", "base_sha", "head_sha")},
+            "issued": {"P": 0, "A": 0}, "seen": {}, "decisions": [], "requirements": [],
+        }
+        state["findings"] = list(pending.values())
+        history({**context, "previous": state})
     lines.extend(["", "<details><summary>Verification · incomplete</summary>", "",
                   f"Reviewed `{context['head_sha']}` against `{context['base_sha']}`.",
-                  "The previous review state is unchanged.", "", "</details>"])
-    return {"summary": "\n".join(lines), "findings": [], "state": previous,
+                  "Open warnings and errors carry forward to the next review.", "", "</details>"])
+    return {"summary": "\n".join(lines), "findings": [], "state": state,
             "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
 
 

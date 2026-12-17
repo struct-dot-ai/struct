@@ -1,10 +1,15 @@
 """Check the review progress indicators without posting to GitHub."""
 
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import call, patch
 
 import status
-from test_review import AUTHOR, HEAD, Service, command
+from test_review import AUTHOR, BASE, HEAD, Service, command
 
 
 class Progress(unittest.TestCase):
@@ -20,7 +25,7 @@ class Progress(unittest.TestCase):
         change.assert_has_calls([
             call("POST", "check-runs", name="PR Review", head_sha=HEAD,
                  status="in_progress", details_url="url"),
-            call("POST", "issues/3/reactions", content="eyes"),
+            call("POST", "issues/comments/80/reactions", content="eyes"),
         ])
 
     @patch("status.change")
@@ -35,14 +40,87 @@ class Progress(unittest.TestCase):
         ):
             with self.subTest(result=result, state=state):
                 change.reset_mock()
-                status.finish(3, "url", dict(CHECK_ID="6", REACTION_ID="7",
+                status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
                                             REVIEW_STATE=state, JOB_RESULT=result))
                 change.assert_any_call("PATCH", "check-runs/6", status="completed", conclusion=expected)
-                change.assert_any_call("DELETE", "issues/3/reactions/7")
+                change.assert_any_call("DELETE", "issues/comments/80/reactions/7")
                 calls = change.call_args_list
                 self.assertEqual(call("POST", "issues/3/labels", labels=["ai-approved"]) in calls,
                                  state == "APPROVED")
-                self.assertEqual(call("POST", "issues/3/reactions", content="+1") in calls,
+                self.assertEqual(call("POST", "issues/comments/80/reactions", content="+1") in calls,
                                  expected == "success")
                 self.assertEqual(any(c.args[1] == "issues/3/comments" for c in calls),
                                  expected == "failure")
+
+
+class ProcessTrial(unittest.TestCase):
+    def test_workflow_handoff_and_interruption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            event, output, calls = (root / name for name in ("event", "output", "calls"))
+            fixture = root / "gh"
+            fixture.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys
+assert sys.argv[1:3] == ["api", "-X"]
+method, path = sys.argv[3:5]
+assert os.environ["GH_TOKEN"] == "fixture"
+assert "REVIEW_TOKEN" not in os.environ
+data = json.load(sys.stdin)
+with open(os.environ["CALLS"], "a") as log:
+    print(json.dumps([method, path, data]), file=log)
+if method == "GET" and "check-runs" in path:
+    print(json.dumps({"check_runs": [
+        dict(id=n, app=dict(id=15368), head_sha=os.environ["TARGET"], name="PR Review",
+             details_url="https://github.com/struct-dot-ai/struct/actions/runs/" + str(n))
+        for n in [99, 100]]}))
+elif method == "GET":
+    print(json.dumps([dict(id=71, user=dict(login="github-actions[bot]")),
+                      dict(id=72, user=dict(login="owner"))]))
+else:
+    print(json.dumps({"id": 100 if path.endswith("check-runs") else 71}))
+""")
+            fixture.chmod(0o700)
+            env = dict(PATH=tmp, GH_TOKEN="fixture", GITHUB_RUN_ATTEMPT="1",
+                       GITHUB_EVENT_PATH=str(event), GITHUB_SHA=BASE, GITHUB_RUN_ID="100",
+                       GITHUB_OUTPUT=str(output), CALLS=str(calls), COMMENT_ID="80")
+            # Run the real entry point and gh subprocess. Stub reads only.
+            driver = """
+from test_review import Service
+import runpy, transport
+transport.GitHub = lambda *args: Service()
+runpy.run_module("status", run_name="__main__")
+"""
+
+            def run(stage, **values):
+                subprocess.run([sys.executable, "-B", "-c", driver, stage],
+                               env={**env, **values}, cwd=Path(__file__).parent, check=True)
+
+            for request in (command(AUTHOR), command(head="c" * 40)):
+                event.write_text(json.dumps(request))
+                run("begin")
+                self.assertFalse(calls.exists())
+            event.write_text(json.dumps(command()))
+            run("begin")
+            lines = output.read_text().splitlines()
+            self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
+            self.assertEqual(lines[2:], ["head=" + HEAD, "reaction=71"])
+            for saved, result, receipt in (
+                (1, "cancelled", ""), (2, "cancelled", ""), (4, "failure", ""),
+                (4, "success", "APPROVED"), (4, "success", "COMMENTED"),
+                (4, "success", "CHANGES_REQUESTED"),
+            ):
+                # Simulate the output visible when startup dies immediately
+                # after allocation or before receiving the reaction receipt.
+                step = dict(line.split("=", 1) for line in lines[:saved])
+                calls.write_text("")
+                run("finish", TARGET=step["target"], CHECK_ID=step.get("check", ""),
+                    REACTION_ID=step.get("reaction", ""), REVIEW_STATE=receipt, JOB_RESULT=result)
+                writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                patches = [(p, data["conclusion"]) for m, p, data in writes if m == "PATCH"]
+                expected = "success" if receipt else "failure" if result == "failure" else "cancelled"
+                self.assertEqual(patches, [("repos/struct-dot-ai/struct/check-runs/100", expected)])
+                self.assertEqual([p.split("issues/")[-1] for m, p, _ in writes if m == "DELETE"],
+                                 ["comments/80/reactions/71"])
+                self.assertEqual(any(d.get("content") == "+1" for _, _, d in writes), bool(receipt))
+                self.assertEqual(any(d.get("labels") for _, _, d in writes), receipt == "APPROVED")
+                self.assertFalse(any("/reviews" in p for _, p, _ in writes))
