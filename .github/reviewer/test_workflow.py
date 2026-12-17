@@ -31,7 +31,11 @@ class Workflow(unittest.TestCase):
         for job in (begin, progress, finish):
             self.assertNotIn("secrets.", job)
             self.assertNotIn("environment: struct-review", job)
-        self.assertNotIn(": write", feedback)
+        # The analysis job inherits read-only workflow permissions. Only
+        # delivery mints a separate narrowly scoped App token after validation.
+        self.assertNotIn(": write", begin.split("jobs:", 1)[0])
+        self.assertNotIn("permissions:", feedback)
+        self.assertLess(feedback.index("run.py validate"), feedback.index("permission-pull-requests: write"))
         self.assertIn("environment: struct-review", feedback)
 
         with tempfile.TemporaryDirectory() as directory:

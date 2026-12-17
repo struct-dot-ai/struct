@@ -91,7 +91,8 @@ ask someone with Maintain or Admin access to post a new top-level PR comment con
 including while it waits in the per-PR queue. To target a particular revision, use
 `/review <full-head-sha>` with its 40-character commit ID.
 Either form discards stale results. After a push, request another pass if needed.
-The first runner adds 👀 after checking the requester. If a maintainer's
+The first runner tries to add 👀 after checking the requester. If GitHub denies
+the reaction, look for a run link or the PR Review check. If a maintainer's
 request becomes stale or the review is interrupted, check the linked run in
 the status comment. Unrelated merges into main can proceed during review
 when the comparison still covers the same PR changes.

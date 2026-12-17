@@ -68,6 +68,15 @@ def begin(api, event, url, emit=lambda **values: None):
             result["reaction"] = int(reaction["id"])
     except (RuntimeError, subprocess.TimeoutExpired):
         print("::warning::Could not add the review reaction")
+        number = int(event["issue"]["number"])
+        comment = int(event["comment"]["id"])
+        try:
+            change("POST", f"issues/{number}/comments",
+                   body=f"Accepted [this request](https://github.com/{REPOSITORY}/pull/{number}"
+                        f"#issuecomment-{comment}) for `{revision.head[:12]}`. [Track the run]({url})."
+                        "\n\n<!-- struct-review-status -->")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print("::warning::Could not acknowledge the request. See the PR Review check")
     emit(target=revision.head, reaction=result.get("reaction", ""))
     return result
 
@@ -181,7 +190,10 @@ def main(stage):
                 # The requester may have lost access after we posted eyes.
                 # Only remove our reaction on this exact event. Never allocate
                 # a check or publish anything on this recovery path.
-                clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
+                try:
+                    clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    print("::warning::Could not clear the review reaction")
                 return
         finish(int(event["issue"]["number"]), url, env)
 

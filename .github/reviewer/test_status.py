@@ -69,6 +69,17 @@ class Progress(unittest.TestCase):
                                  expected != "success")
 
     @patch("status.change")
+    def test_denied_eyes_links_the_run_without_stopping_analysis(self, change):
+        for fallback in ({}, RuntimeError("HTTP 403")):
+            change.reset_mock()
+            change.side_effect = [RuntimeError("HTTP 403"), fallback]
+            self.assertEqual(status.begin(Service(), command(), "run-url"), {"head": HEAD})
+            self.assertEqual(change.call_args.args, ("POST", "issues/3/comments"))
+            body = change.call_args.kwargs["body"]
+            for item in ("#issuecomment-80", HEAD[:12], "run-url", "<!-- struct-review-status -->"):
+                self.assertIn(item, body)
+
+    @patch("status.change")
     def test_denied_thumbs_up_cannot_undo_delivery(self, change):
         change.side_effect = [{}, {}, RuntimeError("HTTP 403")]
         status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
