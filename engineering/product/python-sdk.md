@@ -187,9 +187,25 @@ Verified by: [test_core.py](../../sdks/python/tests/test_core.py)
 In owned mode leave libraries already patched by ddtrace to it, with the AWS client exception.
 Duplicating instrumentation can report the same operation twice.
 
-See the test `test_libraries_ddtrace_instruments_are_left_to_it`.
+`ddtrace-run` imports the next `sitecustomize` before it patches anything, so a zero-code start in
+front of it (`opentelemetry-instrument ddtrace-run …` with `OTEL_PYTHON_DISTRO=struct`) would see
+nothing patched. Inside that import, decide what to leave to ddtrace only after ddtrace's
+post-preload step, which patches libraries and still runs before any app code. This covers contrib
+instrumentors and AI patches; the log bridge, Azure SDK tracing and process metrics start at
+`init()`, and AI-only mode patches at `init()`. A failure in the deferred step reaches neither
+ddtrace nor the logs above DEBUG. Datadog then receives the same spans as without Struct, and each
+outgoing `traceparent` names ddtrace's span.
+
+See the tests `test_libraries_ddtrace_instruments_are_left_to_it`,
+`test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_it`,
+`test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init`,
+`test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace` and, with real ddtrace 3.19.9,
+4.15.0 and 4.17.2 and a Flask app,
+`test_zero_code_start_leaves_datadogs_flask_and_requests_traces_as_without_struct`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [test_ddtrace_zero_code_start.py](../../sdks/python/tests/test_ddtrace_zero_code_start.py)
 
 ## SDK-PY-37 — Redact exported copies only
 
