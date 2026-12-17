@@ -904,3 +904,52 @@ async fn a_preview_whose_call_counters_pass_the_document_limit_is_refused_and_wr
     }
     db.finish().await;
 }
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_condition_reading_an_argument_no_capture_reads_publishes_no_call_counter() {
+    let db = TestDb::create("obs_preview_call_bindings").await;
+    let store = store(&db).await;
+    let observations = over(&store, None);
+    // Version 1 on `run` reads `old` only in its condition: where `run` has no `old`, an SDK
+    // selects version 2, on `finish`. `kept` captures `old` too, so its call counter binds alike.
+    let version = |symbol: &str, capture: Value| {
+        json!({"definition": {"target": {"module": "acme.jobs", "symbol": symbol}, "at": {"event": "enter"},
+               "when": {"present": {"path": "args['old']"}}, "capture": capture,
+               "emit": {"event": {"name": "done"}}}})
+    };
+    let fallback = json!({"definition": {"target": {"module": "acme.jobs", "symbol": "finish"},
+                          "at": {"event": "enter"}, "emit": {"event": {"name": "done"}}}});
+    let documented = json!([
+        {"id": "reads", "description": "Reads an argument only in its condition",
+         "versions": [version("run", json!({})), fallback]},
+        {"id": "kept", "description": "Captures the argument its condition reads",
+         "versions": [version("run", json!({"old": {"read": "args['old']", "type": "int"}}))]},
+    ]);
+    let request = create_draft(Some(&json!({
+        "serviceName": "bindings", "environment": "production", "target": {"kind": "baseline"},
+        "expectedTargetRevision": 0, "document": document(documented.as_array().unwrap().clone()),
+        "operations": [{"kind": "addObservation", "observationId": "reads"},
+                       {"kind": "addObservation", "observationId": "kept"}],
+    })))
+    .unwrap();
+    let draft = observations
+        .create_draft(&ObservationActor::key("admin"), &request)
+        .await
+        .unwrap()
+        .id;
+    let started = observations
+        .start_preview(&admin(), &draft, 120, chrono::Utc::now())
+        .await
+        .unwrap();
+    let mut ids = copied_ids(&db, &started.preview_id).await;
+    ids.sort();
+    let mut expected = vec![
+        format!("observation_preview.{draft}.1.kept"),
+        format!("observation_preview.{draft}.1.observation_preview.calls.kept"),
+        format!("observation_preview.{draft}.1.reads"),
+    ];
+    expected.sort();
+    assert_eq!(ids, expected);
+    db.finish().await;
+}

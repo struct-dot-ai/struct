@@ -1868,8 +1868,8 @@ mod tests {
             "start.when" => format!(
                 r#""outputs": [{{"action_path": "/emit/span"}}],
                 "definition": {{"target": {{"module": "m", "symbol": "f"}},
-                    "start": {{"at": {{"event": "call"}}, "when": {present}}},
-                    "end": {{"events": ["return"]}}, "emit": {{"span": {{"name": "s"}}}}}}"#
+                    "start": {{"at": {{"event": "enter"}}, "when": {present}}},
+                    "end": {{"events": ["return", "unwind"]}}, "emit": {{"span": {{"name": "s"}}}}}}"#
             ),
             _ => format!(
                 r#""outputs": [{{"action_path": "/emit/metrics/0"}}],
