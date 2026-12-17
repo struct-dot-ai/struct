@@ -75,7 +75,7 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Update a product or architecture page | Ask about each changed rule without maintainer confirmation. An otherwise eligible review can approve after confirmation. |
 | Edit `engineering/README.md` or reviewer policy | A bot approval still requires human code-owner review before merge |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
-| Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
+| Maintainer or admin, including the author, explicitly confirms directly or through an authorized App acting as their user and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
 | Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
 | Provider outage, incomplete review or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |

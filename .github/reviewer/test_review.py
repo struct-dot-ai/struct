@@ -376,10 +376,10 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, True, False, False],
+            [True, True, True, False],
         )
 
-    def test_author_confirmation_requires_current_role_and_direct_reply(self):
+    def test_author_confirmation_requires_current_identity_and_role_with_any_client(self):
         note = {
             "id": 17,
             "author_association": "MEMBER",
@@ -397,16 +397,21 @@ class Flow(unittest.TestCase):
                 self.api.roles["alex"] = role
                 self.assertEqual(can_confirm(), role in {"maintain", "admin"})
 
-        self.api.roles["alex"] = "maintain"
         note["performed_via_github_app"] = {"id": 4}
+        self.api.roles["alex"] = "write"
         self.assertFalse(can_confirm())
-        del note["performed_via_github_app"]
+        self.api.roles["alex"] = "maintain"
+        self.assertTrue(can_confirm())
+        note["user"] = {**AUTHOR, "type": "Bot"}
+        self.assertFalse(can_confirm())
         note["user"] = {**AUTHOR, "id": 151}
         self.assertFalse(can_confirm())
 
     def test_description_requires_current_maintainer_and_matching_editor(self):
         self.assertFalse(self.collect()[1]["maintainer_description"])
         self.api.roles["alex"] = "maintain"
+        self.assertTrue(self.collect()[1]["maintainer_description"])
+        self.api.pr["performed_via_github_app"] = {"id": 4}
         self.assertTrue(self.collect()[1]["maintainer_description"])
         for editor, expected in ((None, False), (OWNER, False), (AUTHOR, True)):
             meta = dict(body=PR["body"], lastEditedAt="2026-01-01T00:00:00Z",
@@ -649,15 +654,17 @@ class Flow(unittest.TestCase):
         packet["previous"] = context.history(first["body"])["state"]
         again = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
-        packet["comments"] = [
-            {
-                "author": "owner",
-                "maintainer": True,
-                "id": 124,
-                "body": "I confirm P1.",
-                "url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-124",
-            }
+        self.api.rows["pulls/3/comments"] = [
+            dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
+            dict(
+                id=124, user=OWNER, author_association="MEMBER", in_reply_to_id=123,
+                performed_via_github_app={"id": 4}, body="I confirm P1.",
+                html_url=f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r124",
+            ),
         ]
+        revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
+        packet["previous"] = context.history(first["body"])["state"]
         choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
         done = run.payload(revision, PR, packet, result, "3")
         self.assertIn("Confirmed by owner", done["body"])

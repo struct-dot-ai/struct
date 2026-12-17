@@ -3,9 +3,9 @@
 **A maintainer reviews each PR and decides when to merge.** Mark the PR ready and
 request a maintainer through GitHub. Keep drafts for work in progress.
 
-Struct Review uses a GitHub App. In approval mode, its review can satisfy the
-required review for eligible changes. A maintainer always decides whether to
-merge. If automated review is unavailable, continue with human review.
+Struct Review can submit an approving review through its GitHub App. Check GitHub's
+merge requirements separately. If GitHub still requires a review, obtain approval
+from an eligible human reviewer. A maintainer always decides whether to merge.
 
 ## What reviewers check
 
@@ -94,8 +94,9 @@ Either form discards stale results. After a push, request another pass if needed
 
 A maintainer can also authorize an App to post the command as their GitHub user.
 The requester must still have Maintain or Admin access at collection and delivery.
-Bot accounts cannot request a review. App-mediated comments cannot confirm human
-decisions or replace code-owner approval.
+Bot accounts cannot request a review or confirm intent. A maintainer may authorize
+an App to relay their explicit human confirmation as their GitHub user. The same
+identity, role and decision checks apply regardless of the client used.
 
 The next pass should revisit
 open findings, link relevant replies, update the table and clear findings addressed by

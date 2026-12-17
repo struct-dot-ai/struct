@@ -115,9 +115,8 @@ def authorize(api, event):
         actor_id, name = roles[login]
         return name if actor_id == user["id"] else None
 
-    # GitHub records the client App even for a comment sent as a user.
-    # Authorize the matching user by current role. This grants no authority
-    # to supply human decision confirmations through the same client.
+    # GitHub records the client App even when it acts as a user.
+    # Check the attributed user and current role for each operation.
     if role(event["sender"]) not in MAINTAINERS:
         raise Skip("Only a maintainer may request a paid review")
     return pr, revision, role
@@ -181,7 +180,6 @@ def review_context(api, event, bot):
         # confirm a decision under the same role and identity checks as anyone else.
         can_confirm = (
             user["type"] == "User"
-            and not note.get("performed_via_github_app")
             and note.get("author_association") in {"MEMBER", "OWNER", "COLLABORATOR"}
             and role(user) in MAINTAINERS
         )
@@ -213,7 +211,6 @@ def review_context(api, event, bot):
         and "lastEditedAt" in metadata
         and (metadata["lastEditedAt"] is None and metadata.get("editor") is None
              or (metadata.get("editor") or {}).get("databaseId") == pr["user"]["id"])
-        and not pr.get("performed_via_github_app")
         and role(pr["user"]) in MAINTAINERS
     )
     context = dict(

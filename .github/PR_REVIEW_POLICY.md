@@ -16,7 +16,8 @@ The author cannot mark a change as standard. All of these conditions must hold.
   in documentation. A missing patch prevents approval.
 - For each changed product or architecture rule check current maintainer confirmation
   in the description or discussion. An author with Maintain or Admin access may
-  confirm intent. Ask once per missing choice, inline where possible.
+  confirm intent. Require explicit human confirmation. An authorized App may relay
+  it as that maintainer's GitHub user. Ask once per missing choice, inline where possible.
   A product or architecture page alone does not require another owner review.
   The guide to writing rules and the review machinery still do.
 - [Review](REVIEW.md) and [verification](VERIFYING.md) must establish
