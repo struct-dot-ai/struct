@@ -71,12 +71,14 @@ Verified by: [server.rs](../../crates/struct-server/tests/server.rs)
 
 ## SERVER-5 — Tool discovery follows route permissions
 
-A `monitors:read` key can discover monitor reads and preview. Guessing the name of a hidden tool grants
-no access. A direct `create_monitor` call returns a tool error with status 403 and creates no monitor. A
-call to an administrator-only notification group route returns 401. The same checks must hold even when
-a client caches a tool list across key changes.
+A `monitors:read` key can discover monitor reads and preview. An `observations:publish` key discovers
+the Observation tools and no others; a `monitors:read` key does not see them. Guessing the name of a
+hidden tool grants no access. A direct `create_monitor` call returns a tool error with status 403 and
+creates no monitor. A call to an administrator-only notification group route returns 401. The same
+checks must hold even when a client caches a tool list across key changes.
 
-See `a_key_sees_and_calls_only_what_its_routes_let_it`.
+See `a_key_sees_and_calls_only_what_its_routes_let_it` and
+`an_observations_key_sees_only_the_observation_tools`.
 
 Verified by: [mcp.rs](../../crates/struct-mcp/tests/mcp.rs)
 

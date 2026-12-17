@@ -12,7 +12,7 @@ use http::{Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use support::{answer, group_with_secrets, Server};
+use support::{answer, baseline_draft, group_with_secrets, Server};
 
 /// Log lines, as JSON, while `run` runs on this thread.
 #[derive(Clone, Default)]
@@ -106,4 +106,62 @@ async fn a_change_through_mcp_is_marked_and_a_header_cannot_mark_one() {
     let everything = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     assert!(!everything.contains("xoxb-1-secret-token"));
     assert!(!everything.contains("whsec-signing-secret"));
+
+    // An Observation drafted and published through MCP: each of its requests says so.
+    let draft = server
+        .call(
+            &admin,
+            "draft_observations",
+            json!({"request": baseline_draft()}),
+        )
+        .await;
+    assert_eq!(draft["isError"], false, "{draft}");
+    let draft_id = draft["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let receipt = server
+        .call(
+            &admin,
+            "publish_observations",
+            json!({"draft_id": draft_id}),
+        )
+        .await;
+    assert_eq!(receipt["isError"], false, "{receipt}");
+    let observations: Vec<(String, String)> = lines
+        .of("struct_api::request")
+        .iter()
+        .filter(|line| {
+            line["route"]
+                .as_str()
+                .is_some_and(|route| route.starts_with("/api/observations/"))
+        })
+        .map(|line| (line["route"].to_string(), line["via"].to_string()))
+        .collect();
+    assert_eq!(
+        observations,
+        [
+            (
+                "\"/api/observations/drafts\"".to_owned(),
+                "\"mcp\"".to_owned()
+            ),
+            (
+                "\"/api/observations/drafts/{draft_id}/publish\"".to_owned(),
+                "\"mcp\"".to_owned()
+            ),
+        ]
+    );
+    let tools: Vec<String> = lines
+        .of("struct_mcp")
+        .iter()
+        .map(|line| line["tool"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            "create_notification_group",
+            "draft_observations",
+            "publish_observations"
+        ]
+    );
 }

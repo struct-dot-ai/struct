@@ -15,13 +15,13 @@
 //! key. There is one installation, so a tool always acts on it; the key decides only what it may
 //! do.
 //!
-//! **Tools.** Each tool is one call to the API route it names ([`tools`]), made in process through
-//! the API's own router with the caller's own key: the route checks the key, the body and what it
-//! may do exactly as for any other caller, answers and masks as it always does, and its request log
-//! line says `via=mcp` ([`struct_api::Via`]), as do the audit lines of the changes it makes
-//! (`channel=mcp`). `tools/list` shows only the tools whose routes the key may call. A tool's
-//! answer is the route's JSON as structured content; a route's refusal is a tool error that carries
-//! the route's status and answer.
+//! **Tools.** Each tool call is one call to an API route its tool names ([`tools`]), made in
+//! process through the API's own router with the caller's own key: the route checks the key, the
+//! body and what it may do exactly as for any other caller, answers and masks as it always does,
+//! and its request log line says `via=mcp` ([`struct_api::Via`]), as do the audit lines of the
+//! changes it makes (`channel=mcp`). `tools/list` shows only the tools whose routes the key may
+//! call. A tool's answer is the route's JSON as structured content; a route's refusal is a tool
+//! error that carries the route's status and answer.
 //!
 //! **Bumping the SDK.** `rmcp` is pinned exactly (`=3.13.0`), so no `cargo update` moves it. To
 //! bump it: read its changelog since the pinned version for the transport, the protocol versions
@@ -76,9 +76,12 @@ const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 const INSTRUCTIONS: &str = "Struct watches one installation's telemetry with monitors and sends \
 their alerts to notification groups of Slack channels, webhooks and PagerDuty services. Before \
 writing a monitor's condition, read condition_guide and find names with describe_telemetry; check \
-the condition with preview_monitor. Secrets you pass in arguments (a Slack bot_token, a webhook's \
-hmac_secret, a PagerDuty routing_key) reach your model provider with the call; answers always show \
-them as ********, and a destination sent back as read keeps its stored secrets.";
+the condition with preview_monitor. Observations tell Struct's SDKs to capture more from running \
+code without a deployment: check SIL with validate_observations, then draft_observations, review \
+with diff_observations, publish_observations, and confirm delivery with verify_observations. \
+Secrets you pass in arguments (a Slack bot_token, a webhook's hmac_secret, a PagerDuty \
+routing_key) reach your model provider with the call; answers always show them as ********, and a \
+destination sent back as read keeps its stored secrets.";
 
 /// The endpoint's settings.
 #[derive(Debug, Clone)]
@@ -318,16 +321,17 @@ fn http_parts(context: &RequestContext<RoleServer>) -> Option<&http::request::Pa
     context.extensions.get::<http::request::Parts>()
 }
 
-/// Whether `caller` may call the route `definition` calls.
+/// Whether `caller` may call every route `definition` calls.
 fn may_call(definition: &ToolDef, caller: &Caller) -> bool {
-    let sample = definition
-        .path
-        .split('/')
-        .map(|part| if part.starts_with('{') { "x" } else { part })
-        .collect::<Vec<_>>()
-        .join("/");
-    route_for(&definition.method, &sample)
-        .is_some_and(|route| auth::authorize(route.credential(), caller).is_ok())
+    definition.routes().into_iter().all(|(method, path)| {
+        let sample = path
+            .split('/')
+            .map(|part| if part.starts_with('{') { "x" } else { part })
+            .collect::<Vec<_>>()
+            .join("/");
+        route_for(method, &sample)
+            .is_some_and(|route| auth::authorize(route.credential(), caller).is_ok())
+    })
 }
 
 /// A tool as `tools/list` shows it, with the hosted service's hints for the same tool.
@@ -437,16 +441,36 @@ fn segment(text: &str) -> String {
         .replace('+', "%20")
 }
 
-/// The in-process request a tool's call makes: its route, with the arguments where the route reads
-/// them, the caller's own key, and `via=mcp`.
+/// The in-process request a tool's call makes: the route its arguments pick, with the arguments
+/// where the route reads them, the caller's own key, and `via=mcp`.
 fn build(
     definition: &ToolDef,
     arguments: &Map<String, Value>,
     parts: &http::request::Parts,
 ) -> Result<Request, String> {
-    let parameters = tools::path_parameters(definition.path);
+    let (method, template, query_arguments, body_kind) = match &definition.alternates {
+        None => (
+            &definition.method,
+            definition.path,
+            definition.query,
+            definition.body,
+        ),
+        Some(alternates) => match (alternates.pick)(arguments)? {
+            None => (
+                &definition.method,
+                definition.path,
+                definition.query,
+                definition.body,
+            ),
+            Some(index) => {
+                let route = &alternates.routes[index];
+                (&route.method, route.path, route.query, route.body)
+            }
+        },
+    };
+    let parameters = tools::path_parameters(template);
     let mut path = String::new();
-    for part in definition.path.split('/').skip(1) {
+    for part in template.split('/').skip(1) {
         path.push('/');
         match part.strip_prefix('{').and_then(|p| p.strip_suffix('}')) {
             Some(name) => {
@@ -462,7 +486,7 @@ fn build(
     }
     // The API decodes the whole path before it finds the route, so an ID that holds a `/`, or one
     // that is a word of another route's path, could reach that route: refused here.
-    if route_for(&definition.method, &path).map(|route| route.template) != Some(definition.path) {
+    if route_for(method, &path).map(|route| route.template) != Some(template) {
         return Err(format!(
             "{} takes IDs as the API gives them: {} is not one.",
             definition.name,
@@ -478,8 +502,13 @@ fn build(
     }
     let mut query = form_urlencoded::Serializer::new(String::new());
     let mut any = false;
-    for (argument, parameter) in definition.query {
-        if let Some(value) = arguments.get(*argument).and_then(text_of) {
+    for (argument, parameter) in query_arguments {
+        let values = match arguments.get(*argument) {
+            Some(Value::Array(items)) => items.iter().filter_map(text_of).collect(),
+            Some(value) => text_of(value).into_iter().collect(),
+            None => Vec::new(),
+        };
+        for value in values {
             query.append_pair(parameter, &value);
             any = true;
         }
@@ -488,13 +517,20 @@ fn build(
         path.push('?');
         path.push_str(&query.finish());
     }
-    let body = match definition.body {
+    let body = match body_kind {
         ToolBody::None => None,
+        ToolBody::Argument(name) => Some(
+            arguments
+                .get(name)
+                .filter(|value| value.is_object())
+                .cloned()
+                .ok_or_else(|| format!("{} needs {name}, an object.", definition.name))?,
+        ),
         ToolBody::Rest => {
             let used: Vec<&str> = parameters
                 .iter()
                 .copied()
-                .chain(definition.query.iter().map(|(argument, _)| *argument))
+                .chain(query_arguments.iter().map(|(argument, _)| *argument))
                 .collect();
             let rest: Map<String, Value> = arguments
                 .iter()
@@ -505,7 +541,7 @@ fn build(
         }
     };
     let mut builder = http::Request::builder()
-        .method(definition.method.clone())
+        .method(method.clone())
         .uri(&path)
         .header(HOST, "localhost");
     if let Some(authorization) = parts.headers.get(AUTHORIZATION) {
