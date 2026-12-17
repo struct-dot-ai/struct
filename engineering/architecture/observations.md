@@ -181,13 +181,16 @@ Without Kafka, the server's in-process queue is a single partition whose bytes a
 batches in flight. The consumer therefore starts every batch the queue hands out at once, without
 the per-partition window of 16 batches and 256 KiB. Its writer holds at most
 `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
-`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes of insert bodies (1 GiB by default). Event rows are
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes for insert bodies and reserved Native conversion and
+sorting workspace (1 GiB by default). Event rows are
 several times larger than the compact batches the queue counts, so every body reserves its bytes
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
 inserts and 64 MiB stay in place.
 
-The byte setting counts insert bodies only, not the server's total memory. The queue's batches,
-request bodies and working memory come on top of it. Size the server's memory for both.
+The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
+before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
+Queued batches, request bodies and other process allocations use additional memory. Allow for these
+when sizing the server. The byte setting does not bound total process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
