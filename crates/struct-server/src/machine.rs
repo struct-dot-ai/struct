@@ -120,6 +120,22 @@ mod tests {
     }
 
     #[test]
+    fn each_limit_grows_with_the_cores_at_4_gib_a_core() {
+        // (cores, queue MiB, requests in flight, gzip bodies)
+        for (cores, queue_mib, in_flight, gzip) in [
+            (1, 64, 64, 8),
+            (2, 64, 64, 8),
+            (6, 192, 192, 24),
+            (8, 256, 256, 32),
+        ] {
+            let m = machine(cores, 4 * cores);
+            assert_eq!(m.ingest_queue_bytes(), queue_mib * MIB, "{m:?}");
+            assert_eq!(m.ingest_max_in_flight(), in_flight, "{m:?}");
+            assert_eq!(m.ingest_gzip_bodies(), gzip, "{m:?}");
+        }
+    }
+
+    #[test]
     fn a_small_machine_keeps_the_earlier_fixed_limits() {
         for m in [
             machine(1, 1),
