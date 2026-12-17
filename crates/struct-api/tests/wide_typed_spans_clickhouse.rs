@@ -2290,20 +2290,33 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
         "SELECT query_id AS id FROM system.processes WHERE current_database = '{database}' \
          AND startsWith(query, 'SELECT count() AS value')"
     );
-    let read = count(&telemetry, at, "traces", &exists);
-    let deadline = tokio::time::sleep(DEADLINE);
-    tokio::pin!(read, deadline);
-    let mut seen: Option<Running> = None;
-    loop {
-        tokio::select! {
-            _ = &mut read => panic!("the count finished before its deadline"),
-            _ = &mut deadline => break,
-            rows = admin.rows::<Running>(&running, &[]), if seen.is_none() => {
-                seen = rows.unwrap().into_iter().next();
+    // The count's future lives only in this block, so the caller drops it at the deadline.
+    let seen = {
+        let read = count(&telemetry, at, "traces", &exists);
+        let deadline = tokio::time::sleep(DEADLINE);
+        tokio::pin!(read, deadline);
+        let mut seen: Option<Running> = None;
+        loop {
+            tokio::select! {
+                _ = &mut read => panic!("the count finished before its deadline"),
+                _ = &mut deadline => break,
+                rows = admin.rows::<Running>(&running, &[]), if seen.is_none() => {
+                    seen = rows.unwrap().into_iter().next();
+                }
             }
         }
-    }
-    let seen = seen.expect("the count was running at its deadline");
+        let seen = seen.expect("the count was running at its deadline");
+        let still = format!(
+            "SELECT query_id AS id FROM system.processes WHERE query_id = '{}'",
+            seen.id
+        );
+        assert!(
+            !admin.rows::<Running>(&still, &[]).await.unwrap().is_empty(),
+            "{} was no longer running at its deadline",
+            seen.id
+        );
+        seen
+    };
     let stopped = std::time::Instant::now();
     let gone = format!(
         "SELECT query_id AS id FROM system.processes WHERE query_id = '{}'",
@@ -2317,10 +2330,28 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    let left = stopped.elapsed();
+    // Only a read ClickHouse stopped because its client went away ends as `QUERY_WAS_CANCELLED`;
+    // one that ran to the end is a `QueryFinish`, and one stopped by its own limit has another code.
+    admin.execute("SYSTEM FLUSH LOGS", &[]).await.unwrap();
+    let ended = admin
+        .rows::<Ended>(
+            &format!(
+                "SELECT toString(type) AS kind, toUInt32(exception_code) AS code, \
+                 toUInt64(query_duration_ms) AS duration_ms FROM system.query_log \
+                 WHERE query_id = '{}' AND type != 'QueryStart'",
+                seen.id
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0].kind, "ExceptionWhileProcessing", "{ended:?}");
+    assert_eq!(ended[0].code, QUERY_WAS_CANCELLED, "{ended:?}");
     eprintln!(
-        "{} left system.processes {:?} after its deadline",
-        seen.id,
-        stopped.elapsed()
+        "{} left system.processes {left:?} after its deadline, cancelled after {} ms",
+        seen.id, ended[0].duration_ms
     );
     let plain_filter = "log.event_name = 'plain.event'";
     assert_eq!(count(&telemetry, at, "logs", plain_filter).await, 3.0);
@@ -2333,6 +2364,16 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
 
 /// How long a caller waits for a count of the 100 largest spans before it stops.
 const DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// ClickHouse's code for a query stopped because its HTTP client closed the connection.
+const QUERY_WAS_CANCELLED: u32 = 394;
+
+#[derive(Debug, serde::Deserialize)]
+struct Ended {
+    kind: String,
+    code: u32,
+    duration_ms: u64,
+}
 
 /// The span's `struct.capture.field_states` as the codec merges its contributions' states, in
 /// order: each contribution's own states merged into the last map written, a name with a value
