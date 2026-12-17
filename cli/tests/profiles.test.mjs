@@ -399,9 +399,18 @@ test('check loads the packaged Node adapter offline in both modes, and a scope n
   });
   const args = ['observations', 'check', '--root', '.'];
   for (const mode of ['cloud', 'self-hosted']) {
-    const report = await run(['--mode', mode, ...args, '--file', '-'], { input });
+    const { help } = await run(['--mode', mode, 'observations', 'check', '--help']);
+    assert.match(help, /ignores STRUCT_OBSERVATIONS_INCLUDE and STRUCT_OBSERVATIONS_EXCLUDE/);
+    const local = ['--mode', mode, ...args, '--file', '-'];
+    const report = await run(local, { input });
     assert.equal(report.advisory, true);
     assert.equal(report.observations[0].status, 'compatible');
+    for (const env of [
+      { STRUCT_OBSERVATIONS_INCLUDE: 'other.js' },
+      { STRUCT_OBSERVATIONS_EXCLUDE: 'cart.js' },
+    ]) {
+      assert.deepEqual(await run(local, { input, env }), report);
+    }
   }
   const remote = await run(['--mode', 'self-hosted', ...args, '--scope', 's'], { code: 2 });
   assert.equal(remote.error.code, 'server_required');

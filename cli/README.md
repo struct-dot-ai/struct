@@ -55,6 +55,12 @@ struct observations scopes --json
 struct observations check --root . --scope "$SCOPE_ID" --json
 ```
 
+The Node checker does not apply the SDK's `STRUCT_OBSERVATIONS_INCLUDE` or
+`STRUCT_OBSERVATIONS_EXCLUDE` environment filters. For example, a function in
+`cart.js` can be `compatible` even if `STRUCT_OBSERVATIONS_EXCLUDE=cart.js`
+keeps the SDK from instrumenting that file at startup. Check the deployed filters
+before relying on the result.
+
 For CI, export one snapshot and check it against both source trees. Your CI system
 chooses the revisions. Keep the snapshot private and stop if the export fails.
 

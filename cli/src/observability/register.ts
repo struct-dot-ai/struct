@@ -673,6 +673,11 @@ This counts possible emissions. To test a monitor over actual telemetry:
       '--file <path>',
       'check a validated SIL document or status --snapshot --json offline. Use - for stdin'
     )
+    .addHelpText(
+      'after',
+      '\nThe Node checker ignores STRUCT_OBSERVATIONS_INCLUDE and STRUCT_OBSERVATIONS_EXCLUDE.\n' +
+        'A compatible file can still be excluded at runtime.'
+    )
     .action(checkObservations);
   group
     .command('draft')
