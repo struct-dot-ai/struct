@@ -63,7 +63,7 @@ jobs:
           openai-api-key: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
           responses-api-endpoint: https://${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}.openai.azure.com/openai/v1/responses
           codex-version: 0.160.1
-          model: gpt-6.2-sol
+          model: gpt-6.1-sol
           effort: high
           permission-profile: ':read-only'
           safety-strategy: drop-sudo
