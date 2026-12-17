@@ -127,12 +127,21 @@ pub const SLOT_COLUMNS: &str =
     Str6, Str7, Str8, TailStates, TailInts, TailFloats, TailBools, TailStrs";
 
 pub async fn answer(telemetry: &Telemetry, at: DateTime<Utc>, document: Value) -> Value {
+    answer_from(telemetry, at, at - TimeDelta::hours(1), document).await
+}
+
+/// The query route's answer over `[start, at + 1 minute)`.
+pub async fn answer_from(
+    telemetry: &Telemetry,
+    at: DateTime<Utc>,
+    start: DateTime<Utc>,
+    document: Value,
+) -> Value {
     let rfc = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut document = document;
     document["version"] = json!("struct-condition/1");
     document["kind"] = json!("query");
-    document["range"] =
-        json!({"start": rfc(at - TimeDelta::hours(1)), "end": rfc(at + TimeDelta::minutes(1))});
+    document["range"] = json!({"start": rfc(start), "end": rfc(at + TimeDelta::minutes(1))});
     let answer = answer_document(
         telemetry,
         Arc::new(FixedClock::new(at + TimeDelta::minutes(1))),

@@ -27,8 +27,10 @@
 //! - Field states over the codec's 16 KiB limit are left out of raw reads and each-new-row rows,
 //!   and `EXISTS` agrees; at the limit they are written. On a span of several contributions,
 //!   `EXISTS` follows the merged map: entries the creator captured drop out, a truncated one is
-//!   renamed, and an earlier map within the limit stands. A span of 256 contributions, each
-//!   sending the same 121 long fields null, reads within the query route's time and memory limits.
+//!   renamed, and an earlier map within the limit stands. 100 spans of 256 contributions, each
+//!   sending the same 121 long fields null, read within the query route's time and memory limits,
+//!   and a count stopped at its caller's deadline leaves ClickHouse. Spans of 256 contributions of
+//!   encodings with disjoint names and mixed states read the codec's merged map.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -43,8 +45,8 @@ use struct_api::store::telemetry::encodings::StoredEncodings;
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_telemetry::ClickHouse;
 use wide_support::{
-    answer, catalog_row, check_new_rows, connection, encoding_id, micros, row_attributes,
-    slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
+    answer, answer_from, catalog_row, check_new_rows, connection, encoding_id, micros,
+    row_attributes, slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
 };
 
 const DATABASE: &str = "struct_api_wide_typed_spans";
@@ -343,14 +345,26 @@ async fn raw(
     signal: &str,
     filter: &str,
 ) -> Vec<(Option<String>, BTreeMap<String, String>)> {
+    raw_from(telemetry, at, at - TimeDelta::hours(1), signal, filter).await
+}
+
+/// [`raw`] over the range from `start`.
+async fn raw_from(
+    telemetry: &Telemetry,
+    at: DateTime<Utc>,
+    start: DateTime<Utc>,
+    signal: &str,
+    filter: &str,
+) -> Vec<(Option<String>, BTreeMap<String, String>)> {
     let select = if signal == "traces" {
         json!(["span.name", "attributes"])
     } else {
         json!(["attributes"])
     };
-    let page = answer(
+    let page = answer_from(
         telemetry,
         at,
+        start,
         json!({
             "result": "raw",
             "queries": [{"name": "rows", "signal": signal, "limit": 100, "filter": filter,
@@ -2091,14 +2105,63 @@ struct Since {
     at: String,
 }
 
-/// One finished read of `system.query_log`: its start, time, peak memory and limits.
+/// The server's clock: `system.query_log` keeps earlier runs' reads of a database.
+async fn server_now(admin: &ClickHouse) -> String {
+    let rows: Vec<Since> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    rows[0].at.clone()
+}
+
+/// One read of `system.query_log`: how it ended, its start, time, peak memory and limits.
 #[derive(Debug, serde::Deserialize)]
 struct Logged {
+    kind: String,
     start: String,
     duration_ms: u64,
     memory: u64,
     limit: u64,
     timeout: u64,
+}
+
+/// The query route's reads of `database` since `since` (those with a memory limit), but their
+/// estimates.
+async fn reads_since(admin: &ClickHouse, database: &str, since: &str) -> Vec<Logged> {
+    admin.execute("SYSTEM FLUSH LOGS", &[]).await.unwrap();
+    admin
+        .rows(
+            &format!(
+                "SELECT toString(type) AS kind, \
+                 substring(query, 1, 30) AS start, query_duration_ms AS duration_ms, \
+                 toUInt64(memory_usage) AS memory, \
+                 toUInt64OrZero(Settings['max_memory_usage']) AS limit, \
+                 toUInt64OrZero(Settings['max_execution_time']) AS timeout \
+                 FROM system.query_log WHERE type != 'QueryStart' \
+                 AND has(databases, '{database}') \
+                 AND event_time_microseconds >= toDateTime64('{since}', 6) \
+                 AND Settings['max_memory_usage'] != '' \
+                 AND position(query, 'EXPLAIN') != 1 ORDER BY event_time_microseconds"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+}
+
+/// Each read finished within its memory and time limits.
+fn assert_within_limits(logged: &[Logged]) {
+    for read in logged {
+        assert_eq!(read.kind, "QueryFinish", "{read:?}");
+        assert!(read.limit > 0 && read.timeout > 0, "{read:?}");
+        assert!(read.memory < read.limit, "{read:?}");
+        assert!(read.duration_ms < read.timeout * 1_000, "{read:?}");
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Running {
+    id: String,
 }
 
 #[tokio::test]
@@ -2109,7 +2172,7 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
     let at = minute_ago();
     // A creator named by a literal and an update, of the same 121 string fields of 256-byte
     // names: every contribution sends all of them null, so each map is over the limit and nothing
-    // is ever captured or truncated.
+    // is ever captured or truncated. 100 spans of 256 contributions each.
     let names: Vec<String> = (0..121)
         .map(|index| format!("w{index:03}.{}", "a".repeat(251)))
         .collect();
@@ -2132,57 +2195,286 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
     let nulls: Vec<(&str, u8)> = names.iter().map(|n| (n.as_str(), 2)).collect();
     assert!(states_text(&nulls).len() > FIELD_STATES_LIMIT);
     let set: Vec<(&str, &str, u8)> = names.iter().map(|n| (n.as_str(), "", 2)).collect();
-    let rows: Vec<String> = (0..=u8::MAX)
-        .map(|index| {
-            let e = if index == 0 { &creator } else { &update };
-            let fields = e.values(&set);
-            span_row(e, at, 0x1200, index, 256, 1_000, "complete", &fields)
-        })
+    let (creator_fields, update_fields) = (creator.values(&set), update.values(&set));
+    const SPANS: u64 = 100;
+    let mut rows = Vec::new();
+    for span in 0..SPANS {
+        for index in 0..=u8::MAX {
+            let (e, fields) = if index == 0 {
+                (&creator, &creator_fields)
+            } else {
+                (&update, &update_fields)
+            };
+            rows.push(span_row(
+                e,
+                at,
+                0x1200 + span,
+                index,
+                256,
+                1_000,
+                "complete",
+                fields,
+            ));
+        }
+    }
+    // An ordinary encoding of 8 fields, read after a cancelled read.
+    let plain = Encoding::new(170, "plain", "event", 8, &[], None);
+    let events: Vec<String> = (0..3)
+        .map(|position| event_row(&plain, at, position, &plain.values(&[])))
         .collect();
-    let telemetry = store(&admin, &database, &[&creator, &update], &[], &rows).await;
+    let telemetry = store(
+        &admin,
+        &database,
+        &[&creator, &update, &plain],
+        &events,
+        &rows,
+    )
+    .await;
 
-    // The server's clock before the reads: query_log keeps earlier runs' reads of this database.
-    let since: Vec<Since> = admin
-        .rows("SELECT toString(now64(6)) AS at", &[])
-        .await
-        .unwrap();
+    let since = server_now(&admin).await;
     let filter = "span.name = 'worst'";
-    for (test, want) in [("EXISTS", 0.0), ("NOT EXISTS", 1.0)] {
+    for (test, want) in [("EXISTS", 0.0), ("NOT EXISTS", SPANS as f64)] {
         let both = format!("{filter} AND struct.capture.field_states {test}");
         assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
     }
-    let read = raw(&telemetry, at, "traces", filter).await;
-    assert_eq!(read.len(), 1);
-    assert_eq!(read[0].1.get("struct.capture.field_states"), None);
-    admin.execute("SYSTEM FLUSH LOGS", &[]).await.unwrap();
-    let logged: Vec<Logged> = admin
-        .rows(
-            &format!(
-                "SELECT substring(query, 1, 30) AS start, query_duration_ms AS duration_ms, \
-                 toUInt64(memory_usage) AS memory, \
-                 toUInt64OrZero(Settings['max_memory_usage']) AS limit, \
-                 toUInt64OrZero(Settings['max_execution_time']) AS timeout \
-                 FROM system.query_log WHERE type = 'QueryFinish' \
-                 AND has(databases, '{database}') \
-                 AND event_time_microseconds >= toDateTime64('{}', 6) \
-                 AND position(query, 'arrayFold') > 0 \
-                 AND position(query, 'EXPLAIN') != 1 ORDER BY event_time_microseconds",
-                since[0].at
-            ),
-            &[],
-        )
-        .await
-        .unwrap();
-    eprintln!("{logged:?}");
+    // Over the spans' minute: over an hour the raw read walks the range a minute at a time.
+    let read = raw_from(&telemetry, at, at - TimeDelta::minutes(1), "traces", filter).await;
+    assert_eq!(read.len(), SPANS as usize);
+    assert!(read
+        .iter()
+        .all(|(_, attributes)| !attributes.contains_key("struct.capture.field_states")));
+    let logged = reads_since(&admin, &database, &since).await;
+    eprintln!("{logged:#?}");
     let counts = logged
         .iter()
-        .filter(|r| r.start.starts_with("SELECT count()"));
+        .filter(|r| r.start.starts_with("SELECT count() AS value"));
     assert_eq!(counts.count(), 2, "{logged:?}");
-    for read in &logged {
-        assert!(read.limit > 0 && read.timeout > 0, "{read:?}");
-        assert!(read.memory < read.limit, "{read:?}");
-        assert!(read.duration_ms < read.timeout * 1_000, "{read:?}");
+    assert!(logged.iter().any(|r| r.start.starts_with("SELECT SpanId")));
+    assert_within_limits(&logged);
+
+    // A caller whose deadline passes while the count runs: the read leaves ClickHouse, and an
+    // ordinary read runs next.
+    let exists = format!("{filter} AND struct.capture.field_states EXISTS");
+    let running = format!(
+        "SELECT query_id AS id FROM system.processes WHERE current_database = '{database}' \
+         AND startsWith(query, 'SELECT count() AS value')"
+    );
+    let read = count(&telemetry, at, "traces", &exists);
+    let deadline = tokio::time::sleep(DEADLINE);
+    tokio::pin!(read, deadline);
+    let mut seen: Option<Running> = None;
+    loop {
+        tokio::select! {
+            _ = &mut read => panic!("the count finished before its deadline"),
+            _ = &mut deadline => break,
+            rows = admin.rows::<Running>(&running, &[]), if seen.is_none() => {
+                seen = rows.unwrap().into_iter().next();
+            }
+        }
     }
+    let seen = seen.expect("the count was running at its deadline");
+    let stopped = std::time::Instant::now();
+    let gone = format!(
+        "SELECT query_id AS id FROM system.processes WHERE query_id = '{}'",
+        seen.id
+    );
+    while !admin.rows::<Running>(&gone, &[]).await.unwrap().is_empty() {
+        assert!(
+            stopped.elapsed() < std::time::Duration::from_secs(10),
+            "{}",
+            seen.id
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    eprintln!(
+        "{} left system.processes {:?} after its deadline",
+        seen.id,
+        stopped.elapsed()
+    );
+    let plain_filter = "log.event_name = 'plain.event'";
+    assert_eq!(count(&telemetry, at, "logs", plain_filter).await, 3.0);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// How long a caller waits for a count of the 100 largest spans before it stops.
+const DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The span's `struct.capture.field_states` as the codec merges its contributions' states, in
+/// order: each contribution's own states merged into the last map written, a name with a value
+/// since then dropped (one whose last value was cut is `truncated`), and the map written only
+/// within 128 states and 16 KiB, else the last one written stands. The span's end merges once
+/// more with no states of its own.
+fn merged_states(contributions: &[Vec<(String, u8)>]) -> Option<BTreeMap<String, String>> {
+    let mut cut: BTreeMap<String, bool> = BTreeMap::new();
+    let mut written: Option<BTreeMap<String, u8>> = None;
+    let settle = |own: BTreeMap<String, u8>,
+                  written: &mut Option<BTreeMap<String, u8>>,
+                  cut: &BTreeMap<String, bool>| {
+        if own.is_empty() && written.is_none() {
+            return;
+        }
+        let mut merged = written.clone().unwrap_or_default();
+        merged.extend(own);
+        merged.retain(|name, state| match cut.get(name) {
+            Some(false) => false,
+            Some(true) => {
+                *state = 8;
+                true
+            }
+            None => true,
+        });
+        let pairs: Vec<(&str, u8)> = merged.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        if merged.len() <= 128 && states_text(&pairs).len() <= FIELD_STATES_LIMIT {
+            *written = Some(merged);
+        }
+    };
+    for states in contributions {
+        let mut own = BTreeMap::new();
+        for (name, code) in states {
+            match code {
+                0 => {
+                    cut.insert(name.clone(), false);
+                }
+                8 => {
+                    cut.insert(name.clone(), true);
+                    own.insert(name.clone(), 8);
+                }
+                _ => {
+                    own.insert(name.clone(), *code);
+                }
+            }
+        }
+        settle(own, &mut written, &cut);
+    }
+    settle(BTreeMap::new(), &mut written, &cut);
+    written.map(|map| {
+        map.into_iter()
+            .map(|(name, code)| (name, state_name(code).to_string()))
+            .collect()
+    })
+}
+
+#[tokio::test]
+#[ignore]
+async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_codec_merge() {
+    let database = format!("{DATABASE}_merged_mixed");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // 2 updates of 121 string fields each, every name 140 bytes and found in one update only, and
+    // a creator of the first update's first 120 names and the span's name.
+    const LABELS: [&str; 2] = ["u0", "u1"];
+    let field_names = |label: &str| -> Vec<String> {
+        (0..121)
+            .map(|index| format!("{label}.{index:03}.{}", "b".repeat(140 - label.len() - 5)))
+            .collect()
+    };
+    let encoding = |seed: u8, label: &'static str, names: &[String], name_at| {
+        let named: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+        let mut e = Encoding::new(seed, label, "span", 121, &named, name_at);
+        for field in &mut e.fields {
+            field.1 = "string";
+        }
+        e
+    };
+    let updates: Vec<Encoding> = LABELS
+        .iter()
+        .enumerate()
+        .map(|(j, label)| encoding(160 + j as u8, label, &field_names(label), None))
+        .collect();
+    let creator = encoding(170, "mixed", &field_names("u0"), Some(120));
+    for e in updates.iter().chain([&creator]) {
+        assert!(e.definition().len() < 64 * 1024);
+    }
+    const SPANS: [&str; 6] = ["mixed0", "mixed1", "mixed2", "mixed3", "mixed4", "nulls"];
+    // Field i of contribution k of span p: captured, null, truncated or missing; every field of
+    // the last span null, a map over 16 KiB in every contribution.
+    let state = |p: usize, k: usize, i: usize| match (i * 7 + k * 3 + p) % 5 {
+        _ if p == 5 => 2,
+        0 | 1 => 0,
+        2 => 2,
+        3 => 8,
+        _ => 1,
+    };
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for (p, name) in SPANS.iter().enumerate() {
+        let mut contributions = Vec::new();
+        for k in 0..256usize {
+            let e = if k == 0 {
+                &creator
+            } else {
+                &updates[(k - 1) % LABELS.len()]
+            };
+            let states: Vec<(String, u8)> = (0..121)
+                .filter(|i| e.name_at != Some(*i))
+                .map(|i| (e.field(i).to_string(), state(p, k, i)))
+                .collect();
+            let mut set: Vec<(&str, &str, u8)> = states
+                .iter()
+                .map(|(n, code)| (n.as_str(), if *code == 8 { "a value" } else { "" }, *code))
+                .filter(|(_, _, code)| *code != 0)
+                .collect();
+            set.push((SPAN_NAME, name, 0));
+            let fields = e.values(&set);
+            rows.push(span_row(
+                e,
+                at,
+                0x1300 + p as u64,
+                k as u8,
+                256,
+                1_000,
+                "complete",
+                &fields,
+            ));
+            contributions.push(states);
+        }
+        expected.push((*name, merged_states(&contributions)));
+    }
+    let all: Vec<&Encoding> = updates.iter().chain([&creator]).collect();
+    let telemetry = store(&admin, &database, &all, &[], &rows).await;
+
+    let since = server_now(&admin).await;
+    let mut present = 0.0;
+    for (name, want) in &expected {
+        let filter = format!("span.name = '{name}'");
+        let read = raw_from(
+            &telemetry,
+            at,
+            at - TimeDelta::minutes(1),
+            "traces",
+            &filter,
+        )
+        .await;
+        assert_eq!(read.len(), 1, "{name}");
+        let got: Option<BTreeMap<String, String>> = read[0]
+            .1
+            .get("struct.capture.field_states")
+            .map(|text| serde_json::from_str(text).unwrap());
+        eprintln!("{name}: {:?} states", want.as_ref().map(BTreeMap::len));
+        assert_eq!(&got, want, "{name}");
+        let exists = f64::from(u8::from(want.is_some()));
+        present += exists;
+        for (test, want) in [("EXISTS", exists), ("NOT EXISTS", 1.0 - exists)] {
+            let both = format!("{filter} AND struct.capture.field_states {test}");
+            assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
+        }
+    }
+    assert!(present > 0.0 && present < SPANS.len() as f64, "{present}");
+    let every = "span.name IN ('mixed0', 'mixed1', 'mixed2', 'mixed3', 'mixed4', 'nulls')";
+    for (test, want) in [
+        ("EXISTS", present),
+        ("NOT EXISTS", SPANS.len() as f64 - present),
+    ] {
+        let both = format!("{every} AND struct.capture.field_states {test}");
+        assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
+    }
+    let logged = reads_since(&admin, &database, &since).await;
+    eprintln!("{logged:#?}");
+    assert_within_limits(&logged);
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
