@@ -481,3 +481,70 @@ curl -s "$STRUCT_URL/api/slos/panel?sloId=$SLO_ID" -H "Authorization: Bearer $AD
 refuse (`409`) to change or delete them, or to make a monitor with the `struct_slo_id` label they
 carry. You can still change which notification groups a burn alert sends to, silence it, and
 resolve or re-send its firings as for any monitor. See [Alerts](limits.md#alerts) for the limits.
+
+## Synthetic monitors
+
+A synthetic monitor is a `GET` or `HEAD` request Struct sends to one of your endpoints on a
+schedule: every 60, 300, 900 or 3600 seconds (`intervalSeconds`). A run passes when the endpoint
+answers within `timeoutSeconds` (at most 20, 10 unless you choose) with an accepted status (`2xx`
+unless you list others, such as `200` or `3xx`), and, when you set them, within `maxDurationMs` and
+with `bodyContains` in the first MiB of its body. A run whose first attempt fails is tried once
+more, two seconds later; the second attempt is the run's result.
+
+Struct runs the schedule beside the evaluator, so the server must run the `all` or `evaluator` role
+with PostgreSQL. Each run is stored as metrics whose service (`service.name`) is the synthetic
+monitor's name, except the count of failed runs, whose service is `struct-synthetic-monitors` so
+that renaming one keeps its series:
+
+| Metric | What it holds |
+|---|---|
+| `synthetic.monitor.success` | 1 for a pass, 0 for a fail |
+| `synthetic.monitor.duration` | How long the run's attempt took, in seconds |
+| `synthetic.monitor.attempts` | 1, or 2 when the first attempt failed |
+| `synthetic.monitor.consecutive_failures` | Failed runs in a row, 0 after a pass |
+| `synthetic.monitor.tls.days_remaining` | Days until an HTTPS endpoint's certificate expires |
+
+Each point carries the synthetic monitor's id (`struct.synthetic.monitor_id`). The success and
+duration points also carry the endpoint's answer (`http.response.status_code`) when there was one,
+and for a failed run the reason (`error.type`: `dns`, `connect`, `tls`, `timeout`, `status`, `assertion`, `redirect` or
+`unsafe_url`). Read them with `POST /api/telemetry/query` or in a dashboard panel.
+
+```bash
+# Try a definition: one run, nothing stored
+curl -s -X POST $STRUCT_URL/api/synthetic-monitors/test \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"name": "Checkout API", "url": "https://api.example.com/health"}' | jq
+
+CHECK_ID=$(curl -s -X POST $STRUCT_URL/api/synthetic-monitors \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d "{\"name\": \"Checkout API\", \"url\": \"https://api.example.com/health\",
+       \"intervalSeconds\": 300, \"headers\": {\"X-Api-Key\": \"$CHECKOUT_API_KEY\"},
+       \"notificationGroupIds\": [\"$GROUP_ID\"]}" | jq -r '.id')
+
+# Its last run, and when it runs next
+curl -s $STRUCT_URL/api/synthetic-monitors/$CHECK_ID -H "Authorization: Bearer $ADMIN_KEY" | jq
+
+# Run it now: the result is answered and not stored
+curl -s -X POST $STRUCT_URL/api/synthetic-monitors/$CHECK_ID/run -H "Authorization: Bearer $ADMIN_KEY" | jq
+```
+
+**Its alert.** Unless you send `"alert": false`, a synthetic monitor makes an ordinary monitor
+(`alertMonitorId`) that fires when two runs in a row fail and resolves when one passes. It sends to
+`notificationGroupIds`, at `severity` (`critical` unless you choose), and carries the label
+`struct_synthetic_monitor_id`. Missing data never fires it: a synthetic monitor that is off does not
+page. Changing the synthetic monitor's name, interval or on/off changes its alert too; you can
+silence the alert and resolve or re-send its firings as for any monitor.
+
+**Headers** can hold secrets, so their values are stored sealed with
+`STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE`'s key: without one, a synthetic monitor with headers is
+refused with `400`. Values are never answered (each reads `********`), and an update that sends
+`********` back keeps the stored value. Headers go only to the URL's own scheme, host and port,
+never to a redirect elsewhere. Struct sets `User-Agent` itself.
+
+**Where requests may go.** Like webhooks, synthetic monitors reach only public addresses, checked
+when one is saved and again at every request and redirect, unless you allow a network with
+`STRUCT_SYNTHETIC_ALLOWED_NETWORKS` (see [settings](settings.md#synthetic-monitors-and-metric-scrapes)).
+A URL that can't be reached this way is refused with `400` and `unsafe_synthetic_monitor_url`;
+other refused definitions with `400` and `invalid_synthetic_monitor`. An installation can have 50
+synthetic monitors, and names are unique (`409`, `synthetic_monitor_name_taken`). Reading them
+takes an API key with `monitors:read`; every change, a test or a run takes the administrator key.

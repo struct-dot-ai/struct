@@ -28,6 +28,7 @@ pub mod readiness;
 pub mod scrape;
 pub mod server;
 pub mod stores;
+pub mod synthetic;
 
 #[cfg(test)]
 mod tests {
