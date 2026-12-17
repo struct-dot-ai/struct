@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ExploreDocument } from 'struct-web-ui/explore';
 import { ApiError } from '../api';
 import { json, stubServer } from '../test/server';
-import { exploreApi, exploreTransport } from './api';
+import { exploreApi, exploreSavedQueries, exploreTransport } from './api';
 
 const CSRF = 'csrf-synthetic';
 const document: ExploreDocument = {
@@ -56,6 +56,67 @@ describe('exploreApi', () => {
     const refused = exploreApi(CSRF).queryTelemetry({ document });
     await expect(refused).rejects.toBeInstanceOf(ApiError);
     await expect(refused).rejects.toMatchObject({ status: 429, retryAfter: 7 });
+  });
+});
+
+describe('exploreSavedQueries', () => {
+  const saved = {
+    id: 'query/1',
+    name: 'Errors',
+    signal: 'logs',
+    visibility: 'private',
+    document,
+    ownerName: 'Riley Example',
+    mine: true,
+    canDelete: true,
+    createdAt: '2026-12-17T00:00:00Z',
+    updatedAt: '2026-12-17T00:00:00Z',
+  };
+
+  it('sends each saved-query route as the session, with the CSRF token on every write', async () => {
+    const sent = stubServer(({ init }) =>
+      init.method === 'DELETE'
+        ? new Response(null, { status: 204 })
+        : json(
+            init.method === 'POST' ? 201 : 200,
+            init.method === 'GET' ? { queries: [saved] } : saved
+          )
+    );
+    const api = exploreSavedQueries(CSRF);
+    const { signal } = new AbortController();
+    expect(await api.listSavedQueries({ signal: 'logs' }, { signal })).toEqual({
+      data: { queries: [saved] },
+    });
+    const create = { name: 'Errors', signal: 'logs', visibility: 'private', document } as const;
+    expect(await api.createSavedQuery(create, { signal })).toEqual({ data: saved });
+    await api.updateSavedQuery('query/1', { name: 'Errors 5xx', visibility: 'team' }, { signal });
+    expect(await api.deleteSavedQuery('query/1', { signal })).toEqual({ data: undefined });
+    expect(sent.map(({ url, init, body }) => [url, init.method, body])).toEqual([
+      ['/api/explore/saved-queries?signal=logs', 'GET', undefined],
+      ['/api/explore/saved-queries', 'POST', create],
+      ['/api/explore/saved-queries/query%2F1', 'PATCH', { name: 'Errors 5xx', visibility: 'team' }],
+      ['/api/explore/saved-queries/query%2F1', 'DELETE', undefined],
+    ]);
+    for (const { init } of sent) {
+      const headers = new Headers(init.headers);
+      expect(headers.get('Authorization')).toBeNull();
+      expect(headers.get('x-struct-csrf')).toBe(init.method === 'GET' ? null : CSRF);
+      expect(init.credentials).toBe('same-origin');
+      expect(init.signal).toBe(signal);
+    }
+  });
+
+  it('rejects a refusal with its status and code', async () => {
+    stubServer(() =>
+      json(409, { detail: { code: 'saved_queries_full', message: 'Delete one first.' } })
+    );
+    const refused = exploreSavedQueries(CSRF).createSavedQuery({
+      name: 'One too many',
+      signal: 'logs',
+      document,
+    });
+    await expect(refused).rejects.toBeInstanceOf(ApiError);
+    await expect(refused).rejects.toMatchObject({ status: 409, code: 'saved_queries_full' });
   });
 });
 

@@ -1,4 +1,9 @@
-import type { ExploreApi, ExploreRequest, ExploreTransport } from 'struct-web-ui/explore';
+import type {
+  ExploreApi,
+  ExploreRequest,
+  ExploreTransport,
+  SavedQueriesApi,
+} from 'struct-web-ui/explore';
 import { apiRequest, withParams } from '../api';
 
 /**
@@ -23,6 +28,30 @@ export function exploreApi(csrf: string): ExploreApi {
     listTelemetryServices: (params, request) =>
       ask(withParams('/telemetry/services', params), request),
     readMetricLabels: (body, request) => ask('/telemetry/metric-labels', request, body),
+  };
+}
+
+/**
+ * Explore's saved queries, as the signed-in person: their session, and its CSRF token on a write.
+ * Each answers `{ data }`; a refusal rejects with the app's `ApiError`, and a delete's
+ * `204 No Content` answers `{ data: undefined }`.
+ */
+export function exploreSavedQueries(csrf: string): SavedQueriesApi {
+  const ask = async <T>(
+    method: string,
+    path: string,
+    request: ExploreRequest | undefined,
+    body?: unknown
+  ): Promise<{ data: T }> => ({
+    data: await apiRequest<T>(csrf, path, { method, body, signal: request?.signal }),
+  });
+  const one = (id: string) => `/explore/saved-queries/${encodeURIComponent(id)}`;
+  return {
+    listSavedQueries: (params, request) =>
+      ask('GET', withParams('/explore/saved-queries', params), request),
+    createSavedQuery: (body, request) => ask('POST', '/explore/saved-queries', request, body),
+    updateSavedQuery: (id, body, request) => ask('PATCH', one(id), request, body),
+    deleteSavedQuery: (id, request) => ask('DELETE', one(id), request),
   };
 }
 
