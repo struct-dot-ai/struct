@@ -32,7 +32,7 @@ struct --profile local monitors list --json
 struct --profile local logout
 ```
 
-Self-hosted commands cover telemetry, monitors, notification groups, keys and Observations. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+Self-hosted commands cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
 
 ## Diagnose telemetry and live Observations
 
