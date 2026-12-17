@@ -531,20 +531,19 @@ async fn assemble(
     // workspace here: other batches in the queue can already own all remaining permits.
     let covered = held.as_ref().map_or(0, |p| p.num_permits()) >= rows.div_ceil(1024);
     let room = if native.is_some() && covered {
-        crate::native::reservation(&jobs[0].columns, rows, jobs.len())
-            .and_then(|bytes| {
-                // Joining RowBinary is the alternative to conversion. Share the
-                // scratch reservation and acquire only the extra Native space.
-                let reserved = scratch.as_ref().map_or(0, |p| p.num_permits()) * 1024;
-                if bytes <= reserved {
-                    return scratch.take();
-                }
-                let mut extra = clickhouse.try_reserve(bytes - reserved)?;
-                if let Some(room) = scratch.take() {
-                    extra.merge(room);
-                }
-                Some(extra)
-            })
+        crate::native::reservation(&jobs[0].columns, rows, jobs.len()).and_then(|bytes| {
+            // Joining RowBinary is the alternative to conversion. Share the
+            // scratch reservation and acquire only the extra Native space.
+            let reserved = scratch.as_ref().map_or(0, |p| p.num_permits()) * 1024;
+            if bytes <= reserved {
+                return scratch.take();
+            }
+            let mut extra = clickhouse.try_reserve(bytes - reserved)?;
+            if let Some(room) = scratch.take() {
+                extra.merge(room);
+            }
+            Some(extra)
+        })
     } else {
         None
     };
