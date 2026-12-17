@@ -427,6 +427,15 @@ async fn the_api_port_serves_the_web_app_beside_the_api() {
     assert!(body.is_object(), "the API's own 404: {body}");
     assert_eq!(get_json(main, "/api/me").await.0, 401);
     assert_eq!(get_json(main, "/readyz").await.0, 200);
+    let (status, metadata) = get_json(main, "/.well-known/oauth-authorization-server").await;
+    assert_eq!(
+        status, 200,
+        "the CLI's device login finds its endpoint: {metadata}"
+    );
+    assert_eq!(
+        metadata["device_authorization_endpoint"],
+        format!("http://{main}/api/oauth/device/authorize")
+    );
     let key = ingest_key(&running, &dir.0).await;
     assert_eq!(send(main, "traces", &key).await, 200);
     running.stop().await;
