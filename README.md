@@ -128,7 +128,7 @@ export STRUCT_URL=http://localhost:8080
 curl -fsS --retry 20 --retry-connrefused --retry-delay 2 "$STRUCT_URL/readyz"
 ```
 
-Once the server reports `"status":"ready"`, [send your first trace](docs/self-hosting/quick-start.md#3-read-the-administrator-key) with Bash and `jq`, then [fire a test alert](docs/self-hosting/first-alert.md) at a local webhook. On self-hosted Struct, publish Observations through the [Observations API](crates/struct-api/OBSERVATIONS.md), not MCP.
+Once the server reports `"status":"ready"`, [send your first trace](docs/self-hosting/quick-start.md#3-read-the-administrator-key) with Bash and `jq`, then [fire a test alert](docs/self-hosting/first-alert.md) at a local webhook. On self-hosted Struct, publish Observations through [MCP](docs/self-hosting/mcp.md#tools) or the [Observations API](crates/struct-api/OBSERVATIONS.md).
 
 For a local trial, run everything together. For production, use external ClickHouse. To run multiple Struct instances, use external PostgreSQL too. You can add [Kafka or Redpanda](docs/self-hosting/kafka.md) between ingest and storage.
 
