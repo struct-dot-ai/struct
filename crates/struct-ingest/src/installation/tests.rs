@@ -28,6 +28,7 @@ use crate::in_process::{self, Records};
 use crate::limits::{MAX_DECOMPRESSED_BODY_SIZE, QUEUE_ADMISSION_PERCENT, WIRE_BODY_LIMIT};
 use crate::native_batches::{self, TOPIC};
 use crate::observations::{Definitions, BATCHES_PATH, ERROR_HEADER};
+use crate::queue::RecordQueue;
 use crate::routes::router;
 use crate::server::{stop, Drain, FLUSH_TIMEOUT};
 use crate::sink::Sink;
@@ -893,6 +894,72 @@ async fn a_nearly_full_queue_refuses_batches_before_their_bodies_are_read() {
     drop(held);
     assert_eq!(
         send(&harness, post_batch(batch.clone())).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn batches_are_admitted_below_the_admission_share_and_refused_at_it() {
+    let collector = accepting_collector().await;
+    let batch = native_batch(1);
+    // Room for ten records of the batch: eight queued is 80%, nine is 90%.
+    let one = in_process::record_cost(TOPIC, &[], &batch);
+    let (queue, mut records) = in_process::channel(10 * one, Duration::from_millis(100));
+    let queue = Arc::new(queue);
+    for _ in 0..8 {
+        queue.send(TOPIC, &[], &batch).await.unwrap();
+    }
+    let sink = Sink::CollectorAndBatches {
+        http_client: http_client(),
+        collector_url: collector.uri(),
+        batches: queue.clone(),
+    };
+    let keys = Arc::new(InMemoryKeys::new([KEY]));
+    let state = Arc::new(
+        Ingest::new(
+            Installation::new(keys.clone()),
+            sink,
+            Definitions::new(definitions(), None),
+            64,
+            true,
+        )
+        .refuse_batches_while_queue_full(queue.clone()),
+    );
+    if let Some(batches) = state.sink.batch_queue() {
+        native_batches::check_topic(batches.as_ref(), &state.native_topic_ready).await;
+    }
+    let harness = Harness {
+        app: router(state.clone()),
+        state,
+        keys,
+        records: None,
+    };
+    let post_batch = || {
+        post(
+            BATCHES_PATH,
+            "application/octet-stream",
+            &[("x-struct-ingest-key", KEY)],
+            batch.clone(),
+        )
+    };
+    // Just below the share: admitted and queued, which brings the queue to it.
+    assert!(!queue.is_at_least(QUEUE_ADMISSION_PERCENT));
+    assert_eq!(
+        send(&harness, post_batch()).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert!(queue.is_at_least(QUEUE_ADMISSION_PERCENT));
+    // At the share: refused at once, with room left in the queue.
+    let refused = send(&harness, post_batch()).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "2");
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
+    assert!(queue.queued_bytes() < 10 * one);
+    // One record written: below the share again, and admitted.
+    drop(records.recv().await.unwrap());
+    assert_eq!(
+        send(&harness, post_batch()).await.status(),
         StatusCode::ACCEPTED
     );
     assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);

@@ -189,7 +189,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 |---|---|---|
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per CPU core, at least `64` (see below) | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
 | `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
-| `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. One more gets `503` with `Retry-After: 2`. Each can take up to 34 MiB of memory while it is unpacked |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. Rebuilding an Observation batch in the older compact format (`SOC1`) takes one of the same places. One more gets `503` with `Retry-After: 1`. Each can take up to 34 MiB of memory while it is unpacked |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once, 1 to 1000000. One more gets `503`. The [MCP server](mcp.md) at `/mcp` serves as many requests again, and its tools' calls take the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body, from 1024 to 1073741824 bytes. A larger one gets `413` |

@@ -116,11 +116,13 @@ fn memory_limit<'a>(
 /// signed 64-bit number.
 const V1_NO_LIMIT: u64 = 1 << 62;
 
-/// The memory limit files of this process's cgroup and of each cgroup above it up to the mount,
-/// from `/proc/self/cgroup` and `/proc/self/mountinfo`: v2's `memory.max` under the `cgroup2`
-/// mount, or v1's `memory.limit_in_bytes` under the mount of the `memory` controller. A mount's
-/// root is the part of the cgroup path the mount does not show (another cgroup namespace's root,
-/// say); a path outside it reads the mount's own directory.
+/// The memory limit files of this process's cgroup and of each cgroup above it, through every
+/// mount that shows them, from `/proc/self/cgroup` and `/proc/self/mountinfo`: v2's `memory.max`
+/// under `cgroup2` mounts, or v1's `memory.limit_in_bytes` under mounts of the `memory`
+/// controller. A mount's root is the part of the cgroup path the mount does not show; a mount
+/// whose root does not contain the path shows none of its cgroups. When no mount contains it (a
+/// cgroup namespace whose root the mount table names from outside), each mount's own directory is
+/// the process's cgroup.
 fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for line in cgroup.lines() {
@@ -136,26 +138,37 @@ fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
         } else {
             continue;
         };
-        let Some((root, mount)) = mountinfo.lines().find_map(|line| cgroup_mount(line, v2)) else {
+        let mounts: Vec<(&str, &str)> = mountinfo
+            .lines()
+            .filter_map(|line| cgroup_mount(line, v2))
+            .collect();
+        let shown: Vec<(&str, &str)> = mounts
+            .iter()
+            .filter_map(|&(root, mount)| {
+                let rest = if root == "/" {
+                    Some(path)
+                } else {
+                    path.strip_prefix(root)
+                        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+                };
+                rest.map(|rest| (rest, mount))
+            })
+            .collect();
+        if shown.is_empty() {
+            files.extend(mounts.iter().map(|&(_, mount)| Path::new(mount).join(file)));
             continue;
-        };
-        let relative = if root == "/" {
-            Some(path)
-        } else {
-            path.strip_prefix(root)
-                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
-        let mut dir = PathBuf::from(mount);
-        dir.extend(
-            relative
-                .unwrap_or_default()
-                .split('/')
-                .filter(|part| !part.is_empty() && *part != ".." && *part != "."),
-        );
-        loop {
-            files.push(dir.join(file));
-            if dir == Path::new(mount) || !dir.pop() {
-                break;
+        }
+        for (rest, mount) in shown {
+            let mut dir = PathBuf::from(mount);
+            dir.extend(
+                rest.split('/')
+                    .filter(|part| !part.is_empty() && *part != ".." && *part != "."),
+            );
+            loop {
+                files.push(dir.join(file));
+                if dir == Path::new(mount) || !dir.pop() {
+                    break;
+                }
             }
         }
     }
@@ -324,11 +337,61 @@ mod tests {
             limit_files("0::/kubepods/pod1/ctr\n", mountinfo),
             ["/sys/fs/cgroup/ctr/memory.max", "/sys/fs/cgroup/memory.max"].map(PathBuf::from)
         );
-        // A path outside the mount's root reads the mount's own directory.
+        // A namespace whose root the mount table names from outside: the mount is the cgroup.
         assert_eq!(
-            limit_files("0::/elsewhere\n", mountinfo),
+            limit_files("0::/\n", mountinfo),
             [PathBuf::from("/sys/fs/cgroup/memory.max")]
         );
+    }
+
+    #[test]
+    fn every_mount_that_shows_the_cgroup_or_a_parent_is_read() {
+        // A bind mount rooted at the process's own cgroup comes first; the full hierarchy, where
+        // the tighter parent is visible, comes after; an unrelated subtree mount shows nothing.
+        let mountinfo = concat!(
+            "40 23 0:26 /other /mnt/other rw - cgroup2 cgroup2 rw\n",
+            "41 23 0:26 /tenant/worker /run/worker-cgroup rw - cgroup2 cgroup2 rw\n",
+            "29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        );
+        let files = limit_files("0::/tenant/worker\n", mountinfo);
+        assert_eq!(
+            files,
+            [
+                "/run/worker-cgroup/memory.max",
+                "/sys/fs/cgroup/tenant/worker/memory.max",
+                "/sys/fs/cgroup/tenant/memory.max",
+                "/sys/fs/cgroup/memory.max",
+            ]
+            .map(PathBuf::from)
+        );
+        // The leaf is unlimited and the parent holds 4 GiB: on 8 cores and 32 GiB of host memory,
+        // the limits are sized for 4 GiB.
+        let limits = ["max\n", "max\n", "4294967296\n", "max\n"];
+        let memory = memory_limit(Some("MemTotal: 33554432 kB\n"), limits);
+        assert_eq!(memory, Some(4 * GIB));
+        let m = Machine {
+            cores: 8,
+            memory_bytes: memory.unwrap(),
+        };
+        assert_eq!(
+            (
+                m.ingest_queue_bytes(),
+                m.ingest_max_in_flight(),
+                m.ingest_gzip_bodies()
+            ),
+            (128 * MIB, 64, 8)
+        );
+        // The same mounts listed the other way round read the same files.
+        let reversed: String = mountinfo
+            .lines()
+            .rev()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let mut again = limit_files("0::/tenant/worker\n", &reversed);
+        let mut sorted = files.clone();
+        again.sort();
+        sorted.sort();
+        assert_eq!(again, sorted);
     }
 
     #[test]
@@ -338,6 +401,7 @@ mod tests {
             "31 23 0:28 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
         );
         let cgroup = "5:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n0::/\n";
+        // An unrelated v1 mount of another controller comes first and is not read.
         assert_eq!(
             limit_files(cgroup, mountinfo),
             [
@@ -348,5 +412,21 @@ mod tests {
             .map(PathBuf::from)
         );
         assert!(limit_files("", mountinfo).is_empty());
+        // A bind mount of the process's own v1 cgroup listed before the controller's full mount.
+        let bound = concat!(
+            "32 23 0:28 /docker/abc /run/abc rw - cgroup cgroup rw,memory\n",
+            "30 23 0:27 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n",
+            "31 23 0:28 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+        );
+        assert_eq!(
+            limit_files(cgroup, bound),
+            [
+                "/run/abc/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            ]
+            .map(PathBuf::from)
+        );
     }
 }

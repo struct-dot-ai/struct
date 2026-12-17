@@ -298,6 +298,25 @@ mod tests {
         assert_eq!(queue.queued_bytes(), 0);
     }
 
+    #[tokio::test]
+    async fn a_queue_is_at_a_share_once_its_records_cost_that_share_and_not_before() {
+        let one = record_cost(TOPIC, &[], b"");
+        let (queue, mut records) = channel(10 * one, Duration::from_millis(100));
+        for _ in 0..8 {
+            queue.send(TOPIC, &[], b"").await.unwrap();
+        }
+        assert!(queue.is_at_least(80));
+        assert!(!queue.is_at_least(90), "80% is below 90%");
+        queue.send(TOPIC, &[], b"").await.unwrap();
+        assert!(queue.is_at_least(90), "90% is at 90%");
+        assert!(!queue.is_at_least(91));
+        // A record the consumer still holds is still counted; one it drops is not.
+        let taken = records.recv().await.unwrap();
+        assert!(queue.is_at_least(90));
+        drop(taken);
+        assert!(!queue.is_at_least(90));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn empty_records_are_bounded_like_any_other() {
         let empty = record_cost(TOPIC, &[], b"");

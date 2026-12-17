@@ -312,7 +312,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: INGEST_GZIP_BODIES,
         default: "4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8`",
-        meaning: "Gzip request bodies ingest decodes at once, 1 to 4096; one more gets a retryable 503",
+        meaning: "Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503",
     },
     Setting {
         name: INGEST_NATIVE_BATCHES,
