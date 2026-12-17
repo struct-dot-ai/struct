@@ -561,8 +561,9 @@ one more statement. Otherwise each window is sized for 2 GB and 6 seconds, a fif
 caps, and half the time left. These are targets, not bounds: no window is narrower than the first
 minute, and the last takes the rest when that is at most half as wide again, so it can read up to
 3 GB. The time ClickHouse says the estimate took, planning the same statements without reading
-data, is taken off each window's time as its fixed cost before the walk works out a rate per row; a
-window whose time past it is no more than it again gives no rate.
+data, is that planning time. Subtract the estimate's planning time before calculating time per row.
+If the remaining time is no greater than the planning time, ignore that window's time measurement
+because planning variation could account for it.
 An estimate ClickHouse doesn't give leaves the walk sizing from the summaries alone. The
 estimate waits for room at the login's query cap as the run's reads do, under the same deadline
 (`store::telemetry::room::answer_by`). That estimate is no read of the plan, which
