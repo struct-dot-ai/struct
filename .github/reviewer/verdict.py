@@ -469,12 +469,29 @@ def earlier(note, channel, reply, stream):
     return channel == stream and not note.get("updated_at") and note["id"] < reply["id"]
 
 
-def withdrawn(comments, stream, reply, label, item):
+def withdrawn(comments, stream, reply, label, item, choices):
+    # A later comment can link an earlier decision and confirm other rules.
+    # Ignore uncertainty words inside exact, distinct proposals only. Keep
+    # surrounding text, including any actual withdrawal, in the check.
+    def unrelated(match):
+        other, statement = match.groups()
+        if other == label or re.search(r"\b" + label + r"\b", statement, re.I):
+            return match[0]
+        keys = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement.strip().rstrip(".!")]
+        if len(keys) != 1 or keys[0] == item["key"] or WITHDRAWAL.search(statement):
+            return match[0]
+        return ""
     topic = terms(item["title"] + " " + item["after"]) - {"allow", "keep"}
     for channel, note in comments.values():
         body = note["body"]
         if note["id"] == reply["id"] or earlier(note, channel, reply, stream):
             continue
+        if not UNCERTAIN.search(body):
+            continue
+        body = re.sub(
+            r"(?m)^\*\*([PA][1-9][0-9]*)\*\*[ \t]*\n(?:[ \t]*\n)*I confirm ([^\n]+)$",
+            unrelated, body.replace("\r\n", "\n"),
+        )
         if not UNCERTAIN.search(body):
             continue
         labels = set(re.findall(r"\b[PA][1-9][0-9]*\b", body.upper()))
@@ -542,7 +559,8 @@ def decisions(result, old, state, comments, warnings, context):
             not number
             and context.get("maintainer_description") is True
             and confirmation_line(context["description"], quote, item, result["decisions"])
-            and not withdrawn(comments, "description", {"author": context["author"], "id": 0}, label, item)
+            and not withdrawn(comments, "description", {"author": context["author"], "id": 0},
+                              label, item, result["decisions"])
         ):
             record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
         if number and number in comments:
@@ -561,7 +579,7 @@ def decisions(result, old, state, comments, warnings, context):
                     (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
                     or stated
                 )
-                and not withdrawn(comments, stream, reply, label, item)
+                and not withdrawn(comments, stream, reply, label, item, result["decisions"])
             ):
                 record.update(confirmation_comment_id=number, reply_hash=digest)
                 used.add((number, quote))

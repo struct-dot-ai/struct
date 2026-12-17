@@ -691,6 +691,24 @@ class ConfirmationTests(unittest.TestCase):
             [123, 123],
         )
 
+    def test_link_to_earlier_decision_and_separate_exact_confirmation(self):
+        first = reply("I confirm P1.")
+        prior = self.review(first)["state"]
+        proposal = "Only verified receipts count, never labels."
+        quote = f"I confirm {proposal}"
+        self.result["decisions"].append(dict(
+            self.decision, key="receipt", after=proposal,
+            confirmation_comment_id=124, confirmation_quote=quote,
+        ))
+        body = f"P1 was confirmed earlier.\r\n\r\n**P2**\r\n\r\n{quote}"
+        answer = self.review(first, prior, others=[reply(body, 124)])
+        self.assertEqual(answer["verdict"], "APPROVE", answer["summary"])
+        for change in ("\nI withdraw P1.", "\nHold off on P1.", " if the tests pass."):
+            with self.subTest(change=change):
+                out = self.review(first, prior, others=[reply(body + change, 124)])
+                self.assertFalse(out["state"]["decisions"][0]["reply_hash"])
+                self.assertEqual(out["verdict"], "REQUEST_CHANGES")
+
     def test_verbatim_confirmation_guards(self):
         after = "Remove the timeout only for idle clients"
         self.decision.update(after=after)
