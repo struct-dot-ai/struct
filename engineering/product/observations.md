@@ -123,10 +123,14 @@ The preview leaves the call counter out, and the copy counts as before, when:
   the source's ID: a 205-character source gets a call counter, a 206-character one does not;
 - a version has `on` rules. A rule can read an argument that decides which version an SDK
   selects, and a call counter without the rule could select another version's hook than the copy;
+- a version's condition (`when`, `start.when` or an output's `when`) reads an argument or local
+  (`args['name']`, `locals['name']`) that none of its captures reads. An SDK installs a version
+  only on a function that has every argument and local the version reads, and otherwise selects
+  the next version, so a call counter without the condition could bind a function the copy skips;
 - the compiler refuses it.
 
-A process whose call counter was left out shows `unknown` coverage, or is not listed at all when it
-matched nothing.
+Without a call counter, a process's positive match counts still give `counted`, match points that
+total zero give `unknown`, and a process that sends no points is not listed.
 
 The status reads both counters in its one counts read and lists each process with `calls` and a
 `coverage` state:

@@ -463,6 +463,58 @@ pub fn calls_definition(
     Ok(copy)
 }
 
+/// The `args` and `locals` names `value`'s normalized reads start with, as an SDK binds them.
+fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<(&'a str, &'a str)>) {
+    match value {
+        Json::Array(items) => items.iter().for_each(|item| bindings(item, names)),
+        Json::Object(pairs) => {
+            if let (Some(Json::String(root)), Some(Json::Array(steps))) =
+                (member(value, "root"), member(value, "steps"))
+            {
+                if root == "args" || root == "locals" {
+                    if let Some(Json::Array(first)) = steps.first() {
+                        if let [_, Json::String(name)] = first.as_slice() {
+                            names.insert((root.as_str(), name.as_str()));
+                        }
+                    }
+                }
+            } else {
+                pairs.iter().for_each(|(_, item)| bindings(item, names));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a version's call counter needs the same arguments and locals as its counting copy. An
+/// SDK installs a version only on a function that has every argument and local the version reads,
+/// conditions included, and otherwise falls back to the next version. A call counter drops the
+/// conditions, so it selects the same function only if its captures read every name its conditions
+/// read.
+pub fn calls_bind_alike(definition: &Json, action_paths: &[String]) -> bool {
+    let start = member(definition, "start").filter(|start| matches!(start, Json::Object(_)));
+    let mut conditions: Vec<Json> = Vec::new();
+    conditions.extend(member(definition, "when").cloned());
+    conditions.extend(start.and_then(|start| member(start, "when")).cloned());
+    for path in action_paths {
+        let (prefix, rest) = path.split_once("/emit/").unwrap_or((path.as_str(), ""));
+        if let Ok(Some(emit @ Json::Object(_))) = emit_at(definition, prefix) {
+            if let Ok(Some(when)) = output_when(emit, rest) {
+                conditions.push(when);
+            }
+        }
+    }
+    let mut read = BTreeSet::new();
+    conditions.iter().for_each(|when| bindings(when, &mut read));
+    let mut captured = BTreeSet::new();
+    for phase in [Some(definition), start].into_iter().flatten() {
+        if let Some(capture) = member(phase, "capture") {
+            bindings(capture, &mut captured);
+        }
+    }
+    read.is_subset(&captured)
+}
+
 /// One Observation item of a counting copy's document.
 fn copy_item(id: &str, description: String, versions: Vec<Json>) -> Json {
     Json::Object(vec![
@@ -630,6 +682,7 @@ impl CopyBuilder {
             let mut counted: Vec<usize> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let mut ruled = false;
+            let mut alike = true;
             for version in &after.versions {
                 let id = &version.definition_id;
                 let raw = artifacts
@@ -668,6 +721,7 @@ impl CopyBuilder {
                 let definition =
                     member(&artifact, "definition").ok_or_else(|| bad("no definition"))?;
                 ruled |= matches!(member(definition, "on"), Some(Json::Array(rules)) if !rules.is_empty());
+                alike &= calls_bind_alike(definition, &paths);
                 let call =
                     calls_definition(definition, &self.preview_id, &calls_label).map_err(bad)?;
                 let key = python_dumps(&Json::Array(vec![text(&runtime), call.clone()]).sorted());
@@ -724,9 +778,11 @@ impl CopyBuilder {
             // can carry it too. Left out, the copy counts as before and its processes' coverage
             // stays unknown. A version's `on` rules can read arguments that decide which version
             // an SDK selects; without them the call counter could select another version's hook
-            // than the copy, so an Observation with rules gets none.
+            // than the copy, so an Observation with rules gets none, and neither does one whose
+            // conditions read an argument or local its captures don't.
             let description = format!("Calls of {source}");
             if !ruled
+                && alike
                 && counted.iter().any(|outputs| *outputs > 0)
                 && calls_id.chars().count() <= MAX_OBSERVATION_ID
                 && calls_compile(&calls_id, &description, &calls)
@@ -1798,6 +1854,110 @@ mod tests {
         assert_eq!(slots, 3, "two counters and one call counter");
     }
 
+    const OLD: &str = r#"{"root": "args", "steps": [["key", "old"]]}"#;
+
+    /// Version 1, on `f`, reading `old` only in a condition at `place`.
+    fn reads_old(place: &str) -> String {
+        let present = format!(r#"{{"op": "exists", "value": {OLD}}}"#);
+        let body = match place {
+            "when" => format!(
+                r#""outputs": [{{"action_path": "/emit/event"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "when": {present}, "emit": {{"event": {{"name": "e"}}}}}}"#
+            ),
+            "start.when" => format!(
+                r#""outputs": [{{"action_path": "/emit/span"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}},
+                    "start": {{"at": {{"event": "call"}}, "when": {present}}},
+                    "end": {{"events": ["return"]}}, "emit": {{"span": {{"name": "s"}}}}}}"#
+            ),
+            _ => format!(
+                r#""outputs": [{{"action_path": "/emit/metrics/0"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "emit": {{"metrics": [{{"type": "counter", "name": "c", "value": 1, "when": {present}}}]}}}}"#
+            ),
+        };
+        format!(
+            r#"{{"artifact_format": "sil-definition/1", "requirements": {{"runtime": "python"}}, {body}}}"#
+        )
+    }
+
+    #[test]
+    fn a_condition_reading_an_argument_no_capture_reads_leaves_the_call_counter_out() {
+        // Where `f` has no `old`, an SDK skips version 1 and selects version 2, on `g`; a call
+        // counter without the condition would bind `f` and count calls the copy never sees.
+        for place in ["when", "start.when", "metric when"] {
+            let artifacts: HashMap<String, String> = [
+                ("def_f".to_owned(), reads_old(place)),
+                (
+                    "def_g".to_owned(),
+                    r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                        "outputs": [{"action_path": "/emit/event"}],
+                        "definition": {"target": {"module": "m", "symbol": "g"},
+                            "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                        .to_owned(),
+                ),
+            ]
+            .into();
+            let (copy, _, slots) = built(
+                &[
+                    one_change("reads", &["def_f", "def_g"]),
+                    one_change("plain", &["def_g"]),
+                ],
+                &artifacts,
+            );
+            assert_eq!(
+                copy.runtimes
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "observation_preview.d.1.reads",
+                    "observation_preview.d.1.plain",
+                    "observation_preview.d.1.observation_preview.calls.plain"
+                ],
+                "{place}"
+            );
+            assert_eq!(slots, 3, "{place}: two counters and one call counter");
+        }
+    }
+
+    #[test]
+    fn a_condition_reading_an_argument_a_capture_also_reads_keeps_the_call_counter() {
+        let captured = reads_old("when").replacen(
+            r#""at": {"event": "enter"},"#,
+            &format!(r#""at": {{"event": "enter"}}, "capture": {{"old": {{"read": {OLD}, "type": "int"}}}},"#),
+            1,
+        );
+        let artifact = Json::parse(&captured).unwrap();
+        let definition = member(&artifact, "definition").unwrap();
+        assert!(calls_bind_alike(definition, &["/emit/event".to_owned()]));
+        let artifacts: HashMap<String, String> = [("def_f".to_owned(), captured.clone())].into();
+        let (copy, _, slots) = built(&[one_change("reads", &["def_f"])], &artifacts);
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.reads",
+                "observation_preview.d.1.observation_preview.calls.reads"
+            ]
+        );
+        assert_eq!(slots, 2);
+        // A local read only in a condition is a requirement too.
+        let local = Json::parse(&captured.replacen(
+            r#""when": {"op": "exists", "value": {"root": "args""#,
+            r#""when": {"op": "exists", "value": {"root": "locals""#,
+            1,
+        ))
+        .unwrap();
+        assert!(!calls_bind_alike(
+            member(&local, "definition").unwrap(),
+            &["/emit/event".to_owned()]
+        ));
+    }
+
     #[test]
     fn a_call_counter_past_the_id_limit_is_left_out_and_the_copy_still_counts() {
         let artifacts: HashMap<String, String> = [(
@@ -1899,7 +2059,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{name} compiles"));
             let mut artifacts = HashMap::new();
             let mut changes = Vec::new();
-            let mut ruled = 0;
+            let mut left_out = 0;
             // A draft previews only Observations that offer versions.
             for observation in compiled
                 .observations
@@ -1916,10 +2076,21 @@ mod tests {
                 }
                 if observation.versions.iter().any(|version| {
                     let artifact = Json::parse(&version.artifact_json).unwrap();
-                    matches!(member(member(&artifact, "definition").unwrap(), "on"),
-                             Some(Json::Array(rules)) if !rules.is_empty())
+                    let definition = member(&artifact, "definition").unwrap();
+                    let paths: Vec<String> = match member(&artifact, "outputs") {
+                        Some(Json::Array(items)) => items
+                            .iter()
+                            .filter_map(|item| match member(item, "action_path") {
+                                Some(Json::String(path)) => Some(path.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    matches!(member(definition, "on"), Some(Json::Array(rules)) if !rules.is_empty())
+                        || !calls_bind_alike(definition, &paths)
                 }) {
-                    ruled += 1;
+                    left_out += 1;
                 }
                 changes.push(one_change(&observation.id, &ids));
             }
@@ -1929,8 +2100,9 @@ mod tests {
                 .iter()
                 .filter(|(id, _)| id.starts_with(&preview_calls_id("d", 1, "")))
                 .count();
-            // Observations with rules get none.
-            assert_eq!(calls, changes.len() - ruled, "{name}");
+            // Observations with rules get none, nor do ones whose conditions read an argument or
+            // local no capture reads.
+            assert_eq!(calls, changes.len() - left_out, "{name}");
             for (_, document) in &copy.documents {
                 assert!(
                     super::super::compiler::validate(document.as_bytes()).is_ok(),
