@@ -96,7 +96,9 @@ The GitHub job group coalesces duplicate triggers. Superseded inputs are discard
 collection and delivery. An in-flight provider call may finish after a push.
 
 The workflow checks out the trusted base and fetches the proposed commit into
-a separate ref. It verifies both SHAs before review. Codex reads Git directly
+a separate ref. The fetch step uses the job's read-only token through a GitHub
+credential helper for that command alone. It stores no credentials in Git configuration.
+The next step verifies both SHAs before review. Codex reads Git directly
 and uses separate files for the PR description, discussion, checks, previous
 decisions and documentation paths. No source or diff is bundled into these files.
 The reviewer must inspect the entire change, even above the approval threshold.
