@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,6 +67,7 @@ impl Request {
 #[derive(Clone)]
 struct Stand {
     received: Arc<Mutex<Vec<Request>>>,
+    refused: Arc<Mutex<Vec<Request>>>,
     fail: Arc<Mutex<HashMap<String, usize>>>,
     held: Arc<Mutex<Option<String>>>,
     /// Never given a permit: closing it lets every held request go at once.
@@ -91,6 +93,7 @@ impl Stand {
     fn new() -> Self {
         Self {
             received: Arc::default(),
+            refused: Arc::default(),
             fail: Arc::default(),
             held: Arc::default(),
             gate: Arc::new(Semaphore::new(0)),
@@ -283,6 +286,7 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     stand.received.lock().unwrap().push(request);
                     ("200 OK", text)
                 } else if request.table().is_some() {
+                    stand.refused.lock().unwrap().push(request);
                     (
                         "500 Internal Server Error",
                         stand.refusal.lock().unwrap().clone(),
@@ -1226,19 +1230,26 @@ async fn partial_commit_hands_back_the_claim_and_repairs_only_missing_positions(
     *stand.positions.lock().unwrap() = vec!["0\n".into()];
     stand.fail_next("observation_events", 1);
     let (sender, source) = channel(1 << 20);
-    let consumer = consume_combined(
-        &endpoint,
-        source,
-        combining(&endpoint, waiting(Duration::from_millis(20))),
-    );
-    let written = sender
-        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
-        .await
-        .unwrap();
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 2, 16 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_combined(&endpoint, source, typed.clone());
+    let batch = seeded(11, &[211, 212]);
+    let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
     assert_eq!(within(written).await, Ok(()));
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
-    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    assert_eq!(native_rows(&stand.refused.lock().unwrap()[0]), 2);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    let events = checked_with(&batch, &[ONE_INT]);
+    let saved = [0].into_iter().collect();
+    let expected = events.missing_event_rows(&saved).unwrap();
+    assert_eq!(inserts[0].body, expected);
+    drop(within(typed.clickhouse.reserve(16 << 20)).await.unwrap());
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -2246,6 +2257,13 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
     assert_eq!(native.trim(), "1", "one combined Native insert");
+    writeln!(
+        std::io::stdout(),
+        "resend/restart count/unique={} Native={}",
+        actual.trim(),
+        native.trim()
+    )
+    .unwrap();
     // Rebuild with one cache slot. The other seed can still be in the
     // table's deduplication window. Never mix it with a fresh batch.
     drop(writer);
@@ -2273,6 +2291,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
     assert_eq!(actual.trim(), "6\t6");
+    writeln!(std::io::stdout(), "eviction count/unique={}", actual.trim()).unwrap();
     // A dense recent interval overflows the bounded startup aggregate. An
     // absent seed must still progress via an indexed position lookup.
     writer
@@ -2302,6 +2321,21 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     assert!(matches!(send(&writer, 21).await, Written::Stored));
     let saved = combiner.stored_positions(&writer, [21; 16]).await.unwrap();
     assert_eq!(saved, [0, 1].into_iter().collect());
+    let actual = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position), \
+             arraySort(groupArrayIf(Position, BatchSeed = unhex(repeat('15', 16)))) \
+             FROM {table} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(actual.trim(), "100009\t100009\t[0,1]");
+    writeln!(
+        std::io::stdout(),
+        "overflow count/unique/positions={}",
+        actual.trim()
+    )
+    .unwrap();
     writer
         .select(&format!("DROP DATABASE {db} SYNC"))
         .await
@@ -2393,12 +2427,23 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
             .select(&format!(
                 "CREATE TABLE {db}.{table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9), \
                  INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
-                 ENGINE = MergeTree ORDER BY (ServiceName, Timestamp) \
+                 ENGINE = MergeTree ORDER BY (ServiceName, \
+                 toStartOfInterval(Timestamp, INTERVAL 10 SECOND), EncodingId, Timestamp) \
                  SETTINGS non_replicated_deduplication_window = 10000"
             ))
             .await
             .unwrap();
     }
+    // Capture the incoming keys before MergeTree sorts them. Read the Memory
+    // blocks on one thread so parallel reads cannot permute them.
+    writer
+        .select(&format!(
+            "CREATE MATERIALIZED VIEW {db}.incoming ENGINE = Memory AS SELECT BatchSeed, \
+             tuple(toString(ServiceName), toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) AS sort_key FROM {db}.observation_events"
+        ))
+        .await
+        .unwrap();
     let counts = [255, 256, 65_535, 65_536, 512];
     for (index, count) in counts.into_iter().enumerate() {
         let mut input = mixed_events(index as u8 + 1, count, 0);
@@ -2416,6 +2461,14 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
             assert!(started.elapsed() >= Duration::from_millis(950));
         }
     }
+    let ordered = writer
+        .select(&format!(
+            "SELECT count(), sum(length(keys)), countIf(keys != arraySort(keys)) FROM \
+             (SELECT groupArray(sort_key) AS keys FROM {db}.incoming GROUP BY BatchSeed) \
+             SETTINGS max_threads = 1 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
     let actual = format!("{db}.observation_events");
     let expected = format!("{db}.reference_events");
     let total: usize = counts.iter().sum();
@@ -2444,6 +2497,18 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
         .await
         .unwrap();
     assert_eq!(inserts.trim(), "5");
+    assert_eq!(ordered.trim(), format!("5\t{total}\t0"));
+    writeln!(
+        std::io::stdout(),
+        "services={counts:?} (last mixed) columns={} count/unique={} \
+         EXCEPT ALL={} Native={} incoming groups/rows/unsorted={}",
+        EVENT_COLUMNS.len(),
+        count.trim(),
+        difference.trim(),
+        inserts.trim(),
+        ordered.trim()
+    )
+    .unwrap();
 
     // A 16 MiB writer admits 4 MiB groups. A larger batch must go
     // through as one direct RowBinary insert without waiting for workspace.
@@ -2476,11 +2541,43 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
         .unwrap();
 }
 
-#[tokio::test]
-async fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
+// Probe the real semaphore without adding a production metrics API. The caller
+// holds the converter or HTTP response still while taking a snapshot.
+fn free_kib(writer: &ClickHouse, total: usize) -> usize {
+    let mut low = 0;
+    let mut high = total + 1;
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if writer.try_reserve(mid * 1024).is_some() {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+#[test]
+fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
+    // Occupy the only blocking thread until the converter owns both reservations.
+    // A fast machine cannot finish conversion before we cancel the producer.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for wide in [0, 128 << 10, 0, 512 << 10] {
+            within(cancel_during_native_build(wide)).await;
+        }
+    });
+}
+
+async fn cancel_during_native_build(wide: usize) {
     use struct_observations::typed::EVENT_COLUMNS;
 
     const BUDGET: usize = 16 << 20;
+    const KIB: usize = BUDGET / 1024;
     let options = Combine::OPEN_SOURCE.within(BUDGET);
     assert_eq!(options.max_bytes, 4 << 20);
     assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 128 << 20);
@@ -2488,11 +2585,19 @@ async fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
     let writer = ClickHouse::with_bounds(settings(&endpoint), 2, BUDGET)
         .unwrap()
         .combining(options);
-    stand.hold("observation_events");
+    let (release, blocked) = oneshot::channel::<()>();
+    let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+    // Alternate holding the first attempt and the position check before replay.
+    stand.hold(if wide == 0 {
+        "observation_events"
+    } else {
+        "positions"
+    });
     stand.fail_next("observation_events", 1);
-    let mut input = mixed_events(61, 512, 128 << 10);
+    let mut input = mixed_events(61, 512, wide);
     let bytes = input.rows.capacity() + input.header.capacity();
     input.held = Some(writer.reserve(bytes).await.unwrap());
+    let input_kib = bytes.div_ceil(1024);
     let worker = writer.clone();
     let producer = tokio::spawn(async move {
         worker
@@ -2501,14 +2606,34 @@ async fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
             .write(&EVENT_COLUMNS, input)
             .await
     });
-    until(|| stand.holding() == 1).await;
+    until(|| writer.try_reserve(BUDGET - input_kib * 1024).is_none()).await;
+    let building = free_kib(&writer, KIB);
+    assert!(building + input_kib < KIB);
     producer.abort();
     assert!(matches!(producer.await, Err(error) if error.is_cancelled()));
-    assert!(writer.try_reserve(BUDGET - bytes + 1024).is_none());
+    assert_eq!(free_kib(&writer, KIB), building);
+    release.send(()).unwrap();
+    blocker.await.unwrap().unwrap();
+
+    until(|| stand.holding() == 1).await;
+    let pending = free_kib(&writer, KIB);
     stand.release();
     drop(within(writer.reserve(BUDGET)).await.unwrap());
     let attempts = stand.inserts_into("observation_events");
     assert_eq!(stand.failures_left("observation_events"), 0);
     assert_eq!(attempts.len(), 1);
     assert_eq!(native_rows(&attempts[0]), 512);
+    let refused = stand.refused.lock().unwrap();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body, attempts[0].body);
+    let body = attempts[0].body.len();
+    assert_eq!(pending + input_kib.max(body.div_ceil(1024)), KIB);
+    let free = free_kib(&writer, KIB);
+    assert_eq!(free, KIB);
+    writeln!(
+        std::io::stdout(),
+        "Native wide={wide} input_KiB={input_kib} build_free_KiB={building} \
+         pending_free_KiB={pending} body_capacity={body} recovered_KiB={free}"
+    )
+    .unwrap();
 }

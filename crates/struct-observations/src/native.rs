@@ -242,6 +242,7 @@ pub(crate) fn bounded_block(
         }
     }
     debug_assert_eq!(out.capacity(), capacity);
+    debug_assert_eq!(out.len(), out.capacity());
     Ok(out)
 }
 

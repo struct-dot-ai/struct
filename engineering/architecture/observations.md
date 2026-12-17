@@ -261,10 +261,11 @@ Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
 ## OBS-READ-8 — Insert combined events directly as sorted Native blocks
 
 Send each combined group as one direct insert (`async_insert=0`, `insert_deduplicate=1`), not
-through ClickHouse's asynchronous insert buffer. ClickHouse writes the group as its part before it
-answers, and a batch is acknowledged only after that. A retry sends the same body, so ClickHouse drops
-a retry it already stored by its blocks' hashes. The migrations set
-`non_replicated_deduplication_window` on the table so this also holds on a single server.
+through ClickHouse's asynchronous insert buffer. ClickHouse writes the parts before it answers.
+The bridge releases the queued batches after the consumer acknowledges storage. HTTP 202 still
+means that ingest accepted the batch into the queue. After an ambiguous result, check for
+committed positions before replaying the original body or repairing missing rows (OBS-READ-7).
+The migrations set `non_replicated_deduplication_window` for block deduplication on a single server.
 
 Send the group in ClickHouse's `Native` column format, sorted by the table's key
 `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
@@ -274,8 +275,8 @@ Keep the output charged through retries. When space is unavailable, a column typ
 or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
 straight to RowBinary without waiting for more batches.
 
-A group waits up to 1 s for more batches. Its batches are answered after its insert, so the wait adds
-to each answer at low rates. At high rates a group closes on its size first.
+A group waits up to 1 s for more batches. This can delay visibility at low rates. At high rates
+a group can reach its size limit first.
 
 See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
 `rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
