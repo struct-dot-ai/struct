@@ -210,16 +210,22 @@ front of it (`opentelemetry-instrument ddtrace-run …` with `OTEL_PYTHON_DISTRO
 nothing patched. Inside that import, decide what to leave to ddtrace only after ddtrace's
 post-preload step, which patches libraries and still runs before any app code. This covers contrib
 instrumentors and AI patches; the log bridge, Azure SDK tracing and process metrics start at
-`init()`, and AI-only mode patches at `init()`. A failure in the deferred step reaches neither
-ddtrace nor the logs above DEBUG. Datadog then receives the same spans as without Struct, and each
-outgoing `traceparent` names ddtrace's span.
+`init()`, and AI-only mode patches at `init()`. If the app shuts Struct down before that step,
+the deferred step patches nothing. A failure in it reaches neither ddtrace nor the logs above DEBUG,
+and ddtrace's later steps still run. Datadog then receives the same spans as without Struct, each
+outgoing `traceparent` names ddtrace's span, and an OpenAI call gets a Struct model span only when
+ddtrace does not patch openai.
 
 See the tests `test_libraries_ddtrace_instruments_are_left_to_it`,
 `test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_it`,
 `test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init`,
-`test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace` and, with real ddtrace 3.19.9,
-4.15.0 and 4.17.2 and a Flask app,
-`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`.
+`test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace`,
+`test_shutting_down_inside_ddtrace_run_bootstrap_leaves_nothing_patched_after_it`,
+`test_shutting_down_inside_ddtrace_run_bootstrap_leaves_litellm_unwrapped` and, with real ddtrace
+3.19.9, 4.15.0 and 4.17.2,
+`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`,
+`test_a_failure_in_structs_deferred_step_leaves_ddtrace_and_the_app_running` and
+`test_an_openai_call_is_structs_only_when_ddtrace_does_not_patch_openai`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
 

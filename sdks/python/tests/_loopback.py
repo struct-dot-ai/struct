@@ -10,11 +10,11 @@ from typing import Any
 
 
 class LoopbackServer:
-    """Answers 200 (with an empty sampling-rate map on the Agent's `/v0.*` routes) and, if asked,
-    records each request's path and lower-cased headers in `requests`, and its path and body,
-    gzip-decoded, in `bodies`."""
+    """Answers 200 with JSON (an empty sampling-rate map on the Agent's `/v0.*` routes, `answer`
+    elsewhere) and, if asked, records each request's path and lower-cased headers in `requests`,
+    and its path and body, gzip-decoded, in `bodies`."""
 
-    def __init__(self, record: bool = True) -> None:
+    def __init__(self, record: bool = True, answer: bytes = b"{}") -> None:
         self.requests: list[tuple[str, dict[str, str]]] = []
         self.bodies: list[tuple[str, bytes]] = []
         server = self
@@ -27,11 +27,12 @@ class LoopbackServer:
                         body = gzip.decompress(body)
                     server.requests.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
                     server.bodies.append((self.path, body))
-                answer = b'{"rate_by_service":{}}' if self.path.startswith("/v0.") else b"{}"
+                reply = b'{"rate_by_service":{}}' if self.path.startswith("/v0.") else answer
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(answer)))
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
-                self.wfile.write(answer)
+                self.wfile.write(reply)
 
             do_GET = do_POST = do_PUT = _answer
 
