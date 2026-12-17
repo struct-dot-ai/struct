@@ -28,7 +28,7 @@ def scope(paths, event="pull_request"):
             selected.update(WORKFLOW_JOBS[path])
             continue
         # The scope job discovers these release test modules. People run the environment helper.
-        if re.fullmatch(r"\.github/scripts/test_release[^/]*\.py", path) or (
+        if re.fullmatch(r"\.github/scripts/test_release\w*\.py", path) or (
             path == ".github/scripts/release_environments.sh"
         ):
             continue

@@ -160,7 +160,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope([release, release_test, ".github/RELEASING.md"]), set())
         self.assertEqual(ci_scope.scope([".github/scripts/release_environments.sh",
                                          ".github/scripts/test_release_environments.py"]), set())
-        for unknown in (".github/scripts/test_release_helpers/helper.py", ".github/scripts/test_release.sh"):
+        for unknown in (".github/scripts/test_release_helpers/helper.py", ".github/scripts/test_release.sh",
+                        ".github/scripts/test_release-helper.py", ".github/scripts/test_release.helper.py"):
             self.assertEqual(ci_scope.scope([unknown]), ci_scope.ALL)
         self.assertEqual(ci_scope.scope([release, "sdks/python/pyproject.toml"]),
                          {"sdk", "parity", "licenses"})
