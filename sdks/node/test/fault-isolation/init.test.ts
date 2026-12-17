@@ -50,8 +50,9 @@ vi.mock("../../src/exporters.js", async (importOriginal) => {
   };
 });
 
-vi.mock("@opentelemetry/sdk-trace-node", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@opentelemetry/sdk-trace-node")>();
+vi.mock("../../src/private-trace.cjs", async (importOriginal) => {
+  const { default: binding } = await importOriginal<typeof import("../../src/private-trace.cjs")>();
+  const actual = binding.loadPrivateTrace();
   class WrappedBatchSpanProcessor extends actual.BatchSpanProcessor {
     constructor(...args: ConstructorParameters<typeof actual.BatchSpanProcessor>) {
       if (flags.batchSpanShouldThrow) {
@@ -69,9 +70,12 @@ vi.mock("@opentelemetry/sdk-trace-node", async (importOriginal) => {
     }
   }
   return {
-    ...actual,
-    BatchSpanProcessor: WrappedBatchSpanProcessor,
-    NodeTracerProvider: WrappedNodeTracerProvider,
+    default: {
+      loadPrivateTrace: () => ({
+        BatchSpanProcessor: WrappedBatchSpanProcessor,
+        NodeTracerProvider: WrappedNodeTracerProvider,
+      }),
+    },
   };
 });
 
