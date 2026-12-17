@@ -229,7 +229,16 @@ struct.init({
   only if every destination of your logger provider may receive prompts and outputs.
 - Your setup flushes and shuts down your providers; `struct.flush()` and `struct.shutdown()`
   never touch them.
-- Observations health records still go only to Struct's private logger.
+- Observation health reports use their own private logger. While your app runs,
+  the SDK can retry a failed health batch for up to 60 seconds from its first
+  attempt. For example, a recovery can still arrive after a 15-second outage
+  without delaying ordinary logs. Ordinary Struct log exports keep their
+  ten-second retry window.
+- Health delivery is best effort. A full queue (512 records or 4 MiB), a
+  longer outage or process exit can lose a report. Retries can produce
+  duplicates or arrive after a newer report. For the same health stream and
+  condition, use the highest process sequence, not the last arrival. The SDK
+  does not extend the shutdown deadline to finish retries.
 
 ### Node Observation span parenting
 
