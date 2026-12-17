@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::sign_in::{cookie, live_session};
 use super::{
     new_id, new_token, normalize_email, password, user_id_of_actor, Accounts, Guarded, LinkKind,
-    LinkRecord, Redeemed, Role, SessionRecord, UserRecord, ACTOR_PREFIX, LINK_PREFIX,
+    LinkRecord, Redeemed, Role, SessionKind, SessionRecord, UserRecord, ACTOR_PREFIX, LINK_PREFIX,
     SESSION_COOKIE, SESSION_PREFIX, USER_PREFIX,
 };
 use crate::auth::keys::key_hash;
@@ -100,11 +100,11 @@ impl LinkView {
 
 // ── Helpers ──
 
-fn accounts(ctx: &Ctx) -> Result<&Accounts, ApiError> {
+pub(super) fn accounts(ctx: &Ctx) -> Result<&Accounts, ApiError> {
     ctx.app.accounts().ok_or_else(ApiError::not_found)
 }
 
-fn store_failed(error: impl std::fmt::Display) -> ApiError {
+pub(super) fn store_failed(error: impl std::fmt::Display) -> ApiError {
     tracing::warn!(%error, "the account store failed");
     ApiError::credential_store_unavailable()
 }
@@ -114,7 +114,7 @@ fn hash_failed(error: impl std::fmt::Display) -> ApiError {
     ApiError::internal()
 }
 
-fn duration(std: std::time::Duration) -> chrono::Duration {
+pub(super) fn duration(std: std::time::Duration) -> chrono::Duration {
     chrono::Duration::from_std(std).unwrap_or(chrono::Duration::MAX)
 }
 
@@ -152,6 +152,7 @@ async fn start_session(
     let max = duration(accounts.config().session_max);
     let session = SessionRecord {
         id: new_id(SESSION_PREFIX),
+        kind: SessionKind::Browser,
         user_id: user.id.clone(),
         token_hash,
         csrf_hash: key_hash(&csrf),
@@ -181,7 +182,10 @@ async fn start_session(
 }
 
 /// The body's object, or a 422 for a body that is missing or not one.
-fn body_object<'a>(issues: &mut Issues, body: Option<&'a Value>) -> Result<&'a Value, ApiError> {
+pub(super) fn body_object<'a>(
+    issues: &mut Issues,
+    body: Option<&'a Value>,
+) -> Result<&'a Value, ApiError> {
     let root = Path::body();
     match body {
         Some(body) if v::object(issues, &root, body).is_some() => Ok(body),
@@ -256,7 +260,7 @@ fn new_user(
 }
 
 /// The person who called, when a person did.
-fn person_id(caller: &Caller) -> Option<&str> {
+pub(super) fn person_id(caller: &Caller) -> Option<&str> {
     match caller {
         Caller::Vouched(vouched) => user_id_of_actor(&vouched.actor),
         _ => None,
@@ -264,7 +268,7 @@ fn person_id(caller: &Caller) -> Option<&str> {
 }
 
 /// Where the web app is, for links: the configured address, else this request's own.
-fn web_base(accounts: &Accounts, headers: &HeaderMap) -> String {
+pub(super) fn web_base(accounts: &Accounts, headers: &HeaderMap) -> String {
     if let Some(url) = &accounts.config().web_url {
         return url.trim_end_matches('/').to_owned();
     }
@@ -502,7 +506,7 @@ pub(crate) fn get_session(ctx: Ctx) -> HandlerFuture {
         let accounts = accounts(&ctx)?;
         let now = ctx.app.clock().now();
         let token = cookie(&ctx.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
-        let (session, user) = live_session(accounts, token, now)
+        let (session, user) = live_session(accounts, token, SessionKind::Browser, now)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
         Ok(json_response(
@@ -857,7 +861,7 @@ pub(crate) async fn me(ctx: &Ctx, caller: &Caller) -> Result<Option<UserRecord>,
 /// Whether a route's body may hold a password or a token: its validation errors never repeat
 /// the input.
 pub(crate) fn takes_secrets(path: &str) -> bool {
-    path.starts_with("/auth/")
+    path.starts_with("/auth/") || path.starts_with("/oauth/")
 }
 
 /// A handler whose validation errors leave out every input, as [`takes_secrets`] needs.

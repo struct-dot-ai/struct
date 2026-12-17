@@ -77,7 +77,7 @@ function visit(path: string, permission: 'member' | 'admin' = 'member') {
   const view = render(
     <SessionContext
       value={{
-        key: 'sample',
+        csrf: 'sample',
         me: { ...ME, permission },
         signOut: vi.fn(),
         signal: controller.signal,
@@ -104,6 +104,7 @@ describe('Monitors', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Clear filters' }));
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
       'Monitors',
+      'Synthetics',
       'Firings',
     ]);
     expect(screen.queryByText('New monitor')).not.toBeInTheDocument();
@@ -301,7 +302,7 @@ describe('Monitors', () => {
     });
     visit('/monitors');
     expect(await screen.findByText('Could not load monitors')).toBeInTheDocument();
-    expect(screen.getByText('This key does not have access.')).toBeInTheDocument();
+    expect(screen.getByText('Your role does not allow this.')).toBeInTheDocument();
     expect(attempts).toBe(1);
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('No monitors')).toBeInTheDocument();
