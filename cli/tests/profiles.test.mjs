@@ -377,3 +377,32 @@ test('snapshot pages use the selected profile and its observability server', asy
     assert.deepEqual(Object.keys(failed), ['error']);
   }
 });
+
+test('check loads the packaged Node adapter offline in both modes, and a scope needs a server', async (t) => {
+  const { run, root } = await fixture(t);
+  const dir = join(root, '..', '..');
+  await writeFile(join(dir, 'package.json'), '{"name":"checkout","type":"module"}');
+  await writeFile(join(dir, 'cart.js'), 'export function total(units) { return units * 3; }');
+  const input = JSON.stringify({
+    version: '0.1.0',
+    runtime: 'node',
+    observations: [{
+      id: 'checkout.total',
+      description: 'Sample order',
+      versions: [{ definition: {
+        target: { module: 'checkout/cart.js', symbol: 'total' },
+        at: { event: 'return' },
+        capture: { units: { read: "args['units']", type: 'int' } },
+        emit: { event: { name: 'checkout.total', attributes: { units: { field: 'units' } } } },
+      } }],
+    }],
+  });
+  const args = ['observations', 'check', '--root', '.'];
+  for (const mode of ['cloud', 'self-hosted']) {
+    const report = await run(['--mode', mode, ...args, '--file', '-'], { input });
+    assert.equal(report.advisory, true);
+    assert.equal(report.observations[0].status, 'compatible');
+  }
+  const remote = await run(['--mode', 'self-hosted', ...args, '--scope', 's'], { code: 2 });
+  assert.equal(remote.error.code, 'server_required');
+});

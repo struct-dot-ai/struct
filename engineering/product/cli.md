@@ -44,6 +44,24 @@ Verified by: [snapshot success and failure cases](../../cli/tests/observations.t
 
 Verified by: [installed profile routing](../../cli/tests/profiles.test.mjs)
 
+## CLI-72 — Check Observation bindings against local source
+
+In either mode, `struct observations check --root <directory>` accepts exactly one
+of `--scope <id>` or `--file <path|->`. The scope path uses the same snapshot as
+`status --snapshot`. A local file contains a snapshot or validated SIL 0.1.0.
+Use a snapshot for scheduled retirement. The command never publishes.
+
+An exit code of zero means the advisory report completed. A definite mismatch lets
+the next definition compete in offer order. An unknown or unsupported earlier
+candidate prevents fallback selection. Only a compatible row has a selected ID.
+An awaiting-code expectation is informational. Confirm runtime delivery separately.
+
+Verified by: [scope, snapshot and local input tests](../../cli/tests/observations.test.mjs)
+
+Verified by: [module layout and binding tests](../../cli/tests/check-node-layout.test.mjs)
+
+Verified by: [Python binding tests](../../cli/tests/check-python.test.mjs)
+
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer telemetry, monitors, notification groups, keys, Observations, docs and local

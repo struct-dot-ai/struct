@@ -61,6 +61,7 @@ import {
   type SlackChannelSettings,
 } from '../commands/notification-groups.js';
 import {
+  checkObservations,
   diffObservations,
   draftObservations,
   listObservationPreviewsCommand,
@@ -628,6 +629,7 @@ For Node Observation span parenting: struct docs typescript
 
 Workflow (permanent baseline or short-lived auto-expiring triage overlays):
   struct observations validate --file obs.sil.json --json
+  struct observations check --root . --file obs.sil.json --json
   struct observations draft --file draft.json --document obs.sil.json --json
   struct observations diff <draft-id> --json
   struct observations diff <draft-id> --observation <observation-id> --json
@@ -660,6 +662,18 @@ This counts possible emissions. To test a monitor over actual telemetry:
     .description('Validate exact SIL text on the server; store nothing')
     .requiredOption('--file <path>', 'SIL document as UTF-8 text; - reads stdin')
     .action(async (options: { file: string }) => validateObservations(options.file));
+  group
+    .command('check')
+    .description(
+      'Predict target compatibility against local source. Advisory only, with no publication or source upload'
+    )
+    .requiredOption('--root <path>', 'named Node package root or Python import root')
+    .option('--scope <scope-id>', 'read all enabled baseline Observations from this scope')
+    .option(
+      '--file <path>',
+      'check a validated SIL document or status --snapshot --json offline. Use - for stdin'
+    )
+    .action(checkObservations);
   group
     .command('draft')
     .description('Create an immutable draft from the API request JSON; publish separately')

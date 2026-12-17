@@ -40,6 +40,9 @@
   "bugs": {
     "url": "https://struct.ai/help"
   },
+  "optionalDependencies": {
+    "@struct-ai/sdk": "0.5.3"
+  },
   "dependencies": {
     "commander": "^12.0.0",
     "axios": "^1.20.0",

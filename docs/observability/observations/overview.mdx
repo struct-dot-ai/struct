@@ -47,6 +47,33 @@ Read the [SIL reference](/observability/observations/sil-reference) for syntax a
 - **Observation configuration access:** choose [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for `telemetry:write` and `observations:read`. Set the service and environment explicitly with `--grant <service:environment>` or use `--all-services` for the entire workspace. A telemetry-only key can't fetch configuration. Existing signed `pk-v2.` keys retain their read access.
 - If the service exports to a custom ingest endpoint (`STRUCT_INGEST_URL` other than `https://ingest.struct.ai`), `STRUCT_API_URL` must also be set on the service process so the SDK knows which API host to poll for Observation configuration. On Struct's hosted cloud, set it to `https://obs-api.struct.ai`, the default with Struct's own ingest (Python `struct-sdk` 0.5.34+ and `@struct-ai/sdk` 0.5.4+; earlier versions default to `https://api.struct.ai`, which still answers). If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
 
+## Check a source change before deployment
+
+In the upcoming CLI release, run `struct observations check` when changing a function that Observations target. For example, renaming `charge(units)` to `charge(quantity)` can break an Observation that reads `args['units']`.
+
+```bash
+struct observations scopes --json
+struct observations check --root . --scope "$SCOPE_ID" --json
+```
+
+Select the service and environment you intend to change. The CLI reads the enabled baseline at one revision, excluding temporary overlays. It analyzes your files locally without uploading or running application code.
+
+- **Node.js** — Give the directory containing the named package's `package.json`. For a package named `checkout`, the target `checkout/src/cart.js` resolves to `src/cart.js`. Install the CLI with optional dependencies for Node checks. The CLI uses its pinned SDK (0.5.3) and reports `unknown` if that version is unavailable. The deployed SDK or bundler may behave differently.
+- **Python** — Give the import root. For `jobs.worker`, the CLI looks for `jobs/worker.py` or `jobs/worker/__init__.py`. Put a trusted `python3` matching the deployed interpreter on your path outside the source tree. The checker compiles the module without importing it.
+
+Use `--file obs.sil.json` instead of `--scope` to try a validated definition before drafting it. For CI, save `struct observations status "$SCOPE_ID" --snapshot --json` once and pass that private snapshot to `--file` for each revision. This keeps the definitions fixed while the code changes.
+
+A successful command produces an advisory report. Compare rows by `observationId`, including the `selectedDefinitionId` when present.
+
+| Status | Interpretation |
+| --- | --- |
+| `compatible` | A candidate binds statically. A fallback definition may have been selected. |
+| `incompatible` | Every candidate failed a binding requirement. Inspect each reason before changing the definition. |
+| `unknown` | The available source, tooling or runtime evidence is insufficient to predict selection. |
+| `unsupported` | The checker does not recognize this runtime or SIL version. |
+
+A binding check cannot prove nested fields are readable or that events will arrive. After deployment, exercise the path and run `struct observations verify "$SCOPE_ID" --since 15m` to check the live signal.
+
 ## Workflow: validate → draft → diff → publish → verify
 
 An Observation scope uses one `(serviceName, environment)` pair. Copy the target process's exact `service.name` and `resource.deployment.environment.name` from its telemetry. The SDK can set `service.name` via `struct_sdk.init(service_name=...)` or `OTEL_SERVICE_NAME`. Multiple workers can share a scope, for example `jobs/production`. Use a telemetry resource attribute such as `resource.container_app` on Azure Container Apps to identify the worker and its rows. A config read grant covers the scope.

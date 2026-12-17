@@ -15,6 +15,7 @@ covers:
   - cli/src/config/**
   - cli/src/core/**
   - cli/src/observability/**
+  - cli/src/observations/**
   - cli/src/commands/**
   - cli/tests/helpers/**
   - contracts/cli/**
@@ -256,6 +257,23 @@ Reject inconsistent records before writing the result.
 Verified by: [snapshot reader](../../cli/src/commands/observations.ts)
 
 Verified by: [pagination and consistency tests](../../cli/tests/observations.test.mjs)
+
+## CLI-CHECK-1 — Keep binding checks local
+
+Analyze a stable source tree without importing application modules or sending source
+to the service. Resolve Node targets under one named package. Use the optional SDK
+pinned by the CLI for the transform and binding selector. Inspect each module once,
+then release its registry and retain bounded diagnostics in the original offer order.
+Report unknown when the SDK is unavailable. The deployed version may differ.
+
+For Python, resolve a trusted interpreter outside the source tree and compile code
+objects in an isolated subprocess. Treat unavailable, incomplete or invalid analyzer
+results as unknown. A 15-second timeout and an 8 MiB output limit bound the subprocess
+response. Neither adapter establishes runtime value availability.
+
+Verified by: [Node selector tests](../../cli/tests/check-node.test.mjs)
+
+Verified by: [Python interpreter tests](../../cli/tests/check-python-interpreter.test.mjs)
 
 ## CLI-BUILD-2 — Exercise the executable from the packed tarball
 
