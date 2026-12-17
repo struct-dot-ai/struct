@@ -2978,18 +2978,6 @@ async fn a_dropped_repair_gives_its_seed_back_once_event_inserts_drain() {
     assert_eq!(busy(), before + 3, "given back once none is pending");
 }
 
-/// The real ClickHouse the store suite supplies, and a writer's settings on a database of its own.
-fn store_settings(name: &str) -> Settings {
-    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
-    assert!(endpoint.starts_with("http://127.0.0.1:"));
-    Settings {
-        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
-        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
-        database: format!("{name}_{}", std::process::id()),
-        ..settings(&endpoint)
-    }
-}
-
 /// `observation_events` as the migrations make it, after `leading` columns that lead its key.
 async fn events_table(admin: &ClickHouse, leading: &[(&str, &str)]) {
     use struct_observations::typed::EVENT_COLUMNS;
