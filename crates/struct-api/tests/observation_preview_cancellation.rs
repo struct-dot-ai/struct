@@ -1,17 +1,19 @@
 //! An abandoned preview status stops its reads in ClickHouse: when the caller of
-//! `GET /api/observations/previews/{id}` stops waiting, the counts and health reads end there too,
-//! and leave no connection behind. ClickHouse stops a read whose connection closes only when the
-//! read is read-only, which the reads say with `readonly`. Synthetic counter points of the preview
-//! keep the counts read busy for several seconds, and the reads go through a proxy that counts the
-//! connections left open. Not run by default: the test is `#[ignore]`d.
+//! `GET /api/observations/previews/{id}` stops waiting, or closes its connection to the served
+//! router, the counts and health reads end there too, and leave no connection behind. When one read
+//! fails, the other ends too. ClickHouse stops a read whose connection closes only when the read is
+//! read-only, which the reads say with `readonly`. Synthetic counter points of the preview keep the
+//! counts read busy for several seconds, synthetic health records of other Observations keep the
+//! health read busy, and the reads go through a proxy that counts the connections left open. Not
+//! run by default: the tests are `#[ignore]`d.
 //!
 //! ```sh
 //! STRUCT_API_TEST_CLICKHOUSE=http://127.0.0.1:8123 STRUCT_API_TEST_CLICKHOUSE_USER=default \
 //! STRUCT_API_TEST_CLICKHOUSE_PASSWORD=... \
-//! cargo test -p struct-api --test observation_preview_cancellation -- --ignored --nocapture
+//! cargo test -p struct-api --test observation_preview_cancellation -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! Use a server of your own that nothing else needs. The test migrates a database of its own and
+//! Use a server of your own that nothing else needs. Each test migrates a database of its own and
 //! drops it when it passes (`STRUCT_API_TEST_KEEP=1` keeps it).
 
 mod clickhouse_support;
@@ -20,7 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Body;
+use axum::Router;
 use chrono::{DateTime, Duration as Span, TimeZone, Utc};
 use http::Request;
 use http_body_util::BodyExt;
@@ -32,11 +36,17 @@ use struct_api::observations::model::{DefinitionRow, DraftRow, OverlayRow, Publi
 use struct_api::observations::{
     MemoryObservations, ObservationStore, Observations, ObservationsConfig,
 };
-use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry, TelemetryReader};
+use struct_api::store::telemetry::{
+    Arrival, ClickHouseTelemetry, QueryReadError, Read, ReadError, Telemetry, TelemetryReader,
+};
 use struct_api::store::MemoryStore;
 use struct_api::time::FixedClock;
-use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
+use struct_api::{router, serve, ApiConfig, App, AppParts, InstallationKeys, Limits};
+use struct_ql::scope::ReadScope;
+use struct_ql::{ReadRequest, Row};
 use struct_telemetry::{ClickHouse, Connection};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 use tower::ServiceExt;
 
 const DRAFT: &str = "d0c5a1e0-0000-4000-8000-000000000007";
@@ -55,9 +65,9 @@ fn at(seconds: i64) -> DateTime<Utc> {
     published() + Span::seconds(seconds)
 }
 
-/// A 5-minute preview of one Observation for `checkout` in `production`, published at
-/// [`published`], read at `now`, over `reads`.
-async fn status(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> (u16, Value) {
+/// The router of an installation with a 5-minute preview of one Observation for `checkout` in
+/// `production`, published at [`published`], read at `now`, over `reads`.
+async fn app(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> Router {
     let clock = Arc::new(FixedClock::new(published()));
     let memory = Arc::new(MemoryObservations::new(clock.clone()));
     let prefix = format!("observation_preview.{DRAFT}.1.");
@@ -172,6 +182,11 @@ async fn status(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> (u16, Va
             ..ObservationsConfig::default()
         },
     ));
+    router(InstallationKeys::new(app), Limits::default())
+}
+
+/// The preview's status, read at `now` over `reads`, as the router answers it.
+async fn status(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> (u16, Value) {
     let request = Request::builder()
         .method("GET")
         .uri(format!("/api/observations/previews/{PREVIEW}"))
@@ -179,10 +194,7 @@ async fn status(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> (u16, Va
         .header("authorization", format!("Bearer {ADMIN_KEY}"))
         .body(Body::empty())
         .unwrap();
-    let response = router(InstallationKeys::new(app), Limits::default())
-        .oneshot(request)
-        .await
-        .unwrap();
+    let response = app(now, reads).await.oneshot(request).await.unwrap();
     let code = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (code, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
@@ -195,6 +207,68 @@ fn connection() -> Connection {
         user: std::env::var("STRUCT_API_TEST_CLICKHOUSE_USER").unwrap_or_else(|_| "default".into()),
         password: std::env::var("STRUCT_API_TEST_CLICKHOUSE_PASSWORD").unwrap_or_default(),
         timeout: Duration::from_secs(120),
+    }
+}
+
+/// The router served on a loopback port through the server's own serving path, with the
+/// preview's status asked for on a connection of its own: dropping the connection closes it, as a
+/// client that stops waiting does.
+async fn served(now: DateTime<Utc>, reads: Arc<dyn TelemetryReader>) -> TcpStream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(serve(
+        listener,
+        app(now, reads).await,
+        std::future::pending(),
+    ));
+    let mut connection = TcpStream::connect(address).await.unwrap();
+    connection
+        .write_all(
+            format!(
+                "GET /api/observations/previews/{PREVIEW} HTTP/1.1\r\nhost: localhost\r\n\
+                 authorization: Bearer {ADMIN_KEY}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    connection
+}
+
+/// A reader whose counts read fails after `after`, while its other reads go to `inner`.
+struct FailingCounts {
+    inner: Arc<dyn TelemetryReader>,
+    after: Duration,
+}
+
+#[async_trait]
+impl TelemetryReader for FailingCounts {
+    async fn service_arrivals(
+        &self,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Arrival>, ReadError> {
+        self.inner.service_arrivals(since, until, limit).await
+    }
+
+    async fn query(&self, request: &ReadRequest) -> Result<Vec<Row>, QueryReadError> {
+        if request.sql.contains(".metrics_sum") {
+            tokio::time::sleep(self.after).await;
+            return Err(QueryReadError::server(
+                Some(241),
+                "Code: 241. DB::Exception: Memory limit exceeded. (MEMORY_LIMIT_EXCEEDED)",
+            ));
+        }
+        self.inner.query(request).await
+    }
+
+    async fn query_bound(&self, read: &Read) -> Result<Vec<Row>, QueryReadError> {
+        self.inner.query_bound(read).await
+    }
+
+    fn scope(&self) -> &ReadScope {
+        self.inner.scope()
     }
 }
 
@@ -253,42 +327,21 @@ async fn reads_running(client: &ClickHouse, database: &str) -> [u64; 2] {
     [rows[0].counts, rows[0].health]
 }
 
-#[tokio::test]
-#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
-async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
-    let database = format!("struct_api_preview_cancellation_{}", std::process::id());
-    let client = clickhouse_support::fresh(&connection(), &database, true).await;
-    // One process's counter points of the preview, each counting one match, all in its window,
-    // in a table like `otel_metrics_sum`: copies of its part are attached to `otel_metrics_sum`
-    // until the counts read takes long enough, with merges stopped so each copy stays to be read.
-    let template = format!("{database}.preview_points");
-    for statement in [
-        format!("CREATE TABLE {template} AS {database}.otel_metrics_sum"),
-        format!(
-            "INSERT INTO {template} (ResourceAttributes, ServiceName, ScopeName, MetricName, \
-             MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, AggregationTemporality, \
-             IsMonotonic) \
-             SELECT map('deployment.environment.name', 'production', \
-             'service.instance.id', 'i-slow'), 'checkout', 'struct-sdk.observations', \
-             'observation_preview', '{{match}}', \
-             map('observation_preview.id', '{PREVIEW}', \
-             'observation_preview.observation_id', 'job.done', \
-             'observation_preview.output', '/emit/event'), \
-             toDateTime64('{start}', 9), toDateTime64('{last}', 9) + toIntervalNanosecond(number), \
-             1, 1, true \
-             FROM numbers({POINTS}) SETTINGS max_block_size = 65536, max_insert_threads = 1",
-            start = published().format("%Y-%m-%d %H:%M:%S"),
-            last = at(50).format("%Y-%m-%d %H:%M:%S"),
-        ),
-        format!("SYSTEM STOP MERGES {database}.otel_metrics_sum"),
-    ] {
-        client.execute(&statement, &[]).await.unwrap();
-    }
+/// Attach copies of `template`'s one partition to `table` until a status that waits over `direct`
+/// takes [`SLOW`], and say how many were attached; `check` sees each status with the copies so far.
+async fn slow(
+    client: &ClickHouse,
+    database: &str,
+    table: &str,
+    template: &str,
+    direct: &Arc<dyn TelemetryReader>,
+    check: impl Fn(u32, &Value),
+) -> u32 {
+    client
+        .execute(&format!("SYSTEM STOP MERGES {database}.{table}"), &[])
+        .await
+        .unwrap();
     let partition = published().format("%Y%m%d");
-    let direct: Arc<dyn TelemetryReader> = Arc::new(ClickHouseTelemetry::new(
-        ClickHouse::new(connection()).unwrap(),
-        &database,
-    ));
     let mut copies = 0;
     let mut took = Duration::ZERO;
     while took < SLOW && copies < MAX_COPIES {
@@ -303,7 +356,7 @@ async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
             client
                 .execute(
                     &format!(
-                        "ALTER TABLE {database}.otel_metrics_sum \
+                        "ALTER TABLE {database}.{table} \
                          ATTACH PARTITION ID '{partition}' FROM {template}"
                     ),
                     &[],
@@ -315,11 +368,16 @@ async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
         let started = tokio::time::Instant::now();
         let (code, answer) = status(at(60), direct.clone()).await;
         took = started.elapsed();
-        println!("{copies} copies of {POINTS} points: a status that waits took {took:?}");
+        println!("{copies} copies of {POINTS} rows in {table}: a status that waits took {took:?}");
         assert_eq!(code, 200, "{answer}");
-        assert_eq!(answer["outputs"][0]["matches"], u64::from(copies) * POINTS);
+        check(copies, &answer);
     }
     assert!(took >= SLOW, "{copies} copies were read in {took:?}");
+    copies
+}
+
+/// `reads` over a proxy in front of the test's ClickHouse, and the proxy.
+async fn proxied(database: &str) -> (Arc<dyn TelemetryReader>, Proxy) {
     let upstream = connection()
         .endpoint
         .trim_start_matches("http://")
@@ -332,47 +390,159 @@ async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
     };
     let reader: Arc<dyn TelemetryReader> = Arc::new(ClickHouseTelemetry::new(
         ClickHouse::new(through).unwrap(),
+        database,
+    ));
+    (reader, proxy)
+}
+
+/// How a status is left before it answers.
+#[derive(Clone, Copy, Debug)]
+enum Leave {
+    /// The caller stops waiting: the status future is dropped after 2 s.
+    Dropped,
+    /// The client closes its connection to the served router after 2 s.
+    Closed,
+    /// The counts read fails after 2 s ([`FailingCounts`]).
+    Failed,
+}
+
+/// Leave a status over `reader` as `how` says, with the read at `busy` (`0` counts, `1` health)
+/// running at 1 s, and require both reads gone from ClickHouse within 1 s of the leaving and every
+/// proxy connection closed soon after.
+async fn leave(
+    how: Leave,
+    busy: usize,
+    client: &ClickHouse,
+    database: &str,
+    reader: &Arc<dyn TelemetryReader>,
+    proxy: &Proxy,
+) {
+    let probe = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        reads_running(client, database).await
+    };
+    let left = async {
+        match how {
+            Leave::Dropped => {
+                let outcome =
+                    tokio::time::timeout(Duration::from_secs(2), status(at(60), reader.clone()))
+                        .await;
+                assert!(
+                    outcome.is_err(),
+                    "the status answered within 2 s: {outcome:?}"
+                );
+            }
+            Leave::Closed => {
+                let connection = served(at(60), reader.clone()).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                drop(connection);
+            }
+            Leave::Failed => {
+                let failing: Arc<dyn TelemetryReader> = Arc::new(FailingCounts {
+                    inner: reader.clone(),
+                    after: Duration::from_secs(2),
+                });
+                let (code, answer) = status(at(60), failing).await;
+                assert_eq!(code, 503, "{answer}");
+                assert_eq!(
+                    answer["detail"]["code"], "telemetry_unavailable",
+                    "{answer}"
+                );
+            }
+        }
+        tokio::time::Instant::now()
+    };
+    let (during, stopped) = tokio::join!(probe, left);
+    while reads_running(client, database).await[busy] > 0
+        && stopped.elapsed() < Duration::from_secs(21)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let gone = stopped.elapsed();
+    let after = reads_running(client, database).await;
+    // A pooled connection idle for the client's 5-second timeout closes at the pool's next
+    // sweep, which runs once per timeout: within 10 s of its last use.
+    let idle = tokio::time::Instant::now();
+    while proxy.open.load(Ordering::SeqCst) > 0 && idle.elapsed() < Duration::from_secs(12) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let open = proxy.open.load(Ordering::SeqCst);
+    println!(
+        "{how:?} after 2 s: running 1 s in [counts, health] {during:?}; the busy read gone {gone:?} \
+         after; then {after:?}; {open} proxy connections open after {:?}",
+        idle.elapsed()
+    );
+    assert_eq!(during[busy], 1, "the busy read was not running: {during:?}");
+    assert!(
+        gone < Duration::from_secs(1),
+        "the busy read ran on for {gone:?}"
+    );
+    assert_eq!(after, [0, 0]);
+    assert_eq!(open, 0, "{open} connections open");
+}
+
+/// Drop `database` unless `STRUCT_API_TEST_KEEP` is set.
+async fn finish(client: &ClickHouse, database: &str) {
+    if std::env::var("STRUCT_API_TEST_KEEP").is_err() {
+        client
+            .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+            .await
+            .unwrap();
+    }
+}
+
+/// Counter points of one process of the preview in `{database}.{name}`, a table like
+/// `otel_metrics_sum`: `points` points, each counting one match, all in the preview's window.
+async fn counter_points(client: &ClickHouse, database: &str, name: &str, points: u64) {
+    for statement in [
+        format!("CREATE TABLE IF NOT EXISTS {database}.{name} AS {database}.otel_metrics_sum"),
+        format!(
+            "INSERT INTO {database}.{name} (ResourceAttributes, ServiceName, ScopeName, MetricName, \
+             MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, AggregationTemporality, \
+             IsMonotonic) \
+             SELECT map('deployment.environment.name', 'production', \
+             'service.instance.id', 'i-slow'), 'checkout', 'struct-sdk.observations', \
+             'observation_preview', '{{match}}', \
+             map('observation_preview.id', '{PREVIEW}', \
+             'observation_preview.observation_id', 'job.done', \
+             'observation_preview.output', '/emit/event'), \
+             toDateTime64('{start}', 9), toDateTime64('{last}', 9) + toIntervalNanosecond(number), \
+             1, 1, true \
+             FROM numbers({points}) SETTINGS max_block_size = 65536, max_insert_threads = 1",
+            start = published().format("%Y-%m-%d %H:%M:%S"),
+            last = at(50).format("%Y-%m-%d %H:%M:%S"),
+        ),
+    ] {
+        client.execute(&statement, &[]).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
+    let database = format!("struct_api_preview_cancellation_{}", std::process::id());
+    let client = clickhouse_support::fresh(&connection(), &database, true).await;
+    // Copies of one process's counter points are attached to `otel_metrics_sum` until the counts
+    // read takes long enough, with merges stopped so each copy stays to be read.
+    counter_points(&client, &database, "preview_points", POINTS).await;
+    let direct: Arc<dyn TelemetryReader> = Arc::new(ClickHouseTelemetry::new(
+        ClickHouse::new(connection()).unwrap(),
         &database,
     ));
-    for _ in 0..2 {
-        let abandoned =
-            tokio::time::timeout(Duration::from_secs(2), status(at(60), reader.clone()));
-        let probe = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            reads_running(&client, &database).await
-        };
-        let (outcome, during) = tokio::join!(abandoned, probe);
-        assert!(
-            outcome.is_err(),
-            "the status answered within 2 s: {outcome:?}"
-        );
-        let stopped = tokio::time::Instant::now();
-        while reads_running(&client, &database).await[0] > 0
-            && stopped.elapsed() < Duration::from_secs(21)
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let gone = stopped.elapsed();
-        let after = reads_running(&client, &database).await;
-        // A pooled connection idle for the client's 5-second timeout closes at the pool's next
-        // sweep, which runs once per timeout: within 10 s of its last use.
-        let idle = tokio::time::Instant::now();
-        while proxy.open.load(Ordering::SeqCst) > 0 && idle.elapsed() < Duration::from_secs(12) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        let open = proxy.open.load(Ordering::SeqCst);
-        println!(
-            "Abandoned after 2 s: running 1 s in [counts, health] {during:?}; the counts read gone \
-             {gone:?} after; then {after:?}; {open} proxy connections open after {:?}",
-            idle.elapsed()
-        );
-        assert_eq!(during[0], 1, "the counts read was not running: {during:?}");
-        assert!(
-            gone < Duration::from_secs(1),
-            "the counts read ran on for {gone:?}"
-        );
-        assert_eq!(after, [0, 0]);
-        assert_eq!(open, 0, "{open} connections open");
+    let copies = slow(
+        &client,
+        &database,
+        "otel_metrics_sum",
+        &format!("{database}.preview_points"),
+        &direct,
+        |copies, answer| {
+            assert_eq!(answer["outputs"][0]["matches"], u64::from(copies) * POINTS);
+        },
+    )
+    .await;
+    let (reader, proxy) = proxied(&database).await;
+    for how in [Leave::Dropped, Leave::Dropped, Leave::Closed, Leave::Closed] {
+        leave(how, 0, &client, &database, &reader, &proxy).await;
     }
     let started = tokio::time::Instant::now();
     let (code, answer) = status(at(60), reader).await;
@@ -385,10 +555,65 @@ async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
     assert_eq!(answer["outputs"][0]["matches"], u64::from(copies) * POINTS);
     // Abandoned at 2 s, the read stopped within 1 s, well before it would have ended.
     assert!(took > Duration::from_secs(4), "{took:?}");
-    if std::env::var("STRUCT_API_TEST_KEEP").is_err() {
-        client
-            .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
-            .await
-            .unwrap();
+    finish(&client, &database).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn a_status_left_or_failed_stops_its_health_read_too() {
+    let database = format!(
+        "struct_api_preview_health_cancellation_{}",
+        std::process::id()
+    );
+    let client = clickhouse_support::fresh(&connection(), &database, true).await;
+    // A few counter points, so the counts read ends at once.
+    counter_points(&client, &database, "otel_metrics_sum", 10).await;
+    // Health records of another Observation, for the same service and environment, in the
+    // preview's window: each passes every condition of the health read but its Observation prefix,
+    // so the read scans them all and returns none. Copies are attached to `otel_logs` until the
+    // health read takes long enough.
+    let template = format!("{database}.other_health");
+    for statement in [
+        format!("CREATE TABLE {template} AS {database}.otel_logs"),
+        format!(
+            "INSERT INTO {template} (Timestamp, ServiceName, ScopeName, EventName, \
+             ResourceAttributes, LogAttributes) \
+             SELECT toDateTime64('{first}', 9) + toIntervalNanosecond(number), 'checkout', \
+             'struct-sdk.observations', 'struct.observations.health', \
+             map('deployment.environment.name', 'production', 'service.instance.id', 'i-slow'), \
+             map('struct.observations.observation_id', 'orders.placed', \
+             'struct.observations.stream_id', 's1', 'struct.observations.reason', 'refused') \
+             FROM numbers({POINTS}) SETTINGS max_block_size = 65536, max_insert_threads = 1",
+            first = at(30).format("%Y-%m-%d %H:%M:%S"),
+        ),
+    ] {
+        client.execute(&statement, &[]).await.unwrap();
     }
+    let direct: Arc<dyn TelemetryReader> = Arc::new(ClickHouseTelemetry::new(
+        ClickHouse::new(connection()).unwrap(),
+        &database,
+    ));
+    slow(
+        &client,
+        &database,
+        "otel_logs",
+        &template,
+        &direct,
+        |_, answer| {
+            assert_eq!(answer["outputs"][0]["matches"], 10);
+            assert_eq!(answer["unavailable"], json!([]));
+        },
+    )
+    .await;
+    let (reader, proxy) = proxied(&database).await;
+    for how in [Leave::Closed, Leave::Failed, Leave::Dropped] {
+        leave(how, 1, &client, &database, &reader, &proxy).await;
+    }
+    let started = tokio::time::Instant::now();
+    let (code, answer) = status(at(60), reader).await;
+    let took = started.elapsed();
+    println!("Waited for: {code} after {took:?}");
+    assert_eq!(code, 200, "{answer}");
+    assert!(took > Duration::from_secs(4), "{took:?}");
+    finish(&client, &database).await;
 }
