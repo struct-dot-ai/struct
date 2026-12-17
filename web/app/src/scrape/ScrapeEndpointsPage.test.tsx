@@ -105,7 +105,12 @@ function Location() {
 function visit(path: string) {
   render(
     <SessionContext
-      value={{ csrf: 'csrf-sample', me: ME, signOut: vi.fn(), signal: new AbortController().signal }}
+      value={{
+        csrf: 'csrf-sample',
+        me: ME,
+        signOut: vi.fn(),
+        signal: new AbortController().signal,
+      }}
     >
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
