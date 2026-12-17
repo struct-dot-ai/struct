@@ -1342,7 +1342,7 @@ async fn a_full_recent_read_checks_unlisted_seeds_on_demand() {
     assert_eq!(within(resent).await, Ok(()));
     let reads = stand.queries(b"SELECT hex(BatchSeed)");
     assert_eq!(reads.len(), 1, "the recent read already covers the floor");
-    assert!(reads[0].contains("LIMIT 50001 FORMAT TSV"));
+    assert!(reads[0].contains("LIMIT 50001 SETTINGS max_rows_to_group_by"));
     assert!(stand.inserts_into("observation_events").is_empty());
 
     // A genuinely new seed also misses the cache. Its empty lookup must allow the insert.
@@ -1482,6 +1482,103 @@ async fn a_resent_batch_writes_the_event_whose_definition_arrived_later() {
     assert_eq!(inserts.len(), 2, "the last resend adds nothing");
     assert_eq!(inserts[0].body, first.event_insert(0));
     assert_eq!(inserts[1].body, later.event_insert(0));
+}
+
+/// The last definition adds a 101st partition and forces a second event insert.
+fn hundred_and_one_days() -> Vec<u8> {
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let one = EncodingDefinition::from_json(ONE_INT.as_bytes()).unwrap();
+    let later = EncodingDefinition::from_json(UNPUBLISHED.as_bytes()).unwrap();
+    let first = encoder
+        .add_event_definition(&one, &binding("obs_one"))
+        .unwrap();
+    let last = encoder
+        .add_event_definition(&later, &binding("obs_later"))
+        .unwrap();
+    for day in 0..=100 {
+        encoder
+            .add_event(&Event {
+                slot: if day == 100 { last } else { first },
+                time_unix_nano: BASE + day * 86_400_000_000_000,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &[FieldValue::Value(Value::Int(201))],
+            })
+            .unwrap();
+    }
+    encoder.finish(&Trailer::default()).unwrap()
+}
+
+fn stored_positions(count: usize) -> String {
+    (0..count)
+        .map(|position| position.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resend_that_adds_a_101st_day_writes_only_the_new_day() {
+    let (stand, endpoint) = stand().await;
+    let typed = TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1, 1_024)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    };
+    let batch = hundred_and_one_days();
+    let first = checked_with(&batch, &[ONE_INT]);
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    let last = checked_with(&batch, &[UNPUBLISHED]);
+    assert_eq!(first.event_insert_count(), 1);
+    assert_eq!(both.event_insert_count(), 2);
+    assert_eq!(first.accepted(), 100);
+    assert_eq!(both.accepted(), 101);
+    within(run::write_typed(&typed, &first, Instant::now())).await;
+
+    *stand.positions.lock().unwrap() = vec![stored_positions(100), stored_positions(101)];
+    stand.hold("positions");
+    let resend = within(run::write_typed(&typed, &both, Instant::now()));
+    let contend = async {
+        until(|| stand.holding() == 1).await;
+        // Queue ahead of any attempt to reserve again. The owner must finish under
+        // its original reservation even when the first insert is entirely stored.
+        let mut contender = std::pin::pin!(typed.clickhouse.reserve(1_024));
+        assert!(futures::poll!(&mut contender).is_pending());
+        stand.release();
+        within(contender).await.unwrap()
+    };
+    let ((), permit) = tokio::join!(resend, contend);
+    drop(permit);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
+    // A smaller plan must also see the completed multi-insert claim.
+    within(run::write_typed(&typed, &last, Instant::now())).await;
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 2);
+    assert_eq!(inserts[0].body, first.event_insert(0));
+    assert_eq!(inserts[1].body, last.event_insert(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_flush_can_confirm_the_first_insert_before_the_second_is_stored() {
+    let (stand, endpoint) = stand().await;
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let batch = hundred_and_one_days();
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    // A new seed has no rows. The first insert reports an empty flush, but all
+    // of its positions are now visible. Only the second insert remains to send.
+    *stand.positions.lock().unwrap() = vec![String::new(), stored_positions(100)];
+    *stand.refusal.lock().unwrap() = "Code: 49. DB::Exception: Invalid partition key size: 0: \
+        While executing WaitForAsyncInsert. (LOGICAL_ERROR)"
+        .into();
+    stand.fail_next("observation_events", 1);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    assert_eq!(inserts[0].body, both.event_insert(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

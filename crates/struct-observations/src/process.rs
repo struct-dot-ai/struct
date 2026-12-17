@@ -347,6 +347,20 @@ impl<'b> Processed<'b> {
         }
     }
 
+    /// Identity of the entire event plan, independent of where its inserts are cut.
+    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>) {
+        let context = self.context.as_ref().expect("event plan has a context");
+        let plan = self.event_plan.as_ref().expect("event plan");
+        (context.seed, plan.positions(&self.typed_inputs()))
+    }
+
+    /// Number of positions in this insert's part of the full plan signature.
+    pub(crate) fn event_insert_rows(&self, index: usize) -> usize {
+        self.event_plan
+            .as_ref()
+            .map_or(0, |plan| plan.insert_inputs(index).count())
+    }
+
     /// The batch's seed and its accepted events' rows, without the `RowBinaryWithNamesAndTypes`
     /// header, for the combined writer: only when they are one insert, within the insert cap.
     /// `None` when the batch has no typed events or its events are more than one insert, which
@@ -380,9 +394,18 @@ impl<'b> Processed<'b> {
     /// A one-insert batch's events insert without the rows at positions ClickHouse already
     /// stores; `None` when none is missing.
     pub fn missing_event_rows(&self, stored: &std::collections::HashSet<u16>) -> Option<Vec<u8>> {
+        self.missing_event_insert(0, stored)
+    }
+
+    /// Keep the original insert boundaries even when some rows are already stored.
+    pub(crate) fn missing_event_insert(
+        &self,
+        index: usize,
+        stored: &std::collections::HashSet<u16>,
+    ) -> Option<Vec<u8>> {
         let (context, plan) = (self.context.as_ref()?, self.event_plan.as_ref()?);
         let (body, rows) =
-            typed::write_events_except(context, &self.typed_inputs(), plan, 0, |position| {
+            typed::write_events_except(context, &self.typed_inputs(), plan, index, |position| {
                 stored.contains(&position)
             });
         (rows > 0).then_some(body)

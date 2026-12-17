@@ -270,6 +270,34 @@ impl Combiner {
     /// earlier one with the same seed, or when the batch must be written separately. Cancelling
     /// it after the rows are handed over still marks the seed stored once their insert is.
     pub async fn write(&self, columns: &[(&'static str, &'static str)], rows: Rows) -> Written {
+        self.claim(columns, rows, true).await
+    }
+
+    /// Claim the complete seed before writing a plan that spans multiple inserts.
+    pub(crate) async fn claim_separate(
+        &self,
+        seed: [u8; 16],
+        positions: Vec<u16>,
+        held: tokio::sync::OwnedSemaphorePermit,
+    ) -> Written {
+        let rows = Rows {
+            seed,
+            count: positions.len(),
+            positions,
+            days: BTreeSet::new(),
+            header: Vec::new(),
+            rows: Vec::new(),
+            held: Some(held),
+        };
+        self.claim(&[], rows, false).await
+    }
+
+    async fn claim(
+        &self,
+        columns: &[(&'static str, &'static str)],
+        rows: Rows,
+        can_group: bool,
+    ) -> Written {
         let mut loaded = self.loaded.clone();
         loaded
             .wait_for(|done| *done)
@@ -286,7 +314,8 @@ impl Combiner {
                 match seen.states.get(&seed) {
                     Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
                     Some(State::Writing(receiver)) => receiver.clone(),
-                    None if !seen.rebuilding
+                    None if can_group
+                        && !seen.rebuilding
                         && seen.overflow.is_none_or(|until| now >= until) =>
                     {
                         let (claim, receiver) = watch::channel(None);
