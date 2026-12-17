@@ -1420,7 +1420,7 @@ impl<'c> TypedRead<'c> {
             predicates.push(format!("EncodingId IN ({})", ids.join(", ")));
             let rows = self.inner(
                 "obs_spans",
-                &["TraceId", "SpanId", "EncodingId", "StatePack"],
+                &["TraceId", "SpanId", "EncodingId", "StatePack", "TailStates"],
                 &predicates,
             );
             let (text, _) = self.row_value(&candidate.name, "c", arrays, None);

@@ -593,6 +593,23 @@ async fn a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail()
     .into();
     assert_eq!(states, expected, "{page}");
 
+    // A filter on a tail field of the creator and one of the update matches the span across its
+    // contributions, reading each one's tail state.
+    let count = answer(
+        &telemetry,
+        at,
+        json!({
+            "result": "table",
+            "queries": [{"name": "count", "signal": "traces", "aggregation": "count()",
+                         "filter": format!("http.route = '/orders/{{id}}' AND attributes.wide.u010 = '{}'",
+                                           text(25, 10))}],
+        }),
+    )
+    .await;
+    let rows = count["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{count}");
+    assert_eq!(rows[0]["values"]["count"], json!(1.0), "{count}");
+
     // The span rollups' source takes the name and the route from the tail too.
     let rolled: Vec<Value> = admin
         .rows(
