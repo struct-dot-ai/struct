@@ -13,7 +13,7 @@ import { SetupPage, SignInPage } from './accounts/SignIn';
 import { problemText } from './accounts/problems';
 import { ApiError, readMe } from './api';
 import { DashboardsPage } from './dashboards/DashboardsPage';
-import { SpansPage } from './explore/SpansPage';
+import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { MonitorFormPage } from './monitors/form';
 import { MonitorPage, MonitorsPage } from './monitors';
 import {
@@ -174,7 +174,8 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="services" element={<ServicesPage />} />
               <Route path="services/:serviceName" element={<ServicePage />} />
               <Route path="dashboards" element={<DashboardsPage />} />
-              <Route path="explore/spans" element={<SpansPage />} />
+              <Route path="explore" element={<ExplorePage />} />
+              <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
               <Route path="monitors/new" element={<MonitorFormPage />} />
               <Route path="monitors/:monitorId/edit" element={<MonitorFormPage />} />

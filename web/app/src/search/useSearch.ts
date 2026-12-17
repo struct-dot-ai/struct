@@ -84,9 +84,8 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
         (!page || page.type === type) && jumps.some(({ url }) => url === path);
       if (!page) {
         for (const { title, url } of jumps) {
-          const snippet = url === '/explore/spans' ? 'Recent spans' : '';
-          if (`${title} ${snippet}`.toLowerCase().includes(term)) {
-            results.results.push({ type: 'page', id: url, title, url, snippet });
+          if (title.toLowerCase().includes(term)) {
+            results.results.push({ type: 'page', id: url, title, url, snippet: '' });
           }
         }
       }

@@ -8,6 +8,7 @@ import {
   ObservationsContext,
   ObservationsListPage as List,
 } from 'struct-web-ui/observations';
+import { observationExploreLink, traceExploreLink } from 'struct-web-ui/explore';
 import { loginServer } from '../loginServer';
 import { RangeChart } from '../services/RangeChart';
 import { useSession } from '../session';
@@ -32,6 +33,8 @@ function Observations({ children }: { children: ReactNode }) {
         useActorNames: () => new Map(),
         RangeChart,
         failure,
+        exploreLink: observationExploreLink,
+        exploreTraceLink: traceExploreLink,
       }}
     >
       {children}

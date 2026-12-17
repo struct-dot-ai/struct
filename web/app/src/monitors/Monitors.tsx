@@ -15,6 +15,7 @@ import {
   type MonitorFiring,
   type MonitorSource,
 } from 'struct-web-ui/monitors';
+import { monitorExploreHref } from 'struct-web-ui/explore';
 import { apiRequest, describeApiError, withParams } from '../api';
 import { useSession } from '../session';
 import { NotificationsTab } from './notifications';
@@ -87,6 +88,7 @@ function Monitors({ children }: { children: ReactNode }) {
       return canChange ? silence : null;
     },
     useRefreshMonitor: () => null,
+    exploreHref: (monitor, window) => monitorExploreHref(monitor, window),
     useFiringWrites() {
       const writes = useWrites({
         ...transport,

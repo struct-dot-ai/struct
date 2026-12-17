@@ -9,7 +9,7 @@ import { Search } from './Search';
 const items = observabilityItems({
   services: { to: '/services' },
   dashboards: { to: '/dashboards' },
-  explore: { to: '/explore/spans' },
+  explore: { to: '/explore' },
   monitors: { to: '/monitors' },
   observations: { to: '/observations' },
 });
@@ -61,9 +61,8 @@ it('offers only installed jumps and keeps the shortcut usable when collapsed, wi
       .map((item) => item.textContent)
   ).toEqual(['Services', 'Dashboards', 'Explore']);
   expect(screen.queryByRole('group', { name: 'Recent' })).toBeNull();
-  type(input, 'spans');
-  fireEvent.click(await screen.findByRole('option', { name: /Recent spans/ }));
-  expect(screen.getByLabelText('Current path')).toHaveTextContent('/explore/spans');
+  fireEvent.click(within(jumps).getByRole('option', { name: 'Explore' }));
+  expect(screen.getByLabelText('Current path')).toHaveTextContent('/explore');
   expect(sent).toHaveLength(0);
 });
 

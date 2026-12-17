@@ -34,7 +34,7 @@ const groups = [
     items: observabilityItems({
       services: { to: '/services' },
       dashboards: { to: '/dashboards' },
-      explore: { to: '/explore/spans' },
+      explore: { to: '/explore' },
       monitors: { to: '/monitors' },
       observations: { to: '/observations' },
     }),

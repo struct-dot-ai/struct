@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { exploreHref } from 'struct-web-ui/explore';
+import { starterSpans } from 'struct-web-ui';
 import { App } from './App';
 import {
   accountServer,
@@ -41,6 +43,37 @@ function reads({ url }: SentRequest, email: string) {
     return json(200, { firings: [], hasMore: false, limit: 200, offset: 0 });
   }
   return json(404, { detail: 'Not found' });
+}
+
+/** A spans read's answer: one span named for the key that read it. */
+function spansFor(name: string) {
+  return json(200, {
+    ok: true,
+    result: {
+      rows: [
+        {
+          id: name,
+          fields: {
+            timestamp: '2026-12-13T21:41:44.239036Z',
+            'service.name': 'checkout',
+            'span.name': name,
+            kind: 'server',
+            status: 'ok',
+            duration: 1,
+            trace_id: 'trace-1',
+            span_id: 'span-1',
+          },
+        },
+      ],
+    },
+  });
+}
+
+function readsSpans({ url, body }: SentRequest) {
+  return (
+    url === '/api/telemetry/query' &&
+    (body as { document?: { result?: string } }).document?.result === 'raw'
+  );
 }
 
 const ADMIN_KEY = 'ak-synthetic-not-real';
@@ -321,7 +354,7 @@ describe('App', () => {
       ['{struct}', '/'],
       ['Services', '/services'],
       ['Dashboards', '/dashboards'],
-      ['Explore', '/explore/spans'],
+      ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
     ]);
@@ -333,5 +366,75 @@ describe('App', () => {
     expect(window.location.pathname).toBe('/members');
     expect(await screen.findByText('(you)')).toBeInTheDocument();
     vi.restoreAllMocks();
+  });
+
+  it('opens Explore from the sidebar, keeps the old spans address, and the next person reads only their own spans', async () => {
+    const who: string[] = [];
+    const sent = stubServer(
+      accountServer(
+        (request, email) => {
+          if (readsSpans(request)) {
+            who.push(email);
+            return spansFor(email === RILEY ? 'GET /riley' : 'GET /sam');
+          }
+          return reads(request, email);
+        },
+        { people: PEOPLE }
+      ).handler
+    );
+    render(<App />);
+    await signInAs(RILEY);
+    await screen.findByRole('heading', { name: 'Services' });
+    fireEvent.click(
+      within(screen.getByRole('navigation', { name: 'Pages' })).getByRole('link', {
+        name: 'Explore',
+      })
+    );
+    expect(await screen.findByRole('heading', { name: 'Explore' })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/explore');
+
+    // The spans page's old address opens the Traces tab's spans over the last hour.
+    await signOutFromMenu();
+    window.history.replaceState(null, '', '/explore/spans');
+    await signInAs(RILEY);
+    expect(await screen.findByText('GET /riley')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/explore');
+    expect(screen.getByRole('tab', { name: 'Traces' })).toHaveAttribute('aria-selected', 'true');
+    const read = who.length;
+
+    await signOutFromMenu();
+    window.history.replaceState(null, '', '/explore/spans');
+    await signInAs(SAM);
+    expect(await screen.findByText('GET /sam')).toBeInTheDocument();
+    expect(screen.queryByText('GET /riley')).not.toBeInTheDocument();
+    expect(who.slice(read).length).toBeGreaterThan(0);
+    expect(who.slice(read).every((email) => email === SAM)).toBe(true);
+    for (const { init } of sent.filter(readsSpans)) {
+      expect(new Headers(init.headers).get('Authorization')).toBeNull();
+      expect(new Headers(init.headers).get('x-struct-csrf')).toMatch(/^csrf-/);
+    }
+  });
+
+  it('opens an Explore link on its own document, and the old spans address on the last hour of spans', async () => {
+    const linked = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    window.history.replaceState(null, '', exploreHref(linked));
+    const sent = stubServer(
+      accountServer((request, email) =>
+        readsSpans(request) ? spansFor('GET /cart') : reads(request, email)
+      ).handler
+    );
+    render(<App />);
+    await signInAs();
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(sent.filter(readsSpans).map(({ body }) => body)).toEqual([{ document: linked }]);
+
+    await signOutFromMenu();
+    const read = sent.length;
+    window.history.replaceState(null, '', `/explore/spans?q=${encodeURIComponent('{}')}&range=5m`);
+    await signInAs();
+    await waitFor(() => expect(sent.slice(read).filter(readsSpans)).toHaveLength(1));
+    expect(sent.slice(read).filter(readsSpans)[0].body).toEqual({
+      document: starterSpans({ last: '1h' }),
+    });
   });
 });
