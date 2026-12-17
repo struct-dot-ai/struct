@@ -244,15 +244,24 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   stored once all its rows are there. If the recent count falls short, check the original
   positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
 
-With Kafka, the consumer combines the same way, but a group waits at most 50 ms and is at most a
-quarter of 64 MiB: each partition holds its window of 16 batches in flight, and each batch is
-answered only after its group's insert. Ingest keys each batch's record by its seed, so a batch sent
-again lands on the partition, and so the consumer, that read it first. One consumer, across graceful
-restarts too, stores each batch once. With several consumers a batch is stored at least once, and
-can be stored twice in two cases: the SDK sends it again after its partition moved to another
-consumer, or a consumer dies after storing it but before committing its offset, and the consumer
-that takes the partition over reads it again. In both, the batch reaches a consumer that has not
-seen its seed.
+With Kafka, the consumer combines the same way, but a group is at most a quarter of 64 MiB and waits
+up to 3 s, closing sooner once one partition's batches in it reach half that partition's window:
+8 batches or 128 KiB. Each partition holds its window of 16 batches and 256 KiB in flight, and each
+batch is answered only after its group's insert, so a group holding a whole window would stop its
+partition until the insert ended. With half, the next group fills while this one is inserted: a
+busy partition closes its groups early, and a quiet one waits for more batches, making fewer
+parts. The time the last shared check took ([`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed))
+comes out of the next group's wait, because that check runs before each insert in the loop that
+builds the groups.
+
+Ingest keys each batch's record by its seed, so a batch sent again lands on the partition that read
+it first. When partitions are assigned to a consumer, after a restart, a scale change or another
+consumer's death, batches another consumer stored can reach this one. For the 300 s retention
+interval after each assignment, its writer checks each group's seeds it does not remember against
+the table before combining them, as once its memory overflows. Nothing is checked until an
+assignment. A batch is then stored once across graceful restarts and handovers. It can still be
+stored twice when it reaches the new consumer while the consumer that had the partition is still
+writing it (one that died mid-insert), or when it is sent again more than 300 s after the handover.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table: several copies store a
@@ -298,7 +307,10 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave`,
 `a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends`,
 `sharing_set_on_a_client_applies_to_its_clones`,
-`sharing_and_a_clones_first_use_never_leave_the_seeds_unasked` and, against ClickHouse,
+`sharing_and_a_clones_first_use_never_leave_the_seeds_unasked`,
+`after_a_handover_a_batch_another_writer_stored_is_not_inserted_again`,
+`a_group_closes_once_one_partitions_share_is_full` and, against ClickHouse,
+`a_batch_resent_to_another_writer_after_a_handover_is_stored_once`,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
 `a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse` and
 `a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`.

@@ -169,17 +169,18 @@ Struct delivers telemetry **at least once, with repeats dropped**:
    a batch by its seed, 16 random bytes the SDK draws once per batch and sends unchanged on every
    retry. Each copy remembers the seeds it stored for at least 5 minutes, and reads the newest back
    from ClickHouse when it starts. Ingest keys each batch's record by its seed, so a batch sent
-   again lands on the partition, and the copy, that read it first.
+   again lands on the partition that read it first. For 5 minutes after partitions move to a copy,
+   that copy checks ClickHouse for the seeds it has not seen before it writes them.
 
 What this means for you:
 
 - Data that Struct answered with `200` or `202` is stored, and stored once, even when the copy that
   took it dies a moment later.
-- An Observation batch's events are stored once with one copy of Struct, also across restarts.
-  With several copies they are stored at least once, and twice in two cases: an SDK sends the batch
-  again after its partition moved to another copy, or a copy dies after storing the batch but
-  before marking it read, and the copy that takes its partition over reads it again. Either way,
-  the batch reaches a copy that has not seen it.
+- An Observation batch's events are stored once with one copy of Struct, also across restarts,
+  and with several copies across clean restarts and partitions moving between them. With several
+  copies they can be stored twice in two cases: a copy dies while it is still writing the batch,
+  and the copy that takes its partition over reads it again, or an SDK sends the batch again more
+  than 5 minutes after its partition moved to a copy that has not seen it.
 - A `503` means Struct does not know whether the data was written: a broker that was only slow may
   still store it. Senders try a `503` again, and a repeat of data that was stored is dropped. The
   one exception is an Observation batch that was stored and is sent again: its dead letters (the
