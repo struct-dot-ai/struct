@@ -111,7 +111,7 @@ describe('App', () => {
     ).toBe(2);
   });
 
-  it.each(['/settings', '/agent', '/issues', '/dashboards/example'])(
+  it.each(['/settings', '/agent', '/issues'])(
     'has no destination or data reads for %s even for an administrator',
     async (path) => {
       window.history.replaceState(null, '', path);
@@ -122,6 +122,21 @@ describe('App', () => {
       expect(sent.map(({ url }) => url)).toEqual(['/api/me']);
     }
   );
+
+  it('opens a dashboard by its address, reading only that dashboard', async () => {
+    window.history.replaceState(null, '', '/dashboards/example');
+    const sent = stubServer((request) =>
+      request.url === '/api/dashboards/example'
+        ? json(404, { detail: { code: 'dashboard_not_found', message: 'No such dashboard.' } })
+        : struct(request)
+    );
+    render(<App />);
+    signIn(KEY);
+    expect(
+      await screen.findByText("Dashboard not found, or you don't have access.")
+    ).toBeInTheDocument();
+    expect(sent.map(({ url }) => url)).toEqual(['/api/me', '/api/dashboards/example']);
+  });
 
   it('keeps page search available on a refused edit without fetching the monitor', async () => {
     window.history.replaceState(null, '', '/monitors/m1/edit');
@@ -299,6 +314,32 @@ describe('App', () => {
     expect(screen.queryByText('GET /first-key')).not.toBeInTheDocument();
     const after = sent.slice(read);
     expect(after.map(bearer)).toEqual(after.map(() => `Bearer ${OTHER_KEY}`));
+  });
+
+  it('offers Add to dashboard in Explore, and Update panel when a dashboard panel opened it', async () => {
+    const linked = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    window.history.replaceState(null, '', exploreHref(linked));
+    stubServer((request) => (readsSpans(request) ? spansFor('GET /cart') : struct(request)));
+    render(<App />);
+    signIn(KEY);
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add to dashboard' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Back to the dashboard' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    window.history.replaceState(
+      null,
+      '',
+      `${exploreHref(linked)}&dashboard=checkout-latency&panel=p1&query=requests`
+    );
+    signIn(KEY);
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Back to the dashboard' })).toHaveAttribute(
+      'href',
+      '/dashboards/checkout-latency'
+    );
+    expect(screen.getByRole('button', { name: 'Update panel' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add to dashboard' })).not.toBeInTheDocument();
   });
 
   it('opens an Explore link on its own document, and the old spans address on the last hour of spans', async () => {

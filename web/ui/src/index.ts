@@ -1,11 +1,6 @@
 export { CellLink } from './CellLink';
 export { focusRing } from './classes';
 export { cn } from './cn';
-export {
-  DASHBOARD_PAGE_SIZE,
-  dashboardListOptions,
-  DashboardsList,
-} from './dashboards/DashboardsList';
 export { DashboardsTable } from './dashboards/DashboardsTable';
 export {
   ACCESS_LABEL,
