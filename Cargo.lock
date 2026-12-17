@@ -1972,7 +1972,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "sse-stream",
  "thiserror",
  "tokio",
@@ -2159,17 +2159,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -2210,7 +2199,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "regex-lite",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -2299,7 +2288,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "smallvec",
  "thiserror",
  "tokio",
@@ -2338,7 +2327,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "sqlx-core",
  "sqlx-mysql",
  "sqlx-postgres",
@@ -2370,7 +2359,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sha1",
- "sha2 0.11.3",
+ "sha2",
  "sqlx-core",
  "thiserror",
  "tracing",
@@ -2404,7 +2393,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "smallvec",
  "sqlx-core",
  "stringprep",
@@ -2476,7 +2465,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "chrono-tz",
- "sha2 0.10.9",
+ "sha2",
  "struct-ql",
 ]
 
@@ -2575,7 +2564,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "struct-observation-codec",
  "tokio",
  "tower",
@@ -2620,7 +2609,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "sqlx",
  "struct-monitors",
  "struct-monitors-postgres",
@@ -2638,7 +2627,7 @@ dependencies = [
 name = "struct-monitors"
 version = "0.1.0"
 dependencies = [
- "sha2 0.11.3",
+ "sha2",
  "struct-monitors-test-store",
  "struct-ql",
 ]
@@ -2692,7 +2681,7 @@ version = "0.1.0"
 dependencies = [
  "opentelemetry-proto",
  "prost",
- "sha2 0.11.3",
+ "sha2",
  "sil-core",
 ]
 
@@ -2711,7 +2700,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "struct-observation-codec",
  "tokio",
  "tokio-rustls",
@@ -2817,7 +2806,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "tracing",

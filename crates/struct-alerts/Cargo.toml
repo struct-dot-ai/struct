@@ -19,7 +19,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 chrono-tz = "=0.10.4"
 # hashlib's SHA-256, which the card's digest is made with (`py::sha256_hex`): the version
 # struct-telemetry already builds.
-sha2 = "0.10"
+sha2 = "0.11"
 # The monitor document, its presentation and its units come from Struct QL, and so does the JSON
 # value the areas read and write as Python's json module does (`struct_ql::json::Json`: objects
 # keep their order, integers stay apart from floats, a float is read from its own text). The
