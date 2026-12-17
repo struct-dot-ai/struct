@@ -1,20 +1,50 @@
-//! The machine the server runs on, and the bound sized from it.
+//! The machine the server runs on, and the ingest limits and Observation bound sized from it.
+//!
+//! Without a setting, ingest's queue, requests in flight and gzip bodies grow with the cores and
+//! memory the process may use, and never fall below the fixed values earlier versions shipped.
+//! Each limit's memory share stays small, so the sum fits beside ClickHouse on the same machine:
+//!
+//! | Limit | Per core | At most | At least |
+//! |---|---|---|---|
+//! | Queue of Observation batches | 32 MiB | 1/32 of memory | 64 MiB |
+//! | Requests in flight | 32 | 1/32 of memory at 2 MiB (the largest body read) each | 64 |
+//! | Gzip bodies at once | 4 | 1/16 of memory at 34 MiB each | 8 |
+//!
+//! On 8 cores and 32 GiB that is a 256 MiB queue, 256 requests and 32 gzip bodies. On 2 cores
+//! and 8 GiB it is 64 MiB, 64 and 8, the earlier values.
+//!
+//! The queue rides out a stall of the writer: a full queue answers `503`, and holds about seven
+//! seconds of what 8 cores write at 32 MiB a core. Requests in flight only need to cover bodies
+//! being read and checked once the queue has room. A gzip body may hold up to 34 MiB while it is
+//! decoded ([`struct_ingest::limits::GZIP_PERMIT_BYTES`]).
 //!
 //! Without a setting, the bound on the Observation consumer's unpacked batches
-//! (`STRUCT_INGEST_UNPACKED_BYTES`) grows with the cores and memory the process may use: 256 MiB a
-//! core, at most 1/16 of memory, at least 256 MiB. That is 2 GiB on 8 cores and 32 GiB, and 512 MiB
-//! on 2 cores and 8 GiB.
+//! (`STRUCT_INGEST_UNPACKED_BYTES`) grows the same way: 256 MiB a core, at most 1/16 of memory, at
+//! least 256 MiB. That is 2 GiB on 8 cores and 32 GiB, and 512 MiB on 2 cores and 8 GiB.
 //!
 //! The queue holds batches packed. A batch being written holds about twelve times its packed size,
-//! or more for many small records (its decoded events and the rows built from them), until ClickHouse answers, so the queue alone
-//! does not bound it: while ClickHouse is slow, every queued batch would be unpacked at once. The
-//! bound leaves room for what a core writes at full speed: a batch is held about a second while
-//! its group fills, so 128 MiB a core held writing back, and 256 MiB a core does not.
+//! or more for many small records (its decoded events and the rows built from them), until
+//! ClickHouse answers, so the queue alone does not bound it: while ClickHouse is slow, every queued
+//! batch would be unpacked at once. The bound leaves room for what a core writes at full speed: a
+//! batch is held about a second while its group fills, so 128 MiB a core held writing back, and
+//! 256 MiB a core does not.
+
+use struct_ingest::limits::{
+    GZIP_PERMIT_BYTES, MAX_CONCURRENT_GZIP_BODIES, MAX_IN_FLIGHT, WIRE_BODY_LIMIT,
+};
 
 use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 
+/// The queue each core adds.
+pub const QUEUE_BYTES_PER_CORE: u64 = 32 * MIB;
+/// The smallest queue a size gives: the default before the queue was sized.
+pub const MIN_SIZED_QUEUE_BYTES: u64 = 64 * MIB;
+/// Requests in flight each core adds.
+pub const IN_FLIGHT_PER_CORE: u64 = 32;
+/// Gzip bodies each core adds.
+pub const GZIP_BODIES_PER_CORE: u64 = 4;
 /// Unpacked copies of Observation batches each core adds.
 pub const UNPACKED_BYTES_PER_CORE: u64 = 256 * MIB;
 /// The smallest bound on unpacked copies a size gives.
@@ -24,7 +54,7 @@ pub const MIN_SIZED_UNPACKED_BYTES: u64 = 256 * MIB;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Machine {
     pub cores: u64,
-    /// Bytes; 0 when it could not be read, which leaves the bound at its floor.
+    /// Bytes; 0 when it could not be read, which leaves each limit at its floor.
     pub memory_bytes: u64,
 }
 
@@ -52,6 +82,28 @@ impl Machine {
             )
             .unwrap_or(0),
         }
+    }
+
+    /// What the in-process queue of Observation batches holds by default.
+    pub fn ingest_queue_bytes(&self) -> u64 {
+        (QUEUE_BYTES_PER_CORE.saturating_mul(self.cores))
+            .min(self.memory_bytes / 32)
+            .max(MIN_SIZED_QUEUE_BYTES)
+            .min(u64::from(u32::MAX))
+    }
+
+    /// Requests ingest serves at once by default.
+    pub fn ingest_max_in_flight(&self) -> u64 {
+        (IN_FLIGHT_PER_CORE.saturating_mul(self.cores))
+            .min(self.memory_bytes / 32 / WIRE_BODY_LIMIT as u64)
+            .max(MAX_IN_FLIGHT as u64)
+    }
+
+    /// Gzip bodies ingest decodes at once by default.
+    pub fn ingest_gzip_bodies(&self) -> u64 {
+        (GZIP_BODIES_PER_CORE.saturating_mul(self.cores))
+            .min(self.memory_bytes / 16 / GZIP_PERMIT_BYTES as u64)
+            .max(MAX_CONCURRENT_GZIP_BODIES as u64)
     }
 
     /// What the Observation consumer's unpacked copies of batches being written hold by default.
@@ -95,11 +147,12 @@ const V1_NO_LIMIT: u64 = 1 << 62;
 /// mount that shows them, from `/proc/self/cgroup` and `/proc/self/mountinfo`: v2's `memory.max`
 /// under `cgroup2` mounts, or v1's `memory.limit_in_bytes` under mounts of the `memory`
 /// controller. A mount's root is the part of the cgroup path the mount does not show; a mount
-/// whose root does not contain the path shows none of its cgroups. When no mount contains it (a
-/// cgroup namespace whose root the mount table names from outside), the path is read below each
-/// mount where it leads to the process's own cgroup (`is_own`: its `cgroup.procs` lists the
-/// process), with the cgroups above it up to the mount, and the other mounts are not read. Only
-/// when it leads to the process's cgroup below no mount is each mount's own directory read.
+/// whose root does not contain the path shows none of its cgroups. Where the path leads to the
+/// process's own cgroup (`is_own`: its `cgroup.procs` lists the process), either below a mount
+/// whose root contains it or, in a cgroup namespace whose root the mount table names from outside,
+/// below the mount itself, only those mounts are read, each with the cgroups above it up to the
+/// mount. Otherwise every mount whose root contains the path is read; and when none does, each
+/// mount's own directory.
 fn limit_files_seen(cgroup: &str, mountinfo: &str, is_own: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for line in cgroup.lines() {
@@ -131,18 +184,31 @@ fn limit_files_seen(cgroup: &str, mountinfo: &str, is_own: impl Fn(&Path) -> boo
                 rest.map(|rest| (rest, mount.as_str()))
             })
             .collect();
-        if shown.is_empty() {
-            let own: Vec<&str> = mounts
-                .iter()
-                .map(|(_, mount)| mount.as_str())
-                .filter(|mount| is_own(&below(mount, path)))
-                .collect();
-            if own.is_empty() {
-                files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
+        // Where the path leads to the process's own cgroup, through a mount that names it or
+        // below a namespace's mount, only those are read: a mount whose root merely precedes the
+        // path textually (a full hierarchy bound beside a namespace's) may show other cgroups.
+        let own_shown: Vec<(&str, &str)> = shown
+            .iter()
+            .copied()
+            .filter(|(rest, mount)| is_own(&below(mount, rest)))
+            .collect();
+        let own_below: Vec<&str> = mounts
+            .iter()
+            .map(|(_, mount)| mount.as_str())
+            .filter(|mount| is_own(&below(mount, path)))
+            .filter(|mount| !own_shown.iter().any(|(_, shown)| shown == mount))
+            .collect();
+        if !own_shown.is_empty() || !own_below.is_empty() {
+            for (rest, mount) in own_shown {
+                up_to(&mut files, mount, rest, file);
             }
-            for mount in own {
+            for mount in own_below {
                 up_to(&mut files, mount, path, file);
             }
+            continue;
+        }
+        if shown.is_empty() {
+            files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
             continue;
         }
         for (rest, mount) in shown {
@@ -239,6 +305,46 @@ mod tests {
     }
 
     #[test]
+    fn eight_cores_and_32_gib_get_a_256_mib_queue_256_requests_and_32_gzip_bodies() {
+        let m = machine(8, 32);
+        assert_eq!(m.ingest_queue_bytes(), 256 * MIB);
+        assert_eq!(m.ingest_max_in_flight(), 256);
+        assert_eq!(m.ingest_gzip_bodies(), 32);
+    }
+
+    #[test]
+    fn each_limit_grows_with_the_cores_at_4_gib_a_core() {
+        // (cores, queue MiB, requests in flight, gzip bodies)
+        for (cores, queue_mib, in_flight, gzip) in [
+            (1, 64, 64, 8),
+            (2, 64, 64, 8),
+            (6, 192, 192, 24),
+            (8, 256, 256, 32),
+        ] {
+            let m = machine(cores, 4 * cores);
+            assert_eq!(m.ingest_queue_bytes(), queue_mib * MIB, "{m:?}");
+            assert_eq!(m.ingest_max_in_flight(), in_flight, "{m:?}");
+            assert_eq!(m.ingest_gzip_bodies(), gzip, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_machine_keeps_the_earlier_fixed_limits() {
+        for m in [
+            machine(1, 1),
+            machine(2, 8),
+            Machine {
+                cores: 4,
+                memory_bytes: 0,
+            },
+        ] {
+            assert_eq!(m.ingest_queue_bytes(), 64 * MIB, "{m:?}");
+            assert_eq!(m.ingest_max_in_flight(), 64, "{m:?}");
+            assert_eq!(m.ingest_gzip_bodies(), 8, "{m:?}");
+        }
+    }
+
+    #[test]
     fn the_unpacked_bound_grows_with_the_cores_within_a_sixteenth_of_memory() {
         assert_eq!(machine(8, 32).observation_unpacked_bytes(), 2 * GIB);
         // Six cores, as a machine sharing two with ClickHouse gives Struct.
@@ -249,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_machine_or_unknown_memory_keeps_the_floor() {
+    fn a_small_machine_or_unknown_memory_keeps_the_unpacked_floor() {
         for m in [
             machine(1, 1),
             Machine {
@@ -259,6 +365,25 @@ mod tests {
         ] {
             assert_eq!(m.observation_unpacked_bytes(), 256 * MIB, "{m:?}");
         }
+    }
+
+    #[test]
+    fn memory_caps_each_limit_on_a_machine_with_many_cores() {
+        // 64 cores and 32 GiB: the cores ask for 2 GiB, 2,048 and 256; memory allows 1 GiB, 512
+        // and 60.
+        let m = machine(64, 32);
+        assert_eq!(m.ingest_queue_bytes(), GIB);
+        assert_eq!(m.ingest_max_in_flight(), 512);
+        assert_eq!(m.ingest_gzip_bodies(), 60);
+    }
+
+    #[test]
+    fn the_queue_never_passes_what_the_queue_can_count() {
+        let m = Machine {
+            cores: u64::MAX,
+            memory_bytes: u64::MAX,
+        };
+        assert_eq!(m.ingest_queue_bytes(), u64::from(u32::MAX));
     }
 
     #[test]
@@ -284,7 +409,7 @@ mod tests {
 
     #[test]
     fn unreadable_memory_and_no_limit_leave_the_floor() {
-        // No MemTotal and v1's "no limit": nothing gives a size, so the bound keeps its floor.
+        // No MemTotal and v1's "no limit": nothing gives a size, so each limit keeps its floor.
         for meminfo in [None, Some(""), Some("MemTotal: lots\n")] {
             let memory = memory_limit(meminfo, ["9223372036854771712\n", "max"]);
             assert_eq!(memory, None, "{meminfo:?}");
@@ -292,7 +417,14 @@ mod tests {
                 cores: 8,
                 memory_bytes: memory.unwrap_or(0),
             };
-            assert_eq!(m.observation_unpacked_bytes(), 256 * MIB);
+            assert_eq!(
+                (
+                    m.ingest_queue_bytes(),
+                    m.ingest_max_in_flight(),
+                    m.ingest_gzip_bodies()
+                ),
+                (64 * MIB, 64, 8)
+            );
         }
         // A finite limit still counts without MemTotal.
         assert_eq!(memory_limit(None, ["4294967296"]), Some(4 * GIB));
@@ -334,6 +466,31 @@ mod tests {
     }
 
     #[test]
+    fn a_full_hierarchy_bind_does_not_hide_the_namespace_mount_that_holds_the_process() {
+        // The process's namespace root is `/kubepods/pod1`, which its own mount shows; a bind of
+        // the whole hierarchy (root `/`) matches the path textually but shows another cgroup.
+        let namespace = "1000 999 0:26 /kubepods/pod1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let host = "41 23 0:26 / /host-cgroup rw - cgroup2 cgroup2 rw\n";
+        let own = |dir: &Path| dir == Path::new("/sys/fs/cgroup/worker");
+        for mountinfo in [format!("{namespace}{host}"), format!("{host}{namespace}")] {
+            assert_eq!(
+                limit_files_seen("0::/worker\n", &mountinfo, own),
+                [
+                    "/sys/fs/cgroup/worker/memory.max",
+                    "/sys/fs/cgroup/memory.max"
+                ]
+                .map(PathBuf::from)
+            );
+        }
+        // Where the full bind does lead to the process's cgroup, it is read with its ancestors.
+        let own = |dir: &Path| dir == Path::new("/host-cgroup/worker");
+        assert_eq!(
+            limit_files_seen("0::/worker\n", host, own),
+            ["/host-cgroup/worker/memory.max", "/host-cgroup/memory.max"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
     fn a_namespace_child_is_read_below_the_mount_that_holds_it() {
         // The namespace's root is the mount's directory; the process sits in a child of it. An
         // unrelated subtree mount comes first and lends none of its limits.
@@ -358,7 +515,12 @@ mod tests {
             cores: 8,
             memory_bytes: GIB,
         };
-        assert_eq!(m.observation_unpacked_bytes(), 256 * MIB);
+        let limits = (
+            m.ingest_queue_bytes(),
+            m.ingest_max_in_flight(),
+            m.ingest_gzip_bodies(),
+        );
+        assert_eq!(limits, (64 * MIB, 64, 8));
         // Where the path does not lead to the process's cgroup, each mount gives only its own
         // directory, as before.
         assert_eq!(
@@ -387,7 +549,8 @@ mod tests {
             ]
             .map(PathBuf::from)
         );
-        // The leaf is unlimited and the parent holds 4 GiB: 256 MiB on 8 cores, 32 GiB of host.
+        // The leaf is unlimited and the parent holds 4 GiB: on 8 cores and 32 GiB of host memory,
+        // the limits are sized for 4 GiB.
         let limits = ["max\n", "max\n", "4294967296\n", "max\n"];
         let memory = memory_limit(Some("MemTotal: 33554432 kB\n"), limits);
         assert_eq!(memory, Some(4 * GIB));
@@ -395,7 +558,14 @@ mod tests {
             cores: 8,
             memory_bytes: memory.unwrap(),
         };
-        assert_eq!(m.observation_unpacked_bytes(), 256 * MIB);
+        assert_eq!(
+            (
+                m.ingest_queue_bytes(),
+                m.ingest_max_in_flight(),
+                m.ingest_gzip_bodies()
+            ),
+            (128 * MIB, 64, 8)
+        );
         // The same mounts listed the other way round read the same files.
         let reversed: String = mountinfo
             .lines()
