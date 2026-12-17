@@ -851,8 +851,8 @@ def evaluate(result, context, *, run_id=0):
                           *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
         # Explain the decision above the collapsed evidence. Only typed policy
         # inputs select the verdict. The model cannot supply an approval reason.
+        explanation = []
         if blocked or reasons or oversized:
-            explanation = []
             if any(f["severity"] != "INFO" for f in state["findings"]):
                 explanation.append("Resolve the WARNING or ERROR findings.")
             pending = [d["id"] for d in state["decisions"] if not d.get("reply_hash")]
@@ -918,6 +918,8 @@ def evaluate(result, context, *, run_id=0):
             # Never upgrade an oversized result to an approval.
             preview = [md(result["summary"]), "", "----", "", "Human review required. "
                        "The full review exceeds the comment or history limit. See the linked report."]
+            if explanation:
+                preview.append(" ".join(explanation))
             for question in warnings:
                 entry = f"- {LEVELS['WARNING']} {question}"
                 if len("\n".join([*preview, entry]).encode()) > 30000:
@@ -925,8 +927,9 @@ def evaluate(result, context, *, run_id=0):
                 preview.append(entry)
             return {"summary": "\n".join(preview), "details": summary,
                     "verdict": "REQUEST_CHANGES" if blocked else "COMMENT",
-                    "findings": inline, "state": state}
-        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
+                    "findings": inline, "state": state, "explanation": " ".join(explanation)}
+        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state,
+                "explanation": " ".join(explanation)}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         if validated and (
             any(f["severity"] != "INFO" for f in result["findings"])

@@ -510,6 +510,23 @@ class Flow(unittest.TestCase):
             result["requirements"].append(item)
         return result
 
+    def test_line_limit_explanation_survives_verification_overflow(self):
+        from test_verdict import file
+
+        result = self.large_verification_table()
+        self.api.rows["pulls/3/files"] = [file(lines=1000)]
+        revision, metadata = self.collect()
+        packet = context.delivery_files(self.api, revision, metadata)
+        appendix = []
+        with patch.dict(os.environ, GITHUB_RUN_ID="123"):
+            fields, approved, adverse = run.payload(
+                revision, PR, packet, result, "1", approvals=True, appendix=appendix,
+            )
+        self.assertFalse(approved or adverse)
+        self.assertIn("1001 changed lines is above the 1000-line limit", fields["body"])
+        self.assertIn("actions/runs/123", fields["body"])
+        self.assertIn("Passed check 15 in tests.", appendix[0])
+
     def test_large_verification_table_is_delivered_without_approval(self):
         result = self.large_verification_table()
         sent = []
@@ -661,26 +678,27 @@ class Flow(unittest.TestCase):
         self.api.rows["pulls/3/files"] = [file(lines=50)]
         rev, metadata = self.collect()
         packet = context.delivery_files(self.api, rev, metadata)
-        for count in (40, 41, 50):
-            with self.subTest(count=count), patch.dict(os.environ, GITHUB_RUN_ID="123"):
+        # The 609-character fixture fits before the expanded heading and rule.
+        for count, width, fits in ((40, 0, True), (41, 0, True), (50, 609, True), (50, 800, False)):
+            with self.subTest(count=count, width=width), patch.dict(os.environ, GITHUB_RUN_ID="123"):
                 result = sample_result()
                 result["requirements"][0]["tests"]["detail"] += " Passed locally."
                 result["findings"] = [
                     dict(finding("INFO"), key=f"note-{i}", start_line=i, line=i,
-                         body=f"Note {i}. " + ("@" * 800 if i > 40 and count == 50 else ""))
+                         body=f"Note {i}. " + ("@" * width if i > 40 else ""))
                     for i in range(1, count + 1)
                 ]
                 appendix = []
                 fields, approved, adverse = run.payload(
                     rev, PR, packet, result, "1", approvals=True, appendix=appendix,
                 )
-                self.assertEqual(approved, count < 50)
+                self.assertEqual(approved, fits)
                 self.assertFalse(adverse)
                 self.assertEqual(len(fields["comments"]), 40)
                 self.assertLess(len(fields["body"].encode()), 64_000)
                 self.assertEqual(context.history(fields["body"])["state"]["findings"],
                                  result["findings"])
-                self.assertEqual(bool(appendix), count == 50)
+                self.assertEqual(bool(appendix), not fits)
                 report = appendix[0] if appendix else fields["body"]
                 for i in range(41, count + 1):
                     self.assertIn(f"{PATH} L{i} — ℹ️ **INFO** Note {i}.", report)

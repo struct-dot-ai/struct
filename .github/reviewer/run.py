@@ -117,11 +117,16 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
         json.dumps(saved, separators=(",", ":")).encode()
     ).decode()
     summary, separator, verification = body.partition("<details>")
+    heading_growth = 0
     if notes:
-        extra = "\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)\n\n" + "\n".join(notes)
+        heading = "\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)\n\n"
+        extra = heading + "\n".join(notes)
         if details:
             details += extra
         else:
+            # Preserve the existing byte budget for findings. Presentation
+            # changes must not turn an otherwise eligible review into a hold.
+            heading_growth = len(heading) - len("\n\n### Additional findings\n\n")
             lead, rule, explanation = summary.partition("\n\n----\n\n")
             summary = lead.rstrip() + extra + rule + explanation
     if separator:
@@ -130,10 +135,12 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
         summary = summary.rstrip() + "\n\n----\n\nAutomated approvals are disabled for this review."
     body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
     # Placement can add notes and locations after the verification table was sized.
-    if len(body.encode()) > 32_000:
+    if len(body.encode()) - heading_growth > 32_000:
         details = details or body
         body = (md(result["summary"]) + "\n\n----\n\nHuman review required. "
                 "The review exceeds the comment limit. See the linked report.")
+        if recommendation.get("explanation"):
+            body += " " + recommendation["explanation"]
         approve = False
     if details:
         if run_id <= 0 or appendix is None:
