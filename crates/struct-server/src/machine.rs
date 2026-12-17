@@ -49,9 +49,14 @@ impl Machine {
     /// of each cgroup above it that is visible.
     pub fn detect() -> Machine {
         let read = |path: &Path| std::fs::read_to_string(path).ok();
-        let files = limit_files(
+        let pid = std::process::id().to_string();
+        let files = limit_files_seen(
             &read(Path::new("/proc/self/cgroup")).unwrap_or_default(),
             &read(Path::new("/proc/self/mountinfo")).unwrap_or_default(),
+            |dir| {
+                read(&dir.join("cgroup.procs"))
+                    .is_some_and(|procs| procs.lines().any(|line| line.trim() == pid))
+            },
         );
         let limits: Vec<String> = files.iter().filter_map(|file| read(file)).collect();
         Machine {
@@ -121,9 +126,11 @@ const V1_NO_LIMIT: u64 = 1 << 62;
 /// under `cgroup2` mounts, or v1's `memory.limit_in_bytes` under mounts of the `memory`
 /// controller. A mount's root is the part of the cgroup path the mount does not show; a mount
 /// whose root does not contain the path shows none of its cgroups. When no mount contains it (a
-/// cgroup namespace whose root the mount table names from outside), each mount's own directory is
-/// the process's cgroup.
-fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
+/// cgroup namespace whose root the mount table names from outside), the path is read below each
+/// mount where it leads to the process's own cgroup (`is_own`: its `cgroup.procs` lists the
+/// process), with the cgroups above it up to the mount, and the other mounts are not read. Only
+/// when it leads to the process's cgroup below no mount is each mount's own directory read.
+fn limit_files_seen(cgroup: &str, mountinfo: &str, is_own: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for line in cgroup.lines() {
         let mut parts = line.splitn(3, ':');
@@ -155,24 +162,52 @@ fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
             })
             .collect();
         if shown.is_empty() {
-            files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
+            let own: Vec<&str> = mounts
+                .iter()
+                .map(|(_, mount)| mount.as_str())
+                .filter(|mount| is_own(&below(mount, path)))
+                .collect();
+            if own.is_empty() {
+                files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
+            }
+            for mount in own {
+                up_to(&mut files, mount, path, file);
+            }
             continue;
         }
         for (rest, mount) in shown {
-            let mut dir = PathBuf::from(mount);
-            dir.extend(
-                rest.split('/')
-                    .filter(|part| !part.is_empty() && *part != ".." && *part != "."),
-            );
-            loop {
-                files.push(dir.join(file));
-                if dir == Path::new(mount) || !dir.pop() {
-                    break;
-                }
-            }
+            up_to(&mut files, mount, rest, file);
         }
     }
     files
+}
+
+/// [`limit_files_seen`] for a process whose own cgroup no fallback mount shows.
+#[cfg(test)]
+fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
+    limit_files_seen(cgroup, mountinfo, |_| false)
+}
+
+/// The directory `rest` leads to below `mount`, skipping `.` and `..`.
+fn below(mount: &str, rest: &str) -> PathBuf {
+    let mut dir = PathBuf::from(mount);
+    dir.extend(
+        rest.split('/')
+            .filter(|part| !part.is_empty() && *part != ".." && *part != "."),
+    );
+    dir
+}
+
+/// Push `file` in the directory `rest` leads to below `mount` and in each one above it, up to the
+/// mount.
+fn up_to(files: &mut Vec<PathBuf>, mount: &str, rest: &str, file: &str) {
+    let mut dir = below(mount, rest);
+    loop {
+        files.push(dir.join(file));
+        if dir == Path::new(mount) || !dir.pop() {
+            break;
+        }
+    }
 }
 
 /// The root and mount point of a `/proc/self/mountinfo` line that mounts cgroup v2 (`v2`), or v1's
@@ -368,6 +403,45 @@ mod tests {
         assert_eq!(
             limit_files("0::/\n", mountinfo),
             [PathBuf::from("/sys/fs/cgroup/memory.max")]
+        );
+    }
+
+    #[test]
+    fn a_namespace_child_is_read_below_the_mount_that_holds_it() {
+        // The namespace's root is the mount's directory; the process sits in a child of it. An
+        // unrelated subtree mount comes first and lends none of its limits.
+        let mountinfo = concat!(
+            "40 23 0:26 /other /mnt/other rw - cgroup2 cgroup2 rw\n",
+            "1000 999 0:26 /kubepods/pod1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n",
+        );
+        let own = |dir: &Path| dir == Path::new("/sys/fs/cgroup/worker");
+        let files = limit_files_seen("0::/worker\n", mountinfo, own);
+        assert_eq!(
+            files,
+            [
+                "/sys/fs/cgroup/worker/memory.max",
+                "/sys/fs/cgroup/memory.max"
+            ]
+            .map(PathBuf::from)
+        );
+        // The worker is limited to 1 GiB, the namespace's root is not.
+        let memory = memory_limit(Some("MemTotal: 33554432 kB\n"), ["1073741824\n", "max\n"]);
+        assert_eq!(memory, Some(GIB));
+        let m = Machine {
+            cores: 8,
+            memory_bytes: GIB,
+        };
+        let limits = (
+            m.ingest_queue_bytes(),
+            m.ingest_max_in_flight(),
+            m.ingest_gzip_bodies(),
+        );
+        assert_eq!(limits, (64 * MIB, 64, 8));
+        // Where the path does not lead to the process's cgroup, each mount gives only its own
+        // directory, as before.
+        assert_eq!(
+            limit_files("0::/worker\n", mountinfo),
+            ["/mnt/other/memory.max", "/sys/fs/cgroup/memory.max"].map(PathBuf::from)
         );
     }
 
