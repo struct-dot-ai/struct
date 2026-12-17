@@ -63,9 +63,9 @@ pub fn status(
             Senders {
                 ok_age,
                 failure: failed
-                    .and_then(|(_, lane)| lane.last_failure.clone().map(super::http::Reason::code)),
+                    .and_then(|(_, lane)| lane.last_failure.map(super::http::Reason::code)),
                 failure_age: failed.map(|(age, _)| age),
-                probe: read.probe.clone().map(|answer| match answer {
+                probe: read.probe.map(|answer| match answer {
                     Ok(()) => "ok".to_owned(),
                     Err(reason) => reason.code(),
                 }),
