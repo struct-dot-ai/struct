@@ -232,8 +232,11 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
-- On a lost acknowledgement, pause new event writes and drain pending inserts before
-  checking stored positions. A later partition can still be committing. If some positions
+- Each events insert attempt carries a `query_id` of its own. On a lost acknowledgement, wait
+  until ClickHouse holds that attempt neither running (`system.processes`) nor queued
+  (`system.asynchronous_inserts`) before checking stored positions: a later partition can still be
+  committing. Other inserts into the table, this writer's or another's, do not hold the wait up.
+  If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
   When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
@@ -269,9 +272,15 @@ A seed answered `New` or `MaybeStored` belongs to the writer until its insert or
 the writer calls `done`. An answer for a different number of seeds is not used: the writer calls
 `done` for each seed it was given in it, and asks again later, as for `Writing`. Each insert
 attempt of a repair runs to its end in a task of its own, holding the seed and its bytes, so a
-repair whose caller is cancelled gives its seed back only once its insert has been answered. Set
+repair whose caller is cancelled gives its seed back only once that attempt has ended. Set
 `ClickHouse::sharing` after `combining` and before the writer's first use; it applies to every
-clone. How the writers agree is the implementation's choice.
+clone. Setting it and starting the writer take one lock, so a clone's first use either starts a
+writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice.
+
+Without `SharedSeeds`, the same holds within one process: a repair's insert attempt keeps the
+writer's own claim on the seed until the attempt ends, even when the repair is cancelled. A resend
+of the batch waits for it, then reads the stored positions, so it never builds an insert that
+overlaps rows the cancelled attempt may still commit.
 
 See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
@@ -288,8 +297,11 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`,
 `an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave`,
 `a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends`,
-`sharing_set_on_a_client_applies_to_its_clones` and, against ClickHouse,
-`writers_sharing_seeds_store_every_position_once_in_clickhouse`.
+`sharing_set_on_a_client_applies_to_its_clones`,
+`sharing_and_a_clones_first_use_never_leave_the_seeds_unasked` and, against ClickHouse,
+`writers_sharing_seeds_store_every_position_once_in_clickhouse`,
+`a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse` and
+`a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
