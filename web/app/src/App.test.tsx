@@ -357,6 +357,7 @@ describe('App', () => {
       ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
+      ['Scrape endpoints', '/scrape-endpoints'],
     ]);
     fireEvent.keyDown(screen.getByRole('button', { name: 'Account' }), { key: 'Enter' });
     const menu = await screen.findByRole('menu');

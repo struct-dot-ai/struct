@@ -11,8 +11,9 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
 `/services/:serviceName`, `/dashboards`, `/explore`, `/monitors`, `/monitors/new`,
 `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/members`, `/device`, `/join` and `/reset-password`;
-`/explore/spans` opens Explore. It has no dashboard viewer and sends no telemetry.
+`/observations/:scopeId/:observationId`, `/members`, `/device`, `/join`, `/reset-password`,
+`/scrape-endpoints` and `/scrape-endpoints/new`; `/explore/spans` opens Explore. It has no dashboard
+viewer and sends no telemetry.
 
 ## WEB-1 — People sign in with an account; the administrator key only makes the first one
 
@@ -140,3 +141,17 @@ address bar, and send it only to `POST /api/auth/links/accept` with the chosen n
 Accepting signs the person in.
 
 Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
+
+## WEB-13 — Scrape endpoints: admin role only, and tested before they are added
+
+For a signed-in person with the admin role, the sidebar's Setup group opens `/scrape-endpoints`: the
+endpoints from `GET /api/metric-scrape-endpoints`, read again every minute, each with its preset,
+its last scrape and its state (Off, No scrape yet, Failing with the last error, or OK with its
+sample count). An endpoint's name is the `service.name` of everything it scrapes, so each name links
+to `/services/:serviceName`. Turn on and Turn off send `PATCH` with `enabled`; Remove asks first,
+then sends `DELETE`. **Add endpoint** opens `/scrape-endpoints/new`, which reads the presets, asks
+only for what the chosen preset needs, and sends `POST /api/metric-scrape-endpoints/test` before
+`POST /api/metric-scrape-endpoints`: an endpoint whose test scrape failed is not added. A password
+or token goes only in those two requests and is never shown again.
+
+Verified by: [ScrapeEndpointsPage.test.tsx](../../web/app/src/scrape/ScrapeEndpointsPage.test.tsx)

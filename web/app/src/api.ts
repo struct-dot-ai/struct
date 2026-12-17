@@ -77,9 +77,9 @@ type RequestOptions = { method?: string; body?: unknown; signal?: AbortSignal };
  * One request to the server's API at `/api` on the app's own origin. The browser sends the session
  * cookie (`credentials: 'same-origin'`); a change other than GET or HEAD carries the session's CSRF
  * token in `x-struct-csrf`. Only first-time setup sends a key, as `Authorization`. It never follows
- * a redirect, so the session goes nowhere else. Resolves to the answer's JSON object; rejects with
- * an `ApiError` for any other status and for a success that is not a JSON object (a page, when
- * `/api` does not reach a Struct server).
+ * a redirect, so the session goes nowhere else. Resolves to the answer's JSON object, or to undefined
+ * for a `204 No Content`; rejects with an `ApiError` for any other status and for a success that is
+ * not a JSON object (a page, when `/api` does not reach a Struct server).
  */
 export async function sendRequest<T>(
   path: string,
@@ -115,6 +115,9 @@ export async function sendRequest<T>(
       message ?? `The server answered ${response.status}.`,
       retryAfterOf(response.headers.get('Retry-After'))
     );
+  }
+  if (response.status === 204) {
+    return undefined as T;
   }
   if (!isRecord(data)) {
     throw new ApiError(

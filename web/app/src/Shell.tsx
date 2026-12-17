@@ -1,4 +1,4 @@
-import { LogOut, Users } from 'lucide-react';
+import { LogOut, Radar, Users } from 'lucide-react';
 import { Link, Outlet } from 'react-router-dom';
 import { cn } from 'struct-web-ui';
 import {
@@ -27,22 +27,28 @@ import { useSession } from './session';
 /** A person's role as the account menu says it. */
 const ROLE_WORDS: Record<string, string> = { admin: 'Admin', member: 'Member' };
 
-const groups = [
-  {
-    label: 'Observability',
-    hideLabel: true,
-    items: observabilityItems({
-      services: { to: '/services' },
-      dashboards: { to: '/dashboards' },
-      explore: { to: '/explore' },
-      monitors: { to: '/monitors' },
-      observations: { to: '/observations' },
-    }),
-  },
-];
+const observability = {
+  label: 'Observability',
+  hideLabel: true,
+  items: observabilityItems({
+    services: { to: '/services' },
+    dashboards: { to: '/dashboards' },
+    explore: { to: '/explore' },
+    monitors: { to: '/monitors' },
+    observations: { to: '/observations' },
+  }),
+};
+/** What only an admin may change: the endpoints Struct scrapes. */
+const setup = {
+  label: 'Setup',
+  items: [{ to: '/scrape-endpoints', icon: Radar, label: 'Scrape endpoints' }],
+};
+const memberGroups = [observability];
+const adminGroups = [observability, setup];
 function SignedInShell() {
   const state = useSidebar();
   const { me, signOut } = useSession();
+  const groups = me.permission === 'admin' ? adminGroups : memberGroups;
   const name = me.user.name || me.user.email || 'Signed in';
   const leave = () => {
     if (mayLeave({ run: signOut })) signOut();

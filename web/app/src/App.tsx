@@ -21,6 +21,8 @@ import {
   ObservationPage,
   ObservationsListPage,
 } from './observations/ObservationsPage';
+import { AddEndpointPage } from './scrape/AddEndpointPage';
+import { ScrapeEndpointsPage } from './scrape/ScrapeEndpointsPage';
 import { ServicesPage, ServicePage } from './services/ServicesPage';
 import { SessionContext, type Session } from './session';
 import { Shell } from './Shell';
@@ -184,6 +186,8 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="observations/history" element={<ObservationHistory />} />
               <Route path="observations/:scopeId/:observationId" element={<ObservationPage />} />
               <Route path="members" element={<MembersPage />} />
+              <Route path="scrape-endpoints" element={<ScrapeEndpointsPage />} />
+              <Route path="scrape-endpoints/new" element={<AddEndpointPage />} />
               <Route path="*" element={<PageState title="There is no page here" />} />
             </Route>
           </Routes>
