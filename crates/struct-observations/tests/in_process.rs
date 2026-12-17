@@ -3896,6 +3896,202 @@ async fn a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_en
         .unwrap();
 }
 
+/// Another client's insert stays queued in ClickHouse for a minute when a writer sharing seeds
+/// starts: the hooked writer stores its first batch at once, while a writer without a hook waits
+/// for the table to go idle and writes nothing meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_cold_shared_writer_starts_while_another_insert_is_queued_in_clickhouse() {
+    let settings = store_settings("cold_shared");
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = settings.database.clone();
+    observation_tables(&admin).await;
+    admin
+        .select(&format!(
+            "INSERT INTO {db}.observation_events (BatchSeed) SETTINGS async_insert = 1, \
+             wait_for_async_insert = 0, async_insert_use_adaptive_busy_timeout = 0, \
+             async_insert_busy_timeout_max_ms = 60000, async_insert_busy_timeout_min_ms = 60000 \
+             VALUES (unhex(repeat('ee', 16)))"
+        ))
+        .await
+        .unwrap();
+    let queued = || async {
+        admin
+            .select(&format!(
+                "SELECT count() FROM system.asynchronous_inserts \
+                 WHERE database = '{db}' AND table = 'observation_events'"
+            ))
+            .await
+            .unwrap()
+    };
+    assert_eq!(queued().await.trim(), "1");
+    let writer = |shared: Option<Arc<MemorySeeds>>| {
+        let clickhouse = ClickHouse::with_inserts(settings.clone(), 8)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)));
+        Arc::new(TypedWriter {
+            clickhouse: match shared {
+                Some(shared) => clickhouse.sharing(shared),
+                None => clickhouse,
+            },
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let shared = Arc::new(MemorySeeds::default());
+    let started = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store_typed(
+            writer(Some(shared.clone())),
+            seeded(91, &[1, 2, 3]),
+            &[ONE_INT],
+        ),
+    )
+    .await
+    .expect("the writer sharing seeds is not held by the queued insert");
+    let took = started.elapsed();
+    assert_eq!(stored_rows(&admin, 91).await, once_each(3));
+    assert_eq!(
+        queued().await.trim(),
+        "1",
+        "the other insert is still queued"
+    );
+    assert!(shared.writing.lock().unwrap().is_empty());
+
+    let alone = tokio::spawn(store_typed(writer(None), seeded(92, &[4]), &[ONE_INT]));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !alone.is_finished(),
+        "a writer without a hook waits for the table to go idle"
+    );
+    assert_eq!(stored_rows(&admin, 92).await, "");
+    assert_eq!(queued().await.trim(), "1");
+    alone.abort();
+    writeln!(
+        std::io::stdout().lock(),
+        "cold shared writer: stored 3 positions once each in {} ms with another insert queued; \
+         a writer without a hook wrote nothing in 2 s",
+        took.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// A batch over 101 days takes its seed alone. The hook first fails, then grants the seed in an
+/// answer for two seeds, then answers for none, then grants it: ClickHouse gets no events query
+/// between the asks, the first after the usable grant reads stored positions, every grant is given
+/// back, and each position is stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_in_clickhouse() {
+    let settings = store_settings("taken_alone");
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = settings.database.clone();
+    observation_tables(&admin).await;
+    let shared = Arc::new(MemorySeeds::default());
+    shared.failing.store(1, Ordering::SeqCst);
+    *shared.miscounting.lock().unwrap() = vec![1, -1];
+    *shared.probe.lock().unwrap() = Some(Box::new(|| {
+        usize::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros(),
+        )
+        .unwrap()
+    }));
+    const BYTES: usize = 64 << 20;
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared.clone()),
+        catalogs: CatalogCache::default(),
+    });
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    within(store_typed(
+        writer.clone(),
+        with_a_later_definition(90),
+        BOTH,
+    ))
+    .await;
+    assert_eq!(shared.asked.load(Ordering::SeqCst), 4);
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "every grant is given back"
+    );
+    assert_eq!(stored_rows(&admin, 90).await, once_each(102));
+    within(store_typed(
+        writer.clone(),
+        with_a_later_definition(90),
+        BOTH,
+    ))
+    .await;
+    assert_eq!(
+        shared.asked.load(Ordering::SeqCst),
+        4,
+        "a resend asks nothing"
+    );
+    assert_eq!(stored_rows(&admin, 90).await, once_each(102));
+    drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+
+    let asks = shared.probed.lock().unwrap().clone();
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let log = admin
+        .select(&format!(
+            "SELECT toUnixTimestamp64Micro(query_start_time_microseconds), \
+             replaceRegexpAll(substring(query, 1, 40), '\\s+', ' ') \
+             FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query NOT LIKE '%query_log%' AND event_time_microseconds >= now64(6) - 120 \
+             AND query LIKE '%{db}%observation_events%' \
+             ORDER BY query_start_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let queries: Vec<(usize, &str)> = log
+        .lines()
+        .map(|line| {
+            let (at, text) = line.split_once('\t').unwrap();
+            (at.parse().unwrap(), text)
+        })
+        .collect();
+    let (first, last) = (asks[0], asks[3]);
+    assert!(
+        queries.iter().all(|(at, _)| *at < first || *at > last),
+        "no events query between the first ask and the usable grant: {asks:?}\n{log}"
+    );
+    let after: Vec<&str> = queries
+        .iter()
+        .filter(|(at, _)| *at > last)
+        .map(|(_, text)| *text)
+        .collect();
+    assert!(
+        after[0].contains("Position"),
+        "the usable grant is followed first by the read of stored positions: {after:?}"
+    );
+    let inserts = after
+        .iter()
+        .filter(|text| text.starts_with("INSERT INTO `"))
+        .count();
+    assert_eq!(
+        inserts, 2,
+        "two inserts, and none for the resend: {after:?}"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "seed taken alone: asks at {asks:?} us; events queries after the usable grant: {after:?}; \
+         102 positions once each, no seed held, byte bound free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 /// `sharing` on a client while a clone starts the combined writer: either the writer asks the
 /// shared seeds, or `sharing` is refused; never a writer that silently ignores them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
