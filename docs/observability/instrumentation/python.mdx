@@ -35,7 +35,7 @@ With struct-sdk 0.4.12 or newer the SDK also instruments OpenAI Chat Completions
 pip install "struct-sdk[auto,anthropic]"
 ```
 
-Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) call it in each worker; see [Servers that fork workers](#servers-that-fork-workers):
+Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) start it in each worker; see [Servers that fork workers](#servers-that-fork-workers):
 
 ```python
 import os
@@ -60,41 +60,51 @@ By default the SDK covers your whole service. If your service already has its ow
 
 ## Servers that fork workers
 
-Start Struct in the process that does the work, and shut it down before that process exits. A process that called `struct.init()` must not fork workers that are expected to send: a worker forked after `struct.init()` sends what it records while it runs, but its exit hook and `struct.shutdown()` flush none of its spans, logs or metrics, so it loses about the last second of spans and logs, and the metrics since the last minute's export, when it exits. A worker that recycles after a few requests, or a job process that exits right after its job, can lose everything it recorded. Zero-code launches of these servers (`opentelemetry-instrument gunicorn …`, `… celery worker`, `… rq worker`) start Struct in the process that forks, so call `struct.init()` in code with one of these setups instead.
+Start Struct in the process that does the work, and shut it down before that process exits. A process that started Struct, with `struct.init()` (without `defer_start=True`) or `struct.start()`, must not fork workers that are expected to send: a worker forked after that sends what it records while it runs, but its exit hook and `struct.shutdown()` flush none of its spans, logs or metrics, so it loses about the last second of spans and logs, and the metrics since the last minute's export, when it exits. A worker that recycles after a few requests, or a job process that exits right after its job, can lose everything it recorded. Zero-code launches of these servers (`opentelemetry-instrument gunicorn …`, `… celery worker`, `… rq worker`) start Struct in the process that forks, so set Struct up in code with one of these setups instead.
 
-**Gunicorn with `--preload`.** Start Struct in each worker from the Gunicorn config file. Without `--preload`, `struct.init()` at app import already runs in each worker.
+Each setup saves the options with `struct.init(..., defer_start=True)` in the process that forks, before it imports your app, tasks or jobs, and calls `struct.start()` in each worker. A deferred `init()` creates nothing until `start()`, so it is safe to fork after it, and `@struct.agent()` and `@struct.tool()` functions imported before the fork still record once the worker starts. Decorated functions in code imported before any `init()` record nothing.
+
+**Gunicorn with `--preload`.** `--preload` creates your app in the parent before the workers fork, before Struct starts, so Struct can't trace it automatically. Instrument it in each worker after `struct.start()`, here with the Flask instrumentor (FastAPI has `FastAPIInstrumentor.instrument_app`). Make this the only `struct.init()` call. Without `--preload`, `struct.init()` at app import already runs in each worker.
 
 ```python
 # gunicorn.conf.py
 import os
 from struct_sdk import struct
 
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api", defer_start=True)
+
 def post_fork(server, worker):
-    struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
+    struct.start()
+    from opentelemetry.instrumentation.flask import FlaskInstrumentor
+    from myapp import app
+    FlaskInstrumentor.instrument_app(app)
 
 def worker_exit(server, worker):
     struct.shutdown()
 ```
 
-To keep the options in one place, call `struct.init(..., defer_start=True)` at the top of the config file and `struct.start()` in `post_fork` instead. A deferred `init()` creates nothing until `start()`.
-
-**Celery prefork.** Start Struct in each pool process with Celery's worker signals, in the module that defines your Celery app. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
+**Celery prefork.** Save the options at the top of the module that defines your Celery app, and start Struct in each pool process with Celery's worker signals. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
 
 ```python
 import os
+from celery import Celery
 from celery.signals import worker_process_init, worker_process_shutdown
 from struct_sdk import struct
 
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="billing-worker", defer_start=True)
+
+app = Celery("billing")
+
 @worker_process_init.connect(weak=False)
 def start_struct(**_):
-    struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="billing-worker")
+    struct.start()
 
 @worker_process_shutdown.connect(weak=False)
 def stop_struct(**_):
     struct.shutdown()
 ```
 
-**RQ.** RQ's default worker runs each job in a new process that exits as soon as the job ends, so Struct starts and stops inside it. Use a worker class like this one, for example with `rq worker --worker-class myapp.workers.StructWorker`, and don't call `struct.init()` in the worker process itself:
+**RQ.** RQ's default worker runs each job in a new process that exits as soon as the job ends, so Struct starts and stops inside it. Use a worker class like this one, for example with `rq worker --worker-class myapp.workers.StructWorker`:
 
 ```python
 # myapp/workers.py
@@ -102,9 +112,11 @@ import os
 from rq import Worker
 from struct_sdk import struct
 
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="email-worker", defer_start=True)
+
 class StructWorker(Worker):
     def perform_job(self, job, queue, *args, **kwargs):
-        struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="email-worker")
+        struct.start()
         try:
             return super().perform_job(job, queue, *args, **kwargs)
         finally:
@@ -180,7 +192,12 @@ struct.init(
 
 When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on the `struct_sdk.auto` logger that names them and this setting.
 
-**Use ddtrace 4.1 or later with ddtrace's OpenTelemetry settings.** If you turn on `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED`, upgrade ddtrace to 4.1.0 or later. With earlier releases, Struct receives no `struct.tool()` spans. With the logs or metrics setting, some of your app's outgoing HTTP requests can also fail with `AttributeError: 'int' object has no attribute 'sampled'`, for example `urllib` requests, which then return errors such as 500 from your app. With all three settings off, older ddtrace releases are not affected.
+**Use ddtrace 4.1 or later with ddtrace's OpenTelemetry settings.** If you turn on `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED`, upgrade ddtrace to 4.1.0 or later. Earlier releases cause two different problems, depending on the setting:
+
+- With `DD_TRACE_OTEL_ENABLED`, Struct drops the `struct.tool()` spans inside `struct.agent()`. We saw this with ddtrace 3.9.4, 3.10.0, 3.19.9 and 4.0.4.
+- With `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED`, some of your app's outgoing HTTP requests, for example `urllib` requests, fail with `AttributeError: 'int' object has no attribute 'sampled'`, and your app then returns errors such as 500. We saw this with ddtrace 3.19.9 and 4.0.4, and not with 3.9.4 or 3.10.0.
+
+With all three settings off, older ddtrace releases are not affected.
 
 **Start ddtrace before Struct in code.** If your code starts ddtrace itself rather than using `ddtrace-run`, put `import ddtrace.auto` (or `ddtrace.patch_all()`) before `struct.init()`:
 

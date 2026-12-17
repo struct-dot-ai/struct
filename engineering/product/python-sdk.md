@@ -194,12 +194,13 @@ See the test `test_libraries_ddtrace_instruments_are_left_to_it`.
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
 
 With `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED` on, the SDK
-requires ddtrace 4.1.0 or later. Earlier releases give OpenTelemetry span contexts whose trace
-flags are a plain integer. The sampler then raises under ddtrace's current span, so the SDK skips
-every `struct.tool()` span inside `struct.agent()`. With the logs or metrics setting, the
-OpenTelemetry HTTP client instrumentations that the SDK turns on raise while recording their
-duration metric, so the application's own request fails. The SDK cannot repair the context
-ddtrace returns.
+requires ddtrace 4.1.0 or later. Earlier releases can give OpenTelemetry span contexts whose
+trace flags are a plain integer, with an effect that depends on the setting. With
+`DD_TRACE_OTEL_ENABLED`, the sampler raises under ddtrace's current span, so the SDK skips the
+`struct.tool()` spans inside `struct.agent()` (seen with 3.9.4, 3.10.0, 3.19.9 and 4.0.4). With
+the logs or metrics setting, the OpenTelemetry HTTP client instrumentations that the SDK turns on
+raise while recording their duration metric, so the application's own request fails (seen with
+3.19.9 and 4.0.4, not with 3.9.4 or 3.10.0). The SDK cannot repair the context ddtrace returns.
 
 Verified by: Gap — No automated test runs ddtrace releases before 4.1; the requirement was checked live with several ddtrace releases.
 

@@ -78,29 +78,36 @@ Verified by: [test_worker_lifecycle.py](../../sdks/python/tests/test_worker_life
 
 ## PY-RUNTIME-8 — Start in the process that sends
 
-The process that calls `init()` or `start()` must not fork workers that are expected to send.
-Start the SDK inside each worker and shut it down before that worker exits. The after-fork hook
-drops the inherited shutdown job, so in a child forked after activation the exit hook and
-`struct.shutdown()` flush none of the inherited spans, logs or metrics; a child that re-armed
-Observations drains only those. Flushing there would run exporters whose
-locks and threads the fork left behind. Whatever the child still holds when it exits is lost: up
-to one batch delay (one second) of spans and logs, and the metrics since the last export. A
-worker that recycles after a few requests, or a job process that exits right after its job, can
-lose everything it recorded. Zero-code launches of a forking server
-(`opentelemetry-instrument gunicorn`, `celery worker` or `rq worker`) start the SDK in the
+A process that activated the SDK, through `init()` without `defer_start` or through `start()`,
+must not fork workers that are expected to send. Save the configuration with a deferred `init()`
+in the parent if needed (PY-RUNTIME-1), start the SDK inside each worker and shut it down before
+that worker exits. The after-fork hook drops the inherited shutdown job, so in a child forked
+after activation the exit hook and `struct.shutdown()` flush none of the inherited spans, logs or
+metrics; a child that re-armed Observations drains only those. Flushing there would run exporters
+whose locks and threads the fork left behind. Whatever the child still holds when it exits is
+lost: up to one batch delay (one second) of spans and logs, and the metrics since the last
+export. A worker that recycles after a few requests, or a job process that exits right after its
+job, can lose everything it recorded. Zero-code launches of a forking server
+(`opentelemetry-instrument gunicorn`, `celery worker` or `rq worker`) activate the SDK in the
 process that forks, so every worker inherits it.
 
-Each supported setup starts the SDK in the process that does the work:
+Each supported setup saves the configuration with a deferred `init()` in the parent, before it
+imports decorated code, and activates the SDK in the process that does the work:
 
-- gunicorn `--preload`: `post_fork` calls `init()`, or `start()` after a deferred `init()`;
-  `worker_exit` calls `shutdown()`.
-- Celery prefork: `worker_process_init` calls `init()`; `worker_process_shutdown` calls
+- gunicorn `--preload`: `post_fork` calls `start()` and instruments the preloaded web app
+  (for example `FlaskInstrumentor.instrument_app`), because framework instrumentors replace the
+  framework class and miss an app created before activation; `worker_exit` calls `shutdown()`.
+- Celery prefork: `worker_process_init` calls `start()`; `worker_process_shutdown` calls
   `shutdown()` before the pool process leaves through `os._exit`. Celery's
   `worker_hijack_root_logger` clears the root logger's handlers when the worker starts, which
-  removes the log bridge of an SDK started earlier.
-- RQ's forking worker: a `Worker` subclass whose `perform_job` calls `init()` before the job and
+  removes the log bridge of an SDK activated earlier.
+- RQ's forking worker: a `Worker` subclass whose `perform_job` calls `start()` before the job and
   `shutdown()` after it, because each job runs in a new process that leaves through `os._exit`.
-  Each job pays for one `init()`.
+  Each job pays for one activation.
+
+See the test `test_deferred_workers_capture_with_fresh_process_owned_services`.
+
+Verified by: [test_observation_init_native.py](../../sdks/python/tests/test_observation_init_native.py)
 
 Verified by: [after-fork hook](../../sdks/python/src/struct_sdk/core.py#_sdk_after_fork)
 
