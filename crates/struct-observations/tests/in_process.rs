@@ -442,19 +442,24 @@ fn column_names(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The stored rows of `observation_dead_letters`: reason, kind and envelope.
+/// The stored rows of `observation_dead_letters`, every row of every insert: reason, kind and
+/// envelope.
 fn dead_letter_rows(stand: &Stand) -> Vec<(String, u8, Vec<u8>)> {
     let header_len =
         struct_observations::typed::names_and_types(&[], &dead_letter_table::COLUMNS).len();
     stand
         .inserts_into(dead_letter_table::TABLE)
         .iter()
-        .map(|request| {
-            let mut row = Reader(&request.body[header_len..]);
-            row.take(8).unwrap();
-            let reason = row.text().unwrap().to_string();
-            let kind = row.u8().unwrap();
-            (reason, kind, row.bytes().unwrap().to_vec())
+        .flat_map(|request| {
+            let mut rows = Reader(&request.body[header_len..]);
+            let mut out = Vec::new();
+            while !rows.is_empty() {
+                rows.take(8).unwrap();
+                let reason = rows.text().unwrap().to_string();
+                let kind = rows.u8().unwrap();
+                out.push((reason, kind, rows.bytes().unwrap().to_vec()));
+            }
+            out
         })
         .collect()
 }
@@ -678,11 +683,10 @@ async fn dead_letters_wait_their_turn_and_the_batch_waits_for_them() {
         .send(batch(UNPUBLISHED, &statuses), 1_800_000_000_000)
         .await
         .unwrap();
-    until(|| stand.holding() == dead_letter_table::INSERTS_IN_FLIGHT).await;
+    until(|| stand.holding() > 0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        stand.most_held(),
-        dead_letter_table::INSERTS_IN_FLIGHT,
+    assert!(
+        stand.most_held() <= dead_letter_table::INSERTS_IN_FLIGHT,
         "no more dead-letter inserts in flight than the table allows"
     );
     assert!(
@@ -692,13 +696,19 @@ async fn dead_letters_wait_their_turn_and_the_batch_waits_for_them() {
         "not acknowledged while its dead letters are unwritten"
     );
 
-    // The held inserts are answered, the first five with an error, and written again.
-    stand.fail_next(dead_letter_table::TABLE, 5);
+    // The held inserts are answered, the first two with an error, and written again. Letters
+    // waiting together share an insert, so one insert may fail both times and wait out two
+    // backoffs before it is written.
+    stand.fail_next(dead_letter_table::TABLE, 2);
     stand.release();
     assert_eq!(within(acknowledgement).await, Ok(()));
     assert_eq!(stand.failures_left(dead_letter_table::TABLE), 0);
     let letters = dead_letter_rows(&stand);
     assert_eq!(letters.len(), 300, "every dead letter stored, each once");
+    assert!(
+        stand.inserts_into(dead_letter_table::TABLE).len() < 300,
+        "letters waiting together share an insert"
+    );
     for (reason, kind, envelope) in &letters {
         assert_eq!((reason.as_str(), *kind), ("unknown_definition", 0));
         let Kept::Record(record) = deadletter::decode(envelope).unwrap().kept else {
