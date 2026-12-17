@@ -57,7 +57,7 @@ function open(path: string, permission: 'member' | 'admin' = 'member') {
   const view = render(
     <SessionContext
       value={{
-        key: 'test-only',
+        csrf: 'test-only',
         me: { ...ME, permission },
         signOut: vi.fn(),
         signal: controller.signal,
@@ -206,8 +206,8 @@ it('keeps the earlier History entries and retries the failed cursor, without loo
 });
 
 it.each([
-  [401, 'This key was not accepted.'],
-  [403, 'This key does not have access.'],
+  [401, 'Your session has ended. Sign in again.'],
+  [403, 'Your role does not allow this.'],
   [501, 'Unavailable on this server.'],
   [503, 'Struct is busy. Try again later.'],
 ] as const)('distinguishes a %i refusal from an empty catalog', async (status, message) => {
@@ -246,7 +246,7 @@ it('keeps verified delivery facts when separate telemetry reads are forbidden', 
   open(detail);
   expect(await screen.findByText('Could not load the latest events')).toBeVisible();
   expect(await screen.findByText('Could not load events and spans')).toBeVisible();
-  expect(screen.getAllByText('This key does not have access.')).toHaveLength(2);
+  expect(screen.getAllByText('Your role does not allow this.')).toHaveLength(2);
   expect(screen.getByText('Events · 24 h').nextSibling).toHaveTextContent('7');
   expect(screen.queryByText('No events in the last day')).toBeNull();
 });

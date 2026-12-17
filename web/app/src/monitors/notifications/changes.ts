@@ -30,12 +30,12 @@ type DeleteAnswer = {
 };
 
 export function useGroupChanges() {
-  const { key, signal, me } = useSession();
+  const { csrf, signal, me } = useSession();
 
   async function write<T>(path: string, method: string, body?: unknown) {
     signal.throwIfAborted();
     if (me.permission !== 'admin') throw new ApiError(403, undefined, 'Administrator required.');
-    const answer = await apiRequest<T>(key, path, { method, body, signal });
+    const answer = await apiRequest<T>(csrf, path, { method, body, signal });
     signal.throwIfAborted();
     return answer;
   }

@@ -57,6 +57,12 @@ def node_files():
             b" * Modified by Struct to bundle the OTLP metric serializer and exporter base.\n */\n"
             + runtime
         )
+        files[base + "private-trace.cjs"] = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to isolate the private trace provider from module load hooks.\n */\n"
+            + runtime
+        )
         if folder == "commonjs":
             files[base + "otlp-serializers.js"] += runtime
     return files
@@ -379,6 +385,8 @@ class ArchiveTests(unittest.TestCase):
             ("dist/esm/package.json", b'{"type":"commonjs"}'),
             ("dist/commonjs/version.js", b"exports.SDK_VERSION = '9.9.9';"),
             ("dist/esm/otlp-serializers.js", b"missing banner"),
+            ("dist/esm/private-trace.cjs", b"missing banner"),
+            ("dist/commonjs/private-trace.d.cts", None),
             ("LICENSE", b"other"),
             ("THIRD_PARTY_NOTICES.txt", None),
             (

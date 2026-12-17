@@ -43,7 +43,7 @@ function trafficQueries({ service, environment }: Options) {
     count(
       'http',
       'traces',
-      " AND scope.name IN ('@opentelemetry/instrumentation-http', 'opentelemetry.instrumentation.asgi', 'opentelemetry.instrumentation.fastapi', 'opentelemetry.instrumentation.flask')"
+      " AND scope.name IN ('@opentelemetry/instrumentation-http', '@opentelemetry/instrumentation-undici', 'opentelemetry.instrumentation.asgi', 'opentelemetry.instrumentation.fastapi', 'opentelemetry.instrumentation.flask')"
     ),
   ];
 }
@@ -250,7 +250,9 @@ export async function doctorCommand(options: Options): Promise<void> {
     if (observations.artifactReady === false)
       guidance.push('The latest configuration is not ready for download yet.');
     guidance.push(
-      'Exercise the target without restarting. Use struct observations verify and check the new value on fresh traffic.'
+      observations.verification === 'partial'
+        ? 'Verification is partial. Exercise the target and run struct observations verify <scope-id> --observation <id> for the Observation you want to check.'
+        : 'Exercise the target without restarting. Use struct observations verify and check the new value on fresh traffic.'
     );
   }
   result(

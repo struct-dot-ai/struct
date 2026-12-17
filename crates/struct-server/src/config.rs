@@ -160,22 +160,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: CLICKHOUSE_FLUSH_MAX_MS,
         default: "`1000`",
-        meaning: "How long ClickHouse may hold Observation event and span inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read",
+        meaning: "How long ClickHouse may hold buffered Observation inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read",
     },
     Setting {
         name: CLICKHOUSE_FLUSH_MAX_BYTES,
         default: "`67108864` (64 MiB)",
-        meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
+        meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest individual buffered insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
     },
     Setting {
         name: CLICKHOUSE_INSERTS_IN_FLIGHT,
         default: "`2048`",
-        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each waits for its flush, so this bounds the queries and memory ClickHouse holds for them; keep it under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
+        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each stays open until ClickHouse writes it. Keep this under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
     },
     Setting {
         name: CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
         default: "`1073741824` (1 GiB)",
-        meaning: "Without Kafka: how many bytes of Observation insert bodies the server holds at once, from 16 MiB, the largest insert, to 64 GiB. The in-process queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not the server's total memory: the queue's batches, request bodies and working memory come on top, so a server set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka the server holds 64 MiB",
+        meaning: "Without Kafka, the budget for Observation insert bodies and reserved Native conversion and sorting workspace, from 16 MiB to 64 GiB. Queued batches, request bodies and other process allocations use additional memory. With Kafka the server holds 64 MiB",
     },
     Setting {
         name: COLLECTOR_URL,
@@ -395,7 +395,7 @@ pub struct ClickHouse {
     pub flush: struct_observations::clickhouse::Flush,
     /// Without Kafka: the Observation inserts in flight at once.
     pub inserts_in_flight: usize,
-    /// Without Kafka: the bytes of Observation insert bodies in flight at once.
+    /// Without Kafka, the byte budget for Observation inserts and Native conversion workspace.
     pub insert_bytes_in_flight: usize,
     /// The PEM file of certificate authorities ClickHouse's certificate is also checked against,
     /// when one is named.

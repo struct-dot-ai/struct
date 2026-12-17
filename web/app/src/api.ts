@@ -1,4 +1,4 @@
-/** What `GET /api/me` answers: whose key it is and what it may do. */
+/** What `GET /api/me` answers: who is signed in and what they may do. */
 export type MeResponse = {
   user: { id: string; name?: string | null; email?: string | null };
   role: string | null;
@@ -29,8 +29,8 @@ export function describeApiError(error: unknown): string | undefined {
   if (!(error instanceof ApiError)) return;
   const { status, code } = error;
   if (code === NOT_STRUCT) return 'The server returned an unexpected answer.';
-  if (status === 401) return 'This key was not accepted.';
-  if (status === 403) return 'This key does not have access.';
+  if (status === 401) return 'Your session has ended. Sign in again.';
+  if (status === 403) return 'Your role does not allow this.';
   if (code === 'not_available' || status === 501) return 'Unavailable on this server.';
   if (status === 400 || status === 422) return 'The server refused the request.';
   if (status === 503 || status === 429) return 'Struct is busy. Try again later.';
@@ -62,6 +62,10 @@ function detailOf(data: unknown): { code?: string; message?: string } {
   if (typeof detail === 'string') {
     return { message: detail };
   }
+  if (Array.isArray(detail)) {
+    const first: unknown = detail[0];
+    return isRecord(first) && typeof first.msg === 'string' ? { message: first.msg } : {};
+  }
   if (!isRecord(detail)) {
     return {};
   }
@@ -71,27 +75,32 @@ function detailOf(data: unknown): { code?: string; message?: string } {
   };
 }
 
+type RequestOptions = { method?: string; body?: unknown; signal?: AbortSignal };
+
 /**
- * One request to the server's API at `/api` on the app's own origin, the key as a bearer token.
- * It never follows a redirect, so the key goes nowhere else. Resolves to the answer's JSON object,
- * or to undefined for a `204 No Content`; rejects with an `ApiError` for any other status and for
- * a success that is not a JSON object (a page, when `/api` does not reach a Struct server).
+ * One request to the server's API at `/api` on the app's own origin. The browser sends the session
+ * cookie (`credentials: 'same-origin'`); a change other than GET or HEAD carries the session's CSRF
+ * token in `x-struct-csrf`. Only first-time setup sends a key, as `Authorization`. It never follows
+ * a redirect, so the session goes nowhere else. Resolves to the answer's JSON object, or to undefined
+ * for a `204 No Content`; rejects with an `ApiError` for any other status and for a success that is
+ * not a JSON object (a page, when `/api` does not reach a Struct server).
  */
-export async function apiRequest<T>(
-  key: string,
+export async function sendRequest<T>(
   path: string,
-  { method = 'GET', body, signal }: { method?: string; body?: unknown; signal?: AbortSignal } = {}
+  { method = 'GET', body, signal, csrf, key }: RequestOptions & { csrf?: string; key?: string } = {}
 ): Promise<T> {
+  const changes = method !== 'GET' && method !== 'HEAD';
   const response = await fetch(`/api${path}`, {
     method,
     headers: {
       Accept: 'application/json',
-      Authorization: `Bearer ${key}`,
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      ...(changes && csrf ? { 'x-struct-csrf': csrf } : {}),
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
-    credentials: 'omit',
+    credentials: 'same-origin',
     cache: 'no-store',
     redirect: 'error',
   });
@@ -126,11 +135,16 @@ export async function apiRequest<T>(
   return data as T;
 }
 
+/** A request as the signed-in person: their session cookie, and `csrf` on a change. */
+export function apiRequest<T>(csrf: string, path: string, options: RequestOptions = {}) {
+  return sendRequest<T>(path, { ...options, csrf });
+}
+
 const PERMISSIONS: ReadonlySet<unknown> = new Set(['member', 'configure', 'admin']);
 
-/** Whose key it is, checked with `GET /api/me`; an answer without a user and a permission fails. */
-export async function readMe(key: string, signal?: AbortSignal): Promise<MeResponse> {
-  const me = await apiRequest<Record<string, unknown>>(key, '/me', { signal });
+/** Who is signed in, checked with `GET /api/me`; an answer without a user and a permission fails. */
+export async function readMe(csrf: string, signal?: AbortSignal): Promise<MeResponse> {
+  const me = await apiRequest<Record<string, unknown>>(csrf, '/me', { signal });
   if (!isRecord(me.user) || typeof me.user.id !== 'string' || !PERMISSIONS.has(me.permission)) {
     throw new ApiError(
       200,
