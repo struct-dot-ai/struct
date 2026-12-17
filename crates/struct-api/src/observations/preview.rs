@@ -775,8 +775,8 @@ impl CopyBuilder {
             }
             self.runtimes.push((derived.clone(), order));
             // The call counter, an Observation of its own beside the counting copy, so a Go preview
-            // can carry it too. Left out, the copy counts as before and its processes' coverage
-            // stays unknown. A version's `on` rules can read arguments that decide which version
+            // can carry it too. Left out, the copy counts as before: its processes' calls stay
+            // zero, so positive matches still show counted and zero matches unknown. A version's `on` rules can read arguments that decide which version
             // an SDK selects; without them the call counter could select another version's hook
             // than the copy, so an Observation with rules gets none, and neither does one whose
             // conditions read an argument or local its captures don't.
