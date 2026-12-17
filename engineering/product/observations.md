@@ -103,8 +103,9 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 ## OBS-9 — Say whether each process counted a preview
 
 A preview's status lists each process with a `coverage` state, read from the coverage receipts SDKs
-send for the preview (`struct.observations.preview.receipt` records in `logs`). Each receipt stream's
-latest receipt is classified first:
+send for the preview (`struct.observations.preview.receipt` records in `logs`). Coverage becomes
+available when both the SDK and the consumer support receipts. Until then, processes with counter
+points show `unknown`. Each receipt stream's latest receipt is classified first:
 
 - A zero-match `unavailable` receipt makes the stream unavailable; `reason` and `code` say why.
 - A nonfinal stream becomes not reported when its cut is more than 150 seconds old or the preview
