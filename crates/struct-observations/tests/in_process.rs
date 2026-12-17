@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValue;
 use prost::Message;
 use struct_observation_codec::format2::{
-    health, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope,
-    Trailer,
+    health, parse, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals,
+    Scope, Trailer,
 };
 use struct_observation_codec::{Binding, Definition, EncodingDefinition, FieldValue, Value};
 use struct_observations::channel::{channel, ChannelSource, NotAcknowledged, SendError};
@@ -1610,6 +1611,138 @@ fn checked_with<'a>(batch: &'a [u8], known: &[&str]) -> Processed<'a> {
     )
 }
 
+/// A receipt's fields: covered from 1797076804000 to 1797076980000, configuration revision 41.
+fn receipt(
+    preview_id: &'static str,
+    state: &'static str,
+    reason: &'static str,
+    code: &'static str,
+    [matches, hook_calls, unavailable, sequence]: [i64; 4],
+    last: bool,
+) -> Vec<FieldValue<'static>> {
+    let text = |text| FieldValue::Value(Value::Str(text));
+    let int = |value| FieldValue::Value(Value::Int(value));
+    vec![
+        text(preview_id),
+        int(41),
+        text(state),
+        text(reason),
+        text(code),
+        int(1_797_076_804_000),
+        int(1_797_076_980_000),
+        int(matches),
+        int(hook_calls),
+        int(unavailable),
+        int(sequence),
+        FieldValue::Value(Value::Bool(last)),
+    ]
+}
+
+/// One batch of every kind of record a process sends beside preview receipts, in order: a receipt
+/// whose `final` byte is 2 (framed, but not a boolean), a counting, an unavailable and a removed
+/// final receipt, a health condition and three events under `ONE_INT`.
+fn receipts_health_and_events() -> Vec<u8> {
+    let one = EncodingDefinition::from_json(ONE_INT.as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let receipts = encoder
+        .add_event_definition(preview::receipt(), &health::BINDING)
+        .unwrap();
+    let condition = encoder
+        .add_event_definition(health::condition(), &health::BINDING)
+        .unwrap();
+    let events = encoder
+        .add_event_definition(&one, &binding("obs_one"))
+        .unwrap();
+    let text = |text| FieldValue::Value(Value::Str(text));
+    let int = |value| FieldValue::Value(Value::Int(value));
+    let records = [
+        (
+            receipts,
+            receipt("preview-dft_7-1", "counting", "", "", [0, 1, 0, 1], false),
+        ),
+        (
+            receipts,
+            receipt("preview-dft_9-1", "counting", "", "", [0, 25, 0, 3], false),
+        ),
+        (
+            receipts,
+            receipt(
+                "preview-dft_12-1",
+                "unavailable",
+                "incompatible",
+                "parameter_not_found",
+                [0, 0, 1, 3],
+                false,
+            ),
+        ),
+        (
+            receipts,
+            receipt(
+                "preview-dft_8-1",
+                "removed",
+                "ended",
+                "",
+                [100, 140, 0, 9],
+                true,
+            ),
+        ),
+        (
+            condition,
+            vec![
+                text("obs_checkout"),
+                text("bind:obs_checkout"),
+                text("incompatible"),
+                text("parameter_not_found"),
+                int(12),
+                int(0),
+            ],
+        ),
+        (events, vec![int(200)]),
+        (events, vec![int(201)]),
+        (events, vec![int(202)]),
+    ];
+    for (slot, fields) in &records {
+        encoder
+            .add_event(&Event {
+                slot: *slot,
+                time_unix_nano: BASE,
+                trace: None,
+                enclosing_span_id: None,
+                fields,
+            })
+            .unwrap();
+    }
+    let mut bytes = encoder.finish(&Trailer::default()).unwrap();
+    let last = {
+        let batch = parse(&bytes).unwrap();
+        let body = batch.records[0].body;
+        body.as_ptr() as usize - bytes.as_ptr() as usize + body.len() - 1
+    };
+    assert_eq!(
+        bytes[last], 0,
+        "the first receipt's last byte is its final flag"
+    );
+    bytes[last] = 2;
+    bytes
+}
+
+/// [`receipts_health_and_events`] as the consumer checks it, with the built-ins and `ONE_INT`.
+fn receipts_checked(batch: &[u8]) -> Processed<'_> {
+    let one = Definition::from_json(ONE_INT.as_bytes()).unwrap();
+    let mut definitions: HashMap<_, _> = process::encoding_ids(batch)
+        .into_iter()
+        .filter_map(|id| Some((id, built_in(&id)?)))
+        .collect();
+    definitions.insert(one.encoding_id(), Arc::new(one));
+    process::process(
+        batch,
+        Origin::default(),
+        Prefix::none(),
+        &definitions,
+        struct_observation_codec::MAX_OTLP_BYTES,
+    )
+}
+
 /// A preview coverage receipt is a built-in event, as health is: it needs no lookup and is
 /// rebuilt as an OTLP log with the batch's stream ID, never written as a typed row.
 #[test]
@@ -1618,22 +1751,7 @@ fn a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup() {
     let slot = encoder
         .add_event_definition(preview::receipt(), &health::BINDING)
         .unwrap();
-    let text = |text| FieldValue::Value(Value::Str(text));
-    let int = |value| FieldValue::Value(Value::Int(value));
-    let fields = [
-        text("preview-dft_9-1"),
-        int(41),
-        text("counting"),
-        text(""),
-        text(""),
-        int(1_797_076_804_000),
-        int(1_797_076_980_000),
-        int(0),
-        int(25),
-        int(0),
-        int(3),
-        FieldValue::Value(Value::Bool(false)),
-    ];
+    let fields = receipt("preview-dft_9-1", "counting", "", "", [0, 25, 0, 3], false);
     encoder
         .add_event(&Event {
             slot,
@@ -1673,6 +1791,85 @@ fn a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup() {
     assert_eq!(names[11], "struct.observations.final");
     assert_eq!(names[12], health::STREAM_ID);
     assert_eq!(names[13], "log.record.uid");
+}
+
+/// Receipts in a batch with health and typed events, through the real loop: the malformed receipt
+/// alone is dead-lettered, the others go to the collector with the health record (the first post
+/// refused and sent again, the same bytes, before the batch is acknowledged), and only the three
+/// events become typed rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipts_reach_the_collector_beside_typed_events_and_a_bad_one_is_dead_lettered_alone() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume(&endpoint, source, std::future::pending());
+    stand.fail_next("/v1/logs", 1);
+    let bytes = receipts_health_and_events();
+    let acknowledgement = sender.send(bytes.clone(), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(acknowledgement).await, Ok(()));
+    assert_eq!(
+        stand.failures_left("/v1/logs"),
+        0,
+        "the refused logs were posted again before the batch was acknowledged"
+    );
+
+    let expected = receipts_checked(&bytes);
+    assert_eq!(expected.accepted(), 7);
+    let posts: Vec<Request> = stand
+        .received()
+        .into_iter()
+        .filter(|request| request.target == "/v1/logs")
+        .collect();
+    assert_eq!(posts.len(), 1, "stored once, after the refused post");
+    assert_eq!(
+        posts[0].body,
+        expected.request(0).unwrap(),
+        "the batch's own request: record IDs come from its seed and positions"
+    );
+    let request = ExportLogsServiceRequest::decode(posts[0].body.as_slice()).unwrap();
+    let logs = &request.resource_logs[0].scope_logs[0].log_records;
+    let seen: Vec<(&str, &str, String)> = logs
+        .iter()
+        .map(|log| {
+            let state = log
+                .attributes
+                .iter()
+                .find(|item| item.key == "struct.observations.state")
+                .and_then(|item| item.value.as_ref()?.value.as_ref())
+                .map_or(String::new(), |value| format!("{value:?}"));
+            (log.event_name.as_str(), log.severity_text.as_str(), state)
+        })
+        .collect();
+    let state = |text: &str| format!("{:?}", AnyValue::StringValue(text.into()));
+    assert_eq!(
+        seen,
+        [
+            (preview::RECEIPT_EVENT_NAME, "INFO", state("counting")),
+            (preview::RECEIPT_EVENT_NAME, "INFO", state("unavailable")),
+            (preview::RECEIPT_EVENT_NAME, "INFO", state("removed")),
+            (health::CONDITION_EVENT_NAME, "WARN", String::new()),
+        ]
+    );
+    for log in &logs[..3] {
+        assert_eq!(log.attributes.len(), 14);
+        assert_eq!(log.attributes[12].key, health::STREAM_ID);
+    }
+
+    let events = stand.inserts_into("observation_events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, expected.event_insert(0));
+    assert_eq!(expected.event_rows().unwrap().positions, [5, 6, 7]);
+
+    let letters = dead_letter_rows(&stand);
+    assert_eq!(letters.len(), 1, "only the malformed receipt");
+    let (reason, _, envelope) = &letters[0];
+    assert_eq!(reason, process::reason::VALUE_TYPE_MISMATCH);
+    let Kept::Record(record) = deadletter::decode(envelope).unwrap().kept else {
+        panic!("a record's dead letter keeps the record");
+    };
+    assert_eq!(record.position, 0);
+
+    drop(sender);
+    within(consumer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

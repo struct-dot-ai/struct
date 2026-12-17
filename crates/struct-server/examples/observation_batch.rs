@@ -6,14 +6,16 @@
 //! ```text
 //! cargo run -p struct-server --example observation_batch -- \
 //!     <package.gz> <service> <observation id> <publication revision> <count> [--unknown] [--health]
-//!     [--receipt]
+//!     [--receipt] [--malformed-receipt]
 //! ```
 //!
 //! `--unknown` adds `count` events under an encoding the installation lacks: the package's first,
 //! under another definition ID. The consumer dead-letters each as `unknown_definition`. `--health`
-//! adds one record under the built-in health condition definition, and `--receipt` one counting
-//! receipt under the built-in preview coverage receipt definition. The consumer writes each as an
-//! OTLP log record.
+//! adds one record under the built-in health condition definition, and `--receipt` three records
+//! under the built-in preview coverage receipt definition: counting, unavailable and a removed final
+//! one. The consumer writes each as an OTLP log record. `--malformed-receipt` puts a receipt whose
+//! `final` byte is no boolean before every other record; the consumer dead-letters it alone as
+//! `value_type_mismatch`.
 //!
 //! The end-to-end proof, `tests/end_to_end.sh`, sends what it writes, and the image's acceptance
 //! the batches with both.
@@ -25,8 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::read::GzDecoder;
 use serde_json::Value as Json;
 use struct_observation_codec::format2::{
-    health, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope,
-    Trailer,
+    health, parse, preview, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals,
+    Scope, Trailer,
 };
 use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value, ValueType};
 
@@ -36,10 +38,12 @@ struct Extras {
     unknown: bool,
     health: bool,
     receipt: bool,
+    malformed_receipt: bool,
 }
 
 const USAGE: &str = "usage: observation_batch <package.gz> <service> <observation id> \
-                     <publication revision> <count> [--unknown] [--health] [--receipt]";
+                     <publication revision> <count> [--unknown] [--health] [--receipt] \
+                     [--malformed-receipt]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,6 +57,7 @@ fn main() -> ExitCode {
             "--unknown" => extras.unknown = true,
             "--health" => extras.health = true,
             "--receipt" => extras.receipt = true,
+            "--malformed-receipt" => extras.malformed_receipt = true,
             _ => {
                 eprintln!("observation_batch: {option:?} is not an option\n{USAGE}");
                 return ExitCode::from(2);
@@ -153,6 +158,17 @@ fn build(
         code_line_number: None,
     };
     let mut encoder = BatchEncoder::new(&header).map_err(|error| format!("{error:?}"))?;
+    let receipts = if extras.receipt || extras.malformed_receipt {
+        encoder
+            .add_event_definition(preview::receipt(), &health::BINDING)
+            .map_err(|error| format!("{error:?}"))?
+    } else {
+        0
+    };
+    if extras.malformed_receipt {
+        let fields = receipt("preview-proof-0", "counting", "", "", 0, false, now)?;
+        add_receipt(&mut encoder, receipts, &fields, now)?;
+    }
     for definition in &definitions {
         add_events(&mut encoder, definition, &binding, count, now)?;
     }
@@ -182,41 +198,84 @@ fn build(
             .map_err(|error| format!("{error:?}"))?;
     }
     if extras.receipt {
-        let slot = encoder
-            .add_event_definition(preview::receipt(), &health::BINDING)
-            .map_err(|error| format!("{error:?}"))?;
-        let now_ms = i64::try_from(now / 1_000_000).map_err(|error| error.to_string())?;
-        let fields = [
-            FieldValue::Value(Value::Str("preview-proof-1")),
-            FieldValue::Value(Value::Int(1)),
-            FieldValue::Value(Value::Str("counting")),
-            FieldValue::Value(Value::Str("")),
-            FieldValue::Value(Value::Str("")),
-            FieldValue::Value(Value::Int(now_ms - 60_000)),
-            FieldValue::Value(Value::Int(now_ms)),
-            FieldValue::Value(Value::Int(0)),
-            FieldValue::Value(Value::Int(25)),
-            FieldValue::Value(Value::Int(0)),
-            FieldValue::Value(Value::Int(1)),
-            FieldValue::Value(Value::Bool(false)),
-        ];
-        encoder
-            .add_event(&Event {
-                slot,
-                time_unix_nano: now,
-                trace: None,
-                enclosing_span_id: None,
-                fields: &fields,
-            })
-            .map_err(|error| format!("{error:?}"))?;
+        for (preview_id, state, reason, code, matches, last) in [
+            ("preview-proof-1", "counting", "", "", 0, false),
+            (
+                "preview-proof-2",
+                "unavailable",
+                "incompatible",
+                "parameter_not_found",
+                0,
+                false,
+            ),
+            ("preview-proof-3", "removed", "ended", "", 100, true),
+        ] {
+            let fields = receipt(preview_id, state, reason, code, matches, last, now)?;
+            add_receipt(&mut encoder, receipts, &fields, now)?;
+        }
     }
-    encoder
+    let mut bytes = encoder
         .finish(&Trailer {
             liveness: Liveness {
                 tick_age_ns: Some(500_000_000),
                 swap_age_ns: None,
             },
             refusals: Refusals::default(),
+        })
+        .map_err(|error| format!("{error:?}"))?;
+    if extras.malformed_receipt {
+        // The first record is the malformed receipt: its last byte, the `final` flag, becomes 2,
+        // which is no boolean. The batch still frames, so only that record is refused.
+        let last = {
+            let batch = parse(&bytes).map_err(|error| format!("{error:?}"))?;
+            let body = batch.records.first().ok_or("no records")?.body;
+            body.as_ptr() as usize - bytes.as_ptr() as usize + body.len() - 1
+        };
+        bytes[last] = 2;
+    }
+    Ok(bytes)
+}
+
+/// A receipt's 12 fields, covering the minute before `now`.
+fn receipt(
+    preview_id: &'static str,
+    state: &'static str,
+    reason: &'static str,
+    code: &'static str,
+    matches: i64,
+    last: bool,
+    now: u64,
+) -> Result<[FieldValue<'static>; 12], String> {
+    let now_ms = i64::try_from(now / 1_000_000).map_err(|error| error.to_string())?;
+    Ok([
+        FieldValue::Value(Value::Str(preview_id)),
+        FieldValue::Value(Value::Int(1)),
+        FieldValue::Value(Value::Str(state)),
+        FieldValue::Value(Value::Str(reason)),
+        FieldValue::Value(Value::Str(code)),
+        FieldValue::Value(Value::Int(now_ms - 60_000)),
+        FieldValue::Value(Value::Int(now_ms)),
+        FieldValue::Value(Value::Int(matches)),
+        FieldValue::Value(Value::Int(if state == "unavailable" { 0 } else { 25 })),
+        FieldValue::Value(Value::Int(i64::from(state == "unavailable"))),
+        FieldValue::Value(Value::Int(1)),
+        FieldValue::Value(Value::Bool(last)),
+    ])
+}
+
+fn add_receipt(
+    encoder: &mut BatchEncoder,
+    slot: u64,
+    fields: &[FieldValue<'_>],
+    now: u64,
+) -> Result<(), String> {
+    encoder
+        .add_event(&Event {
+            slot,
+            time_unix_nano: now,
+            trace: None,
+            enclosing_span_id: None,
+            fields,
         })
         .map_err(|error| format!("{error:?}"))
 }

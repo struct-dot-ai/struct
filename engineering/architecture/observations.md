@@ -114,11 +114,13 @@ Verified by: [malformed.rs](../../crates/struct-observation-codec/tests/format2/
 The codec defines three built-in event definitions that every batch may use and the consumer knows
 without a lookup: the health condition (`struct.builtin.health.condition`), its representative ID
 (`struct.builtin.health.representative_id`) and the preview coverage receipt
-(`struct.builtin.preview.receipt`). A receipt reports what one preview covered in one process
-stream, or that the stream could not install it. It carries 12 fields in a fixed order: preview ID,
-configuration revision, state, reason, code, covered from and to (Unix milliseconds), matches, hook
-calls, unavailable Observations, receipt sequence and a final flag. The field order is part of the
-receipt's encoding ID, `7d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6`.
+(`struct.builtin.preview.receipt`). The receipt definition lets an SDK report what one preview
+covered in one process stream, or that the stream could not install it. No SDK sends receipts
+yet: this section covers the definition and the consumer's support for it. A receipt carries 12
+fields in a fixed order: preview ID, configuration revision, state, reason, code, covered from and
+to (Unix milliseconds), matches, hook calls, unavailable Observations, receipt sequence and a final
+flag. The field order is part of the receipt's encoding ID,
+`7d1bd66fb23317da0ac64b2cb4a1807af456757659b6284acd5d59024acb9db6`.
 
 `health::all` lists the three definitions. The consumer's built-in list and the rebuild both read
 from it. A record under any of them stays OTLP and becomes one log row, never a typed row. The
@@ -132,11 +134,15 @@ The shared vectors `contracts/sil/wire/format2/health.json` and `preview-receipt
 built-in's canonical JSON and ID, a batch and the OTLP it rebuilds to. The codec writes both vectors,
 and with `STRUCT_WRITE_VECTORS=1` the same tests rewrite them. Other implementations check their
 bytes against them. `contracts/sil/health/preview-receipt.otlp.json` shows the same receipts as
-OTLP/JSON log records, as an SDK's OTel logs path sends them.
+OTLP/JSON log records, the form an SDK's OTel logs path would send.
 
 See `the_receipt_has_its_published_encoding_id`, `the_health_vector_is_what_the_codec_writes`,
 `the_preview_receipt_vector_is_what_the_codec_writes`, `built_in_definitions_are_never_asked_for`
-and `a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup`.
+`a_preview_receipt_is_rebuilt_as_an_otlp_log_with_no_lookup` and
+`receipts_reach_the_collector_beside_typed_events_and_a_bad_one_is_dead_lettered_alone`. In the
+last, a malformed receipt is dead-lettered alone, the other receipts and a health record reach the
+collector after one refused post, three events become typed rows, and the batch is acknowledged
+only after all of them are written.
 
 Verified by: [preview.rs](../../crates/struct-observation-codec/src/format2/preview.rs)
 Verified by: [vectors.rs](../../crates/struct-observation-codec/tests/format2/vectors.rs)

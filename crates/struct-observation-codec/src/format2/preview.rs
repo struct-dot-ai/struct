@@ -1,6 +1,7 @@
-//! The built-in preview coverage receipt. While a preview runs, the SDK sends one receipt per
-//! preview and process stream as an ordinary event record under [`receipt`], and the consumer
-//! knows it without a lookup, as it knows the health definitions.
+//! The built-in preview coverage receipt. This definition lets an SDK report coverage per preview
+//! and process stream as an ordinary event record under [`receipt`]; SDK receipt sending is not
+//! implemented here. The consumer knows the definition without a lookup, as it knows the health
+//! definitions.
 //!
 //! An entry for it carries [`super::health::BINDING`], which the rebuild ignores. Rebuilt, a
 //! receipt gets [`super::health::STREAM_ID`] in place of the binding attributes and is always
