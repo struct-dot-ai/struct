@@ -739,12 +739,15 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 
 /// The query counting the inserts into this database's events table that ClickHouse still holds,
 /// queued or running.
+/// An asynchronous flush has its own query kind and ClickHouse may format
+/// its identifiers without the backticks used by the original request.
 fn busy_query(database: &str) -> String {
     let table = typed::EVENTS;
     format!(
         "SELECT (SELECT count() FROM system.asynchronous_inserts WHERE database = '{database}' \
-         AND table = '{table}') + (SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
-         AND position(query, 'INSERT INTO `{database}`.`{table}`') > 0)"
+         AND table = '{table}') + (SELECT count() FROM system.processes \
+         WHERE query_kind IN ('Insert', 'AsyncInsertFlush') \
+         AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0)"
     )
 }
 
@@ -953,7 +956,9 @@ mod tests {
     fn only_this_databases_inserts_hold_the_start() {
         let query = busy_query("installation_a");
         assert!(query.contains("database = 'installation_a'"));
-        assert!(query.contains("INSERT INTO `installation_a`.`observation_events`"));
+        assert!(query.contains("'Insert', 'AsyncInsertFlush'"));
+        assert!(query.contains("replaceAll(query, '`', '')"));
+        assert!(query.contains("INSERT INTO installation_a.observation_events"));
     }
 
     #[test]
