@@ -52,8 +52,9 @@ class Delivery(unittest.TestCase):
             return {"state": receipt or ("APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"),
                     "commit_id": HEAD, "id": 20}
 
-        with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
-                patch("run.current_pr", return_value=PR):
+        current = dict(PR, changed_files=len(packet["files"]))
+        with patch("run.review_context", return_value=(Revision.from_pr(current), packet)), \
+                patch("run.current_pr", return_value=current):
             self.assertEqual(run.deliver(API(), command(), BOT, bundle, send,
                                          approvals=enabled), 20)
         self.assertEqual(len(submitted), 1)
@@ -77,7 +78,10 @@ class Delivery(unittest.TestCase):
         self.assertFalse(run.verified_tests(result, packet))
 
     def test_test_claim_and_administrative_holds(self):
-        self.assertTrue(self.submit(result=sample_result(), checks=[]))
+        result = sample_result()
+        self.assertFalse(self.submit(result=result, checks=[]))
+        result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
+        self.assertTrue(self.submit(result=result, checks=[]))
         for name in ("licenses / licenses", "scope", "cli", "rust", "docs", "native / generic",
                      "sdk / node", "sdk / node-tests (vitest.config.ts)", "parity / Node 22 Observations",
                      "native / verify (arm64-darwin, Ruby 3.3)"):

@@ -517,7 +517,8 @@ def confirmation_line(body, quote, item, choices):
         return False
     if prefix.rfind("<!--") > prefix.rfind("-->"):
         return False
-    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off)\b",
+    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
+                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider)\b",
                                  prefix + suffix, re.I):
         return False
     match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
@@ -566,7 +567,7 @@ def decisions(result, old, state, comments, warnings, context):
             fresh = number > old.get("seen", {}).get(stream, 0)
             if (
                 (number, quote) not in used
-                and (retained or (fresh and (same or not last)))
+                and (retained or (fresh and (same or not last or confirmation_line(body, quote, item, result["decisions"]))))
                 and (retained or STREAMS[stream] != "review" or reply.get("commit_id") == state["head_sha"])
                 and associated(stream, reply, item)
                 and (
@@ -974,7 +975,8 @@ def evaluate(result, context):
             context,
             warnings,
             updates,
-            all(name.lower().endswith(PROSE) for name in names),
+            all(path.lower().endswith(PROSE) for file in context["files"]
+                for path in (file["filename"], file.get("previous_filename", file["filename"]))),
         )
         inline, notes = findings(result, previous, state, names, updates)
         if scope_hold:

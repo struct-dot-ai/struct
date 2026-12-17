@@ -63,6 +63,11 @@ def verified_tests(result, packet):
     # supplied, without requiring a CI link for local checks or prose.
     for item in result["requirements"]:
         detail = item["tests"]["detail"]
+        if item["tests"]["status"] == "pass" and (
+            not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I)
+            or re.search(r"\b(failed|did not|not yet|would|should|pending)\b", detail, re.I)
+        ):
+            return False
         for link in re.findall(r"https?://[^\s<>()]+", detail):
             if "/actions/" in link and link.rstrip(".,").split("#", 1)[0] not in jobs:
                 return False
@@ -81,7 +86,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
         if not verified_tests(result, packet):
-            reason = "Human review required. A cited job did not verify these tests on this head."
+            reason = "Human review required. Check the reported test outcome and any cited jobs on this head."
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:

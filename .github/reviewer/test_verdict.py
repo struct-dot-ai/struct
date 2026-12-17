@@ -177,7 +177,7 @@ class PolicyTests(unittest.TestCase):
             ".husky/pre-commit",
             "turbo.json",
             "pnpm-workspace.yaml",
-            "CODEOWNERS",
+            ".github/CODEOWNERS",
             "image/Dockerfile",
             "bin/entrypoint.sh",
             "src/.env.test",
@@ -195,6 +195,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_sensitive_unowned_paths_and_rename_sources(self):
         for path in (
+            "CODEOWNERS",
             "src/oauth.ts",
             "scripts/release.sh",
             "scripts/publish.py",
@@ -490,6 +491,11 @@ class PolicyTests(unittest.TestCase):
             evaluate(self.result, snapshot(files=[file("docs/export.md")]))["verdict"], "APPROVE"
         )
 
+    def test_rename_of_code_to_docs_cannot_exempt_tests(self):
+        self.row.update(change="non_behavioral", tests=cell("na", "No runnable documentation."))
+        move = dict(file("docs/guide.mdx"), status="renamed", previous_filename="src/old.py")
+        self.assertEqual(evaluate(self.result, snapshot(files=[move]))["verdict"], "REQUEST_CHANGES")
+
     def test_summary_only_and_inline_severities(self):
         for severity in ("INFO", "WARNING", "ERROR"):
             for path in ("", PATH):
@@ -620,7 +626,8 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(outcome["verdict"], "APPROVE", outcome["summary"])
             self.assertIn("Confirmed by contributor in description", outcome["summary"])
             packet["previous"] = outcome["state"]
-        for replacement in ("", "> " + quote, "```\n" + quote + "\n```", quote + "\nI withdraw."):
+        for replacement in ("", "> " + quote, "```\n" + quote + "\n```", quote + "\nI withdraw.",
+                            quote + "\nActually, I changed my mind."):
             changed = dict(packet, description=packet["description"].replace(body, replacement))
             self.assertEqual(evaluate(self.result, changed)["verdict"], "REQUEST_CHANGES")
         for extra in (dict(maintainer_description=False), dict(comments=[reply("I retract P1.")])):
@@ -772,6 +779,13 @@ class ConfirmationTests(unittest.TestCase):
         self.assertEqual(self.review(note, changed["state"])["verdict"], "REQUEST_CHANGES")
         renewed = self.review(reply("I confirm P1.", 124), changed["state"])
         self.assertIn("Confirmed by", renewed["summary"])
+
+    def test_revised_proposal_with_fresh_explicit_confirmation(self):
+        self.decision["after"] = "Configurable timeout, default 10 seconds"
+        note = reply("I confirm Configurable timeout, default 10 seconds.")
+        self.assertEqual(self.review(note)["verdict"], "APPROVE")
+        note["body"] += "\nActually, I changed my mind."
+        self.assertEqual(self.review(note, quote=note["body"].splitlines()[0])["verdict"], "REQUEST_CHANGES")
 
     def test_decision_ids_stay_local_stable_and_independent(self):
         architecture = dict(
