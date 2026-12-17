@@ -99,7 +99,13 @@ export const TestPlot: ChartPlot = ({ spec, plotOverlay }) => (
   </div>
 );
 
-export const permission = { allowed: true };
+/** What the test source answers when Explore asks whether the person may change monitors, and how often it asked. */
+export const permission = { allowed: true, asked: 0 };
+
+function TestMonitorPermission({ children }: { children: (canConfigure: boolean) => ReactNode }) {
+  permission.asked += 1;
+  return children(permission.allowed);
+}
 
 /** Where usage events go in tests: spy on `trackEvent` to read them. */
 export const logger = {
@@ -118,7 +124,7 @@ export function testSource(overrides: Partial<ExploreSource> = {}): ExploreSourc
     read: transport,
     api,
     Plot: TestPlot,
-    canConfigure: permission.allowed,
+    MonitorPermission: TestMonitorPermission,
     track,
     newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
     ...overrides,
