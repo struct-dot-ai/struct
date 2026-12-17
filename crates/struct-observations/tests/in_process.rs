@@ -1131,6 +1131,53 @@ async fn framed_empty_records_are_refused_one_by_one_and_give_their_room_back() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_waiting_only_on_its_dead_letters_leaves_room_for_the_next() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    let empty = emptied(&batch(
+        ONE_INT,
+        &[300; struct_observation_codec::MAX_RECORDS],
+    ));
+    // Room for the batch of empty records while it is processed, and nothing more.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        unpacked_room(&empty, 1),
+        typed,
+        std::future::pending(),
+    );
+    stand.hold(dead_letter_table::TABLE);
+    let refused = sender.send(empty, 1_800_000_000_000).await.unwrap();
+    until(|| stand.holding() > 0).await;
+    // Its dead letters wait on storage; once processed it keeps only what they are built from,
+    // so the valid batches behind it are inserted meanwhile.
+    let mut written = Vec::new();
+    for status in [301, 302, 303] {
+        written.push(
+            sender
+                .send(batch(ONE_INT, &[status]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.inserts_into("observation_events").len() == 3).await;
+    assert!(stand.holding() > 0, "the dead letters are still held");
+    // Acknowledged in queue order, once the dead letters before them are written.
+    stand.release();
+    assert_eq!(within(refused).await, Ok(()));
+    for written in written {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_room_for_less_than_one_batch_the_combining_writer_writes_one_batch_at_a_time() {
     let (stand, endpoint) = stand().await;
     let (sender, source) = channel(1 << 20);

@@ -245,6 +245,8 @@ pub struct Processed<'b> {
     pub(crate) deferred_metrics: bool,
     pub letters: Vec<Letter>,
     pub refused: Vec<Refusal>,
+    /// What [`Self::accepted`] counted, kept by [`Self::release_decoded`].
+    written: Option<usize>,
 }
 
 impl<'b> Processed<'b> {
@@ -283,6 +285,7 @@ impl<'b> Processed<'b> {
             deferred_metrics: false,
             letters: Vec::new(),
             refused: Vec::new(),
+            written: None,
         }
     }
 
@@ -306,6 +309,9 @@ impl<'b> Processed<'b> {
 
     /// The events, metric points and spans written, across every request and insert.
     pub fn accepted(&self) -> usize {
+        if let Some(written) = self.written {
+            return written;
+        }
         let health = self.plan.as_ref().map_or(0, |plan| {
             (0..plan.request_count())
                 .map(|request| plan.request_inputs(request).count())
@@ -561,6 +567,58 @@ impl<'b> Processed<'b> {
         ))
     }
 
+    /// Drop what was decoded for writing, once its typed inserts and OTLP requests are
+    /// acknowledged. What dead letters are built from stays: the frames, the letters and the
+    /// refusals, with the count of what was written.
+    pub fn release_decoded(&mut self) {
+        self.written = Some(self.accepted());
+        self.accepted = Vec::new();
+        self.plan = None;
+        self.points = Vec::new();
+        self.point_plan = None;
+        self.context = None;
+        self.typed_accepted = Vec::new();
+        self.event_plan = None;
+        self.spans = Vec::new();
+        self.span_plan = None;
+        self.metrics = None;
+    }
+
+    /// What this batch holds of the unpacked bound after [`Self::release_decoded`], while its dead
+    /// letters are written: its frames, letters and refusals, and the letter it builds and the one
+    /// it holds while the dead-letter queue is full, each at most the batch's header and tables
+    /// with its largest record, plus [`settings::UNPACKED_PER_BATCH`]. A letter handed to the
+    /// queue is the queue's, which holds a fixed number of them, as the collector's queue holds
+    /// requests.
+    pub fn letters_charge(&self) -> usize {
+        let letter = match &self.batch {
+            Some(batch) => {
+                let frames: usize = batch
+                    .records
+                    .iter()
+                    .map(|frame| 1 + varint_len(frame.body.len()) + frame.body.len())
+                    .sum();
+                let largest = batch
+                    .records
+                    .iter()
+                    .map(|frame| frame.body.len())
+                    .max()
+                    .unwrap_or(0);
+                (self.bytes.len() - frames + largest)
+                    .saturating_add(batch.entries.len().saturating_mul(LETTER_BYTES_PER_ENTRY))
+            }
+            None => self.bytes.len(),
+        }
+        .saturating_add(LETTER_BYTES);
+        // Built into a growing buffer, then copied into the insert body: twice over, two letters.
+        let queued = 4;
+        parse_heap_bytes(self.bytes.len())
+            .saturating_add(self.letters.capacity() * std::mem::size_of::<Letter>())
+            .saturating_add(self.refused.capacity() * std::mem::size_of::<Refusal>())
+            .saturating_add(letter.saturating_mul(queued))
+            .saturating_add(settings::UNPACKED_PER_BATCH)
+    }
+
     pub fn dead_letter(&self, letter: &Letter) -> DeadLetter<'_> {
         let kept = match (letter.position, &self.batch) {
             (Some(position), Some(batch)) => match batch.records.get(position) {
@@ -619,6 +677,16 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
         }
     }
     ids
+}
+
+/// What a dead letter keeps beyond its batch's header, tables and record: its envelope's own
+/// fields, the insert's header and the row's columns.
+const LETTER_BYTES: usize = 1024;
+/// What a dead letter adds for each definition it keeps: its slot number and length.
+const LETTER_BYTES_PER_ENTRY: usize = 16;
+
+fn varint_len(value: usize) -> usize {
+    (usize::BITS - value.max(1).leading_zeros()).div_ceil(7) as usize
 }
 
 /// What `bytes` reserves of the consumer's unpacked bound while it is framed to count its records

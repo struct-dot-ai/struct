@@ -16,6 +16,7 @@ use struct_observation_codec::{
     Binding, Definition, EncodingDefinition, FieldState, FieldValue, MetricDefinition,
     SpanDefinition, Value, MAX_RECORDS,
 };
+use struct_observations::dead_letter_table;
 use struct_observations::process::{self, Origin};
 use struct_observations::typed::Prefix;
 
@@ -313,8 +314,10 @@ fn estimated(payload: &[u8]) -> (usize, usize) {
 
 /// The most the heap held above its level before, while `payload` was processed and everything it
 /// writes was built and kept (event rows, span inserts, metric and log requests), as a writer
-/// waiting on ClickHouse and the collector keeps them.
-fn held(payload: &[u8], known: &[String], refusals: bool) -> usize {
+/// waiting on ClickHouse and the collector keeps them. Then, once those are dropped and what was
+/// decoded is released, the most it held while its dead letters were built two at a time (one
+/// handed on, one held while the queue is full), and the charge it keeps for them.
+fn held(payload: &[u8], known: &[String], refusals: bool) -> (usize, usize, usize) {
     let definitions: HashMap<_, _> = known
         .iter()
         .map(|text| {
@@ -349,8 +352,19 @@ fn held(payload: &[u8], known: &[String], refusals: bool) -> usize {
         .map(|index| processed.request(index))
         .collect();
     let peak = PEAK.load(Ordering::SeqCst) - before;
-    drop((rows, spans, points, logs, processed));
-    peak
+    drop((rows, spans, points, logs));
+    let mut processed = processed;
+    processed.release_decoded();
+    PEAK.store(LIVE.load(Ordering::SeqCst), Ordering::SeqCst);
+    let mut held_back = None;
+    for letter in &processed.letters {
+        let body = dead_letter_table::insert_body(&processed.dead_letter(letter));
+        held_back = Some(body);
+    }
+    let letters = PEAK.load(Ordering::SeqCst) - before;
+    let charge = processed.letters_charge();
+    drop((held_back, processed));
+    (peak, letters, charge)
 }
 
 #[test]
@@ -506,11 +520,16 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
     for (name, known, payload, refusals) in all {
         let (estimating, charge) = estimated(&payload);
         let framing = process::framing_charge(&payload);
-        let held = held(&payload, &known, refusals);
+        let (held, letters, letters_charge) = held(&payload, &known, refusals);
         println!(
             "{name}: {} packed bytes, estimating held {estimating} of {framing}, processing held \
-             {held}, charged {charge}",
+             {held}, charged {charge}; while its dead letters are built held {letters}, charged \
+             {letters_charge}",
             payload.len()
+        );
+        assert!(
+            letters <= letters_charge,
+            "{name}: while its dead letters are built held {letters} bytes, charged {letters_charge}"
         );
         assert!(
             estimating <= framing,

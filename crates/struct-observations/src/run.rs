@@ -455,9 +455,16 @@ async fn enqueue<D>(
     }
 }
 
-/// Write everything one batch produced, then return for it to be acknowledged. Each request and
-/// dead letter is built only when it is written, and the rate bound is applied to each letter at
-/// the moment it is written.
+/// What [`deliver`] writes of a batch: its OTLP requests, or its dead letters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Requests,
+    Letters,
+}
+
+/// Write one part of what a batch produced, and return once all of it is acknowledged. Each
+/// request and dead letter is built only when it is written, and the rate bound is applied to each
+/// letter at the moment it is written.
 async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
     otlp: &Otlp<'_, O>,
     dead_letters: &L,
@@ -465,12 +472,20 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
     processed: &Processed<'_>,
     counts: &Shared<'_, N>,
     started: Instant,
+    part: Part,
 ) {
-    let mut items: Vec<Item> = (0..processed.request_count()).map(Item::Request).collect();
-    items.extend((0..processed.point_request_count()).map(Item::PointRequest));
-    if processed.deferred_metrics || processed.metrics.is_some() {
-        items.push(Item::Metrics);
+    let mut items: Vec<Item> = Vec::new();
+    if part == Part::Requests {
+        items.extend((0..processed.request_count()).map(Item::Request));
+        items.extend((0..processed.point_request_count()).map(Item::PointRequest));
+        if processed.deferred_metrics || processed.metrics.is_some() {
+            items.push(Item::Metrics);
+        }
     }
+    let letters: &[Letter] = match part {
+        Part::Requests => &[],
+        Part::Letters => &processed.letters,
+    };
     let mut pending = Pending::since(started);
     let mut failed = Vec::new();
     for item in items {
@@ -479,7 +494,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
             Err(()) => failed.push(item),
         }
     }
-    for &letter in &processed.letters {
+    for &letter in letters {
         // A parked batch is never dropped; the bound is for refused records.
         let admitted = minute_now();
         if !letter.parked && !counts.with(|counts| counts.admit(admitted, context, letter.reason)) {
@@ -910,9 +925,9 @@ impl<B: Batch> Lane<B> {
 ///
 /// Each batch reserves [`process::unpacked_charge`] before it is decoded (the larger of 12 times its
 /// packed size, what framing it allocates, and 640 bytes a record or span contribution plus 32 a
-/// value, plus 4 KiB), keeps it
-/// through its writes and their retries,
-/// and gives it back once it is written, refused or dropped (a stop, say). A batch over
+/// value, plus 4 KiB), keeps it through its typed inserts and OTLP requests and their retries,
+/// then keeps only [`process::Processed::letters_charge`] while its dead letters are written, and
+/// gives that back once they are written or the batch is dropped (a stop, say). A batch over
 /// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
 /// a source that bounds what it holds (the in-process queue) fills, and turns new batches away.
 #[allow(clippy::too_many_arguments)]
@@ -1203,7 +1218,7 @@ async fn handle<B, D, O, L, N>(
     // given back when the batch is written, or when this future is dropped. Framing the batch to
     // count its records happens within the size's share, which is given back before the batch
     // waits for its whole charge: a batch never holds room while it waits for more.
-    let _unpacked = {
+    let mut unpacked = {
         let framing = bounds
             .unpacked
             .reserve(process::framing_charge(payload))
@@ -1231,7 +1246,7 @@ async fn handle<B, D, O, L, N>(
         Ok::<_, LookupFailed>((verdict, held))
     })
     .await;
-    let processed = match verdict {
+    let mut processed = match verdict {
         Verdict::Check(definitions) => process::process_for_delivery(
             payload,
             batch.origin(),
@@ -1245,7 +1260,31 @@ async fn handle<B, D, O, L, N>(
     // One stall clock for the whole batch's writing: the typed inserts and the deliveries.
     let started = Instant::now();
     write_typed(typed, &processed, started).await;
-    deliver(otlp, dead_letters, context, &processed, counts, started).await;
+    let parts = (otlp, dead_letters, context, counts, started);
+    deliver(
+        parts.0,
+        parts.1,
+        parts.2,
+        &processed,
+        parts.3,
+        parts.4,
+        Part::Requests,
+    )
+    .await;
+    // Written and handed on: the batch keeps only what its dead letters are built from, so a
+    // batch of refused records waiting on them does not hold back the batches behind it.
+    processed.release_decoded();
+    unpacked.keep(processed.letters_charge());
+    deliver(
+        parts.0,
+        parts.1,
+        parts.2,
+        &processed,
+        parts.3,
+        parts.4,
+        Part::Letters,
+    )
+    .await;
     counts.with(|counts| counts.add(context, &processed));
 }
 
