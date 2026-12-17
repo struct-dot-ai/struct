@@ -47,9 +47,10 @@ Verified by: [installed profile routing](../../cli/tests/profiles.test.mjs)
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer telemetry, monitors, notification groups, keys, Observations, docs and local
-profile controls. Self-hosted login uses a key. Its command tree excludes Cloud workspaces, Agent
-jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable path
-even when the user asks for nested help. Never switch modes to satisfy a command.
+profile controls. Self-hosted login uses a key. Its command tree includes `members` and `setup
+admin` and excludes Cloud workspaces, Agent jobs, telemetry usage, deploy keys and Observation
+scope archiving. Reject an unavailable path even when the user asks for nested help. Never switch
+modes to satisfy a command.
 
 See `one executable, explicit selection and offline guides for each mode` and
 `the self-hosted command tree has only the observability commands, with no organisations or browser sign-in`.
