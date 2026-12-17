@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="936" height="466" viewBox="0 0 936 466" role="img" aria-labelledby="title desc">
+  <title id="title">Investigating checkout failures</title>
+  <desc id="desc">An agent finds missing postal codes using a ten-minute Observation. The checkout error rate stays monitored after the capture expires.</desc>
+  <style>
+    text { font: 16px ui-monospace, Consolas, "Liberation Mono", monospace; fill: #19191d }
+    .meta { font-size: 14px; fill: #60616e }
+    .problem { fill: #b33428 }
+    @media (prefers-reduced-motion: no-preference) {
+      .step { animation: reveal 13.5s steps(1,end) infinite }
+      .initial { animation: initial 13.5s steps(1,end) infinite }
+      .recording { animation: capture 13.5s steps(1,end) infinite }
+      .trace { animation: draw 13.5s linear infinite }
+      @keyframes initial { 0% { opacity: 1 } 27% { opacity: 0 } }
+      @keyframes capture { 0% { opacity: 0 } 27% { opacity: 1 } 67% { opacity: 0 } }
+      @keyframes draw { 0% { width: 84px } 27% { width: 116px } 67% { width: 699px } 75%,100% { width: 815px } }
+      .s0 { animation-name: step0 }
+      @keyframes step0 { 0% { opacity: 0 } 4% { opacity: 1 } }
+      .s1 { animation-name: step1 }
+      @keyframes step1 { 0% { opacity: 0 } 11% { opacity: 1 } }
+      .s2 { animation-name: step2 }
+      @keyframes step2 { 0% { opacity: 0 } 19% { opacity: 1 } }
+      .s3 { animation-name: step3 }
+      @keyframes step3 { 0% { opacity: 0 } 27% { opacity: 1 } }
+      .s4 { animation-name: step4 }
+      @keyframes step4 { 0% { opacity: 0 } 40% { opacity: 1 } }
+      .s5 { animation-name: step5 }
+      @keyframes step5 { 0% { opacity: 0 } 48% { opacity: 1 } }
+      .s6 { animation-name: step6 }
+      @keyframes step6 { 0% { opacity: 0 } 67% { opacity: 1 } }
+    }
+  </style>
+  <defs>
+    <clipPath id="elapsed"><rect class="trace" x="78" y="310" width="815" height="92"/></clipPath>
+  </defs>
+  <rect width="936" height="466" fill="#f3f3f1" rx="12"/>
+  <g fill="white" stroke="#e2e2e1">
+    <rect x="14" y="14" width="908" height="245" rx="10"/>
+    <rect x="14" y="271" width="908" height="181" rx="10"/>
+    <path d="M14 50H922M14 307H922M14 408H922"/>
+  </g>
+  <g fill="#c3c3be"><circle cx="34" cy="32" r="4"/><circle cx="49" cy="32" r="4"/><circle cx="64" cy="32" r="4"/></g>
+  <text x="468" y="37" text-anchor="middle" class="meta">coding agent — ~/checkout-api</text>
+  <text x="903" y="37" text-anchor="end" class="meta">Example</text>
+  <text x="36" y="82" style="font-size:17px;font-weight:bold">› Investigate checkout 500s</text>
+  <text class="step s0" x="36" y="116">● Checking checkout errors from the last 15 minutes</text>
+  <text class="step s1 problem" x="58" y="142">└─ saveOrder returns 500. No validation logs.</text>
+  <text class="step s2" x="36" y="176">● Adding checkout.validate for 10 minutes, without a deploy</text>
+  <text class="step s3" x="58" y="202">└─ Recording whether the postal code is empty</text>
+  <text class="step s4 problem" x="58" y="224">└─ 4 failures: postal_code_empty=true, ConstraintError</text>
+  <text class="step s5" x="36" y="247">● Found it: empty postal codes reach saveOrder without validation.</text>
+  <text x="34" y="294" class="meta">checkout.validate</text>
+  <g text-anchor="end">
+    <text class="initial meta" opacity="0" x="903" y="294">0 events/s</text>
+    <text class="recording meta" opacity="0" x="903" y="294">Live · events/s</text>
+    <text class="step s6 meta" x="903" y="294">Expired · 0 events/s</text>
+    <text class="meta" x="62" y="326">30</text><text class="meta" x="62" y="350">20</text>
+    <text class="meta" x="62" y="374">10</text><text class="meta" x="62" y="398">0</text>
+  </g>
+  <path d="M78 321H893M78 345H893M78 369H893M78 393H893" stroke="#e9e9e7"/>
+  <g class="step s3">
+    <path d="M194 319V394" stroke="#999992" stroke-dasharray="3 3"/>
+    <text class="meta" x="201" y="332">Capture starts</text>
+  </g>
+  <g class="step s6">
+    <path d="M777 319V394" stroke="#999992" stroke-dasharray="3 3"/>
+    <text class="meta" x="770" y="332" text-anchor="end">10 min · Expires</text>
+  </g>
+  <polyline points="78.0,393.0 82.9,393.0 87.7,393.0 92.6,393.0 97.4,393.0 102.3,393.0 107.1,393.0 112.0,393.0 116.8,393.0 121.7,393.0 126.5,393.0 131.4,393.0 136.2,393.0 141.1,393.0 145.9,393.0 150.8,393.0 155.6,393.0 160.5,393.0 165.3,393.0 170.2,393.0 175.0,393.0 179.9,393.0 184.7,393.0 189.6,393.0 194.4,393.0 199.3,363.4 204.1,347.9 209.0,348.5 213.8,348.7 218.7,348.9 223.5,350.9 228.4,352.9 233.2,352.0 238.1,350.6 242.9,352.9 247.8,358.4 252.6,362.1 257.5,362.2 262.3,361.5 267.2,360.9 272.0,358.5 276.9,355.0 281.8,354.7 286.6,359.0 291.5,363.1 296.3,363.5 301.2,362.4 306.0,362.5 310.9,362.6 315.7,361.0 320.6,360.1 325.4,362.0 330.3,363.4 335.1,360.1 340.0,353.5 344.8,348.6 349.7,346.6 354.5,345.3 359.4,345.0 364.2,348.0 369.1,352.9 373.9,355.2 378.8,354.2 383.6,354.2 388.5,357.8 393.3,361.9 398.2,364.0 403.0,365.5 407.9,367.2 412.7,366.3 417.6,361.3 422.4,356.3 427.3,355.9 432.1,358.5 437.0,359.8 441.8,359.7 446.7,360.5 451.5,360.9 456.4,358.5 461.2,355.2 466.1,355.2 470.9,358.2 475.8,359.2 480.6,356.3 485.5,352.6 490.4,350.2 495.2,347.5 500.1,344.6 504.9,345.3 509.8,350.7 514.6,356.4 519.5,358.3 524.3,358.5 529.2,360.4 534.0,362.9 538.9,364.0 543.7,365.1 548.6,368.1 553.4,370.2 558.3,367.4 563.1,361.0 568.0,356.3 572.8,354.9 577.7,354.2 582.5,353.4 587.4,354.8 592.2,357.6 597.1,357.5 601.9,354.0 606.8,351.6 611.6,353.1 616.5,355.6 621.3,356.0 626.2,355.5 631.0,355.7 635.9,354.5 640.7,350.4 645.6,347.2 650.4,349.3 655.3,354.9 660.1,359.0 665.0,361.0 669.8,363.4 674.7,365.7 679.5,365.4 684.4,363.8 689.2,364.7 694.1,368.0 699.0,368.6 703.8,364.4 708.7,359.1 713.5,355.2 718.4,351.6 723.2,347.9 728.1,347.3 732.9,350.9 737.8,354.5 742.6,354.1 747.5,352.0 752.3,352.2 757.2,354.0 762.0,354.9 766.9,355.8 771.7,358.6 776.6,393.0 781.4,393.0 786.3,393.0 791.1,393.0 796.0,393.0 800.8,393.0 805.7,393.0 810.5,393.0 815.4,393.0 820.2,393.0 825.1,393.0 829.9,393.0 834.8,393.0 839.6,393.0 844.5,393.0 849.3,393.0 854.2,393.0 859.0,393.0 863.9,393.0 868.7,393.0 873.6,393.0 878.4,393.0 883.3,393.0 888.1,393.0 893.0,393.0" clip-path="url(#elapsed)" fill="none" stroke="#19191d" stroke-width="2" stroke-linejoin="round"/>
+  <text x="34" y="435" style="font-size:14px">● Baseline: checkout error rate</text>
+  <text class="meta" x="903" y="435" text-anchor="end">Monitoring</text>
+</svg>
