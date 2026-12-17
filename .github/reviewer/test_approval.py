@@ -122,6 +122,15 @@ class Delivery(unittest.TestCase):
                                                  requirements=result["requirements"]),
                                      prior_approval=True), "superseded")
 
+    def test_conflicting_output_preserves_failure_with_ordinary_prior_finding(self):
+        from test_verdict import cell
+        previous = run.evaluate(dict(sample_result(), findings=[finding("INFO")]), snapshot(number=3))["state"]
+        result = sample_result()
+        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
+        for key in ("late-flush", "unknown-key"):
+            result["resolved"] = [dict(key=key, verified=False, evidence="No change verified.")]
+            self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
+
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")

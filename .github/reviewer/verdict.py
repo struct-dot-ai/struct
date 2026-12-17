@@ -677,7 +677,6 @@ def findings(result, old, state, names, updates):
             notes.append(body + location)
         state["findings"].append(item.copy())
     for key, item in resolved.items():
-        require(item["verified"])
         updates.append(f"Resolved {md(key)} · {evidence(item['evidence'], state['repository'])}")
     return inline, notes
 
@@ -816,13 +815,10 @@ def evaluate(result, context, *, run_id=0):
         require(resolved.keys() <= old.keys() - new.keys())
         for key, section in old.items():
             require(key not in new or new[key] == section)
-            if section == "decisions" or key.startswith("review-overflow-"):
-                # Withdrawals of confirmed rules or incomplete reports must
-                # explain the change. A marker alone cannot retire them.
-                if key in resolved and not resolved[key]["verified"]:
-                    return partial_review(result, context, previous, run_id, omitted=key)
-                if section == "decisions" and key not in new and key not in resolved:
-                    return partial_review(result, context, previous, run_id, omitted=key)
+            if key in resolved and not resolved[key]["verified"]:
+                return partial_review(result, context, previous, run_id, omitted=key)
+            if section == "decisions" and key not in new and key not in resolved:
+                return partial_review(result, context, previous, run_id, omitted=key)
 
         seen, comments = replies(context, previous)
         state = {key: context[key] for key in ("repository", "number", "base_sha", "head_sha")}
@@ -915,7 +911,10 @@ def evaluate(result, context, *, run_id=0):
                     "findings": inline, "state": state}
         return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        if validated and any(f["severity"] != "INFO" for f in result["findings"]):
+        if validated and (
+            any(f["severity"] != "INFO" for f in result["findings"])
+            or any(evidence_gaps(row) or row["change"] == "unclear" for row in result["requirements"])
+        ):
             # A malformed matrix must never discard separately validated
             # findings. Never consume resolutions from a partial pass.
             try:
