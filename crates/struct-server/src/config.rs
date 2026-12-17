@@ -46,6 +46,8 @@ pub const CLICKHOUSE_PASSWORD: &str = "STRUCT_CLICKHOUSE_PASSWORD";
 pub const CLICKHOUSE_CA_FILE: &str = struct_telemetry::CA_FILE_VARIABLE;
 pub const CLICKHOUSE_DATABASE: &str = "STRUCT_CLICKHOUSE_DATABASE";
 pub const CLICKHOUSE_ROOM_WAIT_SECONDS: &str = "STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS";
+pub const CLICKHOUSE_FLUSH_MAX_MS: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_MS";
+pub const CLICKHOUSE_FLUSH_MAX_BYTES: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES";
 pub const COLLECTOR_URL: &str = "STRUCT_COLLECTOR_URL";
 pub const KAFKA_BROKERS: &str = "STRUCT_KAFKA_BROKERS";
 pub const KAFKA_TOPIC_PREFIX: &str = "STRUCT_KAFKA_TOPIC_PREFIX";
@@ -150,6 +152,16 @@ pub const SETTINGS: &[Setting] = &[
         name: CLICKHOUSE_ROOM_WAIT_SECONDS,
         default: "`20`",
         meaning: "How long a read someone waits on is sent again when ClickHouse refuses it at its login's query cap (`max_concurrent_queries_for_user`), 0 to 600; then it is answered busy (`503`). 0 answers busy at once. An upper bound: a call's own time cuts it to leave the read room to run (describe 5 s, the services list 20 s, a query or a monitor's check at most 30 s)",
+    },
+    Setting {
+        name: CLICKHOUSE_FLUSH_MAX_MS,
+        default: "`1000`",
+        meaning: "How long ClickHouse may hold Observation event and span inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read",
+    },
+    Setting {
+        name: CLICKHOUSE_FLUSH_MAX_BYTES,
+        default: "`67108864` (64 MiB)",
+        meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
     },
     Setting {
         name: COLLECTOR_URL,
@@ -355,6 +367,8 @@ pub struct ClickHouse {
     /// How long a read someone waits on is sent again while ClickHouse refuses it at the login's
     /// query cap; zero answers it busy at once.
     pub room_wait: Duration,
+    /// When ClickHouse writes the Observation consumer's buffered inserts as a part.
+    pub flush: struct_observations::clickhouse::Flush,
     /// The PEM file of certificate authorities ClickHouse's certificate is also checked against,
     /// when one is named.
     pub ca_file: Option<PathBuf>,
@@ -478,6 +492,14 @@ impl std::error::Error for ConfigErrors {}
 /// request.
 pub const MIN_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The longest flush wait: well inside the typed writer's insert timeout, which an insert waiting
+/// for its flush must not reach.
+pub const MAX_FLUSH_MS: u64 = 10_000;
+
+/// The smallest flush threshold: the largest insert body, so no single insert exceeds it and is
+/// written synchronously instead of through the buffer.
+pub const MIN_FLUSH_BYTES: u64 = struct_observations::typed::MAX_INSERT_BYTES as u64;
+
 /// The largest file of certificate authorities that `STRUCT_SYNTHETIC_CA_FILE` and
 /// `STRUCT_SCRAPE_CA_FILE` take: 1 MiB, several times the size of a public bundle.
 pub const MAX_JOB_AUTHORITY_FILE_BYTES: u64 = 1024 * 1024;
@@ -548,6 +570,20 @@ impl Config {
             password: Secret::new(read.text(CLICKHOUSE_PASSWORD).unwrap_or_default()),
             database: read.database(CLICKHOUSE_DATABASE),
             room_wait: Duration::from_secs(read.whole(CLICKHOUSE_ROOM_WAIT_SECONDS, 20, 0, 600)),
+            flush: struct_observations::clickhouse::Flush::Adaptive {
+                max_ms: read.whole(
+                    CLICKHOUSE_FLUSH_MAX_MS,
+                    struct_observations::clickhouse::OPEN_SOURCE_FLUSH_MAX_MS,
+                    1,
+                    MAX_FLUSH_MS,
+                ),
+                max_bytes: read.whole(
+                    CLICKHOUSE_FLUSH_MAX_BYTES,
+                    struct_observations::clickhouse::OPEN_SOURCE_FLUSH_MAX_BYTES,
+                    MIN_FLUSH_BYTES,
+                    1 << 30,
+                ),
+            },
             ca_file,
             authorities,
         };
@@ -1206,6 +1242,13 @@ mod tests {
         assert_eq!(config.clickhouse.password.expose(), "");
         assert_eq!(config.clickhouse.database, "default");
         assert_eq!(config.clickhouse.room_wait, Duration::from_secs(20));
+        assert_eq!(
+            config.clickhouse.flush,
+            struct_observations::clickhouse::Flush::Adaptive {
+                max_ms: 1_000,
+                max_bytes: 64 * 1024 * 1024,
+            }
+        );
         assert_eq!(config.clickhouse.ca_file, None);
         assert!(config.clickhouse.authorities.is_empty());
         assert_eq!(config.collector_url, "http://127.0.0.1:4318");
@@ -1271,6 +1314,8 @@ mod tests {
             (CLICKHOUSE_CA_FILE, ca_file.to_str().unwrap()),
             (CLICKHOUSE_DATABASE, "telemetry"),
             (CLICKHOUSE_ROOM_WAIT_SECONDS, "0"),
+            (CLICKHOUSE_FLUSH_MAX_MS, "250"),
+            (CLICKHOUSE_FLUSH_MAX_BYTES, "16777216"),
             (COLLECTOR_URL, "http://127.0.0.1:14318"),
             (KAFKA_BROKERS, "kafka-1:9092, kafka-2:9092"),
             (KAFKA_TOPIC_PREFIX, "obs."),
@@ -1312,6 +1357,13 @@ mod tests {
         assert_eq!(config.clickhouse.password.expose(), " spaced pw");
         assert_eq!(config.clickhouse.database, "telemetry");
         assert_eq!(config.clickhouse.room_wait, Duration::ZERO);
+        assert_eq!(
+            config.clickhouse.flush,
+            struct_observations::clickhouse::Flush::Adaptive {
+                max_ms: 250,
+                max_bytes: 16 * 1024 * 1024,
+            }
+        );
         assert_eq!(config.clickhouse.ca_file, Some(ca_file));
         assert_eq!(config.clickhouse.authorities.len(), 1);
         assert_eq!(config.collector_url, "http://127.0.0.1:14318");
@@ -1379,6 +1431,8 @@ mod tests {
             (POSTGRES_SCHEMA, "Struct"),
             (CLICKHOUSE_URL, "tcp://clickhouse:9000"),
             (CLICKHOUSE_DATABASE, "my-db"),
+            (CLICKHOUSE_FLUSH_MAX_MS, "10001"),
+            (CLICKHOUSE_FLUSH_MAX_BYTES, "16777215"),
             (COLLECTOR_URL, "http://127.0.0.1:4318/v1/traces"),
             (KAFKA_BROKERS, "kafka:9092,,kafka"),
             (WEBHOOK_ALLOWED_NETWORKS, "10.0.0.0/8,10.0.0.0/33"),
@@ -1397,6 +1451,8 @@ mod tests {
             POSTGRES_URL,
             CLICKHOUSE_URL,
             CLICKHOUSE_DATABASE,
+            CLICKHOUSE_FLUSH_MAX_MS,
+            CLICKHOUSE_FLUSH_MAX_BYTES,
             COLLECTOR_URL,
             KAFKA_BROKERS,
             KAFKA_BROKERS,
