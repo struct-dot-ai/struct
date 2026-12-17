@@ -392,8 +392,15 @@ limit and names the worst one with its value (`*2 of 3 shop services are over th
 that fires after that posts a new card. Its reminders are the card's own, not each group's: a reply
 about every `repeatIntervalSeconds` (at least a minute apart), at most three times.
 
+A firing of a condition monitor whose `detect` is one anomaly gets a card too, as in Struct's hosted
+service, one for each firing (with a `groupBy`, each group's own). Its sentence says the value and
+how far it is from normal (`*checkout-api had 1,840 server spans in the last minute, about 2.5×
+normal*`), and its small line says the normal range now and how many of the minutes counted were
+outside it (`normal now 640–940 · outside 13 of 15 min`). It replies with reminders and closes on
+its all-clear as above, but never with a "worse" reply: its normal range moves every hour.
+
 Every other firing gets a plain message at the top of the channel: one of a monitor with a
-`detect` other than one threshold, and a firing
+`detect` other than one threshold or one anomaly, and a firing
 whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct
 sends it in Slack's own format, where `:rotating_light:` is an emoji and `*...*` is bold:
 

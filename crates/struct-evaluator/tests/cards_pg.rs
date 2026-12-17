@@ -611,16 +611,11 @@ async fn a_firing_paged_as_the_plain_message_before_this_release_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
-    // A firing without data, a condition the card can't word, and an anomaly and a forecast, whose
-    // cards the hosted service posts (its rule accepts both: the card host's unit tests show it)
-    // and this release doesn't. A monitor whose cards roll up gets its card: see
-    // `a_roll_up_monitors_groups_share_one_card_until_the_last_closes`.
-    let anomaly = json!({"condition": {
-        "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
-        "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
-                     "filter": "service.name = 'checkout-api' AND kind = 'server'"}],
-        "detect": {"kind": "anomaly", "on": "A", "direction": "both"}
-    }, "preset": null});
+    // A firing without data, a condition the card can't word, and a forecast, whose card the
+    // hosted service posts (its rule accepts it: the card host's unit tests show it) and this
+    // release doesn't. A monitor whose cards roll up gets its card: see
+    // `a_roll_up_monitors_groups_share_one_card_until_the_last_closes`; so does an anomaly: see
+    // `an_anomaly_card_says_how_far_from_normal_and_closes_in_place`.
     let forecast = json!({"condition": {
         "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
         "queries": [{"name": "A", "signal": "metrics",
@@ -636,7 +631,6 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             json!({"facts": facts(5.8), "no_data_alert": true}),
         ),
         (json!({}), json!([]), json!({})),
-        (anomaly, json!([]), json!({"facts": facts(42.0)})),
         (forecast, json!([]), json!({"facts": facts(42.0)})),
     ];
     for (source_config, group_by_keys, firing_details) in cases {
@@ -659,6 +653,102 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             stored["slack_threads"][format!("slack:{CHANNEL}")]["ts"].is_string(),
             "{stored}"
         );
+    }
+}
+
+/// An anomaly condition: checkout-api's server spans per minute, against their learned band.
+fn anomaly() -> Value {
+    json!({"condition": {
+        "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
+        "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
+                     "filter": "service.name = 'checkout-api' AND kind = 'server'"}],
+        "detect": {"kind": "anomaly", "on": "A", "direction": "both"}
+    }, "preset": null})
+}
+
+/// What the evaluator wrote about an anomaly check: 61.5 spans in the last minute against a band
+/// of 38 to 54 around 46, outside it 13 of the 15 minutes counted.
+fn anomaly_facts() -> Value {
+    json!({
+        "as_of": "2026-12-04T11:58:00Z",
+        "current": 61.5,
+        "leaves": [{"kind": "anomaly", "on": "A", "fires": true, "state": "ready", "value": 61.5,
+                    "center": 46.0, "low": 38.0, "high": 54.0, "left": "above",
+                    "counted": 15, "outside": 13}],
+        "operands": {},
+        "peak": 61.5,
+        "version": 1
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn an_anomaly_card_says_how_far_from_normal_and_closes_in_place() {
+    let pool = database().await;
+    seed(
+        &pool,
+        anomaly(),
+        json!([]),
+        json!({"facts": anomaly_facts()}),
+    )
+    .await;
+    let slack = Slack::start("cards_anomaly").await;
+    let timeout = Duration::from_secs(10);
+
+    // The page posts the unusual-value card: the value, how far it is from normal, and the band
+    // and the minutes outside it on the small line.
+    let page = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_FIRING",
+    )
+    .await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let requests = slack.requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    let (method, post) = &requests[0];
+    assert_eq!(method, "chat.postMessage");
+    assert!(post.get("thread_ts").is_none(), "{post}");
+    assert!(is_card(post), "{post}");
+    let text = post["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Critical · checkout-api 5xx rate: checkout-api had 61.5 server spans"),
+        "{post}"
+    );
+    assert!(text.contains("above normal"), "{post}");
+    assert!(post.to_string().contains("outside 13 of 15"), "{post}");
+    let stored = details(&pool).await;
+    let ts = card(&stored)["ts"]
+        .as_str()
+        .expect("the card's message")
+        .to_string();
+    assert_eq!(card(&stored)["family"]["letter"], "C");
+    assert_eq!(card(&stored)["lease"], Value::Null);
+
+    // The firing ends: the card closes in place.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clear = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_RESOLVED",
+    )
+    .await;
+    assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
+    let closed = slack.requests()[1..].to_vec();
+    assert_eq!(closed.len(), 1, "{closed:#?}");
+    assert_eq!(closed[0].0, "chat.update");
+    assert_eq!(closed[0].1["ts"], ts.as_str());
+    assert_eq!(card(&details(&pool).await)["lease"], Value::Null);
+
+    // One card, never the mute menu, and nothing uploaded without a chart font.
+    for (method, body) in slack.requests() {
+        assert!(!method.starts_with("files."), "{method}");
+        assert!(!shows_action(&body, "struct_alert_mute"), "{body}");
     }
 }
 
@@ -693,6 +783,17 @@ impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
             "unitLabel": "%"
         });
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn read_band(
+        &self,
+        _monitor_id: &str,
+        _group: &[(String, Value)],
+        _started_at: DateTime<Utc>,
+        _end: DateTime<Utc>,
+        _budget_seconds: f64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        Box::pin(async { Err("not asked here".to_string()) })
     }
 }
 
