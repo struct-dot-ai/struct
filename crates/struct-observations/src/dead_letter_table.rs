@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinSet};
 
 use crate::clickhouse::{ClickHouse, Settings};
 use crate::deadletter::{self, DeadLetter};
@@ -194,10 +194,13 @@ impl Drop for Writer {
 }
 
 /// Write waiting letters, at most [`INSERTS_IN_FLIGHT`] inserts at once, each taking every letter
-/// waiting when its permit is free, up to [`INSERT_BYTES`].
+/// waiting when its permit is free, up to [`INSERT_BYTES`]. The inserts are this task's own: when
+/// it is stopped, they stop too, and their letters resolve as not acknowledged.
 async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>, alert_after: Duration) {
     let inserts = Arc::new(Semaphore::new(INSERTS_IN_FLIGHT));
+    let mut groups = JoinSet::new();
     loop {
+        while groups.try_join_next().is_some() {}
         // The semaphore is never closed.
         let Ok(permit) = inserts.clone().acquire_owned().await else {
             return;
@@ -210,7 +213,7 @@ async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>, alert_after: Dur
             }
             ready.await;
         };
-        tokio::spawn(write_group(clickhouse.clone(), group, permit, alert_after));
+        groups.spawn(write_group(clickhouse.clone(), group, permit, alert_after));
     }
 }
 
@@ -300,6 +303,85 @@ mod tests {
         }
     }
 
+    fn closed_endpoint() -> Settings {
+        // Nothing listens at the endpoint, so every insert fails at once.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        Settings {
+            endpoint,
+            username: "default".to_string(),
+            password: String::new(),
+            database: "default".to_string(),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn unreadable(offset: u64) -> DeadLetter<'static> {
+        DeadLetter {
+            reason: "unreadable_batch",
+            origin: Origin {
+                partition: 0,
+                offset,
+                arrival_time_unix_ms: 1_800_000_000_123,
+            },
+            kept: Kept::Batch(b"not a batch"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_the_table_stops_its_failing_inserts_and_their_letters_resolve_unwritten() {
+        let table = ClickHouseDeadLetters::new(closed_endpoint()).unwrap();
+        let first = DeadLetterSink::<()>::submit(&table, &(), &unreadable(1)).unwrap();
+        let second = DeadLetterSink::<()>::submit(&table, &(), &unreadable(2)).unwrap();
+        // Let the inserts fail and start backing off.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = table.rows.clone();
+        drop(table);
+        let answers =
+            tokio::time::timeout(Duration::from_secs(1), futures::future::join(first, second))
+                .await
+                .expect("a dropped table's letters resolve at once");
+        assert_eq!(answers, (false, false));
+        // Nothing of the table's writer still holds the rows' queue.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(Arc::strong_count(&rows), 1);
+    }
+
+    fn waiting(len: usize) -> Waiting {
+        let (done, _) = oneshot::channel();
+        Waiting {
+            row: vec![0; len],
+            submitted: Instant::now(),
+            done,
+            _queued: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        }
+    }
+
+    fn taken(lens: &[usize]) -> (Vec<usize>, usize) {
+        let rows = Rows::default();
+        rows.waiting
+            .lock()
+            .unwrap()
+            .extend(lens.iter().map(|&len| waiting(len)));
+        let group = take(&rows).iter().map(|letter| letter.row.len()).collect();
+        let left = rows.waiting.lock().unwrap().len();
+        (group, left)
+    }
+
+    #[test]
+    fn an_insert_takes_rows_up_to_its_bytes_and_an_oversized_row_alone() {
+        let half = INSERT_BYTES / 2;
+        // Just below, exactly at and just above the bound.
+        assert_eq!(taken(&[half, half - 1, 1]), (vec![half, half - 1, 1], 0));
+        assert_eq!(taken(&[half, half, 1]), (vec![half, half], 1));
+        assert_eq!(taken(&[half, half + 1]), (vec![half], 1));
+        // A row larger than the bound goes alone, and the row after it waits for the next insert.
+        assert_eq!(taken(&[INSERT_BYTES + 1, 10]), (vec![INSERT_BYTES + 1], 1));
+        assert_eq!(taken(&[10, INSERT_BYTES + 1]), (vec![10], 1));
+        assert_eq!(taken(&[]), (vec![], 0));
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn an_insert_that_keeps_failing_is_sent_again_and_alerts_once_its_letter_has_waited() {
         let lines = Lines::default();
@@ -310,29 +392,9 @@ mod tests {
                 .with_ansi(false)
                 .finish(),
         );
-        // Nothing listens at the endpoint, so every insert fails at once.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
-        let mut table = ClickHouseDeadLetters::new(Settings {
-            endpoint,
-            username: "default".to_string(),
-            password: String::new(),
-            database: "default".to_string(),
-            timeout: Duration::from_secs(5),
-        })
-        .unwrap();
+        let mut table = ClickHouseDeadLetters::new(closed_endpoint()).unwrap();
         table.alert_after = Duration::from_secs(2);
-        let letter = DeadLetter {
-            reason: "unreadable_batch",
-            origin: Origin {
-                partition: 0,
-                offset: 9,
-                arrival_time_unix_ms: 1_800_000_000_123,
-            },
-            kept: Kept::Batch(b"not a batch"),
-        };
-        let mut inserted = DeadLetterSink::<()>::submit(&table, &(), &letter).unwrap();
+        let mut inserted = DeadLetterSink::<()>::submit(&table, &(), &unreadable(9)).unwrap();
         // The retries back off from one second (each sleep half to all of it), so the third
         // attempt starts after at least 1.5 s and the fourth after at least 2.5 s.
         assert!(
