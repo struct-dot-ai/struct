@@ -230,7 +230,7 @@ bound. Set a variable to fix its value.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api` and `/mcp`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
 
 ## Accounts
 

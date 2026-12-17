@@ -35,17 +35,17 @@ function ExplorePlot(props: ExplorePlotProps) {
  * dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const { search } = useLocation();
   const source = useMemo<ExploreSource>(
     () => ({
       read: exploreTransport(signal),
-      api: exploreApi(key),
+      api: exploreApi(csrf),
       Plot: ExplorePlot,
       canConfigure: me.permission === 'admin',
       newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
     }),
-    [key, me.permission, signal]
+    [csrf, me.permission, signal]
   );
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const initial = useMemo(() => readExploreLink(params), [params]);

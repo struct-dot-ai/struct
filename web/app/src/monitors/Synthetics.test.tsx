@@ -123,7 +123,7 @@ function visit(path: string, permission: 'member' | 'admin' = 'admin') {
   render(
     <SessionContext
       value={{
-        key: 'sample',
+        csrf: 'sample',
         me: { ...ME, permission },
         signOut: vi.fn(),
         signal: new AbortController().signal,
@@ -218,7 +218,7 @@ describe('Synthetics', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
   });
 
-  it('shows the checks without changes to a key that may only read', async () => {
+  it('shows the checks without changes to a person who may only read', async () => {
     stubServer(answer);
     visit('/monitors?tab=synthetics', 'member');
     await screen.findByRole('table', { name: 'Checks' });

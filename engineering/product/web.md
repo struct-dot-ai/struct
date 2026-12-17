@@ -12,37 +12,43 @@ proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `
 `/services/:serviceName`, `/dashboards`, `/dashboards/:dashboardId`, `/explore`, `/monitors`,
 `/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/synthetics/new`,
 `/monitors/synthetics/:checkId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/scrape-endpoints` and `/scrape-endpoints/new`;
-`/explore/spans` opens Explore. It sends no telemetry.
+`/observations/:scopeId/:observationId`, `/members`, `/device`, `/join`, `/reset-password`,
+`/scrape-endpoints` and `/scrape-endpoints/new`; `/explore/spans` opens Explore. It sends no
+telemetry.
 
-## WEB-1 — Sign-in checks the key with `/api/me` and keeps it in memory
+## WEB-1 — People sign in with an account; the administrator key only makes the first one
 
-The app accepts a key only when `GET /api/me` answers a JSON object with a string `user.id` and a
-`permission` of `member`, `configure` or `admin`. The key stays in the page's memory: nothing writes
-it to `localStorage`, `sessionStorage` or a cookie, so reloading or closing the page signs out.
-Signing in keeps the address the page was opened at; `/` shows the home dashboard when one is set
-and the key may read it, else goes on to `/services`. A key refused with
-401 or 403 says `This key was not accepted. Check it and try again.`; a page or JSON without a user
-says `The server at /api did not answer as a Struct server.`; no answer or a redirect says
-`Could not reach the Struct server. Try again.` The sidebar names the user, else their email, else
-what the key may do, never the user's id.
+The app asks `GET /api/auth/state` first. While it answers `setupRequired: true`, the app offers
+only first-time setup: the administrator key, a name, an email and a password make the first admin
+through `POST /api/auth/setup`, which signs them in. The key goes with that one request and is kept
+nowhere. Otherwise the app resumes the session its cookie names (`GET /api/auth/session`) or signs
+in with an email and a password (`POST /api/auth/sign-in`). The app keeps only the session's CSRF
+token, in the page's memory; nothing writes a key, password or token to `localStorage` or
+`sessionStorage`. Signing in keeps the address the page was opened at; `/` shows the home
+dashboard when one is set and the person may read it, else goes on to `/services`. A refused
+sign-in shows the server's message; a page or JSON that is not Struct's says `The server at /api
+did not answer as a Struct server.`; no answer or a redirect says `Could not reach the Struct
+server. Try again.` The account menu names the person, else their email, never their id.
 
 Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 
 ## WEB-2 — Signing out cancels reads and forgets every answer
 
-Each sign-in owns its query client and a signal for changes. Signing out aborts the signal,
-cancels reads in flight, forgets their answers and drops the key. No query key contains the key,
-and the next sign-in starts with a new client, so a late reply cannot fill its cache.
+Each sign-in owns its query client and a signal for changes. Signing out ends the session
+with `POST /api/auth/sign-out`, aborts the signal, cancels reads in flight, forgets their answers
+and drops the CSRF token. A read answered 401 signs the page out the same way. No query key
+contains a token, and the next sign-in starts with a new client, so a late reply cannot fill its
+cache.
 
 Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 
 ## WEB-3 — Every request goes to `/api` on the page's own origin
 
-Each request goes to `/api` plus the path with the key as `Authorization: Bearer`,
-`credentials: 'omit'`, `cache: 'no-store'` and `redirect: 'error'`, so the key never follows a
-redirect. An answer other than 2xx fails with the server's `detail`, else `detail.message`, else
-`The server answered <status>.`
+Each request goes to `/api` plus the path with `credentials: 'same-origin'`,
+`cache: 'no-store'` and `redirect: 'error'`, so the session never follows a redirect. A request
+other than GET or HEAD carries the session's CSRF token in `x-struct-csrf`. Only first-time setup
+sends `Authorization`. An answer other than 2xx fails with the server's `detail`, else
+`detail.message`, else `The server answered <status>.`
 
 Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 
@@ -75,11 +81,11 @@ carries the service name in `q`. A link never carries the key.
 
 Verified by: [ServicePage.test.tsx](../../web/app/src/services/ServicePage.test.tsx)
 
-## WEB-7 — Monitors and Observations follow the key's permission
+## WEB-7 — Monitors and Observations follow the person's role
 
 Monitors, their history and their forms, and the Observation catalog, history and details read and
-change through the same API routes the CLI uses, under the signed-in key. Controls the key may not
-use are not offered, and a route the server refuses shows its message.
+change through the same API routes the CLI uses, as the signed-in person. Controls their role may
+not use are not offered, and a route the server refuses shows its message.
 
 See [ObservationsPage.test.tsx](../../web/app/src/observations/ObservationsPage.test.tsx) for the
 Observation pages.
@@ -96,9 +102,9 @@ deletes it. The viewer shows the dashboard's tabs, sections and panels over the 
 variables in the link, with auto refresh, version history and restore, Edit in Explore, and
 editing and arranging panels. Time charts mark monitor firings; deploy marks are not shown. An SLO
 panel links to no SLO page. Folders, the home dashboard, access changes and deletion use routes
-that need an `admin` key; a key the server refuses lists dashboards without folders or the home
-mark, and a refused change shows the server's message. A list that fails before any rows were read
-shows its error with Try again; a refresh that fails keeps the rows read.
+that need the admin role; a person the server refuses lists dashboards without folders or the
+home mark, and a refused change shows the server's message. A list that fails before any rows
+were read shows its error with Try again; a refresh that fails keeps the rows read.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) for `/` and `/dashboards/:dashboardId`.
 
@@ -111,17 +117,45 @@ the Logs, Traces and Metrics tabs, each with its query field. Logs has facets, p
 and log detail; Traces has trace and span lists, facets, durations, the trace waterfall and span
 detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu. It reads
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
-`POST /api/telemetry/metric-labels` under the signed-in key, and signing out cancels them. A link's
+`POST /api/telemetry/metric-labels` as the signed-in person, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
 last hour. Recent runs stay in the page's memory. Saved queries are not offered. Add to dashboard
 adds the query that ran as a panel; opened from a dashboard, Explore links back to it, and from a
-panel it offers Update panel. A chart's Create monitor is offered to an `admin` key and opens the
-new monitor form with the chart's condition. Monitors and Observations link into Explore.
+panel it offers Update panel. A chart's Create monitor is offered to a person with the admin role
+and opens the new monitor form with the chart's condition. Monitors and Observations link into
+Explore.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) and
 [api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
 
 Verified by: [ExplorePage.test.tsx](../../web/ui/src/explore/ExplorePage.test.tsx)
+
+## WEB-10 — Members: admins invite, change roles and remove; members only see the list
+
+`/members` lists everyone from `GET /api/members`. An admin also sees pending invitations and can
+invite by email and role, copy the one-time link once, revoke an invitation, change a role, make a
+password reset link and remove a person after confirming. The page offers no change to your own
+membership, and shows the server's `last_admin` and `self_change` messages as they come.
+
+Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
+
+## WEB-11 — A device code is approved only by a person who confirms it
+
+`/device` takes the code the CLI shows, or reads it from `?user_code=` and then removes it from the
+address bar. It shows what asked for the code (`POST /api/oauth/device/verify`), and approves or
+denies it for the signed-in person only after they press Approve or Deny
+(`POST /api/oauth/device/approve`). A person not signed in signs in first and comes back to the
+code.
+
+Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
+
+## WEB-12 — An invitation or reset link's token never leaves the page except to accept it
+
+`/join#token=…` and `/reset-password#token=…` read the token from the fragment, remove it from the
+address bar, and send it only to `POST /api/auth/links/accept` with the chosen name and password.
+Accepting signs the person in.
+
+Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
 
 ## WEB-13 — Scrape endpoints: admin role only, and tested before they are added
 
