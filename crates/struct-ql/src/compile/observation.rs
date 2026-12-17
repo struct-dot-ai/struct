@@ -1626,7 +1626,8 @@ impl<'c> TypedRead<'c> {
     /// contribution's own presence decides. As `span_metadata` writes it, the map exists once a
     /// contribution with states leaves a merged map within the limits. Before then, that map is
     /// the contribution's own states less those an earlier or the same contribution captured (or
-    /// holds static) since its last truncation, a truncated one named `truncated`.
+    /// holds static) since its last truncation, a truncated one named `truncated`. The groups
+    /// hold each contribution's encoding and states only; the read numbers the names.
     fn merged_field_states_present(&self, arrays: &mut EncodingArrays) -> Option<String> {
         let reaches_limit = self.encodings.iter().any(|e| {
             let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
@@ -1635,51 +1636,62 @@ impl<'c> TypedRead<'c> {
         if !reaches_limit {
             return None;
         }
-        const ENTRIES: &str = "Array(Tuple(String, UInt8, UInt32))";
-        let cases: Vec<(u64, String)> = self
-            .encodings
-            .iter()
-            .map(|e| {
-                let mut entries: Vec<String> = e
-                    .attribute_fields()
-                    .map(|f| {
-                        format!(
-                            "tuple({}, toUInt8({}), toUInt32({}))",
-                            lit(&f.name),
-                            state_sql(f.position, "r"),
-                            json_string(&f.name).len() + 2
-                        )
-                    })
-                    .collect();
-                entries.extend(
-                    e.statics
-                        .iter()
-                        .map(|(name, _)| format!("tuple({}, toUInt8(0), toUInt32(0))", lit(name))),
-                );
-                (
-                    e.number,
-                    format!("CAST([{}], '{ENTRIES}')", entries.join(", ")),
-                )
-            })
-            .collect();
-        let entries = by_encoding(&cases, &format!("CAST([], '{ENTRIES}')"), "r", arrays);
+        // Each name gets a number for this read, so the grouped contributions hold only their
+        // encoding and states; names and their lengths stay in constants.
+        let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut name_lens: Vec<String> = Vec::new();
+        let mut ids: Vec<String> = Vec::new();
+        let mut states: Vec<(u64, String)> = Vec::new();
+        let mut indexes: Vec<(u64, String)> = Vec::new();
+        for e in &self.encodings {
+            let names = e
+                .attribute_fields()
+                .map(|f| f.name.as_str())
+                .chain(e.statics.iter().map(|(name, _)| name.as_str()));
+            let numbered: Vec<String> = names
+                .map(|name| {
+                    let next = numbers.len() + 1;
+                    let number = *numbers.entry(name).or_insert_with(|| {
+                        name_lens.push((json_string(name).len() + 2).to_string());
+                        next
+                    });
+                    number.to_string()
+                })
+                .collect();
+            let codes: Vec<String> = e
+                .attribute_fields()
+                .map(|f| format!("toUInt8({})", state_sql(f.position, "r")))
+                .chain(e.statics.iter().map(|_| "toUInt8(0)".to_string()))
+                .collect();
+            ids.push(format!("[{}]", numbered.join(", ")));
+            indexes.push((e.number, ids.len().to_string()));
+            states.push((
+                e.number,
+                format!("CAST([{}], 'Array(UInt8)')", codes.join(", ")),
+            ));
+        }
+        let states = by_encoding(&states, "CAST([], 'Array(UInt8)')", "r", arrays);
+        let index = by_encoding(&indexes, "0", "r", arrays);
+        let ids = format!("CAST([{}], 'Array(Array(UInt32))')", ids.join(", "));
+        let name_lens = format!("CAST([{}], 'Array(UInt32)')", name_lens.join(", "));
         let lens: Vec<String> = (0..1usize << STATE_BITS)
             .map(|code| state_text_len(code).to_string())
             .collect();
         let lens = format!("[{}]", lens.join(", "));
         let truncated = state_text_len(TRUNCATED);
-        // One pass in contribution order. The accumulator holds each name's last touch, 2 when a
-        // contribution truncated it and 1 when one captured it, and whether a map was written.
-        let touched = format!("arrayFilter(e -> e.2 = 0 OR e.2 = {TRUNCATED}, c.2)");
+        // One pass in contribution order over (name number, state) pairs. The accumulator holds
+        // each name's last touch, 2 when a contribution truncated it and 1 when one captured it,
+        // and whether a map was written.
+        let touched = format!("arrayFilter(e -> e.2 = 0 OR e.2 = {TRUNCATED}, es)");
         let touches = format!(
-            "mapUpdate(acc.1, mapFromArrays(arrayMap(e -> e.1, {touched}), arrayMap(e -> if(arrayExists(f -> f.1 = e.1 AND f.2 = {TRUNCATED}, c.2), 2, 1), {touched})))"
+            "mapUpdate(acc.1, mapFromArrays(arrayMap(e -> e.1, {touched}), arrayMap(e -> if(arrayExists(f -> f.1 = e.1 AND f.2 = {TRUNCATED}, es), 2, 1), {touched})))"
         );
         let kept = "x.2 != 0 AND m[x.1] != 1";
         let fits = format!(
-            "notEmpty(arrayFilter(x -> x.2 != 0, c.2)) AND arrayCount(x -> {kept}, c.2) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> if({kept}, x.3 + if(m[x.1] = 2, {truncated}, {lens}[x.2 + 1]), 0), c.2) <= {MAX_FIELD_STATES_BYTES}"
+            "notEmpty(arrayFilter(x -> x.2 != 0, es)) AND arrayCount(x -> {kept}, es) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> if({kept}, {name_lens}[x.1] + if(m[x.1] = 2, {truncated}, {lens}[x.2 + 1]), 0), es) <= {MAX_FIELD_STATES_BYTES}"
         );
         Some(format!(
-            "arrayFold((acc, c) -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))), CAST(tuple(map(), 0), 'Tuple(Map(String, UInt8), UInt8)')).2"
+            "arrayFold((acc, c) -> arrayMap(es -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], [arrayZip({ids}[c.2], c.3)])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, toUInt16({index}), {states}))), CAST(tuple(map(), 0), 'Tuple(Map(UInt32, UInt8), UInt8)')).2"
         ))
     }
 
