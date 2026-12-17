@@ -972,9 +972,7 @@ async fn with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse() {
 
 /// Room in the unpacked bound for `batches` batches of `payload`'s size, as each reserves it.
 fn unpacked_room(payload: &[u8], batches: usize) -> usize {
-    (payload.len() * struct_observations::settings::UNPACKED_PER_PACKED).div_ceil(1024)
-        * 1024
-        * batches
+    process::unpacked_charge(payload).div_ceil(1024) * 1024 * batches
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1061,6 +1059,47 @@ async fn a_batch_gives_its_unpacked_room_back_once_written_refused_or_retried() 
     assert_eq!(stand.failures_left("observation_events"), 0);
     assert_eq!(stand.inserts_into("observation_events").len(), 3);
     assert_eq!(dead_letter_rows(&stand).len(), 3);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_room_for_less_than_one_batch_the_combining_writer_writes_one_batch_at_a_time() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    // Without the bound, batches queued together share one combined insert.
+    let typed = combining(&endpoint, waiting(Duration::from_millis(200)));
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        4 * 1024,
+        typed,
+        std::future::pending(),
+    );
+    assert!(process::unpacked_charge(&seeded(1, &[301])) > 4 * 1024);
+    stand.hold("observation_events");
+    let mut sent = Vec::new();
+    for seed in 1..=3u8 {
+        sent.push(
+            sender
+                .send(seeded(seed, &[300 + i64::from(seed)]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(stand.most_held(), 1, "one batch at a time");
+    stand.release();
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        3,
+        "each batch alone in its insert"
+    );
     drop(sender);
     within(consumer).await.unwrap();
 }

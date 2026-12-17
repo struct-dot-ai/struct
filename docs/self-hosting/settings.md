@@ -190,7 +190,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 |---|---|---|
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | `64` | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
 | `STRUCT_INGEST_QUEUE_BYTES` | `67108864` (64 MiB) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
-| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes. Each batch counts 12 times its size in the queue until ClickHouse has stored it; the rest wait in the queue, which answers `503` once it is full. With Kafka, this setting does nothing |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes. Each batch counts the larger of 12 times its size in the queue and 640 bytes a record, plus 4 KiB, until ClickHouse has stored it; the rest wait in the queue, which answers `503` once it is full. With Kafka, this setting does nothing |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once, 1 to 1000000. One more gets `503`. The [MCP server](mcp.md) at `/mcp` serves as many requests again, and its tools' calls take the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body, from 1024 to 1073741824 bytes. A larger one gets `413` |
@@ -202,7 +202,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 Without a setting, `STRUCT_INGEST_UNPACKED_BYTES` grows with the machine. Struct counts the CPU
 cores and memory it may use, including a container's CPU and memory limits, and takes 256 MiB a
 core, at most 1/16 of memory, and never less than 256 MiB: 2 GiB on 8 cores and 32 GiB, 512 MiB on
-2 cores and 8 GiB. A queued batch is packed: written, it takes about twelve times as much memory,
+2 cores and 8 GiB. A queued batch is packed: written, it takes about twelve times as much memory, or more for many small records,
 so this bound keeps a slow ClickHouse from having every queued batch unpacked at once. The log line
 `the Observation consumer reads ingest's queue` shows the value in use. Set the variable to fix it.
 

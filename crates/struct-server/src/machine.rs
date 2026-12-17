@@ -5,11 +5,13 @@
 //! core, at most 1/16 of memory, at least 256 MiB. That is 2 GiB on 8 cores and 32 GiB, and 512 MiB
 //! on 2 cores and 8 GiB.
 //!
-//! The queue holds batches packed. A batch being written holds about twelve times its packed size
-//! (its decoded events and the rows built from them) until ClickHouse answers, so the queue alone
+//! The queue holds batches packed. A batch being written holds about twelve times its packed size,
+//! or more for many small records (its decoded events and the rows built from them), until ClickHouse answers, so the queue alone
 //! does not bound it: while ClickHouse is slow, every queued batch would be unpacked at once. The
 //! bound leaves room for what a core writes at full speed: a batch is held about a second while
 //! its group fills, so 128 MiB a core held writing back, and 256 MiB a core does not.
+
+use std::path::{Path, PathBuf};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -28,15 +30,20 @@ pub struct Machine {
 
 impl Machine {
     /// This process's machine: the cores it may run on (its CPU quota and affinity included), and
-    /// the least of the machine's memory and the cgroup's limit.
+    /// the least of the machine's memory and the memory limits of the cgroup the process is in and
+    /// of each cgroup above it that is visible.
     pub fn detect() -> Machine {
-        let read = |path: &str| std::fs::read_to_string(path).ok();
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        let files = limit_files(
+            &read(Path::new("/proc/self/cgroup")).unwrap_or_default(),
+            &read(Path::new("/proc/self/mountinfo")).unwrap_or_default(),
+        );
+        let limits: Vec<String> = files.iter().filter_map(|file| read(file)).collect();
         Machine {
             cores: std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
             memory_bytes: memory_limit(
-                read("/proc/meminfo").as_deref(),
-                read("/sys/fs/cgroup/memory.max").as_deref(),
-                read("/sys/fs/cgroup/memory/memory.limit_in_bytes").as_deref(),
+                read(Path::new("/proc/meminfo")).as_deref(),
+                limits.iter().map(String::as_str),
             )
             .unwrap_or(0),
         }
@@ -50,9 +57,13 @@ impl Machine {
     }
 }
 
-/// The least of `MemTotal` in `/proc/meminfo` and a cgroup v2 (`memory.max`) or v1
-/// (`memory.limit_in_bytes`) limit. `max` and v1's "no limit" value are no limit.
-fn memory_limit(meminfo: Option<&str>, v2: Option<&str>, v1: Option<&str>) -> Option<u64> {
+/// The least of `MemTotal` in `/proc/meminfo` and the finite cgroup memory limits in `limits`
+/// (the contents of `memory.max` or `memory.limit_in_bytes` files). v2's `max` and v1's "no limit"
+/// value, a number near 2^63, are no limit. `None` when neither gives a size.
+fn memory_limit<'a>(
+    meminfo: Option<&str>,
+    limits: impl IntoIterator<Item = &'a str>,
+) -> Option<u64> {
     let total = meminfo.and_then(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("MemTotal:"))
@@ -60,12 +71,83 @@ fn memory_limit(meminfo: Option<&str>, v2: Option<&str>, v1: Option<&str>) -> Op
             .and_then(|kib| kib.trim().parse::<u64>().ok())
             .map(|kib| kib.saturating_mul(1024))
     });
-    let limit = |text: Option<&str>| text.and_then(|text| text.trim().parse::<u64>().ok());
-    [total, limit(v2), limit(v1)]
+    let limits = limits
         .into_iter()
-        .flatten()
+        .filter_map(|text| text.trim().parse::<u64>().ok())
+        .filter(|&bytes| bytes < V1_NO_LIMIT);
+    total
+        .into_iter()
+        .chain(limits)
         .filter(|&bytes| bytes > 0)
         .min()
+}
+
+/// At or above this, a cgroup v1 limit is "no limit": the kernel writes the largest page-aligned
+/// signed 64-bit number.
+const V1_NO_LIMIT: u64 = 1 << 62;
+
+/// The memory limit files of this process's cgroup and of each cgroup above it up to the mount,
+/// from `/proc/self/cgroup` and `/proc/self/mountinfo`: v2's `memory.max` under the `cgroup2`
+/// mount, or v1's `memory.limit_in_bytes` under the mount of the `memory` controller. A mount's
+/// root is the part of the cgroup path the mount does not show (another cgroup namespace's root,
+/// say); a path outside it reads the mount's own directory.
+fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for line in cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(controllers), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (v2, file) = if controllers.is_empty() {
+            (true, "memory.max")
+        } else if controllers.split(',').any(|name| name == "memory") {
+            (false, "memory.limit_in_bytes")
+        } else {
+            continue;
+        };
+        let Some((root, mount)) = mountinfo.lines().find_map(|line| cgroup_mount(line, v2)) else {
+            continue;
+        };
+        let relative = if root == "/" {
+            Some(path)
+        } else {
+            path.strip_prefix(root)
+                .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let mut dir = PathBuf::from(mount);
+        dir.extend(
+            relative
+                .unwrap_or_default()
+                .split('/')
+                .filter(|part| !part.is_empty() && *part != ".." && *part != "."),
+        );
+        loop {
+            files.push(dir.join(file));
+            if dir == Path::new(mount) || !dir.pop() {
+                break;
+            }
+        }
+    }
+    files
+}
+
+/// The root and mount point of a `/proc/self/mountinfo` line that mounts cgroup v2 (`v2`), or v1's
+/// `memory` controller.
+fn cgroup_mount(line: &str, v2: bool) -> Option<(&str, &str)> {
+    let (before, after) = line.split_once(" - ")?;
+    let mut fields = before.split(' ');
+    let root = fields.nth(3)?;
+    let mount = fields.next()?;
+    let mut after = after.split(' ');
+    let kind = after.next()?;
+    let options = after.nth(1).unwrap_or_default();
+    let matches = if v2 {
+        kind == "cgroup2"
+    } else {
+        kind == "cgroup" && options.split(',').any(|option| option == "memory")
+    };
+    matches.then_some((root, mount))
 }
 
 #[cfg(test)]
@@ -105,26 +187,93 @@ mod tests {
     }
 
     #[test]
-    fn memory_is_the_least_of_the_machine_and_its_cgroup() {
+    fn memory_is_the_least_of_the_machine_and_its_cgroups() {
         let meminfo = "MemTotal:       32768000 kB\nMemFree:         1000 kB\n";
+        let total = 32_768_000 * 1024;
+        assert_eq!(memory_limit(Some(meminfo), []), Some(total));
+        assert_eq!(memory_limit(Some(meminfo), ["8589934592\n"]), Some(8 * GIB));
+        assert_eq!(memory_limit(Some(meminfo), ["max\n"]), Some(total));
+        // A child's limit and a tighter parent's: the least holds.
         assert_eq!(
-            memory_limit(Some(meminfo), None, None),
-            Some(32_768_000 * 1024)
-        );
-        assert_eq!(
-            memory_limit(Some(meminfo), Some("8589934592\n"), None),
-            Some(8 * GIB)
-        );
-        assert_eq!(
-            memory_limit(Some(meminfo), Some("max\n"), None),
-            Some(32_768_000 * 1024)
+            memory_limit(Some(meminfo), ["8589934592", "max", "4294967296"]),
+            Some(4 * GIB)
         );
         // cgroup v1 writes a huge number for no limit: the machine's memory is less.
         assert_eq!(
-            memory_limit(Some(meminfo), None, Some("9223372036854771712\n")),
-            Some(32_768_000 * 1024)
+            memory_limit(Some(meminfo), ["9223372036854771712\n"]),
+            Some(total)
         );
-        assert_eq!(memory_limit(None, Some("max"), None), None);
-        assert_eq!(memory_limit(Some("garbage"), None, None), None);
+        assert_eq!(memory_limit(None, ["max"]), None);
+        assert_eq!(memory_limit(Some("garbage"), []), None);
+    }
+
+    #[test]
+    fn unreadable_memory_and_no_limit_leave_the_floor() {
+        // No MemTotal and v1's "no limit": nothing gives a size, so the bound keeps its floor.
+        for meminfo in [None, Some(""), Some("MemTotal: lots\n")] {
+            let memory = memory_limit(meminfo, ["9223372036854771712\n", "max"]);
+            assert_eq!(memory, None, "{meminfo:?}");
+            let m = Machine {
+                cores: 8,
+                memory_bytes: memory.unwrap_or(0),
+            };
+            assert_eq!(m.observation_unpacked_bytes(), 256 * MIB);
+        }
+        // A finite limit still counts without MemTotal.
+        assert_eq!(memory_limit(None, ["4294967296"]), Some(4 * GIB));
+    }
+
+    const V2_MOUNT: &str = "29 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
+
+    #[test]
+    fn v2_reads_the_process_cgroup_and_each_one_above_it() {
+        let files = limit_files("0::/system.slice/docker-abc.scope\n", V2_MOUNT);
+        assert_eq!(
+            files,
+            [
+                "/sys/fs/cgroup/system.slice/docker-abc.scope/memory.max",
+                "/sys/fs/cgroup/system.slice/memory.max",
+                "/sys/fs/cgroup/memory.max",
+            ]
+            .map(PathBuf::from)
+        );
+        // A container in its own cgroup namespace sees its cgroup as the root.
+        assert_eq!(
+            limit_files("0::/\n", V2_MOUNT),
+            [PathBuf::from("/sys/fs/cgroup/memory.max")]
+        );
+    }
+
+    #[test]
+    fn a_mount_root_is_the_part_of_the_path_it_does_not_show() {
+        let mountinfo = "1000 999 0:26 /kubepods/pod1 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        assert_eq!(
+            limit_files("0::/kubepods/pod1/ctr\n", mountinfo),
+            ["/sys/fs/cgroup/ctr/memory.max", "/sys/fs/cgroup/memory.max"].map(PathBuf::from)
+        );
+        // A path outside the mount's root reads the mount's own directory.
+        assert_eq!(
+            limit_files("0::/elsewhere\n", mountinfo),
+            [PathBuf::from("/sys/fs/cgroup/memory.max")]
+        );
+    }
+
+    #[test]
+    fn v1_reads_the_memory_controller_mount() {
+        let mountinfo = concat!(
+            "30 23 0:27 / /sys/fs/cgroup/cpu,cpuacct rw - cgroup cgroup rw,cpu,cpuacct\n",
+            "31 23 0:28 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n",
+        );
+        let cgroup = "5:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n0::/\n";
+        assert_eq!(
+            limit_files(cgroup, mountinfo),
+            [
+                "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            ]
+            .map(PathBuf::from)
+        );
+        assert!(limit_files("", mountinfo).is_empty());
     }
 }

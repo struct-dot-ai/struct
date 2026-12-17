@@ -908,8 +908,9 @@ impl<B: Batch> Lane<B> {
 /// [`run`], keeping up to `window` batches in flight, and the unpacked copies of the batches being
 /// processed and written within `unpacked_bytes` across the process.
 ///
-/// Each batch reserves [`settings::UNPACKED_PER_PACKED`] times its packed size before it is
-/// unpacked, and gives it back once it is written, refused or dropped (a stop, say). A batch over
+/// Each batch reserves [`process::unpacked_charge`] before it is decoded (the larger of 12 times its
+/// packed size and 640 bytes a record, plus 4 KiB), keeps it through its writes and their retries,
+/// and gives it back once it is written, refused or dropped (a stop, say). A batch over
 /// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
 /// a source that bounds what it holds (the in-process queue) fills, and turns new batches away.
 #[allow(clippy::too_many_arguments)]
@@ -1197,11 +1198,18 @@ async fn handle<B, D, O, L, N>(
     let context = batch.context();
     let payload = batch.payload();
     // Reserved before the definitions' room, as every batch does, so no two wait on each other;
-    // given back when the batch is written, or when this future is dropped.
-    let _unpacked = bounds
-        .unpacked
-        .reserve(payload.len().saturating_mul(settings::UNPACKED_PER_PACKED))
-        .await;
+    // given back when the batch is written, or when this future is dropped. Framing the batch to
+    // count its records happens within the size's share, which is given back before the batch
+    // waits for its whole charge: a batch never holds room while it waits for more.
+    let _unpacked = {
+        let framing = bounds
+            .unpacked
+            .reserve(payload.len().saturating_mul(settings::UNPACKED_PER_PACKED))
+            .await;
+        let charge = process::unpacked_charge(payload);
+        drop(framing);
+        bounds.unpacked.reserve(charge).await
+    };
     let ids = process::encoding_ids(payload);
     // Each attempt reserves room for the largest definitions the IDs could name, and keeps only
     // what they weigh once read; a failed attempt releases it before its backoff.

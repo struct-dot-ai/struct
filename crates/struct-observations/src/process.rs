@@ -42,6 +42,7 @@ use struct_observation_codec::format2::{
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
 use crate::deadletter::{DeadLetter, Kept, KeptRecord};
+use crate::settings;
 use crate::typed::{self, BatchContext, CatalogKey, CatalogRow, InsertPlan, Prefix};
 
 /// Why a record or batch is refused, as the consumer counts it.
@@ -617,6 +618,19 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
         }
     }
     ids
+}
+
+/// What `bytes` reserves of the consumer's unpacked bound while it is processed and written: the
+/// larger of [`settings::UNPACKED_PER_PACKED`] times its size and [`settings::UNPACKED_PER_RECORD`]
+/// for each record it frames, plus [`settings::UNPACKED_PER_BATCH`]. A record can take as few as
+/// six packed bytes and still build a whole row, so the size alone does not bound a dense batch.
+pub fn unpacked_charge(bytes: &[u8]) -> usize {
+    let records = parse(bytes).map_or(0, |batch| batch.records.len());
+    bytes
+        .len()
+        .saturating_mul(settings::UNPACKED_PER_PACKED)
+        .max(records.saturating_mul(settings::UNPACKED_PER_RECORD))
+        .saturating_add(settings::UNPACKED_PER_BATCH)
 }
 
 /// A batch its deployment refuses whole: nothing is written and nothing is kept, and each of its
