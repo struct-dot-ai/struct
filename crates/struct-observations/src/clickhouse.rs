@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
-use crate::combine::{Combine, Combiner};
+use crate::combine::{Attempt, Combine, Combiner};
 use crate::shared::SharedSeeds;
 
 /// Inserts one process holds in flight, whatever it reads; a login's concurrency caps derive from
@@ -375,10 +375,10 @@ impl ClickHouse {
         self.insert_held_as(None, table, columns, body).await
     }
 
-    /// [`ClickHouse::insert_held`], with the attempt's own `query_id` when given.
+    /// [`ClickHouse::insert_held`], as one events insert attempt when given ([`Attempt`]).
     pub(crate) async fn insert_held_as(
         &self,
-        query_id: Option<&str>,
+        attempt: Option<&Attempt>,
         table: &str,
         columns: &[(&str, &str)],
         body: reqwest::Body,
@@ -392,8 +392,8 @@ impl ClickHouse {
                 .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
         );
         query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
-        query.extend(query_id.map(|id| ("query_id", id)));
-        self.send(table, &query, body).await
+        query.extend(attempt.map(|attempt| ("query_id", attempt.query_id.as_str())));
+        self.send(table, &query, body, attempt).await
     }
 
     /// One direct insert attempt ([`DIRECT_INSERT_SETTINGS`]) of a body whose bytes the caller
@@ -411,10 +411,10 @@ impl ClickHouse {
             .await
     }
 
-    /// [`ClickHouse::insert_direct`], with the attempt's own `query_id` when given.
+    /// [`ClickHouse::insert_direct`], as one events insert attempt when given ([`Attempt`]).
     pub(crate) async fn insert_direct_as(
         &self,
-        query_id: Option<&str>,
+        attempt: Option<&Attempt>,
         table: &str,
         columns: &[(&str, &str)],
         native: bool,
@@ -426,8 +426,8 @@ impl ClickHouse {
         }
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
         query.extend(DIRECT_INSERT_SETTINGS);
-        query.extend(query_id.map(|id| ("query_id", id)));
-        self.send(table, &query, body).await
+        query.extend(attempt.map(|attempt| ("query_id", attempt.query_id.as_str())));
+        self.send(table, &query, body, attempt).await
     }
 
     async fn send(
@@ -435,12 +435,16 @@ impl ClickHouse {
         table: &str,
         query: &[(&str, &str)],
         body: reqwest::Body,
+        attempt: Option<&Attempt>,
     ) -> Result<(), String> {
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
+        if let Some(attempt) = attempt {
+            attempt.sending();
+        }
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))

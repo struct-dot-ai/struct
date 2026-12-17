@@ -264,7 +264,11 @@ A seed answered `New` or `MaybeStored` belongs to the writer until its insert or
 the writer calls `done`. An answer for a different number of seeds is not used: the writer calls
 `done` for each seed it was given in it, and asks again later, as for `Writing`. Each insert
 attempt of a repair runs to its end in a task of its own, holding the seed and its bytes, so a
-repair whose caller is cancelled gives its seed back only once that attempt has ended. Set
+repair whose caller is cancelled gives its seed back only once that attempt has ended. If an
+insert attempt is dropped after its request may have reached ClickHouse and before its end is
+known, as when the writer's runtime shuts down, the writer does not call `done` for its seeds: the
+hold is the provider's to keep as a stopped writer's. A seed whose grant no attempt has sent yet is
+still given back. Set
 `ClickHouse::sharing` after `combining` and before the writer's first use; it applies to every
 clone. Setting it and starting the writer take one lock, so a clone's first use either starts a
 writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice,
@@ -306,7 +310,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_cold_shared_writer_starts_while_another_insert_is_queued_in_clickhouse`,
 `a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_in_clickhouse`,
 `a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_only_the_gap`,
-`a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse` and
+`a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
+`a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

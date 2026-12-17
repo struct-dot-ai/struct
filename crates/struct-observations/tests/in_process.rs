@@ -2815,6 +2815,7 @@ struct MemorySeeds {
     replying: Mutex<Option<Duration>>,
     cleaned: AtomicUsize,
     done_calls: AtomicUsize,
+    released: Mutex<Vec<[u8; 16]>>,
     pausing: Mutex<Option<([u8; 16], std::sync::mpsc::Sender<()>)>>,
 }
 
@@ -2836,6 +2837,14 @@ impl MemorySeeds {
             )
             .unwrap()
         }));
+    }
+
+    /// What a provider does once a stopped writer's hold has lasted past any insert it left in
+    /// ClickHouse: the seed is free, and may be stored.
+    fn expire(&self, seed: [u8; 16]) {
+        let mut writing = self.writing.lock().unwrap();
+        writing.remove(&seed);
+        self.done.lock().unwrap().insert(seed);
     }
 
     /// The answers for `seeds`, taking each seed it grants.
@@ -2930,6 +2939,7 @@ impl SharedSeeds for MemorySeeds {
     /// in neither.
     fn done(&self, seed: [u8; 16]) {
         self.done_calls.fetch_add(1, Ordering::SeqCst);
+        self.released.lock().unwrap().push(seed);
         let mut writing = self.writing.lock().unwrap();
         writing.remove(&seed);
         let paused = {
@@ -4505,6 +4515,145 @@ async fn a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_
          cancelled by {cancelled}; the other writer's hold kept, the cancelled call's grant given \
          back by the hook (1), done called once (the other writer); events queries: {queries:?}; \
          102 positions once each, byte bound free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Writer A runs on a runtime of its own. Its repair of a batch over 101 record days commits its
+/// first insert (positions 0 to 100), and its second is held before it reaches ClickHouse; a
+/// grouped batch of A's has its seed granted and waits for A's one insert slot. A's runtime then
+/// shuts down. The seed whose insert may still commit is not given back; the grouped batch's unused
+/// grant is. Writer B gets the repaired batch: it is told to wait and does no events work while A's
+/// insert can commit. Once that insert commits late and the provider expires A's hold, B finds every
+/// position stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse() {
+    let direct = store_settings("runtime_stops");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    const BYTES: usize = 64 << 20;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = |inserts: usize| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(relayed.clone(), inserts, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let positions = || {
+        let admin = admin.clone();
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT count(), uniqExact(Position) FROM {db}.observation_events \
+                     WHERE BatchSeed = unhex(repeat('57', 16)) FORMAT TSV",
+                    db = admin.database()
+                ))
+                .await
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+    };
+    let b = writer(64);
+    within(store_typed(b.clone(), with_a_later_definition(77), BOTH)).await;
+
+    let a_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = writer(1);
+    within(a_runtime.spawn(store_typed(a.clone(), with_a_later_definition(78), BOTH)))
+        .await
+        .unwrap();
+    within(a_runtime.spawn(store_typed(a.clone(), seeded(79, &[1]), &[ONE_INT])))
+        .await
+        .unwrap();
+    // Another writer was done with seed 0x57, so A repairs it.
+    shared.done.lock().unwrap().insert([0x57; 16]);
+    relay.hold_requests(1, 1);
+    let batch = with_a_later_definition(0x57);
+    a_runtime.spawn(store_typed(a.clone(), batch.clone(), BOTH));
+    until(|| relay.holding() == 1).await;
+    assert_eq!(positions().await, "101\t101", "A's first insert is visible");
+    // A grouped batch is granted its seed, then waits for the slot A's held insert has.
+    a_runtime.spawn(store_typed(a.clone(), seeded(80, &[2]), &[ONE_INT]));
+    until(|| shared.writing.lock().unwrap().contains(&[80; 16])).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let released_before = shared.released.lock().unwrap().len();
+    drop(a);
+    a_runtime.shutdown_background();
+    let stopped = now_micros();
+    until(|| shared.released.lock().unwrap().contains(&[80; 16])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let released: Vec<[u8; 16]> = shared.released.lock().unwrap()[released_before..].to_vec();
+    assert_eq!(
+        released,
+        [[80; 16]],
+        "the unused grant is given back, the seed whose insert may commit is not"
+    );
+    assert!(shared.writing.lock().unwrap().contains(&[0x57; 16]));
+
+    shared.timing();
+    let asked = shared.asked.load(Ordering::SeqCst);
+    let resend = tokio::spawn(store_typed(b.clone(), batch, BOTH));
+    until(|| shared.asked.load(Ordering::SeqCst) >= asked + 3).await;
+    assert!(
+        !resend.is_finished(),
+        "B is not acknowledged while A's insert can commit"
+    );
+    assert_eq!(positions().await, "101\t101");
+    let late = now_micros();
+    relay.release(true);
+    for _ in 0..100 {
+        if positions().await == "102\t102" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        positions().await,
+        "102\t102",
+        "A's held insert commits late"
+    );
+    assert!(!resend.is_finished());
+    let expired = now_micros();
+    shared.expire([0x57; 16]);
+    within(resend).await.unwrap();
+    let acknowledged = now_micros();
+    assert_eq!(positions().await, "102\t102", "every position once");
+    assert!(shared.writing.lock().unwrap().is_empty());
+    drop(within(b.clickhouse.reserve(BYTES)).await.unwrap());
+    let queries = events_queries(&admin, 0x57, stopped).await;
+    assert!(
+        queries
+            .iter()
+            .all(|(at, text)| *at >= expired || (*at >= late && text.starts_with("INSERT"))),
+        "no events work from B while A's insert could commit: {queries:?}"
+    );
+    let asks = shared.probed.lock().unwrap().len();
+    writeln!(
+        std::io::stdout().lock(),
+        "runtime stops mid-insert: released on shutdown {released:?} (the unused grant only); \
+         A's runtime stopped at {stopped}; B asked {asks} times, unacknowledged; A's held insert \
+         sent on at {late}; hold expired at {expired}; B acknowledged at {acknowledged}; \
+         events queries since the stop: {queries:?}; 102 rows = 102 positions, no seed held, \
+         B's byte bound free"
     )
     .unwrap();
     admin

@@ -14,7 +14,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A boxed future, for the object-safe [`SharedSeeds`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -49,31 +50,61 @@ pub trait SharedSeeds: Send + Sync + 'static {
     ///
     /// A writer that shares seeds does not wait at startup for the events table to go idle, so a
     /// hold given to a writer that stopped without calling `done` must last until that writer's
-    /// inserts can no longer be in ClickHouse. Release or expire it no sooner.
+    /// inserts can no longer be in ClickHouse. Release or expire it no sooner. A writer also stops
+    /// this way when its runtime shuts down while an insert of the seed may be in ClickHouse: it
+    /// does not call `done` for that seed.
     fn before_write<'a>(
         &'a self,
         seeds: &'a [[u8; 16]],
     ) -> BoxFuture<'a, Result<Vec<Elsewhere>, String>>;
 
-    /// This writer is done with `seed`: its rows are stored, or the writer gave the batch up.
+    /// This writer is done with `seed`: its rows are stored, or the writer gave the batch up, and
+    /// no insert of it can still commit.
     fn done(&self, _seed: [u8; 16]) {}
 }
 
 /// This writer's hold on one seed a [`SharedSeeds`] gave it: dropping it calls
-/// [`SharedSeeds::done`].
+/// [`SharedSeeds::done`], unless an insert attempt of the seed was sent and its end is not known.
+/// That happens only when the attempt itself is dropped, as when the runtime shuts down: the hold
+/// is then left for the provider to keep as a stopped writer's.
 pub(crate) struct Taken {
     seed: [u8; 16],
     shared: Arc<dyn SharedSeeds>,
+    /// One flag per insert attempt of the seed, set while its request may be in ClickHouse.
+    attempts: Mutex<Vec<Arc<AtomicBool>>>,
 }
 
 impl Taken {
     pub(crate) fn new(seed: [u8; 16], shared: Arc<dyn SharedSeeds>) -> Taken {
-        Taken { seed, shared }
+        Taken {
+            seed,
+            shared,
+            attempts: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Follow one insert attempt of the seed through `sent`.
+    pub(crate) fn follow(&self, sent: &Arc<AtomicBool>) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+        attempts.retain(|attempt| attempt.load(Ordering::SeqCst));
+        attempts.push(sent.clone());
     }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
+        let attempts = self
+            .attempts
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if attempts.iter().any(|sent| sent.load(Ordering::SeqCst)) {
+            tracing::warn!(
+                seed = %hex::encode(self.seed),
+                "stopping while an insert of this batch seed may still commit; its hold is left \
+                 to the writers sharing the table"
+            );
+            return;
+        }
         self.shared.done(self.seed);
     }
 }

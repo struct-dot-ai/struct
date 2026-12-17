@@ -247,6 +247,13 @@ pub(crate) struct Keep {
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 
+impl Keep {
+    /// The seed as the writers sharing the table gave it, if they did.
+    pub(crate) fn taken(&self) -> Option<&Taken> {
+        self._taken.as_deref()
+    }
+}
+
 impl std::fmt::Debug for Recovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Recovery")
@@ -912,18 +919,44 @@ async fn assemble(
     }
 }
 
-/// One events insert attempt, sent by `send` with the query ID it is given. A timeout can leave
-/// later partitions of a block committing after the first are already visible, so after an
-/// uncertain result this waits until ClickHouse no longer holds that attempt, queued or running,
-/// before anything reads its positions. Other inserts into the table, this process's or another
-/// writer's, do not hold it up.
-pub(crate) async fn send_events<F, Fut>(clickhouse: &ClickHouse, send: F) -> Result<(), String>
+/// One events insert attempt: its own query ID, and whether its request may be in ClickHouse. It is
+/// marked sent once it holds an insert permit and its request can leave, and settled once its end
+/// is known. While it is sent and not settled, the seeds it holds are not given back
+/// ([`Taken`]), so dropping it there, as a runtime shutting down does, leaves them held.
+pub(crate) struct Attempt {
+    pub(crate) query_id: String,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Attempt {
+    pub(crate) fn sending(&self) {
+        self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// One events insert attempt of the seeds in `taken`, sent by `send`. A timeout can leave later
+/// partitions of a block committing after the first are already visible, so after an uncertain
+/// result this waits until ClickHouse no longer holds that attempt, queued or running, before
+/// anything reads its positions. Other inserts into the table, this process's or another writer's,
+/// do not hold it up.
+pub(crate) async fn send_events<'t, F, Fut>(
+    clickhouse: &ClickHouse,
+    taken: impl IntoIterator<Item = &'t Taken>,
+    send: F,
+) -> Result<(), String>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Arc<Attempt>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let query_id = attempt_id();
-    let result = send(query_id.clone()).await;
+    let attempt = Arc::new(Attempt {
+        query_id: attempt_id(),
+        sent: Arc::default(),
+    });
+    for taken in taken {
+        taken.follow(&attempt.sent);
+    }
+    let query_id = attempt.query_id.clone();
+    let result = send(attempt.clone()).await;
     if result.is_err() {
         let sql = attempt_query(&query_id);
         crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
@@ -936,6 +969,9 @@ where
         })
         .await;
     }
+    attempt
+        .sent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     result
 }
 
@@ -981,12 +1017,13 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         "insert into observation_events (combined)",
         || async move {
             let attempt: reqwest::Body = payload.clone().into();
-            let send = |query_id: String| async move {
+            let send = |sending: Arc<Attempt>| async move {
                 clickhouse
-                    .insert_direct_as(Some(&query_id), typed::EVENTS, columns, native, attempt)
+                    .insert_direct_as(Some(&sending), typed::EVENTS, columns, native, attempt)
                     .await
             };
-            match send_events(clickhouse, send).await {
+            let taken = jobs.iter().filter_map(|job| job.taken.as_ref());
+            match send_events(clickhouse, taken, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
                     // block cache. Never replay before checking the records.
