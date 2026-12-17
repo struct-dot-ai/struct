@@ -15246,6 +15246,41 @@
           "observations"
         ]
       },
+      "ObservationPreviewCoverage": {
+        "properties": {
+          "counted": {
+            "type": "integer"
+          },
+          "reportedZero": {
+            "type": "integer"
+          },
+          "unavailable": {
+            "type": "integer"
+          },
+          "notReported": {
+            "type": "integer"
+          },
+          "unknown": {
+            "type": "integer"
+          },
+          "countsIncomplete": {
+            "type": "integer"
+          },
+          "note": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "counted",
+          "reportedZero",
+          "unavailable",
+          "notReported",
+          "unknown",
+          "countsIncomplete",
+          "note"
+        ]
+      },
       "ObservationPreviewList": {
         "properties": {
           "previews": {
@@ -15306,6 +15341,103 @@
           "lastCollectionAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "counted",
+              "reported_zero",
+              "unavailable",
+              "not_reported",
+              "unknown"
+            ],
+            "default": "unknown"
+          },
+          "matchesReported": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hookCalls": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "coveredFrom": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "coveredTo": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unavailableObservations": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missingReceipts": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "countsIncomplete": {
+            "type": "boolean",
+            "default": false
           }
         },
         "type": "object",
@@ -15418,6 +15550,9 @@
             },
             "type": "array"
           },
+          "coverage": {
+            "$ref": "#/components/schemas/ObservationPreviewCoverage"
+          },
           "unavailable": {
             "items": {
               "$ref": "#/components/schemas/ObservationPreviewUnavailable"
@@ -15445,6 +15580,7 @@
           "processesReporting",
           "outputs",
           "processes",
+          "coverage",
           "unavailable",
           "notes"
         ]

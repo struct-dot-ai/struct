@@ -99,3 +99,28 @@ descriptor kind before trying to fetch a package.
 See `runtime_descriptors_emit_the_configured_installation_scope_id`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+## OBS-9 — Say whether each process counted a preview
+
+A preview's status lists each process with a `coverage` state, read from the coverage receipts SDKs
+send for the preview (`struct.observations.preview.receipt` records in `logs`):
+
+- `counted`: the process matched at least once.
+- `reported_zero`: the process ran the preview and saw no match. Without receipts such a process sends
+  nothing and is not listed.
+- `unavailable`: the process could not run the preview; `reason` and `code` say why.
+- `not_reported`: a receipt stream stopped. Its latest receipt is more than 150 seconds old, or the
+  preview ended without its final receipt. `coveredTo` is that stream's last cut.
+- `unknown`: counts arrived with no receipt, as from an SDK that sends none. Such processes keep
+  today's answer.
+
+Each receipt carries the stream's running totals and a sequence, so the status reads one latest receipt
+per stream: a receipt stored twice changes nothing, and `missingReceipts` counts the sequences that never
+arrived. Once the status is final, `countsIncomplete` marks a process whose receipts report more matches
+than the counter points that arrived. The status's `coverage` summary counts processes in each state.
+A process that sent nothing at all cannot be listed.
+
+See `a_stream_is_unavailable_stale_counted_or_zero` and
+`a_process_adds_its_streams_and_reports_the_lagging_one`.
+
+Verified by: [preview_status.rs](../../crates/struct-api/src/observations/preview_status.rs)
