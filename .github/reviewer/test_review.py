@@ -166,11 +166,22 @@ class Flow(unittest.TestCase):
             user=dict(login="github-actions[bot]", type="Bot"),
             body="Review skipped.\n\n<!-- struct-review-status -->",
         ))
+        self.api.rows["issues/3/comments"].append(dict(
+            user=dict(login="github-actions[bot]", type="Bot"),
+            body="PR review failed.\n\n<!-- struct-review-status -->",
+        ))
         receipt = {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
         for base in (BASE, self.api.main):
             with self.subTest(cached=base == BASE):
                 self.api.pr["base"]["sha"] = base
                 self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, lambda *_: receipt), 9)
+
+    def test_cli_review_stops_on_changes_to_cross_directory_inputs(self):
+        self.api.rows["pulls/3/files"][0]["filename"] = "cli/src/main.ts"
+        for name in ("crates/struct-api/src/lib.rs", "docs/reference/cli.mdx", "crates/sil-core/src/lib.rs"):
+            with self.subTest(path=name), self.assertRaisesRegex(context.Skip, "Main changed"):
+                self.advance_main(dict(filename=name, status="modified"))
+                self.collect()
 
     def test_related_incomplete_or_rewritten_base_drops_delivery(self):
         self.api.rows["pulls/3/files"][0]["filename"] = "docs/guide.md"

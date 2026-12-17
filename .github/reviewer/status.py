@@ -8,6 +8,7 @@ import subprocess
 import sys
 
 from context import REPOSITORY, Skip, authorize, requester
+from findings import SHA
 from transport import GitHub
 
 
@@ -57,12 +58,7 @@ def begin(api, event, url, emit=lambda **values: None):
         if exc.code in {"head", "inactive"}:
             skipped(event["issue"]["number"], event["comment"]["id"], url, exc.code)
         return {}
-    emit(target=revision.head)
     result = {"head": revision.head}
-    check = change("POST", "check-runs", name="PR Review", head_sha=revision.head,
-                   status="in_progress", details_url=url)
-    result["check"] = int(check["id"])
-    emit(check=result["check"])
     try:
         # Scope reactions to the triggering comment so simultaneous reviews
         # cannot clear one another's progress.
@@ -72,7 +68,7 @@ def begin(api, event, url, emit=lambda **values: None):
             result["reaction"] = int(reaction["id"])
     except (RuntimeError, subprocess.TimeoutExpired):
         print("::warning::Could not add the review reaction")
-    emit(head=revision.head, reaction=result.get("reaction", ""))
+    emit(target=revision.head, reaction=result.get("reaction", ""))
     return result
 
 
@@ -118,7 +114,9 @@ def finish(number, url, env):
                  and state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"})
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:
-        check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
+        check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else None
+        if not check and env.get("TARGET"):
+            check = recover_check(env, url)
         if check:
             change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
     finally:
@@ -130,11 +128,11 @@ def finish(number, url, env):
         # Startup can fail before GitHub allocates a check.
         if failed:
             change("POST", f"{issue}/comments",
-                   body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
+                   body=f"⚠️ PR review failed. Check the [workflow logs]({url}).\n\n<!-- struct-review-status -->")
         elif not delivered:
             reason = "cancelled" if "cancelled" in results else env.get("SKIP_CODE")
             skipped(number, env["COMMENT_ID"], url, reason)
-    if check and delivered:
+    if delivered:
         if state == "APPROVED":
             # Historical audit label. The GitHub review on the current SHA is authoritative.
             try:
@@ -153,7 +151,15 @@ if __name__ == "__main__":
     url = f"https://github.com/{REPOSITORY}/actions/runs/{int(env['GITHUB_RUN_ID'])}"
     if event["repository"]["full_name"] != REPOSITORY or env["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("Unexpected repository or replay")
-    if sys.argv[1] == "begin":
+    if sys.argv[1] == "progress":
+        target = env["TARGET"]
+        if not SHA.fullmatch(target):
+            raise ValueError("Invalid target")
+        check = change("POST", "check-runs", name="PR Review", head_sha=target,
+                       status="in_progress", details_url=url)
+        with open(env["GITHUB_OUTPUT"], "a") as output:
+            print(f"check={int(check['id'])}", file=output)
+    elif sys.argv[1] == "begin":
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
         def emit(**values):
             with open(env["GITHUB_OUTPUT"], "a") as output:
@@ -162,12 +168,11 @@ if __name__ == "__main__":
         begin(api, event, url, emit)
     elif sys.argv[1] == "finish":
         if not env.get("TARGET"):
-            # A runner can disappear before exporting any job outputs. Validate
-            # the original request again before looking up this run's check.
+            # No target means progress could not start. Revalidate before
+            # clearing the reaction or reporting a startup failure.
             api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
             try:
-                number, pinned, _ = requester(api, event)
+                requester(api, event)
             except Skip:
                 sys.exit(0)
-            env["TARGET"] = pinned or api.get(f"pulls/{number}")["head"]["sha"]
         finish(int(event["issue"]["number"]), url, env)

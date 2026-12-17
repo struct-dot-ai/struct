@@ -3,7 +3,9 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import re
+import runpy
 
 from findings import Revision, SHA
 
@@ -55,7 +57,7 @@ def unchanged_scope(api, pr, current):
     if len(proposed) != pr["changed_files"]:
         return False
 
-    def roots(changes):
+    def paths(changes):
         result = set()
         for row in changes:
             if row.get("status") not in {"added", "modified", "removed", "renamed", "copied"}:
@@ -66,15 +68,21 @@ def unchanged_scope(api, pr, current):
                 root, _, rest = name.partition("/")
                 if not root or not rest:
                     return set()
-                result.add(root)
+                result.add(name)
         return result
 
-    changed, reviewed = roots(files), roots(proposed)
+    changed, reviewed = paths(files), paths(proposed)
     # Unknown roots, shared contracts, policy and engineering docs need a fresh pass.
-    independent = {"cli", "sdks", "crates", "web", "docs", "docs-tests", "image"}
-    return bool(changed and reviewed and changed <= independent
-                and changed.isdisjoint(reviewed)
-                and not (changed & {"docs", "docs-tests"} and reviewed & {"docs", "docs-tests"}))
+    if not changed or not reviewed or not all(name.startswith((
+        "cli/", "sdks/", "crates/", "web/", "docs/", "docs-tests/", "image/",
+    )) for name in changed):
+        return False
+    if {name.split("/")[0] for name in changed} & {name.split("/")[0] for name in reviewed}:
+        return False
+    # Match CI's cross-directory dependencies, including offline CLI topics
+    # and the Rust API. Load only the helper from the pinned trusted checkout.
+    scope = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/ci_scope.py"))["scope"]
+    return scope(changed).isdisjoint(scope(reviewed))
 
 
 def current_pr(api, number):

@@ -8,8 +8,10 @@ approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 The progress jobs use the workflow token on separate runners, with permission to
 update checks, reactions, labels and failure comments. They check out only trusted
 workflow code and have no environment credentials. The analysis job retains read-only
-workflow permissions. The first runner checks the requester and opens **PR Review**
-on the selected head, then adds 👀 to the command. GitHub can queue this runner.
+workflow permissions. The first runner checks the requester, selects the head
+and adds 👀 to the command. GitHub can queue this runner. Once it finishes,
+the **PR Review** check and analysis can start in parallel. Cleanup uses the
+selected head even if the check runner loses its outputs after a push.
 An authorized stale request gets a short reason and a run link. Cleanup also
 reports failure, cancellation or skipped delivery. Unrelated comments and requests
 from unauthorized users stay silent.

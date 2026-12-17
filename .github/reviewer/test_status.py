@@ -34,12 +34,10 @@ class Progress(unittest.TestCase):
         self.assertIn("no longer the PR head", change.call_args.kwargs["body"])
         change.reset_mock()
         api.main = "d" * 40  # Unrelated pushes before startup require no extra runner.
-        change.side_effect = [{"id": 6}, {"id": 7}]
+        change.side_effect = [{"id": 7}]
         self.assertEqual(status.begin(api, command(), "url"),
-                         {"head": HEAD, "check": 6, "reaction": 7})
+                         {"head": HEAD, "reaction": 7})
         change.assert_has_calls([
-            call("POST", "check-runs", name="PR Review", head_sha=HEAD,
-                 status="in_progress", details_url="url"),
             call("POST", "issues/comments/80/reactions", content="eyes"),
         ])
 
@@ -140,8 +138,13 @@ else:
             # Run the real entry point and gh subprocess. Stub reads only.
             driver = """
 from test_review import Service
-import runpy, transport
-transport.GitHub = lambda *args: Service()
+import runpy, sys, transport
+def service(*args):
+    api = Service()
+    if sys.argv[1] == "finish":
+        api.pr["head"]["sha"] = "c" * 40
+    return api
+transport.GitHub = service
 runpy.run_module("status", run_name="__main__")
 """
 
@@ -158,19 +161,23 @@ runpy.run_module("status", run_name="__main__")
             self.assertFalse(output.exists())
             notice, = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertIn("Review skipped", notice[2]["body"])
-            event.write_text(json.dumps(command()))
+            bare = command()
+            bare["comment"]["body"] = "/review"
+            event.write_text(json.dumps(bare))
             calls.write_text("")
             run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
                 JOB_RESULT="skipped", REVIEW_STATE="")
             writes = [json.loads(line) for line in calls.read_text().splitlines()]
-            self.assertEqual([m for m, _, _ in writes], ["GET", "PATCH", "GET", "DELETE", "POST"])
+            self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE", "POST"])
             self.assertIn("superseded", writes[-1][2]["body"])
-            # Failed allocation leaves only the authorization target. A failed
-            # lookup must also report the startup failure and propagate its error.
+            # The first runner persists the original target before check allocation.
+            run("begin")
+            recorded = output.read_text().splitlines()
+            self.assertEqual(recorded, ["target=" + HEAD, "reaction=71"])
             calls.write_text("")
             with self.assertRaises(subprocess.CalledProcessError):
-                run("begin", TARGET=HEAD, FAIL_CREATE="yes")
-            self.assertEqual(output.read_text().splitlines(), ["target=" + HEAD])
+                run("progress", TARGET=HEAD, FAIL_CREATE="yes")
+            self.assertEqual(output.read_text().splitlines(), recorded)
             create, = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertEqual(create[:2], ["POST", "repos/struct-dot-ai/struct/check-runs"])
             for recovery in ("missing", "error"):
@@ -189,21 +196,19 @@ runpy.run_module("status", run_name="__main__")
                     self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))
                     self.assertTrue(writes[3][1].endswith("/issues/3/comments"))
                     self.assertIn("review failed", writes[3][2]["body"])
+                    self.assertTrue(writes[3][2]["body"].endswith("<!-- struct-review-status -->"))
                     self.assertIn("actions/runs/100", writes[3][2]["body"])
 
-            output.write_text("")
-            run("begin")
+            run("progress", TARGET=HEAD)
             lines = output.read_text().splitlines()
-            self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
-            self.assertEqual(lines[2:], ["head=" + HEAD, "reaction=71"])
+            self.assertEqual(lines, recorded + ["check=100"])
             for saved, result, receipt in (
-                (1, "cancelled", ""), (2, "cancelled", ""), (4, "failure", ""),
-                (4, "success", "APPROVED"), (4, "success", "COMMENTED"),
-                (4, "success", "CHANGES_REQUESTED"),
+                (1, "cancelled", ""), (2, "cancelled", ""), (3, "failure", ""),
+                (3, "success", "APPROVED"), (3, "success", "COMMENTED"),
+                (3, "success", "CHANGES_REQUESTED"),
             ):
-                # Recover the run-specific check when later outputs are lost.
-                # Simulate the output visible when startup dies immediately
-                # after allocation or before receiving the reaction receipt.
+                # Losing the check runner's outputs cannot lose the original
+                # bare request target, even after another push.
                 step = dict(line.split("=", 1) for line in lines[:saved])
                 calls.write_text("")
                 run("finish", TARGET=step["target"], CHECK_ID=step.get("check", ""),
@@ -211,6 +216,8 @@ runpy.run_module("status", run_name="__main__")
                 writes = [json.loads(line) for line in calls.read_text().splitlines()]
                 patches = [(p, data["conclusion"]) for m, p, data in writes if m == "PATCH"]
                 expected = "success" if receipt else "failure" if result == "failure" else "cancelled"
+                if saved < 3:
+                    self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
                 self.assertEqual(patches, [("repos/struct-dot-ai/struct/check-runs/100", expected)])
                 self.assertEqual([p.split("issues/")[-1] for m, p, _ in writes if m == "DELETE"],
                                  ["comments/80/reactions/71"])
@@ -233,7 +240,7 @@ runpy.run_module("status", run_name="__main__")
                 ["POST", reactions, {"content": "+1"}],
             ])
 
-            # Feedback skips when begin never hands off a head. Recover only this run.
+            # A skipped review can recover only the check associated with its run.
             for startup in ("failure", "cancelled", "success"):
                 with self.subTest(startup=startup):
                     calls.write_text("")
@@ -261,7 +268,12 @@ runpy.run_module("status", run_name="__main__")
                     else:
                         run("finish", **params)
                     writes = [json.loads(line) for line in calls.read_text().splitlines()]
-                    self.assertEqual([m for m, _, _ in writes], ["GET", "GET", "DELETE"])
+                    expected = ["GET", "GET", "DELETE"]
+                    if recovery == "missing":
+                        # A verified delivery still counts if progress was never allocated.
+                        expected.extend(["POST", "POST", "POST"])
+                        self.assertEqual(writes[-1][2], {"content": "+1"})
+                    self.assertEqual([m for m, _, _ in writes], expected)
                     self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
                     self.assertIn("comments/80/reactions?content=eyes", writes[1][1])
                     self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))

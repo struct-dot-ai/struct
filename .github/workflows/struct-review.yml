@@ -31,11 +31,8 @@ jobs:
       contents: read
       pull-requests: read
       issues: write
-      checks: write
     outputs:
       target: ${{ steps.start.outputs.target }}
-      head: ${{ steps.start.outputs.head }}
-      check: ${{ steps.start.outputs.check }}
       reaction: ${{ steps.start.outputs.reaction }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -49,9 +46,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/reviewer/status.py begin
 
+  # Persist the selected target in begin before allocating a check. The check
+  # and analysis can start independently and cleanup can recover a missing ID.
+  progress:
+    needs: begin
+    if: needs.begin.outputs.target != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: write
+    outputs:
+      check: ${{ steps.progress.outputs.check }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - id: progress
+        name: Open the review check on the selected commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.begin.outputs.target }}
+        run: python3 -B .github/reviewer/status.py progress
+
   feedback:
     needs: begin
-    if: needs.begin.result == 'success' && needs.begin.outputs.head != '' && github.run_attempt == 1
+    if: needs.begin.result == 'success' && needs.begin.outputs.target != '' && github.run_attempt == 1
     outputs:
       review_state: ${{ steps.deliver.outputs.review_state }}
       skip_code: ${{ steps.deliver.outputs.skip_code || steps.source.outputs.skip_code || steps.collect.outputs.skip_code || steps.policy.outputs.skip_code }}
@@ -98,7 +120,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_BASE: ${{ steps.base.outputs.sha }}
-          REVIEW_HEAD: ${{ needs.begin.outputs.head }}
+          REVIEW_HEAD: ${{ needs.begin.outputs.target }}
         run: python3 -B .github/reviewer/run.py collect
       - name: Fetch the proposed commit with read-only access
         if: steps.collect.outputs.eligible == 'true'
@@ -159,7 +181,7 @@ jobs:
         run: python3 -B .github/reviewer/run.py deliver
 
   finish:
-    needs: [begin, feedback]
+    needs: [begin, progress, feedback]
     if: always() && github.run_attempt == 1 && (needs.begin.outputs.target != '' || needs.begin.result == 'failure' || needs.begin.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -180,7 +202,7 @@ jobs:
           TARGET: ${{ needs.begin.outputs.target }}
           SKIP_CODE: ${{ needs.feedback.outputs.skip_code }}
           COMMENT_ID: ${{ github.event.comment.id }}
-          CHECK_ID: ${{ needs.begin.outputs.check }}
+          CHECK_ID: ${{ needs.progress.outputs.check }}
           REACTION_ID: ${{ needs.begin.outputs.reaction }}
           BEGIN_RESULT: ${{ needs.begin.result }}
           JOB_RESULT: ${{ needs.feedback.result }}
