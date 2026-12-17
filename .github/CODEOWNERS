@@ -1,6 +1,8 @@
 # Human approval for changes to project policy and CI, including this file.
 /.github/          @nimeshmc @harshpatel333 @deepanmehta
-/engineering/      @nimeshmc @harshpatel333 @deepanmehta
+# Protect the rule-writing process. Individual product and architecture rules
+# use maintainer confirmation and the usual review requirements.
+/engineering/README.md @nimeshmc @harshpatel333 @deepanmehta
 /CONTRIBUTING.md   @nimeshmc @harshpatel333 @deepanmehta
 /SECURITY.md       @nimeshmc @harshpatel333 @deepanmehta
 /AGENTS.md         @nimeshmc @harshpatel333 @deepanmehta

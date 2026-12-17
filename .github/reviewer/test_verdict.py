@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import unittest
+from pathlib import Path
 
 from verdict import decision_hash, evaluate, owned, observed_result
 
@@ -170,8 +171,6 @@ class PolicyTests(unittest.TestCase):
     def test_owned_paths_allow_bot_review_beside_code_owner_review(self):
         for path in (
             ".github/workflows/check.yml",
-            "engineering/product/server.md",
-            "engineering/architecture/ingestion.md",
             "engineering/README.md",
             "AGENTS.md",
             ".husky/pre-commit",
@@ -192,6 +191,14 @@ class PolicyTests(unittest.TestCase):
             for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
                 with self.subTest(path=path):
                     self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "APPROVE")
+
+    def test_rule_confirmation_and_ownership_are_separate(self):
+        owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
+        for path in ("engineering/product/server.md", "engineering/architecture/cli.md"):
+            self.assertFalse(owned(path, owners))
+            self.assertEqual(evaluate(self.result, snapshot(files=[file(path)]))["verdict"], "APPROVE")
+        for path in ("engineering/README.md", ".github/REVIEW.md", ".github/CODEOWNERS"):
+            self.assertTrue(owned(path, owners))
 
     def test_sensitive_unowned_paths_and_rename_sources(self):
         for path in (

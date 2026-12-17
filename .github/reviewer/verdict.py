@@ -23,8 +23,7 @@ STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestrevie
 STEP = re.compile(r"actions/runs/[1-9][0-9]*/(?:attempts/[1-9][0-9]*/)?job/[1-9][0-9]*#step:[0-9]+:[0-9]+")
 URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 PROTECTED = re.compile(
-    r"^engineering/"
-    r"|(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
+    r"(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
     r"|(^|/)(codeowners|agents\.md|security\.md|contributing\.md|turbo\.json|pnpm-workspace\.yaml"
     r"|\.gitattributes|\.gitmodules|\.npmrc|build\.rs|rust-toolchain\.toml|package\.json|cargo\.toml"
     r"|pyproject\.toml|dockerfile[^/]*|\.env[^/]*|[^/]*entrypoint[^/]*\.sh)$"

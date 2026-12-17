@@ -63,7 +63,8 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Draft, bot requester, unrelated comment, stale event or replay | No paid review |
 | External contributor or fork | Wait for a maintainer or admin to comment `/review`. Require human review |
 | Abbreviated SHA or push before a pinned request starts | Skip before analysis |
-| Change to `engineering/` | A bot approval still requires human code-owner review before merge |
+| Update a product or architecture page | Ask about each changed rule without maintainer confirmation. An otherwise eligible review can approve after confirmation. |
+| Edit `engineering/README.md` or reviewer policy | A bot approval still requires human code-owner review before merge |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
 | Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |

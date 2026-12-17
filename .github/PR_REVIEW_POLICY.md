@@ -18,6 +18,8 @@ The author cannot mark a change as standard. All of these conditions must hold.
 - For each changed product or architecture rule check current maintainer confirmation
   in the description or discussion. An author with Maintain or Admin access may
   confirm intent. Ask once per missing choice, inline where possible.
+  A product or architecture page alone does not require another owner review.
+  The guide to writing rules and the review machinery still do.
 - [Review](REVIEW.md) and [verification](VERIFYING.md) must find a routine change
   with clear intent, adequate evidence and no warnings or errors. Assess open
   discussions on their merits. Informational notes are allowed. A sensitive path
