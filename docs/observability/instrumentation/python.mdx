@@ -199,7 +199,7 @@ When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on 
 
 With all three settings off, older ddtrace releases are not affected.
 
-**Start ddtrace before Struct in code.** If your code starts ddtrace itself rather than using `ddtrace-run`, put `import ddtrace.auto` (or `ddtrace.patch_all()`) before `struct.init()`:
+**Start ddtrace before Struct in code.** If your code starts ddtrace itself rather than using `ddtrace-run`, put `import ddtrace.auto` (or `ddtrace.patch_all()`) before `struct.init()`. With `struct.init(..., defer_start=True)`, as in [Servers that fork workers](#servers-that-fork-workers), it must come before `struct.start()`:
 
 ```python
 import ddtrace.auto  # first: ddtrace patches your libraries

@@ -116,8 +116,9 @@ Verified by: Gap — No automated test runs gunicorn, Celery or RQ workers; the 
 ## PY-RUNTIME-9 — Start after ddtrace patches
 
 Full-app mode reads ddtrace's patched-module list once, when it activates. An application that
-starts both tracers in code must import `ddtrace.auto` or call `ddtrace.patch_all()` before
-`init()`. Otherwise ddtrace has patched nothing yet, the SDK instruments the same libraries, and
+starts both tracers in code must import `ddtrace.auto` or call `ddtrace.patch_all()` before the
+SDK activates: before a non-deferred `init()`, or before `start()` after a deferred `init()`,
+which only saves configuration. Otherwise ddtrace has patched nothing yet, the SDK instruments the same libraries, and
 both tracers record the same calls: ddtrace records the OpenTelemetry framework hooks as extra
 spans, and an outgoing request carries a `traceparent` and `x-datadog-*` headers that name two
 different traces. Under `ddtrace-run`, ddtrace patches before application code runs.

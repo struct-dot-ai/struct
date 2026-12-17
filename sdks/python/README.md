@@ -736,13 +736,17 @@ it is. It includes a
 `service.instance.id` so replicas stay distinguishable; an ID from
 `OTEL_RESOURCE_ATTRIBUTES` is preserved.
 
-In pre-fork servers (for example `gunicorn --preload`), create host OpenTelemetry
-providers and call `struct.init()` inside each worker (`post_fork`). Alternatively,
-save options with `struct.init(..., defer_start=True)` in the master and call
-`struct.start()` in each worker, after its host OTel setup. Deferred configuration
-creates no telemetry resources; repeated `init()` does not activate it. Call
-`struct.shutdown()` from the worker's exit hook. Preloaded agent/tool decorators
-activate when the worker starts.
+In pre-fork servers (for example `gunicorn --preload`), save options with
+`struct.init(..., defer_start=True)` in the master before it imports decorated
+code, and call `struct.start()` in each worker (`post_fork`), after its host OTel
+setup. Deferred configuration creates no telemetry resources; repeated `init()`
+does not activate it. Call `struct.shutdown()` from the worker's exit hook.
+Agent/tool decorators applied after the deferred `init()` activate when the worker
+starts; decorators applied before any `init()` stay no-ops. An app created in the
+master before `start()` needs its framework instrumentor applied in the worker (for
+example `FlaskInstrumentor.instrument_app(app)`). Calling `struct.init()` in each
+worker instead also works when the worker imports the decorated code and creates the
+app after it.
 
 Forking an already-active telemetry pipeline is not a supported recovery mode:
 child `init()`/`start()` leaves Observations inactive and does not repair inherited
@@ -889,8 +893,9 @@ drop the `struct.tool()` spans inside `struct.agent()`, and the logs or metrics 
 can make some app HTTP requests fail with
 `AttributeError: 'int' object has no attribute 'sampled'` (seen with 3.19.9 and
 4.0.4). When your code starts ddtrace itself, `import ddtrace.auto` (or
-`ddtrace.patch_all()`) must come before `struct.init()`; in the other order both
-tracers instrument the same libraries.
+`ddtrace.patch_all()`) must come before `struct.init()`, or before `struct.start()`
+after a deferred `init()`; in the other order both tracers instrument the same
+libraries.
 
 ### Zero-code activation
 
