@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use struct_observation_codec::format2::{
-    Aggregate, AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event,
-    Liveness, MetricPoint, Refusals, Scope, Span, StatusCode, Trailer,
+    parse, Aggregate, AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event,
+    Liveness, MetricPoint, RecordKind, Refusals, Scope, Span, StatusCode, Trailer,
 };
 use struct_observation_codec::{
     Binding, Definition, EncodingDefinition, FieldState, FieldValue, MetricDefinition,
@@ -169,6 +169,11 @@ fn contributor(fields: usize) -> String {
 /// As many spans as fit, each created by [`CREATOR`] with `contributions - 1` more contributions
 /// of `fields` missing values each.
 fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
+    spans_of(MAX_RECORDS, contributions, fields)
+}
+
+/// [`span_batch`], with at most `spans` spans.
+fn spans_of(spans: usize, contributions: usize, fields: usize) -> Vec<u8> {
     let creator = SpanDefinition::from_json(CREATOR.as_bytes()).unwrap();
     let more = SpanDefinition::from_json(contributor(fields).as_bytes()).unwrap();
     let mut encoder = BatchEncoder::new(&header()).unwrap();
@@ -182,7 +187,7 @@ fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
             fields: if index == 0 { &[] } else { &missing },
         })
         .collect();
-    for index in 0..MAX_RECORDS as u64 {
+    for index in 0..spans as u64 {
         let added = encoder.add_span(&Span {
             trace_id: [7; 16],
             span_id: (index + 1).to_le_bytes(),
@@ -204,10 +209,54 @@ fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
     finish(encoder)
 }
 
+/// `payload` with every span record's body replaced by `change` of it, its frame length fixed.
+fn reframe(payload: &[u8], change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    let batch = parse(payload).unwrap();
+    let mut out = Vec::with_capacity(payload.len() + MAX_RECORDS);
+    let mut done = 0;
+    for frame in batch
+        .records
+        .iter()
+        .filter(|frame| frame.kind == RecordKind::Span)
+    {
+        let start = frame.body.as_ptr() as usize - payload.as_ptr() as usize;
+        let length = varint(frame.body.len()).len();
+        out.extend_from_slice(&payload[done..start - length]);
+        let body = change(frame.body);
+        out.extend_from_slice(&varint(body.len()));
+        out.extend_from_slice(&body);
+        done = start + frame.body.len();
+    }
+    out.extend_from_slice(&payload[done..]);
+    out
+}
+
+fn varint(mut value: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            bytes.push(byte);
+            return bytes;
+        }
+        bytes.push(byte | 0x80);
+    }
+}
+
+/// The most the heap held above its level before while `unpacked_charge` read `payload`, and
+/// the charge.
+fn estimated(payload: &[u8]) -> (usize, usize) {
+    let before = LIVE.load(Ordering::SeqCst);
+    PEAK.store(before, Ordering::SeqCst);
+    let charge = process::unpacked_charge(payload);
+    (PEAK.load(Ordering::SeqCst) - before, charge)
+}
+
 /// The most the heap held above its level before, while `payload` was processed and everything it
 /// writes was built and kept (event rows, span inserts, metric and log requests), as a writer
 /// waiting on ClickHouse and the collector keeps them.
-fn held(payload: &[u8], known: &[String]) -> usize {
+fn held(payload: &[u8], known: &[String], refusals: bool) -> usize {
     let definitions: HashMap<_, _> = known
         .iter()
         .map(|text| {
@@ -224,7 +273,7 @@ fn held(payload: &[u8], known: &[String]) -> usize {
         &definitions,
         struct_observation_codec::MAX_OTLP_BYTES,
     );
-    if let Some(refused) = processed.refused.first() {
+    if let Some(refused) = processed.refused.first().filter(|_| !refusals) {
         panic!(
             "{} records refused: {}",
             processed.refused.len(),
@@ -256,6 +305,36 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
     ];
     let one = |text: &str| vec![text.to_string()];
     let spans = |fields| vec![CREATOR.to_string(), contributor(fields)];
+    let wide = spans(128);
+    let trailing = |body: &[u8]| [body, &[0]].concat();
+    let cut = |body: &[u8]| body[..body.len() - 1].to_vec();
+    let refused_cases = [
+        (
+            "spans of 256 contributions, 128 missing fields",
+            wide.clone(),
+            span_batch(256, 128),
+        ),
+        (
+            "spans of 256 contributions, 128 missing fields, a trailing byte in each",
+            wide.clone(),
+            reframe(&span_batch(256, 128), trailing),
+        ),
+        (
+            "one span of 256 contributions, 128 missing fields, and a trailing byte",
+            wide.clone(),
+            reframe(&spans_of(1, 256, 128), trailing),
+        ),
+        (
+            "one span of 256 contributions, 128 missing fields, its last value cut",
+            wide.clone(),
+            reframe(&spans_of(1, 256, 128), cut),
+        ),
+        (
+            "spans of 256 contributions, 128 missing fields, each one's last value cut",
+            wide.clone(),
+            reframe(&span_batch(256, 128), cut),
+        ),
+    ];
     let cases = [
         (
             "4,096 zero-field events",
@@ -295,12 +374,26 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             span_batch(2, 8),
         ),
     ];
-    for (name, known, payload) in cases {
-        let held = held(&payload, &known);
-        let charge = process::unpacked_charge(&payload);
+    let all = cases
+        .into_iter()
+        .map(|(name, known, payload)| (name, known, payload, false))
+        .chain(
+            refused_cases
+                .into_iter()
+                .map(|(name, known, payload)| (name, known, payload, true)),
+        );
+    for (name, known, payload, refusals) in all {
+        let (estimating, charge) = estimated(&payload);
+        let framing = payload.len() * 12;
+        let held = held(&payload, &known, refusals);
         println!(
-            "{name}: {} packed bytes, held {held}, charged {charge}",
+            "{name}: {} packed bytes, estimating held {estimating} of {framing}, processing held \
+             {held}, charged {charge}",
             payload.len()
+        );
+        assert!(
+            estimating <= framing,
+            "{name}: estimating held {estimating} bytes within {framing}"
         );
         assert!(
             held <= charge,

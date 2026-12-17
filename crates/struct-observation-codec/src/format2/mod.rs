@@ -41,9 +41,10 @@ pub use parse::{
 };
 pub use record::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,
-    decode_event, decode_metric_point, decode_span, record_refs, DecodedAggregate, DecodedBuckets,
-    DecodedContribution, DecodedEvent, DecodedExponentialHistogram, DecodedLink,
-    DecodedMetricPoint, DecodedSpan, RecordContext, RecordError, RecordRefs, Standalone,
+    decode_event, decode_metric_point, decode_span, record_refs, span_extent, DecodedAggregate,
+    DecodedBuckets, DecodedContribution, DecodedEvent, DecodedExponentialHistogram, DecodedLink,
+    DecodedMetricPoint, DecodedSpan, RecordContext, RecordError, RecordRefs, SpanExtent,
+    Standalone,
 };
 pub use traces::{plan_traces, write_traces, TraceInput, TracesPlan};
 

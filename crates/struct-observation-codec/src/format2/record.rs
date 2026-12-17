@@ -715,6 +715,68 @@ fn span_refs<'a>(
     Ok(())
 }
 
+/// What reading a span record's body ([`decode_span`]) can hold: its contributions, and the values
+/// they and its links carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanExtent {
+    pub contributions: usize,
+    pub values: usize,
+}
+
+/// The [`SpanExtent`] of a span record, read without allocating. Each contribution counts its
+/// definition's whole signature once its slot is read, as decoding sizes its values then, so a
+/// record that fails partway (a trailing byte, a cut value) counts everything decoding would have
+/// held before it failed.
+pub fn span_extent<'a>(context: &impl RecordContext<'a>, record: &[u8]) -> SpanExtent {
+    let mut extent = SpanExtent::default();
+    let _ = span_walk(context, &mut Reader::new(record), &mut extent);
+    extent
+}
+
+fn span_walk<'a>(
+    context: &impl RecordContext<'a>,
+    reader: &mut Reader<'_>,
+    extent: &mut SpanExtent,
+) -> Checked<()> {
+    body(reader.varint())?;
+    nonzero_span_id(reader)?;
+    optional_span_id(reader)?;
+    flags32(reader)?;
+    body(reader.string())?;
+    body(reader.zigzag())?;
+    body(reader.varint())?;
+    body(reader.u8())?;
+    body(reader.string())?;
+    body(reader.u8())?;
+    let link_count = body(reader.count())?;
+    if link_count > MAX_LINKS {
+        return mismatch("too many links");
+    }
+    for _ in 0..link_count {
+        body(reader.array::<16>())?;
+        body(reader.array::<8>())?;
+        body(reader.string())?;
+        flags32(reader)?;
+        let attributes = body(attributes(reader, Some(MAX_SMALL_ATTRIBUTES)))?;
+        extent.values = extent.values.saturating_add(attributes.len());
+    }
+    let contribution_count = body(reader.count())?;
+    if contribution_count > MAX_CONTRIBUTIONS {
+        return mismatch("too many contributions");
+    }
+    for _ in 0..contribution_count {
+        let slot = body(reader.varint())?;
+        let Some(entry) = context.entry(slot) else {
+            return mismatch("slot out of range");
+        };
+        extent.contributions = extent.contributions.saturating_add(1);
+        extent.values = extent.values.saturating_add(entry.signature_len());
+        body(reader.u8())?;
+        each_field(reader, entry, true, |_| {})?;
+    }
+    Ok(())
+}
+
 /// A record's context kept apart from its batch: the record header and the entries and trace
 /// IDs it names, under their original slot numbers and indexes. A dead-lettered record decodes
 /// through this exactly as it would have in its batch.
