@@ -1,7 +1,7 @@
 //! A seam for writers that share one ClickHouse table but not one process: several copies of a
-//! consumer combining event rows ([`crate::combine`]) each remember only the seeds they stored
-//! themselves, so a batch sent to two of them would be stored twice. A [`SharedSeeds`] is what
-//! they share instead. The combined writer asks it once per group, before the group's insert, and
+//! consumer combining event rows ([`crate::combine`]) each keep their own seed cache, including the
+//! seeds loaded from the table at startup, so a batch resent to another active copy can be stored
+//! twice. A [`SharedSeeds`] is what they share instead. The combined writer asks it once per group, before the group's insert, and
 //! tells it when it is done with each seed.
 //!
 //! The writer's default is none: one process sees every batch, and its own memory of the seeds it
