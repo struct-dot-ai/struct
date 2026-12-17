@@ -21,8 +21,6 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 **Evidence to check**
 - Bound shutdown by the default deadline (P1) · show the scenario, inputs, environment, expected and observed results for the reviewed head.
 
-Feedback only
-
 </details>
 
 Inline question on the changed line
@@ -47,7 +45,5 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 
 ### Re-review
 - Bound shutdown by the default deadline (P1) · live evidence addressed.
-
-Feedback only
 
 </details>

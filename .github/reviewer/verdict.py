@@ -770,7 +770,8 @@ def live_proof(detail, context):
     )
 
 
-def matrix(result, old, state, context, warnings, updates, docs_only, reasons):
+def matrix(result, old, state, context, warnings, updates, docs_only):
+    scope_hold = False
     # A test can describe existing runtime behavior while changing no product code.
     # Limit this exception to human-reviewed changes and check both sides of renames.
     verification_only = all(
@@ -832,8 +833,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only, reasons):
                 behavioral or (field == "code" and not docs_only)
             ):
                 # The omission needs human judgment even when well explained.
-                if "verification scope" not in reasons:
-                    reasons.append("verification scope")
+                scope_hold = True
             if gap:
                 gaps.append(field)
                 warnings.append(f"{title} · {fix}.")
@@ -846,7 +846,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only, reasons):
                 updates.append(f"{title} · {field} evidence addressed.")
         state["requirements"].append({"key": key, "title": row["title"], "change": change, "gaps": gaps})
         rows.append(f"| {title} · {change.replace('_', ' ')} | " + " | ".join(columns) + " |")
-    return rows
+    return rows, scope_hold
 
 
 def findings(result, old, state, names, updates):
@@ -928,7 +928,7 @@ def evaluate(result, context):
         warnings, updates = [], []
         choices = decisions(result, previous, state, comments, warnings)
         questions = list(warnings)
-        rows = matrix(
+        rows, scope_hold = matrix(
             result,
             previous,
             state,
@@ -936,10 +936,14 @@ def evaluate(result, context):
             warnings,
             updates,
             all(name.lower().endswith((".md", ".txt", ".rst")) for name in names),
-            reasons,
         )
         inline, notes = findings(result, previous, state, names, updates)
-        blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
+        if scope_hold:
+            reasons.append("confirm verification scope")
+        # A comment alone would leave an earlier approval on this head active.
+        blocked = warnings or (scope_hold and context.get("prior_approval")) or any(
+            f["severity"] != "INFO" for f in state["findings"]
+        )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
         # GitHub owns the review state. A policy hold must not masquerade
         # as a second set of code findings or a submitted change request.

@@ -76,7 +76,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     recommendation = evaluate(result, packet)
     approve = False
     adverse = recommendation["verdict"] == "REQUEST_CHANGES"
-    reason = "Feedback only"
+    reason = ""
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
         checks = [row.get("conclusion") for row in packet["checks"]
@@ -88,7 +88,6 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:
-            reason = "Approved"
             approve = True
     body = recommendation["summary"]
     # No workflow output or model text can supply arbitrary GitHub request fields.
@@ -169,7 +168,8 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
         summary = summary.rstrip() + "\n\n### Additional findings outside the diff\n\n" + "\n".join(notes)
     if separator:
         verification = separator + verification
-        verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
+        if reason:
+            verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
     fields["body"] = "\n\n".join(filter(None, (
         summary.rstrip(), verification, f"<!-- struct-review-v1:{marker} -->",
     )))

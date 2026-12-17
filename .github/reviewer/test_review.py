@@ -559,6 +559,16 @@ class Flow(unittest.TestCase):
         self.assertIn("N/A", fields["body"])
         self.assertNotIn("⚠️", fields["body"])
         self.assertNotIn("Changes requested", fields["body"])
+        # Unverifiable positive claims also hold approval. Keep the reason
+        # in the evidence table even when the affected paths are tests.
+        row["live"] = cell("pass", "Observed a locally packed CLI but the revision is missing.")
+        check, approved, adverse = run.payload(revision, self.api.pr, packet, result, "2", policy=self.fail)
+        self.assertTrue(adverse)
+        self.assertFalse(approved)
+        summary, verification = check["body"].split("<details>")
+        self.assertEqual(summary.strip(), result["summary"])
+        self.assertIn("Unverified", verification)
+        row["live"] = cell("na", "Only tests and examples changed. Routing is unchanged.")
         for change in ({"filename": "cli/src/router.mjs"},
                        {"status": "renamed", "previous_filename": "cli/src/router.mjs"}):
             with self.subTest(change=change):

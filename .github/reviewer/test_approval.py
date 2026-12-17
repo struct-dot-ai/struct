@@ -46,6 +46,8 @@ class Delivery(unittest.TestCase):
         def send(number, fields, *, approve=False, supersede=False):
             self.assertEqual(fields["commit_id"], HEAD)
             self.assertNotIn("event", fields)
+            self.assertNotIn("Feedback only", fields["body"])
+            self.assertNotIn("\nApproved\n", fields["body"])
             submitted.append("superseded" if supersede else approve)
             return {"state": receipt or ("APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"),
                     "commit_id": HEAD, "id": 20}
@@ -91,6 +93,15 @@ class Delivery(unittest.TestCase):
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")
+
+    def test_verification_hold_supersedes_previous_approval_on_same_head(self):
+        result = sample_result()
+        result["requirements"][0]["live"] = {
+            "status": "na", "detail": "Only assertions for the existing route have changed.",
+        }
+        packet = dict(result=result, files=[file("cli/tests/routes.test.mjs")])
+        self.assertFalse(self.submit(**packet))
+        self.assertEqual(self.submit(**packet, prior_approval=True), "superseded")
 
     def test_head_change_before_approval_prevents_write(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
