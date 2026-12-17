@@ -58,15 +58,21 @@ const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","
 const TEXT: &str = r#"{"version":1,"kind":"event","definition_id":"def_text","output_id":"out_text","event_name":"request","severity":"INFO","fields":[{"name":"route","type":"string"},{"name":"status","type":"int"},{"name":"took","type":"float"}],"static":[]}"#;
 
 fn header() -> BatchHeader<'static> {
+    header_for("acme-api")
+}
+
+/// A header naming `service` as its `service.name`.
+fn header_for(service: &'static str) -> BatchHeader<'static> {
+    let resource: &'static [_] = Box::leak(Box::new([(
+        "service.name",
+        AttributeValue::Scalar(Value::Str(service)),
+    )]));
     BatchHeader {
         stream_id: [5; 16],
         sequence: 1,
         seed: [6; 16],
         base_time_ns: BASE,
-        resource: &[(
-            "service.name",
-            AttributeValue::Scalar(Value::Str("acme-api")),
-        )],
+        resource,
         resource_schema_url: "",
         scope: Scope {
             name: "struct.capture",
@@ -99,8 +105,18 @@ fn finish(encoder: BatchEncoder) -> Vec<u8> {
 /// `records` events under `definition`, each with `fields`, all at the batch's base time with no
 /// trace context: the densest framing the format allows.
 fn batch(definition: &str, records: usize, fields: &[FieldValue<'_>]) -> Vec<u8> {
+    batch_of(&header(), definition, records, fields)
+}
+
+/// [`batch`] under `header`.
+fn batch_of(
+    header: &BatchHeader<'_>,
+    definition: &str,
+    records: usize,
+    fields: &[FieldValue<'_>],
+) -> Vec<u8> {
     let definition = EncodingDefinition::from_json(definition.as_bytes()).unwrap();
-    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let mut encoder = BatchEncoder::new(header).unwrap();
     let slot = encoder.add_event_definition(&definition, &BINDING).unwrap();
     for _ in 0..records {
         encoder
@@ -232,6 +248,16 @@ fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
 
 /// [`span_batch`], with at most `spans` spans.
 fn spans_of(spans: usize, contributions: usize, fields: usize) -> Vec<u8> {
+    spans_saying(spans, contributions, fields, "")
+}
+
+/// [`spans_of`], each span with `status_message` (and the same trace state).
+fn spans_saying(
+    spans: usize,
+    contributions: usize,
+    fields: usize,
+    status_message: &str,
+) -> Vec<u8> {
     let creator = SpanDefinition::from_json(CREATOR.as_bytes()).unwrap();
     let more = SpanDefinition::from_json(contributor(fields).as_bytes()).unwrap();
     let mut encoder = BatchEncoder::new(&header()).unwrap();
@@ -251,11 +277,11 @@ fn spans_of(spans: usize, contributions: usize, fields: usize) -> Vec<u8> {
             span_id: (index + 1).to_le_bytes(),
             parent_span_id: None,
             flags: 0,
-            trace_state: "",
+            trace_state: status_message,
             start_unix_nano: BASE,
             duration_ns: 0,
             status_code: StatusCode::Unset,
-            status_message: "",
+            status_message,
             completion: Completion::Ended,
             links: &[],
             contributions: &each,
@@ -366,6 +392,9 @@ fn held(payload: &[u8], known: &[String], refusals: bool) -> (usize, usize, usiz
     drop((held_back, processed));
     (peak, letters, charge)
 }
+
+/// A legal resource attribute or span text of 4,096 characters.
+static LONG_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "a".repeat(4_096));
 
 #[test]
 fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
@@ -507,6 +536,16 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             "spans of 2 contributions, 8 missing fields",
             spans(8),
             span_batch(2, 8),
+        ),
+        (
+            "2,048 zero-field events, a 4,096-character service name",
+            one(EMPTY),
+            batch_of(&header_for(&LONG_NAME), EMPTY, 2_048, &[]),
+        ),
+        (
+            "spans of 256 contributions, no fields, a 2,048-character trace state and status message",
+            spans(0),
+            spans_saying(MAX_RECORDS, 256, 0, &LONG_NAME[..2_048]),
         ),
     ];
     let all = cases

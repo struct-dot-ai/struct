@@ -181,14 +181,22 @@ Without Kafka, the server's in-process queue is a single partition whose bytes b
 batches in flight. The consumer takes every batch the queue hands out at once, without the
 per-partition window of 16 batches and 256 KiB. A batch then waits for room in
 `STRUCT_INGEST_UNPACKED_BYTES` (256 MiB a core, at most 1/16 of the memory the process may use, at
-least 256 MiB) before its definitions are looked up or it is decoded. It reserves the larger of 12
-times its packed size and what its records decode to, plus 4 KiB: 640 bytes for each record and
-each span contribution, and 32 bytes for each value they carry, counted from the definition table's
-signatures, and each histogram bucket a metric point declares (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
+least 256 MiB) before its definitions are looked up or it is decoded. It reserves the largest of 12
+times its packed size, the most its framing allocates (the parser's peak: up to 32 bytes for each
+2-byte record) and what its records decode to, plus 4 KiB. What records decode to is 640 bytes for
+each record and each span contribution, 32 bytes for each value they carry, counted from the
+definition table's signatures, and each histogram bucket a metric point declares, plus the text each
+row repeats: the service name in every event and span row, and a span's trace state and status
+message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
 a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
 packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
-reservation through its writes and their retries, and gives it back once it is written, refused,
-or dropped by a stop. It takes this room before the definitions' room and never holds room while it
+reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
+retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
+batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
+letters are built from: its frames, letters and refusals, the letters it builds and holds while
+the dead-letter queue is full, and delivery's account of each letter (a pending answer, and a place
+in the list of letters to write again). It gives that back once its dead letters are written, or
+when a stop drops it. It takes this room before the definitions' room and never holds room while it
 waits for more: it frames its records within its size's share and gives that back before it waits
 for its whole charge. A charge above the bound takes all of it, so the batch runs alone. A waiting
 batch keeps its queue bytes, so a full queue answers ingest's retryable `503` while ClickHouse is

@@ -587,9 +587,11 @@ impl<'b> Processed<'b> {
     /// What this batch holds of the unpacked bound after [`Self::release_decoded`], while its dead
     /// letters are written: its frames, letters and refusals, and the letter it builds and the one
     /// it holds while the dead-letter queue is full, each at most the batch's header and tables
-    /// with its largest record, plus [`settings::UNPACKED_PER_BATCH`]. A letter handed to the
-    /// queue is the queue's, which holds a fixed number of them, as the collector's queue holds
-    /// requests.
+    /// with its largest record, plus [`settings::UNPACKED_PER_BATCH`]. Delivery keeps its own
+    /// account of each letter too: a delivery waiting for its answer, and a letter answered
+    /// `false` kept in a growing list until it is written again ([`DELIVERY_BYTES_PER_LETTER`]
+    /// and two of a [`Letter`]). A letter handed to the queue is the queue's, which holds a fixed
+    /// number of them, as the collector's queue holds requests.
     pub fn letters_charge(&self) -> usize {
         let letter = match &self.batch {
             Some(batch) => {
@@ -616,6 +618,11 @@ impl<'b> Processed<'b> {
             .saturating_add(self.letters.capacity() * std::mem::size_of::<Letter>())
             .saturating_add(self.refused.capacity() * std::mem::size_of::<Refusal>())
             .saturating_add(letter.saturating_mul(queued))
+            .saturating_add(
+                self.letters
+                    .len()
+                    .saturating_mul(DELIVERY_BYTES_PER_LETTER + 2 * std::mem::size_of::<Letter>()),
+            )
             .saturating_add(settings::UNPACKED_PER_BATCH)
     }
 
@@ -684,6 +691,9 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
 const LETTER_BYTES: usize = 1024;
 /// What a dead letter adds for each definition it keeps: its slot number and length.
 const LETTER_BYTES_PER_ENTRY: usize = 16;
+/// What delivering one dead letter keeps while its answer is awaited: the boxed wait for the
+/// sink's answer and its place among the batch's pending deliveries.
+const DELIVERY_BYTES_PER_LETTER: usize = 160;
 
 fn varint_len(value: usize) -> usize {
     (usize::BITS - value.max(1).leading_zeros()).div_ceil(7) as usize
@@ -706,7 +716,8 @@ pub fn framing_charge(bytes: &[u8]) -> usize {
 /// covers what framing allocates before it fails. A record (and each contribution of a span) counts
 /// [`settings::UNPACKED_PER_RECORD`], and each value it carries [`settings::UNPACKED_PER_FIELD`]:
 /// a record framed in six bytes still builds a whole row, and a missing value takes no packed
-/// byte but is still decoded. Events name their entry first, whose signature gives their values;
+/// byte but is still decoded. Text every row repeats counts once per row: the service name in each
+/// event and span row, and a span's trace state and status message in each of its rows. Events name their entry first, whose signature gives their values;
 /// a metric point and a span are walked without allocating, a metric point counting its signature
 /// and each histogram bucket, a span each contribution's whole signature as soon as its slot is
 /// read, so a record that fails partway still counts what decoding it holds.
@@ -715,11 +726,12 @@ pub fn unpacked_charge(bytes: &[u8]) -> usize {
     let Ok(batch) = parse(bytes) else {
         return framing.saturating_add(settings::UNPACKED_PER_BATCH);
     };
-    let (mut records, mut fields) = (0usize, 0usize);
+    let (mut records, mut fields, mut rows, mut repeated) = (0usize, 0usize, 0usize, 0usize);
     for frame in &batch.records {
         records += 1;
         match frame.kind {
             RecordKind::Event => {
+                rows += 1;
                 fields += leading_varint(frame.body)
                     .and_then(|slot| batch.entry(slot))
                     .map_or(0, |entry| entry.signature().count());
@@ -729,12 +741,20 @@ pub fn unpacked_charge(bytes: &[u8]) -> usize {
                 let extent = span_extent(&batch, frame.body);
                 records += extent.contributions;
                 fields += extent.values;
+                rows += extent.contributions;
+                repeated =
+                    repeated.saturating_add(extent.contributions.saturating_mul(extent.span_text));
             }
         }
     }
+    // Every event and span row repeats the service name, and each of a span's rows its trace state
+    // and status message: text the packed batch holds once.
+    let service = typed::service_name(&batch.header).len();
+    let repeated = repeated.saturating_add(rows.saturating_mul(service + varint_len(service)));
     let decoded = records
         .saturating_mul(settings::UNPACKED_PER_RECORD)
-        .saturating_add(fields.saturating_mul(settings::UNPACKED_PER_FIELD));
+        .saturating_add(fields.saturating_mul(settings::UNPACKED_PER_FIELD))
+        .saturating_add(repeated);
     framing
         .max(decoded)
         .saturating_add(settings::UNPACKED_PER_BATCH)

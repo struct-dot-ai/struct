@@ -692,11 +692,13 @@ impl<'a> SpanVisitor<'a> for RecordRefs {
 }
 
 /// What reading a span record's body ([`decode_span`]) can hold: its contributions, and the values
-/// they and its links carry.
+/// they and its links carry, and the bytes of its trace state and status message, which each of
+/// its rows repeats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanExtent {
     pub contributions: usize,
     pub values: usize,
+    pub span_text: usize,
 }
 
 /// The [`SpanExtent`] of a span record, read without allocating. Each contribution counts its
@@ -710,6 +712,10 @@ pub fn span_extent<'a>(context: &impl RecordContext<'a>, record: &[u8]) -> SpanE
 }
 
 impl<'a> SpanVisitor<'a> for SpanExtent {
+    fn text(&mut self, bytes: usize) {
+        self.span_text = self.span_text.saturating_add(bytes);
+    }
+
     fn link(&mut self, attributes: usize) {
         self.values = self.values.saturating_add(attributes);
     }
@@ -726,6 +732,8 @@ impl<'a> SpanVisitor<'a> for SpanExtent {
 trait SpanVisitor<'a> {
     /// The trace reference, as written (0 for none).
     fn trace(&mut self, _trace_ref: u64) {}
+    /// The length of the span's trace state, then of its status message.
+    fn text(&mut self, _bytes: usize) {}
     /// A link's attribute count.
     fn link(&mut self, _attributes: usize) {}
     /// A contribution's slot and the entry it names, before its values are read.
@@ -743,11 +751,11 @@ fn walk_span<'a>(
     nonzero_span_id(reader)?;
     optional_span_id(reader)?;
     flags32(reader)?;
-    body(reader.string())?;
+    visitor.text(body(reader.string())?.len());
     body(reader.zigzag())?;
     body(reader.varint())?;
     body(reader.u8())?;
-    body(reader.string())?;
+    visitor.text(body(reader.string())?.len());
     body(reader.u8())?;
     let link_count = body(reader.count())?;
     if link_count > MAX_LINKS {
