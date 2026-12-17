@@ -23,8 +23,9 @@ one minute through 30 days. Reject invalid inputs with exit 2 before making requ
 
 Report ordinary span and log counts, recognized HTTP instrumentation, target preparation,
 configuration polling and delivery separately. Keep unknowns distinct from zero counts.
-Show partial reads and access limits. A capture on one instance and a transform problem on
-another can coexist. A metric name alone cannot establish a capture. A historical capture
+Show partial reads and access limits. A capture can coexist with a transform issue or an
+unresolved binding on another enabled Observation. Report both. A metric registration or
+span output problem alone does not imply a failed target binding. A metric name alone cannot establish a capture. A historical capture
 cannot establish current polling or identify the installed revision.
 
 Exit 0 means a report was produced. Keep the telemetry counts if Observation access

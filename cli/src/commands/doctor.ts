@@ -109,11 +109,18 @@ function diagnose(evidence: Awaited<ReturnType<typeof readScope>>) {
     ({ conditionKey }) =>
       conditionKey === 'process:transform' || conditionKey.startsWith('transform:')
   );
+  // Node reports binding:<id> and Python appends the owner. Keep per-output
+  // failures separate, even when the same Observation is unhealthy.
+  const bindingIssue = items.some(
+    (item) =>
+      item.enabled && item.healthIssues?.some((issue) => issue.conditionKey.startsWith('binding:'))
+  );
   const configurationIssue = issues.some(({ conditionKey }) => conditionKey === 'configuration');
   return {
     scopeId: verification?.scope.id ?? null,
     verification: typeof evidence === 'string' ? evidence : truncated ? 'partial' : 'complete',
-    targetPreparation: transformIssue ? 'issue_reported' : captured ? 'capture_seen' : 'unknown',
+    targetPreparation:
+      transformIssue || bindingIssue ? 'issue_reported' : captured ? 'capture_seen' : 'unknown',
     configurationPolling: configurationIssue ? 'issue_reported' : 'unknown',
     delivery: captured
       ? 'captured'

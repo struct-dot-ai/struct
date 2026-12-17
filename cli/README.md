@@ -51,6 +51,7 @@ changes the app or publishes an Observation.
   `null` means Struct couldn't filter that signal by environment. An HTTP
   instrumentation scope suggests automatic tracing is working.
 - Look for `issue_reported` under target preparation or configuration polling.
+  A transform or target binding failure can coexist with a successful capture.
   For a published revision, a ready artifact means only that a download is available.
 - A recent Observation event or span shows a capture worked on at least one instance.
   A matching metric name alone is weaker evidence because app code can emit that name.
