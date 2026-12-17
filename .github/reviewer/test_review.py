@@ -886,6 +886,8 @@ class Flow(unittest.TestCase):
         self.assertNotIn(inline["body"], fields["body"])
         self.assertEqual(summary.count("Check the related guide."), 1)
         self.assertEqual(summary.count(deferred["body"]), 1)
+        self.assertIn("\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)", summary)
+        self.assertIn("\n\n----\n\nResolve the WARNING or ERROR findings.", summary)
         self.assertIn("L10–12", summary)
         self.assertIn("⚠️ **WARNING**", summary)
 

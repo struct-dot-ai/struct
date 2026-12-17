@@ -4,6 +4,10 @@ Synthetic input and output. The accounts, paths, links, measurements and commits
 
 Shutdown now accepts a timeout override.
 
+----
+
+A maintainer must confirm P1. Check the missing evidence or unclear requirements in Verification.
+
 <details><summary>Verification · check evidence</summary>
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
@@ -26,6 +30,10 @@ Inline question on the changed line
 ⚠️ **WARNING** **P1** · Should Timeout change from “Fixed at five seconds” to “Configurable timeout, default 5 seconds”? A maintainer, including the PR author, can reply “I confirm P1.”
 
 Shutdown now accepts a timeout override.
+
+----
+
+Automated approvals are disabled for this review.
 
 <details><summary>Verification</summary>
 

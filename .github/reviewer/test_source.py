@@ -109,7 +109,7 @@ class GitReview(unittest.TestCase):
                         self.assertEqual(approve, expected)
                         if not expected:
                             charged = {"code.py": 2000, "old.md": 1008}.get(name, 1001)
-                            self.assertIn(f"{charged:,} changed lines", fields["body"])
+                            self.assertIn(f"{charged} changed lines", fields["body"])
                         return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
 
                     run.deliver(api, event, BOT, bundle, send, approvals=True)

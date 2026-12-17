@@ -118,18 +118,22 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
     ).decode()
     summary, separator, verification = body.partition("<details>")
     if notes:
-        extra = "\n\n### Additional findings\n\n" + "\n".join(notes)
+        extra = "\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)\n\n" + "\n".join(notes)
         if details:
             details += extra
         else:
-            summary = summary.rstrip() + extra
+            lead, rule, explanation = summary.partition("\n\n----\n\n")
+            summary = lead.rstrip() + extra + rule + explanation
     if separator:
         verification = separator + verification
+    if not approvals and recommendation["verdict"] == "APPROVE":
+        summary = summary.rstrip() + "\n\n----\n\nAutomated approvals are disabled for this review."
     body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
     # Placement can add notes and locations after the verification table was sized.
     if len(body.encode()) > 32_000:
         details = details or body
-        body = "Human review required. See the full report for findings and verification."
+        body = (md(result["summary"]) + "\n\n----\n\nHuman review required. "
+                "The review exceeds the comment limit. See the linked report.")
         approve = False
     if details:
         if run_id <= 0 or appendix is None:
