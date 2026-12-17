@@ -172,3 +172,25 @@ See `each_process_takes_its_coverage_from_its_call_and_match_points`,
 `every_valid_example_gets_a_call_counter_and_its_copy_compiles`.
 
 Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observation_preview_calls.rs)
+
+## OBS-10 — Refuse an event or span wider than Struct stores
+
+Publication refuses a definition with an event, span or span update output of more than 121 fields,
+counting a span's name carrier as the typed writer does. It answers 422 `too_many_fields` and names
+the definition, the output and its field count, so the author learns at publication rather than from
+dead letters. The limit is the typed writer's (`struct_observations::typed::MAX_FIELDS`). An output of
+at most 121 fields keeps the same encoding, ID and package bytes as before. A definition already
+published with a wider output gets no encoding in later packages, so SDKs report it as
+`encoding_missing` instead of sending records Struct refuses.
+
+See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
+
+Verified by: [encoding.rs](../../crates/struct-api/src/observations/encoding.rs)
+
+See `an_event_of_more_fields_than_struct_stores_is_refused_at_publication`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+See `publication_and_the_typed_writer_allow_the_same_fields`.
+
+Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)

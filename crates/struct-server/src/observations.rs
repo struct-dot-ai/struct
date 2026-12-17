@@ -378,6 +378,15 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// Publication refuses an event or span the typed writer would refuse: the two limits agree.
+    #[test]
+    fn publication_and_the_typed_writer_allow_the_same_fields() {
+        assert_eq!(
+            struct_api::observations::encoding::MAX_FIELDS,
+            struct_observations::typed::MAX_FIELDS
+        );
+    }
+
     #[test]
     fn ids_go_to_hex_and_back() {
         let id = [0xab; 32];

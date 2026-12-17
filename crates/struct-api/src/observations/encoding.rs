@@ -12,7 +12,9 @@
 //! floats as Python's `repr` writes them (`2.0`, `1e-07`). The shared vectors are in
 //! `contracts/sil/encoding/v1/`. Every event and span output version 1 can express has an encoding;
 //! one it cannot keeps the ordinary path. Every metric output must have one: publication refuses a
-//! definition with a metric output that has none ([`encoding_ids`]).
+//! definition with a metric output that has none ([`encoding_ids`]). An event or span output of more
+//! than [`MAX_FIELDS`] fields gets no encoding, and publication refuses its definition too: the
+//! typed tables could store none of its records.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +26,10 @@ pub const ENCODING_VERSION: i64 = 1;
 /// The compact codec's limits: past any of them a definition gets no encoding.
 pub const MAX_ATTRIBUTES: usize = 128;
 pub const MAX_STRING_CHARS: usize = 4_096;
+/// The most fields an event or span encoding can have, a span's name carrier included: the most the
+/// typed tables store (`struct_observations::typed::MAX_FIELDS`), which is [`MAX_ATTRIBUTES`] less
+/// the 3 code location and 4 capture metadata attributes every native record also carries.
+pub const MAX_FIELDS: usize = 121;
 pub const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 /// The SDK's limit on one record of a configuration package.
 pub const MAX_RECORD_BYTES: usize = 1024 * 1024;
@@ -95,6 +101,22 @@ pub struct MetricNotEncodable {
     pub definition_id: String,
     pub output_id: String,
     pub reason: String,
+}
+
+/// An event or span output of more than [`MAX_FIELDS`] fields. Its records could not be stored, so
+/// publication refuses the definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TooManyFields {
+    pub definition_id: String,
+    pub output_id: String,
+    pub fields: usize,
+}
+
+/// Why publication refuses a definition's encodings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotEncodable {
+    Metric(MetricNotEncodable),
+    TooManyFields(TooManyFields),
 }
 
 fn object(pairs: Vec<(&str, Json)>) -> Json {
@@ -390,8 +412,22 @@ fn capture_at(definition: &Json, rule_index: Option<usize>) -> Option<Json> {
     }
 }
 
-/// The event or span encoding of the output at `path`, or `None` when version 1 cannot express it.
+/// The event or span encoding of the output at `path`, or `None` when version 1 cannot express it or
+/// it has more than [`MAX_FIELDS`] fields.
 fn output(artifact: &Json, output_id: &str, path: &str) -> Option<Json> {
+    expressed(artifact, output_id, path).filter(|encoding| field_count(encoding) <= MAX_FIELDS)
+}
+
+/// How many fields an event or span encoding has.
+fn field_count(encoding: &Json) -> usize {
+    match encoding.get("fields") {
+        Some(Json::Array(fields)) => fields.len(),
+        _ => 0,
+    }
+}
+
+/// The event or span encoding version 1 expresses for the output at `path`, however many fields.
+fn expressed(artifact: &Json, output_id: &str, path: &str) -> Option<Json> {
     let definition_id = artifact.get("definition_id")?.as_str()?;
     let definition = artifact.get("definition")?;
     let (rule_index, rest) = rule_prefix(path)?;
@@ -737,14 +773,40 @@ pub fn check_metrics(definition_id: &str, artifact_json: &str) -> Result<(), Met
     Ok(())
 }
 
+/// Refuse the first event or span output of an artifact with more than [`MAX_FIELDS`] fields.
+pub fn check_fields(definition_id: &str, artifact_json: &str) -> Result<(), TooManyFields> {
+    let Some(artifact) = Json::parse(artifact_json) else {
+        return Ok(());
+    };
+    for (output_id, path) in outputs(&artifact) {
+        let (Some(Json::String(output_id)), Some(Json::String(path))) = (output_id, path) else {
+            continue;
+        };
+        if path.contains("/metrics/") {
+            continue;
+        }
+        let fields = expressed(&artifact, output_id, path).map_or(0, |e| field_count(&e));
+        if fields > MAX_FIELDS {
+            return Err(TooManyFields {
+                definition_id: definition_id.to_owned(),
+                output_id: output_id.clone(),
+                fields,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Each definition's encoding IDs, one per encoded output. Refuses a metric output no encoding can
-/// express, and a definition whose record with its encodings would be past the SDK's record limit.
+/// express, an event or span output of more than [`MAX_FIELDS`] fields, and a definition whose
+/// record with its encodings would be past the SDK's record limit.
 pub fn encoding_ids(
     artifacts: &[(String, String)],
-) -> Result<BTreeMap<String, Vec<String>>, MetricNotEncodable> {
+) -> Result<BTreeMap<String, Vec<String>>, NotEncodable> {
     let mut found = BTreeMap::new();
     for (definition_id, text) in artifacts {
-        check_metrics(definition_id, text)?;
+        check_metrics(definition_id, text).map_err(NotEncodable::Metric)?;
+        check_fields(definition_id, text).map_err(NotEncodable::TooManyFields)?;
         let items = derive_encodings(text);
         let metrics: Vec<&OutputEncoding> = items
             .iter()
@@ -757,13 +819,13 @@ pub fn encoding_ids(
                 + snapshot_block(&items).len()
                 + 1;
             if size > MAX_RECORD_BYTES {
-                return Err(MetricNotEncodable {
+                return Err(NotEncodable::Metric(MetricNotEncodable {
                     definition_id: definition_id.clone(),
                     output_id: first.output_id.clone(),
                     reason: format!(
                         "the definition with its encodings is {size} bytes, past the SDK's {MAX_RECORD_BYTES}-byte record limit"
                     ),
-                });
+                }));
             }
         }
         found.insert(
@@ -841,6 +903,113 @@ mod tests {
         let id = "0100000000000080ffffffffffffffffffffffffffffffffffffffffffffffff";
         assert_eq!(encoding_key(id), Some(i64::MIN + 1));
         assert_eq!(encoding_key("ab"), None);
+    }
+
+    /// A point definition whose `kind` output has `fields` fields cycling through int, float, bool
+    /// and string, read from four captures. A span update's name carrier is one of them.
+    fn wide(kind: &str, fields: usize) -> String {
+        let types = ["int", "float", "bool", "string"];
+        let capture: serde_json::Map<String, serde_json::Value> = types
+            .iter()
+            .map(|kind| {
+                (
+                    format!("c_{kind}"),
+                    serde_json::json!({"read": {"root": "args", "steps": [["key", kind]]}, "type": kind}),
+                )
+            })
+            .collect();
+        let named = usize::from(kind == "span_update");
+        let attributes: serde_json::Map<String, serde_json::Value> = (named..fields)
+            .map(|index| {
+                (
+                    format!("a.{index:03}"),
+                    serde_json::json!({"field": format!("c_{}", types[index % 4])}),
+                )
+            })
+            .collect();
+        let output = match kind {
+            "event" => serde_json::json!({"name": "wide", "attributes": attributes}),
+            _ => serde_json::json!({"target": "current", "attributes": attributes,
+                                     "name": {"field": "c_string"}, "links": []}),
+        };
+        serde_json::json!({
+            "artifact_format": "sil-definition/1",
+            "definition_id": "def_1",
+            "definition": {"target": {"module": "m", "symbol": "s"}, "at": {"event": "return"},
+                           "capture": capture, "emit": {kind: output}},
+            "outputs": [{"action_path": format!("/emit/{kind}"), "output_id": "out_1"}],
+        })
+        .to_string()
+    }
+
+    fn wide_span(fields: usize) -> String {
+        let attributes: serde_json::Map<String, serde_json::Value> = (0..fields)
+            .map(|index| (format!("a.{index:03}"), serde_json::json!({"field": "c"})))
+            .collect();
+        serde_json::json!({
+            "artifact_format": "sil-definition/1",
+            "definition_id": "def_1",
+            "definition": {
+                "target": {"module": "m", "symbol": "s"},
+                "start": {"at": {"event": "enter"},
+                          "capture": {"c": {"read": {"root": "args", "steps": [["key", "c"]]}, "type": "int"}}},
+                "end": {"events": ["return", "unwind"]},
+                "emit": {"span": {"name": "wide", "kind": "internal", "parent": "current",
+                                  "attributes": attributes, "links": []}},
+                "on": [],
+            },
+            "outputs": [{"action_path": "/emit/span", "output_id": "out_1"}],
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused() {
+        assert_eq!(MAX_FIELDS, 121);
+        assert_eq!(
+            MAX_FIELDS,
+            struct_ql::compile::observation::MAX_TYPED_FIELDS
+        );
+        type Artifact = fn(usize) -> String;
+        let cases: [(&str, Artifact); 3] = [
+            ("event", |n| wide("event", n)),
+            ("span_update", |n| wide("span_update", n)),
+            ("span", wide_span),
+        ];
+        for (kind, artifact) in cases {
+            for fields in [8, 9, 25, 64, 121] {
+                let text = artifact(fields);
+                let items = derive_encodings(&text);
+                assert_eq!(items.len(), 1, "{kind} of {fields}");
+                let parsed = struct_observation_codec::Definition::from_json(
+                    items[0].encoding.canonical.as_bytes(),
+                )
+                .unwrap_or_else(|error| panic!("{kind} of {fields}: {error:?}"));
+                assert_eq!(hex(&parsed.encoding_id()), items[0].encoding.id);
+                let count = match &parsed {
+                    struct_observation_codec::Definition::Event(event) => event.fields().len(),
+                    struct_observation_codec::Definition::Span(span) => span.fields().len(),
+                    other => panic!("{kind}: {other:?}"),
+                };
+                assert_eq!(count, fields, "{kind}");
+                assert_eq!(check_fields("def_1", &text), Ok(()));
+                let ids = encoding_ids(&[("def_1".into(), text)]).unwrap();
+                assert_eq!(ids["def_1"], vec![items[0].encoding.id.clone()]);
+            }
+            let text = artifact(MAX_FIELDS + 1);
+            assert!(derive_encodings(&text).is_empty(), "{kind}");
+            let refused = TooManyFields {
+                definition_id: "def_1".into(),
+                output_id: "out_1".into(),
+                fields: 122,
+            };
+            assert_eq!(check_fields("def_1", &text), Err(refused.clone()), "{kind}");
+            assert_eq!(
+                encoding_ids(&[("def_1".into(), text)]),
+                Err(NotEncodable::TooManyFields(refused)),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

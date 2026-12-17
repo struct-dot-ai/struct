@@ -611,3 +611,69 @@ async fn runtime_descriptors_emit_the_configured_installation_scope_id() {
         .await;
     assert_eq!(status, 404);
 }
+
+/// A document with one Observation whose event has `fields` attributes, each a captured value.
+fn wide_document(id: &str, fields: usize) -> String {
+    let attributes: serde_json::Map<String, Value> = (0..fields)
+        .map(|index| (format!("job.f{index:03}"), json!({"field": "status"})))
+        .collect();
+    json!({"version": "0.1.0", "runtime": "python", "observations": [
+        {"id": id, "description": "A wide event", "versions": [{"definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"}, "at": {"event": "return"},
+            "capture": {"status": {"read": "result", "type": "int"}},
+            "emit": {"event": {"name": "job.wide", "attributes": attributes}}}}]}]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn an_event_of_more_fields_than_struct_stores_is_refused_at_publication() {
+    let server = Server::start().await;
+    let admin = server.admin.clone();
+    let mut revision = 0;
+    for fields in [121, 122] {
+        let id = format!("job.wide{fields}");
+        let (status, draft) = server
+            .json(
+                "POST",
+                "/api/observations/drafts",
+                &admin,
+                Some(
+                    json!({"serviceName": "checkout", "environment": "production",
+                            "target": {"kind": "baseline"}, "expectedTargetRevision": revision,
+                            "document": wide_document(&id, fields),
+                            "operations": [{"kind": "addObservation", "observationId": id}]}),
+                ),
+            )
+            .await;
+        assert_eq!(status, 201, "{draft}");
+        let definition_id = draft["definitions"][0]["definitionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let draft_id = draft["id"].as_str().unwrap();
+        let (status, answer) = server
+            .json(
+                "POST",
+                &format!("/api/observations/drafts/{draft_id}/publish"),
+                &admin,
+                None,
+            )
+            .await;
+        if fields == 121 {
+            assert_eq!(status, 200, "{answer}");
+            revision = answer["publicationRevision"].as_i64().unwrap();
+            continue;
+        }
+        assert_eq!(status, 422, "{answer}");
+        assert_eq!(answer["detail"]["code"], "too_many_fields");
+        let message = answer["detail"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("Definition {definition_id}: output out_"))
+                && message.ends_with(
+                    "has 122 fields; Struct stores at most 121 fields in one event or span. \
+                     Emit fewer captured attributes."
+                ),
+            "{message}"
+        );
+    }
+}
