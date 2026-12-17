@@ -1817,7 +1817,7 @@ mod tests {
                 r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
                     "outputs": [{"action_path": "/on/0/emit/event"}],
                     "definition": {"target": {"module": "m", "symbol": "f"},
-                        "start": {"at": {"event": "call"}}, "end": {"events": ["return"]}, "emit": {},
+                        "start": {"at": {"event": "enter"}}, "end": {"events": ["return", "unwind"]}, "emit": {},
                         "on": [{"at": {"event": "return"},
                                 "capture": {"old": {"read": "args['old']", "type": "int"}},
                                 "emit": {"event": {"name": "done"}}}]}}"#
@@ -1858,7 +1858,7 @@ mod tests {
 
     /// Version 1, on `f`, reading `old` only in a condition at `place`.
     fn reads_old(place: &str) -> String {
-        let present = format!(r#"{{"op": "exists", "value": {OLD}}}"#);
+        let present = format!(r#"{{"present": {{"path": {OLD}}}}}"#);
         let body = match place {
             "when" => format!(
                 r#""outputs": [{{"action_path": "/emit/event"}}],
@@ -1947,8 +1947,8 @@ mod tests {
         assert_eq!(slots, 2);
         // A local read only in a condition is a requirement too.
         let local = Json::parse(&captured.replacen(
-            r#""when": {"op": "exists", "value": {"root": "args""#,
-            r#""when": {"op": "exists", "value": {"root": "locals""#,
+            r#""when": {"present": {"path": {"root": "args""#,
+            r#""when": {"present": {"path": {"root": "locals""#,
             1,
         ))
         .unwrap();
