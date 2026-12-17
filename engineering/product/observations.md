@@ -120,7 +120,17 @@ arrived. Once the status is final, `countsIncomplete` marks a process whose rece
 than the counter points that arrived. The status's `coverage` summary counts processes in each state.
 A process that sent nothing at all cannot be listed.
 
-See `a_stream_is_unavailable_stale_counted_or_zero` and
-`a_process_adds_its_streams_and_reports_the_lagging_one`.
+Receipts change which processes the status lists, not what it counts. `processesReporting` counts
+processes with counter points or a valid receipt. `status` is `no_data_yet` only when neither exists;
+otherwise it is `counting` before the end and `ended` after it. A process's `matches`, its rate and
+the per-output totals stay based on counter points: a receipt-only process shows `matches` 0, and its
+receipt totals appear only in `matchesReported` and `hookCalls`. The receipt read has the same
+10,000-row limit as the counts and health reads; past it the status is not `complete` and never
+`final`.
 
-Verified by: [preview_status.rs](../../crates/struct-api/src/observations/preview_status.rs)
+See `each_process_is_listed_with_its_coverage_and_the_summary_counts_them`,
+`receipts_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
+`a_final_status_flags_a_process_whose_receipts_report_more_than_arrived` and
+`ten_thousand_receipt_streams_are_complete_and_one_more_is_not`.
+
+Verified by: [observation_preview_coverage.rs](../../crates/struct-api/tests/observation_preview_coverage.rs)
