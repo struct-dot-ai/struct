@@ -82,9 +82,14 @@ delivery. Check the delivery step and GitHub receipt rather than relying on the 
 The GitHub job group coalesces duplicate triggers. Superseded inputs are discarded on
 collection and delivery. An in-flight provider call may finish after a push.
 
-Review packets above 320,000 serialized characters require manual inspection. Partial
-base file excerpts are labelled. An omitted reference only blocks review when it leaves
-a material question unanswered. All changed patches must be complete.
+The raw diff and final review packet each have a limit of 320,000 serialized
+characters. The collector keeps all patches, mapped pages, discussion and metadata,
+including checks. It fits the longest prefix of optional base files and labelled
+excerpts, prioritizing changed paths and allowing room for check conclusions to
+change. It records omissions in `omitted_files`. If the raw diff or required packet
+including omission markers exceeds the limit, review requires manual inspection.
+An omitted reference only blocks review when it leaves a material question
+unanswered. All changed patches must be complete.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.

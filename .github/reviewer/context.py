@@ -139,7 +139,7 @@ def references(root, files):
     }
 
 
-def _trim_optional(context):
+def _trim_optional(context, limit):
     """Keep the longest fitting prefix of optional references, changed paths first."""
     content = context["base_content"]
     excerpts = context["base_excerpts"]
@@ -166,7 +166,7 @@ def _trim_optional(context):
     low, high = 0, len(optional)
     while low < high:
         keep = (low + high + 1) // 2
-        if len(json.dumps(candidate(keep))) <= MAX_BYTES:
+        if len(json.dumps(candidate(keep))) <= limit:
             low = keep
         else:
             high = keep - 1
@@ -392,8 +392,15 @@ def review_context(api, event, bot, *, root=ROOT):
         incomplete=any(not f.get("patch") for f in files),
         **references(root, files),
     )
-    if len(json.dumps(context)) > MAX_BYTES:
-        context = _trim_optional(context)
+    # Uncited checks can finish between collection and delivery. Size optional
+    # references for the longest GitHub conclusion, keeping the actual checks
+    # in the packet and applying the hard cap to the real required payload.
+    reserve = sum(
+        max(0, len('"action_required"') - len(json.dumps(check["conclusion"])))
+        for check in context["checks"]
+    )
+    if len(json.dumps(context)) + reserve > MAX_BYTES:
+        context = _trim_optional(context, MAX_BYTES - reserve)
         if len(json.dumps(context)) > MAX_BYTES:
             raise ValueError(
                 "Review context exceeds the static review budget. Require human review."

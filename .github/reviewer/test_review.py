@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -87,6 +88,22 @@ def command(user=OWNER, head=HEAD):
     }
 
 
+def workflow_env(directory):
+    path = directory / "event.json"
+    path.write_text(json.dumps(command()))
+    return {
+        "STRUCT_REVIEW_MODE": "feedback",
+        "GITHUB_EVENT_NAME": "issue_comment",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "APP_SLUG": "example",
+        "GITHUB_EVENT_PATH": str(path),
+        "GITHUB_SHA": BASE,
+        "GITHUB_RUN_ID": "100",
+        "RUNNER_TEMP": str(directory),
+        "GITHUB_OUTPUT": str(directory / "output"),
+    }
+
+
 class TrialEvents(unittest.TestCase):
     def test_collect_current_comment_for_both_origins(self):
         for repo_id in (REPO["id"], 100):
@@ -94,19 +111,7 @@ class TrialEvents(unittest.TestCase):
                 api = Service()
                 api.pr["head"]["repo"] = {"id": repo_id}
                 directory = Path(temp)
-                path = directory / "event.json"
-                path.write_text(json.dumps(command()))
-                env = {
-                    "STRUCT_REVIEW_MODE": "feedback",
-                    "GITHUB_EVENT_NAME": "issue_comment",
-                    "GITHUB_RUN_ATTEMPT": "1",
-                    "APP_SLUG": "example",
-                    "GITHUB_EVENT_PATH": str(path),
-                    "GITHUB_SHA": BASE,
-                    "GITHUB_RUN_ID": "100",
-                    "RUNNER_TEMP": temp,
-                    "GITHUB_OUTPUT": str(directory / "output"),
-                }
+                env = workflow_env(directory)
                 with patch.dict(os.environ, env, clear=True), patch.object(
                     run, "GitHub", return_value=api
                 ):
@@ -133,6 +138,120 @@ class TrialEvents(unittest.TestCase):
                 }
                 with patch.dict(os.environ, env, clear=True), self.assertRaises(context.Skip):
                     run.main("collect")
+
+
+class PacketBudget(unittest.TestCase):
+    def setUp(self):
+        self.api = Service()
+        self.check = {"name": "scope", "url": "https://example.org/job", "conclusion": None}
+        self.api.checks = lambda head: [dict(self.check)]
+        self.enterContext(patch.object(run, "GitHub", return_value=self.api))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(
+            run, "review_context", partial(context.review_context, root=self.root)
+        ))
+
+    def collect(self, error=None):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = workflow_env(directory)
+        output = directory / "output"
+        packet = directory / "packet.json"
+        with patch.dict(os.environ, env, clear=True):
+            if error:
+                with self.assertRaisesRegex(ValueError, error):
+                    run.main("collect")
+                self.assertFalse(output.exists() or packet.exists())
+                return
+            run.main("collect")
+        self.assertEqual(output.read_text(), "eligible=true\n")
+        self.assertLessEqual(packet.stat().st_size, context.MAX_BYTES)
+        self.directory = directory
+        return json.loads(packet.read_text())
+
+    def test_uncited_check_finishes_between_collection_and_delivery(self):
+        from test_verdict import sample_result
+
+        page = "engineering/product/task.md"
+        source = (
+            "---\ncovers:\n  - src/**\n---\n# Task\n"
+            "[test](../../a.py#test_task) [helper](../../b.py) [more](../../c.py)"
+        )
+        base = '\n' * 4 + 'before\nold\n"quoted" \\ café\n'
+        for path, text in {
+            page: source,
+            "src/task.py": base,
+            "src/worker.py": base + "# padding\n" * 4000,
+            "a.py": "def test_task(): pass\n" + "# padding\n" * 1000,
+            "b.py": "# helper\n" * 20,
+            "c.py": "# more\n" * 20,
+        }.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+        files = self.api.rows["pulls/3/files"]
+        files.append(dict(FILE, filename="src/worker.py"))
+        self.api.pr["changed_files"] = len(files)
+        self.api.rows["issues/3/comments"].append(
+            {"id": 7, "user": OWNER, "body": "Keep this.", "html_url": "example"}
+        )
+
+        # Keeping the cited excerpt after the changed paths fits exactly
+        # with null, but would overflow once the check finishes.
+        edge = self.collect()
+        for path in ("b.py", "c.py"):
+            del edge["base_content"][path]
+            edge["omitted_files"].append(path)
+        files[0]["patch"] += "x" * (context.MAX_BYTES - len(json.dumps(edge)))
+        edge["files"] = files
+        self.assertEqual(len(json.dumps(edge)), context.MAX_BYTES)
+        self.assertLess(len(json.dumps(files)), context.MAX_BYTES)
+
+        packet = self.collect()
+        self.assertEqual(packet["base_content"], {page: source, "src/task.py": base})
+        cited = edge["base_excerpts"].pop("a.py")
+        self.assertIn("test_task", cited)
+        self.assertEqual(packet, edge)
+        self.assertEqual(set(packet["base_excerpts"]), {"src/worker.py"})
+        self.assertEqual(packet["omitted_files"], ["src/worker.py", "a.py", "b.py", "c.py"])
+        self.assertEqual(packet["checks"], [self.check])
+        self.assertEqual(packet["files"], files)
+        self.assertFalse(packet["incomplete"])
+        self.assertEqual(packet["comments"][0]["body"], "Keep this.")
+        self.assertEqual(self.collect(), packet)
+
+        result = sample_result()
+        (self.directory / "codex-output.json").write_text(json.dumps(result))
+        env = workflow_env(self.directory)
+        env.update(ISSUED_APP_SLUG="example", REVIEW_TOKEN="test")
+        with patch.dict(os.environ, env, clear=True), patch.object(transport, "request") as send:
+            run.main("validate")
+            self.check["conclusion"] = "success"
+            send.return_value = {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
+            run.main("deliver")
+            send.assert_called_once()
+            fields = send.call_args.args[-1]
+            self.assertEqual((fields["commit_id"], fields["event"]), (HEAD, "COMMENT"))
+            self.assertIn(result["summary"], fields["body"])
+        self.assertEqual(self.collect(), {**packet, "checks": [self.check]})
+        self.check["conclusion"] = "action_required"
+        self.assertEqual(self.collect(), {**packet, "checks": [self.check]})
+
+        # Free exactly the conclusion growth. The next excerpt must now fit.
+        growth = len(json.dumps("action_required")) - len(json.dumps(None))
+        files[0]["patch"] = files[0]["patch"][:-growth]
+        exact = self.collect()
+        self.assertEqual(len(json.dumps(exact)), context.MAX_BYTES)
+        self.assertEqual(exact["base_excerpts"]["a.py"], cited)
+
+    def test_required_packet_uses_actual_check_size(self):
+        packet = self.collect()
+        self.api.pr["body"] += "x" * (context.MAX_BYTES - len(json.dumps(packet)))
+        required = self.collect()
+        self.assertEqual(len(json.dumps(required)), context.MAX_BYTES)
+        self.assertEqual(required["checks"], [self.check])
+        self.api.pr["body"] += "x"
+        self.collect("Review context exceeds")
+        self.api.rows["pulls/3/files"][0]["patch"] += "x" * context.MAX_BYTES
+        self.collect("Diff exceeds")
 
 
 class Flow(unittest.TestCase):
