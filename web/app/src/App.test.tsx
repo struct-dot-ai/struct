@@ -277,6 +277,7 @@ describe('App', () => {
       ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
+      ['Scrape endpoints', '/scrape-endpoints'],
     ]);
 
     fireEvent.click(within(pages).getByRole('link', { name: 'Explore' }));
