@@ -140,11 +140,14 @@ credentials and implementation status. For implemented operations compare declar
 shapes against the contract. Check error bodies and HTTP statuses together because clients use both to
 decide how to recover.
 
-The SLO library can create an objective and its fast and slow burn alerts. Its seven operations
-have no entries in the served contract or router. Calling a handler directly in a test does not
-make that operation available over HTTP.
+The seven SLO operations under `/api/slos` are first-release entries in the served contract, with
+the keys it declares, and the router serves them from the SLO store the server is given
+(`App::with_slos`). A server without that store does not start. Once it has one, the monitor
+routes refuse to create, change or delete an SLO's burn alert except through its SLO.
 
-Verified by: [SLO route isolation](../../crates/struct-api/src/routes/slos_tests.rs#the_slo_routes_are_built_but_no_router_serves_them_yet)
+Verified by: [SLO routes served](../../crates/struct-api/src/routes/slos_tests.rs#the_slo_routes_are_built_and_served_with_their_keys)
+Verified by: [SLO store required](../../crates/struct-server/src/api.rs#an_api_without_its_stores_is_refused_by_name_and_one_with_them_is_not)
+Verified by: [burn alert ownership](../../crates/struct-api/src/routes/slos_ownership.rs#only_the_owning_slo_writes_its_alerts)
 Verified by: [burn alert creation](../../crates/struct-api/src/routes/slos_tests.rs#an_slo_is_made_with_its_two_burn_alerts)
 
 See `the_document_lists_every_served_route_and_no_other`,

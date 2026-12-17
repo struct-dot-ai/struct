@@ -41,7 +41,7 @@ let store = struct_store::PgMonitorStore::new(pool, schema.clone());
 ```
 
 `PgSloStore` (`src/slos.rs`, feature `api`) stores service level objectives in `slos`.
-The server does not register SLO routes. When composing the stores, make one
+The server serves the SLO routes from it (`struct-server`'s `with_stores`). Make one
 `SloTurns::for_pool(&pool)` per pool and share it across all `PgSloStore` instances on
 that pool. A change needs at least two connections: one holds the SLO lock and the
 monitor guards, the other commits individual writes. With no turn available the change
@@ -159,8 +159,8 @@ scripts/test-postgres.sh down
 [`scripts/store-tests.sh`](../../scripts/store-tests.sh), run from `struct/`, runs these suites
 through PgBouncer with every other crate's tests that need PostgreSQL or ClickHouse, and
 removes its containers when it ends.
-`tests/evaluations_postgres.rs` and `tests/monitoring_postgres.rs` test the stores behind the `api`
-feature, so they run only with `--features api` (or `--all-features`); without it the command
+`tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs` and `tests/slos_postgres.rs` test
+the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
 above runs `tests/postgres.rs` alone.
 
 `tests/evaluations_postgres.rs` runs `PgEvaluationStore` the same way: every recorded case of the
@@ -181,6 +181,14 @@ recorded case of a firing's detail (`recorded-monitors.json`) and of a group's m
 (`recorded-notification-groups.json`), with their groups, ledger rows and queued deliveries; the list's filters and the
 read of the firings that overlap a window answer as the hosted statements do; and the in-memory store
 answers each of over a hundred such reads of the same rows as PostgreSQL does.
+
+`tests/slos_postgres.rs` runs `PgSloStore` the same way: SLOs added, read, listed by name bytes and
+by service, changed and removed, with targets kept exact in thousandths; a taken name refused on add
+and on change; eight adds at once never past the limit, and two that wait for the SLOs guard another
+copy of the server holds (`slos:<schema>`) taking the last place once; a second change of one SLO
+refused at once while the first holds its lock; no lock on a pool of one, and on a pool of two one
+lock across every schema on it; two schemas keeping their own SLOs, names, limits and locks; and a
+write under a lock whose connection ended rolled back as `LockLost`.
 
 They check that an empty database reaches the last migration with nothing in `public`; that a
 second start changes nothing (catalog, ledger and rows); that eight starts at once apply the

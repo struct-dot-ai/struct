@@ -179,6 +179,9 @@ impl App {
         if self.group_tests().is_none() {
             missing.push("the notification group test's senders");
         }
+        if self.slos().is_none() {
+            missing.push("the SLOs");
+        }
         missing
     }
 
@@ -277,9 +280,9 @@ impl App {
         self.0.receivers.get_or_init(|| Arc::new(ServerReceivers))
     }
 
-    /// Install the SLO store once, before handling requests. Only the owning SLO can then
-    /// create, change or delete a burn alert, except for changes to its notification groups.
-    /// This does not register routes. The store is optional and not part of [`App::missing`].
+    /// Serve the SLO routes from this store. Given once, when the server is put together; a second
+    /// call changes nothing. Only the owning SLO can then create, change or delete a burn alert,
+    /// except for changes to its notification groups.
     pub fn with_slos(self, slos: Slos) -> Self {
         let _ = self.0.slos.set(slos);
         self

@@ -1054,10 +1054,11 @@ async fn reads_answer_with_their_error_when_the_requests_can_t_be_read() {
 }
 
 #[test]
-fn the_slo_routes_are_built_but_no_router_serves_them_yet() {
-    let built: Vec<&str> = super::super::built()
+fn the_slo_routes_are_built_and_served_with_their_keys() {
+    let built: Vec<(Method, &str)> = super::super::built()
         .iter()
-        .map(|route| route.path)
+        .filter(|route| route.path.starts_with("/slos"))
+        .map(|route| (route.method.clone(), route.path))
         .collect();
     let mine: Vec<(Method, &str)> = routes()
         .iter()
@@ -1075,11 +1076,21 @@ fn the_slo_routes_are_built_but_no_router_serves_them_yet() {
             (Method::DELETE, "/slos/{slo_id}"),
         ]
     );
-    assert!(built.iter().all(|path| !path.starts_with("/slos")));
-    assert!(!include_str!("../../contract/endpoints.json").contains("/slos"));
-    for (method, path) in mine {
-        let path = format!("/api{}", path.replace("{slo_id}", "example"));
-        assert!(crate::server::route_for(&method, &path).is_none());
+    assert_eq!(built, mine);
+    for route in routes() {
+        let path = format!("/api{}", route.path.replace("{slo_id}", "example"));
+        let served = crate::server::route_for(&route.method, &path).expect("served");
+        assert_eq!(served.template, format!("/api{}", route.path));
+        assert_eq!(served.credential(), route.declares.credential);
+        assert!(crate::server::is_built(&route.method, route.path));
+    }
+    // The literal paths are matched before the SLO id.
+    for (method, path) in [
+        (Method::POST, "/api/slos/preview"),
+        (Method::GET, "/api/slos/panel"),
+    ] {
+        let served = crate::server::route_for(&method, path).unwrap();
+        assert_eq!(served.template, path);
     }
 }
 

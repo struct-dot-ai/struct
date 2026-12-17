@@ -35,9 +35,9 @@ holds a password.
 | `STRUCT_LISTEN_ADDRESS` | `0.0.0.0` | The IP address the server listens on |
 | `STRUCT_PORT` | `8080` | The HTTP port: the API, ingest (unless `STRUCT_INGEST_PORT` is set), `/readyz` and `/healthz`. `0` takes a free port, which the log names |
 | `STRUCT_INGEST_PORT` | Unset: ingest shares `STRUCT_PORT` | A port of ingest's own, with its own `/readyz` and `/healthz` |
-| `STRUCT_POSTGRES_URL` | Required | The PostgreSQL that holds the keys, monitors and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket |
+| `STRUCT_POSTGRES_URL` | Required | The PostgreSQL that holds the keys, monitors, SLOs and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket |
 | `STRUCT_POSTGRES_SCHEMA` | `struct` | The schema the tables live in, made if it is missing: lowercase letters, digits and underscores |
-| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below) |
+| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below). A change of an SLO holds one while it writes on another, so with `1` every SLO change is refused as busy (409) |
 | `STRUCT_CLICKHOUSE_URL` | `http://127.0.0.1:8123` | ClickHouse's HTTP interface: `http://` or `https://`, a host and an optional port, and nothing else |
 | `STRUCT_CLICKHOUSE_USER` | `default` | The login the server uses on ClickHouse |
 | `STRUCT_CLICKHOUSE_PASSWORD` | Empty | That login's password |
@@ -98,8 +98,8 @@ Ingest and the API share one port by default: ingest's paths are `/v1/traces`, `
 `/v1/metrics` and `/v1/observations/batches`, and the API's are under `/api/`. An SDK and the
 command-line client can both be pointed at the same address.
 
-The API keeps the installation's keys, Observations, monitors, notification groups and the monitors'
-latest checks in PostgreSQL, and its telemetry routes read ClickHouse's database. A start that
+The API keeps the installation's keys, Observations, monitors, notification groups, the monitors'
+latest checks and the SLOs in PostgreSQL, and its telemetry routes read ClickHouse's database. A start that
 cannot give the API every one of these stores fails, naming the missing ones, rather than serve
 routes that would answer 500. Publishing Observations (`/api/observations/drafts/{id}/publish`)
 builds the configuration SDKs download in the background, retried every 5 seconds until it is
