@@ -1,7 +1,12 @@
-export { CliSetupButton, CliSetupDialog } from './CliSetup';
+export { CliQuickstartLink, CliSetupButton, CliSetupDialog } from './CliSetup';
 export { ServicesList } from './ServicesList';
 export { ServiceView } from './ServiceView';
-export { ServicesContext, type ServiceSource } from './source';
+export {
+  describeMonitorReadFailure,
+  describeServiceFailure,
+  ServicesContext,
+  type ServiceSource,
+} from './source';
 export {
   CallsSection,
   DeploysSection,
@@ -11,3 +16,4 @@ export {
   SaturationSection,
   MONITORS_NAMED,
 } from './ServiceSections';
+export { ExploreRejected } from '../telemetry/explore-results';
