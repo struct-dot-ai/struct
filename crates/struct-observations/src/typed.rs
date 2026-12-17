@@ -602,16 +602,6 @@ const fn with_tail<const N: usize, const M: usize>(
     out
 }
 
-/// `Tail` when a record the batch stores has fields after the head. A record the typed tables
-/// refuse writes no row, so it leaves the layout as it is.
-fn layout_of(stores_a_wide_record: bool) -> Layout {
-    if stores_a_wide_record {
-        Layout::Tail
-    } else {
-        Layout::Head
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Event rows
 // ---------------------------------------------------------------------------------------------
@@ -1047,20 +1037,63 @@ pub fn plan_events(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    let layout =
-        layout_of(inputs.iter().any(|input| {
-            input.definition.fields().len() > HEAD_FIELDS && slotted(input).is_some()
-        }));
-    plan_inserts(
-        names_and_types(batch.prefix.columns, event_columns(layout)).len(),
-        inputs.iter().map(|input| {
+    plan_layout(
+        inputs.len(),
+        |layout| names_and_types(batch.prefix.columns, event_columns(layout)).len(),
+        |index| inputs[index].definition.fields().len() > HEAD_FIELDS,
+        |index, layout| {
+            let input = &inputs[index];
             event_row_len(batch, input, layout)
                 .map(|len| (len, 1, record_day(input.event.time_unix_nano)))
-        }),
+        },
         max_bytes,
         max_rows,
-        layout,
     )
+}
+
+/// Plan `count` records under the tail columns when a record with fields after the head is
+/// written, and under the head columns otherwise: a wide record the tables refuse, for its
+/// definition or for its size, writes no row and leaves the layout as it is. A batch with a wide
+/// record is planned under the tail first; when none of its wide records is written, it is planned
+/// again under the head, its wide records refused as before.
+fn plan_layout(
+    count: usize,
+    header: impl Fn(Layout) -> usize,
+    wide: impl Fn(usize) -> bool,
+    measure: impl Fn(usize, Layout) -> Option<(usize, usize, u64)>,
+    max_bytes: usize,
+    max_rows: usize,
+) -> InsertPlan {
+    let head = |measure: &dyn Fn(usize) -> Option<(usize, usize, u64)>| {
+        plan_inserts(
+            header(Layout::Head),
+            (0..count).map(measure),
+            max_bytes,
+            max_rows,
+            Layout::Head,
+        )
+    };
+    if !(0..count).any(&wide) {
+        return head(&|index| measure(index, Layout::Head));
+    }
+    let tail = plan_inserts(
+        header(Layout::Tail),
+        (0..count).map(|index| measure(index, Layout::Tail)),
+        max_bytes,
+        max_rows,
+        Layout::Tail,
+    );
+    if (0..count).any(|index| wide(index) && !tail.refused(index)) {
+        return tail;
+    }
+    head(&|index| {
+        if wide(index) {
+            // Refused for the same reason: unstorable stays unstorable, too large stays too large.
+            measure(index, Layout::Tail).map(|(_, rows, day)| (max_bytes, rows, day))
+        } else {
+            measure(index, Layout::Head)
+        }
+    })
 }
 
 /// The cuts for inputs measured as (bytes, rows, record day), `None` for one that cannot be
@@ -1386,22 +1419,22 @@ pub fn plan_spans(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    let layout = layout_of(inputs.iter().any(|input| {
-        input
-            .contributions
-            .iter()
-            .any(|(_, definition)| definition.fields().len() > HEAD_FIELDS)
-            && slotted_span(input).is_some()
-    }));
-    plan_inserts(
-        names_and_types(batch.prefix.columns, span_columns(layout)).len(),
-        inputs.iter().map(|input| {
+    plan_layout(
+        inputs.len(),
+        |layout| names_and_types(batch.prefix.columns, span_columns(layout)).len(),
+        |index| {
+            inputs[index]
+                .contributions
+                .iter()
+                .any(|(_, definition)| definition.fields().len() > HEAD_FIELDS)
+        },
+        |index, layout| {
+            let input = &inputs[index];
             span_rows_len(batch, input, layout)
                 .map(|(len, rows)| (len, rows, record_day(input.span.start_unix_nano)))
-        }),
+        },
         max_bytes,
         max_rows,
-        layout,
     )
 }
 

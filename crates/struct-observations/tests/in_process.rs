@@ -3803,3 +3803,110 @@ async fn an_aborted_wide_repair_insert_is_finished_by_the_redelivery_with_only_w
         assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
     }
 }
+
+/// A wide span refused for its size, not its definition, also leaves its batch's layout alone: its
+/// 256 rows each repeat a long service name past the insert cap, and the narrow span beside it is
+/// written under the head columns in exactly the bytes it has in a batch of its own.
+#[test]
+fn a_wide_span_refused_as_too_large_leaves_a_narrow_spans_bytes_alone() {
+    use struct_observation_codec::format2::{Completion, Contribution, Span, StatusCode};
+    use struct_observations::typed::SPAN_COLUMNS;
+
+    let texts: Vec<String> = (0..128).map(|i| format!("v{i}")).collect();
+    let shapes = [
+        ("big9", wide_span_fields("a", 9, false), false),
+        ("big11", wide_span_fields("b", 11, true), true),
+        ("small2", wide_span_fields("c", 2, false), false),
+    ];
+    let definitions: Vec<String> = shapes
+        .iter()
+        .map(|(id, fields, update)| wide_span_definition(id, fields, *update))
+        .collect();
+    let values: Vec<Vec<FieldValue<'_>>> = shapes
+        .iter()
+        .map(|(_, fields, _)| {
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, (name, kind))| {
+                    if name == "struct.span.name" {
+                        FieldValue::Value(Value::Str("wide.renamed"))
+                    } else {
+                        wide_span_value(i, kind, &texts[i])
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // The service name renders the array as about 80 KB of text, which every row repeats.
+    let long = "s".repeat(4_096);
+    let names: Vec<Value<'_>> = (0..20).map(|_| Value::Str(&long)).collect();
+    let resource = [(
+        "service.name",
+        AttributeValue::Array {
+            element: struct_observation_codec::ValueType::String,
+            values: &names,
+        },
+    )];
+    let encode = |with_refused: bool| {
+        let mut encoder = BatchEncoder::new(&BatchHeader {
+            seed: [44; 16],
+            resource: &resource,
+            ..header()
+        })
+        .unwrap();
+        let slots: Vec<u64> = definitions
+            .iter()
+            .map(|text| {
+                let definition =
+                    struct_observation_codec::SpanDefinition::from_json(text.as_bytes()).unwrap();
+                encoder
+                    .add_span_definition(&definition, &binding("obs_wide"))
+                    .unwrap()
+            })
+            .collect();
+        let contribution = |index: usize| Contribution {
+            slot: slots[index],
+            completion: Completion::Ended,
+            fields: &values[index],
+        };
+        let mut spans: Vec<(u8, Vec<usize>)> = vec![(2, vec![2])];
+        if with_refused {
+            let mut big = vec![0];
+            big.extend(std::iter::repeat_n(1, 255));
+            spans.insert(0, (1, big));
+        }
+        for (id, contributions) in &spans {
+            let contributions: Vec<Contribution<'_>> =
+                contributions.iter().map(|i| contribution(*i)).collect();
+            encoder
+                .add_span(&Span {
+                    trace_id: [7; 16],
+                    span_id: [*id; 8],
+                    parent_span_id: None,
+                    flags: 1,
+                    trace_state: "",
+                    start_unix_nano: BASE,
+                    duration_ns: 1_000,
+                    status_code: StatusCode::Unset,
+                    status_message: "",
+                    completion: Completion::Ended,
+                    links: &[],
+                    contributions: &contributions,
+                })
+                .unwrap();
+        }
+        encoder.finish(&Trailer::default()).unwrap()
+    };
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let mixed = encode(true);
+    let alone = encode(false);
+    assert!(mixed.len() < 1 << 20, "{} bytes", mixed.len());
+    let mixed = checked_with(&mixed, &known);
+    let alone = checked_with(&alone, &known);
+    let refused: Vec<_> = mixed.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, ["output_too_large"]);
+    assert_eq!(mixed.span_columns(), SPAN_COLUMNS);
+    assert_eq!(mixed.span_insert_count(), 1);
+    assert_eq!(mixed.span_insert(0), alone.span_insert(0));
+}
