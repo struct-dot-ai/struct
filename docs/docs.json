@@ -162,6 +162,7 @@
             "group": "MCP",
             "pages": [
               "mcp/overview",
+              "mcp/plugin",
               "mcp/connect",
               "mcp/capy",
               "mcp/authentication",

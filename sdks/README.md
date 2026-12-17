@@ -23,3 +23,19 @@ with that version installed. The native Python project at `sdks/native/` builds 
 pure Python fallback. The nested project at `sdks/native/native/` builds the compiled extension.
 Run `sdks/native/scripts/qualify_platform.sh` with the environment described in the script
 for the platform qualification suite.
+
+## Native package checks
+
+The [native workflow](../.github/workflows/native-wheels.yml) accepts two boolean
+inputs, `python` and `ruby`. Both default to `true`. Direct manual runs and the release
+workflow run both suites. Callers can set `ruby: false` for wheels only or
+`python: false` for gems only. Keep both enabled for shared native code.
+CI passes the scope outputs `native_python` and `native_ruby` to the corresponding
+inputs. A missing output keeps that suite enabled. The workflow and archive unit
+tests run in either case.
+
+For each supported Ruby minor and Linux target, CI installs both the arm64 and
+x86_64 macOS lockfiles frozen in separate containers. Each starts with a fresh
+gem index and bundle. CI attempts both architectures even if one lockfile is
+missing, has an invalid source or fails checksum preparation. Both installs and
+their checks must pass before CI produces the gem receipt.

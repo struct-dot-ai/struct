@@ -1,8 +1,9 @@
-# Running the Struct Review trial
+# Running Struct Review
 
-The workflow is off by default. This version can submit only a GitHub review with the
-`COMMENT` event. A recommendation, a green workflow and a human approval have separate
-meanings. Keep [CI Status and human review](../REVIEW.md) in force.
+The [workflow](../workflows/struct-review.yml) uses a read-only Codex Action with
+the Azure OpenAI Responses API. The trusted Python collector builds the input.
+A separate policy validates the output and decides whether the GitHub App may
+approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 
 ## Rehearse without credentials
 
@@ -30,28 +31,27 @@ and updates the matrix. Both reviews remain comments.
    `STRUCT_REVIEW_CLIENT_ID` and the exact `STRUCT_REVIEW_APP_SLUG` without
    `[bot]`. Store the App key in `STRUCT_REVIEW_PRIVATE_KEY` as an environment secret.
    Confirm the installation owner, identity and repository selection before testing.
-3. Approve a provider and its data handling before enabling feedback. This adapter sends
-   bounded PR content, discussion, relevant source and tests to the selected Azure OpenAI
-   deployment. Set `STRUCT_REVIEW_AZURE_RESOURCE` to the resource name,
-   `STRUCT_REVIEW_AZURE_DEPLOYMENT` to a deployment supporting strict structured chat
-   completions and `STRUCT_REVIEW_AZURE_KEY` as an environment secret. Keep these
-   credentials out of contributor CI. There is no provider fallback.
-4. Once the trusted workflow is on main, set the **repository variable**
-   `STRUCT_REVIEW_MODE` to `feedback`. Unset it to stop new runs. Cancel any remaining
-   jobs if stopping the trial. No setting enables approval.
+3. Use an approved Azure OpenAI resource with a deployment named `gpt-6.1-sol`.
+   Set `STRUCT_REVIEW_AZURE_RESOURCE` to the resource name and store its key as
+   `STRUCT_REVIEW_AZURE_KEY` in the environment. Actions logs are public and can include Codex's commands, excerpts and final output.
+   Use public repository evidence only. Keep private evidence and credentials out of prompts.
+   The Action receives the model
+   key only for the read-only review. The posting token is minted afterward.
+4. Set the repository variable `STRUCT_REVIEW_MODE` to `approve` for eligible
+   approvals, or `feedback` to allow comments only. Unset it and cancel outstanding
+   runs to stop the reviewer. Keep the approval controls on main in force.
 
 ## Verify event delivery
 
-The trial uses only new PR comments. Keep GitHub's default restrictions on
+The workflow uses only new PR comments. Keep GitHub's default restrictions on
 `pull_request_target`. Opening a PR, marking it ready and pushing commits never request a
 review. Unrelated comments may appear as skipped workflow runs. The collector checks
 the requester's current repository role before analysis. A maintainer or admin can
-request one pass with a new top-level
-`/review <full-head-sha>` comment. Use the PR's full 40-character lowercase head
-SHA. GitHub's comment event omits the head, so the collector requires the SHA in
-the original command and checks it against the live head at collection and
-delivery. A later push needs a new request on every PR. A workflow approval
-for fork CI does not request a review.
+request one pass with a new top-level `/review` comment. This selects the current
+head when collection starts, including pushes while the request waited in the queue.
+To target only a specific revision, use `/review <full-head-sha>` with its 40 lowercase
+hex digits. Both forms bind the review to the collected base and head. A push during
+analysis invalidates delivery. Approving fork CI does not request a review.
 
 Use a disposable branch and synthetic input. Check the Actions run, App identity, comment
 on the intended SHA, evidence matrix and actual PR review state after each case.
@@ -59,13 +59,14 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Case | Expected outcome |
 | --- | --- |
 | Open a ready PR to main or push another commit | No review requested |
-| Maintainer or admin requests the current head | One feedback review for the base and head pair |
+| Maintainer or admin requests the current head directly or via an App acting as that user | One review for the base and head pair |
 | Draft, bot requester, unrelated comment, stale event or replay | No paid review |
-| External contributor or fork | Wait for a maintainer or admin to comment `/review <full-head-sha>`. Require human review |
-| Bare command, abbreviated SHA or push before the queued request starts | Skip before analysis |
-| Change to `engineering/` or rename out of that directory | Require human review |
+| External contributor or fork | Wait for a maintainer or admin to comment `/review`. Require human review |
+| Abbreviated SHA or push before a pinned request starts | Skip before analysis |
+| Update a product or architecture page | Ask about each changed rule without maintainer confirmation. An otherwise eligible review can approve after confirmation. |
+| Edit `engineering/README.md` or reviewer policy | A bot approval still requires human code-owner review before merge |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
-| Independent maintainer replies and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
+| Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
 | Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
 | Provider outage, excessive diff or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |
@@ -74,25 +75,28 @@ The trusted workflow checks out the base SHA only. It checks the live main ref
 during collection and delivery. GitHub can retain an older base SHA on a PR.
 A retry can use current policy when both three-dot comparisons share the same
 merge base. If that merge base changed, update the PR branch before retrying. It reads the PR through GitHub APIs
-and uses no PR actions or scripts. The model receives static data without tools. The
+and uses no PR actions or scripts. Codex can inspect the proposed Git objects read-only. Contributor code must never run in this job. The
 collector checks repository roles using the read-only workflow token. Verify collaborator
-permission lookup and GraphQL thread access during the trial. A run can skip before
+permission lookup and GraphQL thread access during setup. A run can skip before
 delivery. Check the delivery step and GitHub receipt rather than relying on the job color.
 The GitHub job group coalesces duplicate triggers. Superseded inputs are discarded on
 collection and delivery. An in-flight provider call may finish after a push.
 
 Review packets above 320,000 serialized characters require manual inspection. Partial
-source excerpts are labelled and omitted full files preclude an eligible recommendation.
+base file excerpts are labelled. An omitted reference only blocks review when it leaves
+a material question unanswered. All changed patches must be complete.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.
 
 The validator looks for a completed outcome on the same line as its revision
 or step link. It checks simple elapsed-time limits in seconds or milliseconds.
-It can leave unfamiliar phrasing unverified. A reviewer still needs to compare
+For other outcomes, use the same subject, verb and result in the expectation and
+observation. The comparison handles common verb forms and number words. A materially
+different description needs human review. A reviewer still needs to compare
 the observation with the expected behavior and inspect the underlying evidence.
 
-## Before considering approvals
+## Approval safeguards
 
 Require dismissal of stale approvals on new commits in the active main ruleset. This
 covers the interval between the final API read and GitHub accepting a review. Preserve
@@ -100,12 +104,22 @@ one independent review, code-owner review, conversation resolution and CI Status
 Run this read-only preflight with an account that can read effective rules.
 
 ```sh
-gh api repos/struct-dot-ai/struct/rules/branches/main | python3 -I .github/reviewer/rollout.py
+gh api repos/struct-dot-ai/struct/rules/branches/main | python3 .github/reviewer/rollout.py
 ```
 
-Test on an actual PR that an earlier approval no longer counts after a new commit.
-Repeat the external contributor test with a real fork when available. Record links
-to the runs and the resulting reviews. Settle author confirmation policy before a
-separately reviewed change to delivery. The trial accepts independent human maintainers
-only. Keep human review mandatory for uncertain, protected, large and non-routine changes.
-A person decides whether to merge.
+In approval mode the delivery step checks the current rules for each eligible review.
+GitHub enforces successful CI Status and conversation resolution at merge.
+It posts a comment for an ineligible change or incomplete protections. If this App
+already approved the same commit, a later adverse verdict requests changes so the
+older approval cannot stand. A failed API
+request stops delivery. A green workflow alone never counts as an approval. Confirm
+the App's `APPROVED` receipt names the current head. Human review remains mandatory for
+protected changes. No contributor code or model output selects the GitHub event.
+
+To request a pass from a maintainer account, replace 10 with the PR number.
+
+```sh
+repo=struct-dot-ai/struct
+number=10
+gh pr comment "$number" -R "$repo" --body "/review"
+```

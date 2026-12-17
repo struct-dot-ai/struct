@@ -1,0 +1,60 @@
+# Automated pull request approvals
+
+A standard change may receive an approval from Struct Review. A human decides whether
+to merge and performs production deployment. Every change outside the standard class
+needs an independent human reviewer. A protected path requires a human code owner.
+
+## Classification
+
+The trusted workflow on main uses the current pull request files and repository roles.
+The author cannot mark a change as standard. All of these conditions must hold.
+
+- The contributor has Write, Maintain or Admin access and proposes a branch in this
+  repository. Only a maintainer or administrator can request the paid review.
+- Count at most 1,000 additions plus deletions outside documentation prose. Exclude
+  Markdown, MDX, reStructuredText and text in a docs directory, external-docs or
+  engineering product and architecture pages. A rename must qualify on both sides.
+  Review the entire diff, including documentation. A missing patch prevents approval.
+- For each changed product or architecture rule check current maintainer confirmation
+  in the description or discussion. An author with Maintain or Admin access may
+  confirm intent. Ask once per missing choice, inline where possible.
+  A product or architecture page alone does not require another owner review.
+  The guide to writing rules and the review machinery still do.
+- [Review](REVIEW.md) and [verification](VERIFYING.md) must find a routine change
+  with clear intent, adequate evidence and no warnings or errors. Assess open
+  discussions on their merits. Informational notes are allowed. A sensitive path
+  outside the owner rules or executable documentation scripts can require human
+  review. Trusted code selects the review event.
+
+## Enforcement and evidence
+
+The [workflow](workflows/struct-review.yml) checks the requester's identity and
+permissions, collects the base and head, and rechecks them before posting.
+[Eligibility](reviewer/verdict.py) and [delivery](reviewer/run.py) are separate from
+the model. Approval mode requires [effective main protections](reviewer/rollout.py)
+for a review, code owners, stale approval dismissal, resolved conversations and the
+required GitHub Actions CI Status. The bot may approve before CI finishes. GitHub enforces
+CI, thread resolution and human owner approval separately at merge. A later adverse review supersedes an earlier approval of the same
+commit by requesting changes. GitHub enforces those rules at merge. Missing
+permissions, incomplete review or an outage cannot grant approval.
+
+For each change use the PR's review history to verify the App account, approved
+commit, review verdict, verification table and any human approvals. Check the current
+head and required checks before merging. A workflow success or an older approval
+alone is insufficient. The Actions run and the merge commit provide the execution
+and integration records. Cited Actions tests must match a successful relevant job
+on the reviewed head. Local results can also establish coverage. A pending check or missing protection alone cannot produce a
+request for changes.
+
+The main ruleset permits a designated user to bypass rules through a pull request.
+The reviewer cannot exercise this exception. For each use record the actor, PR, reason,
+compensating review and outcome, and include it in the quarterly assessment. Follow the [operator guide](reviewer/README.md) to disable
+approvals or request another review.
+
+## Quarterly review
+
+At least quarterly, maintainers review the line threshold, protected paths and effective
+rules, count human and automated approvals, and examine exceptions, reverts and incidents
+associated with automated review. Sample merged PRs against their reviewed revisions
+and supporting evidence. Record the period, reviewers, results and follow-up owners in
+the organization's compliance records.

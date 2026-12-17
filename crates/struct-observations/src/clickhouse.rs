@@ -40,6 +40,53 @@ pub const INSERT_SETTINGS: [(&str, &str); 6] = [
     ("async_insert_deduplicate", "1"),
     ("throw_on_max_partitions_per_insert_block", "0"),
 ];
+/// When ClickHouse writes a table's buffered inserts as a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    /// A fixed [`FLUSH_WINDOW_MS`] after the buffer's first insert ([`INSERT_SETTINGS`]): the
+    /// cloud's consumer.
+    FixedWindow,
+    /// ClickHouse's adaptive timer, which flushes sooner when inserts are sparse, waiting at most
+    /// `max_ms` (`async_insert_busy_timeout_max_ms`), or as soon as the buffer holds `max_bytes`
+    /// (`async_insert_max_data_size`): one installation's server.
+    Adaptive { max_ms: u64, max_bytes: u64 },
+}
+
+impl Flush {
+    /// The open-source server's default: up to 1 s or 64 MiB. Fewer, larger parts than
+    /// ClickHouse's own 200 ms and 10 MiB, so less merge work per event at high rates.
+    pub const OPEN_SOURCE: Flush = Flush::Adaptive {
+        max_ms: OPEN_SOURCE_FLUSH_MAX_MS,
+        max_bytes: OPEN_SOURCE_FLUSH_MAX_BYTES,
+    };
+
+    /// This flush's settings, sent with every insert after [`INSERT_SETTINGS`]' others.
+    fn settings(self) -> Vec<(&'static str, String)> {
+        match self {
+            Flush::FixedWindow => INSERT_SETTINGS
+                .iter()
+                .filter(|(name, _)| FLUSH_SETTING_NAMES.contains(name))
+                .map(|(name, value)| (*name, (*value).to_string()))
+                .collect(),
+            Flush::Adaptive { max_ms, max_bytes } => vec![
+                ("async_insert_busy_timeout_max_ms", max_ms.to_string()),
+                ("async_insert_use_adaptive_busy_timeout", "1".to_string()),
+                ("async_insert_max_data_size", max_bytes.to_string()),
+            ],
+        }
+    }
+}
+
+/// [`Flush::OPEN_SOURCE`]'s longest wait, in milliseconds.
+pub const OPEN_SOURCE_FLUSH_MAX_MS: u64 = 1_000;
+/// [`Flush::OPEN_SOURCE`]'s buffer size that flushes at once: 64 MiB.
+pub const OPEN_SOURCE_FLUSH_MAX_BYTES: u64 = 64 << 20;
+/// The settings of [`INSERT_SETTINGS`] that a [`Flush`] chooses.
+const FLUSH_SETTING_NAMES: [&str; 2] = [
+    "async_insert_busy_timeout_max_ms",
+    "async_insert_use_adaptive_busy_timeout",
+];
+
 /// One insert attempt, flush wait included, before it is given up and retried.
 pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
@@ -105,6 +152,7 @@ pub struct ClickHouse {
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
+    flush: Flush,
 }
 
 impl ClickHouse {
@@ -128,6 +176,7 @@ impl ClickHouse {
             permits: Arc::new(Semaphore::new(permits)),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
+            flush: Flush::FixedWindow,
         })
     }
 
@@ -137,6 +186,13 @@ impl ClickHouse {
     pub fn trusting(mut self, roots: &[reqwest::Certificate]) -> Result<Self, String> {
         self.client = http_client(self.settings.timeout, roots)?;
         Ok(self)
+    }
+
+    /// This client, flushed by `flush` instead of the fixed window. Its bounds stay as they were,
+    /// shared with its clones.
+    pub fn flushing(mut self, flush: Flush) -> Self {
+        self.flush = flush;
+        self
     }
 
     /// One insert attempt into `table`, whose body is `bytes` long. It waits for one of the
@@ -165,8 +221,14 @@ impl ClickHouse {
             .await
             .map_err(|_| "insert permits closed".to_string())?;
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
+        let flush = self.flush.settings();
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
-        query.extend(INSERT_SETTINGS);
+        query.extend(
+            INSERT_SETTINGS
+                .iter()
+                .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
+        );
+        query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))

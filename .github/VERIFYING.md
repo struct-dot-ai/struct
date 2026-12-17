@@ -35,9 +35,22 @@ The reviewer leaves ambiguous comparisons open for a maintainer.
 | Docs site | Check the affected links and build the site. Include before and after screenshots for a visual change. |
 | CI workflow | Link a run that exercised the changed step and show its outcome. |
 
+## Which checks run for workflow changes
+
+Every change runs the scope checks, including the offline reviewer and release
+tests, and requires `CI Status`. Editing a workflow also runs actionlint.
+A Struct Review workflow change alone needs no product builds. Changes to the
+store, license, native, SDK rehearsal or SDK integration workflow run the
+corresponding suite. Release workflow changes exercise SDK packaging, native
+builds, CLI packaging and license checks without publishing.
+
+Mixed changes combine their checks. Changes to the CI dispatcher, its selection
+logic or an unknown workflow run all suites. If the merge diff cannot be
+verified, CI also runs all suites. A selected suite must pass.
+
 ## When you push another commit
 
-A new push cancels older automatic CI and CLI contract runs on the same PR.
+A new push cancels older automatic CI runs on the same PR, including CLI contract checks.
 Check the results for the latest commit. Manual retries run independently, as do
 checks on other PRs, pushes to `main` and merge queue entries.
 
@@ -80,3 +93,22 @@ Share only a sanitized result tied to the commit or package digest.
 If a reviewer identifies a gap, reply in the thread with the missing scenario, result and
 revision. Explain which earlier evidence still applies. The [review guide](REVIEW.md)
 describes how to request another pass and resolve disagreements.
+
+## How CI chooses jobs
+
+Every PR runs the scope tests, reviewer checks, repository link and navigation checks,
+and the required **CI Status**. CI compares the tested merge with its first parent.
+Both paths of a rename count. An unknown input or unavailable comparison runs the full suite.
+
+- Site changes validate the docs. Pages and snippets that may ship in the CLI also run its
+  tests and package installation. Engineering pages run the mapping checks.
+- CLI and API contract changes compile and test both contracts in the CLI job before
+  testing the packaged CLI.
+- SDK changes run packaging, parity and license checks. Python and native changes also
+  run native qualification. For single-family PRs the selector requests only wheels
+  for `sdks/python/` or only gems for `sdks/native/ruby/`. The native workflow runs
+  both suites for shared or mixed native changes and on main and merge groups.
+- Server crates run Rust, database and license checks. Shared codec, language, toolchain
+  and CI inputs run the full suite.
+
+A selected job must succeed. CI Status also checks that every other job was skipped.

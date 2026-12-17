@@ -79,6 +79,7 @@ const TOPICS = [
   { topic: 'cli/monitoring', file: 'reference/cli-monitoring.mdx', aliases: ['monitoring'] },
   { topic: 'cli/customize', file: 'reference/cli-customize.mdx', aliases: ['customize'] },
   { topic: 'cli/automation', file: 'reference/cli-automation.mdx', aliases: ['automation'] },
+  { topic: 'plugin', file: 'mcp/plugin.mdx', aliases: ['mcp/plugin'] },
   { topic: 'mcp', file: 'mcp/connect.mdx', aliases: ['mcp-connect'] },
   { topic: 'slack', file: 'integrations/slack.mdx', aliases: [] },
   { topic: 'github', file: 'integrations/github.mdx', aliases: [] },
