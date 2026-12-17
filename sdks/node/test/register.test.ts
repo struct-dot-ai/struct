@@ -186,10 +186,15 @@ describe.skipIf(!supported)('plain Node startup', () => {
       const { context, metrics, ROOT_CONTEXT } = require("@opentelemetry/api");
       const { logs } = require("@opentelemetry/api-logs");
       const { suppressTracing } = require("@opentelemetry/core");
-      const counter = metrics.getMeter("app").createCounter("startup.requests");
+      const meter = metrics.getMeter("app");
+      const counter = meter.createCounter("startup.requests");
+      const histogram = meter.createHistogram("startup.size");
+      const active = meter.createUpDownCounter("startup.active");
       const logger = logs.getLogger("app");
       const server = createServer((req, res) => {
         counter.add(1);
+        histogram.record(31);
+        active.add(-2);
         logger.emit({ body: "request received" });
         res.writeHead(201).end(req.url);
       });
@@ -232,8 +237,14 @@ describe.skipIf(!supported)('plain Node startup', () => {
         'request received',
       ]);
       expect(
-        itemsOf(decodeMetrics(signals['/v1/metrics'])).filter((m) => m.name === 'startup.requests')
-      ).toEqual([{ name: 'startup.requests', kind: 'sum', temporality: 1, values: [1] }]);
+        itemsOf(decodeMetrics(signals['/v1/metrics']))
+          .filter(({ name }) => name.startsWith('startup.'))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      ).toEqual([
+        { name: 'startup.active', kind: 'sum', temporality: 2, values: [-2] },
+        { name: 'startup.requests', kind: 'sum', temporality: 1, values: [1] },
+        { name: 'startup.size', kind: 'histogram', temporality: 1, values: [1] },
+      ]);
       if (preloads.length === 2) expect(stderr).toMatch(/already owns OpenTelemetry \(tracer\)/);
       else expect(stderr).toBe('');
     }
