@@ -262,9 +262,9 @@ Never conflate an earlier stage with a later one in your final report:
 
 When a persistent agent works in Slack, give it [its own stable Slack app identity](/integrations/slack#persistent-agents-in-slack). Verify that its posts and replies use the same app across sessions before turning on delivery.
 
-[Download the Struct observability skill](/downloads/struct-observability-0.3.2.zip) for onboarding a service, investigating alerts with temporary Observations, covering merged pull requests, and reviewing observability health. Give the agent the workspace, service, environment, and permissions for each job.
+[Install the Struct plugin](/mcp/plugin) if your client supports it. For manual installation, [download the Struct observability skill](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-0.3.2.zip) for onboarding a service, investigating alerts with temporary Observations, covering merged pull requests, and reviewing observability health. Give the agent the workspace, service, environment, and permissions for each job.
 
-For versions 0.3.0 through 0.3.2, download the [MIT license](/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
+For versions 0.3.0 through 0.3.2, download the [MIT license](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
 
 - In an Agent Skills-compatible repository, extract `skills/struct-observability/` into `.agents/skills/`.
 - In Devin, for a legacy ZIP, first extract it, copy the notice into `skills/struct-observability/LICENSE` and repackage `plugin.json` and `skills/` at the archive root. Upload the licensed ZIP under **Customize → Plugins → Add plugin → Upload .zip**. Choose organization scope to share it across sessions and invoke `@skills:struct-observability`. [Devin plugins](https://docs.devin.ai/product-guides/plugins#from-a-repository-a-zip-or-the-editor)
