@@ -96,6 +96,7 @@ test('help lists only the supported commands', async () => {
     'dashboards',
     'members',
     'settings',
+    'doctor',
     'telemetry',
     'monitors',
     'notification-groups',

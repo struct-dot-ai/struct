@@ -46,12 +46,19 @@ def node_files():
             b" * SPDX-License-Identifier: Apache-2.0\n"
             b" * Modified by Struct to bundle only the OTLP trace and log serializers.\n */\n"
         )
+        runtime = (
+            b"/*! esbuild runtime\n"
+            + Path("licenses/esbuild-LICENSE.md").read_bytes()
+            + b"*/\n"
+        )
+        files[base + "otel-bindings.cjs"] = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to bundle the OTLP metric serializer and exporter base.\n */\n"
+            + runtime
+        )
         if folder == "commonjs":
-            files[base + "otlp-serializers.js"] += (
-                b"/*! esbuild runtime\n"
-                + Path("licenses/esbuild-LICENSE.md").read_bytes()
-                + b"*/\n"
-            )
+            files[base + "otlp-serializers.js"] += runtime
     return files
 
 
@@ -394,6 +401,13 @@ class ArchiveTests(unittest.TestCase):
         files = node_files()
         manifest = json.loads(files["package/package.json"])
         for folder in ("esm", "commonjs"):
+            bindings = f"package/dist/{folder}/otel-bindings.cjs"
+            for text in (b"Apache-2.0", b"Modified by Struct", b"Permission is hereby granted"):
+                changed = {**files, bindings: files[bindings].replace(text, b"")}
+                with self.subTest(folder=folder, text=text), self.assertRaisesRegex(
+                    ValueError, "metric serializer attribution"
+                ):
+                    archives.check_npm(changed, manifest["name"], manifest["version"])
             path = f"package/dist/{folder}/otlp-serializers.js"
             # dev.mjs polls for this exact first-line prefix after every rebuild.
             prefix = b"/*! Copyright The OpenTelemetry Authors"

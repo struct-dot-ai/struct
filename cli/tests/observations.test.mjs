@@ -898,3 +898,94 @@ test('snapshot bounds the row count and UTF-8 bytes of unique definitions', asyn
     assert.deepEqual(Object.keys(output.data), ['error']);
   }
 });
+
+const checkDefinition = (parameter) => ({
+  target: { module: 'checkout/run.js', symbol: 'run' }, at: { event: 'enter' },
+  capture: { limit: { read: `args['${parameter}']`, type: 'int' } },
+  emit: { event: { name: 'checkout.duration', attributes: { count: { field: 'limit' } } } },
+});
+
+test('check reads one pinned baseline and reuses the same snapshot offline across refactors', async () => {
+  const versions = ['limit', 'maxSteps', 'limit'].map((parameter, index) => {
+    const { definitionId, content } = snapshotItem.versions[index];
+    return { definitionId, content: { ...content, source: JSON.stringify(checkDefinition(parameter)) } };
+  });
+  const obs = { ...snapshotItem, versions, description: '[awaiting-code]\nLatency' };
+  const single = { ...obs, observationId: 'single', versions: versions.slice(0, 2), memberships: obs.memberships.slice(0, 2) };
+  const pages = [
+    { ...snapshotPage, observations: [single], nextCursor: 'next' },
+    { ...snapshotPage, observations: [obs, { ...obs, observationId: 'off', enabled: false }] },
+  ];
+  routes({ [snapshotRoute]: ({ query }) => ({ body: pages[query.get('cursor') === 'next' ? 1 : 0] }) });
+  await writeFile(join(home, 'package.json'), '{"name":"checkout","type":"module"}');
+  const source = (key) => writeFile(join(home, 'run.js'), `export function run(${key}) { return ${key}; }\nthrow Error("must never execute");`);
+  await source('maxSteps');
+  const pinned = await run(snapshotArgs);
+  const live = await run(['check', '--root', home, '--scope', 'scope-1']);
+  assert.equal(live.code, 0, live.stdout);
+  assert.equal(live.data.revision, 4);
+  assert.equal(live.data.advisory, true);
+  assert.deepEqual(live.data.counts, { compatible: 2, incompatible: 0, unknown: 0, unsupported: 0, skipped: 1 });
+  assert.equal(live.data.observations[0].activationExpectation, 'awaiting_code');
+  assert.deepEqual(live.data.observations.map(o => o.selectedDefinitionId), ['new', 'new']);
+  assert.equal(calls.length, 4);
+  const offline = ['check', '--root', home, '--file', '-'];
+  assert.deepEqual((await run(offline, { stdin: pinned.stdout })).data, live.data);
+  await source('limit');
+  const changed = await run(offline, { stdin: pinned.stdout });
+  assert.equal(changed.code, 0);
+  const [lost, fallback] = changed.data.observations;
+  assert.equal(lost.status, 'incompatible');
+  assert.equal(lost.selectedDefinitionId, undefined);
+  assert.equal(fallback.selectedDefinitionId, 'old');
+  assert.deepEqual(fallback.candidates.map(c => c.status), ['incompatible', 'compatible']);
+  assert.equal(calls.length, 4);
+});
+
+test('check distinguishes empty scopes and unsupported targets from success', async () => {
+  routes({ [snapshotRoute]: () => ({ body: { ...snapshotPage, observations: [] } }) });
+  const empty = await run(['check', '--root', home, '--scope', scope.id], { json: false });
+  assert.equal(empty.code, 0, empty.stderr);
+  assert.match(empty.stdout, /No enabled Observations/);
+  const input = { scopeId: scope.id, revision: 1, skipped: [],
+    observations: [{ observationId: 'x', description: 'Test', baselineRevision: 1, definitionIds: ['first', 'second'] }],
+    definitions: ['first', 'second'].map((definitionId, i) => ({
+      definitionId, contentDigest: definitionId, languageVersion: '0.1.0', runtime: i ? 'python' : null, source: SOURCE,
+    })),
+  };
+  const unknown = await run(['check', '--root', home, '--file', '-'], { stdin: JSON.stringify(input) });
+  assert.equal(unknown.code, 0);
+  assert.equal(unknown.data.counts.unsupported, 1);
+  assert.equal(unknown.data.observations[0].selectedDefinitionId, undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('check preserves raw SIL and rejects malformed inputs before contacting Struct', async () => {
+  routes({});
+  const args = ['check', '--root', home];
+  const file = [...args, '--file', '-'];
+  const sil = `{"version":"0.1.0","runtime":"node","observations":[{"id":"order","description":"Test","versions":[{"definition":${snapshotSource.slice(0, -1)},"target":{"module":"checkout/run.js","symbol":"run"}}}]}]}`;
+  const original = await run(file, { stdin: sil });
+  const rounded = await run(file, { stdin: JSON.stringify(JSON.parse(sil)) });
+  assert.equal(original.code, 0, original.stdout);
+  assert.notEqual(original.data.observations[0].candidates[0].definitionId, rounded.data.observations[0].candidates[0].definitionId);
+  for (const [arguments_, stdin] of [
+    [args], [[...file, '--scope', scope.id], sil], [['check', '--root', join(home, 'missing'), '--scope', scope.id]],
+    [file, '{broken'],
+    [file, sil.replace('"definition"', '"retire_at":"2030-01-01T00:00:00Z","definition"')],
+    [file, sil.replace('"id"', '"id":"same","id"')],
+    [file, JSON.stringify({ scopeId: scope.id, revision: 1, skipped: [], definitions: [],
+      observations: [{ observationId: 'x', description: 'Test', baselineRevision: 1, definitionIds: ['missing'] }] })],
+  ]) {
+    const output = await run(arguments_, { stdin });
+    assert.equal(output.code, 2, output.stdout);
+  }
+  for (const value of ['{}', '[]']) {
+    const stdin = '{"unused":0,"unused":' + value + ',"scopeId":"s","revision":0,"observations":[],"definitions":[],"skipped":[]}';
+    const output = await run(file, { stdin });
+    assert.equal(output.code, 2, output.stdout);
+    assert.equal(output.data.error.code, 'invalid_check_input');
+    assert.equal(output.data.observations, undefined);
+  }
+  assert.equal(calls.length, 0);
+});

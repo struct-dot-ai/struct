@@ -29,6 +29,7 @@ jobs:
       native_ruby: ${{ steps.paths.outputs.native_ruby }}
       native: ${{ steps.paths.outputs.native }}
       stores: ${{ steps.paths.outputs.stores }}
+      web: ${{ steps.paths.outputs.web }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -197,11 +198,37 @@ jobs:
           npm test
           npm run test:pack
 
+  web:
+    needs: scope
+    if: needs.scope.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Install exactly the lockfile's packages with the pnpm web/package.json names
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      - run: pnpm run format:check
+      - run: pnpm run test
+      - run: pnpm run build
+
   # Each selected workflow must succeed. A skip is valid only outside the selected scope.
   ci:
     name: CI Status
     runs-on: ubuntu-latest
-    needs: [docs, rust, licenses, cli, scope, stores, sdk, parity, native]
+    needs: [docs, rust, licenses, cli, scope, stores, sdk, parity, native, web]
     if: always()
     timeout-minutes: 2
     steps:
@@ -213,7 +240,7 @@ jobs:
             . as $jobs |
             .scope.outputs as $scope |
             .scope.result == "success" and
-            all(["docs", "rust", "licenses", "cli", "stores", "sdk", "parity", "native"][];
+            all(["docs", "rust", "licenses", "cli", "stores", "sdk", "parity", "native", "web"][];
                 $scope[.] as $required |
                 ($required == "true" and $jobs[.].result == "success") or
                 ($required == "false" and $jobs[.].result == "skipped"))

@@ -674,6 +674,33 @@ async fn snapshot(
     Ok(snap)
 }
 
+/// The metrics of the last 24 hours that `metrics` names, as the hosted
+/// `metric_catalog.load_metric_displays` reads them for an alert card's words: from the listing of
+/// every service that `describe` answers (`ConditionCatalog.snapshot(…, "metrics", lookback="24h")`),
+/// kept as `describe` keeps it, each with the unit and description its instrument declared. A
+/// metric the listing doesn't hold is left out.
+pub(crate) async fn listed_metrics(
+    telemetry: &Telemetry,
+    metrics: &[String],
+) -> Result<Vec<CatalogMetric>, CatalogError> {
+    let snap = snapshot(
+        telemetry.reader.as_ref(),
+        telemetry.catalog().as_ref(),
+        telemetry.scope(),
+        Typed::default(),
+        Signal::Metrics,
+        Lookback::Day,
+        None,
+    )
+    .await?;
+    Ok(snap
+        .metrics
+        .iter()
+        .filter(|metric| metrics.contains(&metric.name))
+        .cloned()
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

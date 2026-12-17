@@ -10,7 +10,10 @@
 !image/collector-overlay.yaml
 !image/THIRD_PARTY_NOTICES.md
 !image/licenses
+!image/web-licences.mjs
+!web
 
+**/dist
 **/target
 **/node_modules
 **/__pycache__

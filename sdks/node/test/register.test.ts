@@ -110,6 +110,240 @@ it('keeps a configured root import dormant in both dialects', async () => {
   expect(sink.requests).toHaveLength(before);
 });
 
+it('isolates a throwing startup owner field during ordinary imports', async () => {
+  await run([
+    '-e',
+    `
+      globalThis[Symbol.for("@struct-ai/sdk.state/1")] = {
+        nodeStart: { get version() { throw Error("unavailable"); } }
+      };
+      const assert = require("node:assert/strict");
+      assert.equal(require("@struct-ai/sdk").struct.initialized, false);
+      import("@struct-ai/sdk").then(({struct}) => assert.equal(struct.initialized, false));
+    `,
+  ]);
+});
+
+const start = '@struct-ai/sdk/start';
+const poll = '/api/observations/runtime/config';
+const hook = 'globalThis[Symbol.for("struct.observations.load-hook/1")]';
+const loadSupported =
+  (major === 22 && supported) ||
+  (major === 24 && (minor > 13 || (minor === 13 && patch >= 1))) ||
+  major === 26;
+
+describe.skipIf(!loadSupported)('combined Node startup', () => {
+  it.each([
+    ['--require', start],
+    ['--import', start],
+    ['--require', start, '--import', start],
+  ])(
+    'prepares targets and polls the same scope as conventional telemetry with %j',
+    async (...args) => {
+      const before = sink.to('/v1/traces').length;
+      const polls = sink.to(poll).length;
+      const app = run(
+        [
+          ...args,
+          '-e',
+          `
+        require('node:assert/strict').equal(${hook}?.installed, true);
+        ${span}
+        process.stdin.resume();
+      `,
+        ],
+        {
+          STRUCT_API_URL: sink.endpoint,
+          STRUCT_INGEST_KEY: 'sk-v1.synthetic.test',
+          STRUCT_OBSERVATIONS_POLL_INTERVAL_MS: '500',
+          OTEL_RESOURCE_ATTRIBUTES:
+            'service.name=overridden,deployment.environment.name=development',
+        }
+      );
+      // Keep the app alive through the jittered first poll. No fixed sleep.
+      try {
+        await Promise.race([app, sink.waitFor(poll, polls + 1, 6000)]);
+      } finally {
+        app.child.stdin?.end();
+        await app;
+      }
+      expect(spansSince(before).map((s) => s.name)).toEqual(['application-work']);
+      const requests = sink.to(poll).slice(polls);
+      expect(requests.length).toBeGreaterThan(0);
+      for (const request of requests) {
+        const query = new URL(request.path, sink.endpoint).searchParams;
+        expect(query.get('service')).toBe('registrar-test');
+        expect(query.get('environment')).toBe('development');
+      }
+    }
+  );
+
+  it.each(['module', 'commonjs'])(
+    'shares one preload SDK and stops polling on application shutdown in %s',
+    async (format) => {
+      const before = sink.to('/v1/traces').length;
+      const polls = sink.to(poll).length;
+      const app = run(
+        [
+          '--require',
+          start,
+          '--import',
+          start,
+          '--input-type=' + format,
+          '-e',
+          `
+          (async () => {
+            const assert = await import('node:assert/strict');
+            const esm = await import('@struct-ai/sdk');
+            const cjs = (await import('node:module')).createRequire(process.cwd() + '/app.cjs')('@struct-ai/sdk');
+            const sdk = ${format === 'module' ? 'esm' : 'cjs'};
+            assert.ok(esm.struct === cjs.struct);
+            assert.ok(sdk.struct.initialized);
+            assert.ok(!(new sdk.StructSDK()).initialized);
+            await sdk.struct.agent({name:'manual'}, () => 42);
+            await new Promise(resolve => process.stdin.once('end', resolve).resume());
+            await sdk.struct.shutdown();
+            setTimeout(() => {}, 650);
+          })().catch(err => {console.error(err); process.exitCode = 1;});
+        `,
+        ],
+        {
+          STRUCT_API_URL: sink.endpoint,
+          STRUCT_INGEST_KEY: 'sk-v1.synthetic.test',
+          STRUCT_OBSERVATIONS_POLL_INTERVAL_MS: '500',
+          OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=test',
+        }
+      );
+      try {
+        await Promise.race([app, sink.waitFor(poll, polls + 1, 6000)]);
+      } finally {
+        app.child.stdin?.end();
+        await app;
+      }
+      expect(sink.to(poll).length).toBe(polls + 1);
+      expect(spansSince(before).map((s) => s.name)).toEqual(['invoke_agent manual']);
+    }
+  );
+
+  it.each([
+    { response: 'ok', args: ['--require', start] },
+    { response: 'trickle', args: ['--require', start] },
+    { response: '503:8', args: ['--require', register, '--import', start] },
+  ])(
+    'drains preload-owned spans at natural exit with $response ingest',
+    async ({ response, args }) => {
+      sink.setThen(response);
+      const before = sink.to('/v1/traces').length;
+      const started = performance.now();
+      try {
+        await run(
+          [
+            ...args,
+            '-e',
+            `
+        require('@struct-ai/sdk').struct.agent({name:'last'}, () => 42);
+        ${span}
+      `,
+          ],
+          {
+            STRUCT_API_URL: sink.endpoint,
+            OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=test',
+          }
+        );
+        expect(
+          spansSince(before)
+            .map((s) => s.name)
+            .sort()
+        ).toEqual(['application-work', 'invoke_agent last']);
+        expect(performance.now() - started).toBeLessThan(5000);
+      } finally {
+        sink.setThen('ok');
+        sink.finishTrickles();
+      }
+    }
+  );
+
+  it.each([
+    { key: 'sk-v1.synthetic.test', message: 'STRUCT_API_URL' },
+    { key: 'pk-unsigned-test', message: 'observations:read' },
+  ])('warns about missing $message without printing configuration', async ({ key, message }) => {
+    const before = sink.to('/v1/traces').length;
+    const polls = sink.to(poll).length;
+    const result = await run(['--import', start, '-e', span], {
+      STRUCT_INGEST_KEY: key,
+      OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=test',
+    });
+    expect(result.stderr).toContain(message);
+    expect(result.stderr).not.toContain(key);
+    expect(result.stderr).not.toContain(sink.endpoint);
+    expect(sink.to(poll)).toHaveLength(polls);
+    expect(spansSince(before).map((s) => s.name)).toEqual(['application-work']);
+  });
+
+  it('respects a deliberate Observation opt-out', async () => {
+    const before = sink.to('/v1/traces').length;
+    const result = await run(
+      [
+        '--import',
+        start,
+        '-e',
+        `require('node:assert/strict').equal(${hook}?.reason, 'disabled'); ${span}`,
+      ],
+      {
+        STRUCT_OBSERVATIONS: 'off',
+        STRUCT_INGEST_KEY: 'pk-unsigned-test',
+        OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=test',
+      }
+    );
+    expect(result.stderr).not.toContain('Observation polling is off');
+    expect(spansSince(before).map((s) => s.name)).toEqual(['application-work']);
+  });
+
+  it.each([{ TEST_OWNER: 'trace' }, { OTEL_SDK_DISABLED: 'true' }])(
+    'does not start the SDK when registration is refused or disabled (%j)',
+    async (env) => {
+      const before = sink.requests.length;
+      await run(
+        [
+          ...('TEST_OWNER' in env ? ['--require', owner] : []),
+          '--import',
+          start,
+          '-e',
+          `require('node:assert/strict').equal(${hook}, undefined);`,
+        ],
+        {
+          ...env,
+          STRUCT_API_URL: sink.endpoint,
+          OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=dev',
+        }
+      );
+      expect(sink.requests).toHaveLength(before);
+    }
+  );
+
+  it.each(['OTEL_SERVICE_NAME', 'OTEL_RESOURCE_ATTRIBUTES'])(
+    'keeps conventional telemetry and warns rather than guessing scope without %s',
+    async (key) => {
+      const before = sink.to('/v1/traces').length;
+      const result = await run(
+        [
+          '--import',
+          start,
+          '-e',
+          `require('node:assert/strict').equal(${hook}, undefined); ${span}`,
+        ],
+        {
+          STRUCT_API_URL: sink.endpoint,
+          OTEL_RESOURCE_ATTRIBUTES: 'deployment.environment.name=dev',
+          [key]: '',
+        }
+      );
+      expect(result.stderr).toContain('deployment.environment.name');
+      expect(spansSince(before).map((s) => s.name)).toEqual(['application-work']);
+    }
+  );
+});
+
 describe.skipIf(!supported)('plain Node startup', () => {
   it.each([
     { key: 'STRUCT_INGEST_KEY', value: '' },
@@ -186,10 +420,15 @@ describe.skipIf(!supported)('plain Node startup', () => {
       const { context, metrics, ROOT_CONTEXT } = require("@opentelemetry/api");
       const { logs } = require("@opentelemetry/api-logs");
       const { suppressTracing } = require("@opentelemetry/core");
-      const counter = metrics.getMeter("app").createCounter("startup.requests");
+      const meter = metrics.getMeter("app");
+      const counter = meter.createCounter("startup.requests");
+      const histogram = meter.createHistogram("startup.size");
+      const active = meter.createUpDownCounter("startup.active");
       const logger = logs.getLogger("app");
       const server = createServer((req, res) => {
         counter.add(1);
+        histogram.record(31);
+        active.add(-2);
         logger.emit({ body: "request received" });
         res.writeHead(201).end(req.url);
       });
@@ -232,8 +471,14 @@ describe.skipIf(!supported)('plain Node startup', () => {
         'request received',
       ]);
       expect(
-        itemsOf(decodeMetrics(signals['/v1/metrics'])).filter((m) => m.name === 'startup.requests')
-      ).toEqual([{ name: 'startup.requests', kind: 'sum', temporality: 1, values: [1] }]);
+        itemsOf(decodeMetrics(signals['/v1/metrics']))
+          .filter(({ name }) => name.startsWith('startup.'))
+          .sort((a, b) => a.name.localeCompare(b.name))
+      ).toEqual([
+        { name: 'startup.active', kind: 'sum', temporality: 2, values: [-2] },
+        { name: 'startup.requests', kind: 'sum', temporality: 1, values: [1] },
+        { name: 'startup.size', kind: 'histogram', temporality: 1, values: [1] },
+      ]);
       if (preloads.length === 2) expect(stderr).toMatch(/already owns OpenTelemetry \(tracer\)/);
       else expect(stderr).toBe('');
     }

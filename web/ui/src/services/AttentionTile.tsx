@@ -1,0 +1,59 @@
+import type { ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import { focusRing } from '../classes';
+import { cn } from '../cn';
+import { StateMark, TextButton } from './parts';
+import { trafficLine, type ServiceRow } from './rows';
+
+/**
+ * A service that needs attention: its name (a link to `to`, when there is one), its state, its
+ * error rate over the range (`chart`, which the page draws), its worst monitor and its traffic.
+ */
+export function AttentionTile({
+  row,
+  to,
+  chart,
+  sparkError,
+  onRetry,
+}: {
+  row: ServiceRow;
+  to?: string;
+  chart: ReactNode;
+  sparkError: boolean;
+  /** Reads the error rates of every tile again: they share one read. */
+  onRetry: () => void;
+}) {
+  const monitor = row.monitors[0];
+  return (
+    <article
+      aria-label={row.name}
+      className="border-edge bg-sheet flex min-w-0 flex-col gap-2 rounded-[8px] border p-3"
+    >
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        {to ? (
+          <Link
+            to={to}
+            className={cn('text-ink truncate text-[13px] font-medium hover:underline', focusRing)}
+          >
+            {row.name}
+          </Link>
+        ) : (
+          <span className="text-ink truncate text-[13px] font-medium">{row.name}</span>
+        )}
+        <StateMark state={row.state} note={monitor?.note} />
+      </div>
+      {sparkError ? (
+        <p className="text-ink-mid m-0 flex h-[64px] items-center gap-3 text-[11px]">
+          <span>Could not read the error rate</span>
+          <TextButton onClick={onRetry}>Try again</TextButton>
+        </p>
+      ) : (
+        chart
+      )}
+      <div className="text-ink-mid flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 text-[11px]">
+        <span className="truncate">{monitor?.name}</span>
+        <span className="whitespace-nowrap tabular-nums">{trafficLine(row.traffic)}</span>
+      </div>
+    </article>
+  );
+}

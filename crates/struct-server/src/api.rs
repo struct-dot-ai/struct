@@ -1,7 +1,8 @@
 //! The API role: struct-api's server over this installation's stores, with its settings.
 //!
-//! PostgreSQL holds the keys, the Observations, the monitors and notification groups, and the
-//! monitors' latest checks, in the configured schema. The telemetry routes read ClickHouse's
+//! PostgreSQL holds the keys, the Observations, the monitors and notification groups, the
+//! monitors' latest checks, the saved dashboards and the metric scrape endpoints, in the configured
+//! schema. The telemetry routes read ClickHouse's
 //! configured database, the one every role uses, with the Observations' encodings, so their reads of
 //! traces and logs read the typed Observation records too.
 
@@ -11,18 +12,23 @@ use std::time::Duration;
 use axum::Router;
 use sqlx::PgPool;
 use struct_api::auth::signing::SigningSecret;
+use struct_api::dashboards::{Dashboards, DashboardsConfig};
 use struct_api::group_tests::{GroupTests, NotifyGroupTestSender};
 use struct_api::observations::artifacts::Builder;
 use struct_api::observations::{Observations, ObservationsConfig};
 use struct_api::routes::monitor_evaluations::Evaluations;
+use struct_api::store::dashboards::{DashboardStore, MemoryDashboards};
 use struct_api::store::evaluations::MemoryEvaluationStore;
 use struct_api::store::monitoring::{Monitoring, SaveChecks, SystemResolver};
 use struct_api::store::slos::{MemorySloStore, Slos};
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_api::store::KeyStore;
+use struct_api::synthetic::store::MemorySyntheticStore;
+use struct_api::synthetic::Synthetics;
 use struct_api::time::SystemClock;
 use struct_api::{ApiConfig, App, AppParts, InstallationKeys};
 use struct_mcp::McpConfig;
+use struct_store::dashboards::PgDashboardStore;
 use struct_store::{
     PgEvaluationStore, PgMonitorStore, PgObservations, PgSloStore, Schema, SloTurns,
 };
@@ -61,9 +67,9 @@ pub fn observations(pool: PgPool, schema: &Schema) -> Observations {
 }
 
 /// `app` with every store its routes read and write: the Observations, the monitors and
-/// notification groups, the monitors' latest checks and the SLOs in `pool`'s PostgreSQL, and
-/// telemetry in ClickHouse's database. Stores without PostgreSQL (the tests' fakes) keep those in
-/// memory.
+/// notification groups, the monitors' latest checks, the SLOs and the saved dashboards in `pool`'s
+/// PostgreSQL, and telemetry in ClickHouse's database. Stores without PostgreSQL (the tests' fakes)
+/// keep those in memory.
 ///
 /// With the Observations in PostgreSQL, returns their builder too, for the server to sweep. Fails,
 /// naming them, when a store the routes need is still missing, rather than serve routes that would
@@ -95,7 +101,8 @@ pub fn with_stores(
                     pool.clone(),
                     schema.clone(),
                     SloTurns::for_pool(pool),
-                ))));
+                ))))
+                .with_synthetics(crate::synthetic::synthetics(config, pool));
             (app, Some(builder))
         }
         None => {
@@ -106,7 +113,12 @@ pub fn with_stores(
                     ..Monitoring::in_memory()
                 })
                 .with_evaluations(Evaluations::new(Arc::new(MemoryEvaluationStore::new())))
-                .with_slos(Slos::new(Arc::new(MemorySloStore::new())));
+                .with_slos(Slos::new(Arc::new(MemorySloStore::new())))
+                .with_synthetics(Synthetics::new(
+                    Arc::new(MemorySyntheticStore::new()),
+                    config.synthetic_http.clone(),
+                    config.credentials.clone(),
+                ));
             (app, None)
         }
     };
@@ -133,6 +145,25 @@ pub fn with_stores(
         ))
         .with_encodings(encodings),
     );
+    // A dashboard save runs its panels' reads over the same telemetry, in the installation's
+    // scope, and links to the web app when the installation has one.
+    let dashboards: Arc<dyn DashboardStore> = match pool {
+        Some(pool) => Arc::new(PgDashboardStore::new(pool.clone(), schema.clone())),
+        None => Arc::new(MemoryDashboards::new()),
+    };
+    let reader = app
+        .telemetry()
+        .ok_or("the API was not given its telemetry")?
+        .dashboard_reader(&config.installation_id);
+    let app = app.with_dashboards(Dashboards::new(
+        dashboards,
+        DashboardsConfig {
+            web_url: config.notify.web_url.clone(),
+            ..DashboardsConfig::default()
+        },
+        reader,
+    ));
+    let app = app.with_scrapes(crate::scrape::scrapes(config, pool));
     let app = match app.monitoring() {
         Some(monitoring) => {
             let tests = group_tests(config, monitoring)?;
@@ -231,7 +262,10 @@ mod tests {
                 "the monitors' latest checks",
                 "telemetry",
                 "the notification group test's senders",
-                "the SLOs"
+                "the SLOs",
+                "the saved dashboards",
+                "the metric scrape endpoints",
+                "the synthetic monitors"
             ]
         );
         let (given, builder) = with_stores(bare, &config, None).unwrap();
