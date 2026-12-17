@@ -1,5 +1,6 @@
 //! Signing people in: a request that names a key goes to the installation's keys, as before; one
-//! that carries a session cookie instead is signed in as that session's person.
+//! that carries a session cookie instead is signed in as that session's person, and so is one
+//! whose bearer token is a CLI session's ([`CLI_TOKEN_PREFIX`]).
 //!
 //! A person is a [`Caller::Vouched`]: this sign-in checks the route against the person's role
 //! before the router lets the vouched caller through.
@@ -14,6 +15,8 @@
 //! A request signed in by its cookie that is not a GET or a HEAD must carry the session's CSRF
 //! token in [`CSRF_HEADER`], else 403 `csrf_token_invalid`. A cookie for an unknown or ended
 //! session is 401, like an unknown key. When both a key and a cookie are sent, the key decides.
+//! A CLI session's token is a bearer token, so its changes need no CSRF token; a cookie never
+//! signs in a CLI session, nor a bearer token a browser's.
 
 use std::sync::Arc;
 
@@ -23,7 +26,10 @@ use http::header::{AUTHORIZATION, COOKIE};
 use http::request::Parts;
 use http::{HeaderMap, Method};
 
-use super::{Accounts, Role, SessionRecord, UserRecord, ACTOR_PREFIX, CSRF_HEADER, SESSION_COOKIE};
+use super::{
+    Accounts, Role, SessionKind, SessionRecord, UserRecord, ACTOR_PREFIX, CLI_TOKEN_PREFIX,
+    CSRF_HEADER, SESSION_COOKIE,
+};
 use crate::app::App;
 use crate::auth::keys::key_hash;
 use crate::auth::{Caller, Scope, Vouched};
@@ -79,25 +85,38 @@ pub fn permits(role: Role, credential: Credential) -> Result<(), ApiError> {
 }
 
 /// The caller a person's session signs in as.
-pub fn person(user: &UserRecord, session_id: &str) -> Caller {
+pub fn person(user: &UserRecord, session: &SessionRecord) -> Caller {
     Caller::Vouched(Arc::new(Vouched {
         actor: format!("{ACTOR_PREFIX}{}", user.id),
-        credential_id: session_id.to_owned(),
+        credential_id: session.id.clone(),
         key_rules: user.role == Role::Member,
         admin: user.role == Role::Admin,
         observation_actor: ObservationActor {
             kind: "person".into(),
-            channel: "web".into(),
+            channel: match session.kind {
+                SessionKind::Browser => "web",
+                SessionKind::Cli => "cli",
+            }
+            .into(),
             user_id: Some(user.id.clone()),
             ..ObservationActor::default()
         },
     }))
 }
 
-/// The live session a token names, and its person.
+/// The bearer token of a request, when it has a CLI session's shape.
+fn cli_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && token.starts_with(CLI_TOKEN_PREFIX)).then_some(token)
+}
+
+/// The live session of `kind` a token names, and its person.
 pub async fn live_session(
     accounts: &Accounts,
     token: &str,
+    kind: SessionKind,
     now: DateTime<Utc>,
 ) -> Result<Option<(SessionRecord, UserRecord)>, ApiError> {
     let found = accounts
@@ -108,28 +127,33 @@ pub async fn live_session(
             tracing::warn!(%error, "could not read the account store to check a session");
             ApiError::credential_store_unavailable()
         })?;
-    Ok(found.filter(|(session, _)| accounts.session_live(session, now)))
+    Ok(found.filter(|(session, _)| session.kind == kind && accounts.session_live(session, now)))
 }
 
 #[async_trait]
 impl SignIn for AccountSignIn {
     async fn sign_in(&self, route: RouteRef, request: &Parts) -> Result<SignedIn, ApiError> {
         let credential = route.credential();
-        let accounts = self.app.accounts();
-        let token = cookie(&request.headers, SESSION_COOKIE);
-        let (Some(accounts), Some(token), None, false) = (
-            accounts,
-            token,
-            request.headers.get(AUTHORIZATION),
-            credential == Credential::None,
-        ) else {
+        let (Some(accounts), false) = (self.app.accounts(), credential == Credential::None) else {
             return self.keys.sign_in(route, request).await;
         };
+        let (token, kind) = match (
+            cli_token(&request.headers),
+            request.headers.get(AUTHORIZATION),
+            cookie(&request.headers, SESSION_COOKIE),
+        ) {
+            (Some(token), _, _) => (token, SessionKind::Cli),
+            (None, None, Some(token)) => (token, SessionKind::Browser),
+            _ => return self.keys.sign_in(route, request).await,
+        };
         let now = self.app.clock().now();
-        let (session, user) = live_session(accounts, token, now)
+        let (session, user) = live_session(accounts, token, kind, now)
             .await?
             .ok_or_else(ApiError::unauthorized)?;
-        if request.method != Method::GET && request.method != Method::HEAD {
+        if kind == SessionKind::Browser
+            && request.method != Method::GET
+            && request.method != Method::HEAD
+        {
             let sent = request
                 .headers
                 .get(CSRF_HEADER)
@@ -147,7 +171,7 @@ impl SignIn for AccountSignIn {
         }
         Ok(SignedIn {
             app: self.app.clone(),
-            caller: Some(person(&user, &session.id)),
+            caller: Some(person(&user, &session)),
         })
     }
 }
