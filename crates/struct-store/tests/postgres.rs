@@ -28,6 +28,7 @@ const TABLES: &[&str] = &[
     "dashboard_home",
     "dashboard_versions",
     "dashboards",
+    "explore_saved_queries",
     "ingest_key_signing_secrets",
     "keys",
     "metric_scrape_endpoints",

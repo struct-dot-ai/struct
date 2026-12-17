@@ -23,6 +23,7 @@ They need PostgreSQL 13 or newer and no extensions; the tests run on PostgreSQL 
 | `0043_synthetic_monitors.sql` | `synthetic_monitors`, the scheduled checks and their last results |
 | `0044_metric_scrape_endpoints.sql` | `metric_scrape_endpoints`, the endpoints to scrape and their last results |
 | `0045_signed_api_keys.sql` | Signing ids, explicit all-pairs Observation reads and ingest-route provenance on scoped API keys. Existing rows keep their previous permissions. |
+| `0048_explore_saved_queries.sql` | `explore_saved_queries`, Explore's saved queries: each one's owner, tab, name, visibility and query document without its range |
 
 `_sqlx_migrations` records which migrations the schema has, in the layout `sqlx migrate` uses.
 
@@ -167,13 +168,17 @@ scripts/test-postgres.sh down
 through PgBouncer with every other crate's tests that need PostgreSQL or ClickHouse, and
 removes its containers when it ends.
 `tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs`, `tests/slos_postgres.rs`,
-`tests/dashboards_postgres.rs` and `tests/metric_scrape_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
+`tests/dashboards_postgres.rs`, `tests/metric_scrape_postgres.rs` and `tests/saved_queries_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
 above runs `tests/postgres.rs` alone.
 
 `tests/evaluations_postgres.rs` runs `PgEvaluationStore` the same way: every recorded case of the
 latest-evaluation read (`struct-api`'s `tests/conformance/recorded-monitor-evaluations.json`) answers
 the same with its rows in PostgreSQL, a read sees one snapshot, and a statement that waits past its
 two seconds ends the read as timed out.
+
+`tests/saved_queries_postgres.rs` runs `PgSavedQueryStore` the same way: one scenario of saves, lists,
+changes and deletes answers call for call as `struct-api`'s in-memory store does, eight saves at
+once into the last place keep exactly one, and the document is kept as written.
 
 `tests/dashboards_postgres.rs` runs `PgDashboardStore` the same way, through the router: each of
 the 15 dashboard routes reads and writes its rows, a retried create keeps one dashboard, six
