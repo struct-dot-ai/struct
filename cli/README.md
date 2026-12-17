@@ -21,7 +21,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 
 ## Self-hosted Struct
 
-Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`.
+Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
 struct login --profile local --mode self-hosted --server http://localhost:8080

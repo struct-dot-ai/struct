@@ -595,7 +595,7 @@ function commandsIn(help) {
   return names;
 }
 
-test('the self-hosted command tree has only the observability commands, with no organisations or browser sign-in', async () => {
+test('the self-hosted command tree has only the observability commands, with no organisations', async () => {
   const groups = {
     '': [
       'profile',
@@ -655,7 +655,8 @@ test('the self-hosted command tree has only the observability commands, with no 
   const login = await run(['login', '--help']);
   assert.match(login.stdout, /--server <url>/);
   assert.match(login.stdout, /--with-token/);
-  assert.doesNotMatch(login.stdout, /--org|--device|--admin|browser/);
+  assert.match(login.stdout, /--device/);
+  assert.doesNotMatch(login.stdout, /--org|--admin|--no-browser/);
 
   // The hosted service's commands and options are not there: each is a usage error.
   for (const args of [
@@ -670,7 +671,7 @@ test('the self-hosted command tree has only the observability commands, with no 
     ['keys', 'api', 'create', '--name', 'x', '--agent-key'],
     ['keys', 'api', 'create', '--name', 'x', '--preset', 'deployment'],
     ['login', '--org', 'acme'],
-    ['login', '--device'],
+    ['login', '--admin'],
     ['dashboards', 'list'],
     ['collector', 'presets'],
   ]) {

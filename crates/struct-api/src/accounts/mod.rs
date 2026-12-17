@@ -12,6 +12,12 @@
 //!   change made with it needs the session's CSRF token in [`CSRF_HEADER`]. A session ends after
 //!   [`AccountsConfig::session_idle`] without use, after [`AccountsConfig::session_max`] in all, at
 //!   sign-out, and when its person is removed or their password changes.
+//! - **The CLI.** `struct login --device` asks for a device code ([`device`]). A person signed in
+//!   to the web app approves it for themselves, and the CLI's next poll gets a token of its own
+//!   ([`CLI_TOKEN_PREFIX`]), sent as a bearer key: a session of kind [`SessionKind::Cli`] that acts
+//!   with its person's role. It ends like any session, but after
+//!   [`AccountsConfig::cli_session_idle`] without use and [`AccountsConfig::cli_session_max`] in
+//!   all.
 //! - **Links.** An invitation or a password reset is a one-time link, valid for
 //!   [`AccountsConfig::link_lifetime`]. Its token sits after `#`, so it never reaches a server log.
 //! - **Secrets.** Passwords are stored as Argon2id hashes ([`password`]); session, CSRF and link
@@ -21,6 +27,7 @@
 //! signs people in with [`AccountSignIn`], which hands every request that names a key to the
 //! installation's keys and every other to the session it carries.
 
+pub mod device;
 pub mod memory;
 pub mod password;
 pub mod routes;
@@ -50,6 +57,10 @@ pub const SESSION_PREFIX: &str = "ses_";
 pub const USER_PREFIX: &str = "user_";
 /// The prefix of every invitation's and reset link's id.
 pub const LINK_PREFIX: &str = "inv_";
+/// The prefix of every device code's id.
+pub const DEVICE_PREFIX: &str = "dev_";
+/// How the token of a CLI session starts, so a bearer token is told from a key by its shape.
+pub const CLI_TOKEN_PREFIX: &str = "ut-";
 
 /// A person's role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,11 +104,38 @@ pub struct UserRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// How a session's token travels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    /// In the [`SESSION_COOKIE`] cookie of a browser; its changes carry the CSRF token.
+    Browser,
+    /// As a bearer token ([`CLI_TOKEN_PREFIX`]) of the CLI, from an approved device code.
+    Cli,
+}
+
+impl SessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionKind::Browser => "browser",
+            SessionKind::Cli => "cli",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<SessionKind> {
+        match text {
+            "browser" => Some(SessionKind::Browser),
+            "cli" => Some(SessionKind::Cli),
+            _ => None,
+        }
+    }
+}
+
 /// A signed-in session. Only hashes of its tokens are kept.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRecord {
     /// [`SESSION_PREFIX`] and 32 hexadecimal digits.
     pub id: String,
+    pub kind: SessionKind,
     pub user_id: String,
     pub token_hash: String,
     pub csrf_hash: String,
@@ -178,6 +216,75 @@ pub struct AuditEvent {
     pub target: Option<String>,
     /// `ok`, or why it was refused, such as `wrong_password`.
     pub outcome: String,
+}
+
+/// Where a device code stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceStatus {
+    /// Waiting for a person to approve or deny it.
+    Pending,
+    Approved,
+    Denied,
+    /// Approved, and its token was given out.
+    Redeemed,
+}
+
+impl DeviceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceStatus::Pending => "pending",
+            DeviceStatus::Approved => "approved",
+            DeviceStatus::Denied => "denied",
+            DeviceStatus::Redeemed => "redeemed",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<DeviceStatus> {
+        match text {
+            "pending" => Some(DeviceStatus::Pending),
+            "approved" => Some(DeviceStatus::Approved),
+            "denied" => Some(DeviceStatus::Denied),
+            "redeemed" => Some(DeviceStatus::Redeemed),
+            _ => None,
+        }
+    }
+}
+
+/// A device code (RFC 8628): what the CLI polls with, and the short code a person approves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceCodeRecord {
+    /// [`DEVICE_PREFIX`] and 32 hexadecimal digits.
+    pub id: String,
+    /// SHA-256 of the device code, which only the CLI holds.
+    pub device_code_hash: String,
+    /// SHA-256 of the user code without its dash.
+    pub user_code_hash: String,
+    pub client_id: String,
+    /// What the CLI called itself, such as `Struct CLI on build-7`; shown when approving.
+    pub device_name: Option<String>,
+    pub status: DeviceStatus,
+    /// Who approved or denied it.
+    pub user_id: Option<String>,
+    /// The least time between two polls, in seconds; it grows after `slow_down`.
+    pub interval_seconds: i32,
+    pub last_polled_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+}
+
+/// What one poll of a device code found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Polled {
+    /// No device code has this hash, it was redeemed already, or its person was removed.
+    Unknown,
+    Expired,
+    /// Polled sooner than its interval allows; the interval grew by 5 seconds.
+    SlowDown,
+    Pending,
+    Denied,
+    /// Approved: the session was inserted for this person and the code is spent.
+    Redeemed(UserRecord),
 }
 
 /// What a change guarded by the last-admin rule found.
@@ -280,6 +387,37 @@ pub trait AccountStore: Send + Sync + 'static {
     /// Remove a person and their sessions, refusing to remove the last admin.
     async fn remove_user(&self, user_id: &str) -> Result<Guarded<UserRecord>, StoreError>;
     async fn record_audit(&self, event: AuditEvent) -> Result<(), StoreError>;
+    /// Insert a device code, first deleting codes that expired a day ago or more; `false`,
+    /// inserting nothing, when `max_pending` unexpired codes already wait.
+    async fn insert_device_code(
+        &self,
+        code: DeviceCodeRecord,
+        max_pending: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+    /// The pending, unexpired device code with this user code hash.
+    async fn pending_device_code(
+        &self,
+        user_code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceCodeRecord>, StoreError>;
+    /// Approve or deny the pending, unexpired device code with this user code hash, as
+    /// `user_id`; the code as it is now, or `None` when no such code waits.
+    async fn decide_device_code(
+        &self,
+        user_code_hash: &str,
+        user_id: &str,
+        approved: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceCodeRecord>, StoreError>;
+    /// Poll a device code once. When it is approved, insert `session` for its person (whose id
+    /// the store fills in) and spend the code, in one change.
+    async fn poll_device_code(
+        &self,
+        device_code_hash: &str,
+        session: SessionRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Polled, StoreError>;
 }
 
 /// How accounts behave.
@@ -297,6 +435,13 @@ pub struct AccountsConfig {
     /// Wrong passwords in a row before an account locks.
     pub max_failed_passwords: i32,
     pub lockout: Duration,
+    /// How long a CLI session may go unused, and how long it lasts in all.
+    pub cli_session_idle: Duration,
+    pub cli_session_max: Duration,
+    /// How long a device code waits for approval.
+    pub device_code_lifetime: Duration,
+    /// The most device codes that may wait at once; another start gets 429.
+    pub max_pending_device_codes: u64,
 }
 
 impl Default for AccountsConfig {
@@ -309,6 +454,10 @@ impl Default for AccountsConfig {
             link_lifetime: Duration::from_secs(7 * 24 * 3600),
             max_failed_passwords: 5,
             lockout: Duration::from_secs(15 * 60),
+            cli_session_idle: Duration::from_secs(30 * 24 * 3600),
+            cli_session_max: Duration::from_secs(90 * 24 * 3600),
+            device_code_lifetime: Duration::from_secs(10 * 60),
+            max_pending_device_codes: 100,
         }
     }
 }
@@ -370,8 +519,11 @@ impl Accounts {
 
     /// Whether a session is still live at `now`.
     pub fn session_live(&self, session: &SessionRecord, now: DateTime<Utc>) -> bool {
-        let idle =
-            chrono::Duration::from_std(self.config.session_idle).unwrap_or(chrono::Duration::MAX);
+        let idle = match session.kind {
+            SessionKind::Browser => self.config.session_idle,
+            SessionKind::Cli => self.config.cli_session_idle,
+        };
+        let idle = chrono::Duration::from_std(idle).unwrap_or(chrono::Duration::MAX);
         now < session.expires_at && now < session.last_seen_at + idle
     }
 }

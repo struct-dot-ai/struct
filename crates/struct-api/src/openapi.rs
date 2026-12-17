@@ -87,9 +87,15 @@ fn build() -> Value {
                         json!({ "required": true, "content": content(shape) }),
                     );
                 }
-                None => {
+                // A form body (the device login's) is the contract's as written.
+                None if operation
+                    .get("requestBody")
+                    .and_then(|body| body.pointer("/content/application~1json"))
+                    .is_some() =>
+                {
                     operation.remove("requestBody");
                 }
+                None => {}
             }
             let responses = operation
                 .entry("responses")
