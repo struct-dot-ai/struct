@@ -54,6 +54,9 @@ pub struct NativeSender {
     parser: TextParser,
     /// What the alert card's chart is drawn and read with; none draws no chart.
     charts: Option<std::sync::Arc<cards::Charts>>,
+    /// Where a roll-up card reads its groups' series, whether or not it can draw them; none reads
+    /// nothing, and the card is worded without them.
+    series: Option<std::sync::Arc<dyn cards::ChartSeries>>,
     /// The display name of each monitor template the installation offers, by its id: a template
     /// monitor's card is worded with it, and one whose template isn't here keeps the plain message.
     template_names: std::sync::Arc<BTreeMap<String, String>>,
@@ -405,10 +408,15 @@ impl NativeSender {
             .collect();
         // A card that replied with this reminder already (its edit failed, or the sender stopped,
         // after the reply) is only refreshed: its own record of the reply is the ledger's here,
-        // measured as the ledger is (the receiver's interval, and no less than this offer's age).
+        // measured as the ledger is (the receiver's interval, and no less than this offer's age). A
+        // card that rolls up spaces its own reminders and records each before its edit, so its
+        // reminder is left to it.
         let offer_age = (Utc::now() - row.created_at).num_seconds().max(0);
+        let rolls_up = card_facts
+            .as_ref()
+            .and_then(|facts| cards::rolls_up(&facts.monitor, &self.parser));
         let reminded: BTreeSet<String> = match (&card_facts, found.action) {
-            (Some(card_facts), Action::Repeat) => planned
+            (Some(card_facts), Action::Repeat) if rolls_up != Some(true) => planned
                 .iter()
                 .filter_map(|p| {
                     let (_, channel) = slack_receivers

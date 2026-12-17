@@ -18,6 +18,7 @@ impl NativeSender {
             clock: std::sync::Arc::new(Utc::now),
             parser: TextParser::new(),
             charts: None,
+            series: None,
             template_names: std::sync::Arc::new(BTreeMap::new()),
         }
     }
@@ -26,6 +27,12 @@ impl NativeSender {
     /// from `names` (each template's id and display name).
     pub fn with_template_names(mut self, names: BTreeMap<String, String>) -> NativeSender {
         self.template_names = std::sync::Arc::new(names);
+        self
+    }
+
+    /// The same sender, reading a roll-up card's groups from `series`.
+    pub fn with_series(mut self, series: std::sync::Arc<dyn cards::ChartSeries>) -> NativeSender {
+        self.series = Some(series);
         self
     }
 

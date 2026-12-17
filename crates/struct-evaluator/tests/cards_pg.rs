@@ -7,6 +7,9 @@
 //! - a firing whose page went out as the plain message before this release keeps the plain
 //!   message: its reminders and all-clear reply in its thread, and no card is written;
 //! - an alert this release posts no card for keeps the plain message;
+//! - a monitor whose cards roll up posts one card for its groups: the first group's page posts it,
+//!   a second group's joins it and makes it the several-groups card, and the last all-clear closes
+//!   it;
 //! - each Slack call's failure (`ok: false` with each error the card's caller tells apart, a rate
 //!   limit with `Retry-After`, a 5xx, a timeout) fails the delivery as a plain message's does, keeps
 //!   what the card had, and the next attempt posts or edits once;
@@ -290,12 +293,17 @@ async fn sent(pool: &PgPool, bucket: &str, minutes_ago: i32) {
 /// Queue a row of `action` for firing `f_1` and lease it for a minute. A firing has one page row
 /// and one all-clear row, so a page or an all-clear queued before is leased anew: its next attempt.
 async fn leased(pool: &PgPool, action: &str) -> ClaimedDelivery {
+    leased_for(pool, "f_1", action).await
+}
+
+/// [`leased`], for firing `firing` of monitor `m_1`.
+async fn leased_for(pool: &PgPool, firing: &str, action: &str) -> ClaimedDelivery {
     let token = uuid::Uuid::new_v4();
     let lease_until = Utc::now() + chrono::TimeDelta::seconds(60);
     let row = unnamed(
         "INSERT INTO struct.monitor_delivery (id, monitor_id, firing_id, action, status, attempts, \
          next_attempt_at, lease_owner, lease_token, lease_until, created_at, updated_at) \
-         VALUES (gen_random_uuid()::text, 'm_1', 'f_1', $1, 'pending', 1, now(), 'test', $2, $3, now(), now()) \
+         VALUES (gen_random_uuid()::text, 'm_1', $4, $1, 'pending', 1, now(), 'test', $2, $3, now(), now()) \
          ON CONFLICT (firing_id, action) WHERE action IN ('DISPATCH_FIRING', 'DISPATCH_RESOLVED') \
          DO UPDATE SET attempts = struct.monitor_delivery.attempts + 1, lease_token = excluded.lease_token, \
          lease_until = excluded.lease_until, updated_at = now() \
@@ -304,13 +312,14 @@ async fn leased(pool: &PgPool, action: &str) -> ClaimedDelivery {
     .bind(action)
     .bind(token)
     .bind(lease_until)
+    .bind(firing)
     .fetch_one(pool)
     .await
     .unwrap();
     ClaimedDelivery {
         id: row.get("id"),
         monitor_id: "m_1".into(),
-        firing_id: "f_1".into(),
+        firing_id: firing.into(),
         action: action.into(),
         attempts: row.get("attempts"),
         lease_token: token,
@@ -602,9 +611,10 @@ async fn a_firing_paged_as_the_plain_message_before_this_release_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
-    // A firing without data, a monitor whose cards roll up into one per channel, a condition the
-    // card can't word, and an anomaly and a forecast, whose cards the hosted service posts (its
-    // rule accepts both: the card host's unit tests show it) and this release doesn't.
+    // A firing without data, a condition the card can't word, and an anomaly and a forecast, whose
+    // cards the hosted service posts (its rule accepts both: the card host's unit tests show it)
+    // and this release doesn't. A monitor whose cards roll up gets its card: see
+    // `a_roll_up_monitors_groups_share_one_card_until_the_last_closes`.
     let anomaly = json!({"condition": {
         "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
         "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
@@ -624,11 +634,6 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             condition(),
             json!([]),
             json!({"facts": facts(5.8), "no_data_alert": true}),
-        ),
-        (
-            condition(),
-            json!(["service.name"]),
-            json!({"facts": facts(5.8)}),
         ),
         (json!({}), json!([]), json!({})),
         (anomaly, json!([]), json!({"facts": facts(42.0)})),
@@ -654,6 +659,197 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             stored["slack_threads"][format!("slack:{CHANNEL}")]["ts"].is_string(),
             "{stored}"
         );
+    }
+}
+
+/// The API's monitor chart as a fake: three routes' series per group, in percent.
+struct ThreeRoutes;
+
+impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
+    fn read(
+        &self,
+        _monitor_id: &str,
+        _window_seconds: i64,
+        _bucket_seconds: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        Box::pin(async { Err("not asked here".to_string()) })
+    }
+
+    fn read_groups(
+        &self,
+        _monitor_id: &str,
+        _end: Option<DateTime<Utc>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        let group = |route: &str, value: f64| {
+            json!({"groupDimensions": {"http.route": route}, "buckets": [
+                {"at": "2026-12-04T11:55:00Z", "value": value},
+                {"at": "2026-12-04T12:00:00Z", "value": value}
+            ]})
+        };
+        let answer = json!({
+            "buckets": [],
+            "groups": [group("/cart", 5.8), group("/pay", 7.1), group("/items", 1.2)],
+            "groupsTruncated": 0,
+            "unitLabel": "%"
+        });
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+/// The threshold family's condition per route, whose cards roll up into one per channel.
+fn per_route() -> Value {
+    let mut source = condition();
+    for query in source["condition"]["queries"].as_array_mut().unwrap() {
+        query["groupBy"] = json!(["http.route"]);
+    }
+    source
+}
+
+/// Firing `id` of monitor `m_1` for route `route`, open since `minutes_ago`, at `current` percent.
+async fn route_firing(pool: &PgPool, id: &str, route: &str, minutes_ago: i32, current: f64) {
+    unnamed(
+        "INSERT INTO struct.monitor_firings (id, monitor_id, state, started_at, query_value, \
+         fingerprint, evaluation_details, group_dimensions) VALUES ($1, 'm_1', 'firing', \
+         now() - make_interval(mins => $2), $3, $1, $4, $5) \
+         ON CONFLICT (id) DO UPDATE SET group_dimensions = excluded.group_dimensions",
+    )
+    .bind(id)
+    .bind(minutes_ago)
+    .bind(current)
+    .bind(json!({"facts": facts(current)}))
+    .bind(json!({"http.route": route}))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Firing `id`'s evaluation details as stored now.
+async fn details_of(pool: &PgPool, id: &str) -> Value {
+    unnamed("SELECT evaluation_details FROM struct.monitor_firings WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// One delivery of `action` for firing `firing` by a sender reading the routes' series.
+async fn deliver_route(
+    pool: &PgPool,
+    slack: &Slack,
+    firing: &str,
+    action: &str,
+) -> Result<SendOutcome, SendError> {
+    let sender = slack
+        .sender(pool, Duration::from_secs(10), None)
+        .with_series(Arc::new(ThreeRoutes));
+    let row = leased_for(pool, firing, action).await;
+    sender
+        .send(String::new(), row.clone(), row.lease_until)
+        .await
+}
+
+/// Whether `requests` edit the card `ts` at least once and otherwise only reply in its thread.
+fn on_the_card(requests: &[(String, Value)], ts: &str) -> bool {
+    let edits = requests
+        .iter()
+        .filter(|(method, body)| method == "chat.update" && body["ts"] == ts)
+        .count();
+    let replies = requests
+        .iter()
+        .filter(|(method, body)| method == "chat.postMessage" && body["thread_ts"] == ts)
+        .count();
+    edits > 0 && edits + replies == requests.len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_roll_up_monitors_groups_share_one_card_until_the_last_closes() {
+    let pool = database().await;
+    seed(
+        &pool,
+        per_route(),
+        json!(["http.route"]),
+        json!({"facts": facts(5.8)}),
+    )
+    .await;
+    route_firing(&pool, "f_1", "/cart", 3, 5.8).await;
+    let slack = Slack::start("cards_rollup").await;
+
+    // The first route's page posts the card, which opens the episode on its firing.
+    let page = deliver_route(&pool, &slack, "f_1", "DISPATCH_FIRING").await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let requests = slack.requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(requests[0].0, "chat.postMessage");
+    assert!(is_card(&requests[0].1), "{requests:#?}");
+    let anchor = details_of(&pool, "f_1").await;
+    let ts = card(&anchor)["ts"].as_str().expect("the card").to_string();
+    assert_eq!(card(&anchor)["anchor"], "f_1");
+    assert_eq!(card(&anchor)["members"], json!(["f_1"]));
+
+    // A second route fires: its page joins the card, which now reads as several routes, edited
+    // in place (the higher route's value is said in its thread); nothing new is posted at the top.
+    // Its own state points at the card.
+    route_firing(&pool, "f_2", "/pay", 1, 7.1).await;
+    let join = deliver_route(&pool, &slack, "f_2", "DISPATCH_FIRING").await;
+    assert!(matches!(join, Ok(SendOutcome::Delivered)), "{join:?}");
+    let joined = slack.requests()[1..].to_vec();
+    assert!(on_the_card(&joined, &ts), "{joined:#?}");
+    let last = &joined.last().unwrap().1;
+    assert!(last.to_string().contains("2 of 3"), "{last}");
+    let anchor = details_of(&pool, "f_1").await;
+    assert_eq!(card(&anchor)["members"], json!(["f_1", "f_2"]));
+    assert_eq!(card(&anchor)["family"]["letter"], "B");
+    assert_eq!(card(&anchor)["evidence"]["total"], 3);
+    assert_eq!(card(&anchor)["lease"], Value::Null);
+    let member = details_of(&pool, "f_2").await;
+    assert_eq!(card(&member)["anchor"], "f_1");
+    assert_eq!(card(&member)["ts"], ts.as_str());
+    assert_eq!(member["dispatch_threads"]["slack"][CHANNEL], ts.as_str());
+
+    // The first route recovers: the card is edited and stays open for the second.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = slack.requests().len();
+    let first = deliver_route(&pool, &slack, "f_1", "DISPATCH_RESOLVED").await;
+    assert!(matches!(first, Ok(SendOutcome::Delivered)), "{first:?}");
+    let edited = slack.requests()[before..].to_vec();
+    assert!(on_the_card(&edited, &ts), "{edited:#?}");
+    assert!(card(&details_of(&pool, "f_1").await)
+        .get("closed_at")
+        .is_none());
+
+    // The last route recovers: the card closes in place.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = slack.requests().len();
+    let last = deliver_route(&pool, &slack, "f_2", "DISPATCH_RESOLVED").await;
+    assert!(matches!(last, Ok(SendOutcome::Delivered)), "{last:?}");
+    let closed = slack.requests()[before..].to_vec();
+    assert!(on_the_card(&closed, &ts), "{closed:#?}");
+    let anchor = details_of(&pool, "f_1").await;
+    assert!(card(&anchor)["closed_at"].is_string(), "{anchor}");
+    assert_eq!(card(&anchor)["lease"], Value::Null);
+
+    // One card: one post, never the mute menu, and nothing uploaded without a chart font.
+    let every = slack.requests();
+    let posts = every
+        .iter()
+        .filter(|(method, body)| method == "chat.postMessage" && body.get("thread_ts").is_none())
+        .count();
+    assert_eq!(posts, 1, "{every:#?}");
+    for (method, body) in &every {
+        assert!(!method.starts_with("files."), "{every:#?}");
+        assert!(!shows_action(body, "struct_alert_mute"), "{body}");
     }
 }
 

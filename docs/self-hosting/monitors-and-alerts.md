@@ -342,12 +342,11 @@ and your own `headers`. The body follows the format of Prometheus Alertmanager's
 
 ### Slack
 
-A firing of a condition monitor whose `detect` is one threshold, with no `groupBy`, like the
-monitor above, gets an **alert card**, and so does a firing of a monitor made from a template
-without a `groupBy`, whose card names its template (`*LLM latency is 5.8*`). The card is one
-message at the top of the channel, which Struct edits when the firing's reminders come round and
-closes in place on its all-clear. It is the card Struct's hosted service posts, without its chart
-and its menu:
+A firing of a condition monitor whose `detect` is one threshold, like the monitor above, gets an
+**alert card**, and so does a firing of a monitor made from a template, whose card names its
+template (`*LLM latency is 5.8*`). The card is one message at the top of the channel, which Struct
+edits when the firing's reminders come round and closes in place on its all-clear. It is the card
+Struct's hosted service posts, without its chart and its menu:
 
 - A first line with the severity and the monitor's name: `Critical · *Checkout errors*`.
 - A bar in the severity's colour (red for `critical`, yellow for `warning`, blue for `info`). In
@@ -385,8 +384,16 @@ Struct's hosted service:
 This release has no chart and no way to mute an alert from Slack: Struct's hosted service adds
 both to its card.
 
+A monitor with a `groupBy` gets one card in each channel for all its groups, as in Struct's hosted
+service. The first group to fire posts it, and it reads as above. A group that fires while the card
+is open joins it instead of posting a card of its own: the card then counts the groups over the
+limit and names the worst one with its value (`*2 of 3 shop services are over the limit*`,
+`worst checkout 10`). The card closes in place when the last of its groups recovers, and a group
+that fires after that posts a new card. Its reminders are the card's own, not each group's: a reply
+about every `repeatIntervalSeconds` (at least a minute apart), at most three times.
+
 Every other firing gets a plain message at the top of the channel: one of a monitor with a
-`groupBy` or a `detect` other than one threshold, and a firing
+`detect` other than one threshold, and a firing
 whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct
 sends it in Slack's own format, where `:rotating_light:` is an emoji and `*...*` is bold:
 

@@ -559,6 +559,23 @@ pub async fn chart_series(
         .map_err(|refused| refused.status().as_u16())
 }
 
+/// The live chart of the saved monitor `monitor_id` per group, as `GET /monitors/{monitor_id}/timeseries`
+/// answers it with `end` alone (none: neither `start` nor `end`): the default window, ending at the
+/// check before `end` (a time after now read as now). Its JSON, or the HTTP status the route would
+/// refuse with. A roll-up alert card reads its groups from it, as the hosted card reads them from
+/// `get_timeseries` with `end`.
+pub async fn group_chart_series(
+    app: &App,
+    monitor_id: &str,
+    end: Option<DateTime<Utc>>,
+) -> Result<Value, u16> {
+    let now = app.clock().now();
+    let span = time_window(None, end, None, now).map_err(|refused| refused.status().as_u16())?;
+    chart(app, monitor_id, None, None, span, now)
+        .await
+        .map_err(|refused| refused.status().as_u16())
+}
+
 /// The chart's answer: the route's work after its query is read.
 async fn chart(
     app: &App,
