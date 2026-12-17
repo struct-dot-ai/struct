@@ -65,7 +65,7 @@ import {
   scheduleRequestFlush,
 } from "./flush.js";
 import { recordSpanError } from "./genai-content.js";
-import { getGlobalState, peekGlobalState } from "./global-state.js";
+import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
 import { detectedAttributes } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
@@ -791,6 +791,8 @@ export class StructSDK {
         this._appTracerProvider = tracerProvider;
       } else {
         const spanExporter = buildSpanExporter(target, this._internalLogger);
+        const startup = peekNodeStart();
+        if (startup?.sdk === this) startup.exporters.push(spanExporter);
         const spanProcessor = new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS });
 
         this._spanFanout = new FanoutSpanProcessor();
@@ -962,6 +964,13 @@ export class StructSDK {
           onCapture: scheduleRequestFlush,
         });
         if ("notStarted" in started) {
+          if (peekNodeStart()?.sdk === this) {
+            if (started.notStarted === "no_api_url") {
+              this._internalLogger.warn("Observation polling is off. Set STRUCT_API_URL when using a custom ingest endpoint.");
+            } else if (started.notStarted === "ingest_only_key") {
+              this._internalLogger.warn("Observation polling is off. Use a signed key with telemetry:write and observations:read for this service and environment.");
+            }
+          }
           this._internalLogger.debug(`Struct SDK Observations not started: ${started.notStarted}`);
           return;
         }
@@ -996,6 +1005,8 @@ export class StructSDK {
    */
   private _buildPrivateLogs(target: { endpoint: string; ingestKey: string }, resource: ReturnType<typeof resourceFromAttributes>): Array<() => void> {
     const logExporter = buildLogExporter(target, this._internalLogger);
+    const startup = peekNodeStart();
+    if (startup?.sdk === this) startup.exporters.push(logExporter);
     const logProcessor = new GatedLogRecordProcessor(
       new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })
     );

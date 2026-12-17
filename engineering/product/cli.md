@@ -15,6 +15,25 @@ The [CLI architecture](../architecture/cli.md) describes how one executable keep
 separate. In the examples below, a server profile selects an installation. A Cloud workspace login
 belongs to that installation.
 
+## CLI-DOCTOR-1 — Diagnose setup for a service and environment
+
+In either mode, `struct doctor --service <name> --environment <name>` reads telemetry and
+Observation evidence for that exact pair. Default to 15 minutes. Accept `--since` from
+one minute through 30 days. Reject invalid inputs with exit 2 before making requests.
+
+Report ordinary span and log counts, recognized HTTP instrumentation, target preparation,
+configuration polling and delivery separately. Keep unknowns distinct from zero counts.
+Show partial reads and access limits. A capture can coexist with a transform issue or an
+unresolved binding on another enabled Observation. Report both. A metric registration or
+span output problem alone does not imply a failed target binding. A metric name alone cannot establish a capture. A historical capture
+cannot establish current polling or identify the installed revision.
+
+Exit 0 means a report was produced. Keep the telemetry counts if Observation access
+returns 403. Fail on invalid query results or an inconsistent scope. Expose aggregate
+evidence without including process identifiers, diagnostic paths or captured payloads.
+
+Verified by: [doctor command scenarios](../../cli/tests/doctor.test.mjs)
+
 ## CLI-70 — Give each Agent action one command path
 
 In version 7, all 71 moved Cloud actions have one path under `struct agent`. Keep monitoring
@@ -46,11 +65,11 @@ Verified by: [installed profile routing](../../cli/tests/profiles.test.mjs)
 
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
-Both modes offer telemetry, monitors, notification groups, keys, Observations, docs and local
-profile controls. Self-hosted login uses a key, or a device code the signed-in person approves.
-Its command tree includes `members` and `setup admin` and excludes Cloud workspaces, Agent jobs,
-telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable path even when
-the user asks for nested help. Never switch modes to satisfy a command.
+Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
+local profile controls. Self-hosted login uses a key, or a device code the signed-in person
+approves. Its command tree includes `members` and `setup admin` and excludes Cloud workspaces,
+Agent jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable
+path even when the user asks for nested help. Never switch modes to satisfy a command.
 
 See `one executable, explicit selection and offline guides for each mode` and
 `the self-hosted command tree has only the observability commands, with no organisations`.

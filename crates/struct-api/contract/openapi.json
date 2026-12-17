@@ -11940,6 +11940,73 @@
           "sensitivity"
         ]
       },
+      "MonitorCardPreview": {
+        "properties": {
+          "heading": {
+            "type": "string"
+          },
+          "headline": {
+            "type": "string"
+          },
+          "byline": {
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorCardPreviewLink"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suggestedPresentation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "heading",
+          "headline",
+          "byline"
+        ]
+      },
+      "MonitorCardPreviewLink": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "label",
+          "url"
+        ]
+      },
       "MonitorCreate": {
         "properties": {
           "name": {
@@ -13322,6 +13389,31 @@
             "additionalProperties": true,
             "type": "object"
           },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "threshold": {
             "anyOf": [
               {
@@ -13448,6 +13540,16 @@
             "type": "integer",
             "minimum": 0.0,
             "default": 0
+          },
+          "cardPreview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MonitorCardPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
