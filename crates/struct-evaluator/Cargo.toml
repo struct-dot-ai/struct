@@ -21,6 +21,8 @@ struct-store = { path = "../struct-store", features = ["band-training"] }
 struct-notify = { path = "../struct-notify" }
 # The life of Struct's alert card in Slack, which the delivery queue's sender hosts.
 struct-alerts = { path = "../struct-alerts" }
+# Draws the alert card's chart as a PNG.
+struct-alerts-png = { path = "../struct-alerts-png" }
 # The file of certificate authorities ClickHouse's certificate is also checked against, read and
 # refused as the server reads it, and its setting's name. The end-to-end test applies ClickHouse's
 # tables with it too, as the server does.

@@ -185,6 +185,7 @@ pub async fn start(
     let readiness = Readiness::new(Some(keys.clone()), collector, producer.clone());
     let scrape_producer = producer.clone();
     let mut builder = None;
+    let mut api_app = None;
     let api_router = match (&signing_secret, role.runs_api()) {
         (Some(secret), true) => {
             readiness.set("api", RoleState::Starting);
@@ -197,6 +198,7 @@ pub async fn start(
             )
             .map_err(StartError::Other)?;
             builder = sweeps;
+            api_app = Some(app.clone());
             let router = api::router(config, app);
             Some(match web_app {
                 Some(web_app) => web::serve(router, web_app),
@@ -239,7 +241,9 @@ pub async fn start(
         (Some(settings), Some(_)) => {
             // Serving once its first round of checks has run; the evaluator says so itself.
             readiness.set("evaluator", RoleState::Starting);
-            Some(evaluator::start(settings, readiness.clone()))
+            let series =
+                evaluator::chart_series(api_app, config, keys.clone(), postgres.pool.as_ref());
+            Some(evaluator::start(settings, readiness.clone(), series))
         }
         (Some(_), None) if role == Role::Evaluator => {
             return Err(StartError::NothingToRun(

@@ -86,8 +86,8 @@ The evaluator takes the PostgreSQL and ClickHouse settings and `STRUCT_KAFKA_BRO
 reads settings of its own: `STRUCT_EVALUATOR_*` (how many checks and sends run at once, the lag it assumes, its drain),
 besides `STRUCT_WEB_URL` (where links in alerts point), `STRUCT_WEBHOOK_CA_FILE`,
 `STRUCT_WEBHOOK_ALLOWED_NETWORKS` and `STRUCT_SLACK_API_URL`, which the API's notification group
-test reads too. A Slack alert is posted with the bot token of its destination, as the group's test
-is.
+test reads too, and `STRUCT_SLACK_CHART_FONT` (the font of the Slack alert card's chart). A Slack
+alert is posted with the bot token of its destination, as the group's test is.
 `struct-evaluator`'s settings module lists them with their defaults. Values its settings parser
 refuses stop the start before any store is touched, with exit code 1. Receiver certificates
 (`STRUCT_WEBHOOK_CA_FILE`) are read when the evaluator starts, after the stores; one it cannot use

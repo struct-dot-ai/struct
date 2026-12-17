@@ -37,6 +37,7 @@ From the environment (`src/settings.rs` lists each variable with its default):
 | `STRUCT_WEB_URL` | none: alerts carry no links |
 | `STRUCT_WEBHOOK_CA_FILE`, `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | none: public receivers with public certificates only |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` |
+| `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`: the alert card chart's font; without it, cards have no chart |
 
 No cache, queue or service token is needed. `STRUCT_KAFKA_BROKERS` is accepted, but the consumer
 lag is not read yet: the lag is assumed.
