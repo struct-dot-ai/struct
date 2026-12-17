@@ -17,6 +17,7 @@ pub mod dashboards;
 pub mod evaluations;
 mod memory;
 pub mod monitoring;
+pub mod saved_queries;
 pub mod slos;
 pub mod telemetry;
 

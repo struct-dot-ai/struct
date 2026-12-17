@@ -10,6 +10,8 @@ import {
   type QueryDocument,
 } from './documents';
 import type { ServiceMonitor } from './health';
+import { describeExploreFailure } from '../telemetry/explore-results';
+import { errorMessage } from '../telemetry/transport';
 
 type Read = { isPending: boolean; error: unknown; refetch: () => unknown };
 type Answer = Read & { data?: { result: unknown; evalTime: number } };
@@ -47,4 +49,14 @@ export function useVersionStarts(service: string) {
   const versions = useMemo(() => readVersionStarts(read.data?.result), [read.data]);
   const since = (read.data?.evalTime ?? Date.now()) - 7 * DAY;
   return { read, versions, since };
+}
+
+/** A failed telemetry read in the words Explore uses: the server's reasons, else Try again. */
+export function describeServiceFailure(error: unknown): string {
+  return describeExploreFailure(error).messages.join(' ');
+}
+
+/** A failed monitors read: the server's own words, else nothing beyond the title. */
+export function describeMonitorReadFailure(error: unknown): string {
+  return errorMessage(error, '');
 }
