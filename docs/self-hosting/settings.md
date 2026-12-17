@@ -215,8 +215,10 @@ data. When the queue is 90% full, Struct refuses new Observation batch requests
 with `503` before reading them, so senders retry instead of waiting. Every 10 seconds in which it
 refused any, it logs one warning, `Observation batches refused: the queue is full`, with how many it
 refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
-from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`, and 10 seconds without any log nothing. The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its
-value.
+from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`. An interval with no refusals produces no
+warning.
+
+The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its value.
 
 ## The MCP server
 
