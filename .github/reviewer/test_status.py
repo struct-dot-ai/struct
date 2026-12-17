@@ -68,6 +68,8 @@ assert "REVIEW_TOKEN" not in os.environ
 data = json.load(sys.stdin)
 with open(os.environ["CALLS"], "a") as log:
     print(json.dumps([method, path, data]), file=log)
+if method == "PATCH" and os.environ.get("FAIL_PATCH"):
+    sys.exit(1)
 if method == "GET" and "check-runs" in path:
     print(json.dumps({"check_runs": [
         dict(id=n, app=dict(id=15368), head_sha=os.environ["TARGET"], name="PR Review",
@@ -124,3 +126,11 @@ runpy.run_module("status", run_name="__main__")
                 self.assertEqual(any(d.get("content") == "+1" for _, _, d in writes), bool(receipt))
                 self.assertEqual(any(d.get("labels") for _, _, d in writes), receipt == "APPROVED")
                 self.assertFalse(any("/reviews" in p for _, p, _ in writes))
+
+            calls.write_text("")
+            with self.assertRaises(subprocess.CalledProcessError):
+                run("finish", TARGET=HEAD, CHECK_ID="100", REACTION_ID="71",
+                    REVIEW_STATE="APPROVED", JOB_RESULT="success", FAIL_PATCH="yes")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([m for m, _, _ in writes], ["PATCH", "DELETE"])
+            self.assertTrue(writes[-1][1].endswith("/comments/80/reactions/71"))

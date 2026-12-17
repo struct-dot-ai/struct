@@ -55,8 +55,9 @@ The workflow uses only new PR comments. Keep GitHub's default restrictions on
 `pull_request_target`. Opening a PR, marking it ready and pushing commits never request a
 review. Unrelated comments may appear as skipped workflow runs. The collector checks
 the requester's current repository role before analysis. A maintainer or admin can
-request one pass with a new top-level `/review` comment. This selects the current
-head when collection starts, including pushes while the request waited in the queue.
+request one pass with a new top-level `/review` comment. The initial authorization job selects
+the current head. A later push invalidates the request, even while it waits in the per-PR
+queue. Each pass collects prior review receipts after the preceding pass finishes.
 To target only a specific revision, use `/review <full-head-sha>` with its 40 lowercase
 hex digits. Both forms bind the review to the collected base and head. A push during
 analysis invalidates delivery. Approving fork CI does not request a review.

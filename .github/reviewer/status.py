@@ -68,17 +68,19 @@ def finish(number, url, env):
     failed = env["JOB_RESULT"] == "failure"
     delivered = state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
     outcome = "failure" if failed else "success" if delivered else "cancelled"
-    change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
-    reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
     try:
-        if env.get("REACTION_ID"):
-            change("DELETE", f"{reactions}/{int(env['REACTION_ID'])}")
-        else:
-            for row in change("GET", reactions + "?content=eyes&per_page=100"):
-                if row["user"]["login"] == "github-actions[bot]":
-                    change("DELETE", f"{reactions}/{int(row['id'])}")
-    except (RuntimeError, subprocess.TimeoutExpired):
-        print("::warning::Could not clear the review reaction")
+        change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
+    finally:
+        reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
+        try:
+            if env.get("REACTION_ID"):
+                change("DELETE", f"{reactions}/{int(env['REACTION_ID'])}")
+            else:
+                for row in change("GET", reactions + "?content=eyes&per_page=100"):
+                    if row["user"]["login"] == "github-actions[bot]":
+                        change("DELETE", f"{reactions}/{int(row['id'])}")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print("::warning::Could not clear the review reaction")
     if failed:
         change("POST", f"{issue}/comments", body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
     elif delivered:

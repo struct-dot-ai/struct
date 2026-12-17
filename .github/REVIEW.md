@@ -87,8 +87,9 @@ ask a maintainer to decide. Resolve the thread after addressing the concern.
 Review is opt-in for every PR, including a maintainer's own branch. Opening a PR,
 marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
-`/review`. This reviews the head at the start of collection. To reject any intervening
-push, comment `/review <full-head-sha>` with the full 40-character commit ID instead.
+`/review`. Initial authorization selects the head. A later push invalidates the request,
+including while it waits in the per-PR queue. To target a particular revision, use
+`/review <full-head-sha>` with its 40-character commit ID.
 Either form discards stale results. After a push, request another pass if needed.
 
 A maintainer can also authorize an App to post the command as their GitHub user.

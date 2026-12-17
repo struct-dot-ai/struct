@@ -171,3 +171,42 @@ class Delivery(unittest.TestCase):
         ):
             with self.subTest(keys=list(change)):
                 self.assertFalse(self.submit(**change))
+
+    def test_queued_request_sees_preceding_approval_and_supersedes_it(self):
+        from test_review import Service
+
+        class API(Service):
+            def get(self, path):
+                return RULES if path == "rules/branches/main" else super().get(path)
+
+        api = API()
+        api.pr["body"] = snapshot()["description"]
+        api.rows["pulls/3/files"] = [file()]
+        first, second = command(), command()
+        second["comment"]["id"] += 1
+        reviews = api.rows["pulls/3/reviews"]
+
+        def collect(event, findings):
+            _, data = run.review_context(api, event, BOT)
+            result = dict(sample_result(), findings=findings)
+            result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
+            return {"fingerprint": run.fingerprint(data, result), "result": result}
+
+        def send(number, fields, *, approve=False, supersede=False):
+            state = "APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"
+            receipt = dict(user=dict(login=BOT, type="Bot"), commit_id=HEAD, body=fields["body"],
+                           state=state, id=50 + len(reviews))
+            reviews.append(receipt)
+            return receipt
+
+        pending = collect(first, [])
+        premature = collect(second, [finding()])
+        run.deliver(api, first, BOT, pending, send, approvals=True)
+        self.assertEqual(reviews[0]["state"], "APPROVED")
+        # Even a response assembled ahead of the first receipt cannot
+        # overwrite it. The actual queued job collects after that receipt.
+        with self.assertRaises(run.Skip):
+            run.deliver(api, second, BOT, premature, send, approvals=True)
+        fresh = collect(second, [finding()])
+        run.deliver(api, second, BOT, fresh, send, approvals=True)
+        self.assertEqual([r["state"] for r in reviews], ["APPROVED", "CHANGES_REQUESTED"])
