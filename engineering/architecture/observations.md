@@ -257,10 +257,11 @@ asks once per group, before its insert, about all the group's seeds:
 
 A seed answered `New` or `MaybeStored` belongs to the writer until its insert or repair ends, when
 the writer calls `done`. An answer for a different number of seeds is not used: the writer calls
-`done` for each seed it was given in it, and asks again later, as for `Writing`. A repair dropped
-before it ends, for example when its caller is cancelled, may have an insert on its way, so the
-writer gives its seed back only once ClickHouse holds no insert into the events table. How the
-writers agree is the implementation's choice.
+`done` for each seed it was given in it, and asks again later, as for `Writing`. Each insert
+attempt of a repair runs to its end in a task of its own, holding the seed and its bytes, so a
+repair whose caller is cancelled gives its seed back only once its insert has been answered. Set
+`ClickHouse::sharing` after `combining` and before the writer's first use; it applies to every
+clone. How the writers agree is the implementation's choice.
 
 See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
@@ -276,7 +277,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_batch_another_writer_is_writing_waits_for_it_unacknowledged`,
 `writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`,
 `an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave`,
-`a_dropped_repair_gives_its_seed_back_once_event_inserts_drain` and, against ClickHouse,
+`a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends`,
+`sharing_set_on_a_client_applies_to_its_clones` and, against ClickHouse,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

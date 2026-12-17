@@ -137,15 +137,23 @@ pub struct Recovery {
     claim: Option<watch::Sender<Option<Signature>>>,
     pub(crate) positions: Vec<u16>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-    /// The seed, as the writers sharing the table gave it to this one, until the repair ends.
-    taken: Option<Taken>,
-    /// Where a repair dropped before it ends drains its inserts before giving the seed back.
-    drain_on: Option<Arc<ClickHouse>>,
+    /// The seed, as the writers sharing the table gave it to this one, until the repair and any
+    /// insert attempt it started have ended.
+    taken: Option<Arc<Taken>>,
 }
 
 impl Recovery {
     pub fn seed(&self) -> [u8; 16] {
         self.seed
+    }
+
+    /// What one insert attempt of this repair holds until it ends, even if the repair is dropped
+    /// first: the seed, as the writers sharing the table gave it, and the reserved bytes.
+    pub(crate) fn keep(&self) -> Keep {
+        Keep {
+            _taken: self.taken.clone(),
+            _held: self._held.clone(),
+        }
     }
 
     pub fn stored(mut self, inserted: bool) {
@@ -169,6 +177,12 @@ impl Recovery {
     }
 }
 
+/// One repair insert attempt's hold on its seed and bytes ([`Recovery::keep`]).
+pub(crate) struct Keep {
+    _taken: Option<Arc<Taken>>,
+    _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
 impl std::fmt::Debug for Recovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Recovery")
@@ -180,18 +194,6 @@ impl std::fmt::Debug for Recovery {
 impl Drop for Recovery {
     fn drop(&mut self) {
         if self.claim.is_some() {
-            // A repair's insert may already be on its way. The other writers get the seed back
-            // only once this database holds no event insert, so none of them reads its stored
-            // positions while that insert can still commit.
-            if let (Some(taken), Some(clickhouse)) = (self.taken.take(), self.drain_on.take()) {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(async move {
-                        let _draining = clickhouse.event_writes.write().await;
-                        drain(&clickhouse).await;
-                        drop(taken);
-                    });
-                }
-            }
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(previous) = self.previous.take() {
                 seen.remember(self.seed, previous);
@@ -309,7 +311,6 @@ impl Seen {
 
 /// The process's combined writer. Its task starts with it, on the caller's runtime.
 pub struct Combiner {
-    clickhouse: Arc<ClickHouse>,
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
@@ -341,7 +342,7 @@ impl Combiner {
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
         tokio::spawn(serve(
-            clickhouse.clone(),
+            clickhouse,
             receiver,
             seen.clone(),
             loaded_tx,
@@ -349,7 +350,6 @@ impl Combiner {
             shared.clone().map(|shared| (shared, jobs.downgrade())),
         ));
         Self {
-            clickhouse: Arc::new(clickhouse),
             jobs,
             seen,
             loaded,
@@ -442,7 +442,6 @@ impl Combiner {
                             positions: rows.positions,
                             _held: rows.held.map(Arc::new),
                             taken: None,
-                            drain_on: None,
                         })
                     }
                 }
@@ -452,18 +451,14 @@ impl Combiner {
                 Err(mut recovery) => {
                     // The repair checks stored positions, so only another writer's write waits.
                     if let Some(shared) = &self.shared {
-                        recovery.taken = Some(take(shared, seed).await);
-                        recovery.drain_on = Some(self.clickhouse.clone());
+                        recovery.taken = Some(Arc::new(take(shared, seed).await));
                     }
                     return Written::Separately(recovery);
                 }
             };
             if let Some(rx) = repair {
                 let result = rx.await;
-                if let Ok(mut recovery) = result {
-                    if recovery.taken.is_some() {
-                        recovery.drain_on = Some(self.clickhouse.clone());
-                    }
+                if let Ok(recovery) = result {
                     return Written::Separately(recovery);
                 }
             }
@@ -549,8 +544,7 @@ fn hand_back(
         claim: Some(job.claim),
         positions: job.rows.positions,
         _held: held.or_else(|| job.rows.held.map(Arc::new)),
-        taken: job.taken,
-        drain_on: None,
+        taken: job.taken.map(Arc::new),
     };
     let _ = job.repair.send(recovery);
 }
@@ -883,23 +877,18 @@ pub(crate) async fn send_events(
     };
     if result.is_err() {
         let _draining = clickhouse.event_writes.write().await;
-        drain(clickhouse).await;
+        let sql = busy_query(clickhouse.database());
+        crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
+            let busy = clickhouse.select(&sql).await?;
+            if busy.trim() == "0" {
+                Ok(())
+            } else {
+                Err(format!("pending event inserts: {}", busy.trim()))
+            }
+        })
+        .await;
     }
     result
-}
-
-/// Wait until ClickHouse holds no insert into this database's events table, queued or running.
-async fn drain(clickhouse: &ClickHouse) {
-    let sql = busy_query(clickhouse.database());
-    crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
-        let busy = clickhouse.select(&sql).await?;
-        if busy.trim() == "0" {
-            Ok(())
-        } else {
-            Err(format!("pending event inserts: {}", busy.trim()))
-        }
-    })
-    .await;
 }
 
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
