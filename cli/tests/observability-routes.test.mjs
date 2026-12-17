@@ -7,6 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, test } from 'node:test';
 import axios from 'axios';
 
@@ -26,10 +28,31 @@ const concrete = (template) => {
   return template.replace(/\{[^}]+\}/g, () => `x${++n}`);
 };
 
-test('every shared operation has a Cloud observability route', () => {
-  assert.equal(OBSERVABILITY_ROUTES.length, 50);
-  for (const [verb, path] of OBSERVABILITY_ROUTES) {
-    assert.ok(isObservabilityRoute(verb, concrete(path)), verb + ' ' + path);
+test('route every projected operation to the correct Cloud origin', () => {
+  const contracts =
+    process.env.STRUCT_CLI_CONTRACTS ||
+    fileURLToPath(new URL('../../contracts/cli/', import.meta.url));
+  const operations = (name) => {
+    const file = resolve(contracts, name + '.json');
+    const { paths } = JSON.parse(readFileSync(file, 'utf8'));
+    return Object.entries(paths).flatMap(([path, item]) =>
+      Object.keys(item).map((method) => [method.toUpperCase(), path])
+    );
+  };
+  const key = ([method, path]) => `${method} ${path}`;
+  const core = new Set(operations('core').map(key));
+  const cloud = operations('cloud');
+  const shared = cloud.filter((op) => core.has(key(op)));
+  if (!process.env.STRUCT_CLI_CONTRACTS) {
+    assert.equal(shared.length, 50);
+    assert.equal(cloud.length, 193);
+  }
+  assert.ok(shared.length > 0);
+  assert.ok(cloud.length > shared.length);
+  assert.deepEqual(OBSERVABILITY_ROUTES.map(key).sort(), shared.map(key).sort());
+  for (const [verb, path] of cloud) {
+    const operation = key([verb, path]);
+    assert.equal(isObservabilityRoute(verb, concrete(path)), core.has(operation), operation);
   }
 });
 

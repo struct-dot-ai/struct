@@ -220,7 +220,7 @@ the final ID to span segments. Keep static GET routes for phone numbers and Page
 on the main API even though they resemble notification group IDs. Cloud-only operations such
 as telemetry usage also stay there. Core uses a single origin without this adapter.
 
-See `isObservabilityRoute`, `every shared operation has a Cloud observability route`,
+See `isObservabilityRoute`, `route every projected operation to the correct Cloud origin`,
 `sign-in, /me, MCP and the later operations stay on the API server` and
 `each call reaches its server with the login and the CLI’s version`.
 
@@ -262,13 +262,16 @@ Verified by: [pagination and consistency tests](../../cli/tests/observations.tes
 The `@struct-ai/cli` package declares Node.js 18 or newer for consumers. Use Node.js 24
 for the build. From `cli/`, run `npm test` for the compiled command suite. After populating
 the npm cache, run `npm run test:pack` for the installed consumer. The pack step rebuilds the
-package. Allow only JavaScript under `dist/`, the manifest, README and license in the tarball.
+package. Allow only JavaScript under `dist/`, the manifest, README, `LICENSE` and
+`THIRD_PARTY_NOTICES.txt` in the tarball. Verify the installed license and notices against
+the package sources.
 Check the package identity, version, license and single `struct` entry pointing to `dist/index.js`.
 
 Install the tarball offline with lifecycle scripts disabled in a temporary directory. Run the
-profile suite through the installed executable using `STRUCT_TEST_BIN`, temporary homes and
-loopback servers. Check offline help, both modes at one origin, separate Cloud routing,
-credential isolation and logout. The larger command suite runs against the local build.
+profile, generated client and skill source suites through the installed executable using
+`STRUCT_TEST_BIN`, temporary homes and loopback servers. Check offline help, both modes at
+one origin, separate Cloud routing, credential isolation and logout. Verify generation
+conflicts and incomplete Markdown exports. The larger command suite runs against the local build.
 
 See `one executable, explicit selection and offline guides for each mode` and
 `same origin, separate Cloud and self-hosted credentials, dispatch, overrides and logout`.
@@ -278,3 +281,7 @@ Verified by: [build and pack scripts](../../cli/package.json)
 Verified by: [tarball and installed entry checks](../../cli/scripts/pack-smoke.mjs)
 
 Verified by: [consumer scenarios](../../cli/tests/profiles.test.mjs)
+
+Verified by: [generated clients](../../cli/tests/generated-clients.test.mjs)
+
+Verified by: [skill sources](../../cli/tests/skill-sources.test.mjs)

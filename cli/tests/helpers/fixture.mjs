@@ -668,7 +668,8 @@ export function startCli(
   if (process.platform === 'darwin') childEnv.SSH_CONNECTION = '127.0.0.1 1 127.0.0.1 22';
   Object.assign(childEnv, env);
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete childEnv[name];
-  const child = spawn(process.execPath, [cli, ...args], {
+  const bin = process.env.STRUCT_TEST_BIN;
+  const child = spawn(bin || process.execPath, bin ? args : [cli, ...args], {
     cwd: cwd ?? home,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])],

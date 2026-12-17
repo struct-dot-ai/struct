@@ -76,6 +76,8 @@ struct monitors list --json
 | `STRUCT_SCRAPE_SECRET`   | Default password or bearer token for `struct scrape-endpoints test` and `add` (override the variable name with `--secret-env`)                                                       |
 | `STRUCT_SCRAPE_USERNAME` | Basic-auth username for `struct scrape-endpoints test` and `add` when the preset does not fix one and `--username` is absent                                                         |
 
+In CLI 7, `telemetry usage`, `notification-groups pagerduty-services` and `observations archive-scope` always use the primary Cloud API, even when you set `STRUCT_OBSERVABILITY_API_URL`.
+
 Other commands read specific variables from your environment when set: `CURSOR_API_KEY`, `DEVIN_API_KEY` and `INSPECT_API_KEY` for `struct agent jobs build` (upcoming CLI, `struct build-agent` on 6.1.0), `CODEX_HOME` and `CLAUDE_CONFIG_DIR` for `struct mcp install`, provider variables listed by `struct connections catalog <provider>`, and variables you name with `--header-env`, `--secret-env`, `--from-env` or `--<flag>-env`.
 
 The CLI does not load repository `.env` files. Supply variables through your shell or secret manager. Without a terminal, missing input is an error rather than a prompt. Use explicit arguments and documented stdin/environment inputs. See [Authentication](/reference/cli-auth) for profile storage and recovery.

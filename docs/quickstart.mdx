@@ -148,14 +148,16 @@ struct observations diff <draft-id> --json
 struct observations publish <draft-id> --json
 ```
 
-4. **Self-confirm Observations end to end (do not stop at `status: ready`):**
+4. **Confirm live delivery after publishing**
+
+Run these commands with CLI 6.1.0 or later. On older versions, follow the [manual delivery checks](/observability/observations/overview#5-self-confirm-live-delivery-do-not-stop-at-ready) to inspect SDK health and query the expected telemetry directly.
 
 ```bash
 struct observations scopes --json
 struct observations verify <scope-id> --since 1h --json
 ```
 
-`struct observations status` reports only whether Struct built the downloadable artifact (`ready`). `struct observations verify` (CLI 6.1.0 and later) checks all three layers separately:
+`struct observations status` reports only whether Struct built the downloadable artifact (`ready`). `struct observations verify` checks all three layers separately:
 
 - `artifactReady` — control-plane artifact built for `headRevision`.
 - `processHealthIssues` / `healthIssues` — active unresolved `struct.observations.health` errors from running SDKs (for example `incompatible`, `target_pending`, `configuration_forbidden`).
