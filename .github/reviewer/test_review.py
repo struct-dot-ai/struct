@@ -178,7 +178,8 @@ class Flow(unittest.TestCase):
 
     def test_cli_review_stops_on_changes_to_cross_directory_inputs(self):
         self.api.rows["pulls/3/files"][0]["filename"] = "cli/src/main.ts"
-        for name in ("crates/struct-api/src/lib.rs", "docs/reference/cli.mdx", "crates/sil-core/src/lib.rs"):
+        for name in ("crates/struct-api/src/lib.rs", "docs/reference/cli.mdx", "docs/help/faq.mdx",
+                     "crates/sil-core/src/lib.rs"):
             with self.subTest(path=name), self.assertRaisesRegex(context.Skip, "Main changed"):
                 self.advance_main(dict(filename=name, status="modified"))
                 self.collect()
@@ -208,6 +209,8 @@ class Flow(unittest.TestCase):
         delta["status"] = "diverged"
         with self.assertRaisesRegex(context.Skip, "Main changed"):
             self.collect()
+        # Select independent inputs so we reach the changed merge-base check.
+        self.api.rows["pulls/3/files"][0]["filename"] = ".github/reviewer/status.py"
         self.advance_main(other)
         self.api.bases[f"compare/{self.api.main}...{HEAD}?per_page=1"] = "c" * 40
         with self.assertRaisesRegex(context.Skip, "diff changed"):

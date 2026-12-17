@@ -89,8 +89,14 @@ def unchanged_scope(api, pr, current):
     root = Path(__file__).resolve().parents[2]
     scope = runpy.run_path(str(root / ".github/scripts/ci_scope.py"))["scope"]
 
+    # The FAQ documents CLI signup and workspace activation. Even though
+    # CI treats it as site content, it is independent only of SDK work.
+    faq = "docs/help/faq.mdx"
+
     def consumers(names):
         jobs = set(scope(names))
+        if faq in names:
+            jobs.update(("cli", "standalone-image"))
         # Self-hosting guides describe the image, its embedded web app and
         # Rust services. For example, the recovery SQL depends on the lock
         # table in struct-telemetry and is checked by the image smoke test.
@@ -106,12 +112,11 @@ def unchanged_scope(api, pr, current):
     pages = map_changes(root, sorted(changed | reviewed))
     # Missing documentation mappings do not demonstrate independence.
     # Changelogs and guides can specify defaults that their build skips.
-    # Keep the independently checked, site-only FAQ case.
     for name, rules in pages.items():
-        if name == "docs/help/faq.mdx":
-            continue
         if name.startswith("docs/") and not rules:
-            return False
+            other = changed if name in reviewed else reviewed
+            if name != faq or not all(path.startswith("sdks/") for path in other):
+                return False
     main_rules = {page for name in changed for page in pages[name]}
     return all(main_rules.isdisjoint(pages[name]) for name in reviewed)
 
