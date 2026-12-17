@@ -728,6 +728,9 @@ response excludes). Matches the Python SDK.
 - `npm run typecheck` — `tsc --noEmit`.
 - `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers
   and the metric exporter base. The Observations capture core is plain JavaScript in `dist/`.
+- `npm run dev` — watch the SDK on POSIX and rebundle serializers and metric bindings
+  after compiler rebuilds. Run `node --experimental-transform-types scripts/dev-smoke.mjs`
+  on Node 24 to check rebuilds, metric delivery and shutdown in a temporary copy.
 - `npm run test:live` — the live real-model suite: real provider SDKs
   (`@anthropic-ai/sdk`, `openai`) and frameworks (`@langchain/*`) against the
   real Anthropic / OpenAI APIs, verifying the emitted spans + log events
