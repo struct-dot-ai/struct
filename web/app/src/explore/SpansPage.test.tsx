@@ -155,8 +155,8 @@ describe('SpansPage', () => {
       ],
       [json(200, { ok: true, result: { points: [] } }), 'The server’s answer could not be read.'],
       [
-        json(401, { detail: { code: 'invalid_key', message: 'The key is not valid.' } }),
-        'This key was not accepted.',
+        json(401, { detail: { code: 'auth_required', message: 'Sign in first.' } }),
+        'Your session has ended. Sign in again.',
       ],
     ];
     const replies: Array<(answer: Response) => void> = [];

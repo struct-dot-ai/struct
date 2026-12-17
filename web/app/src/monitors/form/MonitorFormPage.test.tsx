@@ -122,7 +122,7 @@ function visit(
   render(
     <SessionContext
       value={{
-        key: 'sample',
+        csrf: 'sample',
         me: { ...ME, permission },
         signal: controller.signal,
         signOut: vi.fn(),
@@ -161,7 +161,7 @@ describe('Monitor form', () => {
     'does not start setup reads with %s permission',
     (permission) => {
       const { sent } = visit('/monitors/new', answer, permission);
-      expect(screen.getByText(/administrator key/)).toBeInTheDocument();
+      expect(screen.getByText(/Only an admin can set up monitors/)).toBeInTheDocument();
       expect(sent).toHaveLength(0);
     }
   );

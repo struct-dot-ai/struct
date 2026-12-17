@@ -95,7 +95,7 @@ function visit(path: string, permission: 'admin' | 'configure' = 'admin') {
   const view = render(
     <SessionContext
       value={{
-        key: 'sample',
+        csrf: 'sample',
         me: { ...ME, permission },
         signOut: vi.fn(),
         signal: controller.signal,
@@ -236,7 +236,7 @@ it('explains a resolve, keeps the reason after failure, and refreshes on both at
   fireEvent.change(reason, { target: { value: '  Recovered  ' } });
   expect(attempts).toBe(0);
   fireEvent.click(dialog.getByRole('button', { name: 'Resolve' }));
-  expect(await dialog.findByRole('alert')).toHaveTextContent('This key does not have access.');
+  expect(await dialog.findByRole('alert')).toHaveTextContent('Your role does not allow this.');
   expect(reason).toHaveValue('  Recovered  ');
   expect(client.getQueryState(['services-open-firings'])?.isInvalidated).toBe(true);
   fireEvent.click(dialog.getByRole('button', { name: 'Resolve' }));

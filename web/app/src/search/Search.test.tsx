@@ -88,7 +88,9 @@ it('debounces two filtered reads, includes only loaded services and opens their 
     '/api/monitors/?q=CART',
     '/api/observations?q=CART&previews=exclude&limit=3',
   ]);
-  expect(sent.every(({ init }) => init.method === 'GET' && init.credentials === 'omit')).toBe(true);
+  expect(
+    sent.every(({ init }) => init.method === 'GET' && init.credentials === 'same-origin')
+  ).toBe(true);
   expect(screen.getByRole('img', { name: 'firing' })).toBeInTheDocument();
   expect(screen.getByRole('img', { name: 'Delivering' })).toBeInTheDocument();
   fireEvent.click(within(service).getByRole('option'));

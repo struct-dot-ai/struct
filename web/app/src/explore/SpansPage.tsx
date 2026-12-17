@@ -47,8 +47,8 @@ function projected({ fields }: RawRow) {
  * not `ok`; neither says why on the page. So does an answer whose rows are not the projection's,
  * or more than it asked for, or a cut with no rows.
  */
-async function readRecentSpans(key: string, signal: AbortSignal) {
-  const answer = await apiRequest<TelemetryAnswer>(key, '/telemetry/query', {
+async function readRecentSpans(csrf: string, signal: AbortSignal) {
+  const answer = await apiRequest<TelemetryAnswer>(csrf, '/telemetry/query', {
     method: 'POST',
     body: { document: DOCUMENT },
     signal,
@@ -76,8 +76,11 @@ function failureText(error: unknown) {
     if (error.retryAfter > 0) {
       return 'Struct is busy.';
     }
-    if (error.status === 401 || error.status === 403) {
-      return 'This key was not accepted.';
+    if (error.status === 401) {
+      return 'Your session has ended. Sign in again.';
+    }
+    if (error.status === 403) {
+      return 'Your role does not allow this.';
     }
     if (error.code === NOT_STRUCT) {
       return 'The server at /api did not answer as a Struct server.';
@@ -112,12 +115,12 @@ function useSecondsUntil(until: number) {
  * passed. Nothing is kept once the page closes: opening it again reads again.
  */
 export function SpansPage() {
-  const { key } = useSession();
+  const { csrf } = useSession();
   const read = useQuery({
     queryKey: ['recent-spans'],
     staleTime: 0,
     gcTime: 0,
-    queryFn: ({ signal }) => readRecentSpans(key, signal),
+    queryFn: ({ signal }) => readRecentSpans(csrf, signal),
   });
   const hold = read.error instanceof ApiError ? read.error.retryAfter : 0;
   const wait = useSecondsUntil(hold ? read.errorUpdatedAt + hold * 1000 : 0);

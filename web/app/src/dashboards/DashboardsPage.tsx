@@ -13,11 +13,11 @@ import { PageState } from '../states';
 type DashboardList = { dashboards: DashboardRowSource[]; nextCursor?: string | null };
 
 /**
- * `/dashboards`: the dashboards this key can open, a page at a time. A server that has not built
+ * `/dashboards`: the dashboards the signed-in person can open, a page at a time. A server that has not built
  * the list answers 501, and the page says so. Opening a dashboard is not part of this app yet.
  */
 export function DashboardsPage() {
-  const { key, me } = useSession();
+  const { csrf, me } = useSession();
   const list = useInfiniteQuery({
     ...dashboardListOptions,
     queryKey: ['dashboards'],
@@ -26,7 +26,7 @@ export function DashboardsPage() {
       if (pageParam) {
         params.set('cursor', pageParam);
       }
-      return apiRequest<DashboardList>(key, `/dashboards?${params}`, { signal });
+      return apiRequest<DashboardList>(csrf, `/dashboards?${params}`, { signal });
     },
   });
 

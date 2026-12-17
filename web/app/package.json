@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Struct's web app for one server: signs in with a key and reads the open API at /api",
+  "description": "Struct's web app for one server: signs people in with their accounts and reads the open API at /api",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",

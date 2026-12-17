@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./shell": "./src/shell/index.ts",
+    "./auth": "./src/auth/index.ts",
     "./services": "./src/services/index.ts",
     "./fixtures": "./src/fixtures/index.ts",
     "./theme.css": "./src/theme.css",
