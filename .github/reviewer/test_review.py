@@ -455,8 +455,46 @@ class Flow(unittest.TestCase):
     def test_partial_files(self):
         self.api.pr["changed_files"] = 2
         revision, metadata = self.collect()
-        with self.assertRaisesRegex(ValueError, "Incomplete"):
-            context.delivery_files(self.api, revision, metadata)
+        self.assertTrue(context.delivery_files(self.api, revision, metadata)["summary_only"])
+
+    def test_large_file_list_keeps_feedback_without_approval(self):
+        from test_verdict import finding, sample_result
+
+        self.api.pr["changed_files"] = 3001
+        self.api.rows.pop("pulls/3/files")
+        revision, metadata = self.collect()
+        data = context.delivery_files(self.api, revision, metadata)
+        for issues in ([], [finding("ERROR")]):
+            result = dict(sample_result(), findings=issues)
+            fields, approved, adverse = run.payload(
+                revision, self.api.pr, data, result, "1", policy=self.fail
+            )
+            self.assertFalse(approved or fields["comments"])
+            self.assertEqual(adverse, bool(issues))
+            self.assertIn("complete file list", fields["body"])
+            if issues:
+                self.assertIn("Flush may outlast", fields["body"])
+
+    def test_withdrawal_during_file_download_blocks_delivery(self):
+        from test_verdict import sample_result
+
+        _, metadata = self.collect()
+        result = sample_result()
+        bundle = {"fingerprint": run.fingerprint(metadata, result), "result": result}
+        pages = self.api.pages
+
+        def change(path):
+            if path == "pulls/3/files":
+                self.api.rows["issues/3/comments"].append(dict(
+                    id=210, user=OWNER, body="I withdraw my confirmation.",
+                    author_association="MEMBER",
+                    html_url=f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-210",
+                ))
+            return pages(path)
+
+        self.api.pages = change
+        with self.assertRaisesRegex(context.Skip, "changed before submission"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
 
     def test_outage_and_write_scope(self):
         with (

@@ -201,6 +201,23 @@ class PolicyTests(unittest.TestCase):
             files = [file(lines=lines), file("docs/page.md", 1400)]
             self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
 
+    def test_threshold_uses_current_path_for_moves_and_never_ignores_findings(self):
+        for change, verdict in (
+            (file("cli/package.json", 999), "APPROVE"),
+            (file("cli/package.json", 1000), "COMMENT"),
+            (file("docs/script.js", 1200), "APPROVE"),
+            (dict(file("docs/moved.rs", 1200), status="renamed", previous_filename="src/lib.rs"), "APPROVE"),
+            (dict(file("src/lib.rs", 1200), status="renamed", previous_filename="docs/moved.rs"), "COMMENT"),
+            (file("engineering/product/cli.md", 1200), "COMMENT"),
+            (file("external-docs/guide.md", 1200), "COMMENT"),
+        ):
+            with self.subTest(path=change["filename"], count=change["additions"]):
+                data = snapshot(files=[change])
+                self.assertEqual(evaluate(self.result, data)["verdict"], verdict)
+                for level in ("WARNING", "ERROR"):
+                    result = dict(self.result, findings=[finding(level, change["filename"])])
+                    self.assertEqual(evaluate(result, data)["verdict"], "REQUEST_CHANGES")
+
     def test_non_documentation_lines_count(self):
         for path, lines, verdict in (
             (PATH, 999, "APPROVE"),

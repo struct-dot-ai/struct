@@ -12,7 +12,7 @@ permissions:
   checks: read
 
 jobs:
-  feedback:
+  begin:
     if: >-
       github.repository == 'struct-dot-ai/struct' && contains(fromJSON('["feedback","approve"]'), vars.STRUCT_REVIEW_MODE) &&
       github.run_attempt == 1 &&
@@ -25,6 +25,34 @@ jobs:
     concurrency:
       group: struct-review-${{ github.event.issue.number }}-${{ github.event.comment.id }}
       cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      checks: write
+    outputs:
+      head: ${{ steps.start.outputs.head }}
+      check: ${{ steps.start.outputs.check }}
+      reaction: ${{ steps.start.outputs.reaction }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - id: start
+        name: Authorize maintainer and mark the requested head in progress
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/reviewer/status.py begin
+
+  feedback:
+    needs: begin
+    if: needs.begin.outputs.head != '' && github.run_attempt == 1
+    outputs:
+      review_state: ${{ steps.deliver.outputs.review_state }}
     environment: struct-review
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -42,6 +70,7 @@ jobs:
         name: Authorize request and read PR metadata
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_HEAD: ${{ needs.begin.outputs.head }}
         run: python3 -B .github/reviewer/run.py collect
       - name: Verify the requested source and prepare read-only context
         if: steps.collect.outputs.eligible == 'true'
@@ -82,10 +111,35 @@ jobs:
           private-key: ${{ secrets.STRUCT_REVIEW_PRIVATE_KEY }}
           repositories: struct
           permission-pull-requests: write
-      - name: Recheck the revision and submit the policy decision
+      - id: deliver
+        name: Recheck the revision and submit the policy decision
         if: steps.collect.outputs.eligible == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_TOKEN: ${{ steps.app.outputs.token }}
           ISSUED_APP_SLUG: ${{ steps.app.outputs.app-slug }}
         run: python3 -B .github/reviewer/run.py deliver
+
+  finish:
+    needs: [begin, feedback]
+    if: always() && github.run_attempt == 1 && needs.begin.outputs.check != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      checks: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          submodules: false
+      - name: Report the verified outcome on the PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ID: ${{ needs.begin.outputs.check }}
+          REACTION_ID: ${{ needs.begin.outputs.reaction }}
+          JOB_RESULT: ${{ needs.feedback.result }}
+          REVIEW_STATE: ${{ needs.feedback.outputs.review_state }}
+        run: python3 -B .github/reviewer/status.py finish

@@ -74,7 +74,7 @@ def current_pr(api, number):
     return {**pr, "base": {**pr["base"], "sha": current}}
 
 
-def review_context(api, event, bot):
+def authorize(api, event):
     repo = event["repository"]
     if repo["full_name"] != REPOSITORY or repo["default_branch"] != "main":
         raise Skip("Unsupported repository or default branch")
@@ -120,8 +120,14 @@ def review_context(api, event, bot):
     # to supply human decision confirmations through the same client.
     if role(event["sender"]) not in MAINTAINERS:
         raise Skip("Only a maintainer may request a paid review")
+    return pr, revision, role
+
+
+def review_context(api, event, bot):
+    pr, revision, role = authorize(api, event)
+    number = revision.number
     trusted = bool(
-        (pr["head"].get("repo") or {}).get("id") == repo["id"]
+        (pr["head"].get("repo") or {}).get("id") == revision.repository_id
         and role(pr["user"]) in TRUSTED
     )
 
@@ -235,7 +241,8 @@ def review_context(api, event, bot):
 
 def delivery_files(api, revision, metadata):
     """Use GitHub's hunks only for inline placement and approval validation."""
-    files = api.pages(f"pulls/{revision.number}/files")
+    # GitHub returns at most 3,000 files. Never anchor or approve against a subset.
+    files = api.pages(f"pulls/{revision.number}/files") if metadata["changed_files"] <= 3000 else []
     if not files or len(files) != metadata["changed_files"]:
-        raise ValueError("Incomplete GitHub file list")
+        return dict(metadata, files=[], incomplete=True, summary_only=True)
     return dict(metadata, files=files, incomplete=any(not f.get("patch") for f in files))

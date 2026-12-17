@@ -94,15 +94,16 @@ def payload(revision, current, metadata, result, event_id, *, policy=None):
             approve = True
     body = recommendation["summary"]
     # No workflow output or model text can supply arbitrary GitHub request fields.
-    fields, unplaced = prepare(
-        revision,
-        current,
-        metadata["files"],
-        {
-            "summary": body,
-            "findings": recommendation["findings"],
-        },
-    )
+    if metadata.get("summary_only"):
+        revision.check_current(current)
+        fields = {"commit_id": revision.head, "body": body, "comments": []}
+        unplaced = []
+        approve = False
+    else:
+        fields, unplaced = prepare(
+            revision, current, metadata["files"],
+            {"summary": body, "findings": recommendation["findings"]},
+        )
     prior = {d["key"]: d for d in metadata["previous"].get("decisions", [])}
     # A new decision gets one question in a resolvable inline discussion.
     # When the anchor is unavailable, keep the question in the summary instead.
@@ -181,7 +182,7 @@ def payload(revision, current, metadata, result, event_id, *, policy=None):
     return (fields, approve, adverse) if policy is not None else fields
 
 
-def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
+def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=None):
     revision, metadata = review_context(api, event, bot)
     if fingerprint(metadata, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before delivery")
@@ -192,7 +193,10 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
         fields, approve, adverse = payload(*args, policy=lambda: api.get("rules/branches/main"))
     else:
         fields, approve, adverse = payload(*args), False, False
-    # Branch rules and context collection can take several requests.
+    # Pagination and rule checks can outlive a confirmation or cited check.
+    final_revision, latest = review_context(api, event, bot)
+    if final_revision != revision or fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
+        raise Skip("Review inputs changed before submission")
     revision.check_current(current_pr(api, revision.number))
     if approve:
         expected = "APPROVED"
@@ -214,6 +218,8 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
         raise Skip(
             "Feedback was delivered on a superseded commit. Review the new head."
         )
+    if receipt is not None:
+        receipt(expected)
     return response["id"]
 
 
@@ -234,6 +240,8 @@ def main(stage):
     result_file = directory / "review.json"
     if stage == "collect":
         _, metadata = review_context(api, event, bot)
+        if env.get("REVIEW_HEAD", metadata["head_sha"]) != metadata["head_sha"]:
+            raise Skip("The PR changed since authorization")
         write_inputs(metadata, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
@@ -246,9 +254,13 @@ def main(stage):
     elif stage == "deliver":
         if env["ISSUED_APP_SLUG"] != env["APP_SLUG"]:
             raise ValueError("Unexpected App identity")
+        def record(state):
+            with open(env["GITHUB_OUTPUT"], "a") as output:
+                print(f"review_state={state}", file=output)
+
         review_id = deliver(
             api, event, bot, json.loads(result_file.read_text()),
-            approvals=env["STRUCT_REVIEW_MODE"] == "approve",
+            approvals=env["STRUCT_REVIEW_MODE"] == "approve", receipt=record,
         )
         print(f"Delivered review {int(review_id)}")
     else:

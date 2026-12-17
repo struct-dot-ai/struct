@@ -878,6 +878,25 @@ def findings(result, old, state, names, updates):
     return inline, notes
 
 
+def partial_review(result, context, previous):
+    """Report established findings without resolving prior ones or granting approval."""
+    reason = ("GitHub did not supply a complete file list for inline comments."
+              if context.get("summary_only") else "Review coverage is incomplete.")
+    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
+             reason + " Human review required."]
+    adverse = False
+    for item in result["findings"]:
+        severity = item["severity"]
+        adverse |= severity != "INFO"
+        location = f" · {md(item['path'])} L{item['line']}" if item["path"] else ""
+        lines.append(f"- {LEVELS[severity]} {evidence(item['body'], context['repository'])}{location}")
+    lines.extend(["", "<details><summary>Verification · incomplete</summary>", "",
+                  f"Reviewed `{context['head_sha']}` against `{context['base_sha']}`.",
+                  "The previous review state is unchanged.", "", "</details>"])
+    return {"summary": "\n".join(lines), "findings": [], "state": previous,
+            "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
+
+
 def evaluate(result, context):
     """Return a recommendation only. Never count this as a CI or human approval."""
     previous = {}
@@ -885,8 +904,9 @@ def evaluate(result, context):
         validate_context(context)
         previous = history(context)
         validate(result, SCHEMA)
-        require(result["complete"])
         require(all(result[k] == context[k] for k in ("base_sha", "head_sha")))
+        if not result["complete"] or context.get("summary_only"):
+            return partial_review(result, context, previous)
         names, reasons = eligibility(context, result)
         old, new = {}, {}
         for section in ("decisions", "requirements", "findings"):

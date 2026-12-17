@@ -4,7 +4,7 @@
 request a maintainer through GitHub. Keep drafts for work in progress.
 
 Struct Review uses a GitHub App. In approval mode, its review can satisfy the
-required review for eligible routine changes. A maintainer always decides whether to
+required review for eligible changes. A maintainer always decides whether to
 merge. If automated review is unavailable, continue with human review.
 
 ## What reviewers check

@@ -68,6 +68,16 @@ class Delivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.submit(receipt="COMMENTED")
 
+    def test_clean_manifest_requires_protection_and_no_blocking_findings(self):
+        path = "cli/package.json"
+        result = sample_result()
+        result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
+        self.assertTrue(self.submit(files=[file(path)], result=result))
+        self.assertFalse(self.submit(files=[file(path)], result=result, rules=[]))
+        for level in ("WARNING", "ERROR"):
+            result["findings"] = [finding(level, path)]
+            self.assertFalse(self.submit(files=[file(path)], result=result))
+
     def test_ruby_extension_job(self):
         packet = snapshot(files=[file("sdks/native/native/ruby-ext/src/lib.rs")],
                           checks=[{"name": "native / ruby-ext tests", "app_id": 15368,
@@ -104,6 +114,11 @@ class Delivery(unittest.TestCase):
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")
+
+    def test_incomplete_review_preserves_blocking_finding(self):
+        result = dict(sample_result(), complete=False, findings=[finding("ERROR")])
+        self.assertEqual(self.submit(prior_approval=True, result=result), "superseded")
+        self.assertFalse(self.submit(result=result))
 
     def test_verification_hold_supersedes_previous_approval_on_same_head(self):
         result = sample_result()

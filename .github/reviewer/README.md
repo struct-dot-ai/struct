@@ -5,6 +5,14 @@ the Azure OpenAI Responses API. The reviewer reads the three-dot diff and follow
 A separate policy validates the output and decides whether the GitHub App may
 approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 
+The progress jobs use the workflow token on separate runners, with permission to
+update checks, reactions, labels and failure comments. They check out only trusted
+workflow code and have no environment credentials. The analysis job retains read-only
+workflow permissions. A maintainer request opens a **PR Review** check on the head.
+A thumbs up records delivery, including feedback-only reviews. Only a verified
+approval adds `ai-approved`. The label records history and can outlive an approval.
+Always inspect the review receipt on the current commit.
+
 ## Rehearse without credentials
 
 From the repository root run Python 3.11 or newer.
@@ -88,7 +96,7 @@ and uses separate files for the PR description, discussion, checks, previous
 decisions and documentation paths. No source or diff is bundled into these files.
 The reviewer must inspect the entire change, even above the approval threshold.
 Delivery checks GitHub's current hunks for placement and completeness. Missing
-patches prevent approval. A large diff can still receive feedback.
+patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.
