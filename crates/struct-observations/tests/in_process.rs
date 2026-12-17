@@ -2921,3 +2921,353 @@ async fn events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused()
     );
     writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
 }
+
+/// A span definition of `fields` (name, type), a creator with a literal name or, when `update`, an
+/// update whose name comes from its `struct.span.name` field.
+fn wide_span_definition(id: &str, fields: &[(String, &str)], update: bool) -> String {
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(name, kind)| format!(r#"{{"name":"{name}","type":"{kind}"}}"#))
+        .collect();
+    let (kind, name) = if update {
+        ("null", r#"{"field":"struct.span.name"}"#)
+    } else {
+        (r#""internal""#, r#"{"literal":"wide.op"}"#)
+    };
+    format!(
+        r#"{{"version":1,"kind":"span","definition_id":"def_{id}","output_id":"out_{id}","span_kind":{kind},"span_name":{name},"fields":[{}],"static":[]}}"#,
+        fields.join(",")
+    )
+}
+
+/// `width` fields `<prefix>i`, their types repeating int, float, bool, string; an update carries its
+/// name in a string at position 10, in the tail.
+fn wide_span_fields(prefix: &str, width: usize, update: bool) -> Vec<(String, &'static str)> {
+    (0..width)
+        .map(|i| {
+            if update && i == 10 {
+                return ("struct.span.name".to_string(), "string");
+            }
+            let kind = ["int", "float", "bool", "string"][i % 4];
+            (format!("{prefix}{i}"), kind)
+        })
+        .collect()
+}
+
+/// Field `i`'s value in a wide span: `null` at 29 (a float), cut at 31 (a string) and `missing` at
+/// 40 (an int), each followed by captured fields of its type.
+fn wide_span_value<'a>(i: usize, kind: &str, text: &'a str) -> FieldValue<'a> {
+    match (i, kind) {
+        (29, _) => FieldValue::Unusable(struct_observation_codec::FieldState::Null),
+        (31, _) => FieldValue::Truncated(&text[..2]),
+        (40, _) => FieldValue::Unusable(struct_observation_codec::FieldState::Missing),
+        (_, "int") => FieldValue::Value(Value::Int(7 * i as i64 - 3)),
+        (_, "float") => FieldValue::Value(Value::Float(i as f64 + 0.25)),
+        (_, "bool") => FieldValue::Value(Value::Bool(i % 8 == 2)),
+        _ => FieldValue::Value(Value::Str(text)),
+    }
+}
+
+/// What ClickHouse returns for a wide span row of `fields`: `StatePack` and the tail columns, as
+/// TSV. An unusable field keeps its element as its type's zero value.
+fn wide_span_row(fields: &[(String, &str)], texts: &[String]) -> String {
+    let state = |i: usize| match i {
+        29 => 2u32,
+        31 => 8,
+        40 => 1,
+        _ => 0,
+    };
+    let pack: u32 = (0..fields.len().min(8)).map(|i| state(i) << (4 * i)).sum();
+    let tail = 8..fields.len().max(8);
+    let list = |kind: &str, value: &dyn Fn(usize) -> String| {
+        let items: Vec<String> = tail
+            .clone()
+            .filter(|i| fields[*i].1 == kind)
+            .map(value)
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let states: Vec<String> = tail.clone().map(|i| state(i).to_string()).collect();
+    let ints = list("int", &|i| {
+        if i == 40 { 0 } else { 7 * i as i64 - 3 }.to_string()
+    });
+    let floats = list("float", &|i| {
+        if i == 29 { 0.0 } else { i as f64 + 0.25 }.to_string()
+    });
+    let bools = list("bool", &|i| (i % 8 == 2).to_string());
+    let strs = list("string", &|i| {
+        let text = match (i, fields[i].0.as_str()) {
+            (_, "struct.span.name") => "wide.renamed",
+            (31, _) => &texts[i][..2],
+            _ => &texts[i],
+        };
+        format!("'{text}'")
+    });
+    format!(
+        "{pack}\t[{}]\t{ints}\t{floats}\t{bools}\t{strs}",
+        states.join(",")
+    )
+}
+
+/// Spans whose creators and updates have up to 121 fields go through the writer with their fields
+/// after the eighth in the tail columns, beside narrow contributions in the same insert; links stay
+/// on contribution 0, and a 122-field contribution is refused alone. The planned insert length is
+/// the length sent, and the encoding catalog names the tail slots.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn spans_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused() {
+    use struct_observation_codec::format2::{Completion, Contribution, Link, Span, StatusCode};
+    use struct_observations::typed::SPAN_TAIL_COLUMNS;
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("wide_spans_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let writer = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = SPAN_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("`{name}` {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_spans");
+    writer
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY (SpanId, Contribution)"
+        ))
+        .await
+        .unwrap();
+
+    // (id, fields, update): a 9-field creator, a 121-field update, a narrow creator, a 121-field
+    // creator and a 122-field creator.
+    let shapes = [
+        ("c9", wide_span_fields("a", 9, false), false),
+        ("u121", wide_span_fields("b", 121, true), true),
+        ("n2", wide_span_fields("c", 2, false), false),
+        ("c121", wide_span_fields("d", 121, false), false),
+        ("c122", wide_span_fields("e", 122, false), false),
+    ];
+    let texts: Vec<String> = (0..128).map(|i| format!("v{i}")).collect();
+    let definitions: Vec<String> = shapes
+        .iter()
+        .map(|(id, fields, update)| wide_span_definition(id, fields, *update))
+        .collect();
+    let values: Vec<Vec<FieldValue<'_>>> = shapes
+        .iter()
+        .map(|(_, fields, _)| {
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, (name, kind))| {
+                    if name == "struct.span.name" {
+                        FieldValue::Value(Value::Str("wide.renamed"))
+                    } else {
+                        wide_span_value(i, kind, &texts[i])
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let mut encoder = BatchEncoder::new(&BatchHeader {
+        seed: [41; 16],
+        ..header()
+    })
+    .unwrap();
+    let slots: Vec<u64> = definitions
+        .iter()
+        .map(|text| {
+            let definition =
+                struct_observation_codec::SpanDefinition::from_json(text.as_bytes()).unwrap();
+            encoder
+                .add_span_definition(&definition, &binding("obs_wide"))
+                .unwrap()
+        })
+        .collect();
+    let contribution = |index: usize| Contribution {
+        slot: slots[index],
+        completion: Completion::Ended,
+        fields: &values[index],
+    };
+    let link = [Link {
+        trace_id: [9; 16],
+        span_id: [8; 8],
+        trace_state: "",
+        flags: 0,
+        attributes: &[],
+    }];
+    // (span ID, contributions, links)
+    let spans: [(u8, Vec<usize>, &[Link<'_>]); 4] = [
+        (1, vec![0, 1], &link),
+        (2, vec![2], &[]),
+        (3, vec![3], &[]),
+        (4, vec![4], &[]),
+    ];
+    for (id, contributions, links) in &spans {
+        let contributions: Vec<Contribution<'_>> =
+            contributions.iter().map(|i| contribution(*i)).collect();
+        encoder
+            .add_span(&Span {
+                trace_id: [7; 16],
+                span_id: [*id; 8],
+                parent_span_id: None,
+                flags: 1,
+                trace_state: "",
+                start_unix_nano: BASE,
+                duration_ns: 1_000,
+                status_code: StatusCode::Unset,
+                status_message: "",
+                completion: Completion::Ended,
+                links,
+                contributions: &contributions,
+            })
+            .unwrap();
+    }
+    let batch = encoder.finish(&Trailer::default()).unwrap();
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let processed = checked_with(&batch, &known);
+    let refused: Vec<_> = processed.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, ["signature_mismatch"], "only the 122-field span");
+    assert_eq!(processed.span_columns(), SPAN_TAIL_COLUMNS);
+    assert_eq!(processed.span_insert_count(), 1);
+    let body = processed.span_insert(0);
+    assert_eq!(
+        body.len(),
+        processed.span_insert_bytes(0),
+        "planned is sent"
+    );
+    assert!(processed
+        .catalog_rows()
+        .iter()
+        .any(|row| row.table == "observation_encodings"
+            && row.row.windows(11).any(|w| w == b"TailStrs.28")));
+    writer
+        .insert_held("observation_spans", processed.span_columns(), body.into())
+        .await
+        .unwrap();
+
+    let actual = writer
+        .select(&format!(
+            "SELECT hex(SpanId), Contribution, length(`Links.TraceId`), StatePack, TailStates, \
+             TailInts, TailFloats, TailBools, TailStrs FROM {table} \
+             ORDER BY SpanId, Contribution FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let expected: Vec<String> = [(1, 0, 1, 0), (1, 1, 0, 1), (2, 0, 0, 2), (3, 0, 0, 3)]
+        .iter()
+        .map(|(id, contribution, links, shape)| {
+            format!(
+                "{}\t{contribution}\t{links}\t{}",
+                format!("{id:02X}").repeat(8),
+                wide_span_row(&shapes[*shape].1, &texts)
+            )
+        })
+        .collect();
+    assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}
+
+/// A wide batch that ClickHouse stored only in part is repaired with its own header: the rows still
+/// missing are written with all five tail columns even when they are narrow, at their original
+/// positions, and the table ends with each position once and every value and state exact.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_wide_batch_stored_in_part_is_repaired_with_its_tail_columns() {
+    use struct_observations::typed::EVENT_TAIL_COLUMNS;
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("wide_repair_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let writer = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_events");
+    writer
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY (BatchSeed, Position)"
+        ))
+        .await
+        .unwrap();
+
+    // Positions 0 and 3 are narrow, 1 and 2 wide.
+    let widths = [8, 25, 121, 1];
+    let (batch, definitions) = wide_events(51, &widths);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let processed = checked_with(&batch, &known);
+    assert!(processed.refused.is_empty());
+    let columns = processed.event_columns();
+    // The first attempt stored the wide rows only.
+    let wide = processed
+        .missing_event_rows(&[0, 3].into_iter().collect())
+        .unwrap();
+    writer
+        .insert_held("observation_events", columns, wide.into())
+        .await
+        .unwrap();
+    // The repair writes the narrow rows still missing, under the batch's tail header.
+    let repair = processed
+        .missing_event_rows(&[1, 2].into_iter().collect())
+        .unwrap();
+    let named = column_names(&repair);
+    assert_eq!(named.len(), EVENT_TAIL_COLUMNS.len());
+    assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
+    writer
+        .insert_held("observation_events", columns, repair.into())
+        .await
+        .unwrap();
+    assert!(processed
+        .missing_event_rows(&[0, 1, 2, 3].into_iter().collect())
+        .is_none());
+
+    let counts = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counts.trim(), "4\t4");
+    let actual = writer
+        .select(&format!(
+            "SELECT Position, StatePack, Int1, Float1, Bools, Str1, TailStates, TailInts, \
+             TailFloats, TailBools, TailStrs FROM {table} WHERE Position != 3 \
+             ORDER BY Position FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let expected: Vec<String> = widths[..3]
+        .iter()
+        .enumerate()
+        .map(|(position, width)| format!("{position}\t{}", wide_row(*width)))
+        .collect();
+    assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    let narrow = writer
+        .select(&format!(
+            "SELECT Int1, length(TailStates), length(TailStrs) FROM {table} WHERE Position = 3 \
+             FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(narrow.trim(), "-3\t0\t0");
+    writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}
