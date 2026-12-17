@@ -2,7 +2,8 @@
 //! first admin once; people sign in with a password and hold a session cookie; a change made with
 //! the cookie needs the CSRF token; a member never reaches an admin route; wrong passwords lock an
 //! account; invitation and reset links work once; the last admin stays; removal and a new password
-//! end sessions; and keys sign in as before, whatever cookie comes with them.
+//! end sessions; and keys sign in as before, whatever cookie comes with them. The CLI signs in with
+//! a device code its person approves in a browser, and its token acts with that person's role.
 
 use std::sync::Arc;
 
@@ -121,6 +122,70 @@ impl Server {
             body,
             set_cookie,
         }
+    }
+
+    /// POST a form, as the CLI's device login does.
+    async fn form(&self, path: &str, form: &str) -> Answer {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form.to_owned()))
+            .unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let cache = response
+            .headers()
+            .get("cache-control")
+            .map(|v| v.to_str().unwrap().to_owned());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(cache.as_deref(), Some("no-store"), "{path}: {body}");
+        Answer {
+            status,
+            body,
+            set_cookie: None,
+        }
+    }
+
+    /// Start a device login as the CLI does: the device code and the user code.
+    async fn start_device(&self) -> (String, String) {
+        let started = self
+            .form(
+                "/api/oauth/device/authorize",
+                "client_id=struct-cli&scope=read+write&device_name=Struct+CLI+on+laptop",
+            )
+            .await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+        (
+            started.body["device_code"].as_str().unwrap().to_owned(),
+            started.body["user_code"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    /// One poll of the token endpoint.
+    async fn poll(&self, device_code: &str) -> Answer {
+        self.form(
+            "/api/oauth/token",
+            &format!(
+                "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code\
+                 &client_id=struct-cli&device_code={device_code}"
+            ),
+        )
+        .await
+    }
+
+    async fn with_bearer(
+        &self,
+        token: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Answer {
+        let bearer = format!("Bearer {token}");
+        self.send(method, path, &[("authorization", &bearer)], body)
+            .await
     }
 
     async fn with_key(&self, method: Method, path: &str, body: Option<Value>) -> Answer {
@@ -736,4 +801,428 @@ async fn a_session_ends_when_idle_too_long_or_at_sign_out() {
             .status,
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test]
+async fn a_device_code_signs_the_cli_in_as_the_person_who_approves_it() {
+    let server = server().await;
+    let metadata = server
+        .send(
+            Method::GET,
+            "/.well-known/oauth-authorization-server",
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(metadata.status, StatusCode::OK);
+    assert_eq!(
+        metadata.body["device_authorization_endpoint"],
+        "http://localhost/api/oauth/device/authorize"
+    );
+    assert_eq!(
+        metadata.body["token_endpoint"],
+        "http://localhost/api/oauth/token"
+    );
+
+    let admin = server.first_admin().await;
+    let (member, _) = server.join(&admin, "grace@example.com", "member").await;
+
+    let started = server
+        .form(
+            "/api/oauth/device/authorize",
+            "client_id=struct-cli&device_name=Struct+CLI+on+laptop",
+        )
+        .await;
+    assert_eq!(started.status, StatusCode::OK, "{}", started.body);
+    let user_code = started.body["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(user_code.len(), 9, "{user_code}");
+    assert_eq!(&user_code[4..5], "-");
+    assert_eq!(
+        started.body["verification_uri"],
+        "https://struct.example.com/device"
+    );
+    assert_eq!(
+        started.body["verification_uri_complete"],
+        format!("https://struct.example.com/device?user_code={user_code}")
+    );
+    assert_eq!(started.body["interval"], 5);
+    assert_eq!(started.body["expires_in"], 600);
+    let device_code = started.body["device_code"].as_str().unwrap().to_owned();
+
+    let first = server.poll(&device_code).await;
+    assert_eq!(first.status, StatusCode::BAD_REQUEST);
+    assert_eq!(first.body, json!({"error": "authorization_pending"}));
+    let early = server.poll(&device_code).await;
+    assert_eq!(early.body, json!({"error": "slow_down"}));
+    server.clock.advance(TimeDelta::seconds(10));
+    assert_eq!(
+        server.poll(&device_code).await.body,
+        json!({"error": "authorization_pending"})
+    );
+
+    let typed = user_code.to_lowercase().replace('-', " ");
+    let verify = json!({"userCode": typed});
+    let without_csrf = server
+        .send(
+            Method::POST,
+            "/api/oauth/device/verify",
+            &[("cookie", &format!("struct_session={}", member.cookie))],
+            Some(verify.clone()),
+        )
+        .await;
+    assert_eq!(without_csrf.status, StatusCode::FORBIDDEN);
+    assert_eq!(without_csrf.body["detail"]["code"], "csrf_token_invalid");
+    let with_key = server
+        .with_key(
+            Method::POST,
+            "/api/oauth/device/verify",
+            Some(verify.clone()),
+        )
+        .await;
+    assert_eq!(with_key.status, StatusCode::UNAUTHORIZED);
+    let shown = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/verify",
+            Some(verify),
+        )
+        .await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body["userCode"], user_code);
+    assert_eq!(shown.body["deviceName"], "Struct CLI on laptop");
+    assert_eq!(shown.body["clientId"], "struct-cli");
+
+    let approved = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": user_code, "approved": true})),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(approved.body["approved"], true);
+    let again = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": user_code, "approved": true})),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST);
+    assert_eq!(again.body["detail"]["code"], "invalid_user_code");
+
+    server.clock.advance(TimeDelta::seconds(10));
+    let granted = server.poll(&device_code).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    let token = granted.body["access_token"].as_str().unwrap().to_owned();
+    assert!(token.starts_with("ut-"), "{token}");
+    assert_eq!(granted.body["token_type"], "Bearer");
+    assert_eq!(granted.body["scope"], "read write");
+    assert_eq!(granted.body["expires_in"], 90 * 24 * 3600);
+    server.clock.advance(TimeDelta::seconds(10));
+    assert_eq!(
+        server.poll(&device_code).await.body,
+        json!({"error": "invalid_grant"})
+    );
+
+    let me = server
+        .with_bearer(&token, Method::GET, "/api/me", None)
+        .await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert!(
+        me.body.to_string().contains("grace@example.com"),
+        "{}",
+        me.body
+    );
+    let read = server
+        .with_bearer(&token, Method::GET, "/api/monitors/templates", None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK);
+    let invite = server
+        .with_bearer(
+            &token,
+            Method::POST,
+            "/api/members/invitations",
+            Some(json!({"email": "x@example.com", "role": "member"})),
+        )
+        .await;
+    assert_eq!(invite.status, StatusCode::FORBIDDEN);
+    assert_eq!(invite.body["detail"]["code"], "admin_required");
+
+    let as_cookie = server
+        .send(
+            Method::GET,
+            "/api/me",
+            &[("cookie", &format!("struct_session={token}"))],
+            None,
+        )
+        .await;
+    assert_eq!(as_cookie.status, StatusCode::UNAUTHORIZED);
+    let browser_as_bearer = server
+        .with_bearer(
+            &format!("ut-{}", member.cookie),
+            Method::GET,
+            "/api/me",
+            None,
+        )
+        .await;
+    assert_eq!(browser_as_bearer.status, StatusCode::UNAUTHORIZED);
+
+    let (_, other_code) = server.start_device().await;
+    let from_cli = server
+        .with_bearer(
+            &token,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": other_code, "approved": true})),
+        )
+        .await;
+    assert_eq!(from_cli.status, StatusCode::FORBIDDEN);
+    assert_eq!(from_cli.body["detail"]["code"], "browser_session_required");
+
+    let signed_out = server
+        .with_bearer(&token, Method::POST, "/api/auth/sign-out", None)
+        .await;
+    assert_eq!(signed_out.status, StatusCode::OK, "{}", signed_out.body);
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let log = server.people.audit_log();
+    for action in ["device_start", "device_approve", "device_login"] {
+        assert!(log.iter().any(|e| e.action == action), "{action}: {log:?}");
+    }
+}
+
+/// A CLI token for `person`, through a device code they approve.
+async fn cli_token_for(server: &Server, person: &Browser) -> String {
+    let (device_code, user_code) = server.start_device().await;
+    let approved = server
+        .as_person(
+            person,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": user_code, "approved": true})),
+        )
+        .await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    let granted = server.poll(&device_code).await;
+    assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
+    granted.body["access_token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_cli_session_ends_after_thirty_days_unused_or_ninety_days_after_sign_in() {
+    let server = server().await;
+    let admin = server.first_admin().await;
+    let token = cli_token_for(&server, &admin).await;
+
+    server.clock.advance(TimeDelta::days(29));
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::OK,
+        "a browser session would have ended"
+    );
+    server.clock.advance(TimeDelta::days(29));
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::OK,
+        "use keeps it alive"
+    );
+    server
+        .clock
+        .advance(TimeDelta::days(30) + TimeDelta::seconds(1));
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "unused for 30 days"
+    );
+
+    let admin = browser(&server.sign_in("ada@example.com", PASSWORD).await);
+    let token = cli_token_for(&server, &admin).await;
+    for _ in 0..4 {
+        server.clock.advance(TimeDelta::days(20));
+        assert_eq!(
+            server
+                .with_bearer(&token, Method::GET, "/api/me", None)
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
+    server
+        .clock
+        .advance(TimeDelta::days(10) + TimeDelta::seconds(1));
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED,
+        "90 days at most, however busy"
+    );
+}
+
+#[tokio::test]
+async fn a_denied_expired_or_unknown_device_code_never_signs_the_cli_in() {
+    let server = server().await;
+    let admin = server.first_admin().await;
+    let (member, member_id) = server.join(&admin, "grace@example.com", "member").await;
+
+    let (denied, code) = server.start_device().await;
+    let decided = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": code, "approved": false})),
+        )
+        .await;
+    assert_eq!(decided.status, StatusCode::OK, "{}", decided.body);
+    assert_eq!(
+        server.poll(&denied).await.body,
+        json!({"error": "access_denied"})
+    );
+
+    let (expired, code) = server.start_device().await;
+    server.clock.advance(TimeDelta::seconds(601));
+    assert_eq!(
+        server.poll(&expired).await.body,
+        json!({"error": "expired_token"})
+    );
+    let late = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/verify",
+            Some(json!({"userCode": code})),
+        )
+        .await;
+    assert_eq!(late.status, StatusCode::BAD_REQUEST);
+    assert_eq!(late.body["detail"]["code"], "invalid_user_code");
+    let not_a_code = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/verify",
+            Some(json!({"userCode": "AEIO-UAEI"})),
+        )
+        .await;
+    assert_eq!(not_a_code.body["detail"]["code"], "invalid_user_code");
+
+    assert_eq!(
+        server.poll("no-such-code").await.body,
+        json!({"error": "invalid_grant"})
+    );
+    for (form, error) in [
+        ("client_id=someone-else", "invalid_client"),
+        ("scope=read", "invalid_request"),
+        (
+            "client_id=struct-cli&client_id=struct-cli",
+            "invalid_request",
+        ),
+        ("client_id=struct-cli&scope=everything", "invalid_scope"),
+    ] {
+        let answer = server.form("/api/oauth/device/authorize", form).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{form}");
+        assert_eq!(answer.body, json!({"error": error}), "{form}");
+    }
+    for (form, error) in [
+        ("grant_type=password&client_id=struct-cli", "unsupported_grant_type"),
+        (
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=x&device_code=a",
+            "invalid_client",
+        ),
+        (
+            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=struct-cli",
+            "invalid_request",
+        ),
+    ] {
+        let answer = server.form("/api/oauth/token", form).await;
+        assert_eq!(answer.body, json!({"error": error}), "{form}");
+    }
+
+    // An approval whose person is removed before the CLI polls signs nobody in, and a CLI session
+    // ends when its person's password changes or they are removed.
+    let (orphan, code) = server.start_device().await;
+    server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": code, "approved": true})),
+        )
+        .await;
+    let (granted, code) = server.start_device().await;
+    server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/oauth/device/approve",
+            Some(json!({"userCode": code, "approved": true})),
+        )
+        .await;
+    let token = server.poll(&granted).await.body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let changed = server
+        .as_person(
+            &member,
+            Method::POST,
+            "/api/auth/password",
+            Some(json!({"currentPassword": PASSWORD, "newPassword": "another long password"})),
+        )
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(
+        server
+            .with_bearer(&token, Method::GET, "/api/me", None)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let removed = server
+        .as_person(
+            &admin,
+            Method::DELETE,
+            &format!("/api/members/{member_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(removed.status, StatusCode::OK, "{}", removed.body);
+    assert_eq!(
+        server.poll(&orphan).await.body,
+        json!({"error": "invalid_grant"})
+    );
+}
+
+#[tokio::test]
+async fn at_most_a_hundred_device_codes_wait_at_once() {
+    let server = server().await;
+    for _ in 0..100 {
+        server.start_device().await;
+    }
+    let refused = server
+        .form("/api/oauth/device/authorize", "client_id=struct-cli")
+        .await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.body, json!({"error": "slow_down"}));
+    server.clock.advance(TimeDelta::seconds(601));
+    server.start_device().await;
 }

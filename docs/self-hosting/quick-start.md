@@ -210,6 +210,8 @@ to the same login command with `--with-token`. Check that the profile shows
 `self-hosted` and your server origin. An empty monitor list is normal on a new server.
 The CLI saves the verified key under the named profile. Run `struct --profile local logout`
 to remove the saved copy. Revoke the key on the server to invalidate it.
+Once you have an [account](accounts.md), add `--device` to the login command instead to sign the
+CLI in as yourself with a code you approve in the web app.
 
 ## Next
 
