@@ -4,9 +4,9 @@ Third-party components retain their original licenses.
 
 ## Source and packages
 
-- The Node SDK bundles OpenTelemetry trace, log and metric serializers and the
-  metric exporter base. Retain the
-  copyright banners and [serializer and build runtime notices](sdks/node/THIRD_PARTY_NOTICES.txt).
+- The Node SDK bundles OpenTelemetry trace, log and metric serializers, the
+  metric exporter base and the private trace provider. Retain the
+  copyright banners and [OpenTelemetry and build runtime notices](sdks/node/THIRD_PARTY_NOTICES.txt).
 - The [native Python extension](sdks/native/native/THIRD_PARTY_NOTICES.txt) and
   [Ruby extension](sdks/native/ruby/THIRD_PARTY_NOTICES.txt) carry notices for
   their Rust dependencies. The pure Python wheels contain no native extension.

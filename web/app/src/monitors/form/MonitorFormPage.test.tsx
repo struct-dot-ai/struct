@@ -158,13 +158,35 @@ async function addGroup() {
 
 describe('Monitor form', () => {
   it.each(['member', 'configure'] as const)(
-    'does not start setup reads with %s permission',
-    (permission) => {
-      const { sent } = visit('/monitors/new', answer, permission);
-      expect(screen.getByText(/Only an admin can set up monitors/)).toBeInTheDocument();
-      expect(sent).toHaveLength(0);
+    'shows a monitor read only with %s permission, without the admin-only reads',
+    async (permission) => {
+      const { sent, writes } = visit('/monitors/m1/edit', answer, permission);
+      const why = await screen.findByRole('button', { name: 'Why this cannot be changed here' });
+      fireEvent.focus(why);
+      expect(
+        (await screen.findAllByText('You can see monitors but not change them.')).length
+      ).toBeGreaterThan(0);
+      expect(screen.queryByRole('button', { name: /^Save/ })).not.toBeInTheDocument();
+      expect(screen.getByRole('textbox', { name: 'Name' })).toBeDisabled();
+      expect(screen.queryByText('Loading groups')).not.toBeInTheDocument();
+      const paths = sent.map(({ url }) => new URL(url, 'https://example.test').pathname);
+      expect(paths).toContain('/api/monitors/m1');
+      expect(paths).not.toContain('/api/monitors/presets');
+      expect(paths).not.toContain('/api/monitors/presets/expand');
+      expect(paths).not.toContain('/api/notification-groups/');
+      expect(writes()).toHaveLength(0);
     }
   );
+
+  it.each([
+    ['member', '/monitors/new'],
+    ['configure', '/monitors/new'],
+    ['member', '/monitors/new?from=m1'],
+  ] as const)('does not start setup reads with %s permission at %s', (permission, path) => {
+    const { sent } = visit(path, answer, permission);
+    expect(screen.getByText(/Only an admin can set up monitors/)).toBeInTheDocument();
+    expect(sent).toHaveLength(0);
+  });
 
   it('expands the preset, previews its condition and saves only after a named group is chosen', async () => {
     const { sent, writes } = visit('/monitors/new');
@@ -173,7 +195,7 @@ describe('Monitor form', () => {
       'true'
     );
     expect(button('Observation health')).toBeEnabled();
-    expect(screen.queryByRole('link', { name: 'SLO' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'SLO' })).toHaveAttribute('href', '/monitors/slos/new');
     fireEvent.click(button('LLM error rate'));
     fireEvent.click(button('Create monitor'));
     expect(

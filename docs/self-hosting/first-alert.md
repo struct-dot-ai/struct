@@ -255,7 +255,8 @@ Slack and PagerDuty are on the public internet with public certificates, so they
 setting of step 3. Both work only through notification groups: a monitor's own `deliveryConfigs`
 take webhooks only.
 
-- **Slack** needs your own Slack app with the `chat:write` scope, its bot token (`xoxb-...`), the
+- **Slack** needs your own Slack app with the `chat:write` scope (and `files:write` and `files:read`
+  for the alert card's chart), its bot token (`xoxb-...`), the
   app invited to the channel, and the channel's ID, such as `C0123ABCDE`: a name such as `#alerts`
   is refused. See [Slack destinations](monitors-and-alerts.md#slack-destinations). The monitor on
   this page gets an alert card there, which [Slack](monitors-and-alerts.md#slack) describes: it is

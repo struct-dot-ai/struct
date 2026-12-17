@@ -677,8 +677,45 @@ pub fn built() -> &'static [Built] {
         built.extend(account_routes());
         built.extend(metric_scrape::routes());
         built.extend(synthetic_monitors::routes());
+        built.extend(saved_query_routes());
         built
     })
+}
+
+/// Explore's saved queries ([`crate::saved_queries`]): a signed-in person's only.
+fn saved_query_routes() -> Vec<Built> {
+    use crate::saved_queries::routes::handlers as saved;
+    let person = |body, responses| Declares {
+        credential: Credential::Person,
+        body,
+        responses,
+    };
+    vec![
+        Built {
+            method: Method::GET,
+            path: "/explore/saved-queries",
+            handler: saved::list,
+            declares: person(None, &[(200, "SavedQueryList")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/explore/saved-queries",
+            handler: saved::create,
+            declares: person(Some("SavedQueryCreate"), &[(201, "SavedQuery")]),
+        },
+        Built {
+            method: Method::PATCH,
+            path: "/explore/saved-queries/{query_id}",
+            handler: saved::update,
+            declares: person(Some("SavedQueryUpdate"), &[(200, "SavedQuery")]),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/explore/saved-queries/{query_id}",
+            handler: saved::delete,
+            declares: person(None, &[]),
+        },
+    ]
 }
 
 /// The routes of accounts ([`crate::accounts`]). Their validation errors never repeat the input.

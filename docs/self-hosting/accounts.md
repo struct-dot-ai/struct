@@ -154,6 +154,25 @@ The device login follows RFC 8628, with the same paths as Struct Cloud:
 
 At most 100 codes wait for approval at once; another request gets `429` with `Retry-After`.
 
+## Saved queries
+
+A person signed in can save an Explore query under a name, for one tab: Logs, Traces or Metrics.
+A saved query is private unless its owner shares it with the team, which lets everyone list and
+open it. Struct keeps the query without its time range, so it runs over the range in view when it
+is opened. Keys can't reach these routes; they answer `401` to a key.
+
+| Route | What it does |
+|---|---|
+| `GET /api/explore/saved-queries?signal=logs` | One tab's saved queries you can see, by name: your own and the team's |
+| `POST /api/explore/saved-queries` | Save `{"name", "signal", "visibility", "document"}`. `visibility` is `private` (the default) or `team` |
+| `PATCH /api/explore/saved-queries/{query_id}` | Change your own query's name, visibility, or document and tab |
+| `DELETE /api/explore/saved-queries/{query_id}` | Delete your own query, or, as an admin, a team query |
+
+Only the person who saved a query can change it. Someone else's private query answers `404`, as if
+it didn't exist, also to an admin. A query that wouldn't run, or whose `signal` isn't the tab its
+document opens in, answers `422` with the code `invalid_saved_query`. An installation keeps at
+most 1,000 saved queries; a save past that answers `409` with the code `saved_queries_full`.
+
 ## What Struct keeps
 
 Struct stores an Argon2id hash of each password, and a hash of each session's, each link's and
