@@ -25,6 +25,7 @@ pub mod logging;
 pub mod metrics;
 pub mod observations;
 pub mod readiness;
+pub mod scrape;
 pub mod server;
 pub mod stores;
 

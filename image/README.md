@@ -105,7 +105,7 @@ Of the binary's own settings, these matter most in the container:
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_ADMIN_KEY_FILE` | Unset: the key is made at first start | A file holding the administrator key to use. It replaces a stored one, which rotates the key, and gives scaled copies one key |
-| `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` | None | A file holding the key stored secrets are sealed with: standard base64 of 32 random bytes. Mount it into the container as a secret, and give scaled copies the same one. Nothing in this release seals with it yet |
+| `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` | None | A file holding the key stored secrets are sealed with: standard base64 of 32 random bytes. Mount it into the container as a secret, and give scaled copies the same one. Scrape endpoints' sign-ins and synthetic monitors' headers are sealed with it |
 | `STRUCT_INSTALLATION_ID` | `local` | Written into every new ingest key |
 | `STRUCT_WEBHOOK_CA_FILE` | None | PEM certificates that webhook and Slack receivers' TLS is also trusted with. Mount the file into the container |
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | None | Networks webhooks may reach although they are not public, such as `10.0.0.0/8`, for a receiver on a private network |

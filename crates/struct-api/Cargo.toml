@@ -49,8 +49,13 @@ struct-notify = { path = "../struct-notify" }
 # The alert templates: the create-time requirement for a presentation block, and the block a
 # create without one is refused with, as the hosted API words them (`preview`).
 struct-alerts = { path = "../struct-alerts" }
+# Metric scrapes: the endpoints' routes read and change them, and test one, with the scrape the
+# server runs every minute.
+struct-scrape = { path = "../struct-scrape" }
 
 [dev-dependencies]
+# A configured key, for the scrape routes' sealed sign-ins.
+struct-credentials = { path = "../struct-credentials" }
 struct-monitors-test-store = { path = "../struct-monitors-test-store" }
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "test-util"] }
 # Stand-in receivers for the group test's sends: an HTTPS webhook receiver with a certificate

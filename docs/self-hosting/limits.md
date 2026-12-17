@@ -177,12 +177,8 @@ answers them with `501` and the code `not_built_yet`, after it has checked the k
 | Area | Routes |
 |---|---|
 | Synthetic monitors | `/api/synthetic-monitors` and the routes under it |
-| Metric scrape endpoints | `/api/metric-scrape-endpoints` and the routes under it |
 | Deployments | `GET` and `POST /api/deployments/` |
 | Archiving Observation scopes | `PUT /api/observations/scopes/{scope_id}/archive` |
-
-Until the scrape routes are built, a collector of your own can scrape Prometheus
-endpoints: see [Prometheus metrics](sending-data.md#prometheus-metrics).
 
 ## Unknown routes
 

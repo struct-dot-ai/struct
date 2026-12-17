@@ -21,6 +21,7 @@ members = [
     "crates/struct-observation-codec",
     "crates/struct-observations",
     "crates/struct-ql",
+    "crates/struct-scrape",
     "crates/struct-server",
     "crates/struct-store",
     "crates/struct-supervisor",

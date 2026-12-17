@@ -1,7 +1,8 @@
 //! The API role: struct-api's server over this installation's stores, with its settings.
 //!
 //! PostgreSQL holds the keys, the Observations, the monitors and notification groups, the
-//! monitors' latest checks and the saved dashboards, in the configured schema. The telemetry routes read ClickHouse's
+//! monitors' latest checks, the saved dashboards and the metric scrape endpoints, in the configured
+//! schema. The telemetry routes read ClickHouse's
 //! configured database, the one every role uses, with the Observations' encodings, so their reads of
 //! traces and logs read the typed Observation records too.
 
@@ -154,6 +155,7 @@ pub fn with_stores(
         },
         reader,
     ));
+    let app = app.with_scrapes(crate::scrape::scrapes(config, pool));
     let app = match app.monitoring() {
         Some(monitoring) => {
             let tests = group_tests(config, monitoring)?;
@@ -253,7 +255,8 @@ mod tests {
                 "telemetry",
                 "the notification group test's senders",
                 "the SLOs",
-                "the saved dashboards"
+                "the saved dashboards",
+                "the metric scrape endpoints"
             ]
         );
         let (given, builder) = with_stores(bare, &config, None).unwrap();

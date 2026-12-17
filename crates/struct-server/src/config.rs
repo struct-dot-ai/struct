@@ -248,12 +248,12 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: SCRAPE_ALLOWED_NETWORKS,
         default: "Unset: public addresses only",
-        meaning: "Networks metric scrapes may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and synthetic monitors have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists. Metric scrapes are not built yet, so nothing sends with it",
+        meaning: "Networks metric scrapes may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and synthetic monitors have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists",
     },
     Setting {
         name: SCRAPE_CA_FILE,
         default: "Unset: public certificate authorities only",
-        meaning: "PEM certificates that metric scrapes also trust, for endpoints a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start. Metric scrapes are not built yet, so nothing sends with it",
+        meaning: "PEM certificates that metric scrapes also trust, for endpoints a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start",
     },
     Setting {
         name: ADMIN_KEY_FILE,
@@ -263,7 +263,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: CREDENTIAL_ENCRYPTION_KEY_FILE,
         default: "Unset: no secret can be sealed or opened",
-        meaning: "A file that holds the key Struct seals stored secrets with (AES-256-GCM): standard base64 of 32 random bytes, as `openssl rand -base64 32` writes it. It is read before anything starts, and a file that can't be read or holds anything else stops the start. No route seals with it yet: webhook secrets, Slack tokens and PagerDuty routing keys are stored as given. Back it up apart from the database: what it sealed can't be opened without it",
+        meaning: "A file that holds the key Struct seals stored secrets with (AES-256-GCM): standard base64 of 32 random bytes, as `openssl rand -base64 32` writes it. It is read before anything starts, and a file that can't be read or holds anything else stops the start. Scrape endpoints' sign-ins and synthetic monitors' headers are sealed with it; webhook secrets, Slack tokens and PagerDuty routing keys are stored as given. Back it up apart from the database: what it sealed can't be opened without it",
     },
     Setting {
         name: INSTALLATION_ID,

@@ -57,10 +57,11 @@ use crate::definitions::PgDefinitions;
 use crate::ingest::IngestRole;
 use crate::kafka::{self, KafkaQueue};
 use crate::logging::LogRole;
+use crate::metrics::OtlpMetricWriter;
 use crate::observations::PgEncodings;
 use crate::readiness::{Readiness, RoleState};
 use crate::stores::{StartError, Stopping, Stores};
-use crate::{api, evaluator};
+use crate::{api, evaluator, scrape};
 
 /// What the stop keeps for the last steps, after the drain.
 const AFTER_DRAIN: Duration = Duration::from_secs(2);
@@ -99,6 +100,8 @@ pub struct Running {
     servers: Vec<Server>,
     ingest: Option<IngestRole>,
     evaluator: Option<evaluator::Evaluator>,
+    /// The metric scrapes, beside the evaluator.
+    scrapes: Option<scrape::ScrapeLoop>,
     /// The API's builds of published Observation configurations, retried on a timer.
     sweep: Option<JoinHandle<()>>,
     pool: Option<PgPool>,
@@ -170,6 +173,7 @@ pub async fn start(
         None
     };
     let readiness = Readiness::new(Some(keys.clone()), collector, producer.clone());
+    let scrape_producer = producer.clone();
     let mut builder = None;
     let api_router = match (&signing_secret, role.runs_api()) {
         (Some(secret), true) => {
@@ -234,6 +238,22 @@ pub async fn start(
         }
         (None, _) => None,
     };
+    // Metric scrapes run where the evaluator does, on the same PostgreSQL, and write where ingest
+    // hands metrics on.
+    let scrapes = match (&evaluator, &postgres.pool) {
+        (Some(_), Some(pool)) => {
+            let writer =
+                OtlpMetricWriter::for_server(config, scrape_producer).map_err(|error| {
+                    StartError::Other(format!("the metric scrapes' writer: {error}"))
+                })?;
+            tracing::info!(writes_to = writer.name(), "metric scrapes run every minute");
+            Some(scrape::start(
+                scrape::scrapes(config, Some(pool)),
+                Arc::new(writer),
+            ))
+        }
+        _ => None,
+    };
 
     // 5: the listeners serve, and the API builds what earlier publications left unbuilt.
     let sweep = builder.map(|builder| builder.sweep(api::BUILD_SWEEP));
@@ -282,6 +302,7 @@ pub async fn start(
         servers,
         ingest,
         evaluator,
+        scrapes,
         sweep,
         pool: postgres.pool,
     })
@@ -387,6 +408,12 @@ impl Running {
             ingest
                 .stop(deadline)
                 .instrument(LogRole::Ingest.span())
+                .await;
+        }
+        if let Some(scrapes) = self.scrapes.take() {
+            scrapes
+                .stop(deadline)
+                .instrument(LogRole::Evaluator.span())
                 .await;
         }
         if let Some(evaluator) = self.evaluator.take() {
