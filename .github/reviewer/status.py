@@ -68,9 +68,8 @@ def finish(number, url, env):
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:
         check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
-        if not check:
-            return
-        change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
+        if check:
+            change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
     finally:
         reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
         try:
@@ -82,9 +81,11 @@ def finish(number, url, env):
                         change("DELETE", f"{reactions}/{int(row['id'])}")
         except (RuntimeError, subprocess.TimeoutExpired):
             print("::warning::Could not clear the review reaction")
-    if failed:
-        change("POST", f"{issue}/comments", body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
-    elif delivered:
+        # Startup can fail before GitHub allocates a check.
+        if failed:
+            change("POST", f"{issue}/comments",
+                   body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
+    if check and delivered and not failed:
         if state == "APPROVED":
             # Historical audit label. The GitHub review on the current SHA is authoritative.
             try:

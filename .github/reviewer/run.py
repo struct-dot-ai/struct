@@ -14,6 +14,9 @@ from transport import GitHub, HTTPFailure, publish, read_metadata, read_result, 
 from verdict import decision_hash, evaluate, md
 
 
+MAX_INLINE = 40
+
+
 def fingerprint(metadata, result=None):
     # Ordinary CI progress can change while the reviewer runs. It never grants approval.
     text = json.dumps(result)
@@ -94,13 +97,7 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
         else:
             approve = True
     body = recommendation["summary"]
-    if recommendation.get("details"):
-        if run_id <= 0 or appendix is None:
-            raise ValueError("Missing destination for review overflow")
-        url = f"https://github.com/{metadata['repository']}/actions/runs/{run_id}"
-        body += f"\n\n[Full review details in the Actions run summary]({url})"
-        appendix.append(f"## Review findings for PR #{revision.number} at `{revision.head}`\n\n"
-                        + recommendation["details"] + "\n")
+    details = recommendation.get("details", "")
     # No workflow output or model text can supply arbitrary GitHub request fields.
     if metadata.get("summary_only"):
         revision.check_current(current)
@@ -112,6 +109,13 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
             revision, current, metadata["files"],
             {"summary": body, "findings": recommendation["findings"]},
         )
+    # Findings and questions share one budget. Keep the full verdict and history.
+    comments = fields["comments"]
+    if len(comments) > MAX_INLINE:
+        unplaced.extend(comments[MAX_INLINE:])
+        del comments[MAX_INLINE:]
+        approve = False
+        reason = "Human review required. Additional findings exceed the inline limit."
     prior = {d["key"]: d for d in metadata["previous"].get("decisions", [])}
     # A new decision gets one question in a resolvable inline discussion.
     # When the anchor is unavailable, keep the question in the summary instead.
@@ -134,9 +138,13 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
             continue
         label = decision["id"]
         question = next(
-            (s for s in body.splitlines() if f"**{label}** · Should " in s), ""
+            (s for s in (details or body).splitlines() if f"**{label}** · Should " in s), ""
         )
-        if question:
+        if question and len(comments) == MAX_INLINE:
+            located = f"{question} · {md(path)} L{line}"
+            body = body.replace(question, located, 1)
+            details = details.replace(question, located, 1)
+        elif question:
             inline, _ = prepare(
                 revision,
                 current,
@@ -157,15 +165,13 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
                 inline["comments"][0]["body"] += (
                     f"\n\n<!-- decision-v1:{decision_hash(decision)} -->"
                 )
-                fields["comments"].extend(inline["comments"])
-                body = body.replace(question + "\n", "", 1)
+                comments.extend(inline["comments"])
+                body = body.replace(question, "", 1)
     notes = []
     for f in unplaced:
-        start, end = f["start_line"], f["line"]
+        start, end = f.get("start_line", f["line"]), f["line"]
         span = str(end) if start == end else f"{start}–{end}"
         notes.append(f"- {md(f['path'])} L{span} — {f['body']}")
-    if len(fields["comments"]) > 40:
-        raise ValueError("Too many inline findings. Require a human review.")
     saved = {
         "event": event_id,
         "base": revision.base,
@@ -177,14 +183,29 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
     ).decode()
     summary, separator, verification = body.partition("<details>")
     if notes:
-        summary = summary.rstrip() + "\n\n### Additional findings outside the diff\n\n" + "\n".join(notes)
+        extra = "\n\n### Additional findings\n\n" + "\n".join(notes)
+        if details:
+            details += extra
+        else:
+            summary = summary.rstrip() + extra
     if separator:
         verification = separator + verification
         if reason:
             verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
-    fields["body"] = "\n\n".join(filter(None, (
-        summary.rstrip(), verification, f"<!-- struct-review-v1:{marker} -->",
-    )))
+    body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
+    # Placement can add notes and locations after the verification table was sized.
+    if len(body.encode()) > 32_000:
+        details = details or body
+        body = "Human review required. See the full report for findings and verification."
+        approve = False
+    if details:
+        if run_id <= 0 or appendix is None:
+            raise ValueError("Missing destination for review overflow")
+        url = f"https://github.com/{metadata['repository']}/actions/runs/{run_id}"
+        body += f"\n\n[Full review details in the Actions run summary]({url})"
+        appendix.append(f"## Review findings for PR #{revision.number} at `{revision.head}`\n\n"
+                        + details + "\n")
+    fields["body"] = f"{body}\n\n<!-- struct-review-v1:{marker} -->"
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
     return (fields, approve, adverse) if policy is not None else fields

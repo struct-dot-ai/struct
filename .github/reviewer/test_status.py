@@ -68,6 +68,8 @@ assert "REVIEW_TOKEN" not in os.environ
 data = json.load(sys.stdin)
 with open(os.environ["CALLS"], "a") as log:
     print(json.dumps([method, path, data]), file=log)
+if method == "POST" and path.endswith("/check-runs") and os.environ.get("FAIL_CREATE"):
+    sys.exit(1)
 if method == "PATCH" and os.environ.get("FAIL_PATCH"):
     sys.exit(1)
 if method == "GET" and "check-runs" in path:
@@ -98,7 +100,7 @@ runpy.run_module("status", run_name="__main__")
             def run(stage, **values):
                 subprocess.run([sys.executable, "-B", "-c", driver, stage],
                                env={**env, **values}, cwd=Path(__file__).parent, check=True,
-                               stderr=subprocess.PIPE if values.get("FAIL_PATCH") or values.get("RECOVERY") else None)
+                               stderr=subprocess.PIPE)
 
             for request in (command(AUTHOR), command(head="c" * 40)):
                 event.write_text(json.dumps(request))
@@ -112,6 +114,32 @@ runpy.run_module("status", run_name="__main__")
                 JOB_RESULT="skipped", REVIEW_STATE="", RECOVERY="missing")
             self.assertFalse(any(json.loads(line)[0] in ("POST", "PATCH")
                                  for line in calls.read_text().splitlines()))
+            # Failed allocation leaves only the authorization target. A failed
+            # lookup must also report the startup failure and propagate its error.
+            calls.write_text("")
+            with self.assertRaises(subprocess.CalledProcessError):
+                run("begin", TARGET=HEAD, FAIL_CREATE="yes")
+            self.assertEqual(output.read_text().splitlines(), ["target=" + HEAD])
+            create, = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual(create[:2], ["POST", "repos/struct-dot-ai/struct/check-runs"])
+            for recovery in ("missing", "error"):
+                with self.subTest(failed_start=recovery):
+                    calls.write_text("")
+                    params = dict(TARGET=HEAD, CHECK_ID="", REACTION_ID="", BEGIN_RESULT="failure",
+                                  JOB_RESULT="skipped", REVIEW_STATE="", RECOVERY=recovery)
+                    if recovery == "error":
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run("finish", **params)
+                    else:
+                        run("finish", **params)
+                    writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                    self.assertEqual([m for m, _, _ in writes], ["GET", "GET", "DELETE", "POST"])
+                    self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
+                    self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))
+                    self.assertTrue(writes[3][1].endswith("/issues/3/comments"))
+                    self.assertIn("review failed", writes[3][2]["body"])
+                    self.assertIn("actions/runs/100", writes[3][2]["body"])
+
             run("begin", TARGET=HEAD)
             lines = output.read_text().splitlines()
             self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])

@@ -480,7 +480,7 @@ class Flow(unittest.TestCase):
             if issues:
                 self.assertIn("Flush may outlast", fields["body"])
 
-    def test_large_verification_table_is_delivered_without_approval(self):
+    def large_verification_table(self):
         from test_verdict import file, sample_result, snapshot
 
         self.api.pr["body"] = snapshot()["description"]
@@ -492,6 +492,10 @@ class Flow(unittest.TestCase):
             for field in ("product", "architecture", "code", "tests"):
                 item[field]["detail"] = f"Passed check {i} in {field}. " + "x" * 520
             result["requirements"].append(item)
+        return result
+
+    def test_large_verification_table_is_delivered_without_approval(self):
+        result = self.large_verification_table()
         sent = []
 
         def send(number, fields, *, approve=False):
@@ -515,6 +519,98 @@ class Flow(unittest.TestCase):
             self.assertGreater(len(report.encode()), 32000)
             for i in range(16):
                 self.assertIn(f"Passed check {i} in tests.", report)
+
+    def test_inline_limit_preserves_large_report_and_supersedes_approval(self):
+        from test_verdict import PATH, file, finding
+
+        self.api.rows["pulls/3/reviews"].append(dict(
+            id=1, user=dict(login=BOT, type="Bot"), commit_id=HEAD, state="APPROVED", body="",
+        ))
+        for count in (41, 40):
+            with self.subTest(blockers=count), tempfile.TemporaryDirectory() as tmp:
+                result = self.large_verification_table()
+                self.api.rows["pulls/3/files"] = [file(lines=42)]
+                result["findings"] = [
+                    dict(finding("ERROR"), key=f"defect-{i}", body=f"Fix defect {i}.",
+                         start_line=i if i <= 40 else 40, line=i)
+                    for i in range(1, count + 1)
+                ]
+                if count == 40:
+                    result["requirements"][0].update(change="changed", decision_key="timeout")
+                    result["decisions"] = [dict(
+                        key="timeout", kind="product", title="Timeout", before="Fixed deadline",
+                        after="Configurable deadline", confirmation_comment_id=0,
+                        confirmation_quote="", path=PATH, line=42,
+                    )]
+                _, metadata = self.collect()
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                sent, receipts = [], []
+
+                def send(number, fields, *, approve=False, supersede=False):
+                    self.assertFalse(approve)
+                    self.assertTrue(supersede)
+                    sent.append(fields)
+                    return dict(id=22, state="CHANGES_REQUESTED", commit_id=HEAD)
+
+                summary = Path(tmp) / "summary"
+                with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                    run.deliver(self.api, self.event, BOT, bundle, send,
+                                approvals=True, receipt=receipts.append)
+                self.assertEqual(receipts, ["CHANGES_REQUESTED"])
+                fields, = sent
+                body = fields["body"]
+                self.assertLess(len(body.encode()), 64_000)
+                self.assertIn("actions/runs/123", body)
+                saved = context.history(body)["state"]
+                self.assertEqual(saved["findings"], result["findings"])
+                self.assertEqual(len(saved["requirements"]), 16)
+                self.assertEqual(len(fields["comments"]), 40)
+                for i, comment in enumerate(fields["comments"], 1):
+                    self.assertEqual((comment["path"], comment["line"]), (PATH, i))
+                    self.assertIn(f"Fix defect {i}.", comment["body"])
+                report = summary.read_text()
+                self.assertIn("Passed check 15 in tests.", report)
+                if count == 41:
+                    self.assertIn(f"{PATH} L40–41 — ❌ **ERROR** Fix defect 41.", report)
+                else:
+                    decision, = saved["decisions"]
+                    self.assertEqual(decision["key"], "timeout")
+                    self.assertFalse(decision["reply_hash"])
+                    self.assertIn("**P1** · Should Timeout", body)
+                    self.assertIn(f"” · {PATH} L42", report)
+                    self.assertIn("Configurable deadline", report)
+
+    def test_inline_overflow_before_and_after_summary_limit(self):
+        from test_approval import RULES
+        from test_verdict import PATH, file, finding, sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/files"] = [file(lines=50)]
+        rev, metadata = self.collect()
+        packet = context.delivery_files(self.api, rev, metadata)
+        for count in (40, 41, 50):
+            with self.subTest(count=count), patch.dict(os.environ, GITHUB_RUN_ID="123"):
+                result = sample_result()
+                result["requirements"][0]["tests"]["detail"] += " Passed locally."
+                result["findings"] = [
+                    dict(finding("INFO"), key=f"note-{i}", start_line=i, line=i,
+                         body=f"Note {i}. " + ("@" * 800 if i > 40 and count == 50 else ""))
+                    for i in range(1, count + 1)
+                ]
+                appendix = []
+                fields, approved, adverse = run.payload(
+                    rev, PR, packet, result, "1", policy=lambda: RULES, appendix=appendix,
+                )
+                self.assertEqual(approved, count == 40)
+                self.assertFalse(adverse)
+                self.assertEqual(len(fields["comments"]), 40)
+                self.assertLess(len(fields["body"].encode()), 64_000)
+                self.assertEqual(context.history(fields["body"])["state"]["findings"],
+                                 result["findings"])
+                self.assertEqual(bool(appendix), count == 50)
+                report = appendix[0] if appendix else fields["body"]
+                for i in range(41, count + 1):
+                    self.assertIn(f"{PATH} L{i} — ℹ️ **INFO** Note {i}.", report)
 
     def test_overflow_publishes_recoverable_details_and_keeps_hold(self):
         from test_verdict import finding, sample_result

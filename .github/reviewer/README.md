@@ -9,6 +9,8 @@ The progress jobs use the workflow token on separate runners, with permission to
 update checks, reactions, labels and failure comments. They check out only trusted
 workflow code and have no environment credentials. The analysis job retains read-only
 workflow permissions. A maintainer request opens a **PR Review** check on the head.
+If startup fails before creating the check, the final job still posts a failure
+notice on the PR. A stale request that skips review without failing stays silent.
 A thumbs up records delivery, including feedback-only reviews. Only a verified
 approval adds `ai-approved`. The label records history and can outlive an approval.
 Always inspect the review receipt on the current commit.
@@ -98,8 +100,11 @@ decisions and documentation paths. No source or diff is bundled into these files
 The reviewer must inspect the entire change, even above the approval threshold.
 Delivery checks GitHub's current hunks for placement and completeness. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
-When the rendered verification table exceeds 32,000 bytes, the reviewer links
-the full report in the Actions run summary and withholds automatic approval.
+Findings and decision questions share a limit of 40 inline comments per review.
+The reviewer keeps additional findings and questions with their locations in
+the review body or the linked Actions run summary and withholds automatic approval
+when the inline limit is exceeded. If the rendered report exceeds 32,000 bytes,
+the reviewer links the full report in the run summary and withholds approval.
 For incomplete reviews exceeding the review or history limits, the same summary
 preserves blocker text and locations. Review the details before the run expires. If the details become unavailable, request another
 full review and verify every outstanding blocker before resolving the hold.
