@@ -131,6 +131,7 @@ test('doctor shows captures and simultaneous configuration and transform problem
   });
   const { code, data, stdout } = await run([...args, '--since', '2h']);
   assert.equal(code, 0);
+  assert.deepEqual(calls.slice(0, 2).map(({ body }) => body.document.range.last), ['7200s', '7200s']);
   assert.equal(calls[3].query.get('since_seconds'), '7200');
   assert.equal(data.telemetry.httpInstrumentation, 'scope_seen');
   assert.equal(data.observations.targetPreparation, 'issue_reported');
@@ -240,6 +241,92 @@ for (const selfHosted of [false, true]) {
     for (const line of json.data.guidance) assert.ok(text.stdout.includes(line));
     return json.data;
   };
+
+  test(mode + ' rejects missing or invalid counts before reporting any results', async () => {
+    for (const [field, value] of [
+      ['spans', undefined],
+      ['logs', -1],
+      ['http', '2'],
+      ['spans', Number.MAX_SAFE_INTEGER + 1],
+      ['logs', 1.5],
+    ]) {
+      calls.length = 0;
+      serve({ values: { spans: 4, http: 2, logs: 3, [field]: value } });
+      const { code, data } = await run(args, true, selfHosted);
+      assert.equal(code, 1);
+      assert.equal(data.error.code, 'unexpected_response');
+      assert.equal(data.telemetry, undefined);
+      assert.equal(data.observations, undefined);
+      assert.ok(calls.every(({ path }) => path === '/api/telemetry/query'));
+    }
+  });
+
+  test(mode + ' preserves scoped counts and separates catalog notices from partial reports', async () => {
+    const field = 'resource.deployment.environment.name';
+    for (const signal of ['traces', 'logs']) {
+      for (const reason of ['missing', 'busy', 'pending', 'truncated']) {
+        serve({
+          scopes: [],
+          response: ({ queries }) => {
+            const current = queries[0].signal;
+            const affected = current === signal;
+            if (affected && reason === 'missing') {
+              return { body: { ok: false, errors: [`unknown field '${field}' for ${signal}`] } };
+            }
+            const values = current === 'traces' ? { spans: 4, http: 2 } : { logs: 3 };
+            const body = { ok: true, result: { rows: [{ values }] } };
+            if (affected && reason === 'truncated') body.result.truncated = true;
+            if (affected && (reason === 'busy' || reason === 'pending')) {
+              body.namesUnchecked = {
+                names: [{ name: field, signal, reason }],
+                hint: 'Confirm with describe_telemetry before trusting an empty result.',
+              };
+            }
+            return { body };
+          },
+        });
+        const spans = reason === 'missing' && signal === 'traces' ? null : 4;
+        const logs = reason === 'missing' && signal === 'logs' ? null : 3;
+        const httpInstrumentation = spans === null ? 'unknown' : 'scope_seen';
+        for (const json of [true, false]) {
+          calls.length = 0;
+          const { code, data, stdout, stderr } = await run(args, json, selfHosted);
+          assert.equal(code, 0, stdout + stderr);
+          assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+            ['POST', '/api/telemetry/query'],
+            ['POST', '/api/telemetry/query'],
+            ['GET', '/api/observations/scopes'],
+          ]);
+          for (const [index, expected] of ['traces', 'logs'].entries()) {
+            const { queries, output, range } = calls[index].body.document;
+            assert.deepEqual(output, index === 0 ? ['spans', 'http'] : ['logs']);
+            assert.equal(range.last, '900s');
+            assert.deepEqual(queries.map((query) => query.name), output);
+            for (const query of queries) {
+              assert.equal(query.signal, expected);
+              assert.ok(query.filter.includes(`${field} = 'dev'`));
+            }
+          }
+          if (json) {
+            assert.deepEqual(data.telemetry, { spans, logs, httpInstrumentation, partial: true });
+            assert.equal(data.observations.verification, 'no_scope');
+          } else {
+            assert.ok(stdout.includes(`${spans ?? 'unknown'} spans, ${logs ?? 'unknown'} logs (partial)`));
+            assert.ok(stdout.includes('HTTP instrumentation: ' + httpInstrumentation));
+            assert.match(stdout, /Observation verification: no_scope/);
+          }
+          assert.doesNotMatch(stdout, /couldn't check these names/);
+          if (reason === 'busy' || reason === 'pending') {
+            assert.equal(stderr.match(/couldn't check these names/g)?.length, 1, stderr);
+            assert.ok(stderr.includes(`${field} (${signal}, ${reason})`), stderr);
+            assert.match(stderr, /struct telemetry describe/);
+          } else {
+            assert.doesNotMatch(stderr, /couldn't check these names/);
+          }
+        }
+      }
+    }
+  });
 
   test(mode + ' distinguishes failed target binding from output errors alongside captures', async () => {
     const good = { observationId: 'live', enabled: true, status: 'delivering', traceCount: 1 };
