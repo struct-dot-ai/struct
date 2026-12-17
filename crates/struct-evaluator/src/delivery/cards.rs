@@ -13,7 +13,11 @@
 //!   classified as a plain message's is.
 //! - **Which firings get a card** ([`takes_card`]): the hosted service's rule ([`cards::handles`]),
 //!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A) on a monitor
-//!   whose cards don't roll up into one per channel. Every other firing keeps the plain message. A
+//!   whose cards don't roll up into one per channel. A monitor made from a template is in the
+//!   threshold family when the sender knows its template's display name
+//!   ([`NativeSender::with_template_names`], the installation's template catalog), which its card
+//!   is worded with, as the hosted card is; a template not there keeps the plain message. Every
+//!   other firing keeps the plain message. A
 //!   firing that already has a card in the channel keeps it for its life, and one whose page went
 //!   out as the plain message (`slack_threads`, which every page posted before this release
 //!   wrote) keeps that for its life: its reminders and all-clear reply in its thread.
@@ -280,8 +284,8 @@ pub(super) fn card_firing(
     Ok((firing, unreadable))
 }
 
-/// The card's monitor from the delivery's row. No template catalog is read here: a template
-/// monitor's card names no template, which keeps it the plain message ([`cards::handles`]).
+/// The card's monitor from the delivery's row. Its template's name is not read here:
+/// [`NativeSender::card_facts`] gives it from the sender's template names.
 pub(super) fn card_monitor(row: &PgRow) -> Result<CardMonitor, sqlx::Error> {
     let group_by_keys = match json_at(row, "group_by_keys_text")? {
         Json::Array(keys) => keys
@@ -362,6 +366,19 @@ pub(super) fn facts(read: &CardRead, open_firings: Option<Vec<OpenFiring>>) -> F
         metric_display: seams::no_metric_display(),
         deprecation: Vec::new(),
         series: false,
+    }
+}
+
+/// The display name `names` gives a template monitor's template (Python's
+/// `get_template(str(config.get("template_id") or "")).metadata().display_name`); `None` for
+/// another monitor, or a template `names` doesn't hold, whose card is then the plain message.
+fn template_name(source: &MonitorSource, names: &BTreeMap<String, String>) -> Option<String> {
+    if source.source_type != "template" {
+        return None;
+    }
+    match source.source_config.get("template_id") {
+        Some(Json::Str(id)) => names.get(id).cloned(),
+        _ => None,
     }
 }
 
@@ -1255,7 +1272,9 @@ impl NativeSender {
                 }
             }
         };
-        facts(read, open)
+        let mut facts = facts(read, open);
+        facts.monitor.template_name = template_name(&facts.monitor.source, &self.template_names);
+        facts
     }
 
     /// Run a delivery's card operations, each bounded by a send's time and none started after the
@@ -1881,5 +1900,76 @@ mod tests {
                 "family {letter} keeps the plain message here"
             );
         }
+    }
+
+    #[test]
+    fn a_template_monitor_gets_the_card_only_when_its_template_is_named() {
+        let names = BTreeMap::from([
+            ("llm_latency".to_string(), "LLM latency".to_string()),
+            (
+                "deprecated_model_usage".to_string(),
+                "Deprecated model usage".to_string(),
+            ),
+        ]);
+        let parser = TextParser::new();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let setting = Setting {
+            now,
+            site: "",
+            parser: &parser,
+        };
+        let firing = CardFiring {
+            id: "f_1".into(),
+            state: "firing".into(),
+            started_at: now - TimeDelta::minutes(3),
+            ended_at: None,
+            query_value: Some(5.8),
+            evaluation_details: json(r#"{"facts": {"current": 5.8, "version": 1}}"#),
+            group: Vec::new(),
+        };
+        let template = |config: serde_json::Value| CardMonitor {
+            source: MonitorSource {
+                source_type: "template".into(),
+                source_config: json(&config.to_string()),
+            },
+            threshold: json(r#"{"value": 5, "comparator": "gt"}"#),
+            ..monitor(serde_json::json!({}))
+        };
+        let card = |monitor: CardMonitor, names: &BTreeMap<String, String>| {
+            let mut facts = facts(
+                &CardRead {
+                    monitor,
+                    firing: firing.clone(),
+                    unreadable: None,
+                },
+                None,
+            );
+            facts.monitor.template_name = template_name(&facts.monitor.source, names);
+            (
+                facts.monitor.template_name.clone(),
+                takes_card(&facts, "C0A", Dispatch::Firing, false, &setting),
+            )
+        };
+        let latency = template(serde_json::json!({"template_id": "llm_latency", "params": {}}));
+        assert_eq!(
+            card(latency.clone(), &names),
+            (Some("LLM latency".to_string()), true)
+        );
+        assert_eq!(card(latency, &BTreeMap::new()), (None, false));
+        let unknown = template(serde_json::json!({"template_id": "not_offered"}));
+        assert_eq!(card(unknown, &names), (None, false));
+        let numbered = template(serde_json::json!({"template_id": 5}));
+        assert_eq!(card(numbered, &names), (None, false));
+        // The deprecated-model template is its own family (H), which keeps the plain message.
+        let deprecated = template(serde_json::json!({"template_id": "deprecated_model_usage"}));
+        assert_eq!(
+            card(deprecated, &names),
+            (Some("Deprecated model usage".to_string()), false)
+        );
+        // A condition monitor names no template, whatever the catalog holds.
+        let condition = monitor(serde_json::json!({"template_id": "llm_latency"}));
+        assert_eq!(template_name(&condition.source, &names), None);
     }
 }

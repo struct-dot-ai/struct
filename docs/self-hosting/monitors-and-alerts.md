@@ -343,9 +343,11 @@ and your own `headers`. The body follows the format of Prometheus Alertmanager's
 ### Slack
 
 A firing of a condition monitor whose `detect` is one threshold, with no `groupBy`, like the
-monitor above, gets an **alert card**: one message at the top of the channel, which Struct edits
-when the firing's reminders come round and closes in place on its all-clear. It is the card
-Struct's hosted service posts, without its chart and its menu:
+monitor above, gets an **alert card**, and so does a firing of a monitor made from a template
+without a `groupBy`, whose card names its template (`*LLM latency is 5.8*`). The card is one
+message at the top of the channel, which Struct edits when the firing's reminders come round and
+closes in place on its all-clear. It is the card Struct's hosted service posts, without its chart
+and its menu:
 
 - A first line with the severity and the monitor's name: `Critical · *Checkout errors*`.
 - A bar in the severity's colour (red for `critical`, yellow for `warning`, blue for `info`). In
@@ -384,7 +386,7 @@ This release has no chart and no way to mute an alert from Slack: Struct's hoste
 both to its card.
 
 Every other firing gets a plain message at the top of the channel: one of a monitor with a
-`groupBy`, a `detect` other than one threshold or a monitor made from a template, and a firing
+`groupBy` or a `detect` other than one threshold, and a firing
 whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct
 sends it in Slack's own format, where `:rotating_light:` is an emoji and `*...*` is bold:
 

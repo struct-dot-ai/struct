@@ -54,6 +54,9 @@ pub struct NativeSender {
     parser: TextParser,
     /// What the alert card's chart is drawn and read with; none draws no chart.
     charts: Option<std::sync::Arc<cards::Charts>>,
+    /// The display name of each monitor template the installation offers, by its id: a template
+    /// monitor's card is worded with it, and one whose template isn't here keeps the plain message.
+    template_names: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 /// A statement sent unnamed, so nothing of it outlives its transaction (PgBouncer in transaction

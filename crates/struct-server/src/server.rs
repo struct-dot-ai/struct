@@ -241,9 +241,14 @@ pub async fn start(
         (Some(settings), Some(_)) => {
             // Serving once its first round of checks has run; the evaluator says so itself.
             readiness.set("evaluator", RoleState::Starting);
+            let template_names = evaluator::template_names(api_app.as_ref());
             let series =
                 evaluator::chart_series(api_app, config, keys.clone(), postgres.pool.as_ref());
-            Some(evaluator::start(settings, readiness.clone(), series))
+            let sources = struct_evaluator::CardSources {
+                series,
+                template_names,
+            };
+            Some(evaluator::start(settings, readiness.clone(), sources))
         }
         (Some(_), None) if role == Role::Evaluator => {
             return Err(StartError::NothingToRun(

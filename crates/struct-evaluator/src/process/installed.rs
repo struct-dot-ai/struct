@@ -2,6 +2,8 @@
 //! store once, on the configured schema, and builds the control statements, the checks and the
 //! sender on what that store opened.
 
+use std::collections::BTreeMap;
+
 use struct_monitor_evaluator::postgres::InstalledControl;
 
 use crate::delivery::cards::{ChartSeries, Charts};
@@ -9,23 +11,39 @@ use crate::delivery::cards::{ChartSeries, Charts};
 include!("shared.rs");
 
 /// The evaluator, built on what `settings` name and connected to ClickHouse, sending through
-/// `notifier`; refused when it can't run. Its alert cards have no chart: [`build_charted`] gives
-/// them one.
+/// `notifier`; refused when it can't run. Its alert cards read nothing from the rest of the
+/// installation ([`CardSources::default`]): [`build_with`] gives them what they read.
 pub async fn build(
     settings: &Settings,
     notifier: struct_notify::Notifier,
 ) -> Result<BuiltEvaluator, String> {
-    build_charted(settings, notifier, None).await
+    build_with(settings, notifier, CardSources::default()).await
 }
 
-/// [`build`], with the alert card's chart read from `series` and drawn in the font
-/// `STRUCT_SLACK_CHART_FONT` names. Without a series source, or when the font can't be loaded
-/// (said once, here), cards have no chart.
-pub async fn build_charted(
+/// What the alert card reads from the rest of the installation. [`Default`] reads nothing: cards
+/// have no chart, and a template monitor's alert is the plain message.
+#[derive(Default)]
+pub struct CardSources {
+    /// Where an A card's chart reads its series; with none, cards have no chart.
+    pub series: Option<Arc<dyn ChartSeries>>,
+    /// The display name of each template the installation offers, by its id: a template
+    /// monitor's card is worded with it.
+    pub template_names: BTreeMap<String, String>,
+}
+
+/// [`build`], with the alert card reading `sources`: its chart read from `sources.series` and drawn
+/// in the font `STRUCT_SLACK_CHART_FONT` names, and a template monitor's card worded with its
+/// template's name. Without a series source, or when the font can't be loaded (said once, here),
+/// cards have no chart.
+pub async fn build_with(
     settings: &Settings,
     notifier: struct_notify::Notifier,
-    series: Option<Arc<dyn ChartSeries>>,
+    sources: CardSources,
 ) -> Result<BuiltEvaluator, String> {
+    let CardSources {
+        series,
+        template_names,
+    } = sources;
     let (config, scope) = configured_scope(settings);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
     let signals = Signals::new(None, config.replica.clone());
@@ -123,7 +141,8 @@ pub async fn build_charted(
             Duration::from_secs_f64(settings.band_training_interval_seconds),
         ),
     ));
-    let mut sender = NativeSender::new(work, &schema, notifier, settings.web_url.clone());
+    let mut sender = NativeSender::new(work, &schema, notifier, settings.web_url.clone())
+        .with_template_names(template_names);
     match series {
         Some(series) => match struct_alerts_png::Font::load(&settings.slack_chart_font) {
             Ok(font) => sender = sender.with_charts(Charts::new(font, series)),

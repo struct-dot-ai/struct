@@ -18,7 +18,15 @@ impl NativeSender {
             clock: std::sync::Arc::new(Utc::now),
             parser: TextParser::new(),
             charts: None,
+            template_names: std::sync::Arc::new(BTreeMap::new()),
         }
+    }
+
+    /// The same sender, wording a template monitor's alert card with its template's display name
+    /// from `names` (each template's id and display name).
+    pub fn with_template_names(mut self, names: BTreeMap<String, String>) -> NativeSender {
+        self.template_names = std::sync::Arc::new(names);
+        self
     }
 
     /// The same sender, drawing the alert card's chart with `charts`.

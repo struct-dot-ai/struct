@@ -12,9 +12,10 @@
 //! - **The alert card's chart** reads the monitor's series as the API's monitor chart reads it
 //!   (`GET /monitors/{id}/timeseries`, [`struct_api::routes::chart_series`]): with the API's own
 //!   state where this process serves the API, and otherwise with that state built for it on the same
-//!   stores.
+//!   stores. A template monitor's card is worded with its template's display name from the API's
+//!   template catalog ([`template_names`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -125,6 +126,15 @@ pub fn chart_series(
     Some(Arc::new(ApiSeries(app)))
 }
 
+/// The display name of each template the API offers (its monitor catalog: `app`'s, or Struct's own
+/// where this process doesn't serve the API), by id, for a template monitor's alert card.
+pub fn template_names(app: Option<&struct_api::App>) -> BTreeMap<String, String> {
+    match app {
+        Some(app) => app.monitor_catalog().template_names(),
+        None => struct_api::MonitorCatalog::default().template_names(),
+    }
+}
+
 /// The API's monitor chart, as the alert card reads it.
 struct ApiSeries(struct_api::App);
 
@@ -156,14 +166,14 @@ impl ChartSeries for ApiSeries {
 pub fn start(
     settings: struct_evaluator::Settings,
     readiness: Readiness,
-    series: Option<Arc<dyn ChartSeries>>,
+    sources: struct_evaluator::CardSources,
 ) -> Evaluator {
     let stop = Arc::new(Event::new());
     let running = stop.clone();
     let task = tokio::spawn(
         async move {
             let built = match struct_evaluator::senders(&settings) {
-                Ok(notifier) => struct_evaluator::build_charted(&settings, notifier, series).await,
+                Ok(notifier) => struct_evaluator::build_with(&settings, notifier, sources).await,
                 Err(error) => Err(error),
             };
             let built = match built {
