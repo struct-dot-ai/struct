@@ -46,6 +46,7 @@ import {
 import { table } from '../cli/table.js';
 import { integerOption } from '../cli/validation.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
+import { checkRoot, checkTree } from '../observations/check.js';
 import { sinceSeconds } from './telemetry.js';
 
 import type * as Cloud from '../generated/cloud.js';
@@ -583,6 +584,26 @@ async function baselineSnapshot(scopeId: string, credential: Credential) {
     cursors.add(next);
     cursor = next;
   }
+}
+
+export async function checkObservations(options: {
+  root: string;
+  scope?: string;
+  file?: string;
+}): Promise<void> {
+  const { scope, file } = options;
+  if ((scope === undefined) === (file === undefined)) {
+    throw usageError('Choose exactly one of --scope or --file.');
+  }
+  const root = await checkRoot(options.root);
+  if (scope !== undefined) {
+    checkId(scope);
+    return checkTree(root, await baselineSnapshot(scope, await resolveCredential()));
+  }
+  return checkTree(
+    root,
+    await readTextInput(file!, { strictUtf8: true, maxBytes: 64 * 1024 * 1024 })
+  );
 }
 
 export async function observationsStatus(id: string, options: StatusOptions): Promise<void> {

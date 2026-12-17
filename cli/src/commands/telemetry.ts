@@ -205,7 +205,7 @@ async function runQueryDocument(
 }
 
 /** A query response that answered: `ok: false` and `error` become CLI errors, unchecked names a warning. */
-function checkedResponse(
+export function checkedResponse(
   response: TelemetryQueryResponse,
   warnUnchecked = true
 ): TelemetryQueryResponse {

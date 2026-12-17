@@ -77,6 +77,10 @@ pub(crate) struct CreateMonitor {
 pub(crate) struct PreviewMonitor {
     pub source_type: String,
     pub source_config: Value,
+    /// The monitor's name, which the card preview's heading and suggestion read.
+    pub name: Option<String>,
+    /// `info`, `warning` or `critical`: the level the card preview is drawn at.
+    pub severity: Option<String>,
     pub threshold: Option<Value>,
     pub cadence_seconds: Option<i64>,
     pub evaluation_window_seconds: Option<i64>,
@@ -883,6 +887,12 @@ pub(crate) fn preview_body(body: Option<&Value>) -> Result<PreviewMonitor, ApiEr
         .and_then(|(here, value)| literal(&mut issues, &here, value, &SOURCE_TYPES));
     let source_config = v::required(&mut issues, &root, body, "sourceConfig", "source_config")
         .and_then(|(here, value)| source_config_field(&mut issues, &here, value));
+    let name = optional(object, &root, "name", "name", |here, value| {
+        v::string(&mut issues, here, value, None, None)
+    });
+    let severity = optional(object, &root, "severity", "severity", |here, value| {
+        literal(&mut issues, here, value, &SEVERITIES)
+    });
     let threshold = optional(object, &root, "threshold", "threshold", |here, value| {
         threshold_field(&mut issues, here, value)
     });
@@ -928,6 +938,8 @@ pub(crate) fn preview_body(body: Option<&Value>) -> Result<PreviewMonitor, ApiEr
     let (
         Some(source_type),
         Some(source_config),
+        Some(name),
+        Some(severity),
         Some(threshold),
         Some(cadence),
         Some(window),
@@ -937,6 +949,8 @@ pub(crate) fn preview_body(body: Option<&Value>) -> Result<PreviewMonitor, ApiEr
     ) = (
         source_type,
         source_config,
+        name,
+        severity,
         threshold,
         cadence,
         window,
@@ -961,6 +975,8 @@ pub(crate) fn preview_body(body: Option<&Value>) -> Result<PreviewMonitor, ApiEr
     Ok(PreviewMonitor {
         source_type,
         source_config,
+        name,
+        severity,
         threshold,
         cadence_seconds: cadence,
         evaluation_window_seconds: window,
