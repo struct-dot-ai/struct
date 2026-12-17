@@ -43,6 +43,12 @@ pub const MAX_IN_FLIGHT: usize = 64;
 
 /// Bodies larger than this are checked on a blocking thread.
 pub const INLINE_CHECK_MAX_BYTES: usize = 1024 * 1024;
+/// How full the in-process queue of Observation batches may be, in percent, before `admit`
+/// refuses the next batch request with 503 before its body is read, where the server sets the
+/// queue ([`crate::state::Ingest::refuse_batches_while_queue_full`]). Past it, a batch admitted
+/// anyway would hold its permit and body while it waits up to the queue's timeout for room, and
+/// then get the same 503.
+pub const QUEUE_ADMISSION_PERCENT: usize = 90;
 /// What a 503 asks the sender to wait before retrying, in seconds.
 pub const RETRY_AFTER_SECONDS: &str = "2";
 

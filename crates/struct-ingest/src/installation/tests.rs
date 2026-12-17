@@ -25,7 +25,7 @@ use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 use super::*;
 use crate::in_process::{self, Records};
-use crate::limits::{MAX_DECOMPRESSED_BODY_SIZE, WIRE_BODY_LIMIT};
+use crate::limits::{MAX_DECOMPRESSED_BODY_SIZE, QUEUE_ADMISSION_PERCENT, WIRE_BODY_LIMIT};
 use crate::native_batches::{self, TOPIC};
 use crate::observations::{Definitions, BATCHES_PATH, ERROR_HEADER};
 use crate::routes::router;
@@ -820,6 +820,82 @@ async fn a_full_queue_answers_503_until_the_consumer_lets_go() {
     let next = records.try_recv().unwrap();
     assert_eq!((next.sequence(), &next.body()[..]), (1, &batch[..]));
     assert!(records.try_recv().is_none());
+}
+
+#[tokio::test]
+async fn a_nearly_full_queue_refuses_batches_before_their_bodies_are_read() {
+    let collector = accepting_collector().await;
+    let batch = native_batch(1);
+    // Room for one batch's record and no more: one queued record fills it.
+    let one = in_process::record_cost(TOPIC, &[], &batch);
+    let (queue, mut records) = in_process::channel(one, Duration::from_millis(100));
+    let queue = Arc::new(queue);
+    let sink = Sink::CollectorAndBatches {
+        http_client: http_client(),
+        collector_url: collector.uri(),
+        batches: queue.clone(),
+    };
+    let keys = Arc::new(InMemoryKeys::new([KEY]));
+    let state = Arc::new(
+        Ingest::new(
+            Installation::new(keys.clone()),
+            sink,
+            Definitions::new(definitions(), None),
+            64,
+            true,
+        )
+        .refuse_batches_while_queue_full(queue.clone()),
+    );
+    if let Some(batches) = state.sink.batch_queue() {
+        native_batches::check_topic(batches.as_ref(), &state.native_topic_ready).await;
+    }
+    let harness = Harness {
+        app: router(state.clone()),
+        state,
+        keys,
+        records: None,
+    };
+    let post_batch = |body: Vec<u8>| {
+        post(
+            BATCHES_PATH,
+            "application/octet-stream",
+            &[("x-struct-ingest-key", KEY)],
+            body,
+        )
+    };
+    assert_eq!(
+        send(&harness, post_batch(batch.clone())).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let held = records.try_recv().unwrap();
+    assert!(queue.is_at_least(QUEUE_ADMISSION_PERCENT));
+    // Refused before the body is read: even a body that is no batch at all gets the 503, not the
+    // 400 its contents would earn.
+    let refused = send(&harness, post_batch(b"not a batch".to_vec())).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()["retry-after"], "2");
+    assert_eq!(text(refused).await, "Telemetry queue is full; retry");
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
+    assert_eq!(harness.state.refused_at_capacity.load(Ordering::Relaxed), 0);
+    // OTLP does not wait on this queue and is admitted as before.
+    let traces = send(
+        &harness,
+        post(
+            "/v1/traces",
+            "application/x-protobuf",
+            &[("x-struct-ingest-key", KEY)],
+            proto_traces(),
+        ),
+    )
+    .await;
+    assert_eq!(traces.status(), StatusCode::OK);
+    // Once the consumer lets go, batches are admitted again.
+    drop(held);
+    assert_eq!(
+        send(&harness, post_batch(batch.clone())).await.status(),
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

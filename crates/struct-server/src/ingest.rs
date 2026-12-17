@@ -103,16 +103,18 @@ impl IngestRole {
             config.installation_id.clone(),
             Arc::new(SystemClock),
         )));
-        let state = Arc::new(
-            Ingest::new(
-                admission,
-                sink,
-                Definitions::new(definitions, None),
-                config.ingest.max_in_flight,
-                config.ingest.native_batches,
-            )
-            .with_gzip_bodies(config.ingest.gzip_bodies),
-        );
+        let state = Ingest::new(
+            admission,
+            sink,
+            Definitions::new(definitions, None),
+            config.ingest.max_in_flight,
+            config.ingest.native_batches,
+        )
+        .with_gzip_bodies(config.ingest.gzip_bodies);
+        let state = Arc::new(match &queue {
+            Some(queue) => state.refuse_batches_while_queue_full(queue.clone()),
+            None => state,
+        });
         let mut background = vec![tokio::spawn(
             telemetry::log_totals_every(state.clone(), dropped_lines)
                 .instrument(LogRole::Ingest.span()),

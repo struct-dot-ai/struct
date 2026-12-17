@@ -9,6 +9,7 @@ use std::sync::{
 use tokio::sync::Semaphore;
 
 use crate::admission::Admission;
+use crate::in_process::InProcessQueue;
 #[cfg_attr(feature = "bench", allow(unused_imports))]
 use crate::limits::MAX_CONCURRENT_GZIP_BODIES;
 use crate::sink::Sink;
@@ -29,6 +30,12 @@ pub struct Ingest<A: Admission> {
     pub max_in_flight: usize,
     /// Requests `admit` refused since the process started; reported every `TOTALS_INTERVAL`.
     pub refused_at_capacity: AtomicU64,
+    /// The in-process queue whose fill `admit` checks before it admits an Observation batch
+    /// request ([`Self::refuse_batches_while_queue_full`]); `None` admits batches whatever it holds.
+    pub batch_queue_gate: Option<Arc<InProcessQueue>>,
+    /// Batch requests `admit` refused because that queue was full since the process started;
+    /// reported every `TOTALS_INTERVAL`.
+    pub refused_queue_full: AtomicU64,
     /// What the next `Telemetry totals` lines report.
     pub totals: std::sync::Mutex<TotalsWindow<A::Admitted>>,
     /// Encoding definitions for compact Observation batches.
@@ -70,6 +77,8 @@ impl<A: Admission> Ingest<A> {
             request_permits: Semaphore::new(max_in_flight),
             max_in_flight,
             refused_at_capacity: AtomicU64::new(0),
+            batch_queue_gate: None,
+            refused_queue_full: AtomicU64::new(0),
             totals: TotalsWindow::new(),
             observations,
             native_batches,
@@ -84,6 +93,14 @@ impl<A: Admission> Ingest<A> {
     /// [`MAX_CONCURRENT_GZIP_BODIES`]. The open-source server sizes it from its machine.
     pub fn with_gzip_bodies(mut self, bodies: usize) -> Self {
         self.gzip_permits = Arc::new(Semaphore::new(bodies));
+        self
+    }
+
+    /// The same state, refusing an Observation batch request with 503 before its body is read
+    /// while `queue` holds at least [`crate::limits::QUEUE_ADMISSION_PERCENT`] of its bytes.
+    /// OTLP requests are admitted as before.
+    pub fn refuse_batches_while_queue_full(mut self, queue: Arc<InProcessQueue>) -> Self {
+        self.batch_queue_gate = Some(queue);
         self
     }
 }

@@ -211,7 +211,8 @@ takes the smaller of two sizes:
 For example, on 8 cores and 32 GiB of memory the queue holds 256 MiB, and Struct serves 256
 requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 64 MiB, 64 and 8.
 The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
-data. The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its
+data. When the queue is 90% full, Struct refuses new Observation batch requests
+with `503` before reading them, so senders retry instead of waiting. The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its
 value.
 
 ## The MCP server

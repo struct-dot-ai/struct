@@ -160,6 +160,11 @@ impl InProcessQueue {
         self.max_bytes - self.room.available_permits()
     }
 
+    /// Whether the records queued cost at least `percent` of what the queue may hold.
+    pub fn is_at_least(&self, percent: usize) -> bool {
+        self.queued_bytes() as u128 * 100 >= self.max_bytes as u128 * percent as u128
+    }
+
     /// Whether the receiving half has been dropped.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
