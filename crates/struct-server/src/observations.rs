@@ -67,11 +67,21 @@ fn failed(what: &str, error: String) -> StartError {
     StartError::Other(format!("the Observation consumer's {what}: {error}"))
 }
 
+/// How the consumer on Kafka combines: as without Kafka, but a group waits at most 50 ms. The
+/// consumer holds a window of batches per partition in flight ([`run::Window`]), and each is
+/// answered only after its group's insert, so a longer wait would cap a partition's batches per
+/// second at its window over the wait.
+const KAFKA_COMBINE: Combine = Combine {
+    wait: Duration::from_millis(50),
+    ..Combine::OPEN_SOURCE
+};
+
 /// The consumer's writers into ClickHouse: typed rows and dead letters. With `bounded`, the typed
 /// writer holds at most the shared crate's inserts and bytes in flight; without, at most
 /// `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts and `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`
-/// bytes of their bodies;
-/// its event rows go through one combined writer, exactly once per batch seed ([`Combine`]).
+/// bytes of their bodies. Either way its event rows go through one combined writer, once per batch
+/// seed this process remembers ([`Combine`]): on Kafka, a batch sent again is keyed to the
+/// partition, and so the consumer, that read it first.
 fn writers(
     config: &Config,
     bounded: bool,
@@ -87,7 +97,11 @@ fn writers(
     let roots = config.clickhouse.authorities.certificates();
     let typed = TypedWriter {
         clickhouse: if bounded {
-            ClickHouse::new(settings.clone())
+            ClickHouse::new(settings.clone()).map(|clickhouse| {
+                clickhouse.combining(
+                    KAFKA_COMBINE.within(struct_observations::clickhouse::INSERT_BYTES_IN_FLIGHT),
+                )
+            })
         } else {
             ClickHouse::with_bounds(
                 settings.clone(),

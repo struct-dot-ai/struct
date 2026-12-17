@@ -336,11 +336,24 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// Check a `SOC2` batch without definitions and return its record count. Never reads a
-/// record's body, never panics, and allocates only the codec's entry and frame lists.
-pub fn check(batch: &[u8]) -> Result<usize, Refusal> {
+/// What [`check`] found in a batch it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// How many records it holds.
+    pub records: usize,
+    /// The 16 random bytes the SDK draws once per batch and sends unchanged on every retry: the
+    /// batch's key on the queue, so a resent batch lands on the partition it landed on before.
+    pub seed: [u8; 16],
+}
+
+/// Check a `SOC2` batch without definitions and return its record count and seed. Never reads
+/// a record's body, never panics, and allocates only the codec's entry and frame lists.
+pub fn check(batch: &[u8]) -> Result<Checked, Refusal> {
     match parse(batch) {
-        Ok(parsed) => Ok(parsed.records.len()),
+        Ok(parsed) => Ok(Checked {
+            records: parsed.records.len(),
+            seed: parsed.header.seed,
+        }),
         Err(DecodeError::LimitExceeded(Limit::BatchBytes)) => Err(Refusal::TooLarge),
         Err(DecodeError::LimitExceeded(limit)) => Err(Refusal::OverLimit(limit)),
         Err(DecodeError::Malformed(why)) => Err(Refusal::Malformed(why)),

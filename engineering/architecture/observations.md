@@ -241,6 +241,16 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   stored once all its rows are there. If the recent count falls short, check the original
   positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
 
+With Kafka, the consumer combines the same way, but a group waits at most 50 ms and is at most a
+quarter of 64 MiB: each partition holds its window of 16 batches in flight, and each batch is
+answered only after its group's insert. Ingest keys each batch's record by its seed, so a batch sent
+again lands on the partition, and so the consumer, that read it first. One consumer, across graceful
+restarts too, stores each batch once. With several consumers a batch is stored at least once, and
+can be stored twice in two cases: the SDK sends it again after its partition moved to another
+consumer, or a consumer dies after storing it but before committing its offset, and the consumer
+that takes the partition over reads it again. In both, the batch reaches a consumer that has not
+seen its seed.
+
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table: several copies store a
 batch sent to more than one of them at least once. The open-source server adds no work for that.

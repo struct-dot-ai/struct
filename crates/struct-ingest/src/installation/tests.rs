@@ -950,3 +950,10 @@ async fn the_totals_line_names_no_sender() {
     assert_eq!(fields["message"], "Telemetry totals");
     assert_eq!(logged[0]["target"], "struct_ingest");
 }
+
+#[test]
+fn a_checked_batch_gives_its_seed_for_the_queues_key() {
+    let checked = crate::native_batches::check(&native_batch(2)).unwrap();
+    assert_eq!(checked.records, 2);
+    assert_eq!(checked.seed, [9; 16]);
+}

@@ -434,10 +434,13 @@ impl KafkaQueue {
     }
 }
 
-impl RecordQueue for KafkaQueue {
-    fn send<'a>(
+impl KafkaQueue {
+    /// One record on `topic` under the prefix, with `key` when given: the partitioner then puts
+    /// every record with that key on one partition.
+    fn produce<'a>(
         &'a self,
         topic: &'a str,
+        key: Option<&'a [u8]>,
         headers: &'a [(&'static str, String)],
         body: &'a [u8],
     ) -> SendFuture<'a> {
@@ -452,8 +455,11 @@ impl RecordQueue for KafkaQueue {
                     })
                 },
             );
-            let record: FutureRecord<'_, (), [u8]> =
+            let mut record: FutureRecord<'_, [u8], [u8]> =
                 FutureRecord::to(&topic).payload(body).headers(headers);
+            if let Some(key) = key {
+                record = record.key(key);
+            }
             let sent = tokio::time::timeout(
                 SEND_TIMEOUT,
                 self.producer.send(record, Timeout::After(ENQUEUE_TIMEOUT)),
@@ -474,6 +480,27 @@ impl RecordQueue for KafkaQueue {
                 ))),
             }
         })
+    }
+}
+
+impl RecordQueue for KafkaQueue {
+    fn send<'a>(
+        &'a self,
+        topic: &'a str,
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.produce(topic, None, headers, body)
+    }
+
+    fn send_keyed<'a>(
+        &'a self,
+        topic: &'a str,
+        key: &'a [u8],
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.produce(topic, Some(key), headers, body)
     }
 
     /// Wait up to `timeout` for the records still in flight. It blocks.
