@@ -17,6 +17,15 @@
 //! - The span rollups' source and a completed refresh of spans of 9 and 121 fields: names and
 //!   routes from the tail, captured, truncated, empty and unusable; incomplete spans and spans
 //!   missing a contribution are left out; an unusable update keeps the earlier value.
+//! - Span rollups over creators and updates named at their 9th or 121st field: the last usable,
+//!   non-empty name wins, or the creator's literal name when none is usable; an unusable update
+//!   keeps earlier dimensions, and a captured update replaces a static route and status code. The
+//!   query route names and reads each span as the source does.
+//! - Span rollup dimensions held in tail floats and bools, of 9 and 121 fields: 0, false, NaN and
+//!   both infinities read as the reader writes them, null and missing as empty, and an unusable
+//!   update keeps the earlier value.
+//! - Field states over the codec's 16 KiB limit are left out of raw reads and each-new-row rows,
+//!   and `EXISTS` agrees; at the limit they are written.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -31,8 +40,8 @@ use struct_api::store::telemetry::encodings::StoredEncodings;
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_telemetry::ClickHouse;
 use wide_support::{
-    answer, catalog_row, connection, encoding_id, slot_values, state_name, Spec, KINDS,
-    SLOT_COLUMNS,
+    answer, catalog_row, check_new_rows, connection, encoding_id, micros, row_attributes,
+    slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
 };
 
 const DATABASE: &str = "struct_api_wide_typed_spans";
@@ -42,6 +51,8 @@ const SPAN_NAME: &str = "struct.span.name";
 type Case = (String, Option<(String, u8)>);
 /// Fields given a text and a state code by name.
 type Set<'a> = &'a [(&'a str, &'a str, u8)];
+/// One contribution of a span: its encoding and the fields it sets.
+type Part<'a> = (&'a Encoding, Vec<(&'a str, &'a str, u8)>);
 
 fn kind(index: usize) -> &'static str {
     KINDS[index % KINDS.len()]
@@ -55,6 +66,10 @@ struct Encoding {
     kind: &'static str,
     fields: Vec<(String, &'static str)>,
     name_at: Option<usize>,
+    /// The definition's static attributes, as strings.
+    statics: Vec<(&'static str, &'static str)>,
+    /// The span's name when the definition gives it as a literal.
+    literal: Option<&'static str>,
 }
 
 impl Encoding {
@@ -84,6 +99,8 @@ impl Encoding {
             kind,
             fields,
             name_at,
+            statics: Vec::new(),
+            literal: None,
         }
     }
 
@@ -107,7 +124,11 @@ impl Encoding {
             "fields": fields,
             "kind": self.kind,
             "output_id": format!("out_{label}"),
-            "static": [],
+            "static": self
+                .statics
+                .iter()
+                .map(|(name, value)| json!({"name": name, "type": "string", "value": value}))
+                .collect::<Vec<_>>(),
             "version": 1,
         });
         if self.kind == "event" {
@@ -116,15 +137,28 @@ impl Encoding {
         } else if self.name_at.is_some() {
             definition["span_name"] = json!({"field": SPAN_NAME});
             definition["span_kind"] = json!("internal");
+        } else if let Some(literal) = self.literal {
+            definition["span_name"] = json!({"literal": literal});
+            definition["span_kind"] = json!("internal");
         }
         definition.to_string()
     }
 
     fn catalog_row(&self) -> String {
-        catalog_row(
+        let row = catalog_row(
             self.number(),
             &self.fields,
             self.name_at.map_or(-1, |n| n as i16),
+        );
+        let statics: Vec<String> = self
+            .statics
+            .iter()
+            .map(|(name, value)| format!("'{name}', '{value}'"))
+            .collect();
+        let literal = format!("'Internal', '{}', ", self.literal.unwrap_or_default());
+        row.replacen("'Internal', '', ", &literal, 1).replace(
+            ", map(), now())",
+            &format!(", map({}), now())", statics.join(", ")),
         )
     }
 
@@ -1011,6 +1045,864 @@ async fn span_rollups_read_names_routes_and_status_codes_from_the_tail() {
         ("GET /route9", "/route9", "202", 1, 64),
     ];
     assert_eq!(minutes, rolled(&expected));
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The codec's limit on a record's `struct.capture.field_states` text, in UTF-8 bytes.
+const FIELD_STATES_LIMIT: usize = 16 * 1024;
+
+/// 16 string fields whose unique names make the text of all 16 sent null `extra` bytes past the
+/// limit: `{` and `}` around 16 `"name":"null"` entries joined by commas. A 17th field, when
+/// `named`, holds the span's name and has no state of its own in the map.
+fn long_names(label: &'static str, kind: &'static str, extra: usize, named: bool) -> Encoding {
+    // 1 + the sum over fields of (name + 2 quotes + colon + comma + "null" with quotes).
+    let names_total = FIELD_STATES_LIMIT + extra - 1 - 16 * 10;
+    let names: Vec<String> = (0..16)
+        .map(|index| {
+            let len = names_total / 16 + usize::from(index < names_total % 16);
+            format!("{label}{index:02}.{}", "a".repeat(len - label.len() - 3))
+        })
+        .collect();
+    let named_fields: Vec<(usize, &str)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.as_str()))
+        .collect();
+    let mut encoding = Encoding::new(0, label, kind, 16, &named_fields, None);
+    for field in &mut encoding.fields {
+        field.1 = "string";
+    }
+    if named {
+        encoding.fields.push((SPAN_NAME.to_string(), "string"));
+        encoding.name_at = Some(16);
+    }
+    encoding
+}
+
+#[tokio::test]
+#[ignore]
+async fn field_states_past_16_kib_are_left_out_of_reads_new_rows_and_exists() {
+    let database = format!("{DATABASE}_limit");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    let mut at_limit = long_names("at", "event", 0, false);
+    let mut over = long_names("ov", "event", 1, false);
+    let mut partly = long_names("pa", "event", 1, false);
+    let mut span_at = long_names("sa", "span", 0, true);
+    let mut span_over = long_names("so", "span", 1, true);
+    for (seed, encoding) in [
+        &mut at_limit,
+        &mut over,
+        &mut partly,
+        &mut span_at,
+        &mut span_over,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        encoding.seed = 231 + seed as u8;
+    }
+    let all_null = |e: &Encoding| -> Vec<(String, u8)> {
+        (0..16).map(|i| (e.field(i).to_string(), 2)).collect()
+    };
+    let states_of = |states: &[(String, u8)]| {
+        let pairs: Vec<(&str, u8)> = states.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        states_text(&pairs)
+    };
+    let full_text = states_of(&all_null(&at_limit));
+    assert_eq!(full_text.len(), FIELD_STATES_LIMIT);
+    assert_eq!(states_of(&all_null(&over)).len(), FIELD_STATES_LIMIT + 1);
+    let values = |e: &Encoding, states: &[(String, u8)], name: Option<&str>| -> Vec<Spec> {
+        let mut set: Vec<(&str, &str, u8)> =
+            states.iter().map(|(n, c)| (n.as_str(), "", *c)).collect();
+        if let Some(name) = name {
+            set.push((SPAN_NAME, name, 0));
+        }
+        e.values(&set)
+    };
+    // The encoding over the limit with one field null: its map is small, so it is written.
+    let one_null = vec![(partly.field(0).to_string(), 2u8)];
+    let events = vec![
+        event_row(
+            &at_limit,
+            at,
+            0,
+            &values(&at_limit, &all_null(&at_limit), None),
+        ),
+        event_row(&over, at, 0, &values(&over, &all_null(&over), None)),
+        event_row(&partly, at, 0, &values(&partly, &one_null, None)),
+    ];
+    let spans = vec![
+        span_row(
+            &span_at,
+            at,
+            0x0e01,
+            0,
+            1,
+            1_000,
+            "complete",
+            &values(&span_at, &all_null(&span_at), Some("at limit")),
+        ),
+        span_row(
+            &span_over,
+            at,
+            0x0e02,
+            0,
+            1,
+            1_000,
+            "complete",
+            &values(&span_over, &all_null(&span_over), Some("over limit")),
+        ),
+    ];
+    let telemetry = store(
+        &admin,
+        &database,
+        &[&at_limit, &over, &partly, &span_at, &span_over],
+        &events,
+        &spans,
+    )
+    .await;
+
+    // Raw reads and EXISTS counts: the map at the limit is written, the one past it is not.
+    let cases = [
+        (
+            "logs",
+            format!("log.event_name = '{}'", "at.event"),
+            Some(full_text.clone()),
+        ),
+        ("logs", "log.event_name = 'ov.event'".to_string(), None),
+        (
+            "logs",
+            "log.event_name = 'pa.event'".to_string(),
+            Some(states_of(&one_null)),
+        ),
+        (
+            "traces",
+            "span.name = 'at limit'".to_string(),
+            Some(states_of(&all_null(&span_at))),
+        ),
+        ("traces", "span.name = 'over limit'".to_string(), None),
+    ];
+    for (signal, filter, expected) in &cases {
+        let rows = raw(&telemetry, at, signal, filter).await;
+        assert_eq!(rows.len(), 1, "{filter}");
+        let attributes = &rows[0].1;
+        assert_eq!(
+            attributes.get("struct.capture.field_states"),
+            expected.as_ref(),
+            "{filter}"
+        );
+        assert!(attributes.contains_key("struct.capture.refs"), "{filter}");
+        let present = f64::from(u8::from(expected.is_some()));
+        for (test, want) in [("EXISTS", present), ("NOT EXISTS", 1.0 - present)] {
+            let both = format!("{filter} AND struct.capture.field_states {test}");
+            assert_eq!(count(&telemetry, at, signal, &both).await, want, "{both}");
+        }
+    }
+
+    // Each-new-row checks emit the events with the same field states.
+    let now = Utc::now();
+    let from = struct_ql::interfaces::RowCursor {
+        ingested_at: micros(now - TimeDelta::minutes(10)),
+        row_hash: None,
+    };
+    let result = check_new_rows(&telemetry, now + TimeDelta::minutes(1), Some(from)).await;
+    assert_eq!(result.error, None);
+    let emitted = result.new_rows.unwrap().rows;
+    let mut seen: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for row in &emitted {
+        let attributes = row_attributes(row);
+        let refs = &attributes["struct.capture.refs"];
+        let label = refs
+            .split("\"definition_id\":\"def_")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_string();
+        seen.insert(
+            label,
+            attributes.get("struct.capture.field_states").cloned(),
+        );
+    }
+    let expected: BTreeMap<String, Option<String>> = [
+        ("at".to_string(), Some(full_text)),
+        ("ov".to_string(), None),
+        ("pa".to_string(), Some(states_of(&one_null))),
+    ]
+    .into();
+    assert_eq!(seen, expected);
+    assert_eq!(emitted.len(), 3);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// Each `wide-shop` span in the span rollups' source: name, route, status code and duration.
+async fn source_spans(admin: &ClickHouse, database: &str) -> Vec<Rolled> {
+    admin
+        .rows(
+            &format!(
+                "SELECT SpanName AS name, SpanAttributes['http.route'] AS route, \
+                 SpanAttributes['http.response.status_code'] AS status, toUInt64(1) AS calls, \
+                 toUInt64(Duration) AS duration FROM {database}.span_metrics_1m_source \
+                 WHERE ServiceName = 'wide-shop' ORDER BY name, route, status, duration"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+}
+
+/// Run the minute rollup's refresh to completion, then read `wide-shop`'s groups of the minute at
+/// `at` from `span_metrics_1m`.
+async fn refreshed_minute(admin: &ClickHouse, database: &str, at: DateTime<Utc>) -> Vec<Rolled> {
+    for statement in ["START", "REFRESH", "WAIT", "STOP"] {
+        admin
+            .execute(
+                &format!("SYSTEM {statement} VIEW {database}.span_metrics_1m_refresh"),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let refreshed: Vec<Value> = admin
+        .rows(
+            &format!(
+                "SELECT last_success_time IS NOT NULL AS done, exception FROM system.view_refreshes \
+                 WHERE database = '{database}' AND view = 'span_metrics_1m_refresh'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed, vec![json!({"done": 1, "exception": ""})]);
+    admin
+        .rows(
+            &format!(
+                "SELECT SpanName AS name, HttpRoute AS route, HttpStatusCode AS status, \
+                 countMerge(Calls) AS calls, sumMerge(DurationSumNs) AS duration \
+                 FROM {database}.span_metrics_1m WHERE ServiceName = 'wide-shop' \
+                 AND Minute = toStartOfMinute(fromUnixTimestamp64Micro({}, 'UTC')) \
+                 GROUP BY name, route, status ORDER BY name, route, status",
+                at.timestamp_micros()
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+}
+
+/// Every `wide-shop` span the query route returns, by duration in milliseconds: its name and the
+/// text of each of `attributes`, empty when absent.
+async fn read_spans(
+    telemetry: &Telemetry,
+    at: DateTime<Utc>,
+    attributes: &[&str],
+) -> BTreeMap<u64, (String, Vec<String>)> {
+    let page = answer(
+        telemetry,
+        at,
+        json!({
+            "result": "raw",
+            "queries": [{"name": "rows", "signal": "traces", "limit": 100,
+                         "filter": "service.name = 'wide-shop'",
+                         "select": ["span.name", "duration", "attributes"]}],
+        }),
+    )
+    .await;
+    let mut out = BTreeMap::new();
+    for row in page["result"]["rows"].as_array().unwrap() {
+        let fields = &row["fields"];
+        let ms = fields["duration"].as_f64().unwrap() as u64;
+        let name = fields["span.name"].as_str().unwrap_or_default().to_string();
+        let values = attributes
+            .iter()
+            .map(|a| {
+                fields["attributes"][*a]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        out.insert(ms, (name, values));
+    }
+    out
+}
+
+fn rolled_ms(rows: &[(&str, &str, &str, u64, u64)]) -> Vec<Rolled> {
+    rows.iter()
+        .map(|(name, route, status, calls, duration)| Rolled {
+            name: name.to_string(),
+            route: route.to_string(),
+            status: status.to_string(),
+            calls: *calls,
+            duration: duration * 1_000_000,
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore]
+async fn span_rollups_take_the_last_usable_tail_name_and_replace_statics_with_captured_values() {
+    let database = format!("{DATABASE}_rollup_updates");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    let route = "http.route";
+    let status = "http.response.status_code";
+    // Names at the 9th and the 121st field, both in the tail, on creators and on updates.
+    let c9 = Encoding::new(241, "c9", "span", 9, &[(4, route), (1, status)], Some(8));
+    let c121 = Encoding::new(
+        242,
+        "c121",
+        "span",
+        121,
+        &[(60, route), (61, status)],
+        Some(120),
+    );
+    let u121 = Encoding::new(
+        243,
+        "u121",
+        "span",
+        121,
+        &[(60, route), (61, status)],
+        Some(120),
+    );
+    let u9 = Encoding::new(244, "u9", "span", 9, &[], Some(8));
+    // A creator whose route and status code are static, and an update that captures both.
+    let mut s9 = Encoding::new(245, "s9", "span", 9, &[], Some(8));
+    s9.statics = vec![(route, "/static"), (status, "200")];
+    let ur = Encoding::new(246, "ur", "span", 25, &[(12, route), (13, status)], None);
+    // A creator named by a literal: the name when no contribution captures a usable one.
+    let mut lit9 = Encoding::new(247, "lit9", "span", 9, &[(4, route), (1, status)], None);
+    lit9.literal = Some("literal op");
+    let gone: &[(&str, &str, u8)] = &[(route, "", 1), (status, "", 1)];
+    let mut rows = Vec::new();
+    let mut span = 0x0f00u64;
+    let mut add = |parts: &[Part], of: u8, ms: u64, completion: &str| {
+        span += 1;
+        for (index, (e, set)) in parts.iter().enumerate() {
+            let fields = e.values(set);
+            rows.push(span_row(
+                e,
+                at,
+                span,
+                index as u8,
+                of,
+                ms * 1_000_000,
+                completion,
+                &fields,
+            ));
+        }
+    };
+    let c9_set = |name: &'static str, state: u8| {
+        vec![
+            (SPAN_NAME, name, state),
+            (route, "/n9", 0),
+            (status, "201", 0),
+        ]
+    };
+    let c121_set = |name: &'static str, state: u8| {
+        vec![
+            (SPAN_NAME, name, state),
+            (route, "/n121", 0),
+            (status, "202", 0),
+        ]
+    };
+    let update = |name: &'static str, state: u8| {
+        let mut set = vec![(SPAN_NAME, name, state)];
+        set.extend_from_slice(gone);
+        set
+    };
+    let named = |name: &'static str, state: u8| vec![(SPAN_NAME, name, state)];
+    add(
+        &[(&c9, c9_set("GET /a", 0)), (&u121, update("", 2))],
+        2,
+        1,
+        "complete",
+    );
+    add(
+        &[(&c9, c9_set("GET /a", 8)), (&u121, update("", 1))],
+        2,
+        2,
+        "complete",
+    );
+    add(
+        &[(&c121, c121_set("GET /b", 0)), (&u9, named("", 0))],
+        2,
+        4,
+        "complete",
+    );
+    add(
+        &[(&c121, c121_set("GET /b", 0)), (&u9, named("GET /c", 0))],
+        2,
+        8,
+        "complete",
+    );
+    add(
+        &[(&c9, c9_set("GET /a", 0)), (&u121, update("GET /d", 8))],
+        2,
+        16,
+        "complete",
+    );
+    add(
+        &[
+            (&c9, c9_set("GET /a", 0)),
+            (&u121, update("GET /d", 0)),
+            (&u9, named("", 2)),
+        ],
+        3,
+        32,
+        "complete",
+    );
+    add(
+        &[(&c121, c121_set("", 2)), (&u9, named("GET /e", 0))],
+        2,
+        64,
+        "complete",
+    );
+    add(
+        &[(&c121, c121_set("", 2)), (&u9, named("", 1))],
+        2,
+        128,
+        "complete",
+    );
+    let s9_set = || named("GET /s", 0);
+    add(
+        &[
+            (&s9, s9_set()),
+            (&ur, vec![(route, "/dyn", 0), (status, "201", 0)]),
+        ],
+        2,
+        256,
+        "complete",
+    );
+    add(
+        &[
+            (&s9, s9_set()),
+            (&ur, vec![(route, "", 2), (status, "", 1)]),
+        ],
+        2,
+        512,
+        "complete",
+    );
+    add(
+        &[
+            (&s9, s9_set()),
+            (&ur, vec![(route, "/cut", 8), (status, "", 2)]),
+        ],
+        2,
+        1024,
+        "complete",
+    );
+    add(&[(&s9, s9_set())], 1, 2048, "complete");
+    add(
+        &[(&s9, s9_set()), (&ur, vec![(route, "/late", 0)])],
+        2,
+        4096,
+        "expired",
+    );
+    add(&[(&s9, s9_set())], 2, 8192, "complete");
+    let lit_set = || vec![(route, "/lit", 0), (status, "203", 0)];
+    add(
+        &[(&lit9, lit_set()), (&u121, update("", 2))],
+        2,
+        16384,
+        "complete",
+    );
+    add(
+        &[(&lit9, lit_set()), (&u121, update("GET /f", 0))],
+        2,
+        32768,
+        "complete",
+    );
+    add(&[(&lit9, lit_set())], 1, 65536, "complete");
+    add(
+        &[(&lit9, lit_set()), (&u121, update("", 0))],
+        2,
+        131072,
+        "complete",
+    );
+    add(
+        &[(&lit9, lit_set()), (&u121, update("GET /g", 8))],
+        2,
+        262144,
+        "complete",
+    );
+    add(
+        &[(&lit9, lit_set()), (&u121, update("GET /h", 0))],
+        2,
+        524288,
+        "expired",
+    );
+    let telemetry = store(
+        &admin,
+        &database,
+        &[&c9, &c121, &u121, &u9, &s9, &ur, &lit9],
+        &[],
+        &rows,
+    )
+    .await;
+
+    let source = rolled_ms(&[
+        ("", "/n121", "202", 1, 128),
+        ("GET /a", "/n9", "201", 1, 1),
+        ("GET /a", "/n9", "201", 1, 2),
+        ("GET /b", "/n121", "202", 1, 4),
+        ("GET /c", "/n121", "202", 1, 8),
+        ("GET /d", "/n9", "201", 1, 16),
+        ("GET /d", "/n9", "201", 1, 32),
+        ("GET /e", "/n121", "202", 1, 64),
+        ("GET /f", "/lit", "203", 1, 32768),
+        ("GET /g", "/lit", "203", 1, 262144),
+        ("GET /s", "/cut", "200", 1, 1024),
+        ("GET /s", "/dyn", "201", 1, 256),
+        ("GET /s", "/static", "200", 1, 512),
+        ("GET /s", "/static", "200", 1, 2048),
+        ("literal op", "/lit", "203", 1, 16384),
+        ("literal op", "/lit", "203", 1, 65536),
+        ("literal op", "/lit", "203", 1, 131072),
+    ]);
+    assert_eq!(source_spans(&admin, &database).await, source);
+    // The query route names each span and reads its route and status code as the source does.
+    let read = read_spans(&telemetry, at, &[route, status]).await;
+    for span in &source {
+        let ms = span.duration / 1_000_000;
+        let (name, values) = &read[&ms];
+        assert_eq!(name, &span.name, "{ms} ms");
+        assert_eq!(
+            values,
+            &[span.route.clone(), span.status.clone()],
+            "{ms} ms"
+        );
+    }
+    let minute = rolled_ms(&[
+        ("", "/n121", "202", 1, 128),
+        ("GET /a", "/n9", "201", 2, 1 + 2),
+        ("GET /b", "/n121", "202", 1, 4),
+        ("GET /c", "/n121", "202", 1, 8),
+        ("GET /d", "/n9", "201", 2, 16 + 32),
+        ("GET /e", "/n121", "202", 1, 64),
+        ("GET /f", "/lit", "203", 1, 32768),
+        ("GET /g", "/lit", "203", 1, 262144),
+        ("GET /s", "/cut", "200", 1, 1024),
+        ("GET /s", "/dyn", "201", 1, 256),
+        ("GET /s", "/static", "200", 2, 512 + 2048),
+        ("literal op", "/lit", "203", 3, 16384 + 65536 + 131072),
+    ]);
+    assert_eq!(refreshed_minute(&admin, &database, at).await, minute);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// A span's name and its float and bool dimensions, with calls and duration, as the rollups hold
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+struct Dimensions {
+    name: String,
+    model: String,
+    tool: String,
+    calls: u64,
+    duration: u64,
+}
+
+#[tokio::test]
+#[ignore]
+async fn span_rollups_read_float_and_bool_tail_dimensions() {
+    let database = format!("{DATABASE}_rollup_numbers");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // Two rollup dimensions held in tail floats and bools.
+    let model = "gen_ai.request.model";
+    let tool = "gen_ai.tool.name";
+    let fb121 = Encoding::new(
+        251,
+        "fb121",
+        "span",
+        121,
+        &[(118, model), (119, tool)],
+        Some(120),
+    );
+    let nine = |seed: u8, label: &'static str, name: &'static str, kind: &'static str, named| {
+        let mut e = Encoding::new(seed, label, "span", 9, &[(8, name)], named);
+        e.fields[8].1 = kind;
+        e
+    };
+    let f9 = nine(252, "f9", model, "float", Some(0));
+    let b9 = nine(253, "b9", tool, "bool", Some(0));
+    let uf9 = nine(254, "uf9", model, "float", None);
+    let ub9 = nine(255, "ub9", tool, "bool", None);
+    let pairs = |e: &Encoding| -> BTreeMap<String, String> {
+        let fields: Vec<(String, String)> = e
+            .fields
+            .iter()
+            .map(|(n, k)| (n.clone(), k.to_string()))
+            .collect();
+        struct_ql::compile::observation::assign_slots(&fields)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name, f.slot))
+            .collect()
+    };
+    assert_eq!(pairs(&fb121)[model], "TailFloats.28");
+    assert_eq!(pairs(&fb121)[tool], "TailBools.28");
+    assert_eq!(pairs(&f9)[model], "TailFloats.1");
+    assert_eq!(pairs(&ub9)[tool], "TailBools.1");
+
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    let mut span = 0x1000u64;
+    // Each span: its contributions, its duration in milliseconds, its completion, and the name,
+    // model and tool the rollups should hold for it (none when it is left out).
+    let mut add = |parts: &[Part], of: u8, ms: u64, completion: &str, want: Option<[&str; 3]>| {
+        span += 1;
+        for (index, (e, set)) in parts.iter().enumerate() {
+            let fields = e.values(set);
+            rows.push(span_row(
+                e,
+                at,
+                span,
+                index as u8,
+                of,
+                ms * 1_000_000,
+                completion,
+                &fields,
+            ));
+        }
+        if let Some([name, model, tool]) = want {
+            expected.push(Dimensions {
+                name: name.into(),
+                model: model.into(),
+                tool: tool.into(),
+                calls: 1,
+                duration: ms * 1_000_000,
+            });
+        }
+    };
+    let fb = |m: &'static str, ms: u8, t: &'static str, ts: u8| {
+        vec![(SPAN_NAME, "GET /fb", 0), (model, m, ms), (tool, t, ts)]
+    };
+    let f9_set = |m: &'static str, s: u8| vec![(SPAN_NAME, "GET /f9", 0), (model, m, s)];
+    let b9_set = |t: &'static str, s: u8| vec![(SPAN_NAME, "GET /b9", 0), (tool, t, s)];
+    let done = "complete";
+    // Spans of one contribution.
+    add(
+        &[(&fb121, fb("0", 0, "false", 0))],
+        1,
+        1,
+        done,
+        Some(["GET /fb", "0", "false"]),
+    );
+    add(
+        &[(&fb121, fb("NaN", 0, "true", 0))],
+        1,
+        2,
+        done,
+        Some(["GET /fb", "NaN", "true"]),
+    );
+    add(
+        &[(&fb121, fb("Infinity", 0, "false", 0))],
+        1,
+        4,
+        done,
+        Some(["GET /fb", "Infinity", "false"]),
+    );
+    add(
+        &[(&fb121, fb("-Infinity", 0, "true", 0))],
+        1,
+        8,
+        done,
+        Some(["GET /fb", "-Infinity", "true"]),
+    );
+    add(
+        &[(&fb121, fb("", 2, "", 1))],
+        1,
+        16,
+        done,
+        Some(["GET /fb", "", ""]),
+    );
+    add(
+        &[(&f9, f9_set("2.5", 0))],
+        1,
+        32,
+        done,
+        Some(["GET /f9", "2.5", ""]),
+    );
+    add(
+        &[(&f9, f9_set("", 1))],
+        1,
+        64,
+        done,
+        Some(["GET /f9", "", ""]),
+    );
+    add(
+        &[(&b9, b9_set("true", 0))],
+        1,
+        128,
+        done,
+        Some(["GET /b9", "", "true"]),
+    );
+    add(
+        &[(&b9, b9_set("", 2))],
+        1,
+        256,
+        done,
+        Some(["GET /b9", "", ""]),
+    );
+    add(
+        &[(&fb121, fb("1.5", 0, "true", 0))],
+        1,
+        512,
+        "expired",
+        None,
+    );
+    // Spans of a creator and an update.
+    let upd_model = |m: &'static str, s: u8| vec![(model, m, s)];
+    let upd_tool = |t: &'static str, s: u8| vec![(tool, t, s)];
+    let creator = || fb("2.5", 0, "true", 0);
+    add(
+        &[(&fb121, creator()), (&uf9, upd_model("", 2))],
+        2,
+        1024,
+        done,
+        Some(["GET /fb", "2.5", "true"]),
+    );
+    add(
+        &[(&fb121, creator()), (&uf9, upd_model("NaN", 0))],
+        2,
+        2048,
+        done,
+        Some(["GET /fb", "NaN", "true"]),
+    );
+    add(
+        &[(&fb121, creator()), (&ub9, upd_tool("", 1))],
+        2,
+        4096,
+        done,
+        Some(["GET /fb", "2.5", "true"]),
+    );
+    add(
+        &[(&fb121, creator()), (&ub9, upd_tool("false", 0))],
+        2,
+        8192,
+        done,
+        Some(["GET /fb", "2.5", "false"]),
+    );
+    add(
+        &[
+            (&fb121, fb("0", 0, "false", 0)),
+            (&uf9, upd_model("-Infinity", 0)),
+        ],
+        2,
+        16384,
+        done,
+        Some(["GET /fb", "-Infinity", "false"]),
+    );
+    add(
+        &[(&fb121, creator()), (&uf9, upd_model("0", 0))],
+        2,
+        32768,
+        "expired",
+        None,
+    );
+    add(&[(&fb121, creator())], 2, 65536, done, None);
+    add(
+        &[(&f9, f9_set("Infinity", 0)), (&ub9, upd_tool("true", 0))],
+        2,
+        131072,
+        done,
+        Some(["GET /f9", "Infinity", "true"]),
+    );
+    add(
+        &[
+            (&b9, b9_set("false", 0)),
+            (&uf9, upd_model("", 1)),
+            (&ub9, upd_tool("", 2)),
+        ],
+        3,
+        262144,
+        done,
+        Some(["GET /b9", "", "false"]),
+    );
+    let telemetry = store(
+        &admin,
+        &database,
+        &[&fb121, &f9, &b9, &uf9, &ub9],
+        &[],
+        &rows,
+    )
+    .await;
+
+    expected.sort();
+    let source: Vec<Dimensions> = admin
+        .rows(
+            &format!(
+                "SELECT SpanName AS name, SpanAttributes['{model}'] AS model, \
+                 SpanAttributes['{tool}'] AS tool, toUInt64(1) AS calls, \
+                 toUInt64(Duration) AS duration FROM {database}.span_metrics_1m_source \
+                 WHERE ServiceName = 'wide-shop' ORDER BY name, model, tool, calls, duration"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(source, expected);
+    // The query route reads the same texts.
+    let read = read_spans(&telemetry, at, &[model, tool]).await;
+    for span in &expected {
+        let ms = span.duration / 1_000_000;
+        let (name, values) = &read[&ms];
+        assert_eq!(name, &span.name, "{ms} ms");
+        assert_eq!(values, &[span.model.clone(), span.tool.clone()], "{ms} ms");
+    }
+
+    // A completed refresh: each group's calls and duration sum.
+    let mut groups: BTreeMap<(String, String, String), (u64, u64)> = BTreeMap::new();
+    for span in &expected {
+        let group = groups
+            .entry((span.name.clone(), span.model.clone(), span.tool.clone()))
+            .or_default();
+        group.0 += 1;
+        group.1 += span.duration;
+    }
+    let minute: Vec<Dimensions> = groups
+        .into_iter()
+        .map(|((name, model, tool), (calls, duration))| Dimensions {
+            name,
+            model,
+            tool,
+            calls,
+            duration,
+        })
+        .collect();
+    assert_eq!(
+        minute.iter().map(|d| d.calls).sum::<u64>(),
+        expected.len() as u64
+    );
+    refreshed_minute(&admin, &database, at).await;
+    let rolled: Vec<Dimensions> = admin
+        .rows(
+            &format!(
+                "SELECT SpanName AS name, GenAiModel AS model, GenAiTool AS tool, \
+                 countMerge(Calls) AS calls, sumMerge(DurationSumNs) AS duration \
+                 FROM {database}.span_metrics_1m WHERE ServiceName = 'wide-shop' \
+                 AND Minute = toStartOfMinute(fromUnixTimestamp64Micro({}, 'UTC')) \
+                 GROUP BY name, model, tool ORDER BY name, model, tool",
+                at.timestamp_micros()
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled, minute);
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])

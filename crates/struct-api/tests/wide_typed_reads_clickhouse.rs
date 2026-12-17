@@ -45,19 +45,15 @@ use std::sync::Arc;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use serde_json::{json, Value};
-use struct_api::store::telemetry::check::{self, Budget, Inputs, Ran};
 use struct_api::store::telemetry::encodings::StoredEncodings;
-use struct_api::store::telemetry::estimate::Deadline;
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
-use struct_api::time::SystemClock;
 use struct_ql::compile::observation::{ObservationCatalog, MAX_TYPED_FIELDS};
 use struct_ql::interfaces::{RawRow, RowCursor};
-use struct_ql::rollups::Routing;
-use struct_ql::{ConditionResult, Json, Monitor, RowValue};
+use struct_ql::RowValue;
 use struct_telemetry::ClickHouse;
 use wide_support::{
-    answer, catalog_row, connection, encoding_id, slot_values, state_name, Spec, KINDS,
-    SLOT_COLUMNS,
+    answer, catalog_row, check_new_rows, connection, encoding_id, micros, row_attributes,
+    row_field, slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
 };
 
 const DATABASE: &str = "struct_api_wide_typed_reads";
@@ -901,68 +897,6 @@ fn new_row_specs(width: usize, row: usize) -> Vec<Spec> {
                 text(width, index)
             },
             state: new_row_state(width, index),
-        })
-        .collect()
-}
-
-fn micros(at: DateTime<Utc>) -> struct_ql::Timestamp {
-    struct_ql::Timestamp::from_unix_micros(at.timestamp_micros()).unwrap()
-}
-
-/// One each-new-row check of `wide-shop`'s logs at `at` from `cursor`: its result.
-async fn check_new_rows(
-    telemetry: &Telemetry,
-    at: DateTime<Utc>,
-    cursor: Option<RowCursor>,
-) -> ConditionResult {
-    let document = json!({
-        "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
-        "mode": "each_new_row",
-        "queries": [{"name": "A", "signal": "logs", "aggregation": "count()",
-                     "filter": "service.name = 'wide-shop'"}],
-        "detect": {"kind": "threshold", "on": "A", "op": ">", "value": 0}
-    });
-    let monitor = Monitor::from_json(&Json::parse(&document.to_string()).unwrap()).unwrap();
-    let own = Deadline::new(Arc::new(SystemClock), 60.0);
-    let ran = check::run(
-        telemetry,
-        monitor,
-        micros(at),
-        Routing {
-            catalog: Vec::new(),
-            now: micros(at),
-        },
-        Inputs {
-            cursor,
-            ..Inputs::default()
-        },
-        Budget {
-            own: &own,
-            outer: None,
-        },
-    )
-    .await
-    .unwrap();
-    match ran {
-        Ran::Done { result, .. } => result,
-        Ran::Raised { text, .. } => panic!("the check raised: {text}"),
-    }
-}
-
-fn row_field<'r>(row: &'r RawRow, name: &str) -> &'r RowValue {
-    &row.fields.iter().find(|(n, _)| n == name).unwrap().1
-}
-
-/// An emitted row's attributes as texts.
-fn row_attributes(row: &RawRow) -> BTreeMap<String, String> {
-    let RowValue::Map(items) = row_field(row, "attributes") else {
-        panic!("a row without attributes: {row:?}");
-    };
-    items
-        .iter()
-        .map(|(k, v)| match v {
-            RowValue::Str(text) => (k.clone(), text.clone()),
-            other => panic!("{k} isn't text: {other:?}"),
         })
         .collect()
 }

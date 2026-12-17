@@ -56,6 +56,11 @@ const STATES: [&str; 9] = [
 ];
 const STATE_BITS: u32 = 4;
 const TRUNCATED: usize = 8;
+/// The codec's `MAX_FIELD_STATES_BYTES`: a record's `struct.capture.field_states` text past this
+/// many UTF-8 bytes is left out, as OTLP leaves it out.
+const MAX_FIELD_STATES_BYTES: usize = 16 * 1024;
+/// The most states a span's merged field-state map holds before it is left out.
+const MAX_SPAN_FIELD_STATES: usize = 128;
 /// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
 /// values sit in the numbered slot columns.
 const HEAD_FIELDS: usize = 8;
@@ -910,6 +915,39 @@ fn state_sql(position: usize, row: &str) -> String {
     )
 }
 
+/// The bytes a state's text takes in the field-state map, quotes included, by state code.
+fn state_text_len(code: usize) -> usize {
+    json_string(&STATES.get(code).map_or(code.to_string(), |s| s.to_string())).len()
+}
+
+/// Whether a record's field-state map is within [`MAX_FIELD_STATES_BYTES`], as SQL; `None` when
+/// no combination of the fields' states can pass it. The map is `{` and `}` around one
+/// `"name":"state"` entry per field with a state, joined by commas.
+fn field_states_fit_sql(attributes: &[&EncodedField], row: &str) -> Option<String> {
+    let codes = 1usize << STATE_BITS;
+    let longest = (1..codes).map(state_text_len).max().unwrap_or(0);
+    let entry = |f: &EncodedField| json_string(&f.name).len() + 2;
+    let most: usize = 1 + attributes.iter().map(|f| entry(f) + longest).sum::<usize>();
+    if most <= MAX_FIELD_STATES_BYTES {
+        return None;
+    }
+    let lens: Vec<String> = (0..codes)
+        .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
+        .collect();
+    let lens = format!("[{}]", lens.join(", "));
+    let terms: Vec<String> = attributes
+        .iter()
+        .map(|f| {
+            let state = state_sql(f.position, row);
+            format!("if({state} != 0, {} + {lens}[{state} + 1], 0)", entry(f))
+        })
+        .collect();
+    Some(format!(
+        "(1 + {} <= {MAX_FIELD_STATES_BYTES})",
+        terms.join(" + ")
+    ))
+}
+
 fn has_value_sql(position: usize, row: &str) -> String {
     format!("({} IN (0, {TRUNCATED}))", state_sql(position, row))
 }
@@ -1587,7 +1625,8 @@ impl<'c> TypedRead<'c> {
         let mut cases: Vec<(u64, String)> = Vec::new();
         for e in &self.encodings {
             let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
-            if attributes.len() == e.fields.len() {
+            let fits = field_states_fit_sql(&attributes, row);
+            if attributes.len() == e.fields.len() && fits.is_none() {
                 continue;
             }
             let mask: u64 = attributes
@@ -1598,6 +1637,9 @@ impl<'c> TypedRead<'c> {
             let mut present = format!("bitAnd({row}.o_StatePack, {mask}) != 0");
             for f in attributes.iter().filter(|f| f.position >= HEAD_FIELDS) {
                 write!(present, " OR {} != 0", state_sql(f.position, row)).ok();
+            }
+            if let Some(fits) = fits {
+                present = format!("({present}) AND {fits}");
             }
             cases.push((e.number, format!("({present})")));
         }
@@ -3048,8 +3090,9 @@ pub fn typed_event_metadata(
         event_refs(encoding, observation_id, owner, revision),
     )];
     let states = field_states(encoding, states);
-    if !states.is_empty() {
-        out.push((FIELD_STATES.to_string(), field_states_text(&states)));
+    let text = field_states_text(&states);
+    if !states.is_empty() && text.len() <= MAX_FIELD_STATES_BYTES {
+        out.push((FIELD_STATES.to_string(), text));
     }
     out
 }
@@ -3120,7 +3163,9 @@ impl<'a> SpanStates<'a> {
             }
             None => true,
         });
-        if merged.len() <= 128 && field_states_text(&merged).len() <= 16 * 1024 {
+        if merged.len() <= MAX_SPAN_FIELD_STATES
+            && field_states_text(&merged).len() <= MAX_FIELD_STATES_BYTES
+        {
             self.written = Some(merged);
         }
     }
@@ -3186,6 +3231,56 @@ pub(crate) fn span_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_field_state_size_check_measures_the_text_the_metadata_writes() {
+        let fields: Vec<(String, String)> = [
+            "plain",
+            "quote\"d",
+            "tab\tand\\slash",
+            "caf\u{e9} \u{1f600}",
+            "ctl\u{1}",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), "string".to_string()))
+        .collect();
+        let fields = assign_slots(&fields).unwrap();
+        for codes in [[1, 2, 3, 8, 12], [0, 0, 7, 0, 15], [5, 0, 0, 0, 0]] {
+            let states: BTreeMap<String, String> = fields
+                .iter()
+                .zip(codes)
+                .filter(|(_, code)| *code != 0)
+                .map(|(f, code)| {
+                    let text = STATES.get(code).map_or(code.to_string(), |s| s.to_string());
+                    (f.name.clone(), text)
+                })
+                .collect();
+            let measured: usize = 1 + fields
+                .iter()
+                .zip(codes)
+                .filter(|(_, code)| *code != 0)
+                .map(|(f, code)| json_string(&f.name).len() + 2 + state_text_len(code))
+                .sum::<usize>();
+            assert_eq!(measured, field_states_text(&states).len(), "{codes:?}");
+        }
+        let small: Vec<&EncodedField> = fields.iter().collect();
+        assert_eq!(field_states_fit_sql(&small, "r"), None);
+        let long: Vec<(String, String)> = (0..16)
+            .map(|i| {
+                (
+                    format!("f{i:02}.{}", "a".repeat(1_100)),
+                    "string".to_string(),
+                )
+            })
+            .collect();
+        let long = assign_slots(&long).unwrap();
+        let long: Vec<&EncodedField> = long.iter().collect();
+        let sql = field_states_fit_sql(&long, "r").unwrap();
+        assert!(
+            sql.contains("r.o_TailStates[8]") && sql.ends_with("<= 16384)"),
+            "{sql}"
+        );
+    }
 
     #[test]
     fn span_states_keep_the_last_map_within_the_entry_and_utf8_limits() {
