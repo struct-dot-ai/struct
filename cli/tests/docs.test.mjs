@@ -26,6 +26,8 @@ test('struct quickstart works offline in text and json modes with human wrapper 
   assert.equal(parsed.topic, 'quickstart');
   assert.equal(parsed.title, 'Quickstart');
   assert.match(parsed.markdown, /Phase 0/);
+  assert.ok(parsed.markdown.includes('struct docs plugin'));
+  assert.ok(parsed.markdown.includes('struct-observability-LICENSE.txt'));
   assert.match(parsed.markdown, /struct observations verify/);
   assert.match(parsed.markdown, /struct notification-groups test/);
   assert.match(parsed.markdown, /expiresAfterSeconds/);
@@ -88,6 +90,7 @@ test('the offline plugin guide resolves both names and includes the marketplace 
     assert.ok(lines.includes(command), command);
   }
   assert.ok(markdown.includes('.cursor/skills/struct-observability/'));
+  assert.ok(markdown.includes('struct:struct-observability'));
   assert.ok(markdown.includes('struct docs mcp'));
   assert.ok(markdown.includes('list_monitors'));
   assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);
