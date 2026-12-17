@@ -21,6 +21,7 @@ LOCK = "crates/struct-telemetry/src/lock.rs"
 PYTHON_GUIDE = "docs/observability/instrumentation/python.mdx"
 POLLER = "sdks/python/src/struct_sdk/_observations/poller.py"
 SITE = "docs/help/faq.mdx"
+RELEASE = "docs/changelog/python-sdk.mdx"
 RULES = "engineering/product/python-observations.md"
 
 
@@ -90,29 +91,43 @@ class Workflow(unittest.TestCase):
             for reviewed, changed in (
                 (GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE),
                 (PYTHON_GUIDE, POLLER), (POLLER, PYTHON_GUIDE), (POLLER, SITE), (SITE, POLLER),
-                (RULES, POLLER), (POLLER, RULES),
+                (RULES, POLLER), (POLLER, RULES), (RELEASE, POLLER), (POLLER, RELEASE),
             ):
                 git("switch", "--detach", "-q", event_sha)
+                fixture = {
+                    RELEASE: "## Unpublished\n\nObservations poll https://old.example.invalid.\n",
+                    POLLER: 'DEFAULT_API_URL = "https://old.example.invalid"\n',
+                } if RELEASE in (reviewed, changed) else {}
+                if fixture:
+                    for name, text in fixture.items():
+                        (root / name).parent.mkdir(parents=True, exist_ok=True)
+                        (root / name).write_text(text)
+                    git("add", *fixture)
+                    git("commit", "-qm", "document default")
+                common = git("rev-parse", "HEAD")
                 path = root / reviewed
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("---\ncovers:\n  - sdks/python/**\n---\n" if reviewed == RULES else "new\n")
+                content = "---\ncovers:\n  - sdks/python/**\n---\n" if reviewed == RULES else "new\n"
+                path.write_text(fixture.get(reviewed, content).replace("old.example", "new.example"))
                 git("add", reviewed)
                 git("commit", "-qm", "proposal")
                 head = git("rev-parse", "HEAD")
                 git("update-ref", "refs/remotes/pr/head", head)
-                git("switch", "--detach", "-q", base)
+                pinned = common if fixture else base
+                git("switch", "--detach", "-q", pinned)
                 other = root / changed
                 other.parent.mkdir(parents=True, exist_ok=True)
-                other.write_text("changed recovery command\n")
+                other.write_text(fixture.get(changed, "changed recovery command\n")
+                                 .replace("old.example", "other.example"))
                 git("add", changed)
                 git("commit", "-qm", "updated commands")
                 advance = git("rev-parse", "HEAD")
-                self.assertEqual(git("merge-base", advance, head), git("merge-base", base, head))
-                git("switch", "--detach", "-q", base)
+                self.assertEqual(git("merge-base", advance, head), git("merge-base", pinned, head))
+                git("switch", "--detach", "-q", pinned)
                 pair = "site" if SITE in (reviewed, changed) else "related"
                 for case in (pair + "-cached", pair + "-refreshed"):
                     with self.subTest(case=case, path=reviewed), tempfile.TemporaryDirectory() as tmp:
-                        self.rehearse(Path(tmp), root, event_sha, base, head, case, reviewed, changed, advance)
+                        self.rehearse(Path(tmp), root, common, pinned, head, case, reviewed, changed, advance)
 
     def rehearse(self, tmp, root, event_sha, base, head, case,
                  reviewed="cli/test.ts", changed=None, advance=None):
@@ -122,6 +137,11 @@ class Workflow(unittest.TestCase):
         api.pr["head"]["sha"] = head
         api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
+        if RELEASE in (reviewed, changed):
+            patch_text = subprocess.check_output(
+                ["git", "diff", f"{base}...{head}", "--", reviewed], cwd=root, text=True,
+            )
+            api.rows["pulls/3/files"] = [dict(file(reviewed), patch=patch_text[patch_text.index("@@"):])]
         event = command()
         event["comment"]["body"] = "/review"
         (tmp / "event").write_text(json.dumps(event))
@@ -179,7 +199,9 @@ class Workflow(unittest.TestCase):
                         api.deltas[f"compare/{base}...{api.main}?per_page=1"] = dict(
                             status="diverged" if case == "rewrite" else "ahead",
                             merge_base_commit={"sha": base},
-                            files=[] if case == "incomplete" else [dict(file(delta), status="added" if changed else "modified")],
+                            files=[] if case == "incomplete" else [dict(
+                                file(delta), status="added" if changed and RELEASE not in (reviewed, changed) else "modified",
+                            )],
                         )
                     publish.return_value = dict(id=8, commit_id=head, state="COMMENTED")
                     outcome = stage(run.entrypoint, "deliver", REVIEW_TOKEN="fixture",
@@ -200,6 +222,8 @@ class Workflow(unittest.TestCase):
                 self.assertIn(base, fields["body"])
                 self.assertEqual(calls[-1][2], {"content": "+1"})
             else:
+                if case.startswith("related-"):
+                    self.assertEqual(outcome.get("skip_code"), "base")
                 publish.assert_not_called()
                 self.assertEqual(calls[-1][:2], ("POST", "issues/3/comments"))
                 reason = "cancelled" if case == "cancel" else "head" if case in ("push", "lost-check") else "base"

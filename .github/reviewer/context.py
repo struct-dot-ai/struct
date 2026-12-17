@@ -104,6 +104,14 @@ def unchanged_scope(api, pr, current):
     # build. Only use mappings from the pinned trusted checkout, including
     # explicit links and both sides of moves. Never read proposed files.
     pages = map_changes(root, sorted(changed | reviewed))
+    # Missing documentation mappings do not demonstrate independence.
+    # Changelogs and guides can specify defaults that their build skips.
+    # Keep the independently checked, site-only FAQ case.
+    for name, rules in pages.items():
+        if name == "docs/help/faq.mdx":
+            continue
+        if name.startswith("docs/") and not rules:
+            return False
     main_rules = {page for name in changed for page in pages[name]}
     return all(main_rules.isdisjoint(pages[name]) for name in reviewed)
 
