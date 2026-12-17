@@ -32,7 +32,7 @@ fn kind(name: &str) -> Option<Kind> {
     })
 }
 
-/// Whether every column of `columns` can be sent as a [`block`], and the sort key's columns are
+/// Whether every column of `columns` can be sent as a [`bounded_block`], and the sort key's columns are
 /// among them.
 pub fn supports(columns: &[(&str, &str)]) -> bool {
     columns.iter().all(|(_, t)| kind(t).is_some())
@@ -59,6 +59,9 @@ fn read_leb128(bytes: &[u8], at: &mut usize) -> Option<u64> {
     loop {
         let byte = *bytes.get(*at)?;
         *at += 1;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte < 0x80 {
             return Some(value);
@@ -168,7 +171,11 @@ impl Column {
 /// `pieces` (whole RowBinary rows of `columns`, in that order) as one Native block, sorted by
 /// `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`, the events table's
 /// `ORDER BY`. Ties keep arrival order. Unsupported or malformed rows come back unchanged.
-pub fn block(columns: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> Result<Vec<u8>, Vec<Vec<u8>>> {
+pub(crate) fn bounded_block(
+    columns: &[(&str, &str)],
+    pieces: Vec<Vec<u8>>,
+    limit: usize,
+) -> Result<Vec<u8>, Vec<Vec<u8>>> {
     if !supports(columns) {
         return Err(pieces);
     }
@@ -179,7 +186,22 @@ pub fn block(columns: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> Result<Vec<u8>, 
     let Some((mut parsed, count, rows)) = parse(&kinds, &pieces) else {
         return Err(pieces);
     };
-    drop(pieces);
+    if count == 0 {
+        return Err(pieces);
+    }
+    // The default second-interval result uses UInt32 seconds. Avoid promising
+    // sorted Native data if a bucket could wrap in ClickHouse.
+    for ((name, ty), column) in columns.iter().zip(&parsed) {
+        if *name == "Timestamp" && *ty == "DateTime64(9)" {
+            for row in 0..count {
+                let nanos = i64::from_le_bytes(column.fixed8(row));
+                let seconds = nanos.div_euclid(TEN_SECONDS_NS) * 10;
+                if u32::try_from(seconds).is_err() {
+                    return Err(pieces);
+                }
+            }
+        }
+    }
     // Size the retained buffer from the actual dictionaries. In particular a long service
     // repeated in every row only needs to be held once while waiting for ClickHouse.
     let mut capacity = rows + varint_len(columns.len()) + varint_len(count);
@@ -193,6 +215,10 @@ pub fn block(columns: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> Result<Vec<u8>, 
             column.dictionary = Some(dictionary);
         }
     }
+    if capacity > limit {
+        return Err(pieces);
+    }
+    drop(pieces);
     let order = sort_order(columns, &kinds, &parsed, count);
     let mut out = Vec::with_capacity(capacity);
     leb128(&mut out, kinds.len() as u64);
@@ -444,6 +470,10 @@ fn low_cardinality(out: &mut Vec<u8>, order: &[u32], column: &Column) {
 mod tests {
     use super::*;
 
+    fn block(columns: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> Result<Vec<u8>, Vec<Vec<u8>>> {
+        bounded_block(columns, pieces, usize::MAX)
+    }
+
     const COLUMNS: [(&str, &str); 5] = [
         ("ServiceName", "LowCardinality(String)"),
         ("EncodingId", "UInt64"),
@@ -507,6 +537,24 @@ mod tests {
         }
         assert_eq!(at, block.len(), "nothing after the last column");
         out
+    }
+
+    #[test]
+    fn oversized_or_ambiguous_blocks_return_the_original_rows() {
+        assert!(block(&COLUMNS, vec![vec![]]).is_err());
+        let mut rows = Vec::new();
+        row(&mut rows, "", 1, 0, "");
+        let size = block(&COLUMNS, vec![rows.clone()]).unwrap().len();
+        assert!(bounded_block(&COLUMNS, vec![rows.clone()], size).is_ok());
+        assert_eq!(
+            bounded_block(&COLUMNS, vec![rows.clone()], size - 1),
+            Err(vec![rows.clone()])
+        );
+        rows.splice(..1, [0x80; 9].into_iter().chain([2]));
+        assert_eq!(block(&COLUMNS, vec![rows.clone()]), Err(vec![rows]));
+        let mut future = Vec::new();
+        row(&mut future, "", 1, 4_294_967_300_000_000_000, "");
+        assert_eq!(block(&COLUMNS, vec![future.clone()]), Err(vec![future]));
     }
 
     #[test]

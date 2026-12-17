@@ -26,7 +26,7 @@
 //!   records. One copy inserts any missing rows while the others wait.
 //!   Its original byte reservation covers the entire recovery, including retries.
 //! - Only a batch whose events fit one insert is combined; a larger one keeps its per-batch
-//!   inserts, every time, since the choice depends on the batch alone.
+//!   inserts and participates in the same seed and position checks.
 //! - A combined insert is retried with the same body, so ClickHouse drops a retry it already
 //!   stored by the body's hash. ClickHouse 26.6 can answer such a dropped retry with
 //!   `Invalid partition key size: 0` (`LOGICAL_ERROR`, code 49) instead of success, every time it
@@ -147,8 +147,13 @@ impl Recovery {
             seen.order.remove(&(at, self.seed));
         }
         let now = Instant::now();
-        let at = if inserted { now } else { prior.unwrap_or(now) };
-        seen.remember(self.seed, State::Stored(at, self.signature));
+        if let Some(at) = if inserted { Some(now) } else { prior } {
+            seen.remember(self.seed, State::Stored(at, self.signature));
+        } else {
+            // An overflow lookup found old data. A read is not a fresh insert:
+            // leave it uncached rather than displacing a newer stored seed.
+            seen.states.remove(&self.seed);
+        }
         if let Some(claim) = self.claim.take() {
             let _ = claim.send(Some(self.signature));
         }
@@ -217,6 +222,7 @@ struct Seen {
     /// If the recent query filled its limit, check uncached seeds until
     /// even the newest omitted row is outside the retention interval.
     overflow: Option<Instant>,
+    rebuilding: bool,
 }
 
 impl Seen {
@@ -227,6 +233,7 @@ impl Seen {
             retain,
             keep,
             overflow: None,
+            rebuilding: false,
         }
     }
 
@@ -237,6 +244,9 @@ impl Seen {
         self.forget_before(at);
         self.states.insert(seed, state);
         self.order.insert((at, seed));
+        if self.order.len() >= self.keep {
+            self.rebuilding = false;
+        }
     }
 
     /// Forget the seeds remembered longer than `retain` ago, except the newest `keep` and one
@@ -298,7 +308,9 @@ impl Combiner {
                 match seen.states.get(&seed) {
                     Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
                     Some(State::Writing(receiver)) => receiver.clone(),
-                    None if seen.overflow.is_none_or(|until| now >= until) => {
+                    None if !seen.rebuilding
+                        && seen.overflow.is_none_or(|until| now >= until) =>
+                    {
                         let (claim, receiver) = watch::channel(None);
                         seen.states.insert(seed, State::Writing(receiver.clone()));
                         let job = Job {
@@ -347,23 +359,27 @@ impl Combiner {
         clickhouse: &ClickHouse,
         seed: [u8; 16],
     ) -> Result<HashSet<u16>, String> {
-        let sql = format!(
-            "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') FORMAT TSV",
-            database = clickhouse.database(),
-            table = typed::EVENTS,
-            seed = hex::encode(seed),
-        );
-        clickhouse
-            .select(&sql)
-            .await?
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(|line| {
-                line.parse()
-                    .map_err(|_| format!("stored positions: not a position: {line}"))
-            })
-            .collect()
+        positions_for(clickhouse, seed).await
     }
+}
+
+async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSet<u16>, String> {
+    let sql = format!(
+        "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') FORMAT TSV",
+        database = clickhouse.database(),
+        table = typed::EVENTS,
+        seed = hex::encode(seed),
+    );
+    clickhouse
+        .select(&sql)
+        .await?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.parse()
+                .map_err(|_| format!("stored positions: not a position: {line}"))
+        })
+        .collect()
 }
 
 async fn serve(
@@ -405,19 +421,54 @@ async fn serve(
                 _ => break,
             }
         }
-        let native = combine.native && bytes <= combine.max_bytes;
+        // Never wait while holding input permits. Under pressure, send each
+        // batch from its own allocation instead of copying into a second body.
+        let scratch = if group.len() > 1 {
+            let Some(room) = clickhouse.try_reserve(bytes) else {
+                for job in group {
+                    let single = assemble(&clickhouse, None, vec![job]).await;
+                    tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
+                }
+                continue;
+            };
+            Some(room)
+        } else {
+            None
+        };
+        let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
         let group = assemble(&clickhouse, native, group).await;
+        drop(scratch);
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
+}
+
+/// Reuse the original allocation for one batch. The encoder drained the header,
+/// so restoring it fits without expanding the allocation. A joined body needs a
+/// separate reservation until the inputs are gone.
+fn row_binary(jobs: &mut [Job]) -> Vec<u8> {
+    if let [job] = jobs {
+        let mut body = std::mem::take(&mut job.rows.rows);
+        let header = &job.rows.header;
+        debug_assert!(body.capacity() >= header.len() + body.len());
+        body.splice(0..0, header.iter().copied());
+        return body;
+    }
+    let total =
+        jobs[0].rows.header.len() + jobs.iter().map(|job| job.rows.rows.len()).sum::<usize>();
+    let mut body = Vec::with_capacity(total);
+    body.extend_from_slice(&jobs[0].rows.header);
+    for job in jobs {
+        body.extend_from_slice(&std::mem::take(&mut job.rows.rows));
+    }
+    body
 }
 
 /// The group's body, built here, one group at a time, and their held bytes become the body's.
 /// With `native`, a sorted `Native` block when the room to build it is free in the writer's
 /// bound. Keep the output charged through retries. Fall back to RowBinary without waiting.
 /// Either way the body is within the bound its rows were.
-async fn assemble(clickhouse: &ClickHouse, native: bool, mut jobs: Vec<Job>) -> Group {
+async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<Job>) -> Group {
     let rows: usize = jobs.iter().map(|job| job.rows.rows.len()).sum();
-    let total = jobs[0].rows.header.len() + rows;
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     for job in &mut jobs {
         if let Some(permit) = job.rows.held.take() {
@@ -430,21 +481,25 @@ async fn assemble(clickhouse: &ClickHouse, native: bool, mut jobs: Vec<Job>) -> 
     // The input permits will cover the column data once the input is freed. Never wait for
     // workspace here: other batches in the queue can already own all remaining permits.
     let covered = held.as_ref().map_or(0, |p| p.num_permits()) >= rows.div_ceil(1024);
-    let room = if native && covered {
+    let room = if native.is_some() && covered {
         crate::native::reservation(&jobs[0].columns, rows, jobs.len())
             .and_then(|bytes| clickhouse.try_reserve(bytes))
     } else {
         None
     };
-    if let Some(room) = room {
+    if let (Some(room), Some(limit)) = (room, native) {
         let columns = jobs[0].columns.clone();
+        for job in jobs.iter_mut().skip(1) {
+            job.rows.header = Vec::new();
+            job.columns = Vec::new();
+        }
         let pieces: Vec<Vec<u8>> = jobs
             .iter_mut()
             .map(|job| std::mem::take(&mut job.rows.rows))
             .collect();
         // A blocking task can outlive its caller. Keep both reservations with the allocations.
         let (built, permits) = tokio::task::spawn_blocking(move || {
-            let result = crate::native::block(&columns, pieces);
+            let result = crate::native::bounded_block(&columns, pieces, limit);
             drop(columns);
             match result {
                 Ok(block) => {
@@ -458,6 +513,7 @@ async fn assemble(clickhouse: &ClickHouse, native: bool, mut jobs: Vec<Job>) -> 
         .expect("the Native block builder does not panic");
         match built {
             Ok(block) => {
+                jobs[0].rows.header = Vec::new();
                 return Group {
                     jobs,
                     body: block.into(),
@@ -473,11 +529,7 @@ async fn assemble(clickhouse: &ClickHouse, native: bool, mut jobs: Vec<Job>) -> 
             }
         }
     }
-    let mut body = Vec::with_capacity(total);
-    body.extend_from_slice(&jobs[0].rows.header);
-    for job in &mut jobs {
-        body.extend_from_slice(&std::mem::take(&mut job.rows.rows));
-    }
+    let body = row_binary(&mut jobs);
     Group {
         jobs,
         body: body.into(),
@@ -504,6 +556,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let count: usize = group.iter().map(|job| job.rows.count).sum();
     let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
     let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
+    let jobs = &group;
     crate::run::until_ok_since(
         started,
         "insert into observation_events (combined)",
@@ -514,11 +567,17 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                 .await
             {
                 Err(error) if dropped_as_stored(&error) => {
-                    if stored(clickhouse, seeds, since).await? >= count {
-                        Ok(())
-                    } else {
-                        Err(error)
+                    if stored(clickhouse, seeds, since).await? < count {
+                        // ClickHouse can remember an insert longer than the
+                        // seed cache. Its original rows can predate this retry.
+                        for job in jobs {
+                            let saved = positions_for(clickhouse, job.rows.seed).await?;
+                            if !job.rows.positions.iter().all(|p| saved.contains(p)) {
+                                return Err(error);
+                            }
+                        }
                     }
+                    Ok(())
                 }
                 other => other,
             }
@@ -596,9 +655,19 @@ fn seeds_query(database: &str, back: Option<Duration>, limit: usize) -> String {
     format!(
         "SELECT hex(BatchSeed), count(), toUInt64(greatest(0, dateDiff('millisecond', \
          max(IngestedAt), now64(3)))) FROM `{database}`.`{table}` {filter}\
-         GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed LIMIT {limit} FORMAT TSV",
+         GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed LIMIT {limit} \
+         SETTINGS max_rows_to_group_by = 100000, max_execution_time = 10 FORMAT TSV",
         table = typed::EVENTS,
     )
+}
+
+/// Retry a transient failure once. Repeated aggregation failures switch to
+/// bounded point lookups while the in-memory floor is rebuilt.
+async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, String> {
+    match clickhouse.select(query).await {
+        Ok(rows) => Ok(rows),
+        Err(_) => clickhouse.select(query).await,
+    }
 }
 
 /// The recent window can be sparse. Fetch the newest seeds across the retained
@@ -610,7 +679,7 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
     let recent = seeds_query(&database, Some(combine.retain), limit + 1);
     let floor = seeds_query(&database, None, combine.keep);
     let started = Instant::now();
-    let (mut reloaded, overflow) =
+    let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
             let busy = clickhouse.select(&busy).await?;
             if busy.trim() != "0" {
@@ -619,18 +688,28 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
                     busy.trim()
                 ));
             }
-            let mut rows = parse_seeds(&clickhouse.select(&recent).await?)?;
+            // A dense table may exceed the bounded aggregation. Keep
+            // malformed responses retryable, but fall back to exact lookups
+            // on a failed query instead of blocking all writes at startup.
+            let Ok(recent_rows) = read_seeds(clickhouse, &recent).await else {
+                return Ok((Vec::new(), true, true));
+            };
+            let mut rows = parse_seeds(&recent_rows)?;
             if rows.len() < combine.keep {
-                rows = parse_seeds(&clickhouse.select(&floor).await?)?;
+                let Ok(floor_rows) = read_seeds(clickhouse, &floor).await else {
+                    return Ok((Vec::new(), true, true));
+                };
+                rows = parse_seeds(&floor_rows)?;
             }
             let overflow = rows.len() > limit;
             rows.truncate(limit);
-            Ok((rows, overflow))
+            Ok((rows, overflow, false))
         })
         .await;
     let now = Instant::now();
     reloaded.sort_by_key(|(_, _, age)| std::cmp::Reverse(*age));
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.rebuilding = rebuilding && combine.keep > 0;
     if overflow {
         seen.overflow = Some(now + combine.retain);
     }

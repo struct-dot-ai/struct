@@ -160,6 +160,7 @@ pub struct ClickHouse {
     client: reqwest::Client,
     settings: Settings,
     permits: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
@@ -194,6 +195,7 @@ impl ClickHouse {
             client,
             settings,
             permits: Arc::new(Semaphore::new(permits)),
+            reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
@@ -243,6 +245,8 @@ impl ClickHouse {
     /// query ends (`wait_end_of_query`), so a query that fails late answers with an error status
     /// rather than rows followed by the exception.
     pub async fn select(&self, sql: &str) -> Result<String, String> {
+        // Bound recovery reads independently of inserts, including after a restart.
+        let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))
