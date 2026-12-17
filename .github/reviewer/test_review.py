@@ -111,7 +111,7 @@ class TrialEvents(unittest.TestCase):
                     run, "GitHub", return_value=api
                 ):
                     run.main("collect")
-                packet = json.loads((directory / "packet.json").read_text())
+                packet = transport.read_metadata(directory)
                 self.assertEqual(packet["head_sha"], HEAD)
                 self.assertEqual(packet["trusted"], repo_id == REPO["id"])
                 self.assertEqual((directory / "output").read_text(), "eligible=true\n")
@@ -376,10 +376,10 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, True, False, False],
+            [True, True, True, False],
         )
 
-    def test_author_confirmation_requires_current_role_and_direct_reply(self):
+    def test_author_confirmation_requires_current_identity_and_role_with_any_client(self):
         note = {
             "id": 17,
             "author_association": "MEMBER",
@@ -397,16 +397,21 @@ class Flow(unittest.TestCase):
                 self.api.roles["alex"] = role
                 self.assertEqual(can_confirm(), role in {"maintain", "admin"})
 
-        self.api.roles["alex"] = "maintain"
         note["performed_via_github_app"] = {"id": 4}
+        self.api.roles["alex"] = "write"
         self.assertFalse(can_confirm())
-        del note["performed_via_github_app"]
+        self.api.roles["alex"] = "maintain"
+        self.assertTrue(can_confirm())
+        note["user"] = {**AUTHOR, "type": "Bot"}
+        self.assertFalse(can_confirm())
         note["user"] = {**AUTHOR, "id": 151}
         self.assertFalse(can_confirm())
 
     def test_description_requires_current_maintainer_and_matching_editor(self):
         self.assertFalse(self.collect()[1]["maintainer_description"])
         self.api.roles["alex"] = "maintain"
+        self.assertTrue(self.collect()[1]["maintainer_description"])
+        self.api.pr["performed_via_github_app"] = {"id": 4}
         self.assertTrue(self.collect()[1]["maintainer_description"])
         for editor, expected in ((None, False), (OWNER, False), (AUTHOR, True)):
             meta = dict(body=PR["body"], lastEditedAt="2026-01-01T00:00:00Z",
@@ -454,8 +459,333 @@ class Flow(unittest.TestCase):
 
     def test_partial_files(self):
         self.api.pr["changed_files"] = 2
-        with self.assertRaisesRegex(ValueError, "Incomplete"):
-            self.collect()
+        revision, metadata = self.collect()
+        self.assertTrue(context.delivery_files(self.api, revision, metadata)["summary_only"])
+
+    def test_large_file_list_keeps_feedback_without_approval(self):
+        from test_verdict import finding, sample_result
+
+        self.api.pr["changed_files"] = 3001
+        self.api.rows.pop("pulls/3/files")
+        revision, metadata = self.collect()
+        data = context.delivery_files(self.api, revision, metadata)
+        for issues in ([], [finding("ERROR")]):
+            result = dict(sample_result(), findings=issues)
+            fields, approved, adverse = run.payload(
+                revision, self.api.pr, data, result, "1", policy=self.fail
+            )
+            self.assertFalse(approved or fields["comments"])
+            self.assertEqual(adverse, bool(issues))
+            self.assertIn("complete file list", fields["body"])
+            if issues:
+                self.assertIn("Flush may outlast", fields["body"])
+
+    def large_verification_table(self):
+        from test_verdict import file, sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/files"] = [file()]
+        result = sample_result()
+        row = result["requirements"].pop()
+        for i in range(16):
+            item = dict(copy.deepcopy(row), key=f"check-{i}", title=f"Verify timeout {i}")
+            for field in ("product", "architecture", "code", "tests"):
+                item[field]["detail"] = f"Passed check {i} in {field}. " + "x" * 520
+            result["requirements"].append(item)
+        return result
+
+    def test_large_verification_table_is_delivered_without_approval(self):
+        result = self.large_verification_table()
+        sent = []
+
+        def send(number, fields, *, approve=False):
+            self.assertFalse(approve)
+            sent.append(fields)
+            return dict(id=21, state="COMMENTED", commit_id=HEAD)
+
+        _, packet = self.collect()
+        expected = run.fingerprint(packet, result)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, dict(result=result, fingerprint=expected),
+                            send, approvals=True)
+            self.assertIn("actions/runs/123", sent[0]["body"])
+            self.assertIn("Human review required", sent[0]["body"])
+            self.assertLess(len(sent[0]["body"].encode()), 64000)
+            saved = context.history(sent[0]["body"])["state"]
+            self.assertEqual(len(saved["requirements"]), 16)
+            report = summary.read_text()
+            self.assertGreater(len(report.encode()), 32000)
+            for i in range(16):
+                self.assertIn(f"Passed check {i} in tests.", report)
+
+    def test_decision_history_overflow_preserves_evidence_and_supersedes(self):
+        from test_verdict import sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/reviews"].append(dict(
+            id=1, user=dict(login=BOT, type="Bot"), commit_id=HEAD,
+            state="APPROVED", body="",
+        ))
+        result = sample_result()
+        row = result["requirements"].pop()
+        for i in range(20):
+            result["decisions"].append(dict(
+                key=f"choice-{i}", kind="product",
+                title=f"Choice {i}".ljust(120, "x"),
+                before="a" * 360, after=f"Proposal {i}".ljust(360, "b"),
+                confirmation_comment_id=0, confirmation_quote="",
+            ))
+            result["requirements"].append(dict(
+                row, key=f"rule-{i}", title=f"Rule {i}".ljust(160, "x"),
+                change="changed", decision_key=f"choice-{i}",
+            ))
+        _, metadata = self.collect()
+        bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+        sent = []
+
+        def send(number, fields, *, approve=False, supersede=False):
+            self.assertFalse(approve)
+            self.assertTrue(supersede)
+            sent.append(fields)
+            return dict(id=22, state="CHANGES_REQUESTED", commit_id=HEAD)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, bundle, send, approvals=True)
+            report = summary.read_text()
+            for token in ("Choice 19", "Proposal 19", "Rule 19", "4.99 seconds"):
+                self.assertIn(token, report)
+
+        body = sent[0]["body"]
+        self.assertLess(len(body.encode()), 64000)
+        self.assertIn("actions/runs/123", body)
+        self.assertIn("review-overflow-", body)
+        state = context.history(body)["state"]
+        self.assertLessEqual(len(json.dumps(state)), 21500)
+        hold, = state["findings"]
+        self.assertEqual(hold["severity"], "ERROR")
+        self.assertIn("run 123", hold["body"])
+
+        prior = snapshot(number=3, previous=state)
+        again = run.evaluate(sample_result(), prior)
+        self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(again["state"]["findings"], [hold])
+        resolved = dict(sample_result(), resolved=[dict(
+            key=hold["key"], evidence="All proposed changes were withdrawn and verified.",
+        )])
+        self.assertEqual(run.evaluate(resolved, prior)["verdict"], "APPROVE")
+
+    def test_inline_limit_preserves_large_report_and_supersedes_approval(self):
+        from test_verdict import PATH, file, finding
+
+        self.api.rows["pulls/3/reviews"].append(dict(
+            id=1, user=dict(login=BOT, type="Bot"), commit_id=HEAD, state="APPROVED", body="",
+        ))
+        for count in (41, 40):
+            with self.subTest(blockers=count), tempfile.TemporaryDirectory() as tmp:
+                result = self.large_verification_table()
+                self.api.rows["pulls/3/files"] = [file(lines=42)]
+                result["findings"] = [
+                    dict(finding("ERROR"), key=f"defect-{i}", body=f"Fix defect {i}.",
+                         start_line=i if i <= 40 else 40, line=i)
+                    for i in range(1, count + 1)
+                ]
+                if count == 40:
+                    result["requirements"][0].update(change="changed", decision_key="timeout")
+                    result["decisions"] = [dict(
+                        key="timeout", kind="product", title="Timeout", before="Fixed deadline",
+                        after="Configurable deadline", confirmation_comment_id=0,
+                        confirmation_quote="", path=PATH, line=42,
+                    )]
+                _, metadata = self.collect()
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                sent, receipts = [], []
+
+                def send(number, fields, *, approve=False, supersede=False):
+                    self.assertFalse(approve)
+                    self.assertTrue(supersede)
+                    sent.append(fields)
+                    return dict(id=22, state="CHANGES_REQUESTED", commit_id=HEAD)
+
+                summary = Path(tmp) / "summary"
+                with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                    run.deliver(self.api, self.event, BOT, bundle, send,
+                                approvals=True, receipt=receipts.append)
+                self.assertEqual(receipts, ["CHANGES_REQUESTED"])
+                fields, = sent
+                body = fields["body"]
+                self.assertLess(len(body.encode()), 64_000)
+                self.assertIn("actions/runs/123", body)
+                saved = context.history(body)["state"]
+                self.assertEqual(saved["findings"], result["findings"])
+                self.assertEqual(len(saved["requirements"]), 16)
+                self.assertEqual(len(fields["comments"]), 40)
+                for i, comment in enumerate(fields["comments"], 1):
+                    self.assertEqual((comment["path"], comment["line"]), (PATH, i))
+                    self.assertIn(f"Fix defect {i}.", comment["body"])
+                report = summary.read_text()
+                self.assertIn("Passed check 15 in tests.", report)
+                if count == 41:
+                    self.assertIn(f"{PATH} L40–41 — ❌ **ERROR** Fix defect 41.", report)
+                else:
+                    decision, = saved["decisions"]
+                    self.assertEqual(decision["key"], "timeout")
+                    self.assertFalse(decision["reply_hash"])
+                    self.assertIn("**P1** · Should Timeout", body)
+                    self.assertIn(f"” · {PATH} L42", report)
+                    self.assertIn("Configurable deadline", report)
+
+    def test_inline_overflow_before_and_after_summary_limit(self):
+        from test_approval import RULES
+        from test_verdict import PATH, file, finding, sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/files"] = [file(lines=50)]
+        rev, metadata = self.collect()
+        packet = context.delivery_files(self.api, rev, metadata)
+        for count in (40, 41, 50):
+            with self.subTest(count=count), patch.dict(os.environ, GITHUB_RUN_ID="123"):
+                result = sample_result()
+                result["requirements"][0]["tests"]["detail"] += " Passed locally."
+                result["findings"] = [
+                    dict(finding("INFO"), key=f"note-{i}", start_line=i, line=i,
+                         body=f"Note {i}. " + ("@" * 800 if i > 40 and count == 50 else ""))
+                    for i in range(1, count + 1)
+                ]
+                appendix = []
+                fields, approved, adverse = run.payload(
+                    rev, PR, packet, result, "1", policy=lambda: RULES, appendix=appendix,
+                )
+                self.assertEqual(approved, count == 40)
+                self.assertFalse(adverse)
+                self.assertEqual(len(fields["comments"]), 40)
+                self.assertLess(len(fields["body"].encode()), 64_000)
+                self.assertEqual(context.history(fields["body"])["state"]["findings"],
+                                 result["findings"])
+                self.assertEqual(bool(appendix), count == 50)
+                report = appendix[0] if appendix else fields["body"]
+                for i in range(41, count + 1):
+                    self.assertIn(f"{PATH} L{i} — ℹ️ **INFO** Note {i}.", report)
+
+    def test_partial_info_overflow_preserves_feedback_without_blockers(self):
+        self.check_info_overflow(complete=False)
+
+    def test_complete_info_overflow_keeps_feedback_and_requirements(self):
+        self.check_info_overflow(complete=True)
+
+    def check_info_overflow(self, *, complete):
+        from test_verdict import finding, sample_result
+
+        records = [dict(finding("INFO", FILE["filename"]), key=f"note-{i}",
+                        body=f"Observation {i} @someone <img> " + "x" * 1200 + f" end {i}.")
+                   for i in range(50)]
+        result = dict(sample_result(), complete=complete, findings=records)
+        _, metadata = self.collect()
+        bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+        sent = []
+
+        def send(number, fields):
+            sent.append(fields)
+            return dict(id=23, state="COMMENTED", commit_id=HEAD)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, bundle, send, approvals=True)
+            fields, = sent
+            self.assertFalse(fields["comments"])
+            self.assertLess(len(fields["body"].encode()), 64_000)
+            self.assertIn("actions/runs/123", fields["body"])
+            self.assertNotIn("Open blockers:", fields["body"])
+            saved = context.history(fields["body"])["state"]
+            if complete:
+                self.assertEqual(saved["findings"], [])
+                self.assertEqual(saved["requirements"][0]["key"], "default-timeout")
+            else:
+                self.assertEqual(saved, {})
+            report = summary.read_text()
+            self.assertNotIn("@someone", report)
+            self.assertNotIn("<img>", report)
+            for i in range(50):
+                self.assertIn(f"**INFO** note-{i} · src/task.py L1–1 · Observation {i} ", report)
+                self.assertIn(f" end {i}.", report)
+
+    def test_overflow_publishes_recoverable_details_and_keeps_hold(self):
+        from test_verdict import finding, sample_result
+
+        reviews = self.api.rows["pulls/3/reviews"]
+        records = [dict(finding("ERROR", FILE["filename"]), key=f"defect-{i}",
+                        body=f"Trigger {i} @someone <img> " + "x" * 1200 + f" use correction {i}.")
+                   for i in range(51)]
+
+        def send(number, fields):
+            self.assertLess(len(fields["body"].encode()), 64000)
+            self.assertFalse(fields["comments"])
+            review = dict(id=800 + len(reviews), body=fields["body"], commit_id=HEAD,
+                          user=dict(login=BOT, type="Bot"), state="COMMENTED")
+            reviews.append(review)
+            return review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, batch in enumerate((records[:50], records[50:]), 1):
+                summary = Path(tmp) / str(i)
+                self.event["comment"]["id"] += 1
+                _, metadata = self.collect()
+                result = dict(sample_result(), complete=False, findings=batch)
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GITHUB_RUN_ID=str(i)):
+                    run.deliver(self.api, self.event, BOT, bundle, send)
+                body = reviews[-1]["body"]
+                self.assertIn(f"https://github.com/{context.REPOSITORY}/actions/runs/{i}", body)
+                details = summary.read_text()
+                self.assertNotIn("@someone", details)
+                self.assertNotIn("<img>", details)
+                self.assertIn("src/task.py L1–1", details)
+                for item in batch:
+                    self.assertIn(item["key"] + " ·", details)
+                    self.assertIn(item["body"].split(" @")[0] + " &#64;", details)
+                    self.assertIn(item["body"][-20:], details)
+                state = context.history(body)["state"]
+                self.assertEqual(len(state["findings"]), 49 + i)
+                self.assertIn(f"run {i}", state["findings"][-1]["body"])
+            self.assertIn("review-overflow", body)
+            self.assertIn("run 1", state["findings"][0]["body"])
+            self.event["comment"]["id"] += 1
+            rev, metadata = self.collect()
+            packet = context.delivery_files(self.api, rev, metadata)
+            appendix = []
+            with patch.dict(os.environ, GITHUB_RUN_ID="3"):
+                fields, approved, adverse = run.payload(
+                    rev, PR, packet, sample_result(), "4", policy=self.fail, appendix=appendix,
+                )
+            self.assertFalse(appendix)
+            self.assertEqual(context.history(fields["body"])["state"]["findings"], state["findings"])
+            self.assertFalse(approved)
+            self.assertTrue(adverse)
+
+    def test_withdrawal_during_file_download_blocks_delivery(self):
+        from test_verdict import sample_result
+
+        _, metadata = self.collect()
+        result = sample_result()
+        bundle = {"fingerprint": run.fingerprint(metadata, result), "result": result}
+        pages = self.api.pages
+
+        def change(path):
+            if path == "pulls/3/files":
+                self.api.rows["issues/3/comments"].append(dict(
+                    id=210, user=OWNER, body="I withdraw my confirmation.",
+                    author_association="MEMBER",
+                    html_url=f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-210",
+                ))
+            return pages(path)
+
+        self.api.pages = change
+        with self.assertRaisesRegex(context.Skip, "changed before submission"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail)
 
     def test_outage_and_write_scope(self):
         with (
@@ -482,28 +812,20 @@ class Flow(unittest.TestCase):
                     },
                 )
 
-    def test_base_mapping_overrides_proposed_removal(self):
-        with tempfile.TemporaryDirectory() as base:
-            root = Path(base)
-            page = root / "engineering/product/task.md"
-            page.parent.mkdir(parents=True)
-            page.write_text(
-                "---\ncovers:\n  - src/task.py\n---\n# Task\nA prior guarantee."
-            )
-            data = context.references(
-                root,
-                [
-                    FILE,
-                    {"filename": "engineering/product/task.md", "status": "removed"},
-                ],
-            )
-            self.assertEqual(
-                data["mapped_pages"]["src/task.py"], ["engineering/product/task.md"]
-            )
-            self.assertIn(
-                "A prior guarantee.",
-                data["base_content"]["engineering/product/task.md"],
-            )
+    def test_large_changes_need_no_patch_download_before_analysis(self):
+        self.api.rows.pop("pulls/3/files")
+        self.api.pr["body"] = "x" * 60_000
+        self.api.rows["issues/3/comments"] = [
+            dict(id=i, body="y" * 60_000, html_url=f"https://example.org/{i}", user=AUTHOR)
+            for i in range(1, 8)
+        ]
+        revision, metadata = self.collect()
+        self.assertNotIn("files", metadata)
+        self.assertGreater(len(json.dumps(metadata)), 320_000)
+        self.api.rows["pulls/3/files"] = [dict(FILE, patch="@@ -1 +1 @@\n-old\n+" + "z" * 400_000)]
+        ready = context.delivery_files(self.api, revision, metadata)
+        self.assertGreater(len(ready["files"][0]["patch"]), 400_000)
+        self.assertNotIn("files", metadata)
 
     def test_diff_hunks(self):
         data = "@@ -1,2 +1,2 @@\n---literal\n+++literal\n ok\n@@ -10 +10 @@\n-old\n+new\n\\ No newline at end of file"
@@ -539,6 +861,7 @@ class Flow(unittest.TestCase):
             inline, deferred, dict(finding("INFO", ""), key="overall", body="Check the related guide."),
         ]
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         fields, approved, adverse = run.payload(revision, PR, packet, result, "1", policy=self.fail)
         self.assertTrue(adverse)
         self.assertFalse(approved)
@@ -559,6 +882,7 @@ class Flow(unittest.TestCase):
         self.api.rows["pulls/3/files"] = [dict(FILE, filename=path) for path in paths]
         self.api.pr["changed_files"] = len(paths)
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         result = sample_result()
         result["summary"] = "Checked routing assertions and installed command coverage."
         row = result["requirements"][0]
@@ -608,6 +932,7 @@ class Flow(unittest.TestCase):
         }
         result["decisions"] = [choice]
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         first = run.payload(revision, PR, packet, result, "1")
         self.assertEqual(len(first["comments"]), 1, first["body"][:260])
         self.assertIn("I confirm P1.", first["comments"][0]["body"])
@@ -615,15 +940,17 @@ class Flow(unittest.TestCase):
         packet["previous"] = context.history(first["body"])["state"]
         again = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
-        packet["comments"] = [
-            {
-                "author": "owner",
-                "maintainer": True,
-                "id": 124,
-                "body": "I confirm P1.",
-                "url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-124",
-            }
+        self.api.rows["pulls/3/comments"] = [
+            dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
+            dict(
+                id=124, user=OWNER, author_association="MEMBER", in_reply_to_id=123,
+                performed_via_github_app={"id": 4}, body="I confirm P1.",
+                html_url=f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r124",
+            ),
         ]
+        revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
+        packet["previous"] = context.history(first["body"])["state"]
         choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
         done = run.payload(revision, PR, packet, result, "3")
         self.assertIn("Confirmed by owner", done["body"])
@@ -637,6 +964,7 @@ class Flow(unittest.TestCase):
     def test_manual_comment_replay_and_distinct_request(self):
         event = command()
         rev, data = self.collect(event)
+        data = context.delivery_files(self.api, rev, data)
         fields = run.payload(rev, PR, data, {}, context.trigger_id(event))
         self.api.rows["pulls/3/reviews"].append(
             {
@@ -706,39 +1034,3 @@ class Flow(unittest.TestCase):
         self.assertEqual(
             [n["decision_hash"] for n in replies], ["1" * 64, "2" * 64, ""]
         )
-
-    def test_base_excerpts_retain_change_and_test_context(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            page = root / "engineering/product/task.md"
-            page.parent.mkdir(parents=True)
-            page.write_text(
-                "---\ncovers:\n  - src/task.py\n---\n# Task\n\nSee the test `test_delay`.\n\nVerified by: [test.py](../../test.py)"
-            )
-            (root / "src").mkdir()
-            (root / "src/task.py").write_text(
-                "\n" * 4 + "timeout = 5\n" + "# padding\n" * 8000
-            )
-            (root / "test.py").write_text(
-                "# padding\n" * 8000 + "def test_delay():\n    assert timeout == 5\n"
-            )
-            result = context.references(root, [FILE])
-            self.assertIn("timeout = 5", result["base_excerpts"]["src/task.py"])
-            self.assertIn("assert timeout == 5", result["base_excerpts"]["test.py"])
-            self.assertEqual(set(result["omitted_files"]), {"src/task.py", "test.py"})
-
-    def test_server_evidence_from_multiline_citation(self):
-        packet = context.references(
-            context.ROOT,
-            [
-                {
-                    "filename": "crates/struct-server/src/main.rs",
-                    "patch": "@@ -30 +30 @@",
-                }
-            ],
-        )
-        path = "crates/struct-server/tests/server.rs"
-        selected = packet["base_content"].get(path) or packet["base_excerpts"].get(
-            path, ""
-        )
-        self.assertIn("each_role_runs_only_its_own_part", selected)

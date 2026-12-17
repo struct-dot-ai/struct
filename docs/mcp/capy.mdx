@@ -12,7 +12,7 @@ Open or create a Capy project connected to your service's repository. Have the i
 
 <SetupPrompt
   prompt={
-    'Set up this Capy project to work with Struct using https://docs.struct.ai/mcp/capy.md. Confirm our repository, Struct workspace, and environment. Reuse an existing Struct MCP connection or propose a project-scoped OAuth connection for me to review. Save the Struct observability skill in the project and help me connect the Capy Slack app to the channels I choose. Give me a read-only monitor check to paste into a fresh Slack thread. Help me verify the workspace, monitor, and Capy app byline. Keep credentials out of chat.'
+    'Set up this Capy project to work with Struct using https://docs.struct.ai/mcp/capy.md. Confirm our repository, Struct workspace, and environment. Reuse an existing Struct MCP connection or propose a project-scoped OAuth connection for me to review. Save the Struct skill in the project and help me connect the Capy Slack app to the channels I choose. Give me a read-only monitor check to paste into a fresh Slack thread. Help me verify the workspace, monitor, and Capy app byline. Keep credentials out of chat.'
   }
 />
 
@@ -35,7 +35,7 @@ If the selected Struct server supports [workspace automation keys](/mcp/authenti
 
 ## Install the observability skill
 
-Download the skill ZIP from the [Struct skill releases](https://github.com/struct-dot-ai/agent-skills/releases). Extract `skills/struct-observability/SKILL.md` and keep its YAML frontmatter. Keep the license supplied with the release. For versions 0.3.0 through 0.3.2, download the [MIT license](/downloads/struct-observability-LICENSE.txt) separately. For a single-file installation, append the notice to the end of the skill. Save it at that path in the Capy **Project** Drive. You can use **New skill** in Drive or ask Capy to save the file. If the repository already carries the skill in `.agents/skills/struct-observability/`, reuse that copy. Check that `$struct-observability` resolves in a fresh project thread. [Capy skill sources](https://docs.capy.ai/skills#skill-sources)
+Use the [Struct skill](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/178e64111791effea5e9b7321db8faaca9b4ee94/plugins/struct/skills/struct-observability/SKILL.md) and its [MIT license](https://raw.githubusercontent.com/struct-dot-ai/agent-skills/178e64111791effea5e9b7321db8faaca9b4ee94/plugins/struct/LICENSE) from the same revision. If you already have a ZIP from versions 0.3.0 through 0.3.2, extract `skills/struct-observability/SKILL.md` and download the [separate notice](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt). Append the notice to the end of the skill and keep its YAML frontmatter at the top. Save it as `skills/struct-observability/SKILL.md` in the Capy **Project** Drive. You can use **New skill** in Drive or ask Capy to save the file. If the repository already carries the skill in `.agents/skills/struct-observability/`, reuse that copy. Check that `$struct-observability` resolves in a fresh project thread. [Capy skill sources](https://docs.capy.ai/skills#skill-sources)
 
 </div>
 

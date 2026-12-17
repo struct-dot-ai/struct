@@ -8,8 +8,6 @@ Shutdown now accepts a timeout override.
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
 
-**Human review required** · non-routine change.
-
 | Decision | Before | After | Confirmation |
 | --- | --- | --- | --- |
 | P1 · Timeout | Fixed at five seconds | Configurable timeout, default 5 seconds | Pending |
@@ -32,8 +30,6 @@ Shutdown now accepts a timeout override.
 <details><summary>Verification</summary>
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
-
-**Human review required** · non-routine change.
 
 | Decision | Before | After | Confirmation |
 | --- | --- | --- | --- |

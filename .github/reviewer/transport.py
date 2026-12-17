@@ -143,7 +143,19 @@ def provider_schema(schema):
     return schema
 
 
-def write_inputs(packet, directory):
+# Keep GitHub conversation and status data separate from source. The reviewer
+# reads Git directly and can inspect these records independently.
+RECORDS = ("comments", "threads", "previous", "checks")
+
+
+def read_metadata(directory):
+    metadata = json.loads((directory / "pr.json").read_text())
+    for name in RECORDS:
+        metadata[name] = json.loads((directory / f"{name}.json").read_text())
+    return metadata
+
+
+def write_inputs(metadata, directory):
     """Give the read-only reviewer the verified revision and its evidence."""
     root = Path(__file__).parent
     schema = json.loads((root / "schema.json").read_text())
@@ -152,7 +164,10 @@ def write_inputs(packet, directory):
     decision["required"].extend(["path", "line"])
     (directory / "review-schema.json").write_text(json.dumps(provider_schema(schema)))
     (directory / "review-prompt.md").write_text((root / "prompt.md").read_text())
-    (directory / "packet.json").write_text(json.dumps(packet))
+    header = metadata.copy()
+    for name in RECORDS:
+        (directory / f"{name}.json").write_text(json.dumps(header.pop(name), indent=2))
+    (directory / "pr.json").write_text(json.dumps(header, indent=2))
 
 
 def read_result(path, packet):
