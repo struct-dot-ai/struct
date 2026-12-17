@@ -1028,6 +1028,147 @@ const TRACE_BYTES: usize = 25;
 /// The enclosing span's ID, after the trace context.
 const ENCLOSING_BYTES: usize = 8;
 
+impl Field {
+    fn borrowed(&self) -> FieldRef<'_> {
+        match self {
+            Field::Int(v) => FieldRef::Int(*v),
+            Field::Float(v) => FieldRef::Float(*v),
+            Field::Bool(v) => FieldRef::Bool(*v),
+            Field::Str(text) => FieldRef::Str(text),
+            Field::Absent(state) => FieldRef::Absent(*state),
+            Field::Truncated(text) => FieldRef::Truncated(text),
+        }
+    }
+}
+
+/// One field's value as a record writes it, borrowed: from an owned [`CompactRecord`], or from
+/// the caller of [`CompactPlan::single`], whose capture writes straight into the ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FieldRef<'a> {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(&'a str),
+    Absent(FieldState),
+    /// A string's kept start, sent with the `truncated` state.
+    Truncated(&'a str),
+}
+
+/// What a capture offers the ring: its exact size, and its bytes naming its plan by slot.
+pub trait RingRecord {
+    /// The bytes [`RingRecord::write`] fills.
+    fn encoded_len(&self) -> usize;
+    /// Writes the record into `out`, exactly [`RingRecord::encoded_len`] bytes, naming its
+    /// plan by `slot`. False if `out` is the wrong size or a length doesn't fit its field.
+    fn write(&self, slot: u32, out: &mut [u8]) -> bool;
+}
+
+/// The bytes of a record with these parts: one layout for every kind of record.
+fn record_len<'a>(
+    trace: bool,
+    enclosing: bool,
+    overlay: Option<&str>,
+    fields: impl Iterator<Item = FieldRef<'a>>,
+) -> usize {
+    let trace = if trace { TRACE_BYTES } else { 0 };
+    let enclosing = if enclosing { ENCLOSING_BYTES } else { 0 };
+    let overlay = overlay.map_or(0, |id| id.len().saturating_add(2));
+    fields.fold(
+        RECORD_HEAD
+            .saturating_add(trace)
+            .saturating_add(enclosing)
+            .saturating_add(overlay),
+        |total, field| {
+            total.saturating_add(match field {
+                FieldRef::Int(_) | FieldRef::Float(_) => 9,
+                FieldRef::Bool(_) | FieldRef::Absent(_) => 2,
+                FieldRef::Str(text) | FieldRef::Truncated(text) => text.len().saturating_add(5),
+            })
+        },
+    )
+}
+
+/// What every record writes before its fields.
+struct RecordHead<'a> {
+    revision: u64,
+    time_ns: u64,
+    trace: Option<&'a TraceContext>,
+    enclosing: Option<&'a [u8; 8]>,
+    overlay: Option<&'a str>,
+}
+
+fn write_record<'a>(
+    head: &RecordHead<'_>,
+    count: usize,
+    fields: impl Iterator<Item = FieldRef<'a>>,
+    slot: u32,
+    out: &mut [u8],
+) -> bool {
+    let mut writer = Writer { out, at: 0 };
+    let flags = if head.trace.is_some() { HAS_TRACE } else { 0 }
+        | if head.overlay.is_some() {
+            HAS_OVERLAY
+        } else {
+            0
+        }
+        | if head.enclosing.is_some() {
+            HAS_ENCLOSING
+        } else {
+            0
+        };
+    let Ok(count) = u16::try_from(count) else {
+        return false;
+    };
+    let mut ok = writer.put(&slot.to_le_bytes())
+        && writer.put(&head.revision.to_le_bytes())
+        && writer.put(&head.time_ns.to_le_bytes())
+        && writer.put(&[flags])
+        && writer.put(&count.to_le_bytes());
+    if let Some(trace) = head.trace {
+        ok = ok
+            && writer.put(&trace.trace_id)
+            && writer.put(&trace.span_id)
+            && writer.put(&[trace.flags]);
+    }
+    if let Some(enclosing) = head.enclosing {
+        ok = ok && writer.put(enclosing);
+    }
+    if let Some(overlay) = head.overlay {
+        let Ok(len) = u16::try_from(overlay.len()) else {
+            return false;
+        };
+        ok = ok && writer.put(&len.to_le_bytes()) && writer.put(overlay.as_bytes());
+    }
+    for field in fields {
+        ok = ok
+            && match field {
+                FieldRef::Int(v) => writer.put(&[TAG_INT]) && writer.put(&v.to_le_bytes()),
+                FieldRef::Float(v) => {
+                    writer.put(&[TAG_FLOAT]) && writer.put(&v.to_bits().to_le_bytes())
+                }
+                FieldRef::Bool(v) => writer.put(&[TAG_BOOL, u8::from(v)]),
+                FieldRef::Str(text) => match u32::try_from(text.len()) {
+                    Ok(len) => {
+                        writer.put(&[TAG_STR])
+                            && writer.put(&len.to_le_bytes())
+                            && writer.put(text.as_bytes())
+                    }
+                    Err(_) => false,
+                },
+                FieldRef::Absent(state) => writer.put(&[TAG_ABSENT, state as u8]),
+                FieldRef::Truncated(text) => match u32::try_from(text.len()) {
+                    Ok(len) => {
+                        writer.put(&[TAG_TRUNCATED])
+                            && writer.put(&len.to_le_bytes())
+                            && writer.put(text.as_bytes())
+                    }
+                    Err(_) => false,
+                },
+            };
+    }
+    ok && writer.at == writer.out.len()
+}
+
 impl CompactRecord {
     /// Preserve the original wall-clock time when the host captured values before draining them.
     pub fn with_capture_time(mut self, time_unix_nano: u64) -> Self {
@@ -1037,28 +1178,11 @@ impl CompactRecord {
 
     /// The bytes [`CompactRecord::write`] fills.
     pub fn encoded_len(&self) -> usize {
-        let trace = if self.trace.is_some() { TRACE_BYTES } else { 0 };
-        let enclosing = if self.enclosing.is_some() {
-            ENCLOSING_BYTES
-        } else {
-            0
-        };
-        let overlay = self
-            .overlay
-            .as_deref()
-            .map_or(0, |id| id.len().saturating_add(2));
-        self.fields.iter().fold(
-            RECORD_HEAD
-                .saturating_add(trace)
-                .saturating_add(enclosing)
-                .saturating_add(overlay),
-            |total, field| {
-                total.saturating_add(match field {
-                    Field::Int(_) | Field::Float(_) => 9,
-                    Field::Bool(_) | Field::Absent(_) => 2,
-                    Field::Str(text) | Field::Truncated(text) => text.len().saturating_add(5),
-                })
-            },
+        record_len(
+            self.trace.is_some(),
+            self.enclosing.is_some(),
+            self.overlay.as_deref(),
+            self.fields.iter().map(Field::borrowed),
         )
     }
 
@@ -1072,69 +1196,124 @@ impl CompactRecord {
     /// Writes the record into `out`, exactly [`CompactRecord::encoded_len`] bytes, naming its
     /// plan by `slot`. False if `out` is the wrong size or a length doesn't fit its field.
     pub fn write(&self, slot: u32, out: &mut [u8]) -> bool {
-        let mut writer = Writer { out, at: 0 };
-        let flags = if self.trace.is_some() { HAS_TRACE } else { 0 }
-            | if self.overlay.is_some() {
-                HAS_OVERLAY
-            } else {
-                0
-            }
-            | if self.enclosing.is_some() {
-                HAS_ENCLOSING
-            } else {
-                0
-            };
-        let Ok(count) = u16::try_from(self.fields.len()) else {
-            return false;
+        let head = RecordHead {
+            revision: self.revision,
+            time_ns: self.time_ns,
+            trace: self.trace.as_ref(),
+            enclosing: self.enclosing.as_ref(),
+            overlay: self.overlay.as_deref(),
         };
-        let mut ok = writer.put(&slot.to_le_bytes())
-            && writer.put(&self.revision.to_le_bytes())
-            && writer.put(&self.time_ns.to_le_bytes())
-            && writer.put(&[flags])
-            && writer.put(&count.to_le_bytes());
-        if let Some(trace) = &self.trace {
-            ok = ok
-                && writer.put(&trace.trace_id)
-                && writer.put(&trace.span_id)
-                && writer.put(&[trace.flags]);
+        write_record(
+            &head,
+            self.fields.len(),
+            self.fields.iter().map(Field::borrowed),
+            slot,
+            out,
+        )
+    }
+}
+
+impl RingRecord for CompactRecord {
+    fn encoded_len(&self) -> usize {
+        CompactRecord::encoded_len(self)
+    }
+
+    fn write(&self, slot: u32, out: &mut [u8]) -> bool {
+        CompactRecord::write(self, slot, out)
+    }
+}
+
+/// A one-field event record that borrows its overlay and value: what a host whose captures may
+/// not allocate writes, such as a recorder compiled into a Rust program. It writes the same bytes an owned
+/// [`CompactRecord`] with the same parts would, with no trace context or enclosing span.
+#[derive(Debug)]
+pub struct SingleRecord<'a> {
+    overlay: Option<&'a str>,
+    revision: u64,
+    time_ns: u64,
+    field: FieldRef<'a>,
+}
+
+impl RingRecord for SingleRecord<'_> {
+    fn encoded_len(&self) -> usize {
+        record_len(false, false, self.overlay, std::iter::once(self.field))
+    }
+
+    fn write(&self, slot: u32, out: &mut [u8]) -> bool {
+        let head = RecordHead {
+            revision: self.revision,
+            time_ns: self.time_ns,
+            trace: None,
+            enclosing: None,
+            overlay: self.overlay,
+        };
+        write_record(&head, 1, std::iter::once(self.field), slot, out)
+    }
+}
+
+impl CompactPlan {
+    /// The caller-thread half for a plan with exactly one field, from a value the caller holds,
+    /// allocating nothing: [`CompactPlan::capture_cut`]'s rules for one value. A redacted field
+    /// is sent with the `redacted` state whatever `field` holds. `None`: this event is not
+    /// captured (the caller refuses and counts it): another definition, a value the field's type
+    /// cannot hold (a float must be finite), a string or kept start over `MAX_STRING_CHARS` bytes, an overlay ID longer
+    /// than the server issues, or field states past their bound.
+    pub fn single<'a>(
+        &self,
+        definition: &str,
+        overlay: Option<&'a str>,
+        revision: u64,
+        time_ns: u64,
+        field: FieldRef<'a>,
+    ) -> Option<SingleRecord<'a>> {
+        if definition != self.definition.definition_id()
+            || overlay.is_some_and(|id| id.len() > MAX_OVERLAY_ID_BYTES)
+        {
+            return None;
         }
-        if let Some(enclosing) = &self.enclosing {
-            ok = ok && writer.put(enclosing);
-        }
-        if let Some(overlay) = self.overlay.as_deref() {
-            let Ok(len) = u16::try_from(overlay.len()) else {
-                return false;
+        let [(_, kind)] = self.definition.event()?.fields() else {
+            return None;
+        };
+        let field = if self.redacted.first().copied().unwrap_or(false) {
+            FieldRef::Absent(FieldState::Redacted)
+        } else {
+            match (field, kind) {
+                (FieldRef::Float(v), ValueType::Float) if v.is_finite() => field,
+                (FieldRef::Int(_), ValueType::Int)
+                | (FieldRef::Bool(_), ValueType::Bool)
+                | (FieldRef::Absent(_), _) => field,
+                (FieldRef::Str(text) | FieldRef::Truncated(text), ValueType::String)
+                    if text.len() <= MAX_STRING_CHARS =>
+                {
+                    field
+                }
+                _ => return None,
+            }
+        };
+        if !self.states_always_fit {
+            let state = match field {
+                FieldRef::Absent(state) => Some(state.as_str().len()),
+                FieldRef::Truncated(_) => Some(struct_observation_codec::TRUNCATED.len()),
+                _ => None,
             };
-            ok = ok && writer.put(&len.to_le_bytes()) && writer.put(overlay.as_bytes());
+            if let Some(reason) = state {
+                let entry = self
+                    .state_entry_bytes
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(reason);
+                if states_json_bytes(entry) > MAX_METADATA_BYTES {
+                    return None;
+                }
+            }
         }
-        for field in self.fields.iter() {
-            ok = ok
-                && match field {
-                    Field::Int(v) => writer.put(&[TAG_INT]) && writer.put(&v.to_le_bytes()),
-                    Field::Float(v) => {
-                        writer.put(&[TAG_FLOAT]) && writer.put(&v.to_bits().to_le_bytes())
-                    }
-                    Field::Bool(v) => writer.put(&[TAG_BOOL, u8::from(*v)]),
-                    Field::Str(text) => match u32::try_from(text.len()) {
-                        Ok(len) => {
-                            writer.put(&[TAG_STR])
-                                && writer.put(&len.to_le_bytes())
-                                && writer.put(text.as_bytes())
-                        }
-                        Err(_) => false,
-                    },
-                    Field::Absent(state) => writer.put(&[TAG_ABSENT, *state as u8]),
-                    Field::Truncated(text) => match u32::try_from(text.len()) {
-                        Ok(len) => {
-                            writer.put(&[TAG_TRUNCATED])
-                                && writer.put(&len.to_le_bytes())
-                                && writer.put(text.as_bytes())
-                        }
-                        Err(_) => false,
-                    },
-                };
-        }
-        ok && writer.at == writer.out.len()
+        Some(SingleRecord {
+            overlay,
+            revision,
+            time_ns,
+            field,
+        })
     }
 }
 
@@ -1938,6 +2117,121 @@ pub mod tests {
             .capture("def_1", None, 1, (0, 0, 0), |_| Some(Ok(&value)))
             .unwrap();
         (plan, record)
+    }
+
+    /// A plan of one field of `kind`, read from the capture `v`, with no code location.
+    fn one_field(kind: &str) -> Arc<CompactPlan> {
+        let encoding = format!(
+            r#"{{"definition_id":"def_1","event_name":"done","fields":[{{"name":"f","type":"{kind}"}}],"kind":"event","output_id":"out_1","severity":"INFO","static":[],"version":1}}"#
+        );
+        let id = EncodingDefinition::from_json(encoding.as_bytes())
+            .unwrap()
+            .encoding_id_hex();
+        let attributes = vec![("f".to_owned(), json!({"field": "v"}))];
+        let mut source = source(&attributes, &[], &id);
+        source.encoding = encoding.as_bytes();
+        Arc::new(CompactPlan::prepare(&source, &resource()).unwrap())
+    }
+
+    fn ring_bytes(record: &impl RingRecord) -> Vec<u8> {
+        let mut out = vec![0; record.encoded_len()];
+        assert!(record.write(7, &mut out));
+        out
+    }
+
+    #[test]
+    fn a_single_record_writes_the_bytes_an_owned_capture_writes() {
+        let cases: [(&str, SafeValue, FieldRef<'_>); 4] = [
+            ("int", SafeValue::Int(-3), FieldRef::Int(-3)),
+            ("bool", SafeValue::Bool(true), FieldRef::Bool(true)),
+            (
+                "float",
+                SafeValue::Float(struct_capture_core::FiniteF64::new(2.5).unwrap()),
+                FieldRef::Float(2.5),
+            ),
+            (
+                "string",
+                SafeValue::Str("héllo".into()),
+                FieldRef::Str("héllo"),
+            ),
+        ];
+        for (kind, value, field) in cases {
+            let plan = one_field(kind);
+            let owned = plan
+                .capture("def_1", Some("ovl_1"), 4, (0, 0, 0), |_| Some(Ok(&value)))
+                .unwrap()
+                .with_capture_time(99);
+            let single = plan.single("def_1", Some("ovl_1"), 4, 99, field).unwrap();
+            assert_eq!(ring_bytes(&owned), ring_bytes(&single), "{kind}");
+        }
+        let plan = one_field("string");
+        let owned = plan
+            .capture_cut(
+                "def_1",
+                None,
+                1,
+                (0, 0, 0, None),
+                |_| Some(Err(ValueIssue::LimitExceeded)),
+                |_| Some("ab"),
+            )
+            .unwrap()
+            .with_capture_time(5);
+        let single = plan
+            .single("def_1", None, 1, 5, FieldRef::Truncated("ab"))
+            .unwrap();
+        assert_eq!(ring_bytes(&owned), ring_bytes(&single));
+        let owned = plan
+            .capture("def_1", None, 1, (0, 0, 0), |_| Some(Err(ValueIssue::Null)))
+            .unwrap()
+            .with_capture_time(5);
+        let single = plan
+            .single("def_1", None, 1, 5, FieldRef::Absent(FieldState::Null))
+            .unwrap();
+        assert_eq!(ring_bytes(&owned), ring_bytes(&single));
+    }
+
+    #[test]
+    fn a_single_record_refuses_what_its_field_cannot_hold() {
+        let plan = one_field("int");
+        assert!(plan.single("def_2", None, 1, 1, FieldRef::Int(1)).is_none());
+        assert!(plan
+            .single("def_1", None, 1, 1, FieldRef::Bool(true))
+            .is_none());
+        assert!(plan
+            .single("def_1", None, 1, 1, FieldRef::Str("1"))
+            .is_none());
+        let long = "o".repeat(MAX_OVERLAY_ID_BYTES + 1);
+        assert!(plan
+            .single("def_1", Some(&long), 1, 1, FieldRef::Int(1))
+            .is_none());
+        let text = "x".repeat(MAX_STRING_CHARS + 1);
+        let strings = one_field("string");
+        assert!(strings
+            .single("def_1", None, 1, 1, FieldRef::Str(&text))
+            .is_none());
+        assert!(strings
+            .single(
+                "def_1",
+                None,
+                1,
+                1,
+                FieldRef::Str(&text[..MAX_STRING_CHARS])
+            )
+            .is_some());
+        // The codec carries finite floats only, as the owned capture's `FiniteF64` does.
+        let floats = one_field("float");
+        assert!(floats
+            .single("def_1", None, 1, 1, FieldRef::Float(1.5))
+            .is_some());
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(floats
+                .single("def_1", None, 1, 1, FieldRef::Float(value))
+                .is_none());
+        }
+        // A plan of several fields has no single record.
+        assert!(super::tests::plan()
+            .single("def_1", None, 1, 1, FieldRef::Int(1))
+            .is_none());
     }
 
     #[test]

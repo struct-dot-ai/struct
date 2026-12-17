@@ -31,7 +31,7 @@ use struct_observation_core::span_record::SpanView;
 
 use crate::event_budget::Budget;
 use crate::event_compact::{
-    encode_batch, BatchRecord, CompactPlan, CompactRecord, CompactResource, Encoded, RecordView,
+    encode_batch, BatchRecord, CompactPlan, CompactResource, Encoded, RecordView, RingRecord,
     REFUSAL_REASONS,
 };
 use crate::event_ring::{footprint, Refusal, Ring, RingReader, MAX_RECORD};
@@ -780,7 +780,7 @@ impl EventQueue {
     pub fn offer_compact_as<W: OneWriter>(
         &self,
         writer: W,
-        record: &CompactRecord,
+        record: &impl RingRecord,
         slot: u32,
         plan: &CompactPlan,
     ) -> Offered {
@@ -2402,6 +2402,7 @@ mod tests {
     use crate::event_compact::tests::{
         big_record, plan, record, record_at, resource, wide_record, ENCODING,
     };
+    use crate::event_compact::CompactRecord;
     use crate::testing::Held as _;
     use flate2::read::GzDecoder;
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
