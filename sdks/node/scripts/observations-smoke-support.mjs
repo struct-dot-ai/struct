@@ -24,17 +24,18 @@ const crates = join(sdk, "..", "native", "native");
  * batches without keeping their bodies, for long runs. `POST /__control/config?mode=` makes
  * configuration answer `ok` (the package), `unavailable` (503), `disabled` (the client policy's
  * withdrawal) or `hang` (accepted, never answered; `GET /__control/hung` counts those still
- * open). With `alternateWithout` (Observation IDs),
- * `POST /__control/package?which=b` serves a second package without them (`art_2`).
+ * open). The first package omits `initialWithout` Observation IDs. POST to
+ * `/__control/package?which=b` for a package omitting `alternateWithout` instead.
+ * Return true from onExport to handle an export response in the test.
  */
-export async function startStandIn({ work, definitions, service, environment, keepBatches = true, alternateWithout = [] }) {
+export async function startStandIn({ work, definitions, service, environment, keepBatches = true, initialWithout = [], alternateWithout = [], onExport }) {
   const helper = cargoArtifact({ cwd: crates, args: ["-q", "-p", "struct-observation-wasm", "--example", "node_fixtures", "--locked"], target: "node_fixtures" });
   const recordsPath = join(work, "records.json");
   writeFileSync(join(work, "definitions.json"), JSON.stringify(definitions));
   execFileSync(helper, ["compile", join(work, "definitions.json"), recordsPath]);
   const records = JSON.parse(readFileSync(recordsPath, "utf8"));
   const packages = {
-    a: { id: "art_1", revision: 1, ...configPackage(records) },
+    a: { id: "art_1", revision: 1, ...configPackage(records.filter(({ observation }) => !initialWithout.includes(observation))) },
     b: { id: "art_2", revision: 2, ...configPackage(records.filter(({ observation }) => !alternateWithout.includes(observation))) },
   };
   let pkg = packages.a;
@@ -72,6 +73,8 @@ export async function startStandIn({ work, definitions, service, environment, ke
         return;
       }
       if (keepBatches) requests.push({ at: Date.now(), path: url.pathname, service: url.searchParams.get("service"), headers: req.headers });
+      if (onExport && req.method === "POST" && url.pathname.startsWith("/v1/") &&
+          onExport(req, res, Buffer.concat(chunks))) return;
       if (req.method === "POST" && url.pathname === "/v1/observations/batches") {
         if (ingest === "reject") {
           // Refused as malformed: the client drops the batch and counts it `rejected`.

@@ -79,9 +79,11 @@ Verified by: [runtime.rs](../../crates/struct-supervisor/src/runtime.rs)
 
 ## PROCESS-5 — Route MCP requests through the API
 
-Keep tool dispatch tied to each tool's API operation. This keeps authorization and validation in one
-place. Record that a change came through MCP inside the server. A caller supplying its own HTTP header
-cannot claim that origin.
+Keep tool dispatch tied to API operations: each tool call makes one request, through the API's router
+with the caller's key, to a route the tool lists. A tool that serves several routes picks one from its
+arguments, as `diff_observations` and `observations_status` do. This keeps authorization and
+validation in one place. Record that a change came through MCP inside the server. A caller supplying
+its own HTTP header cannot claim that origin.
 
 See `every_tool_reaches_its_own_route` in [tool routing](../../crates/struct-mcp/tests/mcp.rs) and
 `a_change_through_mcp_is_marked_and_a_header_cannot_mark_one`.
@@ -172,3 +174,16 @@ Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.r
 Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
 Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
 Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)
+
+## PROCESS-7 — The image carries one locked web build
+
+The image's `web` stage runs `pnpm install --frozen-lockfile` with the pnpm version
+`web/package.json` names and builds `web/app`. Only `dist/` is copied, to `/usr/share/struct/web`,
+which `STRUCT_WEB_DIR` names, beside the licences of the packages it bundles. There is no Node at
+runtime. The page calls only `/api` on its own origin, keeps the key in memory and sends no
+telemetry, so serving it adds no process, port or outbound connection to the container.
+
+See the `web` stage in [the Dockerfile](../../image/Dockerfile) and the web app checks in
+[smoke.sh](../../image/tests/smoke.sh).
+
+Verified by: [smoke.sh](../../image/tests/smoke.sh)

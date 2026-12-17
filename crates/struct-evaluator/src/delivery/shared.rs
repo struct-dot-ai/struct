@@ -13,8 +13,16 @@ use struct_monitor_evaluator::delivery::{
 use struct_monitor_evaluator::model::ClaimedDelivery;
 use struct_notify::{
     Action, Comparator, Delivery, Destination, Firing, Monitor, NewRow, NewRows, Notifier, Outcome,
-    PagerDuty, PagerDutyRegion, Receiver, Secret, Severity, Slack, SlackThread, Threshold, Webhook,
+    PagerDuty, PagerDutyRegion, Receiver, Report, Secret, Sent, Severity, Slack, SlackThread,
+    Threshold, Webhook,
 };
+use struct_ql::parser::TextParser;
+
+pub mod cards;
+
+/// The time an alert card's operation starts at, and its lease's: the wall clock's, unless a test
+/// sets its own ([`NativeSender::with_clock`]).
+pub type Clock = std::sync::Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
 /// Kept before the lease's end to write the ledger once the sends are answered.
 pub const RECORDING_SECONDS: f64 = 5.0;
@@ -40,6 +48,10 @@ pub struct NativeSender {
     notifier: Notifier,
     /// The web app's address, which links in alerts start with.
     web_url: Option<String>,
+    /// The alert card's clock.
+    clock: Clock,
+    /// How the alert card reads a monitor's conditions.
+    parser: TextParser,
 }
 
 /// A statement sent unnamed, so nothing of it outlives its transaction (PgBouncer in transaction
@@ -54,6 +66,8 @@ struct Found {
     monitor: Monitor,
     /// The firing, its Slack threads, and what gates its receivers.
     firing: Option<(Firing, BTreeMap<String, SlackThread>, Facts)>,
+    /// The monitor and firing as an alert card reads them.
+    card: Option<cards::CardRead>,
     configs: serde_json::Value,
     groups: Vec<String>,
 }
@@ -96,7 +110,11 @@ impl NativeSender {
             "SELECT d.action, d.status, d.lease_token = $2 AS held, d.lease_until > clock_timestamp() AS live, \
              m.id AS monitor_id, m.name, m.description, m.severity, m.labels, m.threshold, m.delivery_configs, \
              m.notification_group_ids, f.id AS firing_id, f.state, f.fingerprint, f.started_at, f.ended_at, \
-             f.query_value, f.group_dimensions, f.evaluation_details \
+             f.query_value, f.group_dimensions, f.evaluation_details, \
+             m.source_type, m.source_config::text AS source_config_text, m.evaluation_window_seconds, \
+             m.cadence_seconds, m.for_seconds, m.no_data_threshold_seconds, m.threshold::text AS threshold_text, \
+             m.group_by_keys::text AS group_by_keys_text, m.last_evaluated_at, \
+             f.evaluation_details::text AS details, f.group_dimensions::text AS grouped \
              FROM {s}.monitor_delivery AS d JOIN {s}.monitors AS m ON m.id = d.monitor_id \
              LEFT OUTER JOIN {s}.monitor_firings AS f ON f.id = d.firing_id WHERE d.id = $1"
         );
@@ -323,10 +341,54 @@ impl NativeSender {
             .served(&found.monitor.id, &firing.id, reads_until)
             .await
             .map_err(SendError::NotSent)?;
+        let receivers = receivers_with_intervals(&entries);
+        // Which Slack receivers get the alert card, and which hold one already.
+        let dispatch = match found.action {
+            Action::Page => struct_alerts::cards::Dispatch::Firing,
+            Action::Repeat => struct_alerts::cards::Dispatch::Repeat,
+            Action::AllClear => struct_alerts::cards::Dispatch::Resolved,
+        };
+        let setting = cards::Setting {
+            now: (self.clock)(),
+            site: self.web_url.as_deref().unwrap_or(""),
+            parser: &self.parser,
+        };
+        let slack_receivers: Vec<(&Receiver, &str)> = receivers
+            .iter()
+            .filter_map(|(receiver, _)| match &receiver.destination {
+                Destination::Slack(slack) => Some((receiver, slack.channel.trim())),
+                _ => None,
+            })
+            .collect();
+        let card_facts = match (&found.card, slack_receivers.is_empty()) {
+            (Some(read), false) => Some(self.card_facts(read, reads_until).await),
+            _ => None,
+        };
+        let mut facts = facts.clone();
+        let mut takes = BTreeSet::new();
+        if let Some(card_facts) = &card_facts {
+            for (receiver, channel) in &slack_receivers {
+                if cards::has_card(&card_facts.firing, channel) {
+                    facts.cards.insert(receiver.id.clone());
+                }
+                let plain_thread = threads.contains_key(&receiver.id);
+                if cards::takes_card(card_facts, channel, dispatch, plain_thread, &setting) {
+                    takes.insert(receiver.id.clone());
+                }
+            }
+        }
+        let intervals: BTreeMap<String, Option<i64>> = receivers
+            .iter()
+            .map(|(receiver, interval)| (receiver.id.clone(), *interval))
+            .collect();
+        let kinds: BTreeMap<String, &'static str> = receivers
+            .iter()
+            .map(|(receiver, _)| (receiver.id.clone(), receiver.destination.kind()))
+            .collect();
         let (planned, skipped) = plan(
             found.action,
-            facts,
-            receivers_with_intervals(&entries),
+            &facts,
+            receivers.clone(),
             &ledger,
             row.created_at,
             Utc::now(),
@@ -336,15 +398,75 @@ impl NativeSender {
             .filter(|p| p.reminder)
             .map(|p| p.receiver.id.clone())
             .collect();
-        let pending: Vec<Receiver> = planned.into_iter().map(|p| p.receiver).collect();
+        // A card that replied with this reminder already (its edit failed, or the sender stopped,
+        // after the reply) is only refreshed: its own record of the reply is the ledger's here,
+        // measured as the ledger is (the receiver's interval, and no less than this offer's age).
+        let offer_age = (Utc::now() - row.created_at).num_seconds().max(0);
+        let reminded: BTreeSet<String> = match (&card_facts, found.action) {
+            (Some(card_facts), Action::Repeat) => planned
+                .iter()
+                .filter_map(|p| {
+                    let (_, channel) = slack_receivers
+                        .iter()
+                        .find(|(receiver, _)| receiver.id == p.receiver.id)?;
+                    let interval = intervals.get(&p.receiver.id).copied().flatten()?;
+                    let window = interval.max(offer_age + OFFER_CLOCK_MARGIN_SECONDS);
+                    cards::reminded_within(&card_facts.firing, channel, setting.now, window)
+                        .then(|| p.receiver.id.clone())
+                })
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        let unreadable = found.card.as_ref().and_then(|read| read.unreadable.clone());
+        let slack: Vec<Receiver> = slack_receivers
+            .iter()
+            .map(|(receiver, _)| (*receiver).clone())
+            .collect();
+        let routes = cards::route(
+            planned,
+            &cards::Routing {
+                repeat: found.action == Action::Repeat,
+                // A card's reminder during a recovery hold only refreshes it.
+                hold: found.action == Action::Repeat && facts.recovery,
+                takes: &takes,
+                cards: &facts.cards,
+                reminded: &reminded,
+                slack: &slack,
+                intervals: &intervals,
+                unreadable: unreadable.is_some(),
+            },
+        );
+        let refused: Vec<Sent> = routes
+            .refused
+            .iter()
+            .map(|receiver| {
+                cards::refused(&delivery, receiver, unreadable.as_deref().unwrap_or(""))
+            })
+            .collect();
         let left =
             (lease_until - Utc::now()).num_milliseconds() as f64 / 1000.0 - RECORDING_SECONDS;
         let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(left.max(0.0));
-        let report = self.notifier.deliver(&delivery, &pending, deadline).await;
-        let kinds: BTreeMap<&str, &'static str> = pending
-            .iter()
-            .map(|receiver| (receiver.id.as_str(), receiver.destination.kind()))
-            .collect();
+        let permits = self.notifier.permits();
+        let card_jobs = cards::Jobs {
+            facts: card_facts.as_ref(),
+            sends: routes.sends,
+            refreshes: routes.refreshes,
+            dispatch,
+            setting: &setting,
+            deadline,
+            until: reads_until,
+            delivery: &delivery,
+            permits: &permits,
+        };
+        let (plain, carded) = tokio::join!(
+            self.notifier
+                .deliver_with_permits(&delivery, &routes.plain, deadline, &permits),
+            self.card_sends(card_jobs)
+        );
+        let mut sends = plain.sends;
+        sends.extend(carded);
+        sends.extend(refused);
+        let report = Report::of(sends);
         let mut reached = Vec::new();
         let mut began = BTreeMap::new();
         for sent in &report.sends {
@@ -391,12 +513,28 @@ impl NativeSender {
 }
 
 /// What gates a delivery's receivers, from its firing's row: an each-new-row batch and a monitor that
-/// can't run reach each receiver once, and each receiver's reminders are counted.
+/// can't run reach each receiver once, and each receiver's reminders are counted. A Slack receiver
+/// whose channel holds the firing's alert card (`cards`, by receiver) counts its reminders on the
+/// card instead; during a recovery hold (`recovery`) a card's reminder only refreshes it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
     pub each_new_row: bool,
     pub unhealthy: bool,
     pub reminders_sent: BTreeMap<String, i64>,
+    pub recovery: bool,
+    pub cards: BTreeSet<String>,
+}
+
+/// Python's truth of a JSON value.
+fn truthy(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(flag) => *flag,
+        serde_json::Value::Number(number) => number.as_f64() != Some(0.0),
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Object(fields) => !fields.is_empty(),
+    }
 }
 
 /// The facts of a firing whose evaluation details are `details`.
@@ -409,6 +547,8 @@ pub fn facts(details: &serde_json::Value) -> Facts {
     Facts {
         each_new_row: set("each_new_row"),
         unhealthy: set("unhealthy"),
+        recovery: details.get("recovery").is_some_and(truthy),
+        cards: BTreeSet::new(),
         reminders_sent: details
             .get(REMINDERS_KEY)
             .and_then(serde_json::Value::as_object)
@@ -487,13 +627,17 @@ pub fn plan(
                     None
                 }
                 (Some(sent), Some(interval)) => {
+                    // An alert card counts its own reminders, and caps them itself.
+                    let card = facts.cards.contains(&receiver.id);
                     let count = facts.reminders_sent.get(&receiver.id).copied().unwrap_or(0);
                     let window = interval.max(offer_age + OFFER_CLOCK_MARGIN_SECONDS);
-                    if count >= REMINDER_CAP || *sent > now - chrono::TimeDelta::seconds(window) {
+                    if (!card && count >= REMINDER_CAP)
+                        || *sent > now - chrono::TimeDelta::seconds(window)
+                    {
                         skipped += 1;
                         None
                     } else {
-                        Some(true)
+                        Some(!card)
                     }
                 }
             },
@@ -560,6 +704,17 @@ fn decode(row: &PgRow) -> Result<Read, sqlx::Error> {
         labels: strings(&row.try_get::<serde_json::Value, _>("labels")?),
         threshold: threshold(&row.try_get::<serde_json::Value, _>("threshold")?),
     };
+    let card = match row.try_get::<Option<String>, _>("firing_id")? {
+        None => None,
+        Some(_) => {
+            let (firing, unreadable) = cards::card_firing(row, "firing_id")?;
+            Some(cards::CardRead {
+                monitor: cards::card_monitor(row)?,
+                firing,
+                unreadable,
+            })
+        }
+    };
     let firing = match row.try_get::<Option<String>, _>("firing_id")? {
         None => None,
         Some(id) => {
@@ -591,6 +746,7 @@ fn decode(row: &PgRow) -> Result<Read, sqlx::Error> {
         action,
         monitor,
         firing,
+        card,
         configs: row.try_get("delivery_configs")?,
         groups,
     })))

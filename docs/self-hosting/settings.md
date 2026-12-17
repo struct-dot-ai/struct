@@ -62,7 +62,7 @@ No log line shows a password or a key.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_PORT` | `8080` | The port for the API, telemetry, `/readyz` and `/healthz`: 1 to 65535. Publish it with `-p` |
+| `STRUCT_PORT` | `8080` | The port for the web app, the API, telemetry, `/readyz` and `/healthz`: 1 to 65535. Publish it with `-p` |
 | `STRUCT_INGEST_PORT` | Unset: telemetry uses `STRUCT_PORT` | A port of its own for telemetry, with its own `/readyz` and `/healthz`. Publish it too |
 | `STRUCT_LISTEN_ADDRESS` | `0.0.0.0` | The IP address Struct listens on inside the container |
 
@@ -72,7 +72,7 @@ No log line shows a password or a key.
 |---|---|---|
 | `STRUCT_DATA_DIR` | `/var/lib/struct` | Where Struct keeps what must survive a restart: an absolute path. Mount a volume here |
 | `STRUCT_ADMIN_KEY_FILE` | Unset: Struct makes a key at first start | A file that holds the administrator key to use: `ak-` and 43 base64url characters. At each start it replaces the stored key. See [Keys](keys.md#give-your-own-administrator-key) |
-| `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` | Unset: no secret can be sealed or opened | A file that holds the key Struct seals stored secrets with (AES-256-GCM): standard base64 of 32 random bytes, as `openssl rand -base64 32` writes it. Mount the file into the container, and give every copy that shares a PostgreSQL the same one. Nothing in this release seals with it yet: webhook secrets, Slack tokens and PagerDuty routing keys are stored as given. A file that is missing, can't be read or holds anything else stops the start with exit code 2, and the message names neither the file nor what it holds. Keep it apart from your backups: see [What to back up](backups-and-upgrades.md#what-to-back-up) |
+| `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` | Unset: no secret can be sealed or opened | A file that holds the key Struct seals stored secrets with (AES-256-GCM): standard base64 of 32 random bytes, as `openssl rand -base64 32` writes it. Mount the file into the container, and give every copy that shares a PostgreSQL the same one. Scrape endpoints' sign-ins and synthetic monitors' headers are sealed with it; webhook secrets, Slack tokens and PagerDuty routing keys are stored as given. A file that is missing, can't be read or holds anything else stops the start with exit code 2, and the message names neither the file nor what it holds. Keep it apart from your backups: see [What to back up](backups-and-upgrades.md#what-to-back-up) |
 | `STRUCT_INSTALLATION_ID` | `local` | Written into signed keys and emitted as `scope.scopeId` in Observation runtime descriptors: 1 to 64 letters, digits, `_` or `-`. Changing it invalidates signed API keys |
 | `STRUCT_API_KEY_ISSUANCE` | `legacy` | `legacy` issues the original API and ingest key formats, `signed` issues scoped `sk-v1.` keys on both routes, and `paused` stops creation without stopping verification. See [Choosing an issuance mode](keys.md#choosing-an-issuance-mode) |
 
@@ -136,7 +136,7 @@ These settings put your own Kafka or Redpanda between ingest and the writers. Se
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | Unset: public addresses only | Networks that webhooks may reach although they are not public, separated by commas, such as `10.0.0.0/8,192.168.1.20` |
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for webhook and Slack receivers whose certificate your own authority signed. Mount the file into the container |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API: an `https://` address that ends in `/`. Change it only if your Slack's API has another address |
-| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts start with. This release has no web app, so leave it unset |
+| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. Unset, the card has no **Open in Struct** button |
 
 There is no setting for a Slack bot token, and Struct does not read `STRUCT_SLACK_BOT_TOKEN`: each
 Slack destination holds the token that its alerts and its test are posted with. The command-line
@@ -202,6 +202,12 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_MCP_ALLOWED_ORIGINS` | Unset: none | Browser origins that may call the [MCP server](mcp.md) at `/mcp`, such as `https://agent.example.com,http://localhost:3000`, separated by commas. A port left out is the scheme's own (443 or 80). A request whose `Origin` header names another origin is refused with `403`. Agents and command-line clients send no `Origin` |
+
+## The web app
+
+| Variable | Default | What it does |
+|---|---|---|
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api` and `/mcp`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
 
 ## Logs
 

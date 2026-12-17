@@ -145,6 +145,10 @@ Things to know:
   [Clear a migration lock left behind](#clear-a-migration-lock-left-behind) says when that is safe,
   and how to clear the lock in the image. The [server's README](https://github.com/struct-dot-ai/struct/blob/main/crates/struct-server/README.md)
   explains the lock.
+- **Slack alerts of firings open during an upgrade.** A firing whose Slack alert an older Struct
+  posted as the plain message keeps the plain message until it ends: its reminders and its
+  all-clear reply in that message's thread. Firings after the upgrade get the
+  [alert card](monitors-and-alerts.md#slack) where it applies.
 - **PostgreSQL's major version.** The image carries PostgreSQL 16, and its data in the volume
   belongs to that major version. An image with another major version will not start on it. To move,
   dump the data with the old image and restore it into the new one, as above. The dump holds no

@@ -15,7 +15,16 @@ impl NativeSender {
             schema: schema.quoted(),
             notifier,
             web_url,
+            clock: std::sync::Arc::new(Utc::now),
+            parser: TextParser::new(),
         }
+    }
+
+    /// The same sender, with the alert card's operations started at `clock`'s times, and its
+    /// leases taken by them: for a test that replays a card's life at its recorded times.
+    pub fn with_clock(mut self, clock: Clock) -> NativeSender {
+        self.clock = clock;
+        self
     }
 }
 
