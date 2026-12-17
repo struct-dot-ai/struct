@@ -184,7 +184,7 @@ per-partition window of 16 batches and 256 KiB. A batch then waits for room in
 least 256 MiB) before its definitions are looked up or it is decoded. It reserves the larger of 12
 times its packed size and what its records decode to, plus 4 KiB: 640 bytes for each record and
 each span contribution, and 32 bytes for each value they carry, counted from the definition table's
-signatures (a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
+signatures, and each histogram bucket a metric point declares (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
 a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
 packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
 reservation through its writes and their retries, and gives it back once it is written, refused,

@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use struct_observation_codec::format2::{
-    parse, Aggregate, AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event,
-    Liveness, MetricPoint, RecordKind, Refusals, Scope, Span, StatusCode, Trailer,
+    parse, Aggregate, AttributeValue, BatchEncoder, BatchHeader, Buckets, Completion, Contribution,
+    Event, ExponentialHistogram, Liveness, MetricPoint, RecordKind, Refusals, Scope, Span,
+    StatusCode, Trailer,
 };
 use struct_observation_codec::{
     Binding, Definition, EncodingDefinition, FieldState, FieldValue, MetricDefinition,
@@ -149,6 +150,48 @@ fn gauge_batch() -> Vec<u8> {
                 new_series: false,
                 overflow: false,
                 aggregate: Aggregate::IntGauge(0),
+            })
+            .unwrap();
+    }
+    finish(encoder)
+}
+
+/// A histogram with no attributes.
+const HISTOGRAM: &str = r#"{"version":1,"kind":"metric","instrument":"histogram","name":"queue.wait","unit":"ms","temporality":"delta","monotonic":false,"fields":[],"static":[]}"#;
+
+/// `points` points of [`HISTOGRAM`], each with `buckets` zero counts on each side, every other
+/// number zero.
+fn histogram_batch(points: usize, buckets: usize) -> Vec<u8> {
+    let definition = MetricDefinition::from_json(HISTOGRAM.as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let slot = encoder
+        .add_metric_definition(&definition, &BINDING)
+        .unwrap();
+    let zeros = vec![0u64; buckets];
+    let side = Buckets {
+        offset: 0,
+        counts: &zeros,
+    };
+    for _ in 0..points {
+        encoder
+            .add_metric_point(&MetricPoint {
+                slot,
+                attributes: &[],
+                time_unix_nano: BASE,
+                start_time_unix_nano: BASE,
+                flags: 0,
+                new_series: false,
+                overflow: false,
+                aggregate: Aggregate::ExponentialHistogram(ExponentialHistogram {
+                    count: 0,
+                    sum: 0.0,
+                    min: None,
+                    max: None,
+                    zero_count: 0,
+                    scale: 0,
+                    positive: side,
+                    negative: side,
+                }),
             })
             .unwrap();
     }
@@ -357,6 +400,16 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             "4,096 gauge points, 128 missing attributes",
             one(&wide_gauge()),
             gauge_batch(),
+        ),
+        (
+            "2,048 histogram points, 129 zero buckets a side",
+            one(HISTOGRAM),
+            histogram_batch(2_048, 129),
+        ),
+        (
+            "1 histogram point, 160 zero buckets a side",
+            one(HISTOGRAM),
+            histogram_batch(1, 160),
         ),
         (
             "spans of 256 contributions, 8 missing fields",

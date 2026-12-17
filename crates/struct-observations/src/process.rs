@@ -34,10 +34,10 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use struct_observation_codec::format2::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,
-    decode_event, decode_metric_point, decode_span, health, parse, plan_logs, plan_metrics,
-    read_header, record_refs, span_extent, write_logs, write_metrics, AttributeView, Batch,
-    DecodedMetricPoint, DecodedSpan, Entry, Header, LogInput, LogsPlan, MetricInput, MetricsPlan,
-    RecordContext, RecordError, RecordFrame, RecordKind, TraceInput, Value,
+    decode_event, decode_metric_point, decode_span, health, metric_point_values, parse, plan_logs,
+    plan_metrics, read_header, record_refs, span_extent, write_logs, write_metrics, AttributeView,
+    Batch, DecodedMetricPoint, DecodedSpan, Entry, Header, LogInput, LogsPlan, MetricInput,
+    MetricsPlan, RecordContext, RecordError, RecordFrame, RecordKind, TraceInput, Value,
 };
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
@@ -625,9 +625,10 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
 /// [`settings::UNPACKED_PER_BATCH`]. A record (and each contribution of a span) counts
 /// [`settings::UNPACKED_PER_RECORD`], and each value it carries [`settings::UNPACKED_PER_FIELD`]:
 /// a record framed in six bytes still builds a whole row, and a missing value takes no packed
-/// byte but is still decoded. Events and metric points name their entry first, whose signature
-/// gives their values; a span is walked without allocating, counting each contribution's whole signature
-/// as soon as its slot is read, so one that fails partway still counts what decoding it holds.
+/// byte but is still decoded. Events name their entry first, whose signature gives their values;
+/// a metric point and a span are walked without allocating, a metric point counting its signature
+/// and each histogram bucket, a span each contribution's whole signature as soon as its slot is
+/// read, so a record that fails partway still counts what decoding it holds.
 pub fn unpacked_charge(bytes: &[u8]) -> usize {
     let packed = bytes.len().saturating_mul(settings::UNPACKED_PER_PACKED);
     let Ok(batch) = parse(bytes) else {
@@ -637,11 +638,12 @@ pub fn unpacked_charge(bytes: &[u8]) -> usize {
     for frame in &batch.records {
         records += 1;
         match frame.kind {
-            RecordKind::Event | RecordKind::MetricPoint => {
+            RecordKind::Event => {
                 fields += leading_varint(frame.body)
                     .and_then(|slot| batch.entry(slot))
                     .map_or(0, |entry| entry.signature().count());
             }
+            RecordKind::MetricPoint => fields += metric_point_values(&batch, frame.body),
             RecordKind::Span => {
                 let extent = span_extent(&batch, frame.body);
                 records += extent.contributions;
