@@ -23,6 +23,18 @@ class GitReview(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", feedback)
         self.assertEqual(feedback.count("if: steps.source.outputs.current == 'true'"), 4)
 
+    def test_fetch_authentication_is_scoped_to_the_git_command(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
+        feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
+        checkout, rest = feedback.split("      - name: Fetch the proposed commit", 1)
+        fetch, rest = rest.split("      - id: source", 1)
+        self.assertIn("persist-credentials: false", checkout)
+        self.assertIn("if: steps.collect.outputs.eligible == 'true'", fetch)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", fetch)
+        self.assertIn("git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential'", fetch)
+        self.assertIn('-c http.proactiveAuth=basic fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"', fetch)
+        self.assertNotIn("GH_TOKEN", rest.split("      - id: deliver", 1)[0])
+
     def test_large_docs_changes_check_git_modes_and_both_blobs_at_delivery(self):
         from test_approval import RULES
         from test_review import BOT
