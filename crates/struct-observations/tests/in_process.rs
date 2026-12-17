@@ -2937,45 +2937,81 @@ async fn an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropped_repair_gives_its_seed_back_once_event_inserts_drain() {
-    use struct_observations::combine::Written;
-    use struct_observations::typed::EVENT_COLUMNS;
-
+async fn a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends() {
     let (stand, endpoint) = stand().await;
     let shared = Arc::new(MemorySeeds::default());
-    // Another writer was done with it: this one checks its stored positions in a repair.
+    // Another writer was done with it: this one repairs it, and ClickHouse holds none of its rows.
     shared.done.lock().unwrap().insert([79; 16]);
-    let clickhouse = ClickHouse::with_inserts(settings(&endpoint), 64)
-        .unwrap()
-        .combining(waiting(Duration::from_millis(20)))
-        .sharing(shared.clone());
-    let batch = seeded(79, &[279]);
-    let events = checked_with(&batch, &[ONE_INT]);
-    let mut rows = events.event_rows().unwrap();
-    rows.held = Some(
-        clickhouse
-            .reserve(events.event_insert_bytes(0))
-            .await
-            .unwrap(),
-    );
-    let combiner = clickhouse.combiner().unwrap();
-    let Written::Separately(recovery) = within(combiner.write(&EVENT_COLUMNS, rows)).await else {
-        panic!("a seed another writer may have stored is repaired");
-    };
-    assert!(shared.writing.lock().unwrap().contains(&[79; 16]));
-    // Its caller is cancelled while an insert of the repair may still commit: ClickHouse holds
-    // event inserts for the next two checks.
-    *stand.busy.lock().unwrap() = vec!["1\n".into(), "1\n".into()];
-    let busy = || stand.queries(b"SELECT (SELECT count()").len();
-    let before = busy();
-    drop(recovery);
-    until(|| busy() >= before + 2).await;
+    *stand.positions.lock().unwrap() = vec![String::new()];
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 64, 1 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared.clone()),
+        catalogs: CatalogCache::default(),
+    });
+    stand.hold("repair");
+    let repair = tokio::spawn({
+        let typed = typed.clone();
+        async move {
+            let batch = seeded(79, &[279]);
+            let processed = checked_with(&batch, &[ONE_INT]);
+            run::write_typed(&typed, &processed, Instant::now()).await;
+        }
+    });
+    until(|| stand.holding() == 1).await;
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         shared.writing.lock().unwrap().contains(&[79; 16]),
-        "held while inserts are pending"
+        "the seed stays held while its insert attempt is on its way"
     );
+    assert!(
+        typed.clickhouse.try_reserve(1 << 20).is_none(),
+        "and so do its bytes"
+    );
+    stand.release();
     until(|| shared.writing.lock().unwrap().is_empty()).await;
-    assert_eq!(busy(), before + 3, "given back once none is pending");
+    drop(within(typed.clickhouse.reserve(1 << 20)).await.unwrap());
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sharing_set_on_a_client_applies_to_its_clones() {
+    let (_stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    let combining = ClickHouse::with_inserts(settings(&endpoint), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)));
+    let clone = combining.clone();
+    let _sharing = combining.sharing(shared.clone());
+    let batch = seeded(80, &[280]);
+    let typed = TypedWriter {
+        clickhouse: clone,
+        catalogs: CatalogCache::default(),
+    };
+    within(run::write_typed(
+        &typed,
+        &checked_with(&batch, &[ONE_INT]),
+        Instant::now(),
+    ))
+    .await;
+    assert!(
+        shared.asked.load(Ordering::SeqCst) >= 1,
+        "the clone's writer asks"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "set sharing before the combined writer starts")]
+async fn sharing_after_the_combined_writer_starts_is_refused() {
+    let (_stand, endpoint) = stand().await;
+    let combining = ClickHouse::with_inserts(settings(&endpoint), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)));
+    combining.combiner().unwrap();
+    let _ = combining.sharing(Arc::new(MemorySeeds::default()));
 }
 
 /// `observation_events` as the migrations make it, after `leading` columns that lead its key.

@@ -168,9 +168,15 @@ pub struct ClickHouse {
     kib_total: u32,
     flush: Flush,
     /// The combined event writer, started on first use: one installation's server without Kafka.
-    combine: Option<(Combine, Arc<OnceLock<Combiner>>)>,
-    /// What the combined writer shares with other writers of the same tables, if any.
-    shared: Option<Arc<dyn SharedSeeds>>,
+    combine: Option<(Combine, Arc<Combining>)>,
+}
+
+/// One combined writer, shared by a client and its clones: what it shares with other writers of
+/// the same tables, set before it starts, and the writer once started.
+#[derive(Default)]
+struct Combining {
+    shared: OnceLock<Arc<dyn SharedSeeds>>,
+    writer: OnceLock<Combiner>,
 }
 
 impl ClickHouse {
@@ -205,7 +211,6 @@ impl ClickHouse {
             kib_total,
             flush: Flush::FixedWindow,
             combine: None,
-            shared: None,
         })
     }
 
@@ -228,25 +233,40 @@ impl ClickHouse {
     /// ([`crate::combine`]). Exact for a process that sees every batch, such as one installation's
     /// server without Kafka; writers that share the table also need [`ClickHouse::sharing`].
     pub fn combining(mut self, combine: Combine) -> Self {
-        self.combine = Some((combine, Arc::new(OnceLock::new())));
+        self.combine = Some((combine, Arc::default()));
         self
     }
 
-    /// This client's combined writer, asking `shared` about each group's seeds before its insert
-    /// ([`crate::shared`]): for several writers combining into one table.
-    pub fn sharing(mut self, shared: Arc<dyn SharedSeeds>) -> Self {
-        self.shared = Some(shared);
+    /// This client's combined writer, and its clones', asking `shared` about each group's seeds
+    /// before its insert ([`crate::shared`]): for several writers combining into one table. Set it
+    /// after [`ClickHouse::combining`] and before the writer starts, on first use.
+    ///
+    /// # Panics
+    ///
+    /// Without [`ClickHouse::combining`], once the writer has started, or when it already shares.
+    pub fn sharing(self, shared: Arc<dyn SharedSeeds>) -> Self {
+        let (_, combining) = self
+            .combine
+            .as_ref()
+            .expect("sharing configures the combined writer: call combining first");
+        assert!(
+            combining.writer.get().is_none(),
+            "set sharing before the combined writer starts"
+        );
+        assert!(
+            combining.shared.set(shared).is_ok(),
+            "the combined writer already shares seeds"
+        );
         self
     }
 
     /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.
     pub fn combiner(&self) -> Option<&Combiner> {
-        let (combine, combiner) = self.combine.as_ref()?;
-        Some(combiner.get_or_init(|| {
+        let (combine, combining) = self.combine.as_ref()?;
+        Some(combining.writer.get_or_init(|| {
             let mut plain = self.clone();
             plain.combine = None;
-            plain.shared = None;
-            match self.shared.clone() {
+            match combining.shared.get().cloned() {
                 Some(shared) => Combiner::start_sharing(plain, *combine, shared),
                 None => Combiner::start(plain, *combine),
             }
