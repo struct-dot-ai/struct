@@ -3775,3 +3775,128 @@ async fn sharing_and_a_clones_first_use_never_leave_the_seeds_unasked() {
     )
     .unwrap();
 }
+
+/// ClickHouse keeps working on an events insert after the writer stopped waiting for its answer:
+/// a view on the table takes seconds per block. For a combined insert (direct) and a repair's
+/// (asynchronous, waiting for its flush), the writer reads no stored positions until ClickHouse
+/// has finished that insert, found by its own query ID, and then stores every position once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it() {
+    let direct = store_settings("gave_up");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    // The writers stop waiting for an answer after 4 s, past the held inserts' 3 s flush window.
+    let impatient = Settings {
+        timeout: Duration::from_secs(4),
+        ..direct.clone()
+    };
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = |shared: Option<Arc<MemorySeeds>>| {
+        let clickhouse = ClickHouse::with_inserts(impatient.clone(), 8)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)));
+        Arc::new(TypedWriter {
+            clickhouse: match shared {
+                Some(shared) => clickhouse.sharing(shared),
+                None => clickhouse,
+            },
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let (combined, repairing) = (writer(None), writer(Some(shared.clone())));
+    const ONE: &[&str] = &[ONE_INT];
+    within(store_typed(combined.clone(), seeded(80, &[1]), ONE)).await;
+    within(store_typed(repairing.clone(), seeded(81, &[1]), ONE)).await;
+
+    // From now on each events insert takes at least 6 s in ClickHouse.
+    for statement in [
+        format!("CREATE TABLE {db}.slow (BatchSeed FixedString(16)) ENGINE = Memory"),
+        format!(
+            "CREATE MATERIALIZED VIEW {db}.slow_view TO {db}.slow AS SELECT BatchSeed \
+             FROM {db}.observation_events WHERE sleepEachRow(2) = 0 \
+             SETTINGS function_sleep_max_microseconds_per_block = 10000000"
+        ),
+    ] {
+        admin.select(&statement).await.unwrap();
+    }
+    // Another writer was done with seed 83, so this one repairs it.
+    shared.done.lock().unwrap().insert([83; 16]);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(90), async {
+        tokio::join!(
+            store_typed(combined, seeded(82, &[10, 11, 12]), ONE),
+            store_typed(repairing, seeded(83, &[20, 21, 22]), ONE),
+        )
+    })
+    .await
+    .expect("both batches are stored within 90 s");
+    let took = started.elapsed();
+    assert_eq!(stored_rows(&admin, 82).await, once_each(3));
+    assert_eq!(stored_rows(&admin, 83).await, once_each(3));
+    assert!(shared.writing.lock().unwrap().is_empty());
+
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let log = admin
+        .select(&format!(
+            "SELECT query_id, query_kind, toUnixTimestamp64Micro(event_time_microseconds) - \
+             query_duration_ms * 1000, toUnixTimestamp64Micro(event_time_microseconds), \
+             if(query LIKE '%FORMAT Native%', '82', '83'), \
+             lower(extract(query, 'unhex\\\\(.([0-9A-Fa-f]{{32}})')), \
+             replaceRegexpAll(substring(query, 1, 60), '\\\\s+', ' ') \
+             FROM system.query_log WHERE type = 'QueryFinish' AND query NOT LIKE '%query_log%' \
+             AND event_time_microseconds >= now64(6) - {} \
+             AND (query_id LIKE 'struct-observations-%' OR query LIKE '%{db}.observation_events%' \
+             OR query LIKE '%`{db}`.`observation_events`%') \
+             ORDER BY event_time_microseconds FORMAT TSV",
+            took.as_secs() + 2
+        ))
+        .await
+        .unwrap();
+    let rows: Vec<Vec<&str>> = log.lines().map(|line| line.split('\t').collect()).collect();
+    let micros = |text: &str| text.parse::<u64>().unwrap();
+    // Each seed's insert that ClickHouse kept running past the writer's 4 s: (seed, start, end).
+    let slow: Vec<(u8, u64, u64)> = rows
+        .iter()
+        .filter(|row| {
+            row[0].starts_with("struct-observations-")
+                && row[1] == "Insert"
+                && micros(row[3]) - micros(row[2]) > 5_000_000
+        })
+        .map(|row| (row[4].parse().unwrap(), micros(row[2]), micros(row[3])))
+        .collect();
+    assert_eq!(slow.len(), 2, "both inserts outlived their answers:\n{log}");
+    let mut after = 0;
+    for &(seed, start, end) in &slow {
+        let seed_hex = hex::encode([seed; 16]);
+        for read in rows
+            .iter()
+            .filter(|row| row[1] == "Select" && row[5] == seed_hex)
+        {
+            // A read of the seed's rows once its insert started waits for that insert to end.
+            if micros(read[2]) > start {
+                assert!(
+                    micros(read[2]) >= end,
+                    "seed {seed}: a stored-row read before its insert finished:\n{log}"
+                );
+                after += 1;
+            }
+        }
+    }
+    assert!(after >= 2, "{log}");
+    writeln!(
+        std::io::stdout().lock(),
+        "gave up after 4 s; inserts (seed, ms in ClickHouse) {:?}; {after} stored-row reads \
+         after they started, each after its insert ended; {:.1} s in all\n{log}",
+        slow.iter()
+            .map(|&(seed, start, end)| (seed, (end - start) / 1_000))
+            .collect::<Vec<_>>(),
+        took.as_secs_f64()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
