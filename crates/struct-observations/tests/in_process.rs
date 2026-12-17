@@ -2307,3 +2307,177 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
 }
+
+/// Use ClickHouse's own RowBinary decoder as the reference for every column.
+/// Service cardinalities straddle both dictionary index width changes. The
+/// default empty entry also takes a slot in the Native dictionary.
+fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::combine::Rows {
+    use struct_observations::typed::{names_and_types, rowbinary_string, EVENT_COLUMNS};
+
+    let seed = [seed; 16];
+    let mut rows = Vec::new();
+    let positions: Vec<u16> = (0..count).map(|i| u16::try_from(i).unwrap()).collect();
+    for &position in &positions {
+        let i = u64::from(position);
+        let service = if count == 512 {
+            ["", "a", "b", "a"][(i % 4) as usize].to_string()
+        } else {
+            format!("service-{i}")
+        };
+        rows.extend(rowbinary_string(&service));
+        for value in [i % 7, i + 1, i + 2, BASE + (i * 17 % 61) * 1_000_000_000] {
+            rows.extend(value.to_le_bytes());
+        }
+        rows.extend(u128::from(i + 3).to_le_bytes());
+        rows.extend((i + 4).to_le_bytes());
+        rows.push(1);
+        rows.extend((i + 5).to_le_bytes());
+        rows.extend(seed);
+        rows.extend(position.to_le_bytes());
+        rows.extend(u32::from(position).to_le_bytes());
+        for slot in 0..8 {
+            rows.extend((slot - i64::from(position)).to_le_bytes());
+        }
+        for slot in 0..8 {
+            rows.extend((f64::from(slot) - f64::from(position) * 0.25).to_le_bytes());
+        }
+        rows.push(position as u8);
+        for slot in 0..8 {
+            if slot == 0 && position == 0 && wide > 0 {
+                rows.extend(rowbinary_string(&"w".repeat(wide)));
+            } else {
+                rows.extend(rowbinary_string(&format!("value-{i}-{slot}")));
+            }
+        }
+    }
+    struct_observations::combine::Rows {
+        seed,
+        count,
+        positions,
+        days: [BASE / 86_400_000_000_000].into_iter().collect(),
+        header: names_and_types(&[], &EVENT_COLUMNS),
+        rows,
+        held: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("dictionaries_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let db = &settings.database;
+    let writer = ClickHouse::with_bounds(settings.clone(), 8, 512 << 20)
+        .unwrap()
+        .combining(Combine::OPEN_SOURCE.within(512 << 20));
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for table in ["observation_events", "reference_events"] {
+        writer
+            .select(&format!(
+                "CREATE TABLE {db}.{table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9), \
+                 INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+                 ENGINE = MergeTree ORDER BY (ServiceName, Timestamp) \
+                 SETTINGS non_replicated_deduplication_window = 10000"
+            ))
+            .await
+            .unwrap();
+    }
+    let counts = [255, 256, 65_535, 65_536, 512];
+    for (index, count) in counts.into_iter().enumerate() {
+        let mut input = mixed_events(index as u8 + 1, count, 0);
+        let reference = [input.header.as_slice(), &input.rows].concat();
+        writer
+            .insert_direct("reference_events", &EVENT_COLUMNS, false, reference.into())
+            .await
+            .unwrap();
+        let bytes = input.rows.capacity() + input.header.capacity();
+        input.held = Some(writer.reserve(bytes).await.unwrap());
+        let started = Instant::now();
+        let write = writer.combiner().unwrap().write(&EVENT_COLUMNS, input);
+        assert!(matches!(within(write).await, Written::Stored));
+        if index == 0 {
+            assert!(started.elapsed() >= Duration::from_millis(950));
+        }
+    }
+    let actual = format!("{db}.observation_events");
+    let expected = format!("{db}.reference_events");
+    let total: usize = counts.iter().sum();
+    let count = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {actual} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(count.trim(), format!("{total}\t{total}"));
+    let difference = writer
+        .select(&format!(
+            "SELECT count() FROM (SELECT * EXCEPT IngestedAt FROM {expected} \
+             EXCEPT ALL SELECT * EXCEPT IngestedAt FROM {actual}) FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(difference.trim(), "0");
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let inserts = writer
+        .select(&format!(
+            "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
+             AND position(query, 'FORMAT Native') > 0 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(inserts.trim(), "5");
+    writer
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    const BUDGET: usize = 16 << 20;
+    let options = Combine::OPEN_SOURCE.within(BUDGET);
+    assert_eq!(options.max_bytes, 4 << 20);
+    assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 128 << 20);
+    let (stand, endpoint) = stand().await;
+    let writer = ClickHouse::with_bounds(settings(&endpoint), 2, BUDGET)
+        .unwrap()
+        .combining(options);
+    stand.hold("observation_events");
+    stand.fail_next("observation_events", 1);
+    let mut input = mixed_events(61, 512, 128 << 10);
+    let bytes = input.rows.capacity() + input.header.capacity();
+    input.held = Some(writer.reserve(bytes).await.unwrap());
+    let worker = writer.clone();
+    let producer =
+        tokio::spawn(async move { worker.combiner().unwrap().write(&EVENT_COLUMNS, input).await });
+    until(|| stand.holding() == 1).await;
+    producer.abort();
+    assert!(matches!(producer.await, Err(error) if error.is_cancelled()));
+    assert!(writer.try_reserve(BUDGET - bytes + 1024).is_none());
+    stand.release();
+    drop(within(writer.reserve(BUDGET)).await.unwrap());
+    let attempts = stand.inserts_into("observation_events");
+    assert_eq!(stand.failures_left("observation_events"), 0);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(native_rows(&attempts[0]), 512);
+}
