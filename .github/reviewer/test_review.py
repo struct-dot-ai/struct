@@ -183,6 +183,14 @@ class Flow(unittest.TestCase):
                 self.advance_main(dict(filename=name, status="modified"))
                 self.collect()
 
+    def test_image_and_embedded_web_changes_overlap_in_both_directions(self):
+        for reviewed, changed in (("web/app/main.ts", "image/Dockerfile"),
+                                  ("image/Dockerfile", "web/app/main.ts")):
+            self.api.rows["pulls/3/files"][0]["filename"] = reviewed
+            with self.subTest(path=changed), self.assertRaisesRegex(context.Skip, "Main changed"):
+                self.advance_main(dict(filename=changed, status="modified"))
+                self.collect()
+
     def test_related_incomplete_or_rewritten_base_drops_delivery(self):
         self.api.rows["pulls/3/files"][0]["filename"] = "docs/guide.md"
         other = dict(filename="crates/lib.rs", status="modified")

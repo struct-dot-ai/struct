@@ -82,7 +82,15 @@ def unchanged_scope(api, pr, current):
     # Match CI's cross-directory dependencies, including offline CLI topics
     # and the Rust API. Load only the helper from the pinned trusted checkout.
     scope = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/ci_scope.py"))["scope"]
-    return scope(changed).isdisjoint(scope(reviewed))
+    def consumers(names):
+        jobs = set(scope(names))
+        # The standalone image embeds both the web build and Rust binaries
+        # even when CI exercises these parts with separate jobs.
+        if any(name.startswith(("web/", "image/", "crates/")) for name in names):
+            jobs.add("standalone-image")
+        return jobs
+
+    return consumers(changed).isdisjoint(consumers(reviewed))
 
 
 def current_pr(api, number):
