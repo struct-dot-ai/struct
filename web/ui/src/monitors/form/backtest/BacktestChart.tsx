@@ -21,7 +21,7 @@
  */
 
 import type { MonitorThreshold } from '../../models';
-import type { MonitorPreviewBucket, MonitorPreviewGroupResult } from '../backtest/models';
+import type { MonitorPreviewBucket, MonitorPreviewGroupResult } from './models';
 import { useMemo } from 'react';
 import {
   Area,

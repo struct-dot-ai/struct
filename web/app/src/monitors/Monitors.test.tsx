@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
+import { readExploreLink } from 'struct-web-ui/explore';
 import { SessionContext } from '../session';
 import { json, ME, stubServer, type SentRequest } from '../test/server';
 import { MonitorPage, MonitorsPage } from './Monitors';
@@ -135,6 +136,41 @@ describe('Monitors', () => {
           p.get('alerts_only') === 'true'
       )
     ).toBe(true);
+  });
+
+  it('opens a condition monitor’s rule in Explore over the page’s window', async () => {
+    const condition = {
+      version: 'struct-condition/1',
+      kind: 'monitor',
+      queries: [
+        { name: 'A', signal: 'logs', filter: "service.name = 'cart'", aggregation: 'count()' },
+      ],
+      window: '5m',
+      cadence: '1m',
+      detect: { kind: 'threshold', on: 'A', op: '>', value: 3 },
+    };
+    const ruled = {
+      ...monitor,
+      sourceType: 'condition',
+      sourceConfig: { condition, preset: null },
+    };
+    stubServer((request) =>
+      request.url.startsWith('/api/monitors/m1?') || request.url === '/api/monitors/m1'
+        ? json(200, ruled)
+        : answer(request)
+    );
+    visit('/monitors/m1');
+    const link = await screen.findByRole('link', { name: 'Open in Explore' });
+    const href = new URL(link.getAttribute('href') ?? '', 'https://example.test');
+    expect(href.pathname).toBe('/explore');
+    const opened = readExploreLink(href.searchParams);
+    expect(JSON.parse(opened.text)).toMatchObject({
+      kind: 'query',
+      result: 'time_series',
+      step: '5m',
+      queries: condition.queries,
+      output: 'A',
+    });
   });
 
   it('uses identical filters and repeated states for firing rows and the count, and opens a firing in place', async () => {
