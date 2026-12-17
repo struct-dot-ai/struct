@@ -1156,6 +1156,7 @@ pub fn write_spans(
     index: usize,
 ) -> Vec<u8> {
     let mut out = names_and_types(batch.prefix.columns, &SPAN_COLUMNS);
+    out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     for input in plan.insert_inputs(index) {
         write_span_rows(&mut out, batch, &inputs[input]);
     }

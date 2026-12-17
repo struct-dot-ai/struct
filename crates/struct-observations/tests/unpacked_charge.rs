@@ -395,6 +395,8 @@ fn held(payload: &[u8], known: &[String], refusals: bool) -> (usize, usize, usiz
 
 /// A legal resource attribute or span text of 4,096 characters.
 static LONG_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "a".repeat(4_096));
+static FOUR_BYTE_TEXT: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| "\u{1F600}".repeat(4_096));
 
 #[test]
 fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
@@ -546,6 +548,12 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             "spans of 256 contributions, no fields, a 2,048-character trace state and status message",
             spans(0),
             spans_saying(MAX_RECORDS, 256, 0, &LONG_NAME[..2_048]),
+        ),
+        (
+            "spans of 129 contributions, no fields, a trace state and status message of 4,096 \
+             four-byte characters",
+            spans(0),
+            spans_saying(MAX_RECORDS, 129, 0, &FOUR_BYTE_TEXT),
         ),
     ];
     let all = cases
