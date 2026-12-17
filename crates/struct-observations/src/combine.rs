@@ -227,6 +227,15 @@ impl Seen {
         }
     }
 
+    fn acknowledge(&mut self, seed: [u8; 16], signature: Signature, inserted: Option<Instant>) {
+        if let Some(at) = inserted {
+            self.remember(seed, State::Stored(at, signature));
+        } else {
+            // A historical duplicate does not consume a new slot in the floor.
+            self.states.remove(&seed);
+        }
+    }
+
     /// Forget the seeds remembered longer than `retain` ago, except the newest `keep` and one
     /// being written again.
     fn forget_before(&mut self, now: Instant) {
@@ -389,6 +398,10 @@ async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSe
         .collect()
 }
 
+fn fits_rows(current: usize, next: usize) -> bool {
+    next <= typed::MAX_INSERT_ROWS.saturating_sub(current)
+}
+
 async fn serve(
     clickhouse: ClickHouse,
     mut jobs: mpsc::UnboundedReceiver<Job>,
@@ -409,16 +422,19 @@ async fn serve(
         };
         let deadline = tokio::time::Instant::now() + combine.wait;
         let mut bytes = first.rows.header.len() + first.rows.rows.len();
+        let mut count = first.rows.count;
         let mut days = first.rows.days.clone();
         let mut group = vec![first];
-        while bytes < combine.max_bytes {
+        while bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
             match tokio::time::timeout_at(deadline, jobs.recv()).await {
                 Ok(Some(job))
                     if job.rows.header == group[0].rows.header
                         && bytes + job.rows.rows.len() <= combine.max_bytes
+                        && fits_rows(count, job.rows.count)
                         && typed::try_add_days(&mut days, &job.rows.days) =>
                 {
                     bytes += job.rows.rows.len();
+                    count += job.rows.count;
                     group.push(job);
                 }
                 Ok(Some(job)) => {
@@ -507,7 +523,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
     let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
     let jobs = &group;
-    crate::run::until_ok_since(
+    let recent = crate::run::until_ok_since(
         started,
         "insert into observation_events (combined)",
         || async move {
@@ -526,10 +542,11 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                                 return Err(error);
                             }
                         }
+                        return Ok(false);
                     }
-                    Ok(())
+                    Ok(true)
                 }
-                other => other,
+                other => other.map(|()| true),
             }
         },
     )
@@ -537,7 +554,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let now = Instant::now();
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
-        seen.remember(job.rows.seed, State::Stored(now, job.signature));
+        seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
         let _ = job.claim.send(Some(job.signature));
     }
 }
@@ -742,6 +759,24 @@ mod tests {
         seen.forget_before(start + Duration::from_secs(300));
         assert!(!seen.states.contains_key(&[1; 16]));
         assert!(matches!(seen.states.get(&[2; 16]), Some(State::Stored(..))));
+    }
+
+    #[test]
+    fn complete_batches_respect_the_row_limit() {
+        assert!(fits_rows(15 * 4096, 4096));
+        assert!(!fits_rows(16 * 4096, 4096));
+        assert!(!fits_rows(typed::MAX_INSERT_ROWS - 1, 2));
+    }
+
+    #[test]
+    fn a_historical_confirmation_does_not_evict_a_newer_batch() {
+        let mut seen = Seen::new(Duration::from_secs(300), 1);
+        let start = Instant::now();
+        seen.acknowledge([2; 16], [0; 32], Some(start));
+        seen.acknowledge([1; 16], [0; 32], None);
+        seen.forget_before(start + Duration::from_secs(600));
+        assert!(seen.states.contains_key(&[2; 16]));
+        assert!(!seen.states.contains_key(&[1; 16]));
     }
 
     #[test]

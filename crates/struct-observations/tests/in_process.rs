@@ -2055,7 +2055,8 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     let table = format!("{db}.observation_events");
     writer
         .select(&format!(
-            "CREATE TABLE {table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9)) \
+            "CREATE TABLE {table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
              ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
              ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
              EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
@@ -2067,6 +2068,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         let events = checked_with(&batch, &[ONE_INT]);
         let held = writer.reserve(events.event_insert_bytes(0)).await.unwrap();
         let mut rows = events.event_rows().unwrap();
+        assert_eq!(rows.rows.capacity(), events.event_insert_bytes(0));
         rows.held = Some(held);
         let combiner = writer.combiner().unwrap();
         within(combiner.write(&EVENT_COLUMNS, rows)).await
@@ -2097,6 +2099,35 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
     assert_eq!(actual.trim(), "4\t4");
+    // A dense recent interval overflows the bounded startup aggregate. An
+    // absent seed must still progress via an indexed position lookup.
+    writer
+        .select(&format!(
+            "INSERT INTO {table} (BatchSeed, Timestamp) \
+             SELECT MD5(toString(number)), now64(9) FROM numbers(100001)"
+        ))
+        .await
+        .unwrap();
+    drop(writer);
+    let writer = connect();
+    let Written::Separately(recovery) = send(&writer, 21).await else {
+        panic!("overflow must verify an uncached seed before writing it");
+    };
+    let combiner = writer.combiner().unwrap();
+    let saved = within(combiner.stored_positions(&writer, recovery.seed()))
+        .await
+        .unwrap();
+    assert!(saved.is_empty());
+    let batch = seeded(21, &[201, 202]);
+    let events = checked_with(&batch, &[ONE_INT]);
+    let body = events.missing_event_rows(&saved).unwrap();
+    within(writer.insert_held("observation_events", &EVENT_COLUMNS, body.into()))
+        .await
+        .unwrap();
+    recovery.stored(true);
+    assert!(matches!(send(&writer, 21).await, Written::Stored));
+    let saved = combiner.stored_positions(&writer, [21; 16]).await.unwrap();
+    assert_eq!(saved, [0, 1].into_iter().collect());
     writer
         .select(&format!("DROP DATABASE {db} SYNC"))
         .await
