@@ -79,4 +79,11 @@ impl<A: Admission> Ingest<A> {
             native_check_gate: None,
         }
     }
+
+    /// The same state with `bodies` gzip permits in place of the replica's fixed
+    /// [`MAX_CONCURRENT_GZIP_BODIES`]. The open-source server sizes it from its machine.
+    pub fn with_gzip_bodies(mut self, bodies: usize) -> Self {
+        self.gzip_permits = Arc::new(Semaphore::new(bodies));
+        self
+    }
 }

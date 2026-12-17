@@ -51,7 +51,8 @@ Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 
 ## OTLP-18 — Refuse excess work while still answering probes
 
-The default `STRUCT_INGEST_MAX_IN_FLIGHT` is 64. When all permits are held, the next otherwise
+The open-source server's default `STRUCT_INGEST_MAX_IN_FLIGHT` is 32 per core, at least 64 and at
+most what 1/32 of memory holds at 2 MiB a request. When all permits are held, the next otherwise
 admissible request gets 503 with `Retry-After: 2`. For example, with a limit of one, holding the
 collector response to the first export is enough to refuse the second. `GET /health` still answers 200
 throughout.
