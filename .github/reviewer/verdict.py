@@ -600,6 +600,10 @@ def decisions(result, old, state, comments, warnings, context):
     return rows
 
 
+def evidence_gaps(row):
+    return [field for field in CELLS if row[field]["status"] in {"missing", "fail"}]
+
+
 def matrix(result, old, state, warnings, updates):
     """Render the reviewer's evidence. Surface contradictory output as a warning."""
     repo = state["repository"]
@@ -623,11 +627,9 @@ def matrix(result, old, state, warnings, updates):
                 title += f" ({decision['id']})"
         else:
             require(not row["decision_key"])
-        gaps, columns = [], []
+        gaps, columns = evidence_gaps(row), []
         for field in CELLS:
             status, detail = row[field]["status"], row[field]["detail"]
-            if status in {"missing", "fail"}:
-                gaps.append(field)
             if field == "live":
                 detail = detail.replace(state["head_sha"], state["head_sha"][:12])
             display = "N/A" if status == "na" else status.capitalize()
@@ -737,6 +739,16 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
         location = f" · {md(item['path'])} L{item['line']}" if item["path"] else ""
         lines.append(f"- {LEVELS[severity]} {evidence(item['body'], context['repository'])}{location}")
     adverse = any(f["severity"] != "INFO" for f in pending.values())
+    # Even if an unresolved decision stops the full report, an explicit
+    # failure must supersede an earlier approval on the same revision.
+    contradictions = []
+    if not adverse:
+        for row in result["requirements"]:
+            gaps = evidence_gaps(row)
+            if gaps or row["change"] == "unclear":
+                issue = "missing or failed evidence for " + ", ".join(gaps) if gaps else "unclear intent"
+                contradictions.append(f"- {LEVELS['WARNING']} {md(row['title'])} · {issue}.")
+        lines.extend(contradictions)
     state = previous
     if adverse:
         state = dict(previous) if previous else {
@@ -771,7 +783,7 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
                 f["key"] for f in state["findings"] if f["severity"] != "INFO"
             )
     return {"summary": summary, "findings": [], "state": state, "details": details,
-            "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
+            "verdict": "REQUEST_CHANGES" if adverse or contradictions else "COMMENT"}
 
 
 def evaluate(result, context, *, run_id=0):

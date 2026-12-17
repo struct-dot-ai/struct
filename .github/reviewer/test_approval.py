@@ -109,6 +109,19 @@ class Delivery(unittest.TestCase):
                 result["findings"] = [finding("INFO", "")]
                 self.assertEqual(self.submit(result=result, prior_approval=True), "superseded")
 
+    def test_early_return_preserves_explicit_failure_on_same_head(self):
+        from test_verdict import cell
+        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
+        previous = run.evaluate(dict(sample_result(), decisions=[decision]), snapshot(number=3))["state"]
+        result = sample_result()
+        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
+        result["resolved"] = [dict(key="deadline", verified=False, evidence="No change verified.")]
+        self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
+        self.assertEqual(self.submit(result=dict(sample_result(), complete=False,
+                                                 requirements=result["requirements"]),
+                                     prior_approval=True), "superseded")
+
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")
