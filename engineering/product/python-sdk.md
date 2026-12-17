@@ -202,6 +202,7 @@ See the tests `test_libraries_ddtrace_instruments_are_left_to_it`,
 `test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_it`,
 `test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init`,
 `test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace`,
+`test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap_is_patched_after_it`,
 `test_shutting_down_inside_ddtrace_run_bootstrap_leaves_nothing_patched_after_it`,
 `test_shutting_down_inside_ddtrace_run_bootstrap_leaves_litellm_unwrapped` and, with real ddtrace
 3.19.9, 4.15.0 and 4.17.2,
