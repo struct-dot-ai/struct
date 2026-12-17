@@ -134,9 +134,22 @@ search. In the five-log fixture, finding the newest two requires looking past th
 newest minute. Check the ClickHouse query log for two windows and one estimate of the remaining range.
 This catches unnecessary scans that a correct result alone cannot reveal.
 
-See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`.
+A window's time is also a fixed cost: ClickHouse parses and plans its statements whatever they
+read. A typed read of wide encodings can spend most of a second on that, and counted per row it
+would hold every window near a minute, so an hour of 100 large spans took more than the query
+route's 60 seconds. The estimate plans the same statements and reads no data, so the time
+ClickHouse says it took is taken off each window's time before its rate per row is worked out.
+Planning time varies by about its own size between statements, so a window whose remaining time
+is no more than the planning time gives no rate, and the next window grows as if none were known.
+
+See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`,
+`a_window_s_planning_time_is_not_counted_per_row`,
+`a_window_whose_time_past_the_plan_is_within_its_variation_gives_no_rate` and
+`field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields`.
 
 Verified by: [raw_walk_clickhouse.rs](../../crates/struct-api/tests/raw_walk_clickhouse.rs)
+Verified by: [windows.rs](../../crates/struct-ql/src/windows.rs)
+Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
 
 ## STORE-READ-5 — Read every field of a typed record, up to 121
 
@@ -157,6 +170,13 @@ checks it in one pass over the contributions, keeping each field's last capture 
 groups each contribution's encoding and states only, with field names numbered for the read, so a
 count over 100 spans of 256 contributions of 121 fields stays within the query route's time and
 memory limits.
+
+A span read whose encodings set more than 256 attributes would outgrow ClickHouse's 256 KiB
+statement limit with an expression for each field. It reads them from lists of numbers instead:
+for each encoding, where each attribute's value sits, its position for its state and its rank in
+the map's order, with the names in a bound parameter. A span's contributions merge in order, the
+last value set winning, and the field-state checks read the same lists. The statement then grows
+with the encodings, not their fields: one of 17 encodings and 1,936 names is about 16 KB.
 
 See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`,

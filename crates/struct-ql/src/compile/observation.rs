@@ -64,6 +64,12 @@ const MAX_SPAN_FIELD_STATES: usize = 128;
 /// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
 /// values sit in the numbered slot columns.
 const HEAD_FIELDS: usize = 8;
+/// A span read whose encodings set more attributes than this, fields and statics counted per
+/// encoding, builds its attribute map from arrays ([`Wide`]): a column a name would take the
+/// statement past ClickHouse's 256 KiB `max_query_size` on a span of many wide encodings.
+const WIDE_ATTRIBUTES: usize = 256;
+/// The grouped column a wide map's merged entries travel in, by rank.
+const WIDE_COLUMN: &str = "__wide";
 /// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
 /// columns. The codec's 128 attributes, less the 3 code location and 4 capture metadata
 /// attributes every native record also carries.
@@ -1112,6 +1118,208 @@ fn by_encoding(
     format!("multiIf({}, {otherwise})", branches.join(", "))
 }
 
+/// Where a [`Wide`] entry's text comes from: a slot of the row, or the encoding's static value.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Int = 1,
+    Float = 2,
+    Str = 3,
+    Bool = 4,
+    TailInt = 5,
+    TailFloat = 6,
+    TailBool = 7,
+    TailStr = 8,
+    Static = 9,
+}
+
+/// A slot's source and its index: the column's number, the bit of `Bools`, or the tail element.
+fn slot_source(slot: &str) -> Option<(Source, usize)> {
+    let (source, index) = if let Some((column, element)) = slot.split_once('.') {
+        let source = match column {
+            "Bools" => Source::Bool,
+            "TailInts" => Source::TailInt,
+            "TailFloats" => Source::TailFloat,
+            "TailBools" => Source::TailBool,
+            "TailStrs" => Source::TailStr,
+            _ => return None,
+        };
+        (source, element)
+    } else if let Some(n) = slot.strip_prefix("Int") {
+        (Source::Int, n)
+    } else if let Some(n) = slot.strip_prefix("Float") {
+        (Source::Float, n)
+    } else {
+        (Source::Str, slot.strip_prefix("Str")?)
+    };
+    let index: usize = index.parse().ok()?;
+    let head = matches!(source, Source::Int | Source::Float | Source::Str);
+    (!head || (1..=HEAD_FIELDS).contains(&index)).then_some((source, index))
+}
+
+/// One [`Wide`] entry: the name's rank, where its text comes from, the index there, and the
+/// field's position ([`NO_FIELD`] for a static).
+type WideEntry = (usize, Source, usize, usize);
+
+/// The attribute map of a span read of many wide encodings, built from arrays: each encoding's
+/// entries (the rank of the name in the map's order, where the text comes from, and the field's
+/// position for its state) are lists of numbers ([`encoding_lists`]), so the statement's size
+/// doesn't grow with its fields.
+struct Wide {
+    /// Per encoding: its number and its entries. A static's index is into `statics`.
+    encodings: Vec<(u64, Vec<WideEntry>)>,
+    /// Every encoding's static texts, in order.
+    statics: Vec<String>,
+}
+
+/// The state code of the field at position `p` (a lambda's argument) of `row`, as [`state_sql`]
+/// reads it at a known position. A position past the tail reads 0.
+fn state_at_sql(p: &str, row: &str) -> String {
+    format!(
+        "if({p} < {HEAD_FIELDS}, bitAnd(bitShiftRight({row}.o_StatePack, {STATE_BITS} * {p}), {}), toUInt32({row}.o_TailStates[toInt64({p}) - {}]))",
+        (1u32 << STATE_BITS) - 1,
+        HEAD_FIELDS - 1
+    )
+}
+
+/// A position no field has: its state reads 0, as a static's does.
+const NO_FIELD: usize = 4096;
+
+/// The list of numbers of the encoding at place `at` (1-based, by [`encoding_places`]; 0 for
+/// none, an empty list). A read that binds its arrays sends every list in one flat parameter
+/// and writes each encoding's start and length; else they are constants.
+fn encoding_lists(lists: &[Vec<usize>], ty: &str, at: &str, arrays: &mut EncodingArrays) -> String {
+    let Some(params) = arrays.params else {
+        let constants: Vec<String> = lists
+            .iter()
+            .map(|list| {
+                let items: Vec<String> = list.iter().map(usize::to_string).collect();
+                format!("[{}]", items.join(", "))
+            })
+            .collect();
+        return format!(
+            "CAST([{}], 'Array(Array({ty}))')[{at}]",
+            constants.join(", ")
+        );
+    };
+    let (mut starts, mut lens, mut flat) = (Vec::new(), Vec::new(), Vec::new());
+    for list in lists {
+        starts.push((flat.len() + 1).to_string());
+        lens.push(list.len().to_string());
+        flat.extend(list.iter().map(|n| ParamValue::Int(*n as i128)));
+    }
+    // Bound as `Array(UInt64)`, which the client sends as request-local data when it is large.
+    let flat = arrays.bind(params, flat, "Array(UInt64)");
+    format!(
+        "CAST(arraySlice({flat}, [{}][{at}], [{}][{at}]), 'Array({ty})')",
+        starts.join(", "),
+        lens.join(", ")
+    )
+}
+
+/// `numbers` as a constant `Array(UInt32)`.
+fn uint32_list(numbers: &[usize]) -> String {
+    let items: Vec<String> = numbers.iter().map(usize::to_string).collect();
+    format!("CAST([{}], 'Array(UInt32)')", items.join(", "))
+}
+
+/// A row's encoding's place among `numbers` (1-based), else 0.
+fn encoding_places(numbers: &[u64], row: &str, arrays: &mut EncodingArrays) -> String {
+    let cases: Vec<(u64, String)> = numbers
+        .iter()
+        .enumerate()
+        .map(|(index, number)| (*number, (index + 1).to_string()))
+        .collect();
+    by_encoding(&cases, "0", row, arrays)
+}
+
+impl Wide {
+    /// A row's set entries, `Array(Tuple(UInt32, String))`: each name's rank and text.
+    fn entries(&self, row: &str, arrays: &mut EncodingArrays) -> String {
+        let numbers: Vec<u64> = self.encodings.iter().map(|(n, _)| *n).collect();
+        let at = encoding_places(&numbers, row, arrays);
+        let mut column = |pick: fn(&WideEntry) -> usize, ty: &str| {
+            let lists: Vec<Vec<usize>> = self
+                .encodings
+                .iter()
+                .map(|(_, entries)| entries.iter().map(pick).collect())
+                .collect();
+            encoding_lists(&lists, ty, &at, arrays)
+        };
+        let ranks = column(|e| e.0 + 1, "UInt32");
+        let sources = column(|e| e.1 as usize, "UInt8");
+        let indexes = column(|e| e.2, "UInt32");
+        let positions = column(|e| e.3, "UInt32");
+        let used: BTreeSet<Source> = self
+            .encodings
+            .iter()
+            .flat_map(|(_, entries)| entries.iter().map(|e| e.1))
+            .collect();
+        let most = |source: Source| {
+            self.encodings
+                .iter()
+                .flat_map(|(_, entries)| entries.iter())
+                .filter(|e| e.1 == source)
+                .map(|e| e.2)
+                .max()
+                .unwrap_or(0)
+        };
+        let head = |prefix: &str, source: Source| {
+            let columns: Vec<String> = (1..=most(source))
+                .map(|n| format!("{row}.o_{prefix}{n}"))
+                .collect();
+            format!("[{}][i]", columns.join(", "))
+        };
+        let mut branches = Vec::new();
+        for source in &used {
+            let text = match source {
+                Source::Int => format!("toString({})", head("Int", Source::Int)),
+                Source::Float => float_text_sql(&head("Float", Source::Float)),
+                Source::Str => head("Str", Source::Str),
+                Source::Bool => {
+                    format!("if(bitAnd(bitShiftRight({row}.o_Bools, i), 1) = 1, 'true', 'false')")
+                }
+                Source::TailInt => format!("toString({row}.o_TailInts[i])"),
+                Source::TailFloat => float_text_sql(&format!("{row}.o_TailFloats[i]")),
+                Source::TailBool => format!("if({row}.o_TailBools[i], 'true', 'false')"),
+                Source::TailStr => format!("{row}.o_TailStrs[i]"),
+                Source::Static => format!("{}[i]", arrays.strings(self.statics.iter())),
+            };
+            branches.push(format!("k = {}, {text}", *source as u8));
+        }
+        let set = format!(
+            "if(k = {}, 1, {} IN (0, {TRUNCATED}))",
+            Source::Static as u8,
+            state_at_sql("p", row)
+        );
+        format!(
+            "arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3, arrayMap((rank, k, i, p) -> tuple(rank, multiIf({}, ''), toUInt8({set})), {ranks}, {sources}, {indexes}, {positions})))",
+            branches.join(", ")
+        )
+    }
+
+    /// The map from `entries`, a set of `(rank, text)` pairs, and the per-name columns of the
+    /// names not built from them.
+    fn map(&self, entries: &str, names: &str, columns: &[(usize, usize)]) -> String {
+        let all = if columns.is_empty() {
+            entries.to_string()
+        } else {
+            let others: Vec<String> = columns
+                .iter()
+                .map(|(rank, index)| {
+                    format!("tuple(toUInt32({}), a{index}, toUInt8(p{index}))", rank + 1)
+                })
+                .collect();
+            format!(
+                "arrayConcat({entries}, arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3 = 1, [{}])))",
+                others.join(", ")
+            )
+        };
+        format!(
+            "CAST(arrayMap(es -> mapFromArrays(arrayMap(e -> {names}[e.1], es), arrayMap(e -> e.2, es)), [arraySort(e -> e.1, {all})])[1], '{MAP}')"
+        )
+    }
+}
+
 fn raw_alias(column: &str) -> String {
     column.trim_matches('`').replace('.', "")
 }
@@ -1639,41 +1847,80 @@ impl<'c> TypedRead<'c> {
         // Each name gets a number for this read, so the grouped contributions hold only their
         // encoding and states; names and their lengths stay in constants.
         let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut name_lens: Vec<String> = Vec::new();
-        let mut ids: Vec<String> = Vec::new();
-        let mut states: Vec<(u64, String)> = Vec::new();
-        let mut indexes: Vec<(u64, String)> = Vec::new();
+        let mut name_lens: Vec<usize> = Vec::new();
+        let mut ids: Vec<Vec<usize>> = Vec::new();
+        let mut positions: Vec<Vec<usize>> = Vec::new();
         for e in &self.encodings {
             let names = e
                 .attribute_fields()
                 .map(|f| f.name.as_str())
                 .chain(e.statics.iter().map(|(name, _)| name.as_str()));
-            let numbered: Vec<String> = names
-                .map(|name| {
-                    let next = numbers.len() + 1;
-                    let number = *numbers.entry(name).or_insert_with(|| {
-                        name_lens.push((json_string(name).len() + 2).to_string());
-                        next
-                    });
-                    number.to_string()
+            ids.push(
+                names
+                    .map(|name| {
+                        let next = numbers.len() + 1;
+                        *numbers.entry(name).or_insert_with(|| {
+                            name_lens.push(json_string(name).len() + 2);
+                            next
+                        })
+                    })
+                    .collect(),
+            );
+            positions.push(
+                e.attribute_fields()
+                    .map(|f| f.position)
+                    .chain(e.statics.iter().map(|_| NO_FIELD))
+                    .collect(),
+            );
+        }
+        let encoding_numbers: Vec<u64> = self.encodings.iter().map(|e| e.number).collect();
+        let index = encoding_places(&encoding_numbers, "r", arrays);
+        let (states, ids, name_lens) = if self.wide_fields() {
+            let positions = encoding_lists(&positions, "UInt32", &index, arrays);
+            let states = format!(
+                "arrayMap(p -> toUInt8({}), {positions})",
+                state_at_sql("p", "r")
+            );
+            let ids = encoding_lists(&ids, "UInt32", "c.2", arrays);
+            let lens = name_lens
+                .iter()
+                .map(|n| ParamValue::Int(*n as i128))
+                .collect();
+            let name_lens = match arrays.params {
+                Some(params) => format!(
+                    "CAST({}, 'Array(UInt32)')",
+                    arrays.bind(params, lens, "Array(UInt64)")
+                ),
+                None => uint32_list(&name_lens),
+            };
+            (states, ids, name_lens)
+        } else {
+            let states: Vec<(u64, String)> = self
+                .encodings
+                .iter()
+                .map(|e| {
+                    let codes: Vec<String> = e
+                        .attribute_fields()
+                        .map(|f| format!("toUInt8({})", state_sql(f.position, "r")))
+                        .chain(e.statics.iter().map(|_| "toUInt8(0)".to_string()))
+                        .collect();
+                    (
+                        e.number,
+                        format!("CAST([{}], 'Array(UInt8)')", codes.join(", ")),
+                    )
                 })
                 .collect();
-            let codes: Vec<String> = e
-                .attribute_fields()
-                .map(|f| format!("toUInt8({})", state_sql(f.position, "r")))
-                .chain(e.statics.iter().map(|_| "toUInt8(0)".to_string()))
+            let states = by_encoding(&states, "CAST([], 'Array(UInt8)')", "r", arrays);
+            let lists: Vec<String> = ids
+                .iter()
+                .map(|list| {
+                    let items: Vec<String> = list.iter().map(usize::to_string).collect();
+                    format!("[{}]", items.join(", "))
+                })
                 .collect();
-            ids.push(format!("[{}]", numbered.join(", ")));
-            indexes.push((e.number, ids.len().to_string()));
-            states.push((
-                e.number,
-                format!("CAST([{}], 'Array(UInt8)')", codes.join(", ")),
-            ));
-        }
-        let states = by_encoding(&states, "CAST([], 'Array(UInt8)')", "r", arrays);
-        let index = by_encoding(&indexes, "0", "r", arrays);
-        let ids = format!("CAST([{}], 'Array(Array(UInt32))')", ids.join(", "));
-        let name_lens = format!("CAST([{}], 'Array(UInt32)')", name_lens.join(", "));
+            let ids = format!("CAST([{}], 'Array(Array(UInt32))')[c.2]", lists.join(", "));
+            (states, ids, uint32_list(&name_lens))
+        };
         let lens: Vec<String> = (0..1usize << STATE_BITS)
             .map(|code| state_text_len(code).to_string())
             .collect();
@@ -1691,11 +1938,38 @@ impl<'c> TypedRead<'c> {
             "notEmpty(arrayFilter(x -> x.2 != 0, es)) AND arrayCount(x -> {kept}, es) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> if({kept}, {name_lens}[x.1] + if(m[x.1] = 2, {truncated}, {lens}[x.2 + 1]), 0), es) <= {MAX_FIELD_STATES_BYTES}"
         );
         Some(format!(
-            "arrayFold((acc, c) -> arrayMap(es -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], [arrayZip({ids}[c.2], c.3)])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, toUInt16({index}), {states}))), CAST(tuple(map(), 0), 'Tuple(Map(UInt32, UInt8), UInt8)')).2"
+            "arrayFold((acc, c) -> arrayMap(es -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], [arrayZip({ids}, c.3)])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, toUInt16({index}), {states}))), CAST(tuple(map(), 0), 'Tuple(Map(UInt32, UInt8), UInt8)')).2"
         ))
     }
 
     fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
+        let any =
+            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))");
+        if self.wide_fields() {
+            // The attributes' positions and entry lengths are lists of numbers: the map exists
+            // when one has a state, within the limit.
+            let numbers: Vec<u64> = self.encodings.iter().map(|e| e.number).collect();
+            let at = encoding_places(&numbers, row, arrays);
+            let (positions, lens): (Vec<Vec<usize>>, Vec<Vec<usize>>) = self
+                .encodings
+                .iter()
+                .map(|e| {
+                    e.attribute_fields()
+                        .map(|f| (f.position, json_string(&f.name).len() + 2))
+                        .unzip()
+                })
+                .unzip();
+            let positions = encoding_lists(&positions, "UInt32", &at, arrays);
+            let lens = encoding_lists(&lens, "UInt32", &at, arrays);
+            let codes: Vec<String> = (0..1usize << STATE_BITS)
+                .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
+                .collect();
+            let state = state_at_sql("p", row);
+            return format!(
+                "toUInt8(if({at} = 0, {any}, arrayExists(p -> {state} != 0, {positions}) AND 1 + arraySum((p, l) -> if({state} != 0, l + [{}][{state} + 1], 0), {positions}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
+                codes.join(", ")
+            );
+        }
         let mut cases: Vec<(u64, String)> = Vec::new();
         for e in &self.encodings {
             let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
@@ -1717,8 +1991,6 @@ impl<'c> TypedRead<'c> {
             }
             cases.push((e.number, format!("({present})")));
         }
-        let any =
-            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))");
         if cases.is_empty() {
             return any;
         }
@@ -2214,6 +2486,73 @@ impl<'c> TypedRead<'c> {
         out
     }
 
+    /// Whether `name`'s value comes from an encoding's fields and statics alone
+    /// ([`TypedRead::row_value`]), not from the binding, the record or the catalog's stamp.
+    fn plain_attribute(&self, name: &str) -> bool {
+        !(code_column(name).is_some()
+            || [
+                "struct.capture.completion",
+                "struct.capture.completion_reason",
+                "struct.capture.metadata_version",
+                CAPTURE_REFS,
+                FIELD_STATES,
+            ]
+            .contains(&name)
+            || self
+                .catalog
+                .stamp
+                .as_ref()
+                .is_some_and(|s| s.attribute == name))
+    }
+
+    /// Whether the encodings set more than [`WIDE_ATTRIBUTES`] attributes, every slot one
+    /// [`slot_source`] reads: the read builds its attribute map and field states from lists of
+    /// numbers, and binds its arrays.
+    fn wide_fields(&self) -> bool {
+        let set: usize = self
+            .encodings
+            .iter()
+            .map(|e| e.attribute_fields().count() + e.statics.len())
+            .sum();
+        set > WIDE_ATTRIBUTES
+            && self
+                .encodings
+                .iter()
+                .flat_map(|e| e.attribute_fields())
+                .all(|f| slot_source(&f.slot).is_some())
+    }
+
+    /// The attribute map from arrays, when the encodings set more than [`WIDE_ATTRIBUTES`]
+    /// attributes and every slot is one [`slot_source`] reads; `None` to build it a column a name.
+    fn wide(&self, names: &[String], allowed: Option<&BTreeSet<u64>>) -> Option<Wide> {
+        if !self.wide_fields() {
+            return None;
+        }
+        let names: Vec<(&String, bool)> =
+            names.iter().map(|n| (n, self.plain_attribute(n))).collect();
+        let (mut encodings, mut statics) = (Vec::new(), Vec::new());
+        for e in &self.encodings {
+            if allowed.is_some_and(|ids| !ids.contains(&e.number)) {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for (rank, (name, plain)) in names.iter().enumerate() {
+                if !plain {
+                    continue;
+                }
+                if let Some(f) = e.captured(name) {
+                    let (source, index) = slot_source(&f.slot)?;
+                    entries.push((rank, source, index, f.position));
+                } else if let Some(text) = e.static_value(name) {
+                    statics.push(text.to_string());
+                    entries.push((rank, Source::Static, statics.len(), NO_FIELD));
+                }
+            }
+            encodings.push((e.number, entries));
+        }
+        Some(Wide { encodings, statics })
+    }
+
     fn map_names(&self) -> Vec<String> {
         let names = self.catalog.names(self.signal);
         let mut out: Vec<String> = names.iter().cloned().collect();
@@ -2447,9 +2786,17 @@ impl<'c> TypedRead<'c> {
         params: &Params,
         picker: Option<&dyn Fn() -> Result<Option<String>, Fail>>,
     ) -> Result<String, Fail> {
+        let map_names = self.map_names();
+        let wide = if needed.contains("SpanAttributes") {
+            self.wide(&map_names, None)
+        } else {
+            None
+        };
         if needed.contains("SpanAttributes") {
-            for name in self.map_names() {
-                self.attr(&name);
+            for name in &map_names {
+                if wide.is_none() || !self.plain_attribute(name) {
+                    self.attr(name);
+                }
             }
         }
         let merge = merge.unwrap_or_else(|| self.needs_merge(needed, span_name_read));
@@ -2480,7 +2827,7 @@ impl<'c> TypedRead<'c> {
         let bind = (self.span.is_none() || self.trace_result) && large;
         let project_all = !(bind || (large && self.span_aggregate));
         let mut arrays = EncodingArrays {
-            params: bind.then_some(params),
+            params: (bind || self.wide_fields()).then_some(params),
             ..Default::default()
         };
         let mut single: Vec<String> = vec![
@@ -2631,7 +2978,29 @@ impl<'c> TypedRead<'c> {
                 }
             }
         }
-        if needed.contains("SpanAttributes") {
+        // A wide map's names travel as a parameter, its per-name columns only for the others.
+        let wide_map = wide.as_ref().map(|_| {
+            let texts = map_names.iter().map(ParamValue::str).collect();
+            let names = arrays.bind(params, texts, "Array(String)");
+            let index = |n: &str| self.names.borrow().iter().position(|x| x == n);
+            let columns: Vec<(usize, usize)> = map_names
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| !self.plain_attribute(n))
+                .filter_map(|(rank, n)| index(n).map(|i| (rank, i)))
+                .collect();
+            (names, columns)
+        });
+        if let (Some(wide), Some((names, columns))) = (&wide, &wide_map) {
+            let entries = wide.entries("r", &mut arrays);
+            single.push(format!(
+                "{} AS SpanAttributes",
+                wide.map(&entries, names, columns)
+            ));
+            grouped.push(format!(
+                "arrayFold((acc, c) -> mapUpdate(acc, mapFromArrays(arrayMap(e -> e.1, c.2), arrayMap(e -> e.2, c.2))), arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))), CAST(map(), 'Map(UInt32, String)')) AS {WIDE_COLUMN}"
+            ));
+        } else if needed.contains("SpanAttributes") {
             single.push(format!("{} AS SpanAttributes", self.attribute_map()));
             grouped.push(format!("{} AS SpanAttributes", self.attribute_map()));
         }
@@ -2693,7 +3062,14 @@ impl<'c> TypedRead<'c> {
         many = format!(
             "SELECT * EXCEPT (SpanCopies) FROM ({many}) ARRAY JOIN range(SpanCopies) AS SpanCopy"
         );
-        if needed.contains("SpanAttributes") {
+        if let (Some(wide), Some((names, columns))) = (&wide, &wide_map) {
+            let entries = format!("arrayZip(mapKeys({WIDE_COLUMN}), mapValues({WIDE_COLUMN}))");
+            many = format!(
+                "SELECT * EXCEPT ({WIDE_COLUMN}), {} AS SpanAttributes FROM ({many})",
+                wide.map(&entries, names, columns)
+            );
+            one = format!("SELECT * EXCEPT (SpanAttributes), SpanAttributes FROM ({one})");
+        } else if needed.contains("SpanAttributes") {
             many = format!(
                 "SELECT *, {} AS SpanAttributes FROM ({many})",
                 self.attribute_map()
