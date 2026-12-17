@@ -92,6 +92,20 @@ def test_settings_named_in_the_environment_get_django_spans(zero_code: bool) -> 
     assert "Struct records no Django spans" not in result.stderr
 
 
+def test_settings_configured_in_code_before_init_get_django_spans() -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=False, STRUCT_LOG="1", STRUCT_CONFIGURE_SETTINGS="1")
+    assert _response(result) == {
+        "status": 200,
+        "body": "hello from django",
+        "secret_key": "synthetic-test-secret-key-configured-in-code",
+    }
+    server = [s.name for s in receiver.spans if s.kind == s.SPAN_KIND_SERVER]
+    assert server == ["GET hello"]
+    assert "Struct records no Django spans" not in result.stderr
+    assert "INFO:struct_sdk.auto:Auto-instrumented: django" in result.stderr.splitlines()
+
+
 @pytest.mark.parametrize(
     ("setting", "said"),
     [

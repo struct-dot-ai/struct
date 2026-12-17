@@ -109,8 +109,9 @@ OpenTelemetry's instrumentor would then configure Django with empty settings, an
 would fail. Log one WARNING that says to set the variable in the process environment before the
 app starts. A failing check skips only `django` and logs at DEBUG.
 
-See the tests `test_instrumentation_options_disable_a_library` and
-`test_settings_the_app_names_after_struct_starts_are_kept`.
+See the tests `test_instrumentation_options_disable_a_library`,
+`test_settings_the_app_names_after_struct_starts_are_kept` and
+`test_settings_configured_in_code_before_init_get_django_spans`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
 
