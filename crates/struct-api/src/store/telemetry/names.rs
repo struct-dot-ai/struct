@@ -423,7 +423,7 @@ async fn within<T: Clone>(futures: Vec<Shared<BoxFuture<'static, T>>>, left: Dur
     let _ = tokio::time::timeout(left, futures_util::future::join_all(futures)).await;
 }
 
-fn reason_text(reason: Reason) -> &'static str {
+pub(crate) fn reason_text(reason: Reason) -> &'static str {
     match reason {
         Reason::Pending => "pending",
         Reason::Busy => "busy",

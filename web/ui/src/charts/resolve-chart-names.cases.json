@@ -1,0 +1,2342 @@
+{
+  "description": "Specs with palette names, and each mode's spec with the names in that mode's web colours: what resolveChartNames gives.",
+  "cases": [
+    {
+      "name": "a mark's color",
+      "spec": {
+        "mark": {
+          "type": "line",
+          "color": "orange"
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "line",
+            "color": "#a05e45"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "line",
+            "color": "#e1a48a"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a mark's fill and stroke, soft and strong shades",
+      "spec": {
+        "mark": {
+          "type": "bar",
+          "fill": "teal-soft",
+          "stroke": "teal-strong"
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "bar",
+            "fill": "#007d70",
+            "stroke": "#007d70"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "bar",
+            "fill": "#36d1bd",
+            "stroke": "#36d1bd"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a value on the color channel",
+      "spec": {
+        "mark": "rule",
+        "encoding": {
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "value": "red"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "rule",
+          "encoding": {
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "value": "#c15045"
+            }
+          }
+        },
+        "dark": {
+          "mark": "rule",
+          "encoding": {
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "value": "#ff7265"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a condition's value and the default value",
+      "spec": {
+        "mark": "point",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "condition": {
+              "param": "hover",
+              "value": "orange"
+            },
+            "value": "gray"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": {
+                "param": "hover",
+                "value": "#a05e45"
+              },
+              "value": "#b9b9b3"
+            }
+          }
+        },
+        "dark": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": {
+                "param": "hover",
+                "value": "#e1a48a"
+              },
+              "value": "#6e6f74"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a list of conditions",
+      "spec": {
+        "mark": "point",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "condition": [
+              {
+                "test": "datum.value > 90",
+                "value": "red"
+              },
+              {
+                "test": "datum.value > 70",
+                "value": "amber"
+              }
+            ],
+            "value": "green"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": [
+                {
+                  "test": "datum.value > 90",
+                  "value": "#c15045"
+                },
+                {
+                  "test": "datum.value > 70",
+                  "value": "#b46c05"
+                }
+              ],
+              "value": "#107b3c"
+            }
+          }
+        },
+        "dark": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": [
+                {
+                  "test": "datum.value > 90",
+                  "value": "#ff7265"
+                },
+                {
+                  "test": "datum.value > 70",
+                  "value": "#ffbd57"
+                }
+              ],
+              "value": "#51de81"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a scale range, names and hex mixed",
+      "spec": {
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "field": "service",
+            "type": "nominal",
+            "scale": {
+              "domain": ["checkout", "search", "ledger"],
+              "range": ["blue", "orange", "#123456"]
+            }
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal",
+              "scale": {
+                "domain": ["checkout", "search", "ledger"],
+                "range": ["#27688d", "#a05e45", "#123456"]
+              }
+            }
+          }
+        },
+        "dark": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal",
+              "scale": {
+                "domain": ["checkout", "search", "ledger"],
+                "range": ["#78b9d9", "#e1a48a", "#123456"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a condition with a field and its own scale range",
+      "spec": {
+        "mark": "point",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "condition": {
+              "param": "pick",
+              "field": "service",
+              "type": "nominal",
+              "scale": {
+                "range": ["violet", "pink"]
+              }
+            },
+            "value": "gray-soft"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": {
+                "param": "pick",
+                "field": "service",
+                "type": "nominal",
+                "scale": {
+                  "range": ["#8751ce", "#b04e78"]
+                }
+              },
+              "value": "#c4c4be"
+            }
+          }
+        },
+        "dark": {
+          "mark": "point",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "condition": {
+                "param": "pick",
+                "field": "service",
+                "type": "nominal",
+                "scale": {
+                  "range": ["#c197ff", "#e593b2"]
+                }
+              },
+              "value": "#6e6f74"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "the fill and stroke channels",
+      "spec": {
+        "mark": "area",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "fill": {
+            "value": "violet-soft"
+          },
+          "stroke": {
+            "field": "region",
+            "type": "nominal",
+            "scale": {
+              "range": ["indigo", "indigo-strong"]
+            }
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "area",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "fill": {
+              "value": "#8751ce"
+            },
+            "stroke": {
+              "field": "region",
+              "type": "nominal",
+              "scale": {
+                "range": ["#5265ad", "#5265ad"]
+              }
+            }
+          }
+        },
+        "dark": {
+          "mark": "area",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "fill": {
+              "value": "#c197ff"
+            },
+            "stroke": {
+              "field": "region",
+              "type": "nominal",
+              "scale": {
+                "range": ["#98a9ec", "#98a9ec"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "layers, concat, facet and repeat",
+      "spec": {
+        "hconcat": [
+          {
+            "layer": [
+              {
+                "mark": {
+                  "type": "line",
+                  "color": "blue"
+                },
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                }
+              },
+              {
+                "mark": {
+                  "type": "rule",
+                  "stroke": "gray"
+                },
+                "encoding": {
+                  "y": {
+                    "datum": 50
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "facet": {
+              "column": {
+                "field": "region",
+                "type": "nominal"
+              }
+            },
+            "spec": {
+              "mark": {
+                "type": "bar",
+                "color": "amber"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          },
+          {
+            "repeat": ["value", "errors"],
+            "spec": {
+              "mark": {
+                "type": "point",
+                "fill": "pink"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": {
+                    "repeat": "repeat"
+                  },
+                  "type": "quantitative"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "light": {
+          "hconcat": [
+            {
+              "layer": [
+                {
+                  "mark": {
+                    "type": "line",
+                    "color": "#27688d"
+                  },
+                  "encoding": {
+                    "x": {
+                      "field": "at",
+                      "type": "temporal"
+                    },
+                    "y": {
+                      "field": "value",
+                      "type": "quantitative"
+                    }
+                  }
+                },
+                {
+                  "mark": {
+                    "type": "rule",
+                    "stroke": "#b9b9b3"
+                  },
+                  "encoding": {
+                    "y": {
+                      "datum": 50
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "facet": {
+                "column": {
+                  "field": "region",
+                  "type": "nominal"
+                }
+              },
+              "spec": {
+                "mark": {
+                  "type": "bar",
+                  "color": "#b46c05"
+                },
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                }
+              }
+            },
+            {
+              "repeat": ["value", "errors"],
+              "spec": {
+                "mark": {
+                  "type": "point",
+                  "fill": "#b04e78"
+                },
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": {
+                      "repeat": "repeat"
+                    },
+                    "type": "quantitative"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "dark": {
+          "hconcat": [
+            {
+              "layer": [
+                {
+                  "mark": {
+                    "type": "line",
+                    "color": "#78b9d9"
+                  },
+                  "encoding": {
+                    "x": {
+                      "field": "at",
+                      "type": "temporal"
+                    },
+                    "y": {
+                      "field": "value",
+                      "type": "quantitative"
+                    }
+                  }
+                },
+                {
+                  "mark": {
+                    "type": "rule",
+                    "stroke": "#6e6f74"
+                  },
+                  "encoding": {
+                    "y": {
+                      "datum": 50
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "facet": {
+                "column": {
+                  "field": "region",
+                  "type": "nominal"
+                }
+              },
+              "spec": {
+                "mark": {
+                  "type": "bar",
+                  "color": "#ffbd57"
+                },
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                }
+              }
+            },
+            {
+              "repeat": ["value", "errors"],
+              "spec": {
+                "mark": {
+                  "type": "point",
+                  "fill": "#e593b2"
+                },
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": {
+                      "repeat": "repeat"
+                    },
+                    "type": "quantitative"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "names anywhere else are left alone",
+      "spec": {
+        "title": "red",
+        "data": {
+          "values": [
+            {
+              "color": "red",
+              "value": 1
+            }
+          ]
+        },
+        "mark": {
+          "type": "text",
+          "color": "Blue"
+        },
+        "encoding": {
+          "x": {
+            "field": "orange",
+            "type": "nominal"
+          },
+          "text": {
+            "value": "blue"
+          },
+          "shape": {
+            "value": "circle"
+          },
+          "color": {
+            "field": "color",
+            "type": "nominal",
+            "scale": {
+              "scheme": "blues"
+            }
+          },
+          "opacity": {
+            "value": 0.5
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "title": "red",
+          "data": {
+            "values": [
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "color": "Blue"
+          },
+          "encoding": {
+            "x": {
+              "field": "orange",
+              "type": "nominal"
+            },
+            "text": {
+              "value": "blue"
+            },
+            "shape": {
+              "value": "circle"
+            },
+            "color": {
+              "field": "color",
+              "type": "nominal",
+              "scale": {
+                "scheme": "blues"
+              }
+            },
+            "opacity": {
+              "value": 0.5
+            }
+          }
+        },
+        "dark": {
+          "title": "red",
+          "data": {
+            "values": [
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          },
+          "mark": {
+            "type": "text",
+            "color": "Blue"
+          },
+          "encoding": {
+            "x": {
+              "field": "orange",
+              "type": "nominal"
+            },
+            "text": {
+              "value": "blue"
+            },
+            "shape": {
+              "value": "circle"
+            },
+            "color": {
+              "field": "color",
+              "type": "nominal",
+              "scale": {
+                "scheme": "blues"
+              }
+            },
+            "opacity": {
+              "value": 0.5
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "colors that aren't palette names are left alone",
+      "spec": {
+        "mark": {
+          "type": "line",
+          "color": "steelblue",
+          "stroke": "#ff0000",
+          "fill": "transparent"
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "line",
+            "color": "steelblue",
+            "stroke": "#ff0000",
+            "fill": "transparent"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "line",
+            "color": "steelblue",
+            "stroke": "#ff0000",
+            "fill": "transparent"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a mark given as a string",
+      "spec": {
+        "mark": "bar",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "value": "blue-strong"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "bar",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "value": "#174461"
+            }
+          }
+        },
+        "dark": {
+          "mark": "bar",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "value": "#b2e1f4"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a line's point overlay",
+      "spec": {
+        "mark": {
+          "type": "line",
+          "color": "blue",
+          "point": {
+            "fill": "red-soft",
+            "stroke": "red-strong"
+          }
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "line",
+            "color": "#27688d"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "line",
+            "color": "#78b9d9"
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "an area's line overlay",
+      "spec": {
+        "mark": {
+          "type": "area",
+          "color": "teal-soft",
+          "line": {
+            "color": "teal-strong"
+          }
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "area",
+            "color": "#007d70",
+            "line": {
+              "color": "#007d70"
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "area",
+            "color": "#36d1bd",
+            "line": {
+              "color": "#36d1bd"
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a gradient's stops, on a mark and as a channel value",
+      "spec": {
+        "mark": {
+          "type": "area",
+          "color": {
+            "gradient": "linear",
+            "x1": 1,
+            "y1": 1,
+            "x2": 1,
+            "y2": 0,
+            "stops": [
+              {
+                "offset": 0,
+                "color": "blue-soft"
+              },
+              {
+                "offset": 1,
+                "color": "blue"
+              }
+            ]
+          }
+        },
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "fill": {
+            "value": {
+              "gradient": "linear",
+              "stops": [
+                {
+                  "offset": 0,
+                  "color": "#ffffff"
+                },
+                {
+                  "offset": 1,
+                  "color": "orange"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": {
+            "type": "area",
+            "color": {
+              "gradient": "linear",
+              "x1": 1,
+              "y1": 1,
+              "x2": 1,
+              "y2": 0,
+              "stops": [
+                {
+                  "offset": 0,
+                  "color": "#27688d"
+                },
+                {
+                  "offset": 1,
+                  "color": "#27688d"
+                }
+              ]
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "fill": {
+              "value": {
+                "gradient": "linear",
+                "stops": [
+                  {
+                    "offset": 0,
+                    "color": "#ffffff"
+                  },
+                  {
+                    "offset": 1,
+                    "color": "#a05e45"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "dark": {
+          "mark": {
+            "type": "area",
+            "color": {
+              "gradient": "linear",
+              "x1": 1,
+              "y1": 1,
+              "x2": 1,
+              "y2": 0,
+              "stops": [
+                {
+                  "offset": 0,
+                  "color": "#78b9d9"
+                },
+                {
+                  "offset": 1,
+                  "color": "#78b9d9"
+                }
+              ]
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "fill": {
+              "value": {
+                "gradient": "linear",
+                "stops": [
+                  {
+                    "offset": 0,
+                    "color": "#ffffff"
+                  },
+                  {
+                    "offset": 1,
+                    "color": "#e1a48a"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a brush mark and a color input's value, never a selection's value",
+      "spec": {
+        "params": [
+          {
+            "name": "brush",
+            "select": {
+              "type": "interval",
+              "mark": {
+                "fill": "amber-soft",
+                "stroke": "amber",
+                "fillOpacity": 0.2
+              }
+            }
+          },
+          {
+            "name": "lineColor",
+            "value": "violet",
+            "bind": {
+              "input": "color"
+            }
+          },
+          {
+            "name": "service",
+            "value": "orange",
+            "bind": {
+              "input": "select",
+              "options": ["orange", "blue"]
+            }
+          },
+          {
+            "name": "pick",
+            "select": {
+              "type": "point",
+              "fields": ["service"]
+            },
+            "value": [
+              {
+                "service": "red"
+              }
+            ]
+          }
+        ],
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "field": "service",
+            "type": "nominal"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "params": [
+            {
+              "name": "brush",
+              "select": {
+                "type": "interval",
+                "mark": {
+                  "fill": "#C69E58",
+                  "stroke": "#A86D00",
+                  "fillOpacity": 0.2
+                }
+              }
+            },
+            {
+              "name": "lineColor",
+              "value": "#8751ce",
+              "bind": {
+                "input": "color"
+              }
+            },
+            {
+              "name": "service",
+              "value": "orange",
+              "bind": {
+                "input": "select",
+                "options": ["orange", "blue"]
+              }
+            },
+            {
+              "name": "pick",
+              "select": {
+                "type": "point",
+                "fields": ["service"]
+              },
+              "value": [
+                {
+                  "service": "red"
+                }
+              ]
+            }
+          ],
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal"
+            }
+          }
+        },
+        "dark": {
+          "params": [
+            {
+              "name": "brush",
+              "select": {
+                "type": "interval",
+                "mark": {
+                  "fill": "#E3BE80",
+                  "stroke": "#D59800",
+                  "fillOpacity": 0.2
+                }
+              }
+            },
+            {
+              "name": "lineColor",
+              "value": "#c197ff",
+              "bind": {
+                "input": "color"
+              }
+            },
+            {
+              "name": "service",
+              "value": "orange",
+              "bind": {
+                "input": "select",
+                "options": ["orange", "blue"]
+              }
+            },
+            {
+              "name": "pick",
+              "select": {
+                "type": "point",
+                "fields": ["service"]
+              },
+              "value": [
+                {
+                  "service": "red"
+                }
+              ]
+            }
+          ],
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "a title's colors, never its text",
+      "spec": {
+        "title": {
+          "text": "orange",
+          "subtitle": "blue",
+          "color": "gray-strong",
+          "subtitleColor": "gray"
+        },
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "title": {
+            "text": "orange",
+            "subtitle": "blue",
+            "color": "#686e78",
+            "subtitleColor": "#b9b9b3"
+          },
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "title": {
+            "text": "orange",
+            "subtitle": "blue",
+            "color": "#adb5c4",
+            "subtitleColor": "#6e6f74"
+          },
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "axis colors, conditional ones included",
+      "spec": {
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal",
+            "axis": {
+              "title": "red",
+              "labelColor": "gray",
+              "titleColor": "gray-strong",
+              "domainColor": "gray-soft",
+              "tickColor": "gray-soft",
+              "gridColor": "gray-soft"
+            }
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative",
+            "axis": {
+              "labelColor": {
+                "condition": {
+                  "test": "datum.value > 50",
+                  "value": "red"
+                },
+                "value": "gray"
+              }
+            }
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal",
+              "axis": {
+                "title": "red",
+                "labelColor": "#b9b9b3",
+                "titleColor": "#686e78",
+                "domainColor": "#c4c4be",
+                "tickColor": "#c4c4be",
+                "gridColor": "#c4c4be"
+              }
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative",
+              "axis": {
+                "labelColor": {
+                  "condition": {
+                    "test": "datum.value > 50",
+                    "value": "#c15045"
+                  },
+                  "value": "#b9b9b3"
+                }
+              }
+            }
+          }
+        },
+        "dark": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal",
+              "axis": {
+                "title": "red",
+                "labelColor": "#6e6f74",
+                "titleColor": "#adb5c4",
+                "domainColor": "#6e6f74",
+                "tickColor": "#6e6f74",
+                "gridColor": "#6e6f74"
+              }
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative",
+              "axis": {
+                "labelColor": {
+                  "condition": {
+                    "test": "datum.value > 50",
+                    "value": "#ff7265"
+                  },
+                  "value": "#6e6f74"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "legend colors, never its title",
+      "spec": {
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "field": "service",
+            "type": "nominal",
+            "legend": {
+              "title": "green",
+              "labelColor": "gray-strong",
+              "titleColor": "gray",
+              "symbolFillColor": "blue-soft",
+              "symbolStrokeColor": "blue",
+              "strokeColor": "gray-soft",
+              "fillColor": "gray-soft"
+            }
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal",
+              "legend": {
+                "title": "green",
+                "labelColor": "#686e78",
+                "titleColor": "#b9b9b3",
+                "symbolFillColor": "#27688d",
+                "symbolStrokeColor": "#27688d",
+                "strokeColor": "#c4c4be",
+                "fillColor": "#c4c4be"
+              }
+            }
+          }
+        },
+        "dark": {
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            },
+            "color": {
+              "field": "service",
+              "type": "nominal",
+              "legend": {
+                "title": "green",
+                "labelColor": "#adb5c4",
+                "titleColor": "#6e6f74",
+                "symbolFillColor": "#78b9d9",
+                "symbolStrokeColor": "#78b9d9",
+                "strokeColor": "#6e6f74",
+                "fillColor": "#6e6f74"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "header colors, on a facet channel and a facet",
+      "spec": {
+        "vconcat": [
+          {
+            "mark": "line",
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              },
+              "column": {
+                "field": "region",
+                "type": "nominal",
+                "header": {
+                  "labelColor": "gray-strong",
+                  "titleColor": "gray"
+                }
+              }
+            }
+          },
+          {
+            "facet": {
+              "row": {
+                "field": "service",
+                "type": "nominal",
+                "header": {
+                  "labelColor": "indigo",
+                  "title": "pink"
+                }
+              }
+            },
+            "spec": {
+              "mark": "line",
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "light": {
+          "vconcat": [
+            {
+              "mark": "line",
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                },
+                "column": {
+                  "field": "region",
+                  "type": "nominal",
+                  "header": {
+                    "labelColor": "#686e78",
+                    "titleColor": "#b9b9b3"
+                  }
+                }
+              }
+            },
+            {
+              "facet": {
+                "row": {
+                  "field": "service",
+                  "type": "nominal",
+                  "header": {
+                    "labelColor": "#5265ad",
+                    "title": "pink"
+                  }
+                }
+              },
+              "spec": {
+                "mark": "line",
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "dark": {
+          "vconcat": [
+            {
+              "mark": "line",
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                },
+                "column": {
+                  "field": "region",
+                  "type": "nominal",
+                  "header": {
+                    "labelColor": "#adb5c4",
+                    "titleColor": "#6e6f74"
+                  }
+                }
+              }
+            },
+            {
+              "facet": {
+                "row": {
+                  "field": "service",
+                  "type": "nominal",
+                  "header": {
+                    "labelColor": "#98a9ec",
+                    "title": "pink"
+                  }
+                }
+              },
+              "spec": {
+                "mark": "line",
+                "encoding": {
+                  "x": {
+                    "field": "at",
+                    "type": "temporal"
+                  },
+                  "y": {
+                    "field": "value",
+                    "type": "quantitative"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "the view's fill and stroke, and the background",
+      "spec": {
+        "background": "gray-soft",
+        "view": {
+          "fill": "gray-soft",
+          "stroke": "gray"
+        },
+        "mark": "line",
+        "encoding": {
+          "x": {
+            "field": "at",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          }
+        }
+      },
+      "expected": {
+        "light": {
+          "background": "#c4c4be",
+          "view": {
+            "fill": "#c4c4be",
+            "stroke": "#b9b9b3"
+          },
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        },
+        "dark": {
+          "background": "#6e6f74",
+          "view": {
+            "fill": "#6e6f74",
+            "stroke": "#6e6f74"
+          },
+          "mark": "line",
+          "encoding": {
+            "x": {
+              "field": "at",
+              "type": "temporal"
+            },
+            "y": {
+              "field": "value",
+              "type": "quantitative"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "never data, field names, text, domains, datum or transforms",
+      "spec": {
+        "description": "orange",
+        "data": {
+          "values": [
+            {
+              "service": "orange",
+              "tint": "blue"
+            }
+          ]
+        },
+        "transform": [
+          {
+            "calculate": "'red'",
+            "as": "tint"
+          },
+          {
+            "filter": "datum.service === 'orange'"
+          }
+        ],
+        "mark": {
+          "type": "text",
+          "text": "amber",
+          "tooltip": {
+            "content": "data"
+          }
+        },
+        "encoding": {
+          "x": {
+            "field": "service",
+            "type": "nominal",
+            "scale": {
+              "domain": ["orange", "blue"]
+            },
+            "title": "teal"
+          },
+          "y": {
+            "datum": "red",
+            "type": "nominal"
+          },
+          "text": {
+            "field": "tint"
+          },
+          "color": {
+            "datum": "blue",
+            "type": "nominal",
+            "scale": {
+              "domain": ["blue", "red"]
+            }
+          },
+          "tooltip": [
+            {
+              "field": "service",
+              "title": "green"
+            }
+          ]
+        }
+      },
+      "expected": {
+        "light": {
+          "description": "orange",
+          "data": {
+            "values": [
+              {
+                "service": "orange",
+                "tint": "blue"
+              }
+            ]
+          },
+          "transform": [
+            {
+              "calculate": "'red'",
+              "as": "tint"
+            },
+            {
+              "filter": "datum.service === 'orange'"
+            }
+          ],
+          "mark": {
+            "type": "text",
+            "text": "amber",
+            "tooltip": {
+              "content": "data"
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "service",
+              "type": "nominal",
+              "scale": {
+                "domain": ["orange", "blue"]
+              },
+              "title": "teal"
+            },
+            "y": {
+              "datum": "red",
+              "type": "nominal"
+            },
+            "text": {
+              "field": "tint"
+            },
+            "color": {
+              "datum": "blue",
+              "type": "nominal",
+              "scale": {
+                "domain": ["blue", "red"]
+              }
+            },
+            "tooltip": [
+              {
+                "field": "service",
+                "title": "green"
+              }
+            ]
+          }
+        },
+        "dark": {
+          "description": "orange",
+          "data": {
+            "values": [
+              {
+                "service": "orange",
+                "tint": "blue"
+              }
+            ]
+          },
+          "transform": [
+            {
+              "calculate": "'red'",
+              "as": "tint"
+            },
+            {
+              "filter": "datum.service === 'orange'"
+            }
+          ],
+          "mark": {
+            "type": "text",
+            "text": "amber",
+            "tooltip": {
+              "content": "data"
+            }
+          },
+          "encoding": {
+            "x": {
+              "field": "service",
+              "type": "nominal",
+              "scale": {
+                "domain": ["orange", "blue"]
+              },
+              "title": "teal"
+            },
+            "y": {
+              "datum": "red",
+              "type": "nominal"
+            },
+            "text": {
+              "field": "tint"
+            },
+            "color": {
+              "datum": "blue",
+              "type": "nominal",
+              "scale": {
+                "domain": ["blue", "red"]
+              }
+            },
+            "tooltip": [
+              {
+                "field": "service",
+                "title": "green"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "a line, area or trail mark loses its point overlay",
+      "spec": {
+        "layer": [
+          {
+            "mark": {
+              "type": "line",
+              "point": true,
+              "color": "red"
+            },
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              }
+            }
+          },
+          {
+            "mark": {
+              "type": "area",
+              "point": {
+                "fill": "blue"
+              }
+            },
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              }
+            }
+          },
+          {
+            "mark": {
+              "type": "trail",
+              "point": "transparent"
+            },
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "light": {
+          "layer": [
+            {
+              "mark": {
+                "type": "line",
+                "color": "#c15045"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "area"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "trail"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          ]
+        },
+        "dark": {
+          "layer": [
+            {
+              "mark": {
+                "type": "line",
+                "color": "#ff7265"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "area"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "trail"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "a point layer keeps its points",
+      "spec": {
+        "layer": [
+          {
+            "mark": {
+              "type": "line",
+              "color": "red"
+            },
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              }
+            }
+          },
+          {
+            "mark": {
+              "type": "point",
+              "filled": true,
+              "color": "orange"
+            },
+            "encoding": {
+              "x": {
+                "field": "at",
+                "type": "temporal"
+              },
+              "y": {
+                "field": "value",
+                "type": "quantitative"
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "light": {
+          "layer": [
+            {
+              "mark": {
+                "type": "line",
+                "color": "#c15045"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "point",
+                "filled": true,
+                "color": "#a05e45"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          ]
+        },
+        "dark": {
+          "layer": [
+            {
+              "mark": {
+                "type": "line",
+                "color": "#ff7265"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            },
+            {
+              "mark": {
+                "type": "point",
+                "filled": true,
+                "color": "#e1a48a"
+              },
+              "encoding": {
+                "x": {
+                  "field": "at",
+                  "type": "temporal"
+                },
+                "y": {
+                  "field": "value",
+                  "type": "quantitative"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

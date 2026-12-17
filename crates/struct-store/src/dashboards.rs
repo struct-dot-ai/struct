@@ -59,6 +59,17 @@ impl DashboardStore for PgDashboardStore {
             home: format!("{schema}.dashboard_home"),
         }))
     }
+
+    async fn slo_ids(&self) -> Result<Option<BTreeSet<String>>, StoreError> {
+        let sql = format!("SELECT id FROM {}.slos", self.schema.quoted());
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let rows = q(&sql).fetch_all(&mut *tx).await.map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("id").map_err(failed))
+            .collect::<Result<BTreeSet<String>, StoreError>>()
+            .map(Some)
+    }
 }
 
 struct PgTx {

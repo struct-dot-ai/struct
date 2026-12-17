@@ -23,6 +23,7 @@ covers:
   - crates/struct-api/src/dashboards/**
   - crates/struct-api/src/store/dashboards/**
   - crates/struct-api/tests/saved_dashboards.rs
+  - crates/struct-api/tests/dashboard_routes.rs
   - crates/struct-api/tests/support/**
 ---
 # Process lifecycle and trust boundaries
@@ -78,9 +79,11 @@ Verified by: [runtime.rs](../../crates/struct-supervisor/src/runtime.rs)
 
 ## PROCESS-5 — Route MCP requests through the API
 
-Keep tool dispatch tied to each tool's API operation. This keeps authorization and validation in one
-place. Record that a change came through MCP inside the server. A caller supplying its own HTTP header
-cannot claim that origin.
+Keep tool dispatch tied to API operations: each tool call makes one request, through the API's router
+with the caller's key, to a route the tool lists. A tool that serves several routes picks one from its
+arguments, as `diff_observations` and `observations_status` do. This keeps authorization and
+validation in one place. Record that a change came through MCP inside the server. A caller supplying
+its own HTTP header cannot claim that origin.
 
 See `every_tool_reaches_its_own_route` in [tool routing](../../crates/struct-mcp/tests/mcp.rs) and
 `a_change_through_mcp_is_marked_and_a_header_cannot_mark_one`.
@@ -156,11 +159,31 @@ See `the_document_lists_every_served_route_and_no_other`,
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
 
-The saved dashboard library does not register handlers. The 15 dashboard operations still check
-the caller's key and return `501` to authorized callers. The library checks the full default filter
-before probing panels or saving a version. If omitting a predicate would exceed 10,000 characters,
-the save probe keeps the valid first expansion. This fallback does not change viewer selections.
+The server serves the 15 dashboard operations from the saved dashboard library, over the
+installation's PostgreSQL. `dashboards:read` reads dashboards, their versions and diffs.
+`dashboards:write` creates and saves them and restores a version. Visibility, deletion, undeletion,
+the home dashboard and the folders take the administrator key. Every answer carries
+`Cache-Control: private, no-store`. A save checks the document, then the names its filters read,
+then the SLOs its SLO panels name, then each panel's queries, within one 30-second deadline. The
+library checks the full default filter before probing panels or saving a version. If omitting a
+predicate would exceed 10,000 characters, the save probe keeps the valid first expansion. This
+fallback does not change viewer selections.
 
-Verified by: [dashboard route isolation](../../crates/struct-api/tests/saved_dashboards.rs#library_does_not_register_dashboard_routes)
+Verified by: [every dashboard route is served](../../crates/struct-api/tests/saved_dashboards.rs#every_dashboard_route_is_served_in_the_first_release)
+Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.rs#a_key_reads_and_writes_only_with_its_dashboard_scopes)
+Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
 Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
 Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)
+
+## PROCESS-7 — The image carries one locked web build
+
+The image's `web` stage runs `pnpm install --frozen-lockfile` with the pnpm version
+`web/package.json` names and builds `web/app`. Only `dist/` is copied, to `/usr/share/struct/web`,
+which `STRUCT_WEB_DIR` names, beside the licences of the packages it bundles. There is no Node at
+runtime. The page calls only `/api` on its own origin, keeps the key in memory and sends no
+telemetry, so serving it adds no process, port or outbound connection to the container.
+
+See the `web` stage in [the Dockerfile](../../image/Dockerfile) and the web app checks in
+[smoke.sh](../../image/tests/smoke.sh).
+
+Verified by: [smoke.sh](../../image/tests/smoke.sh)

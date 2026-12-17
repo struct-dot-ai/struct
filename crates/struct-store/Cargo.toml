@@ -15,6 +15,8 @@ tokio = { version = "1", features = ["time"] }
 # The API's store traits this crate implements in PostgreSQL (src/keys.rs, src/monitoring.rs,
 # src/evaluations.rs, src/observations.rs), and what their rows hold: the `api` feature.
 struct-api = { path = "../struct-api", optional = true }
+# The metric scrape endpoints' store trait, implemented in src/metric_scrape.rs (the `api` feature).
+struct-scrape = { path = "../struct-scrape", optional = true }
 # Anomaly band training types and document versioning (`band-training` feature).
 struct-ql = { path = "../struct-ql", optional = true }
 async-trait = { version = "0.1", optional = true }
@@ -25,7 +27,7 @@ serde_json = { version = "1", optional = true }
 # The API's stores in PostgreSQL (src/keys.rs, src/monitoring.rs, src/evaluations.rs,
 # src/observations.rs). Off by default, so a crate that needs only the migrations, such as the
 # monitor evaluator's store tests, builds without the API.
-api = ["dep:struct-api", "dep:async-trait", "dep:chrono", "dep:serde_json", "sqlx/chrono", "sqlx/json"]
+api = ["dep:struct-api", "dep:struct-scrape", "dep:async-trait", "dep:chrono", "dep:serde_json", "sqlx/chrono", "sqlx/json"]
 # Anomaly monitor band training store (src/band_training.rs). Off by default, like `api`.
 band-training = ["dep:struct-ql", "dep:chrono", "dep:serde_json", "sqlx/chrono", "sqlx/json"]
 
@@ -77,8 +79,18 @@ required-features = ["api"]
 name = "evaluations_postgres"
 required-features = ["api"]
 
+# The 15 dashboard routes over this crate's dashboard store: ignored by default.
+[[test]]
+name = "dashboards_postgres"
+required-features = ["api"]
+
 [[test]]
 name = "slos_postgres"
+required-features = ["api"]
+
+# The metric scrape endpoints' store: ignored by default.
+[[test]]
+name = "metric_scrape_postgres"
 required-features = ["api"]
 
 [[test]]
