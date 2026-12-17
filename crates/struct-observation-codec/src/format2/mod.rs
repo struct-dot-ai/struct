@@ -36,8 +36,8 @@ pub use encode::{refusals_len, BatchEncoder};
 pub use logs::{plan_logs, write_logs, LogInput, LogsPlan, ENCLOSING_SPAN_ID};
 pub use metric_otlp::{plan_metrics, write_metrics, MetricInput, MetricsPlan};
 pub use parse::{
-    is_format2, parse, parse_header, parse_record_header, read_header, ArrayView, AttributeView,
-    Attributes, Batch, Entry, Header, RecordFrame, RefusalCounterView, ScopeView,
+    is_format2, parse, parse_header, parse_heap_bytes, parse_record_header, read_header, ArrayView,
+    AttributeView, Attributes, Batch, Entry, Header, RecordFrame, RefusalCounterView, ScopeView,
 };
 pub use record::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,

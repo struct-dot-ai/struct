@@ -34,10 +34,11 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use struct_observation_codec::format2::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,
-    decode_event, decode_metric_point, decode_span, health, metric_point_values, parse, plan_logs,
-    plan_metrics, read_header, record_refs, span_extent, write_logs, write_metrics, AttributeView,
-    Batch, DecodedMetricPoint, DecodedSpan, Entry, Header, LogInput, LogsPlan, MetricInput,
-    MetricsPlan, RecordContext, RecordError, RecordFrame, RecordKind, TraceInput, Value,
+    decode_event, decode_metric_point, decode_span, health, metric_point_values, parse,
+    parse_heap_bytes, plan_logs, plan_metrics, read_header, record_refs, span_extent, write_logs,
+    write_metrics, AttributeView, Batch, DecodedMetricPoint, DecodedSpan, Entry, Header, LogInput,
+    LogsPlan, MetricInput, MetricsPlan, RecordContext, RecordError, RecordFrame, RecordKind,
+    TraceInput, Value,
 };
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
@@ -620,9 +621,21 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
     ids
 }
 
+/// What `bytes` reserves of the consumer's unpacked bound while it is framed to count its records
+/// ([`unpacked_charge`]): [`settings::UNPACKED_PER_PACKED`] times its size, or the most framing it
+/// allocates when that is more. A batch of thousands of empty records frames each two bytes into a
+/// 32-byte frame, more than twelve times its size.
+pub fn framing_charge(bytes: &[u8]) -> usize {
+    bytes
+        .len()
+        .saturating_mul(settings::UNPACKED_PER_PACKED)
+        .max(parse_heap_bytes(bytes.len()))
+}
+
 /// What `bytes` reserves of the consumer's unpacked bound while it is processed and written: the
-/// larger of [`settings::UNPACKED_PER_PACKED`] times its size and what its records decode to, plus
-/// [`settings::UNPACKED_PER_BATCH`]. A record (and each contribution of a span) counts
+/// larger of [`framing_charge`] and what its records decode to, plus
+/// [`settings::UNPACKED_PER_BATCH`]. A batch that does not frame charges [`framing_charge`], which
+/// covers what framing allocates before it fails. A record (and each contribution of a span) counts
 /// [`settings::UNPACKED_PER_RECORD`], and each value it carries [`settings::UNPACKED_PER_FIELD`]:
 /// a record framed in six bytes still builds a whole row, and a missing value takes no packed
 /// byte but is still decoded. Events name their entry first, whose signature gives their values;
@@ -630,9 +643,9 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
 /// and each histogram bucket, a span each contribution's whole signature as soon as its slot is
 /// read, so a record that fails partway still counts what decoding it holds.
 pub fn unpacked_charge(bytes: &[u8]) -> usize {
-    let packed = bytes.len().saturating_mul(settings::UNPACKED_PER_PACKED);
+    let framing = framing_charge(bytes);
     let Ok(batch) = parse(bytes) else {
-        return packed.saturating_add(settings::UNPACKED_PER_BATCH);
+        return framing.saturating_add(settings::UNPACKED_PER_BATCH);
     };
     let (mut records, mut fields) = (0usize, 0usize);
     for frame in &batch.records {
@@ -654,7 +667,7 @@ pub fn unpacked_charge(bytes: &[u8]) -> usize {
     let decoded = records
         .saturating_mul(settings::UNPACKED_PER_RECORD)
         .saturating_add(fields.saturating_mul(settings::UNPACKED_PER_FIELD));
-    packed
+    framing
         .max(decoded)
         .saturating_add(settings::UNPACKED_PER_BATCH)
 }

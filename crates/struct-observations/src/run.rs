@@ -909,7 +909,8 @@ impl<B: Batch> Lane<B> {
 /// processed and written within `unpacked_bytes` across the process.
 ///
 /// Each batch reserves [`process::unpacked_charge`] before it is decoded (the larger of 12 times its
-/// packed size and 640 bytes a record or span contribution plus 32 a value, plus 4 KiB), keeps it
+/// packed size, what framing it allocates, and 640 bytes a record or span contribution plus 32 a
+/// value, plus 4 KiB), keeps it
 /// through its writes and their retries,
 /// and gives it back once it is written, refused or dropped (a stop, say). A batch over
 /// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
@@ -1205,7 +1206,7 @@ async fn handle<B, D, O, L, N>(
     let _unpacked = {
         let framing = bounds
             .unpacked
-            .reserve(payload.len().saturating_mul(settings::UNPACKED_PER_PACKED))
+            .reserve(process::framing_charge(payload))
             .await;
         let charge = process::unpacked_charge(payload);
         drop(framing);

@@ -162,16 +162,24 @@ const HISTOGRAM: &str = r#"{"version":1,"kind":"metric","instrument":"histogram"
 /// `points` points of [`HISTOGRAM`], each with `buckets` zero counts on each side, every other
 /// number zero.
 fn histogram_batch(points: usize, buckets: usize) -> Vec<u8> {
+    let zeros = vec![0u64; buckets];
+    histograms(points, &zeros, &zeros, None, None)
+}
+
+/// `points` points of [`HISTOGRAM`] with these bucket counts, `min` and `max`.
+fn histograms(
+    points: usize,
+    positive: &[u64],
+    negative: &[u64],
+    min: Option<f64>,
+    max: Option<f64>,
+) -> Vec<u8> {
     let definition = MetricDefinition::from_json(HISTOGRAM.as_bytes()).unwrap();
     let mut encoder = BatchEncoder::new(&header()).unwrap();
     let slot = encoder
         .add_metric_definition(&definition, &BINDING)
         .unwrap();
-    let zeros = vec![0u64; buckets];
-    let side = Buckets {
-        offset: 0,
-        counts: &zeros,
-    };
+    let count = positive.iter().chain(negative).sum();
     for _ in 0..points {
         encoder
             .add_metric_point(&MetricPoint {
@@ -183,14 +191,20 @@ fn histogram_batch(points: usize, buckets: usize) -> Vec<u8> {
                 new_series: false,
                 overflow: false,
                 aggregate: Aggregate::ExponentialHistogram(ExponentialHistogram {
-                    count: 0,
+                    count,
                     sum: 0.0,
-                    min: None,
-                    max: None,
+                    min,
+                    max,
                     zero_count: 0,
                     scale: 0,
-                    positive: side,
-                    negative: side,
+                    positive: Buckets {
+                        offset: 0,
+                        counts: positive,
+                    },
+                    negative: Buckets {
+                        offset: 0,
+                        counts: negative,
+                    },
                 }),
             })
             .unwrap();
@@ -254,14 +268,15 @@ fn spans_of(spans: usize, contributions: usize, fields: usize) -> Vec<u8> {
 
 /// `payload` with every span record's body replaced by `change` of it, its frame length fixed.
 fn reframe(payload: &[u8], change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    reframe_kind(payload, RecordKind::Span, change)
+}
+
+/// `payload` with every `kind` record's body replaced by `change` of it, its frame length fixed.
+fn reframe_kind(payload: &[u8], kind: RecordKind, change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let batch = parse(payload).unwrap();
     let mut out = Vec::with_capacity(payload.len() + MAX_RECORDS);
     let mut done = 0;
-    for frame in batch
-        .records
-        .iter()
-        .filter(|frame| frame.kind == RecordKind::Span)
-    {
+    for frame in batch.records.iter().filter(|frame| frame.kind == kind) {
         let start = frame.body.as_ptr() as usize - payload.as_ptr() as usize;
         let length = varint(frame.body.len()).len();
         out.extend_from_slice(&payload[done..start - length]);
@@ -351,7 +366,45 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
     let wide = spans(128);
     let trailing = |body: &[u8]| [body, &[0]].concat();
     let cut = |body: &[u8]| body[..body.len() - 1].to_vec();
+    let empty_events = reframe_kind(&batch(EMPTY, MAX_RECORDS, &[]), RecordKind::Event, |_| {
+        Vec::new()
+    });
+    // Two-byte counts, so a cut can stop inside one; a negative side of none ends a body with
+    // its offset and length, one byte each.
+    let wide_counts = [300u64; 129];
+    let points = |negative: &[u64]| histograms(1_024, &wide_counts, negative, None, None);
+    let cut_points = |payload: Vec<u8>, bytes: usize| {
+        reframe_kind(&payload, RecordKind::MetricPoint, |body| {
+            body[..body.len() - bytes].to_vec()
+        })
+    };
+    let histogram = || one(HISTOGRAM);
     let refused_cases = [
+        (
+            "4,096 empty event bodies",
+            one(EMPTY),
+            empty_events.clone(),
+        ),
+        (
+            "4,096 empty event bodies and a trailing byte",
+            one(EMPTY),
+            [empty_events.as_slice(), &[0]].concat(),
+        ),
+        (
+            "1,024 histogram points, each cut inside its last positive count of 129",
+            histogram(),
+            cut_points(points(&[]), 3),
+        ),
+        (
+            "1,024 histogram points, 129 positive counts whole, each cut inside its last negative count of 129",
+            histogram(),
+            cut_points(points(&wide_counts), 1),
+        ),
+        (
+            "1,024 histogram points, each declaring 129 positive counts with 128 bytes left",
+            histogram(),
+            cut_points(histograms(1_024, &[1; 129], &[], None, None), 3),
+        ),
         (
             "spans of 256 contributions, 128 missing fields",
             wide.clone(),
@@ -407,6 +460,21 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             histogram_batch(2_048, 129),
         ),
         (
+            "2,048 histogram points, min only, 129 zero buckets a side",
+            one(HISTOGRAM),
+            histograms(2_048, &[0; 129], &[0; 129], Some(1.0), None),
+        ),
+        (
+            "2,048 histogram points, max only, 129 zero buckets a side",
+            one(HISTOGRAM),
+            histograms(2_048, &[0; 129], &[0; 129], None, Some(2.0)),
+        ),
+        (
+            "2,048 histogram points, min and max, 129 zero buckets a side",
+            one(HISTOGRAM),
+            histograms(2_048, &[0; 129], &[0; 129], Some(1.0), Some(2.0)),
+        ),
+        (
             "1 histogram point, 160 zero buckets a side",
             one(HISTOGRAM),
             histogram_batch(1, 160),
@@ -437,7 +505,7 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
         );
     for (name, known, payload, refusals) in all {
         let (estimating, charge) = estimated(&payload);
-        let framing = payload.len() * 12;
+        let framing = process::framing_charge(&payload);
         let held = held(&payload, &known, refusals);
         println!(
             "{name}: {} packed bytes, estimating held {estimating} of {framing}, processing held \

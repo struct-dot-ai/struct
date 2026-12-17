@@ -313,7 +313,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: INGEST_UNPACKED_BYTES,
         default: "256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
-        meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the larger of 12 times its queued size and what its records decode to (640 bytes a record or span contribution, 32 a value), plus 4 KiB, until ClickHouse answers; the rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it",
+        meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the larger of 12 times its queued size (or what framing its records takes, when more: up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value), plus 4 KiB, until ClickHouse answers; the rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it",
     },
     Setting {
         name: INGEST_NATIVE_BATCHES,

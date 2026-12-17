@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use struct_observation_codec::format2::{
-    AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
+    parse, AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
 };
 use struct_observation_codec::{Binding, Definition, EncodingDefinition, FieldValue, Value};
 use struct_observations::channel::{channel, ChannelSource, NotAcknowledged, SendError};
@@ -1059,6 +1059,73 @@ async fn a_batch_gives_its_unpacked_room_back_once_written_refused_or_retried() 
     assert_eq!(stand.failures_left("observation_events"), 0);
     assert_eq!(stand.inserts_into("observation_events").len(), 3);
     assert_eq!(dead_letter_rows(&stand).len(), 3);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// `payload` with every record's body empty: each frame two bytes, its kind and a zero length.
+fn emptied(payload: &[u8]) -> Vec<u8> {
+    let batch = parse(payload).unwrap();
+    let mut out = Vec::with_capacity(payload.len());
+    let mut done = 0;
+    for frame in &batch.records {
+        let start = frame.body.as_ptr() as usize - payload.as_ptr() as usize;
+        // Every body here is under 128 bytes: its length takes one byte.
+        out.extend_from_slice(&payload[done..start - 1]);
+        out.push(0);
+        done = start + frame.body.len();
+    }
+    out.extend_from_slice(&payload[done..]);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn framed_empty_records_are_refused_one_by_one_and_give_their_room_back() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    let empty = emptied(&batch(
+        ONE_INT,
+        &[300; struct_observation_codec::MAX_RECORDS],
+    ));
+    let trailing = [empty.as_slice(), &[0]].concat();
+    // Room for one batch of empty records: each must give it back before the next is read.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        unpacked_room(&empty, 1),
+        typed,
+        std::future::pending(),
+    );
+    stand.hold("observation_events");
+    let mut sent = Vec::new();
+    for payload in [
+        empty.clone(),
+        batch(ONE_INT, &[300]),
+        // Does not frame: parked whole.
+        trailing,
+        empty.clone(),
+        batch(ONE_INT, &[301]),
+    ] {
+        sent.push(sender.send(payload, 1_800_000_000_000).await.unwrap());
+    }
+    // The first valid batch waits on storage, holding its room; the malformed batch after it is
+    // still parked, and the first batch's records are refused one by one, as many dead-lettered
+    // as a minute allows.
+    let letters = struct_observations::settings::DEAD_LETTERS_PER_MINUTE as usize + 1;
+    until(|| dead_letter_rows(&stand).len() == letters).await;
+    assert_eq!(stand.holding(), 1);
+    stand.release();
+    // Once it is written, the second batch of empty records has room and is refused in turn.
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    assert_eq!(dead_letter_rows(&stand).len(), letters);
     drop(sender);
     within(consumer).await.unwrap();
 }
