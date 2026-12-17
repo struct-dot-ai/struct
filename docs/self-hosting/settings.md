@@ -136,7 +136,7 @@ These settings put your own Kafka or Redpanda between ingest and the writers. Se
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | Unset: public addresses only | Networks that webhooks may reach although they are not public, separated by commas, such as `10.0.0.0/8,192.168.1.20` |
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for webhook and Slack receivers whose certificate your own authority signed. Mount the file into the container |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API: an `https://` address that ends in `/`. Change it only if your Slack's API has another address |
-| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts start with. This release has no web app, so leave it unset |
+| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts start with, and the Slack alert card's **Open in Struct** button. This release has no web app, so leave it unset: the card then has no **Open in Struct** button |
 
 There is no setting for a Slack bot token, and Struct does not read `STRUCT_SLACK_BOT_TOKEN`: each
 Slack destination holds the token that its alerts and its test are posted with. The command-line

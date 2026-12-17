@@ -75,6 +75,21 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `receiver_not_available`.
 - **Slack channels by ID only.** A name such as `#alerts` is refused with
   `slack_channel_id_required`.
+- **Slack alert cards for plain threshold monitors only, without a chart or a mute menu.** A firing
+  of a condition monitor whose `detect` is one threshold, with no `groupBy`, gets the alert card.
+  Struct's hosted service has more cards (anomaly, forecast, several signals at once, went quiet,
+  new rows, several groups in one card, monitors made from a template); in this release those
+  firings get the plain message. The card has no chart and no `⋯` menu to mute it. See
+  [Slack](monitors-and-alerts.md#slack).
+- **No plain message when Slack refuses an alert card.** If Slack refuses a card's post or an edit
+  of it (`invalid_blocks`, `invalid_attachments`, `cant_update_message`), Struct tries again for
+  24 hours and then drops that alert, without sending the plain message instead.
+- **An alert card is edited only by the Slack app that posted it.** If a channel's token changes to
+  another Slack app's while a firing's card is open (the token is replaced, or a renamed group puts
+  another destination first), the card can't be edited or closed: it stays as it last read.
+- **An alert card changes only at a reminder.** For a monitor whose receivers are all notification
+  groups, that is 4 hours after the page at the soonest; a destination without
+  `repeatIntervalSeconds` gets no reminder replies. See [Slack](monitors-and-alerts.md#slack).
 - **Webhooks need HTTPS**, and reach only public addresses unless you allow a network with
   `STRUCT_WEBHOOK_ALLOWED_NETWORKS`.
 - **SLOs.** An installation can have 100 SLOs; the next is refused with `400` and `invalid_slo`.

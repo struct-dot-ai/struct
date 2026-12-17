@@ -8,9 +8,14 @@
 //! In `<directory>` it writes `ca.pem` (give it to the evaluator as `STRUCT_WEBHOOK_CA_FILE`) and appends
 //! one JSON line per request to `requests.jsonl`: when it arrived, whether it was signed and whether the
 //! signature is right for the secret `proof-secret`, whether it came with a bearer token, and the body.
-//! A request whose path ends in `/chat.postMessage` is Slack's (point `STRUCT_SLACK_API_URL` at
-//! `https://127.0.0.1:<port>/slack/`) and is answered as Slack answers a post: `{"ok": true, "channel":
-//! ..., "ts": ...}`. When `<directory>/slack-tokens` exists, its lines are the bot tokens this Slack
+//! A request whose path ends in `/chat.postMessage` or `/chat.update` is Slack's (point
+//! `STRUCT_SLACK_API_URL` at `https://127.0.0.1:<port>/slack/`) and is answered as Slack answers a
+//! post (`{"ok": true, "channel": ..., "ts": ...}`, a new `ts`) or an edit (the edited message's
+//! `ts`). While `<directory>/slack-answers` has lines, each Slack request takes the first one as its
+//! answer instead, and it is taken out: `{"status": 200, "body": {...}}` answers with that body,
+//! `{"status": 429, "retry_after": <seconds>}` as a rate limit, and `{"hold": <seconds>}` holds the
+//! request that long (a client that gives up first is written down as `closed_by_client`). When
+//! `<directory>/slack-tokens` exists, its lines are the bot tokens this Slack
 //! knows, and a post is answered as Slack answers one without a token (`not_authed`) or with one it
 //! does not know (`invalid_auth`); the journal says whether the post's token was one of them
 //! (`token_known`), never the token. It answers by `<directory>/mode`, read at each request: `ok` (the default) answers
@@ -132,6 +137,21 @@ fn slack_tokens(dir: &Path) -> Option<Vec<String>> {
         })
 }
 
+/// The first of `<directory>/slack-answers`' lines, taken out of it; none when it has none.
+fn next_answer(dir: &Path) -> Option<serde_json::Value> {
+    static ANSWERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = ANSWERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = dir.join("slack-answers");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next()?;
+    let rest: Vec<&str> = lines.collect();
+    let _ = std::fs::write(&path, rest.join("\n"));
+    serde_json::from_str(first).ok()
+}
+
 /// Append `entry` to the journal as one line: requests answered at once never interleave theirs.
 fn record(dir: &Path, entry: serde_json::Value) {
     use std::io::Write;
@@ -195,7 +215,11 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
     let slack = request_line
         .split(' ')
         .nth(1)
-        .is_some_and(|path| path.ends_with("/chat.postMessage"));
+        .is_some_and(|path| path.ends_with("/chat.postMessage") || path.ends_with("/chat.update"));
+    let update = request_line
+        .split(' ')
+        .nth(1)
+        .is_some_and(|path| path.ends_with("/chat.update"));
     // Slack's refusal of the post's token, when this Slack knows its tokens.
     let known = slack_tokens(dir).filter(|_| slack).map(|tokens| {
         token
@@ -230,6 +254,36 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
         let reply = format!(
             "HTTP/1.1 200 Stand-in\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    if let Some(scripted) = slack.then(|| next_answer(dir)).flatten() {
+        let mut logged = entry("scripted");
+        logged["answer"] = scripted.clone();
+        record(dir, logged);
+        if let Some(seconds) = scripted["hold"].as_u64() {
+            let closed =
+                tokio::time::timeout(Duration::from_secs(seconds), stream.read(&mut chunk)).await;
+            if matches!(closed, Ok(Ok(0)) | Ok(Err(_))) {
+                record(dir, entry("closed_by_client"));
+                return;
+            }
+        }
+        let status = scripted["status"].as_u64().unwrap_or(200);
+        let answer = scripted
+            .get("body")
+            .map(|body| body.to_string())
+            .unwrap_or_default();
+        let retry_after = scripted["retry_after"]
+            .as_u64()
+            .map(|seconds| format!("Retry-After: {seconds}\r\n"))
+            .unwrap_or_default();
+        let reply = format!(
+            "HTTP/1.1 {status} Stand-in\r\nContent-Type: application/json\r\n{retry_after}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
             answer.len()
         );
         let _ = stream.write_all(reply.as_bytes()).await;
@@ -272,13 +326,18 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
         200
     };
     record(dir, entry(&status.to_string()));
-    // Slack's answer to a post: the channel's id and the message's timestamp, which a thread is named by.
+    // Slack's answer to a post: the channel's id and the message's timestamp, which a thread is
+    // named by; to an edit, the edited message's.
     let answer = if slack && status == 200 {
         let now = chrono::Utc::now();
+        let ts = match json["ts"].as_str() {
+            Some(ts) if update => ts.to_string(),
+            _ => format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros()),
+        };
         serde_json::json!({
             "ok": true,
             "channel": json["channel"].as_str().unwrap_or("C0PROOF0001"),
-            "ts": format!("{}.{:06}", now.timestamp(), now.timestamp_subsec_micros()),
+            "ts": ts,
         })
         .to_string()
     } else {

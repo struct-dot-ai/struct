@@ -2493,6 +2493,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "struct-alerts",
  "struct-api",
  "struct-monitor-evaluator",
  "struct-monitors",
