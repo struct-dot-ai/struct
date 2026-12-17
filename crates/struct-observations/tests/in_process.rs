@@ -2800,7 +2800,9 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
 /// Seeds shared in memory by writers in one test: which another writer is writing, and which one
 /// was done with.
 /// It can also fail the next calls, or answer them for one seed fewer (giving out only the seeds it
-/// answers for) or one more, and record what `probe` reads at each call.
+/// answers for) or one more, record what `probe` reads at each call, hold each reply for `replying`
+/// after taking the seeds it grants (giving them back itself if the call is dropped meanwhile), and
+/// pause a `done` halfway for `pausing`.
 #[derive(Default)]
 struct MemorySeeds {
     writing: Mutex<std::collections::HashSet<[u8; 16]>>,
@@ -2810,6 +2812,10 @@ struct MemorySeeds {
     miscounting: Mutex<Vec<isize>>,
     probe: Mutex<Option<Box<dyn Fn() -> usize + Send>>>,
     probed: Mutex<Vec<usize>>,
+    replying: Mutex<Option<Duration>>,
+    cleaned: AtomicUsize,
+    done_calls: AtomicUsize,
+    pausing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl MemorySeeds {
@@ -2817,6 +2823,75 @@ impl MemorySeeds {
     fn counting(&self, stand: &Stand) {
         let received = stand.received.clone();
         *self.probe.lock().unwrap() = Some(Box::new(move || received.lock().unwrap().len()));
+    }
+
+    /// Record the wall clock, in microseconds since the Unix epoch, at each call.
+    fn timing(&self) {
+        *self.probe.lock().unwrap() = Some(Box::new(|| {
+            usize::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros(),
+            )
+            .unwrap()
+        }));
+    }
+
+    /// The answers for `seeds`, taking each seed it grants.
+    fn answer(&self, seeds: &[[u8; 16]]) -> (Vec<Elsewhere>, Vec<[u8; 16]>) {
+        let miscount = {
+            let mut next = self.miscounting.lock().unwrap();
+            (!next.is_empty()).then(|| next.remove(0))
+        };
+        let answered = match miscount {
+            Some(fewer) if fewer < 0 => &seeds[..seeds.len().saturating_sub(1)],
+            _ => seeds,
+        };
+        let mut writing = self.writing.lock().unwrap();
+        let done = self.done.lock().unwrap();
+        let mut granted = Vec::new();
+        let mut answers: Vec<Elsewhere> = answered
+            .iter()
+            .map(|seed| {
+                if writing.contains(seed) {
+                    Elsewhere::Writing
+                } else {
+                    writing.insert(*seed);
+                    granted.push(*seed);
+                    if done.contains(seed) {
+                        Elsewhere::MaybeStored
+                    } else {
+                        Elsewhere::New
+                    }
+                }
+            })
+            .collect();
+        if miscount.is_some_and(|more| more > 0) {
+            answers.push(Elsewhere::New);
+        }
+        (answers, granted)
+    }
+}
+
+/// The seeds one call took and has not answered yet: given back if the call is dropped.
+struct Unanswered<'a> {
+    seeds: &'a MemorySeeds,
+    granted: Vec<[u8; 16]>,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if self.granted.is_empty() {
+            return;
+        }
+        let mut writing = self.seeds.writing.lock().unwrap();
+        for seed in &self.granted {
+            writing.remove(seed);
+        }
+        self.seeds
+            .cleaned
+            .fetch_add(self.granted.len(), Ordering::SeqCst);
     }
 }
 
@@ -2837,42 +2912,69 @@ impl SharedSeeds for MemorySeeds {
             {
                 return Err("the shared store is unreachable".into());
             }
-            let miscount = {
-                let mut next = self.miscounting.lock().unwrap();
-                (!next.is_empty()).then(|| next.remove(0))
-            };
-            let answered = match miscount {
-                Some(fewer) if fewer < 0 => &seeds[..seeds.len().saturating_sub(1)],
-                _ => seeds,
-            };
-            let mut writing = self.writing.lock().unwrap();
-            let done = self.done.lock().unwrap();
-            let mut answers: Vec<Elsewhere> = answered
-                .iter()
-                .map(|seed| {
-                    if writing.contains(seed) {
-                        Elsewhere::Writing
-                    } else {
-                        writing.insert(*seed);
-                        if done.contains(seed) {
-                            Elsewhere::MaybeStored
-                        } else {
-                            Elsewhere::New
-                        }
-                    }
-                })
-                .collect();
-            if miscount.is_some_and(|more| more > 0) {
-                answers.push(Elsewhere::New);
+            let (answers, granted) = self.answer(seeds);
+            let replying = *self.replying.lock().unwrap();
+            if let Some(wait) = replying {
+                let mut unanswered = Unanswered {
+                    seeds: self,
+                    granted,
+                };
+                tokio::time::sleep(wait).await;
+                unanswered.granted.clear();
             }
             Ok(answers)
         })
     }
 
+    /// Done with `seed`: it moves from writing to done under the writing lock, so no call sees it
+    /// in neither.
     fn done(&self, seed: [u8; 16]) {
-        self.writing.lock().unwrap().remove(&seed);
+        self.done_calls.fetch_add(1, Ordering::SeqCst);
+        let mut writing = self.writing.lock().unwrap();
+        writing.remove(&seed);
+        if let Some(paused) = self.pausing.lock().unwrap().take() {
+            let _ = paused.send(());
+            std::thread::sleep(Duration::from_millis(300));
+        }
         self.done.lock().unwrap().insert(seed);
     }
+}
+
+#[test]
+fn a_seed_being_marked_done_is_never_granted_as_new() {
+    let shared = Arc::new(MemorySeeds::default());
+    let ask = |shared: &MemorySeeds| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(shared.before_write(&[[82; 16]])).unwrap()
+    };
+    // Writer A holds the seed and has committed its rows.
+    assert_eq!(ask(&shared), [Elsewhere::New]);
+    assert_eq!(
+        ask(&shared),
+        [Elsewhere::Writing],
+        "B waits while A holds it"
+    );
+    let (paused, halfway) = std::sync::mpsc::channel();
+    *shared.pausing.lock().unwrap() = Some(paused);
+    let completing = std::thread::spawn({
+        let shared = shared.clone();
+        move || shared.done([82; 16])
+    });
+    // B asks while A's done is halfway through.
+    halfway.recv().unwrap();
+    let racing = std::thread::spawn({
+        let shared = shared.clone();
+        move || ask(&shared)
+    });
+    completing.join().unwrap();
+    assert_eq!(
+        racing.join().unwrap(),
+        [Elsewhere::MaybeStored],
+        "B checks the stored positions rather than writing them again"
+    );
 }
 
 /// A combining writer on the stand-in and its consumer, sharing `shared` with other writers when
@@ -4084,6 +4186,275 @@ async fn a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_i
         std::io::stdout().lock(),
         "seed taken alone: asks at {asks:?} us; events queries after the usable grant: {after:?}; \
          102 positions once each, no seed held, byte bound free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Microseconds since the Unix epoch, as `system.query_log` records them.
+fn now_micros() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros(),
+    )
+    .unwrap()
+}
+
+/// The queries on the events table that name `seed`, and every events insert a writer sent, with
+/// when each started, since `since` (microseconds since the Unix epoch).
+async fn events_queries(admin: &ClickHouse, seed: u8, since: u64) -> Vec<(u64, String)> {
+    let db = admin.database();
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    admin
+        .select(&format!(
+            "SELECT toUnixTimestamp64Micro(query_start_time_microseconds), \
+             replaceRegexpAll(substring(query, 1, 40), '\\s+', ' ') \
+             FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query NOT LIKE '%query_log%' AND event_time_microseconds >= now64(6) - 300 \
+             AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} \
+             AND ((query LIKE 'SELECT DISTINCT Position%' AND query LIKE '%{seed:02x}{seed:02x}%') \
+                  OR query LIKE 'INSERT INTO `{db}`.`observation_events`%') \
+             ORDER BY query_start_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (at, text) = line.split_once('\t').unwrap();
+            (at.parse().unwrap(), text.to_string())
+        })
+        .collect()
+}
+
+/// Writer A's repair of a batch over 101 record days commits its first insert (positions 0 to
+/// 100) and its second is held before it reaches ClickHouse; then A stops, keeping its grant while
+/// that insert can still commit. Writer B starts cold, after A stopped, and gets the same batch. It
+/// reads no position, inserts nothing and is not acknowledged while A's insert can commit; once
+/// that insert commits late or is dropped, B writes only what is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_only_the_gap() {
+    let direct = store_settings("cold_handover");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    const BYTES: usize = 64 << 20;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let positions = |seed: u8| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT count(), uniqExact(Position) FROM {db}.observation_events \
+                     WHERE BatchSeed = unhex(repeat('{seed:02x}', 16)) FORMAT TSV",
+                    db = admin.database()
+                ))
+                .await
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+    };
+    let mut report = String::new();
+    for (seed, commits) in [(88u8, true), (89, false)] {
+        let a = writer();
+        within(store_typed(
+            a.clone(),
+            with_a_later_definition(seed + 20),
+            BOTH,
+        ))
+        .await;
+        shared.done.lock().unwrap().insert([seed; 16]);
+        relay.hold_requests(1, 1);
+        let batch = with_a_later_definition(seed);
+        let repair = tokio::spawn(store_typed(a.clone(), batch.clone(), BOTH));
+        until(|| relay.holding() == 1).await;
+        assert_eq!(
+            positions(seed).await,
+            "101\t101",
+            "A's first insert is visible"
+        );
+        repair.abort();
+        assert!(repair.await.unwrap_err().is_cancelled());
+        drop(a);
+        let stopped = now_micros();
+
+        shared.probed.lock().unwrap().clear();
+        shared.timing();
+        let b = writer();
+        let resend = tokio::spawn(store_typed(b.clone(), batch, BOTH));
+        // B first writes its catalog rows, within ClickHouse's 3 s flush window.
+        until(|| shared.probed.lock().unwrap().len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            shared.writing.lock().unwrap().contains(&[seed; 16]),
+            "A's grant is kept"
+        );
+        assert!(
+            !resend.is_finished(),
+            "B is not acknowledged while A's insert can commit"
+        );
+        let asked = shared.probed.lock().unwrap().len();
+        assert!(asked >= 2, "B asks and is told to wait: {asked}");
+        assert_eq!(positions(seed).await, "101\t101");
+        let released = now_micros();
+        relay.release(commits);
+        within(resend).await.unwrap();
+        let acknowledged = now_micros();
+        assert!(
+            acknowledged - released < 5_000_000,
+            "B finishes within 5 s of A's insert ending"
+        );
+        assert_eq!(positions(seed).await, "102\t102", "every position once");
+        assert!(shared.writing.lock().unwrap().is_empty());
+        drop(within(b.clickhouse.reserve(BYTES)).await.unwrap());
+        let queries = events_queries(&admin, seed, stopped).await;
+        assert!(
+            queries.iter().all(|(at, _)| *at >= released),
+            "no position read and no insert while A's insert could commit: {queries:?}"
+        );
+        let inserts = queries
+            .iter()
+            .filter(|(_, text)| text.starts_with("INSERT"))
+            .count();
+        assert_eq!(
+            inserts, 1,
+            "A's late insert, or B's repair of position 101 alone: {queries:?}"
+        );
+        report.push_str(&format!(
+            "\n{}: A stopped at {stopped}; B asked {asked} times, unacknowledged; \
+             A's insert ended at {released}; B acknowledged at {acknowledged} ({} ms later); \
+             events queries since A stopped: {queries:?}",
+            if commits {
+                "late commit"
+            } else {
+                "dropped insert"
+            },
+            (acknowledged - released) / 1_000
+        ));
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "cold handover: 102 rows = 102 positions for each seed, no seed held, byte bound free{report}"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// A batch over 101 record days takes its seed alone while the hook holds each reply for 1 s. The
+/// caller is cancelled first while another writer holds the seed, then while the hook has granted
+/// the seed but not replied. The other writer's hold stays, the hook gives back only the grant of
+/// the cancelled call, and nothing reaches the events table; the resend writes only the missing
+/// positions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse() {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let settings = store_settings("taken_cancelled");
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = settings.database.clone();
+    observation_tables(&admin).await;
+    const BYTES: usize = 64 << 20;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared.clone()),
+        catalogs: CatalogCache::default(),
+    });
+    // Another writer holds the seed and has stored positions 0 and 1.
+    let batch = with_a_later_definition(86);
+    let first_day = checked_with(&batch, BOTH)
+        .missing_event_rows(&(2..=101).collect())
+        .unwrap();
+    admin
+        .insert_held("observation_events", &EVENT_COLUMNS, first_day.into())
+        .await
+        .unwrap();
+    assert_eq!(stored_rows(&admin, 86).await, once_each(2));
+    shared.writing.lock().unwrap().insert([86; 16]);
+    *shared.replying.lock().unwrap() = Some(Duration::from_secs(1));
+    shared.timing();
+    let start = now_micros();
+
+    // Cancelled while the hook replies that the other writer holds the seed.
+    let asking = tokio::spawn(store_typed(writer.clone(), batch.clone(), BOTH));
+    until(|| shared.asked.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    asking.abort();
+    assert!(asking.await.unwrap_err().is_cancelled());
+    assert!(
+        shared.writing.lock().unwrap().contains(&[86; 16]),
+        "the other writer's hold stays"
+    );
+    assert_eq!(shared.cleaned.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.done_calls.load(Ordering::SeqCst), 0);
+
+    // The other writer is done. Cancelled while the hook has granted the seed but not replied.
+    shared.done([86; 16]);
+    let granted = tokio::spawn(store_typed(writer.clone(), batch.clone(), BOTH));
+    until(|| shared.writing.lock().unwrap().contains(&[86; 16])).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    granted.abort();
+    assert!(granted.await.unwrap_err().is_cancelled());
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "the hook gives back the cancelled call's own grant"
+    );
+    assert_eq!(shared.cleaned.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        shared.done_calls.load(Ordering::SeqCst),
+        1,
+        "only the other writer's done"
+    );
+    let cancelled = now_micros();
+    assert!(
+        events_queries(&admin, 86, start).await.is_empty(),
+        "no position read and no insert before a usable grant"
+    );
+    assert_eq!(stored_rows(&admin, 86).await, once_each(2));
+
+    *shared.replying.lock().unwrap() = None;
+    within(store_typed(writer.clone(), batch, BOTH)).await;
+    assert_eq!(stored_rows(&admin, 86).await, once_each(102));
+    assert!(shared.writing.lock().unwrap().is_empty());
+    drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    let queries = events_queries(&admin, 86, start).await;
+    assert!(queries.iter().all(|(at, _)| *at > cancelled));
+    assert!(queries[0].1.contains("Position"), "{queries:?}");
+    let asks = shared.probed.lock().unwrap().clone();
+    writeln!(
+        std::io::stdout().lock(),
+        "seed taken alone, cancelled while the hook replied: asks at {asks:?} us; \
+         cancelled by {cancelled}; the other writer's hold kept, the cancelled call's grant given \
+         back by the hook (1), done called once (the other writer); events queries: {queries:?}; \
+         102 positions once each, byte bound free"
     )
     .unwrap();
     admin

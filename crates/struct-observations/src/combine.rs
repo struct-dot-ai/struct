@@ -19,9 +19,11 @@
 //!   the [`Combine::keep`] most recently stored seeds are remembered whatever their age. A batch
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
-//! - On first use it waits until ClickHouse holds no insert into this database's table, in its
-//!   queue or in progress, then reloads a bounded set of recent seeds and the newest seeds
-//!   regardless of age. On overflow, misses are checked against storage during the retention
+//! - On first use without a [`SharedSeeds`], it waits until ClickHouse holds no insert into this
+//!   database's table, in its queue or in progress, before loading seeds. With one, it loads
+//!   without waiting for the table to go idle: the [`SharedSeeds`] must keep each seed whose
+//!   insert an earlier writer may still commit until that insert can no longer commit. It then
+//!   reloads a bounded set of recent seeds and the newest seeds regardless of age. On overflow, misses are checked against storage during the retention
 //!   window. The writer checks positions for a reloaded seed or a changed set of accepted
 //!   records. One copy inserts any missing rows while the others wait.
 //!   Its original byte reservation covers the entire recovery, including retries.
