@@ -2740,11 +2740,15 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
 
 /// Seeds shared in memory by writers in one test: which another writer is writing, and which one
 /// was done with.
+/// It can also fail the next calls, or answer them for one seed fewer (giving out only the seeds it
+/// answers for) or one more.
 #[derive(Default)]
 struct MemorySeeds {
     writing: Mutex<std::collections::HashSet<[u8; 16]>>,
     done: Mutex<std::collections::HashSet<[u8; 16]>>,
     asked: AtomicUsize,
+    failing: AtomicUsize,
+    miscounting: Mutex<Vec<isize>>,
 }
 
 impl SharedSeeds for MemorySeeds {
@@ -2754,9 +2758,24 @@ impl SharedSeeds for MemorySeeds {
     ) -> BoxFuture<'a, Result<Vec<Elsewhere>, String>> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            if self
+                .failing
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err("the shared store is unreachable".into());
+            }
+            let miscount = {
+                let mut next = self.miscounting.lock().unwrap();
+                (!next.is_empty()).then(|| next.remove(0))
+            };
+            let answered = match miscount {
+                Some(fewer) if fewer < 0 => &seeds[..seeds.len().saturating_sub(1)],
+                _ => seeds,
+            };
             let mut writing = self.writing.lock().unwrap();
             let done = self.done.lock().unwrap();
-            Ok(seeds
+            let mut answers: Vec<Elsewhere> = answered
                 .iter()
                 .map(|seed| {
                     if writing.contains(seed) {
@@ -2770,7 +2789,11 @@ impl SharedSeeds for MemorySeeds {
                         }
                     }
                 })
-                .collect())
+                .collect();
+            if miscount.is_some_and(|more| more > 0) {
+                answers.push(Elsewhere::New);
+            }
+            Ok(answers)
         })
     }
 
@@ -2879,4 +2902,421 @@ async fn writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once() {
     drop((a, b));
     within(a_consumer).await.unwrap();
     within(b_consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    // The first answer gives out the first seed alone and answers for it alone; the second gives
+    // out both and answers for three.
+    *shared.miscounting.lock().unwrap() = vec![-1, 1];
+    let (a, consumer) = writer(&endpoint, Some(shared.clone()));
+    let first = a.send(seeded(77, &[277]), 1_800_000_000_000).await.unwrap();
+    let second = a.send(seeded(78, &[278]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(first).await, Ok(()));
+    assert_eq!(within(second).await, Ok(()));
+    assert!(shared.asked.load(Ordering::SeqCst) >= 3);
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "no seed stays given out"
+    );
+    let stored: Vec<[u8; 16]> = stand
+        .inserts_into("observation_events")
+        .iter()
+        .flat_map(|insert| {
+            [[77u8; 16], [78; 16]]
+                .into_iter()
+                .filter(|seed| insert.body.windows(16).any(|window| window == seed))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(stored.len(), 2, "each batch is inserted once: {stored:?}");
+    drop(a);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_repair_gives_its_seed_back_once_event_inserts_drain() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    // Another writer was done with it: this one checks its stored positions in a repair.
+    shared.done.lock().unwrap().insert([79; 16]);
+    let clickhouse = ClickHouse::with_inserts(settings(&endpoint), 64)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)))
+        .sharing(shared.clone());
+    let batch = seeded(79, &[279]);
+    let events = checked_with(&batch, &[ONE_INT]);
+    let mut rows = events.event_rows().unwrap();
+    rows.held = Some(
+        clickhouse
+            .reserve(events.event_insert_bytes(0))
+            .await
+            .unwrap(),
+    );
+    let combiner = clickhouse.combiner().unwrap();
+    let Written::Separately(recovery) = within(combiner.write(&EVENT_COLUMNS, rows)).await else {
+        panic!("a seed another writer may have stored is repaired");
+    };
+    assert!(shared.writing.lock().unwrap().contains(&[79; 16]));
+    // Its caller is cancelled while an insert of the repair may still commit: ClickHouse holds
+    // event inserts for the next two checks.
+    *stand.busy.lock().unwrap() = vec!["1\n".into(), "1\n".into()];
+    let busy = || stand.queries(b"SELECT (SELECT count()").len();
+    let before = busy();
+    drop(recovery);
+    until(|| busy() >= before + 2).await;
+    assert!(
+        shared.writing.lock().unwrap().contains(&[79; 16]),
+        "held while inserts are pending"
+    );
+    until(|| shared.writing.lock().unwrap().is_empty()).await;
+    assert_eq!(busy(), before + 3, "given back once none is pending");
+}
+
+/// The real ClickHouse the store suite supplies, and a writer's settings on a database of its own.
+fn store_settings(name: &str) -> Settings {
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("{name}_{}", std::process::id()),
+        ..settings(&endpoint)
+    }
+}
+
+/// `observation_events` as the migrations make it, after `leading` columns that lead its key.
+async fn events_table(admin: &ClickHouse, leading: &[(&str, &str)]) {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let db = admin.database();
+    let columns = leading
+        .iter()
+        .chain(&EVENT_COLUMNS)
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let key = leading
+        .iter()
+        .map(|(name, _)| format!("{name}, "))
+        .collect::<String>();
+    admin
+        .select(&format!(
+            "CREATE TABLE {db}.observation_events ({columns}, \
+             IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY ({key}ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
+        ))
+        .await
+        .unwrap();
+}
+
+/// Each position of `seed` in the events table, with how many rows hold it.
+async fn stored_rows(admin: &ClickHouse, seed: u8) -> String {
+    let db = admin.database();
+    admin
+        .select(&format!(
+            "SELECT Position, count() FROM {db}.observation_events \
+             WHERE BatchSeed = unhex(repeat('{seed:02x}', 16)) \
+             GROUP BY Position ORDER BY Position FORMAT TSV"
+        ))
+        .await
+        .unwrap()
+}
+
+fn once_each(count: usize) -> String {
+    (0..count)
+        .map(|position| format!("{position}\t1\n"))
+        .collect()
+}
+
+/// Two writers sharing seeds through a test implementation that gives each seed to one writer at a
+/// time, on the store suite's ClickHouse: the whole consumer write path, repairs included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn writers_sharing_seeds_store_every_position_once_in_clickhouse() {
+    use struct_observations::typed::{
+        BINDINGS, BINDING_COLUMNS, ENCODINGS, ENCODING_COLUMNS, EVENT_COLUMNS, RESOURCES,
+        RESOURCE_COLUMNS, SPANS, SPAN_COLUMNS,
+    };
+
+    let settings = store_settings("shared_seeds");
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = settings.database.clone();
+    admin
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    for (table, columns) in [
+        (SPANS, &SPAN_COLUMNS[..]),
+        (ENCODINGS, &ENCODING_COLUMNS[..]),
+        (BINDINGS, &BINDING_COLUMNS[..]),
+        (RESOURCES, &RESOURCE_COLUMNS[..]),
+    ] {
+        let columns = columns
+            .iter()
+            .map(|(name, ty)| format!("`{name}` {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        admin
+            .select(&format!(
+                "CREATE TABLE {db}.{table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
+            ))
+            .await
+            .unwrap();
+    }
+    events_table(&admin, &[]).await;
+
+    const BYTES: usize = 64 << 20;
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings.clone(), 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(50)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let (a, b) = (writer(), writer());
+    async fn store(writer: Arc<TypedWriter>, batch: Vec<u8>, known: &'static [&'static str]) {
+        let processed = checked_with(&batch, known);
+        run::write_typed(&writer, &processed, Instant::now()).await;
+    }
+    const ONE: &[&str] = &[ONE_INT];
+
+    // The same batch to both writers at once, and an unrelated one beside it: each stored once.
+    within(async {
+        tokio::join!(
+            store(a.clone(), seeded(81, &[281, 282]), ONE),
+            store(b.clone(), seeded(81, &[281, 282]), ONE),
+            store(a.clone(), seeded(82, &[283, 284]), ONE),
+        )
+    })
+    .await;
+    assert_eq!(stored_rows(&admin, 81).await, once_each(2));
+    assert_eq!(stored_rows(&admin, 82).await, once_each(2));
+
+    // Another writer is writing a batch and has stored only its first row so far. This writer
+    // waits, unacknowledged, while a batch beside it goes on; once the other is done, it writes
+    // only the missing row.
+    shared.writing.lock().unwrap().insert([83; 16]);
+    let partial = seeded(83, &[285, 286]);
+    let first_row = checked_with(&partial, ONE)
+        .missing_event_rows(&[1].into_iter().collect())
+        .unwrap();
+    admin
+        .insert_held("observation_events", &EVENT_COLUMNS, first_row.into())
+        .await
+        .unwrap();
+    let held = tokio::spawn(store(b.clone(), partial, ONE));
+    within(store(b.clone(), seeded(84, &[287, 288]), ONE)).await;
+    assert_eq!(stored_rows(&admin, 84).await, once_each(2));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !held.is_finished(),
+        "not acknowledged while another writes it"
+    );
+    assert_eq!(stored_rows(&admin, 83).await, once_each(1));
+    shared.done([83; 16]);
+    within(held).await.unwrap();
+    assert_eq!(stored_rows(&admin, 83).await, once_each(2));
+
+    // The shared store fails twice, then answers: the batch is stored once.
+    shared.failing.store(2, Ordering::SeqCst);
+    within(store(a.clone(), seeded(85, &[289, 290]), ONE)).await;
+    assert_eq!(stored_rows(&admin, 85).await, once_each(2));
+
+    // Answers for one seed fewer, then one more: given back, asked again, stored once.
+    *shared.miscounting.lock().unwrap() = vec![-1, 1];
+    within(async {
+        tokio::join!(
+            store(a.clone(), seeded(86, &[291, 292]), ONE),
+            store(a.clone(), seeded(87, &[293, 294]), ONE),
+        )
+    })
+    .await;
+    assert_eq!(stored_rows(&admin, 86).await, once_each(2));
+    assert_eq!(stored_rows(&admin, 87).await, once_each(2));
+
+    // A batch over 101 record days needs two inserts and is claimed whole: sent to both writers
+    // at once, it is stored once.
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    within(async {
+        tokio::join!(
+            store(a.clone(), hundred_and_one_days(), BOTH),
+            store(b.clone(), hundred_and_one_days(), BOTH),
+        )
+    })
+    .await;
+    assert_eq!(stored_rows(&admin, 6).await, once_each(101));
+
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "every seed is given back"
+    );
+    for writer in [&a, &b] {
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    }
+    let total = admin
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {db}.observation_events FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(total.trim(), "115\t115");
+    writeln!(
+        std::io::stdout().lock(),
+        "shared seeds: rows/unique={} asked={}",
+        total.trim(),
+        shared.asked.load(Ordering::SeqCst)
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// One batch of `statuses` from `service`, an event at each of `times`.
+fn from_service(seed: u8, service: &'static str, times: &[u64]) -> Vec<u8> {
+    let resource = Box::leak(Box::new([(
+        "service.name",
+        AttributeValue::Scalar(Value::Str(service)),
+    )]));
+    let header = BatchHeader {
+        seed: [seed; 16],
+        resource: &resource[..],
+        ..header()
+    };
+    let definition = EncodingDefinition::from_json(ONE_INT.as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header).unwrap();
+    let slot = encoder
+        .add_event_definition(&definition, &binding("obs_one"))
+        .unwrap();
+    for (index, time) in times.iter().enumerate() {
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: *time,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &[FieldValue::Value(Value::Int(index as i64))],
+            })
+            .unwrap();
+    }
+    encoder.finish(&Trailer::default()).unwrap()
+}
+
+/// A table whose key starts with a column the writer puts before the table's own: a combined
+/// group from two owners reaches ClickHouse as one Native block in the table's whole key order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_leading_column_orders_a_combined_native_block_in_clickhouse() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{columns, rowbinary_string, EVENT_COLUMNS};
+
+    const LEADING: &[(&str, &str)] = &[("Owner", "LowCardinality(String)")];
+    let settings = store_settings("leading");
+    let writer = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(300)));
+    let db = settings.database.clone();
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    events_table(&writer, LEADING).await;
+    // The rows as they arrive, before MergeTree sorts them; read on one thread, in order.
+    writer
+        .select(&format!(
+            "CREATE MATERIALIZED VIEW {db}.incoming ENGINE = Memory AS SELECT \
+             toString(Owner) AS owner, toString(ServiceName) AS service, \
+             toStartOfInterval(Timestamp, INTERVAL 10 SECOND) AS bucket, EncodingId, Timestamp, \
+             hex(BatchSeed) AS seed, Position FROM {db}.observation_events"
+        ))
+        .await
+        .unwrap();
+    let definitions: HashMap<[u8; 32], Arc<Definition>> = [ONE_INT]
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    let second = 1_000_000_000;
+    // Owner y's service sorts first and its rows are earliest; owner x's two rows at BASE tie on
+    // the whole key, so they keep their positions' order.
+    let batches = [
+        ("y", from_service(91, "a-svc", &[BASE + 2 * second, BASE])),
+        ("x", from_service(92, "b-svc", &[BASE + second])),
+        ("x", from_service(93, "a-svc", &[BASE, BASE])),
+    ];
+    let event_columns = columns(LEADING, &EVENT_COLUMNS);
+    let combiner = writer.combiner().unwrap();
+    let writes = batches.iter().map(|(owner, batch)| {
+        let processed = process::process(
+            batch,
+            Origin::default(),
+            Prefix {
+                columns: LEADING,
+                values: rowbinary_string(owner),
+            },
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        );
+        let mut rows = processed.event_rows().unwrap();
+        let (writer, event_columns) = (&writer, &event_columns);
+        async move {
+            rows.held = Some(
+                writer
+                    .reserve(processed.event_insert_bytes(0))
+                    .await
+                    .unwrap(),
+            );
+            combiner.write(event_columns, rows).await
+        }
+    });
+    for written in within(futures::future::join_all(writes)).await {
+        assert!(matches!(written, Written::Stored));
+    }
+    let arrived = writer
+        .select(&format!(
+            "SELECT owner, service, toUnixTimestamp64Nano(Timestamp) - {BASE}, seed, Position \
+             FROM {db}.incoming SETTINGS max_threads = 1 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let (x, y) = (hex::encode_upper([93u8; 16]), hex::encode_upper([91u8; 16]));
+    let b = hex::encode_upper([92u8; 16]);
+    assert_eq!(
+        arrived,
+        format!(
+            "x\ta-svc\t0\t{x}\t0\nx\ta-svc\t0\t{x}\t1\nx\tb-svc\t{second}\t{b}\t0\n\
+             y\ta-svc\t0\t{y}\t1\ny\ta-svc\t{}\t{y}\t0\n",
+            2 * second
+        )
+    );
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let native = writer
+        .select(&format!(
+            "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
+             AND position(query, 'FORMAT Native') > 0 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(native.trim(), "1", "one combined Native insert");
+    writeln!(std::io::stdout().lock(), "leading column order:\n{arrived}").unwrap();
+    writer
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
 }
