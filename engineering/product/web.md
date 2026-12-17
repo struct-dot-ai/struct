@@ -104,11 +104,11 @@ the Logs, Traces and Metrics tabs, each with its query field. Logs has facets, p
 and log detail; Traces has trace and span lists, facets, durations, the trace waterfall and span
 detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu. It reads
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
-`POST /api/telemetry/metric-labels` under the signed-in key, and signing out cancels them. A link's
+`POST /api/telemetry/metric-labels` as the signed-in person, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
 last hour. Recent runs stay in the page's memory. Saved queries and Add to dashboard are not
-offered. A chart's Create monitor is offered to an `admin` key and opens the new monitor form with
-the chart's condition. Monitors and Observations link into Explore.
+offered. A chart's Create monitor is offered to a person with the admin role and opens the new
+monitor form with the chart's condition. Monitors and Observations link into Explore.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) and
 [api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
