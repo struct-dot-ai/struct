@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use struct_scrape::Scrapes;
+
 use crate::auth::signing::{SigningSecret, Verifier};
 use crate::dashboards::Dashboards;
 use crate::group_tests::GroupTests;
@@ -14,6 +16,7 @@ use crate::store::monitoring::{Monitoring, Network};
 use crate::store::slos::Slos;
 use crate::store::telemetry::Telemetry;
 use crate::store::KeyStore;
+use crate::synthetic::Synthetics;
 use crate::time::Clock;
 
 /// Controls creation only. Keep all verification secrets when pausing issuance.
@@ -90,6 +93,9 @@ struct Inner {
     monitor_catalog: OnceLock<MonitorCatalog>,
     slos: OnceLock<Slos>,
     dashboards: OnceLock<Dashboards>,
+    scrapes: OnceLock<Scrapes>,
+    /// The synthetic monitors, given with [`App::with_synthetics`].
+    synthetics: OnceLock<Synthetics>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -119,6 +125,8 @@ impl App {
             monitor_catalog: OnceLock::new(),
             slos: OnceLock::new(),
             dashboards: OnceLock::new(),
+            scrapes: OnceLock::new(),
+            synthetics: OnceLock::new(),
         }))
     }
 
@@ -135,6 +143,18 @@ impl App {
             .monitor_catalog
             .get()
             .unwrap_or_else(|| MonitorCatalog::own())
+    }
+
+    /// Serve the synthetic monitor routes from these. Given once, when the server is put together;
+    /// a second call changes nothing.
+    pub fn with_synthetics(self, synthetics: Synthetics) -> Self {
+        let _ = self.0.synthetics.set(synthetics);
+        self
+    }
+
+    /// The synthetic monitors, once given.
+    pub fn synthetics(&self) -> Option<&Synthetics> {
+        self.0.synthetics.get()
     }
 
     /// Serve the Observation routes from these services. Given once, when the server is put
@@ -187,6 +207,12 @@ impl App {
         }
         if self.dashboards().is_none() {
             missing.push("the saved dashboards");
+        }
+        if self.scrapes().is_none() {
+            missing.push("the metric scrape endpoints");
+        }
+        if self.0.synthetics.get().is_none() {
+            missing.push("the synthetic monitors");
         }
         missing
     }
@@ -307,5 +333,17 @@ impl App {
     /// The SLOs, if the server was given them.
     pub fn slos(&self) -> Option<&Slos> {
         self.0.slos.get()
+    }
+
+    /// Serve the metric scrape endpoints' routes from these. Given once, when the server is put
+    /// together; a second call changes nothing.
+    pub fn with_scrapes(self, scrapes: Scrapes) -> Self {
+        let _ = self.0.scrapes.set(scrapes);
+        self
+    }
+
+    /// The metric scrape endpoints, if the server was given them.
+    pub fn scrapes(&self) -> Option<&Scrapes> {
+        self.0.scrapes.get()
     }
 }

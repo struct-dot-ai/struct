@@ -10,7 +10,8 @@ and Struct sends an **all-clear**.
 Struct sends alerts to three kinds of receivers:
 
 - **Webhooks**: an HTTPS `POST` of JSON, signed, to an address you choose.
-- **Slack**: a message in a channel, posted by your own Slack app.
+- **Slack**: a message in a channel, posted by your own Slack app: an alert card that follows the
+  firing until it ends, or a plain message (see [Slack](#slack)).
 - **PagerDuty**: an Events API v2 `trigger` on firing and `resolve` on all-clear, using your PagerDuty Events API v2 routing key.
 
 You list receivers in a **notification group**, and attach groups to monitors. The examples on this
@@ -96,14 +97,18 @@ refused with `400` and a message that names the host:
 Struct posts to Slack with your own Slack app:
 
 1. Make a Slack app, give its bot the `chat:write` scope, and install it. Copy its bot token, which
-   starts with `xoxb-`.
+   starts with `xoxb-`. `chat:write` is the only scope Struct needs: with it, the app posts alerts
+   and edits the alert cards it posted (`chat.postMessage` and `chat.update`). Slack refuses a token
+   without it with `missing_scope`, and Struct does not try that alert again.
 2. Invite the app to the channel: in the channel, type `/invite @<your app's name>`.
 3. Find the channel's ID: it starts with `C` (or `G`), and the channel's details show it at the
    bottom. A link to the channel works too, such as `https://x.slack.com/archives/C0123ABCDE`.
    A channel name such as `#alerts` is refused, because this release does not look names up.
 4. Put the token in the destination's `botToken`. The group's test (below) and every alert are
    posted with it, so a test that reaches the channel shows that alerts will reach it too. Each
-   destination holds its own token, so destinations can post as different Slack apps.
+   destination holds its own token, so destinations can post as different Slack apps; but an alert
+   card is edited with the token too, and only the Slack app that posted a message can edit it
+   (see below).
 
 With the `struct` command-line client, signed in to your server, flags add the channels and give
 them the token from a file, so it never appears on the command line:
@@ -126,8 +131,12 @@ Slack's reason for a channel or token it refuses.
 A channel gets one post for each alert, however many destinations name it. When the destinations
 that name one channel hold different tokens, the alert is posted with the first of them: the
 monitor's groups are read by name, then each group's destinations in order. The alert's reminders
-and all-clear reply in the thread its first post began, even when a token is replaced or a group
-renamed in between.
+reply in the thread its first post began, and so does a plain message's all-clear, even when a
+token is replaced or a group renamed in between. An alert card is edited and closed with the token
+the channel takes now, and Slack lets only the app that posted a message edit it: if that token
+belongs to another Slack app (a replaced token, or a renamed group that puts another destination
+first), Slack refuses each edit with `cant_update_message`, Struct tries it again for 24 hours and
+then gives up, and the card stays as it last read, also after the firing ends.
 
 Slack works only through notification groups. A monitor's own `deliveryConfigs` take webhooks only.
 
@@ -220,8 +229,10 @@ echo "$MONITOR_ID"
     such as `route`) and `subject` (what the monitor watches, in plain words).
   - For a `detect` of `all` or `any`, `headlines` gives a sentence for each leaf instead, by its
     `on`.
-  - This release keeps the presentation with the monitor, but writes its webhook and Slack alerts
-    from the monitor's name, description and threshold.
+  - Slack alerts use the presentation, as Struct's hosted service's do: the alert card's sentence
+    is the `headline`, and its `detail`, `note` and `links` are shown on it (see [Slack](#slack)).
+    Webhook alerts, and the Slack alerts that are still the plain message, are written from the
+    monitor's name, description and threshold.
 
 Before it saves a monitor that is enabled, Struct runs its query once. A condition it cannot run is
 refused with the reason. A monitor made with `"enabled": false` is checked this way when you
@@ -331,8 +342,51 @@ and your own `headers`. The body follows the format of Prometheus Alertmanager's
 
 ### Slack
 
-A message at the top of the channel. Struct sends it in Slack's own format, where
-`:rotating_light:` is an emoji and `*...*` is bold:
+A firing of a condition monitor whose `detect` is one threshold, with no `groupBy`, like the
+monitor above, gets an **alert card**: one message at the top of the channel, which Struct edits
+when the firing's reminders come round and closes in place on its all-clear. It is the card
+Struct's hosted service posts, without its chart and its menu:
+
+- A first line with the severity and the monitor's name: `Critical · *Checkout errors*`.
+- A bar in the severity's colour (red for `critical`, yellow for `warning`, blue for `info`). In
+  it, the `headline` in bold, with the value at its worst so far:
+  `*checkout had 30 failed spans in a minute*`. Under it, a small line with when the firing started
+  (each reader sees their own time), the limit, and the `detail` or else the window it counts over:
+  `since 2:43 AM · limit 5 · last 1 min`; once the value is back from its worst, the line starts
+  with the value now, such as `now 12 · since 2:43 AM · …`. Then the `note`, on a line of its own.
+- A button for each of the `links`, and **Open in Struct** when `STRUCT_WEB_URL` is set.
+
+Notifications show its text: `Critical · Checkout errors: checkout had 30 failed spans in a minute`.
+
+While the firing lasts, the card changes only when a reminder of the firing comes round, as in
+Struct's hosted service:
+
+- Struct offers a reminder once the shortest reminder interval among the monitor's receivers has
+  passed, and a notification group counts as 4 hours there. So for a monitor whose receivers are
+  all notification groups, the card stays as it was posted for the first 4 hours: no edit and no
+  reply. A webhook in the monitor's own `deliveryConfigs` with a shorter `repeatIntervalSeconds`
+  brings the reminders, and the card's edits, sooner.
+- At each reminder, the card is edited when what it shows has changed. Its thread gets a reply
+  only when the channel's destination has a `repeatIntervalSeconds` and that much time has passed
+  since its last message, at most three times: `⏰ Still firing after 4 h · now 30`.
+- A destination without `repeatIntervalSeconds` (the default, from the API and from the `struct`
+  client) gets no reminder replies. Its card is still edited at each reminder offered, and since
+  no reply moves the reminder's clock, once the first 4 hours have passed that is every check.
+- When the value is twice as far past the limit as when the card opened (or at its last such
+  reply), the edit comes with a reply in the card's thread that shows in the channel too, at most
+  once an hour: `⬆️ *Worse:* 60 now, up from 30 when it opened`.
+- The all-clear edits the card in place: the small line says when it recovered and after how
+  long, and the sentence becomes the `resolvedHeadline` when there is one. A firing that ends
+  because its monitor was deleted or disabled is the exception: its card stays as it last read,
+  still firing.
+
+This release has no chart and no way to mute an alert from Slack: Struct's hosted service adds
+both to its card.
+
+Every other firing gets a plain message at the top of the channel: one of a monitor with a
+`groupBy`, a `detect` other than one threshold or a monitor made from a template, and a firing
+whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct
+sends it in Slack's own format, where `:rotating_light:` is an emoji and `*...*` is bold:
 
 ```text
 :rotating_light: *[CRITICAL] Checkout errors* — firing
@@ -376,14 +430,16 @@ summary `Checkout errors [resolved]`, and `endsAt` set to when the firing ended:
 }
 ```
 
-Slack gets a reply in the firing's thread:
+In Slack, an alert card is edited in place (see [Slack](#slack)), except when its monitor was
+deleted or disabled: the card then stays as it last read, as in Struct's hosted service. A plain
+message gets a reply in its thread, in those cases too:
 
 ```text
 :white_check_mark: *[CRITICAL] Checkout errors* — resolved
 *Value:* `30.0` (threshold > 5)
 ```
 
-Both show the value the firing started with.
+The webhook and the plain message show the value the firing started with.
 
 ## Check the signature
 
@@ -411,7 +467,17 @@ def signature_ok(secret: str, body: bytes, header: str) -> bool:
 
 Slack's answers work the same way: a wrong channel, a channel the app is not in, or a token Slack
 refuses is not tried again. When Slack asks Struct to slow down, Struct waits as long as Slack says
-and tries again. Every failed send is in the logs, as `alert not delivered`.
+and tries again. An edit or a reply an alert card can't make, such as the edit of a card someone
+deleted (`message_not_found`), is tried again too, and the card stays the firing's. When Slack
+refuses the card itself, its post or an edit (`invalid_blocks`, `invalid_attachments`,
+`cant_update_message`), Struct tries again for 24 hours and then drops that alert: it never sends
+the plain message instead. Every failed send is in the logs as `alert not delivered`, and so is a
+failed edit of an alert card between its reminders (with `card="refresh"`).
+
+A send that gets no answer may still have reached Slack, so trying again can post an alert twice;
+so can a Struct that stops after Slack took a new alert card but before Struct wrote it down. Of
+two such cards, the first is never edited or closed: it keeps saying the alert fires. Struct's
+hosted service does the same: an alert is sent at least once.
 
 ## Firings, silences and changes
 
@@ -481,3 +547,70 @@ curl -s "$STRUCT_URL/api/slos/panel?sloId=$SLO_ID" -H "Authorization: Bearer $AD
 refuse (`409`) to change or delete them, or to make a monitor with the `struct_slo_id` label they
 carry. You can still change which notification groups a burn alert sends to, silence it, and
 resolve or re-send its firings as for any monitor. See [Alerts](limits.md#alerts) for the limits.
+
+## Synthetic monitors
+
+A synthetic monitor is a `GET` or `HEAD` request Struct sends to one of your endpoints on a
+schedule: every 60, 300, 900 or 3600 seconds (`intervalSeconds`). A run passes when the endpoint
+answers within `timeoutSeconds` (at most 20, 10 unless you choose) with an accepted status (`2xx`
+unless you list others, such as `200` or `3xx`), and, when you set them, within `maxDurationMs` and
+with `bodyContains` in the first MiB of its body. A run whose first attempt fails is tried once
+more, two seconds later; the second attempt is the run's result.
+
+Struct runs the schedule beside the evaluator, so the server must run the `all` or `evaluator` role
+with PostgreSQL. Each run is stored as metrics whose service (`service.name`) is the synthetic
+monitor's name, except the count of failed runs, whose service is `struct-synthetic-monitors` so
+that renaming one keeps its series:
+
+| Metric | What it holds |
+|---|---|
+| `synthetic.monitor.success` | 1 for a pass, 0 for a fail |
+| `synthetic.monitor.duration` | How long the run's attempt took, in seconds |
+| `synthetic.monitor.attempts` | 1, or 2 when the first attempt failed |
+| `synthetic.monitor.consecutive_failures` | Failed runs in a row, 0 after a pass |
+| `synthetic.monitor.tls.days_remaining` | Days until an HTTPS endpoint's certificate expires |
+
+Each point carries the synthetic monitor's id (`struct.synthetic.monitor_id`). The success and
+duration points also carry the endpoint's answer (`http.response.status_code`) when there was one,
+and for a failed run the reason (`error.type`: `dns`, `connect`, `tls`, `timeout`, `status`, `assertion`, `redirect` or
+`unsafe_url`). Read them with `POST /api/telemetry/query` or in a dashboard panel.
+
+```bash
+# Try a definition: one run, nothing stored
+curl -s -X POST $STRUCT_URL/api/synthetic-monitors/test \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"name": "Checkout API", "url": "https://api.example.com/health"}' | jq
+
+CHECK_ID=$(curl -s -X POST $STRUCT_URL/api/synthetic-monitors \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d "{\"name\": \"Checkout API\", \"url\": \"https://api.example.com/health\",
+       \"intervalSeconds\": 300, \"headers\": {\"X-Api-Key\": \"$CHECKOUT_API_KEY\"},
+       \"notificationGroupIds\": [\"$GROUP_ID\"]}" | jq -r '.id')
+
+# Its last run, and when it runs next
+curl -s $STRUCT_URL/api/synthetic-monitors/$CHECK_ID -H "Authorization: Bearer $ADMIN_KEY" | jq
+
+# Run it now: the result is answered and not stored
+curl -s -X POST $STRUCT_URL/api/synthetic-monitors/$CHECK_ID/run -H "Authorization: Bearer $ADMIN_KEY" | jq
+```
+
+**Its alert.** Unless you send `"alert": false`, a synthetic monitor makes an ordinary monitor
+(`alertMonitorId`) that fires when two runs in a row fail and resolves when one passes. It sends to
+`notificationGroupIds`, at `severity` (`critical` unless you choose), and carries the label
+`struct_synthetic_monitor_id`. Missing data never fires it: a synthetic monitor that is off does not
+page. Changing the synthetic monitor's name, interval or on/off changes its alert too; you can
+silence the alert and resolve or re-send its firings as for any monitor.
+
+**Headers** can hold secrets, so their values are stored sealed with
+`STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE`'s key: without one, a synthetic monitor with headers is
+refused with `400`. Values are never answered (each reads `********`), and an update that sends
+`********` back keeps the stored value. Headers go only to the URL's own scheme, host and port,
+never to a redirect elsewhere. Struct sets `User-Agent` itself.
+
+**Where requests may go.** Like webhooks, synthetic monitors reach only public addresses, checked
+when one is saved and again at every request and redirect, unless you allow a network with
+`STRUCT_SYNTHETIC_ALLOWED_NETWORKS` (see [settings](settings.md#synthetic-monitors-and-metric-scrapes)).
+A URL that can't be reached this way is refused with `400` and `unsafe_synthetic_monitor_url`;
+other refused definitions with `400` and `invalid_synthetic_monitor`. An installation can have 50
+synthetic monitors, and names are unique (`409`, `synthetic_monitor_name_taken`). Reading them
+takes an API key with `monitors:read`; every change, a test or a run takes the administrator key.

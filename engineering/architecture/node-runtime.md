@@ -1,6 +1,8 @@
 ---
 covers:
   - sdks/node/src/global-state.ts
+  - sdks/node/src/index.ts
+  - sdks/node/src/start.ts
   - sdks/node/src/context.ts
   - sdks/node/src/core.ts
   - sdks/node/src/integrations/**
@@ -9,12 +11,30 @@ covers:
   - sdks/node/src/observations/load*.ts
   - sdks/node/src/observations/transform-thread*.ts
   - sdks/node/src/otel-factories.ts
+  - sdks/node/src/otel-bindings.cjs
+  - sdks/node/scripts/bundle-otlp-serializers.mjs
+  - sdks/node/scripts/dev.mjs
   - sdks/node/package.json
 ---
 
 # Node.js runtime ownership and publication
 
 CommonJS and ESM can load different copies of the SDK into one process. Guard ownership, installation and cleanup must remain coherent across those copies and across asynchronous calls.
+
+## NODE-BUILD-1 — Keep metric bindings consistent across module formats
+
+Bundle the metric protobuf serializer and exporter base for both module formats.
+Load the metrics SDK on demand. The installed OpenTelemetry API, core, metrics SDK
+and transport remain external so the host and SDK use the same runtime dependencies.
+
+On POSIX, the development wrapper watches both serializer and binding outputs in
+each module format. When the compiler replaces an output, run the bundler
+synchronously to restore all four files. A bundling failure must stop the compiler
+and exit with an error. Stopping the wrapper must also stop the compiler.
+
+Verified by: [development rebuild and shutdown probe](../../sdks/node/scripts/dev-smoke.mjs)
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
 
 ## NODE-RUNTIME-1 — Share state across entry points
 
@@ -106,3 +126,15 @@ records must see the same table state they would have seen without that event.
 See the test `rolls back the trace and definition slots of an event that cannot be written`.
 
 Verified by: [codec-event-ids.test.ts](../../sdks/node/test/observations/codec-event-ids.test.ts)
+
+## NODE-RUNTIME-11 — Share the combined startup owner across module formats
+
+When the combined preload runs first, ESM and CommonJS imports of the same SDK version
+must reach the same instance. Register one poller and drain both telemetry pipelines
+within a shared two-second budget on natural exit. Cancel retries in the module format
+that created each transport. Keep ordinary imports and explicit constructors independent.
+
+See the tests `shares one preload SDK and stops polling on application shutdown in %s`
+and `drains preload-owned spans at natural exit with $response ingest`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)

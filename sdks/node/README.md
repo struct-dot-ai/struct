@@ -29,32 +29,59 @@ Store it in `STRUCT_INGEST_KEY`.
 
 ### Plain Node.js with whole-app telemetry and live Observations
 
-For a new, unbundled ESM service without an existing OpenTelemetry or APM setup,
-save this startup command in your launcher. Use Node 22.22.3+ on 22, 24.13.1+ on
-24, or 26. Match the service and environment in both examples and preserve any
-existing resource attributes.
+For a new, unbundled service without OpenTelemetry or another APM, use one
+preload. Check that your installed package includes the entry with
+`node -p "require.resolve('@struct-ai/sdk/start')"`. If it is missing, use
+the individual preloads below. Use Node 22.22.3+ on 22, 24.13.1+ on 24, or 26. Set the service and
+environment to match your Observation scope. Preserve any other resource
+attributes when setting `OTEL_RESOURCE_ATTRIBUTES`.
 
 ```bash
-OTEL_SERVICE_NAME=checkout-api \
-OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=development" \
+export OTEL_SERVICE_NAME=checkout-api
+export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=development"
+node --import @struct-ai/sdk/start app.mjs
+# For a strict-mode CommonJS app with only CommonJS dependencies, use this instead
+# node --require @struct-ai/sdk/start app.cjs
+```
+
+`start` runs `register` for conventional telemetry, installs the Observation
+transform before Node loads your modules, and calls `struct.init()` with your
+environment settings. No build step or application code is required. Do not
+also call `init()` or preload the individual modules. For custom ingest, set
+both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If the service or environment
+is missing, only conventional telemetry starts and the SDK warns. The preload
+also warns when a custom ingest URL lacks an API URL or an unsigned ingest key
+prevents polling. These checks cannot establish the permissions of a signed key.
+
+CommonJS and ESM imports of this version share the preloaded `struct` instance.
+At natural exit, the preload gives conventional telemetry, SDK spans and logs,
+and buffered Observations up to two seconds in total to drain. Close application
+handles and let Node exit naturally to drain both pipelines. Calling
+`await struct.shutdown()` drains only SDK-owned telemetry. Calling
+`process.exit()` skips the conventional drain.
+
+For custom initialization options such as redaction, keep the individual
+preloads and initialize the SDK in your own startup module. A second
+`struct.init()` after `start` is ignored. The example masks emitted Observation
+attributes named `password` or ending in `.password`. Configure log redaction
+in your logger separately. For custom OpenTelemetry processors use your own
+providers as described below.
+
+```bash
 node --import @struct-ai/sdk/register --import @struct-ai/sdk/observations \
   --import ./instrumentation.mjs app.mjs
 ```
-
-`register` starts whole-app telemetry. The `observations` hook prepares eligible
-functions as Node loads them, without a build step. The following file starts
-configuration polling before the app runs so you can add signals later without
-restarting. For custom ingest, configure both the SDK endpoint and API URL
-as described in the [Node.js setup guide](https://docs.struct.ai/observability/instrumentation/typescript).
 
 ```js
 // instrumentation.mjs
 import { struct } from "@struct-ai/sdk";
 
 struct.init({
-  ingestKey: process.env.STRUCT_INGEST_KEY, // or pass the string directly
-  serviceName: "checkout-api",
+  ingestKey: process.env.STRUCT_INGEST_KEY,
+  serviceName: process.env.OTEL_SERVICE_NAME,
   environment: "development",
+  endpoint: process.env.STRUCT_INGEST_URL,
+  observationRedactAttributes: ["password", "*.password"],
 });
 await struct.ready;
 ```
@@ -509,7 +536,10 @@ patch detects the framework already owns the call and defers.
 does not install global OpenTelemetry providers. For request, database, log, and
 runtime telemetry, use one of the OpenTelemetry setups below.
 
-**Plain Node app with no OpenTelemetry or other APM.** Install `@struct-ai/sdk`
+**Conventional telemetry only on plain Node.** For live Observations, use the
+[quickstart](#plain-nodejs-with-whole-app-telemetry-and-live-observations).
+For conventional telemetry in a fresh app without OpenTelemetry or another
+APM, install `@struct-ai/sdk`
 and set `STRUCT_INGEST_KEY` in your environment. Start your app with the SDK module
 that Node loads before the app:
 
@@ -696,8 +726,11 @@ response excludes). Matches the Python SDK.
 - `npm run test:vendors` — opt-in: installs the Sentry 10 and `dd-trace` fixture (about
   87 MB) and runs the OpenTelemetry factory tests inside those hosts.
 - `npm run typecheck` — `tsc --noEmit`.
-- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP trace and log
-  serializers. The Observations capture core is plain JavaScript in `dist/`.
+- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers
+  and the metric exporter base. The Observations capture core is plain JavaScript in `dist/`.
+- `npm run dev` — watch the SDK on POSIX and rebundle serializers and metric bindings
+  after compiler rebuilds. Run `node --experimental-transform-types scripts/dev-smoke.mjs`
+  on Node 24 to check rebuilds, metric delivery and shutdown in a temporary copy.
 - `npm run test:live` — the live real-model suite: real provider SDKs
   (`@anthropic-ai/sdk`, `openai`) and frameworks (`@langchain/*`) against the
   real Anthropic / OpenAI APIs, verifying the emitted spans + log events

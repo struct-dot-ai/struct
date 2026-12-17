@@ -6,6 +6,7 @@
 mod health;
 mod keys;
 mod me;
+mod metric_scrape;
 mod monitors;
 pub(crate) mod monitors_body;
 mod monitors_checks;
@@ -30,6 +31,7 @@ mod slos_budget;
 mod slos_burn;
 mod slos_ownership;
 mod slos_reads;
+mod synthetic_monitors;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
@@ -671,6 +673,8 @@ pub fn built() -> &'static [Built] {
             },
         ];
         built.extend(slos::routes());
+        built.extend(metric_scrape::routes());
+        built.extend(synthetic_monitors::routes());
         built
     })
 }
@@ -718,6 +722,15 @@ pub(crate) fn body_error(path: &str, error: crate::error::ApiError) -> axum::res
     }
     if path == LATEST_EVALUATIONS {
         return monitor_evaluations::body_error(error);
+    }
+    // A synthetic monitor's body can hold a header's value.
+    if synthetic_monitors::input_free_validation(path) {
+        if let crate::error::Detail::Validation(issues) = &error.detail {
+            return crate::error::json_response(
+                error.status,
+                &monitors_receivers::input_free(issues, &[], &[]),
+            );
+        }
     }
     let known = notification_groups::takes_secrets(path).or_else(|| monitors::takes_secrets(path));
     match (&error.detail, known) {

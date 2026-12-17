@@ -24,6 +24,16 @@
 //! app isn't in, an archived channel, a missing scope, or a token Slack refuses (invalid, revoked,
 //! expired, missing, or its account deactivated) is permanent; a rate limit (`429`) is retriable
 //! after the `Retry-After` it gives; anything else (a 5xx, a timeout, another error) is retriable.
+//!
+//! **Messages of the caller's own.** [`SlackSender::post_message`] posts a message the caller
+//! made, with Block Kit blocks and legacy attachments as Slack takes them, at the top of a channel
+//! or as a reply in a thread; [`SlackSender::update_message`] edits one the app posted
+//! (`chat.update`). Struct's alert card is posted and edited so (`struct-evaluator` hosts its
+//! life). Both send what Struct's hosted client sends, and each answer is classified as above: a
+//! message Slack can't find to edit (`message_not_found`) is retriable, as it is for the hosted
+//! service. `chat.update` needs only `chat:write`, the scope a post already needs: Slack lets an
+//! app edit the messages it posted with it. A token without `chat:write` is refused by both with
+//! `missing_scope`, which is permanent.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +106,37 @@ impl Default for SlackSettings {
 pub struct Message {
     pub text: String,
     pub blocks: Value,
+}
+
+/// A message of the caller's own for `chat.postMessage`: posted at the top of `channel`, or with
+/// `thread_ts` as a reply in that thread (also shown in the channel with `reply_broadcast`). Link
+/// and media previews are off. Empty `blocks` or `attachments`, and no `metadata`, are left out of
+/// the call, as Struct's hosted client leaves them out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Post {
+    /// A channel id.
+    pub channel: String,
+    /// The text notifications and screen readers show.
+    pub text: String,
+    pub blocks: Vec<Value>,
+    pub attachments: Vec<Value>,
+    pub thread_ts: Option<String>,
+    pub reply_broadcast: bool,
+    /// Slack's message metadata (`event_type` and `event_payload`).
+    pub metadata: Option<Value>,
+}
+
+/// An edit of a message the app posted, for `chat.update`: its channel id and `ts`, and what it
+/// shows now. The blocks and attachments replace the message's own; empty ones, and no
+/// `metadata`, are left out of the call, as Struct's hosted client leaves them out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Update {
+    pub channel: String,
+    pub ts: String,
+    pub text: String,
+    pub blocks: Vec<Value>,
+    pub attachments: Vec<Value>,
+    pub metadata: Option<Value>,
 }
 
 fn emoji(severity: Severity, status: &str) -> &'static str {
@@ -431,11 +472,48 @@ fn receiver_channel(slack: &Slack) -> Result<&str, Outcome> {
     Ok(channel)
 }
 
+/// What Slack answered to a call it accepted: the channel's id and the message's `ts`, when given.
+struct Accepted {
+    channel: Option<String>,
+    ts: Option<String>,
+}
+
+/// Python's truth of a JSON value, as the hosted client tests a message's `metadata`.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(flag) => *flag,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// A message's channel and the app's token, refused before anything is sent when either is
+/// missing, as [`receiver_channel`] refuses a receiver.
+fn refused(channel: &str, token: &Secret) -> Option<Outcome> {
+    if channel.trim().is_empty() {
+        return Some(Outcome::permanent(
+            "missing_channel",
+            "the Slack message has no channel",
+        ));
+    }
+    if token.expose().trim().is_empty() {
+        return Some(Outcome::permanent(
+            "slack_not_authed",
+            "the Slack receiver has no bot token",
+        ));
+    }
+    None
+}
+
 /// Posts Slack messages.
 #[derive(Clone)]
 pub struct SlackSender {
     client: reqwest::Client,
     post_url: Arc<str>,
+    update_url: Arc<str>,
     timeout: Duration,
 }
 
@@ -456,6 +534,7 @@ impl SlackSender {
         let post_url = format!("{base}chat.postMessage");
         reqwest::Url::parse(&post_url)
             .map_err(|error| format!("the Slack API address can't be read: {error}"))?;
+        let update_url = format!("{base}chat.update");
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -476,6 +555,7 @@ impl SlackSender {
         Ok(SlackSender {
             client,
             post_url: post_url.into(),
+            update_url: update_url.into(),
             timeout: settings.request_timeout,
         })
     }
@@ -530,14 +610,106 @@ impl SlackSender {
         self.post_body(slack, &body, Some(channel)).await
     }
 
+    /// Post `post`, a message of the caller's own, with the bot token `token` (`chat.postMessage`).
+    /// Delivered, it names the message posted: `post.channel`, the channel's id Slack answered
+    /// (`post.channel` when it gave none) and the message's `ts`; no message when Slack answered
+    /// without a `ts`. Refused before anything is sent without a channel or a token.
+    pub async fn post_message(&self, token: &Secret, post: &Post) -> Outcome {
+        if let Some(refused) = refused(&post.channel, token) {
+            return refused;
+        }
+        let mut body = json!({
+            "channel": post.channel,
+            "text": post.text,
+            "unfurl_links": false,
+            "unfurl_media": false,
+        });
+        if let Some(thread_ts) = &post.thread_ts {
+            body["thread_ts"] = Value::String(thread_ts.clone());
+            if post.reply_broadcast {
+                body["reply_broadcast"] = Value::Bool(true);
+            }
+        }
+        if !post.blocks.is_empty() {
+            body["blocks"] = Value::Array(post.blocks.clone());
+        }
+        if !post.attachments.is_empty() {
+            body["attachments"] = Value::Array(post.attachments.clone());
+        }
+        if let Some(metadata) = post.metadata.as_ref().filter(|m| truthy(m)) {
+            body["metadata"] = metadata.clone();
+        }
+        match self.call(&self.post_url, token, &body).await {
+            Ok(Accepted { channel, ts }) => Outcome::Delivered {
+                thread: ts.filter(|ts| !ts.is_empty()).map(|ts| SlackThread {
+                    channel: post.channel.clone(),
+                    channel_id: channel.unwrap_or_else(|| post.channel.clone()),
+                    ts,
+                }),
+            },
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Edit the message `update` names with the bot token `token` (`chat.update`), as the hosted
+    /// client edits one: link and media previews stay off. Refused before anything is sent without
+    /// a channel or a token.
+    pub async fn update_message(&self, token: &Secret, update: &Update) -> Outcome {
+        if let Some(refused) = refused(&update.channel, token) {
+            return refused;
+        }
+        let mut body = json!({
+            "channel": update.channel,
+            "ts": update.ts,
+            "text": update.text,
+            "unfurl_links": false,
+            "unfurl_media": false,
+        });
+        if !update.blocks.is_empty() {
+            body["blocks"] = Value::Array(update.blocks.clone());
+        }
+        if !update.attachments.is_empty() {
+            body["attachments"] = Value::Array(update.attachments.clone());
+        }
+        if let Some(metadata) = update.metadata.as_ref().filter(|m| truthy(m)) {
+            body["metadata"] = metadata.clone();
+        }
+        match self.call(&self.update_url, token, &body).await {
+            Ok(_) => Outcome::Delivered { thread: None },
+            Err(outcome) => outcome,
+        }
+    }
+
     /// Post `body` to `chat.postMessage` with `slack`'s token, and classify Slack's answer. A post
     /// at the top of the channel the receiver names (`began_in`) begins a thread, which a delivered
     /// outcome names.
     async fn post_body(&self, slack: &Slack, body: &Value, began_in: Option<&str>) -> Outcome {
+        match self.call(&self.post_url, &slack.token, body).await {
+            Ok(Accepted {
+                channel: posted_in,
+                ts,
+            }) => {
+                let began = match (began_in, posted_in, ts) {
+                    (Some(channel), Some(channel_id), Some(ts)) => Some(SlackThread {
+                        channel: channel.to_string(),
+                        channel_id,
+                        ts,
+                    }),
+                    _ => None,
+                };
+                Outcome::Delivered { thread: began }
+            }
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Send `body` to the Web API method at `url` with `token`, and classify Slack's answer: what
+    /// it accepted, or the outcome of a call it didn't.
+    async fn call(&self, url: &str, token: &Secret, body: &Value) -> Result<Accepted, Outcome> {
         let answer = self
             .client
-            .post(&*self.post_url)
-            .bearer_auth(slack.token.expose())
+            .post(url)
+            .bearer_auth(token.expose())
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/json; charset=utf-8",
@@ -548,19 +720,19 @@ impl SlackSender {
         let response = match answer {
             Ok(response) => response,
             Err(error) if error.is_timeout() => {
-                return Outcome::retriable(
+                return Err(Outcome::retriable(
                     "slack_timeout",
                     format!("Slack didn't answer within {}s", self.timeout.as_secs_f64()),
-                )
+                ))
             }
             Err(error) => {
-                return Outcome::retriable(
+                return Err(Outcome::retriable(
                     "slack_transport",
                     format!(
                         "Slack could not be reached: {}",
                         crate::webhook::describe(&error)
                     ),
-                )
+                ))
             }
         };
         let status = response.status().as_u16();
@@ -572,29 +744,29 @@ impl SlackSender {
             .map(Duration::from_secs);
         // A rate limit is known from the headers: its body is never waited for.
         if status == 429 {
-            return Outcome::Retriable {
+            return Err(Outcome::Retriable {
                 kind: "slack_ratelimited".into(),
                 error: "Slack is rate limiting this app".into(),
                 retry_after,
-            };
+            });
         }
         let text = match bounded_text(response).await {
             Ok(text) => text,
             Err(Unread::Timeout) => {
-                return Outcome::retriable(
+                return Err(Outcome::retriable(
                     "slack_timeout",
                     format!(
                         "Slack's answer didn't arrive within {}s",
                         self.timeout.as_secs_f64()
                     ),
-                )
+                ))
             }
             // Too long to be Slack's: whether it posted is unknown, so it is sent again.
             Err(Unread::TooLarge) => {
-                return Outcome::retriable(
+                return Err(Outcome::retriable(
                     "slack_answer_too_large",
                     format!("Slack's answer was longer than {} KiB", ANSWER_BYTES / 1024),
-                )
+                ))
             }
             Err(Unread::Failed) => String::new(),
         };
@@ -602,20 +774,10 @@ impl SlackSender {
         match answer {
             Some(Answer {
                 ok: true,
-                channel: posted_in,
+                channel,
                 ts,
                 ..
-            }) if (200..300).contains(&status) => {
-                let began = match (began_in, posted_in, ts) {
-                    (Some(channel), Some(channel_id), Some(ts)) => Some(SlackThread {
-                        channel: channel.to_string(),
-                        channel_id,
-                        ts,
-                    }),
-                    _ => None,
-                };
-                Outcome::Delivered { thread: began }
-            }
+            }) if (200..300).contains(&status) => Ok(Accepted { channel, ts }),
             Some(Answer {
                 ok: false,
                 error: Some(code),
@@ -629,7 +791,7 @@ impl SlackSender {
                     .collect();
                 let kind = format!("slack_{code}");
                 let error = format!("Slack refused the message: {code}");
-                if code == "ratelimited" {
+                Err(if code == "ratelimited" {
                     Outcome::Retriable {
                         kind,
                         error,
@@ -639,12 +801,12 @@ impl SlackSender {
                     Outcome::permanent(kind, error)
                 } else {
                     Outcome::retriable(kind, error)
-                }
+                })
             }
-            _ => Outcome::retriable(
+            _ => Err(Outcome::retriable(
                 format!("slack_http_{status}"),
                 format!("Slack answered HTTP {status} without a usable result"),
-            ),
+            )),
         }
     }
 }

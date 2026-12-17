@@ -26,6 +26,8 @@ test('struct quickstart works offline in text and json modes with human wrapper 
   assert.equal(parsed.topic, 'quickstart');
   assert.equal(parsed.title, 'Quickstart');
   assert.match(parsed.markdown, /Phase 0/);
+  assert.ok(parsed.markdown.includes('struct docs plugin'));
+  assert.ok(parsed.markdown.includes('struct-observability-LICENSE.txt'));
   assert.match(parsed.markdown, /struct observations verify/);
   assert.match(parsed.markdown, /struct notification-groups test/);
   assert.match(parsed.markdown, /expiresAfterSeconds/);
@@ -76,6 +78,8 @@ test('the offline plugin guide resolves both names and includes the marketplace 
   const { topic, sourceUrl, markdown } = JSON.parse(guide.stdout);
   assert.equal(topic, 'plugin');
   assert.equal(sourceUrl, 'https://docs.struct.ai/mcp/plugin');
+  assert.match(markdown, /\bStruct plugin\b/);
+  assert.doesNotMatch(markdown, /\bStruct (?:Observability|Agent)\b/);
   const lines = markdown.split('\n');
   for (const command of [
     '/plugin marketplace add struct-dot-ai/agent-skills',
@@ -86,6 +90,7 @@ test('the offline plugin guide resolves both names and includes the marketplace 
     assert.ok(lines.includes(command), command);
   }
   assert.ok(markdown.includes('.cursor/skills/struct-observability/'));
+  assert.ok(markdown.includes('struct:struct-observability'));
   assert.ok(markdown.includes('struct docs mcp'));
   assert.ok(markdown.includes('list_monitors'));
   assert.doesNotMatch(markdown, /<SetupPrompt|<Visibility/);

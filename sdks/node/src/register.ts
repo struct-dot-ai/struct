@@ -39,7 +39,7 @@ import {
   type ExportConnections,
   type ExportQueue,
 } from './exporters.js';
-import { getGlobalState } from './global-state.js';
+import { getGlobalState, peekNodeStart } from './global-state.js';
 import { registerImportHook, supportsSyncHooks } from './register-hooks.js';
 import { insideDdTraceNoop } from './untraced.js';
 
@@ -155,7 +155,7 @@ function start(): void {
 
   const conflict = (name: string) =>
     logger.warn(
-      `Node startup is off: another setup already owns OpenTelemetry (${name}). Remove @struct-ai/sdk/register and add Struct to the existing setup instead.`
+      `Node startup is off: another setup already owns OpenTelemetry (${name}). Remove the @struct-ai/sdk/start or @struct-ai/sdk/register preload and add Struct to the existing setup instead.`
     );
   const current = trace.getTracerProvider();
   if (
@@ -198,16 +198,25 @@ function start(): void {
     processors: [new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })],
   });
   const close = () => {
-    for (const exporter of exporters) {
+    const closeOne = (exporter: (typeof exporters)[number], stop: typeof closeExportAttempts) => {
       safe(
         () => {
-          closeExportAttempts(exporter);
+          stop(exporter);
           exporter[EXPORT_QUEUE]?.failWaiting();
           exporter[EXPORT_CONNECTIONS]?.close();
         },
         'Node startup exporter close',
         logger
       );
+    };
+    for (const exporter of exporters) closeOne(exporter, closeExportAttempts);
+    // The SDK may come from the other module format. Only its transport
+    // class recognizes its exporters and can cancel their retry timers.
+    const owner = peekNodeStart();
+    if (owner) {
+      safe(() => {
+        for (const exporter of owner.exporters) closeOne(exporter, owner.closeExportAttempts);
+      }, 'SDK startup exporter close', logger);
     }
   };
   const shutdown = () =>
@@ -257,7 +266,13 @@ function start(): void {
     enableEsmHook(registration);
     process.once('beforeExit', () => {
       const timer = setTimeout(close, DRAIN_TIMEOUT_MS);
-      void shutdown().then(() => {
+      // Only the explicit combined entry owns an SDK. Drain it alongside
+      // conventional telemetry, including the last compact capture. Both
+      // pipelines share this timer and the same hard transport cutoff.
+      const sdk = peekNodeStart();
+      const pending: Promise<unknown>[] = [shutdown()];
+      if (sdk) pending.push(Promise.resolve().then(() => sdk.shutdown(DRAIN_TIMEOUT_MS)));
+      void Promise.allSettled(pending).then(() => {
         clearTimeout(timer);
         close();
       });
@@ -275,4 +290,4 @@ function start(): void {
   }
 }
 
-safe(start, 'Node startup (remove @struct-ai/sdk/register to disable it)', logger);
+safe(start, 'Node startup (remove the @struct-ai/sdk/start or @struct-ai/sdk/register preload to disable it)', logger);

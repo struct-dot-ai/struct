@@ -753,7 +753,8 @@ async fn metric_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::telemetry::{Arrival, ReadError};
+    use crate::store::telemetry::catalog::{describe, Describe, Lookback, Typed};
+    use crate::store::telemetry::{Arrival, ReadError, Telemetry};
     use async_trait::async_trait;
     use chrono::{DateTime, Utc};
     use std::sync::atomic::AtomicUsize;
@@ -857,6 +858,143 @@ mod tests {
                 (name.clone(), text)
             })
             .collect()
+    }
+
+    fn metric_requests() -> [Describe; 2] {
+        let listing = Describe {
+            signal: Signal::Metrics,
+            lookback: Lookback::Hour,
+            service: Some("api".into()),
+            search: None,
+            field: None,
+            page: 1,
+            page_size: 10,
+        };
+        let detail = Describe {
+            field: Some("requests".into()),
+            ..listing.clone()
+        };
+        [listing, detail]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_metric_misses_keep_the_full_cache_lifetime() {
+        let reader = Arc::new(Fake::new(|request| {
+            if request.sql.contains("FROM metrics_gauge") && request.sql.contains("AS points") {
+                return Err(QueryReadError::server(
+                    Some(159),
+                    "Code: 159. DB::Exception: Timeout exceeded. (TIMEOUT_EXCEEDED)",
+                ));
+            }
+            Ok(Vec::new())
+        }));
+        let telemetry = Telemetry::new(reader.clone());
+        let requests = metric_requests();
+        let mut first_reads = 0;
+        let mut previous = 0;
+        for now in [0, 5, 6, 299, 300, 301] {
+            tokio::time::advance(Duration::from_secs(now - previous)).await;
+            previous = now;
+            for request in &requests {
+                let response = describe(&telemetry, Typed::default(), request)
+                    .await
+                    .unwrap();
+                assert_eq!(response["discovery_notice"]["partial"], true);
+                if request.field.is_some() {
+                    assert!(response["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("could not confirm"));
+                } else {
+                    assert!(response["metrics"].as_array().unwrap().is_empty());
+                }
+            }
+            match now {
+                0 => first_reads = reader.reads().len(),
+                301 => assert_eq!(reader.reads().len(), 2 * first_reads),
+                _ => assert_eq!(reader.reads().len(), first_reads),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_metric_refreshes_empty_discovery_and_exact_misses() {
+        use std::sync::atomic::AtomicBool;
+
+        for populated in [false, true] {
+            let received = Arc::new(AtomicBool::new(false));
+            let sending = received.clone();
+            let reader = Arc::new(Fake::new(move |request| {
+                if !request.sql.contains("FROM metrics_gauge") || !request.sql.contains("AS points")
+                {
+                    return Ok(Vec::new());
+                }
+                let name = if sending.load(Ordering::SeqCst) {
+                    "requests"
+                } else if populated && !request.sql.contains("MetricName =") {
+                    "existing"
+                } else {
+                    return Ok(Vec::new());
+                };
+                Ok(vec![metric_row(name, "gauge", 1, &[])])
+            }));
+            let telemetry = Telemetry::new(reader.clone());
+            let [listing, detail] = metric_requests();
+            let first = describe(&telemetry, Typed::default(), &listing)
+                .await
+                .unwrap();
+            assert_eq!(
+                first["metrics"].as_array().unwrap().len(),
+                usize::from(populated)
+            );
+            let missing = describe(&telemetry, Typed::default(), &detail)
+                .await
+                .unwrap();
+            assert!(missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("no metric named"));
+            let reads = reader.reads().len();
+            received.store(true, Ordering::SeqCst);
+
+            // A clean miss remains cached through the deadline, even after data arrives.
+            tokio::time::advance(Duration::from_secs(5)).await;
+            let at_expiry = describe(&telemetry, Typed::default(), &detail)
+                .await
+                .unwrap();
+            assert_eq!(at_expiry, missing);
+            assert_eq!(reader.reads().len(), reads);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let refreshed = describe(&telemetry, Typed::default(), &listing)
+                .await
+                .unwrap();
+            if populated {
+                assert_eq!(reader.reads().len(), reads);
+            } else {
+                assert_eq!(refreshed["metrics"][0]["name"], "requests");
+            }
+            let found = describe(&telemetry, Typed::default(), &detail)
+                .await
+                .unwrap();
+            assert_eq!(found["metric"]["name"], "requests");
+
+            if populated {
+                // The exact miss refreshed independently of the still-populated listing.
+                let reads = reader.reads().len();
+                tokio::time::advance(Duration::from_secs(294)).await;
+                let retained = describe(&telemetry, Typed::default(), &listing)
+                    .await
+                    .unwrap();
+                assert_eq!(retained["metrics"][0]["name"], "existing");
+                assert_eq!(reader.reads().len(), reads);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                let updated = describe(&telemetry, Typed::default(), &listing)
+                    .await
+                    .unwrap();
+                assert_eq!(updated["metrics"][0]["name"], "requests");
+                assert!(reader.reads().len() > reads);
+            }
+        }
     }
 
     #[test]

@@ -45,7 +45,8 @@ export function createProgram(setup: ProgramSetup): StructCommand {
     // (exit 2). Offline commands skip the check.
     .hook('preAction', (_thisCommand, actionCommand) => {
       const path = commandPath(actionCommand);
-      if (!setup.offline.has(path) && !path.startsWith('profile ')) {
+      const localCheck = path === 'observations check' && actionCommand.opts().scope === undefined;
+      if (!localCheck && !setup.offline.has(path) && !path.startsWith('profile ')) {
         prepare(path);
         setup.checkServer();
       }

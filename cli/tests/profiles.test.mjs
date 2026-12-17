@@ -371,9 +371,86 @@ test('snapshot pages use the selected profile and its observability server', asy
     const requests = target.state.requests.filter((r) => r.path === path);
     assert.deepEqual(requests.map((r) => r.authorization), [`Bearer ${token}`, `Bearer ${token}`]);
     assert.deepEqual(requests.map((r) => r.query.cursor), [undefined, 'next+']);
+    const check = [...profile, 'observations', 'check', '--root', '.'];
+    const live = await run([...check, '--scope', 'scope-1'], { env });
+    assert.equal(live.counts.unsupported, 2);
+    assert.deepEqual(live.observations.map((row) => row.activationExpectation), [
+      'current_code', 'current_code',
+    ]);
+    const replay = [...check, '--file', '-'];
+    assert.deepEqual(await run(replay, { input: JSON.stringify(result) }), live);
+    result.observations[0].description = null;
+    const invalid = await run(replay, { input: JSON.stringify(result), code: 2 });
+    assert.equal(invalid.error.code, 'invalid_check_input');
+    assert.equal(target.state.requests.filter((r) => r.path === path).length, 4);
     delete content.runtime;
     const failed = await run(command, { env, code: 1 });
     assert.equal(failed.error.code, 'incomplete_snapshot');
     assert.deepEqual(Object.keys(failed), ['error']);
   }
+});
+
+test('check selects a Python fallback only after a definite mismatch in both modes', async (t) => {
+  const { run, root } = await fixture(t);
+  const dir = join(root, '..', '..');
+  await writeFile(join(dir, 'cart.py'), 'def total(units): return units * 3\nraise Exception()\n');
+  const definition = (definitionId, symbol, parameter) => ({
+    definitionId, contentDigest: definitionId, runtime: 'python', languageVersion: '0.1.0',
+    source: JSON.stringify({
+      target: { module: 'cart', symbol },
+      at: { event: 'return' },
+      capture: { units: { read: `args['${parameter}']`, type: 'int' } },
+      emit: { event: { name: 'checkout.total', attributes: { units: { field: 'units' } } } },
+    }),
+  });
+  const input = JSON.stringify({
+    scopeId: 'scope-1', revision: 1, skipped: [],
+    definitions: [
+      definition('missing', 'other', 'units'),
+      definition('renamed', 'total', 'quantity'),
+      definition('match', 'total', 'units'),
+    ],
+    observations: ['missing', 'renamed'].map((id) => ({
+      observationId: id, baselineRevision: 1, description: '', definitionIds: [id, 'match'],
+    })),
+  });
+  for (const mode of ['cloud', 'self-hosted']) {
+    const args = ['--mode', mode, 'observations', 'check', '--root', '.', '--file', '-'];
+    const { observations: [blocked, fallback] } = await run(args, { input });
+    assert.deepEqual(blocked.candidates.map((c) => c.status), ['unknown', 'compatible']);
+    assert.equal(blocked.status, 'unknown');
+    assert.equal(blocked.selectedDefinitionId, undefined);
+    assert.deepEqual(fallback.candidates.map((c) => c.status), ['incompatible', 'compatible']);
+    assert.equal(fallback.status, 'compatible');
+    assert.equal(fallback.selectedDefinitionId, 'match');
+  }
+});
+
+test('check loads the packaged Node adapter offline in both modes, and a scope needs a server', async (t) => {
+  const { run, root } = await fixture(t);
+  const dir = join(root, '..', '..');
+  await writeFile(join(dir, 'package.json'), '{"name":"checkout","type":"module"}');
+  await writeFile(join(dir, 'cart.js'), 'export function total(units) { return units * 3; }');
+  const input = JSON.stringify({
+    version: '0.1.0',
+    runtime: 'node',
+    observations: [{
+      id: 'checkout.total',
+      description: 'Sample order',
+      versions: [{ definition: {
+        target: { module: 'checkout/cart.js', symbol: 'total' },
+        at: { event: 'return' },
+        capture: { units: { read: "args['units']", type: 'int' } },
+        emit: { event: { name: 'checkout.total', attributes: { units: { field: 'units' } } } },
+      } }],
+    }],
+  });
+  const args = ['observations', 'check', '--root', '.'];
+  for (const mode of ['cloud', 'self-hosted']) {
+    const report = await run(['--mode', mode, ...args, '--file', '-'], { input });
+    assert.equal(report.advisory, true);
+    assert.equal(report.observations[0].status, 'compatible');
+  }
+  const remote = await run(['--mode', 'self-hosted', ...args, '--scope', 's'], { code: 2 });
+  assert.equal(remote.error.code, 'server_required');
 });
