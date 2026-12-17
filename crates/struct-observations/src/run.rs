@@ -624,16 +624,23 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
         futures::future::join_all(events.chain(spans)).await;
         return;
     };
-    let seed = rows.seed;
-    let (written, _) = futures::future::join(
-        combiner.write(event_columns, rows),
-        futures::future::join_all(spans),
-    )
-    .await;
-    if let combine::Written::Separately(recovery) = written {
-        write_missing(writer, combiner, processed, event_columns, seed, started).await;
-        recovery.stored();
-    }
+    // Recovery keeps the original event reservation. Finish it in the same
+    // future as the claim, even if a span insert is waiting for those bytes.
+    let write = async {
+        if let combine::Written::Separately(recovery) = combiner.write(event_columns, rows).await {
+            let inserted = write_missing(
+                writer,
+                combiner,
+                processed,
+                event_columns,
+                &recovery,
+                started,
+            )
+            .await;
+            recovery.stored(inserted);
+        }
+    };
+    futures::future::join(write, futures::future::join_all(spans)).await;
 }
 
 /// Write the rows of a batch ClickHouse stores only in part: read the positions it holds once,
@@ -645,29 +652,31 @@ async fn write_missing(
     combiner: &combine::Combiner,
     processed: &Processed<'_>,
     columns: &[(&str, &str)],
-    seed: [u8; 16],
+    recovery: &combine::Recovery,
     started: Instant,
-) {
+) -> bool {
+    let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
     let stored = until_ok_since(started, "read stored positions", || {
         combiner.stored_positions(clickhouse, seed)
     })
     .await;
     let Some(body) = processed.missing_event_rows(&stored) else {
-        return;
+        return false;
     };
+    let body = bytes::Bytes::from(body);
     let body = &body;
     until_ok_since(
         started,
         "insert into observation_events (missing rows)",
         || async move {
             match clickhouse
-                .insert(typed::EVENTS, columns, body.len(), || body.clone())
+                .insert_held(typed::EVENTS, columns, body.clone().into())
                 .await
             {
                 Err(error) if combine::dropped_as_stored(&error) => {
                     let stored = combiner.stored_positions(clickhouse, seed).await?;
-                    if processed.missing_event_rows(&stored).is_none() {
+                    if recovery.positions.iter().all(|p| stored.contains(p)) {
                         Ok(())
                     } else {
                         Err(error)
@@ -678,6 +687,7 @@ async fn write_missing(
         },
     )
     .await;
+    true
 }
 
 /// Insert the catalog rows of `keys` a batch owns, one insert per table, in parallel, each

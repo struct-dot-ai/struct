@@ -5,7 +5,7 @@ import hashlib
 import json
 import unittest
 
-from verdict import decision_hash, evaluate
+from verdict import decision_hash, evaluate, owned, observed_result
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -122,10 +122,11 @@ class PolicyTests(unittest.TestCase):
                 "Product docs",
                 "Architecture docs",
                 "Live evidence",
-                "No new product",
+                "<details><summary>Verification</summary>",
                 "4.99 seconds",
             ):
                 self.assertIn(expected, output["summary"])
+            self.assertNotIn("| Decision |", output["summary"])
             self.assertEqual(self.result, before)
             self.assertEqual(output, evaluate(before, snapshot()))
 
@@ -198,11 +199,37 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "COMMENT")
 
-    def test_only_prose_is_exempt_from_limit(self):
+    def test_matching_subject_does_not_override_conflicting_counts(self):
+        self.assertFalse(observed_result("receiver delivery", "receiver recorded 10 events",
+                                         "receiver recorded 2 events"))
+
+        for expected, observed in (
+            ("The payload was accepted.", "The receiver rejected the payload."),
+            ("receiver recorded <10 events", "receiver recorded 10 events"),
+            ("receiver accepted 10 events", "receiver rejected 10 events"),
+            ("receiver recorded ten events", "receiver recorded two events"),
+        ):
+            self.assertFalse(observed_result("receiver delivery", expected, observed))
+
+    def test_mixed_paths_are_counted_together(self):
+        for lines, expected in ((998, "APPROVE"), (999, "COMMENT")):
+            files = [file(), file("docs/page.md", lines - 1)]
+            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
+
+    def test_base_ownership_patterns(self):
+        owners = "/protected/ @owner\n**/*.restricted @owner\nfile.txt @owner\n"
+        self.assertTrue(owned("protected/app.py", owners))
+        self.assertFalse(owned("inner/protected/app.py", owners))
+        self.assertTrue(owned("a/b/c.restricted", owners))
+        self.assertTrue(owned("doc/file.txt", owners))
+        self.assertTrue(owned("file", "unsupported[abc] @owner"))
+
+    def test_all_changed_lines_count(self):
         for path, lines, verdict in (
             (PATH, 999, "APPROVE"),
             (PATH, 1000, "COMMENT"),
-            ("docs/prose.md", 1000, "APPROVE"),
+            ("docs/prose.md", 999, "APPROVE"),
+            ("docs/prose.md", 1000, "COMMENT"),
             ("docs/generated/list.md", 1000, "COMMENT"),
             ("docs/prose.mdx", 1000, "COMMENT"),
             ("docs/runner.js", 1000, "COMMENT"),
@@ -252,7 +279,7 @@ class PolicyTests(unittest.TestCase):
                     result["requirements"][0][field] = cell(status, detail)
                     output = evaluate(result, snapshot())
                     self.assertEqual(output["verdict"], "REQUEST_CHANGES")
-                    self.assertIn("WARNING", output["summary"])
+                    self.assertIn("Evidence to check", output["summary"])
         for change in ("new", "changed", "removed", "architecture"):
             self.row["change"] = change
             self.assertEqual(evaluate(self.result, snapshot())["verdict"], "REQUEST_CHANGES")
@@ -425,6 +452,21 @@ class PolicyTests(unittest.TestCase):
             "REQUEST_CHANGES",
         )
 
+    def test_scope_hold_does_not_report_missing_proof_as_resolved(self):
+        packet = snapshot(files=[file("cli/tests/routing.test.mjs")])
+        self.row["live"] = cell("missing", "Run the delayed receiver scenario.")
+        previous = evaluate(self.result, packet)
+        self.row["live"] = cell("na", "Only the routing test changed.")
+        for _ in range(2):
+            packet["previous"] = previous["state"]
+            previous = evaluate(self.result, packet)
+            self.assertEqual(previous["verdict"], "COMMENT")
+            self.assertIn("live", previous["state"]["requirements"][0]["gaps"])
+            self.assertNotIn("live evidence addressed", previous["summary"])
+        packet["previous"] = previous["state"]
+        self.row["live"] = cell("pass", live_detail())
+        self.assertIn("live evidence addressed", evaluate(self.result, packet)["summary"])
+
     def test_docs_only_explains_runtime_exemption(self):
         self.row.update(
             change="non_behavioral",
@@ -442,7 +484,7 @@ class PolicyTests(unittest.TestCase):
                 self.result["findings"] = [finding(severity, path)]
                 output = evaluate(self.result, snapshot())
                 self.assertEqual(output["verdict"], "APPROVE" if severity == "INFO" else "REQUEST_CHANGES")
-                self.assertIn(f"**{severity}**", output["summary"])
+                self.assertEqual(f"**{severity}**" in output["summary"], not path)
                 self.assertEqual(len(output["findings"]), int(bool(path)))
                 if path:
                     comment = output["findings"][0]
@@ -538,9 +580,26 @@ class ConfirmationTests(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.review(reply(body))["verdict"], "REQUEST_CHANGES")
 
+    def test_maintainer_author_can_confirm_but_cannot_self_approve(self):
+        for kind, label, change in (("product", "P1", "changed"), ("architecture", "A1", "architecture")):
+            with self.subTest(kind=kind):
+                self.decision.update(kind=kind, confirmation_comment_id=0, confirmation_quote="")
+                self.result["requirements"][0].update(
+                    change=change, architecture=cell("accurate", "docs/design.md describes deadline ownership.")
+                )
+                pending = evaluate(self.result, snapshot())
+                self.assertEqual(pending["verdict"], "REQUEST_CHANGES")
+                note = reply(f"I confirm {label}.", author="contributor")
+                confirmed = self.review(note, pending["state"])
+                self.assertIn("Confirmed by contributor", confirmed["summary"])
+                self.assertIn("Human review required", confirmed["summary"])
+                self.assertEqual(confirmed["verdict"], "COMMENT")
+                revoked = self.review(dict(note, maintainer=False), confirmed["state"])
+                self.assertEqual(revoked["verdict"], "REQUEST_CHANGES")
+
     def test_association_authority_and_comment_integrity(self):
         for changes in (
-            {"author": "Contributor"},
+            {"author": "Contributor", "maintainer": False},
             {"author": "review[bot]"},
             {"maintainer": False},
             {"maintainer": "true"},
@@ -664,11 +723,11 @@ class ConfirmationTests(unittest.TestCase):
         context = snapshot(previous=previous, comments=[note], head_sha=new_head)
         stale = evaluate(self.result, context)
         self.assertIn("Confirmed by", stale["summary"])
-        self.assertIn("WARNING", stale["summary"])
+        self.assertIn("Unverified", stale["summary"])
         self.result["requirements"][0]["live"] = sample_result(BASE, new_head)["requirements"][0]["live"]
         refreshed = evaluate(self.result, context)
         self.assertIn("Confirmed by", refreshed["summary"])
-        self.assertNotIn("WARNING", refreshed["summary"])
+        self.assertNotIn("Unverified", refreshed["summary"])
 
     def test_changed_proposal_requires_fresh_reply_even_with_same_id(self):
         note = reply("I confirm P1.")

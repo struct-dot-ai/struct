@@ -156,8 +156,8 @@ Verified by: [typed_reads.rs](../../crates/struct-api/tests/typed_reads.rs)
 
 ## OBS-READ-5 — Let ClickHouse flush the server's inserts adaptively
 
-The server's Observation writer sends each insert through ClickHouse's asynchronous insert buffer,
-using ClickHouse's adaptive timer. The buffer is written as a part within
+The server uses ClickHouse's asynchronous insert buffer and adaptive timer for individual inserts.
+Combined event groups bypass that buffer (OBS-READ-8). The buffer is written as a part within
 `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` (1 s by default, 1 to 10,000 ms), or as soon as it holds
 `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` (64 MiB by default, 16 MiB to 1 GiB). The timer writes sooner when
 inserts are sparse. Other callers of the shared writer keep the fixed 3 s window unless they choose a
@@ -165,7 +165,7 @@ flush. Keep the wait well inside the writer's 30 s insert timeout, because an in
 flush. Keep the size threshold at or above the largest insert, so that no single insert is written
 outside the buffer.
 
-Each insert stays open through its flush and its part write. The bundled ClickHouse allows 4,000
+Each buffered insert stays open through its flush and its part write. The bundled ClickHouse allows 4,000
 queries at once instead of ClickHouse's default 1,000, so several writers sharing it are not refused at
 high rates. The [running guide](../../docs/self-hosting/running.md) shows the same setting for an
 outside ClickHouse.
@@ -206,18 +206,21 @@ insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of 
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
 
-- A seed already stored is acknowledged without an insert. A seed whose insert is in flight is
-  waited for.
+- A group spans at most 100 distinct UTC record days. A batch that would cross the limit
+  starts the next group intact.
+- Wait for a concurrent insert of the same seed. Only acknowledge it directly when the accepted
+  record positions match. When more definitions become available, check stored positions and
+  write just the missing events.
 - A stored seed is remembered for 300 s, and the 10,000 most recently stored seeds are remembered
   whatever their age. Without combining, the table's own deduplication remembers the last 10,000
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
 - On first use, the writer waits until ClickHouse holds no insert into this database's events table.
-  It then reads the seeds stored in the last 300 s with their row counts and newest ages, reading
-  four times further back, up to a week, while it finds fewer than 10,000. It uses a read only when
-  every line is whole. A batch stored only in part is finished by its first copy, which inserts only
-  the missing positions while the other copies wait.
+  It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
+  interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
+  seeds across all retained rows. After restart it checks the actual stored positions on a resend.
+  A repair keeps its original byte reservation until the missing rows have been written.
 - A combined insert is retried with the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
   counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
@@ -230,7 +233,9 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
 `batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once`,
 `a_seed_past_its_retention_is_written_again`,
-`the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started`,
+`restart_recognises_a_seed_among_the_newest_even_after_eight_days`,
+`recovery_keeps_its_bytes_while_reading_positions_under_saturation`,
+`a_resent_batch_writes_the_event_whose_definition_arrived_later`,
 `a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
 `a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
 
@@ -248,11 +253,10 @@ a retry it already stored by its blocks' hashes. The migrations set
 Send the group in ClickHouse's `Native` column format, sorted by the table's key
 `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
 keep their arrival order, so the same rows always produce the same block. ClickHouse then neither
-parses rows nor sorts the part. Building the block takes as many bytes again as the group's rows.
-Take those bytes from `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` only if they are free, without
-waiting, and release them once the block is built. Otherwise, or when a column type is unsupported or
-the rows do not parse, send the group as RowBinary rows, still directly. Memory stays within the
-setting, and no group waits for bytes held by batches that are waiting for it.
+parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
+Keep the output charged through retries. When space is unavailable, a column type is unsupported
+or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
+straight to RowBinary without waiting for more batches.
 
 A group waits up to 1 s for more batches. Its batches are answered after its insert, so the wait adds
 to each answer at low rates. At high rates a group closes on its size first.

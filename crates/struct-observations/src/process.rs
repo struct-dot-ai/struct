@@ -361,12 +361,16 @@ impl<'b> Processed<'b> {
             &[],
             &typed::columns(context.prefix.columns, &typed::EVENT_COLUMNS),
         );
-        let mut rows = self.event_insert(0);
+        let inputs = self.typed_inputs();
+        let positions = plan.positions(&inputs);
+        let mut rows = typed::write_events(context, &inputs, plan, 0);
         debug_assert!(rows.starts_with(&header));
         rows.drain(..header.len());
         Some(crate::combine::Rows {
             seed: context.seed,
-            count: plan.written(),
+            count: positions.len(),
+            positions,
+            days: plan.event_days(&inputs, 0),
             header,
             rows,
             held: None,

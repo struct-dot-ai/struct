@@ -3,11 +3,24 @@
 import http.client
 import json
 import os
-import re
 import ssl
 from pathlib import Path
 
 from context import REPOSITORY
+from verdict import SCHEMA, validate
+
+
+class HTTPFailure(RuntimeError):
+    """Keep only the numeric status. Never log remote messages or service names."""
+
+    def __init__(self, status):
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ValueError("Invalid HTTP status")
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
+MAX_RESPONSE_BYTES = 16_000_000
 
 
 def request(host, path, headers, body=None, *, timeout=45):
@@ -28,8 +41,11 @@ def request(host, path, headers, body=None, *, timeout=45):
         )
         response = conn.getresponse()
         if response.status not in (200, 201):
-            raise RuntimeError(f"{host} returned HTTP {response.status}")
-        return json.loads(response.read(16_000_000))
+            raise HTTPFailure(response.status)
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise ValueError("Response too large")
+        return json.loads(raw)
     finally:
         conn.close()
 
@@ -64,6 +80,7 @@ class GitHub:
                 {
                     "name": row["name"],
                     "app": row["app"]["slug"],
+                    "app_id": row["app"]["id"],
                     "conclusion": row["conclusion"],
                     "url": row["html_url"],
                 }
@@ -123,48 +140,48 @@ def provider_schema(schema):
     return schema
 
 
-def review_model(packet):
-    resource = os.environ["AZURE_RESOURCE"]
-    if not re.fullmatch("[a-zA-Z0-9-]{2,64}", resource):
-        raise ValueError("Expected an Azure OpenAI resource name")
-    directory = Path(__file__).parent
-    prompt = (directory / "prompt.md").read_text()
-    schema = json.loads((directory / "schema.json").read_text())
+def write_inputs(packet, directory):
+    """Give the read-only reviewer the verified revision and its evidence."""
+    root = Path(__file__).parent
+    schema = json.loads((root / "schema.json").read_text())
     decision = schema["$defs"]["decision"]
     decision["properties"].update(path={"type": "string"}, line={"type": "integer"})
     decision["required"].extend(["path", "line"])
-    response = request(
-        resource + ".openai.azure.com",
-        "/openai/v1/chat/completions",
-        {"api-key": os.environ["AZURE_OPENAI_KEY"]},
-        {
-            "model": os.environ["AZURE_DEPLOYMENT"],
-            "store": False,
-            "messages": [
-                {"role": "system", "content": prompt},
-                {"role": "user", "content": json.dumps(packet)},
-            ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "struct_review",
-                    "strict": True,
-                    "schema": provider_schema(schema),
-                },
-            },
-        },
-        timeout=600,
-    )
-    choice = response["choices"][0]
-    if choice["finish_reason"] != "stop" or choice["message"].get("refusal"):
-        raise RuntimeError("Incomplete model result")
-    return json.loads(choice["message"]["content"])
+    (directory / "review-schema.json").write_text(json.dumps(provider_schema(schema)))
+    (directory / "review-prompt.md").write_text((root / "prompt.md").read_text())
+    (directory / "packet.json").write_text(json.dumps(packet))
 
 
-def publish(number, fields):
-    # This is the only GitHub write. Feedback mode cannot approve, dismiss or merge.
+def read_result(path, packet):
+    if not path.is_file() or path.stat().st_size > MAX_RESPONSE_BYTES:
+        raise ValueError("Missing or oversized review")
+    result = json.loads(path.read_text())
+    if not isinstance(result, dict) or any(
+        result.get(key) != packet[key] for key in ("base_sha", "head_sha")
+    ):
+        raise ValueError("Model did not review the selected revision")
+    # Decision anchors extend the local contract for inline placement only.
+    checked = dict(result, decisions=[])
+    if not isinstance(result.get("decisions"), list):
+        raise ValueError("Missing decisions")
+    for row in result["decisions"]:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid decision")
+        item = row.copy()
+        validate(item.pop("path", None), {"type": "string", "maxLength": 512})
+        validate(item.pop("line", None), {"type": "integer", "minimum": 0, "maximum": 10_000_000})
+        checked["decisions"].append(item)
+    validate(checked, SCHEMA)
+    return result
+
+
+def publish(number, fields, *, approve=False, supersede=False):
+    # Only the trusted policy can select the event. Reject extra model fields.
     if (
-        type(number) is not int
+        type(approve) is not bool
+        or type(supersede) is not bool
+        or (supersede and approve)
+        or type(number) is not int
         or number < 1
         or set(fields) != {"commit_id", "body", "comments"}
     ):
@@ -173,5 +190,5 @@ def publish(number, fields):
         "api.github.com",
         f"/repos/{REPOSITORY}/pulls/{number}/reviews",
         {"Authorization": "Bearer " + os.environ["REVIEW_TOKEN"]},
-        {**fields, "event": "COMMENT"},
+        {**fields, "event": "APPROVE" if approve else "REQUEST_CHANGES" if supersede else "COMMENT"},
     )

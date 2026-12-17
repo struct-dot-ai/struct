@@ -3,9 +3,9 @@
 **A maintainer reviews each PR and decides when to merge.** Mark the PR ready and
 request a maintainer through GitHub. Keep drafts for work in progress.
 
-Struct Review is the GitHub App proposed for a **feedback-only trial**. This guide
-describes the intended process. It does not enable the App or grant it approval powers.
-If automated feedback is unavailable, continue with human review.
+Struct Review uses a GitHub App. In approval mode, its review can satisfy the
+required review for eligible routine changes. A maintainer always decides whether to
+merge. If automated review is unavailable, continue with human review.
 
 ## What reviewers check
 
@@ -32,9 +32,9 @@ preserve the rationale. Contributors need no separate decision record or special
 
 ## Confirm a decision in the discussion
 
-Look for an explicit reply from an **authorized human maintainer other than the PR
-author**, even when the author is a maintainer or code owner. If confirmation is missing,
-ask one focused question in an open thread. A plain-language reply in that thread is
+Look for an explicit, direct reply from a human with **Maintain or Admin** access.
+This includes the PR author. Authorship alone grants no authority to confirm a choice.
+If confirmation is missing, ask one focused question in an open thread. A plain-language reply is
 enough. For example, if the reviewer asks whether a new timeout option should also change
 the default, a maintainer could reply
 
@@ -47,17 +47,18 @@ repository permissions. Link the reply in the next review summary. A resolved th
 authorship, an unrelated reply or an agent's assertion cannot confirm intent. If authority
 or meaning is unclear, ask for independent human review. Keep the confirmation across
 revisions unless the decision changes materially. Then ask again about the changed choice.
-Intent confirmation is separate from code review and any required code-owner approval.
+Confirming intent never counts as an independent review or a required code-owner approval.
 
 ## Read and respond to feedback
 
-The proposed reviewer reads the [verification evidence](VERIFYING.md) and test assertions.
+The reviewer reads the [verification evidence](VERIFYING.md) and test assertions.
 Contributor code runs separately from the reviewer and its credentials. A passing suite
 alone cannot show which scenario ran.
 
-For the reviewed head SHA, give one concise summary with a verdict, before-and-after
-decisions and links to confirmation, blocking findings, and a verification table. The
-reviewer prepares the table. For each affected requirement, compare product docs,
+Start with a one to three sentence summary. Attach each actionable finding to the
+changed line. Keep findings that cannot be attached in the summary. Put the
+decision record, evidence and review scope in a collapsed **Verification** section
+of the same review. GitHub shows the actual review state. For each affected requirement, compare product docs,
 architecture docs, implementation, tests and runtime evidence. Link the supporting
 material. Mark accurate unchanged docs and cases where a check does not apply.
 
@@ -78,12 +79,17 @@ Reply in the same thread with the fix or new evidence and identify the revision.
 If you disagree, explain the competing interpretation with a link or counterexample and
 ask a maintainer to decide. Resolve the thread after addressing the concern.
 
-The trial is opt-in for every PR, including a maintainer's own branch. Opening a PR,
+Review is opt-in for every PR, including a maintainer's own branch. Opening a PR,
 marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
-`/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
-40-character SHA. A bare `/review` cannot identify the intended revision. After
-a push, use a new comment with the new SHA if another manual pass is needed.
+`/review`. This reviews the head at the start of collection. To reject any intervening
+push, comment `/review <full-head-sha>` with the full 40-character commit ID instead.
+Either form discards stale results. After a push, request another pass if needed.
+
+A maintainer can also authorize an App to post the command as their GitHub user.
+The requester must still have Maintain or Admin access at collection and delivery.
+Bot accounts cannot request a review. App-mediated comments cannot confirm human
+decisions or replace code-owner approval.
 
 The next pass should revisit
 open findings, link relevant replies, update the table and clear findings addressed by
@@ -99,9 +105,9 @@ green workflow run. The verdict, required
 conversation resolution are separate. Obtain human code-owner approval for protected
 paths. Check each requirement on the current PR before a maintainer merges it.
 
-Any future automation of approvals would require separate safeguards outside the model.
-Only routine changes from trusted contributors with at most 1,000 non-documentation lines
-added and deleted **combined** could qualify. Inspect generated and executable content
+The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
+Only routine changes from trusted contributors with at most 1,000 lines
+added and deleted **combined** qualify. Inspect generated and executable content
 regardless of directory. External submissions, protected paths, major architectural changes,
 authentication, migrations, release infrastructure, unclear intent and larger changes
 require human review. Warnings, errors, missing proof, stale revisions and inconclusive or

@@ -291,15 +291,29 @@ class Flow(unittest.TestCase):
         with self.assertRaises(context.Skip):
             self.collect()
 
+    def test_bare_request_binds_at_collection_and_rechecks_before_delivery(self):
+        event = command()
+        event["comment"]["body"] = "/review"
+        event["comment"]["performed_via_github_app"] = {"id": 4}
+        self.api.pr["head"]["repo"] = {"id": 100}
+        revision, packet = self.collect(event)
+        self.assertFalse(packet["trusted"])
+        self.assertEqual(revision.head, HEAD)
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.api.pr["head"]["sha"] = "c" * 40
+        with self.assertRaises(context.Skip):
+            run.deliver(self.api, event, BOT, bundle, self.fail)
+        self.api.roles["owner"] = "write"
+        with self.assertRaisesRegex(context.Skip, "maintainer"):
+            self.collect(event)
+
     def test_no_bot_loop_or_incidental_commands(self):
         for comment in (
-            {"body": "/review"},
             {"body": f"/review {HEAD[:12]}"},
             {"body": f"/review {HEAD}\nextra"},
             {"body": f"/review {HEAD} {BASE}"},
             {"body": "say /review"},
             {"body": "/review now"},
-            {"performed_via_github_app": {"id": 4}},
             {"user": AUTHOR},
         ):
             event = command()
@@ -308,6 +322,33 @@ class Flow(unittest.TestCase):
                 self.collect(event)
         with self.assertRaises(context.Skip):
             self.collect(command({**OWNER, "type": "Bot"}))
+
+    def test_app_request_uses_current_sender_permissions(self):
+        event = command()
+        event["comment"]["performed_via_github_app"] = {"id": 4}
+        for role in ("maintain", "admin"):
+            self.api.roles["owner"] = role
+            _, packet = self.collect(event)
+            self.assertTrue(packet["trusted"])
+
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.api.roles["owner"] = "write"
+        with self.assertRaisesRegex(context.Skip, "maintainer"):
+            run.deliver(self.api, event, BOT, bundle, self.fail)
+        for role in ("write", "triage", "read", "none"):
+            self.api.roles["owner"] = role
+            with self.assertRaisesRegex(context.Skip, "maintainer"):
+                self.collect(event)
+
+        self.api.roles["owner"] = "admin"
+        for actor in ({**OWNER, "type": "Bot"}, {**OWNER, "id": 151}):
+            invalid = command(actor)
+            invalid["comment"]["performed_via_github_app"] = {"id": 4}
+            with self.assertRaises(context.Skip):
+                self.collect(invalid)
+        event["comment"]["user"] = AUTHOR
+        with self.assertRaisesRegex(context.Skip, "Expected /review"):
+            self.collect(event)
 
     def test_check_current_permissions_and_identity(self):
         for role in ["read", "triage", "write", "other"]:
@@ -335,8 +376,33 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, False, False, False],
+            [True, True, False, False],
         )
+
+    def test_author_confirmation_requires_current_role_and_direct_reply(self):
+        note = {
+            "id": 17,
+            "author_association": "MEMBER",
+            "body": "I confirm P1.",
+            "html_url": f"https://github.com/{context.REPOSITORY}/pull/3#issuecomment-17",
+            "user": AUTHOR,
+        }
+        self.api.rows["issues/3/comments"].append(note)
+
+        def can_confirm():
+            return self.collect()[1]["comments"][0]["maintainer"]
+
+        for role in ("maintain", "admin", "write", "triage", "read", "none"):
+            with self.subTest(role=role):
+                self.api.roles["alex"] = role
+                self.assertEqual(can_confirm(), role in {"maintain", "admin"})
+
+        self.api.roles["alex"] = "maintain"
+        note["performed_via_github_app"] = {"id": 4}
+        self.assertFalse(can_confirm())
+        del note["performed_via_github_app"]
+        note["user"] = {**AUTHOR, "id": 151}
+        self.assertFalse(can_confirm())
 
     def test_push_during_review_and_context_change(self):
         _, packet = self.collect()
@@ -381,19 +447,15 @@ class Flow(unittest.TestCase):
 
     def test_outage_and_write_scope(self):
         with (
-            patch.dict(
-                os.environ,
-                AZURE_RESOURCE="example",
-                AZURE_DEPLOYMENT="example",
-                AZURE_OPENAI_KEY="test",
-                REVIEW_TOKEN="test",
-            ),
+            patch.dict(os.environ, REVIEW_TOKEN="test"),
             patch("transport.request") as req,
         ):
             req.side_effect = TimeoutError
+            fields = {"commit_id": HEAD, "comments": [], "body": "OK"}
             with self.assertRaises(TimeoutError):
-                transport.review_model({})
+                transport.publish(3, fields, approve=True)
             self.assertEqual(req.call_count, 1)
+            self.assertEqual(req.call_args.args[-1]["event"], "APPROVE")
             req.side_effect = None
             transport.publish(3, {"commit_id": HEAD, "comments": [], "body": "OK"})
             self.assertEqual(req.call_args.args[-1]["event"], "COMMENT")
@@ -453,6 +515,68 @@ class Flow(unittest.TestCase):
         )
         self.assertEqual(fields["comments"][0]["line"], 1)
         self.assertEqual(elsewhere, findings[1:])
+
+    def test_inline_deferred_and_summary_findings_are_each_delivered_once(self):
+        from test_verdict import finding, sample_result
+
+        result = sample_result()
+        inline = dict(finding("INFO", FILE["filename"]), line=6, start_line=6)
+        deferred = dict(inline, key="deferred", severity="WARNING", start_line=10,
+                        line=12, body="Missing coverage on the failure path.")
+        result["findings"] = [
+            inline, deferred, dict(finding("INFO", ""), key="overall", body="Check the related guide."),
+        ]
+        revision, packet = self.collect()
+        fields, approved, adverse = run.payload(revision, PR, packet, result, "1", policy=self.fail)
+        self.assertTrue(adverse)
+        self.assertFalse(approved)
+        self.assertEqual(len(fields["comments"]), 1)
+        self.assertEqual(fields["comments"][0]["body"], "ℹ️ **INFO** " + inline["body"])
+        summary = fields["body"].split("<details>")[0]
+        self.assertNotIn(inline["body"], fields["body"])
+        self.assertEqual(summary.count("Check the related guide."), 1)
+        self.assertEqual(summary.count(deferred["body"]), 1)
+        self.assertIn("L10–12", summary)
+        self.assertIn("⚠️ **WARNING**", summary)
+
+    def test_cli_tests_and_docs_have_no_synthetic_code_findings(self):
+        from test_verdict import cell, sample_result
+
+        paths = ["cli/tests/routing.test.mjs", "cli/scripts/pack-smoke.mjs",
+                 "docs/quickstart.mdx", "engineering/architecture/cli.md"]
+        self.api.rows["pulls/3/files"] = [dict(FILE, filename=path) for path in paths]
+        self.api.pr["changed_files"] = len(paths)
+        revision, packet = self.collect()
+        result = sample_result()
+        result["summary"] = "Checked routing assertions and installed command coverage."
+        row = result["requirements"][0]
+        row["live"] = cell("na", "Only tests and examples changed. Routing is unchanged.")
+        fields, approved, adverse = run.payload(revision, self.api.pr, packet, result, "1", policy=self.fail)
+        self.assertFalse(approved or adverse)
+        self.assertFalse(fields["comments"])
+        self.assertEqual(fields["body"].split("<details>")[0].strip(), result["summary"])
+        self.assertIn("Human review required", fields["body"])
+        self.assertIn("N/A", fields["body"])
+        self.assertNotIn("⚠️", fields["body"])
+        self.assertNotIn("Changes requested", fields["body"])
+        # Unverifiable positive claims also hold approval. Keep the reason
+        # in the evidence table even when the affected paths are tests.
+        row["live"] = cell("pass", "Observed a locally packed CLI but the revision is missing.")
+        check, approved, adverse = run.payload(revision, self.api.pr, packet, result, "2", policy=self.fail)
+        self.assertTrue(adverse)
+        self.assertFalse(approved)
+        summary, verification = check["body"].split("<details>")
+        self.assertEqual(summary.strip(), result["summary"])
+        self.assertIn("Unverified", verification)
+        row["live"] = cell("na", "Only tests and examples changed. Routing is unchanged.")
+        for change in ({"filename": "cli/src/router.mjs"},
+                       {"status": "renamed", "previous_filename": "cli/src/router.mjs"}):
+            with self.subTest(change=change):
+                updated = copy.deepcopy(packet)
+                updated["files"][0].update(change)
+                _, approved, adverse = run.payload(revision, self.api.pr, updated, result, "2", policy=self.fail)
+                self.assertFalse(approved)
+                self.assertTrue(adverse)
 
     def test_confirmed_decision_gets_one_review_thread(self):
         from test_verdict import sample_result

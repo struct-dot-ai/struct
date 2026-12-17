@@ -12,6 +12,9 @@ pnpm-workspace.yaml @nimeshmc @harshpatel333 @deepanmehta
 **/Dockerfile*      @nimeshmc @harshpatel333 @deepanmehta
 **/*entrypoint*.sh  @nimeshmc @harshpatel333 @deepanmehta
 **/migrations/      @nimeshmc @harshpatel333 @deepanmehta
+/crates/struct-api/src/auth/ @nimeshmc @harshpatel333 @deepanmehta
+/crates/struct-credentials/   @nimeshmc @harshpatel333 @deepanmehta
+/image/                      @nimeshmc @harshpatel333 @deepanmehta
 /cli/src/auth/      @nimeshmc @harshpatel333 @deepanmehta
 
 # Environment and credential files.

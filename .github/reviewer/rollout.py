@@ -1,4 +1,4 @@
-"""Read-only preflight. This cannot enable or issue an approval."""
+"""Check effective branch protections before approving a revision."""
 
 import json
 import re
@@ -48,5 +48,5 @@ if __name__ == "__main__":
     if missing:
         sys.exit("Keep approval disabled. Missing " + ", ".join(missing))
     print(
-        "Branch prerequisites present. A separate App trial and maintainer decision are required."
+        "Branch prerequisites present."
     )

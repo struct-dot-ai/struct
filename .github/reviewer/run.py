@@ -9,7 +9,8 @@ from pathlib import Path
 
 from context import Skip, current_pr, digest, review_context, trigger_id
 from findings import prepare
-from transport import GitHub, publish, review_model
+from rollout import missing_requirements
+from transport import GitHub, HTTPFailure, publish, read_result, write_inputs
 from verdict import decision_hash, evaluate, md
 
 
@@ -20,12 +21,74 @@ def fingerprint(packet, result=None):
     return digest({**packet, "checks": cited})
 
 
-def payload(revision, current, packet, result, event_id):
+def verified_tests(result, packet):
+    """Require a successful test job for an affected component on this commit."""
+    paths = tuple(path for change in packet["files"]
+                  for path in (change["filename"], change.get("previous_filename", "")))
+
+    def affected(*roots):
+        return any(path.startswith(roots) for path in paths)
+
+    def relevant(name):
+        if name == "cli":
+            return affected("cli/", "contracts/cli/", "docs/", "crates/struct-api/")
+        if name == "docs":
+            return affected("docs/", "docs-tests/")
+        if name == "rust" or name.startswith("stores / "):
+            return affected("crates/", "contracts/sil/")
+        if name == "parity / TypeScript and Python span parity":
+            return affected("sdks/node/", "sdks/python/")
+        if name == "sdk / node" or name.startswith(("sdk / node-tests (", "parity / Node ")):
+            return affected("sdks/node/", "sdks/native/native/observation-wasm/")
+        if name == "sdk / native-and-python" or name.startswith((
+            "parity / Python SDK (", "parity / Compiled Python SDK (", "native / qualify (",
+        )):
+            return affected("sdks/python/", "sdks/native/native/", "sdks/native/scripts/",
+                            "sdks/native/tests/") and not all(
+                path.startswith("sdks/native/native/ruby-ext/") for path in paths if path
+            )
+        if name == "native / ruby-ext tests" or (
+            name.startswith("native / verify (") and ", Ruby " in name
+        ):
+            return affected("sdks/native/ruby/", "sdks/native/native/ruby-ext/")
+        return False
+
+    jobs = {
+        row["url"] for row in packet["checks"]
+        if row.get("url") and row.get("app_id") == 15368
+        and row.get("conclusion") == "success"
+        and relevant(row.get("name", ""))
+    }
+    for item in result["requirements"]:
+        detail = item["tests"]["detail"]
+        if not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I):
+            return False
+        if not any(token.rstrip(".,") in jobs for token in detail.split()):
+            return False
+    return True
+
+
+def payload(revision, current, packet, result, event_id, *, policy=None):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
     recommendation = evaluate(result, packet)
+    approve = False
+    adverse = recommendation["verdict"] == "REQUEST_CHANGES"
+    reason = ""
+    if policy is not None and recommendation["verdict"] == "APPROVE":
+        missing = missing_requirements(policy())
+        checks = [row.get("conclusion") for row in packet["checks"]
+                  if row.get("name") == "CI Status" and row.get("app_id") == 15368]
+        if checks != ["success"]:
+            reason = "Waiting for successful CI Status on this commit. Request another review after CI."
+        elif not verified_tests(result, packet):
+            reason = "Human review required. Each test assertion needs a successful job URL for this head."
+        elif missing:
+            reason = "Human review required. Missing branch protections — " + ", ".join(missing)
+        else:
+            approve = True
     body = recommendation["summary"]
     # No workflow output or model text can supply arbitrary GitHub request fields.
     fields, unplaced = prepare(
@@ -83,12 +146,12 @@ def payload(revision, current, packet, result, event_id):
                     f"\n\n<!-- decision-v1:{decision_hash(decision)} -->"
                 )
                 fields["comments"].extend(inline["comments"])
-                body = body.replace(
-                    question, f"- **{label}** · See the question on the changed line."
-                )
+                body = body.replace(question + "\n", "", 1)
     notes = []
     for f in unplaced:
-        notes.append(f"- {md(f['path'])} L{f['line']} — {f['body']}")
+        start, end = f["start_line"], f["line"]
+        span = str(end) if start == end else f"{start}–{end}"
+        notes.append(f"- {md(f['path'])} L{span} — {f['body']}")
     if len(fields["comments"]) > 40:
         raise ValueError("Too many inline findings. Require a human review.")
     saved = {
@@ -100,33 +163,44 @@ def payload(revision, current, packet, result, event_id):
     marker = base64.urlsafe_b64encode(
         json.dumps(saved, separators=(",", ":")).encode()
     ).decode()
-    fields["body"] = "\n\n".join(
-        filter(
-            None,
-            (
-                f"**Struct Review** · Feedback only · reviewed commit \x60{revision.head}\x60",
-                body,
-                "\n".join(notes),
-                "This recommendation does not approve the PR. A human reviews and decides whether to merge.",
-                f"<!-- struct-review-v1:{marker} -->",
-            ),
-        )
-    )
+    summary, separator, verification = body.partition("<details>")
+    if notes:
+        summary = summary.rstrip() + "\n\n### Additional findings outside the diff\n\n" + "\n".join(notes)
+    if separator:
+        verification = separator + verification
+        if reason:
+            verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
+    fields["body"] = "\n\n".join(filter(None, (
+        summary.rstrip(), verification, f"<!-- struct-review-v1:{marker} -->",
+    )))
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
-    return fields
+    return (fields, approve, adverse) if policy is not None else fields
 
 
-def deliver(api, event, bot, bundle, send=publish):
+def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
     revision, packet = review_context(api, event, bot)
     if fingerprint(packet, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before delivery")
     current = current_pr(api, revision.number)
-    fields = payload(
-        revision, current, packet, bundle["result"], trigger_id(event)
-    )
-    response = send(revision.number, fields)
-    if response["commit_id"] != revision.head or response["state"] != "COMMENTED":
+    args = (revision, current, packet, bundle["result"], trigger_id(event))
+    if approvals:
+        fields, approve, adverse = payload(*args, policy=lambda: api.get("rules/branches/main"))
+    else:
+        fields, approve, adverse = payload(*args), False, False
+    # Branch rules and context collection can take several requests.
+    revision.check_current(current_pr(api, revision.number))
+    if approve:
+        expected = "APPROVED"
+        response = send(revision.number, fields, approve=True)
+    elif adverse and packet.get("prior_approval"):
+        # A comment alone leaves a previous approval on this commit effective.
+        expected = "CHANGES_REQUESTED"
+        response = send(revision.number, fields, supersede=True)
+    else:
+        expected = "COMMENTED"
+        response = send(revision.number, fields)
+    if response["commit_id"] != revision.head or response["state"] != expected:
         raise ValueError("Unexpected review receipt")
     try:
         latest = current_pr(api, revision.number)
@@ -141,10 +215,10 @@ def deliver(api, event, bot, bundle, send=publish):
 
 def main(stage):
     env = os.environ
-    if env["STRUCT_REVIEW_MODE"] != "feedback" or env["GITHUB_EVENT_NAME"] != "issue_comment":
+    if env["STRUCT_REVIEW_MODE"] not in {"feedback", "approve"} or env["GITHUB_EVENT_NAME"] != "issue_comment":
         raise Skip("Review is disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
-        raise Skip("Use a new maintainer /review <full-head-sha> comment to retry")
+        raise Skip("Use a new maintainer /review comment to retry")
     if not re.fullmatch(r"[a-z0-9-]+", env["APP_SLUG"]):
         raise ValueError("Expected the installed App slug")
     bot = env["APP_SLUG"] + "[bot]"
@@ -157,34 +231,38 @@ def main(stage):
     result_file = directory / "review.json"
     if stage == "collect":
         _, packet = review_context(api, event, bot)
-        packet_file.write_text(json.dumps(packet))
+        write_inputs(packet, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
-    elif stage == "analyze":
+    elif stage == "validate":
         packet = json.loads(packet_file.read_text())
-        result = review_model(packet)
-        if (
-            result.get("head_sha") != packet["head_sha"]
-            or result.get("base_sha") != packet["base_sha"]
-        ):
-            raise ValueError("Model did not review the selected revision")
+        result = read_result(directory / "codex-output.json", packet)
         result_file.write_text(
             json.dumps({"fingerprint": fingerprint(packet, result), "result": result})
         )
     elif stage == "deliver":
         if env["ISSUED_APP_SLUG"] != env["APP_SLUG"]:
             raise ValueError("Unexpected App identity")
-        review_id = deliver(api, event, bot, json.loads(result_file.read_text()))
-        print(f"Delivered feedback review {int(review_id)}")
+        review_id = deliver(
+            api, event, bot, json.loads(result_file.read_text()),
+            approvals=env["STRUCT_REVIEW_MODE"] == "approve",
+        )
+        print(f"Delivered review {int(review_id)}")
     else:
         raise ValueError("Unknown stage")
 
 
-if __name__ == "__main__":
+def entrypoint(stage):
     try:
-        main(sys.argv[1])
+        main(stage)
     except Skip as skipped:
         print(skipped)
+    except HTTPFailure as failure:
+        print(
+            f"Review could not complete (HTTP {failure.status}). Human review required.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     except Exception as failure:  # noqa: BLE001 -- do not log request or model data
         # Avoid putting model content, PR text or service response bodies in Actions logs.
         print(
@@ -192,3 +270,7 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+if __name__ == "__main__":
+    entrypoint(sys.argv[1])

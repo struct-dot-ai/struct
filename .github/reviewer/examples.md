@@ -2,13 +2,11 @@
 
 Synthetic input and output. The accounts, paths, links, measurements and commits are illustrative.
 
-**Struct Review** · Feedback only · reviewed commit `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
+Shutdown now accepts a timeout override.
 
-## Struct Review · Changes requested
+<details><summary>Verification · check evidence</summary>
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
-
-Shutdown now accepts a timeout override.
 
 **Human review required** · non-routine change, product decision.
 
@@ -20,23 +18,20 @@ Shutdown now accepts a timeout override.
 | --- | --- | --- | --- | --- | --- |
 | Bound shutdown by the default deadline (P1) · changed | Updated · The shutdown guide documents the override and default. | N/A · No change to deadline ownership. | Covered · src/task.py uses the supplied timeout when set. | Pass · test\_shutdown\_deadline asserts the elapsed time. | ⚠️ Missing · Install this SDK and delay the receiver for ten seconds. Check that shutdown without an override returns within five seconds. |
 
-### Findings
-- **P1** · See the question on the changed line.
-- ⚠️ **WARNING** Bound shutdown by the default deadline (P1) · show the scenario, inputs, environment, expected and observed results for the reviewed head.
+**Evidence to check**
+- Bound shutdown by the default deadline (P1) · show the scenario, inputs, environment, expected and observed results for the reviewed head.
 
-This recommendation does not approve the PR. A human reviews and decides whether to merge.
+</details>
 
 Inline question on the changed line
 
-⚠️ **WARNING** **P1** · Should Timeout change from “Fixed at five seconds” to “Configurable timeout, default 5 seconds”? An independent maintainer can reply “I confirm P1.”
-
-**Struct Review** · Feedback only · reviewed commit `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`
-
-## Struct Review · Human review required
-
-Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
+⚠️ **WARNING** **P1** · Should Timeout change from “Fixed at five seconds” to “Configurable timeout, default 5 seconds”? A maintainer, including the PR author, can reply “I confirm P1.”
 
 Shutdown now accepts a timeout override.
+
+<details><summary>Verification</summary>
+
+Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
 
 **Human review required** · non-routine change, product decision.
 
@@ -51,4 +46,4 @@ Shutdown now accepts a timeout override.
 ### Re-review
 - Bound shutdown by the default deadline (P1) · live evidence addressed.
 
-This recommendation does not approve the PR. A human reviews and decides whether to merge.
+</details>

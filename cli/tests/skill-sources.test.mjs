@@ -62,11 +62,15 @@ test('source CRUD derives names, preserves omitted fields and checks generations
   success(await run(['agent', 'skills', 'sources', 'update', SOURCE, '--connection', 'notion-2', '--expected-generation', '1']));
   assert.deepEqual(writes().at(-1).body, { provider: 'notion', connectionId: 'notion-2', root: { pageId: PAGE }, generation: 1 });
   const count = writes().length;
-  assert.equal((await run(['agent', 'skills', 'sources', 'update', SOURCE, '--root', ROOT, '--expected-generation', '1'])).data.error.code, 'source_changed');
+  const stale = await run(['agent', 'skills', 'sources', 'update', SOURCE, '--root', ROOT, '--expected-generation', '1']);
+  assert.equal(stale.code, 1);
+  assert.equal(stale.data.error.code, 'source_changed');
   assert.equal((await run(['agent', 'skills', 'sources', 'remove', SOURCE])).code, 2);
   assert.equal(writes().length, count);
   override = ({ method }) => method === 'PATCH' ? error(409, 'source_changed') : undefined;
-  assert.equal((await run(['agent', 'skills', 'sources', 'update', SOURCE, '--root', ROOT])).data.error.code, 'source_changed');
+  const conflict = await run(['agent', 'skills', 'sources', 'update', SOURCE, '--root', ROOT]);
+  assert.equal(conflict.code, 1);
+  assert.equal(conflict.data.error.code, 'source_changed');
   assert.equal(writes().length, count + 1);
   success(await run(['agent', 'skills', 'sources', 'remove', SOURCE, '--yes', '--expected-generation', '2']));
   assert.equal(writes().at(-1).query.get('generation'), '2');
