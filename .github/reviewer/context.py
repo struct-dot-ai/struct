@@ -15,7 +15,7 @@ MAINTAINERS = {"admin", "maintain"}
 TRUSTED = MAINTAINERS | {"write"}
 MARKER = re.compile(r"<!-- struct-review-v1:([A-Za-z0-9_-]+=*) -->$")
 MAX_BYTES = 320_000
-COMMAND = re.compile(rf"/review ({SHA.pattern})")
+COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 
 
 class Skip(Exception):
@@ -188,8 +188,8 @@ def review_context(api, event, bot, *, root=ROOT):
         raise Skip("Unsupported repository or default branch")
     if "issue" not in event or "comment" not in event:
         raise Skip("A maintainer request is required")
-    # issue_comment has no head snapshot. A later PR read or a commit timestamp
-    # cannot establish which revision the maintainer intended to review.
+    # A bare request reviews the current head at collection. A pinned
+    # request additionally rejects pushes queued before collection.
     request = COMMAND.fullmatch(event["comment"]["body"].strip())
     if (
         "pull_request" not in event["issue"]
@@ -197,7 +197,7 @@ def review_context(api, event, bot, *, root=ROOT):
         or not request
         or event["comment"]["user"]["id"] != event["sender"]["id"]
     ):
-        raise Skip("Expected /review followed by the full PR head SHA")
+        raise Skip("Expected /review with an optional full PR head SHA")
     number = event["issue"]["number"]
     requested_head = request[1]
     if type(number) is not int or number <= 0:
@@ -206,7 +206,7 @@ def review_context(api, event, bot, *, root=ROOT):
     revision = Revision.from_pr(pr)
     if revision.repository_id != repo["id"]:
         raise Skip("Unexpected repository")
-    if requested_head != revision.head:
+    if requested_head is not None and requested_head != revision.head:
         raise Skip("The event is stale")
 
     roles = {}

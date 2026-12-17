@@ -95,13 +95,20 @@ class Trial(unittest.TestCase):
     def test_round_trip(self):
         first, second = trial()
         self.assertEqual(len(first["comments"]), 1)
-        self.assertIn("Changes requested", first["body"])
+        self.assertIn("Evidence to check", first["body"])
+        self.assertNotIn("Changes requested", first["body"])
+        self.assertIn("I confirm P1.", first["comments"][0]["body"])
+        self.assertNotIn("I confirm P1.", first["body"])
         self.assertFalse(second["comments"])
         self.assertIn("Confirmed by owner", second["body"])
         self.assertIn("live evidence addressed", second["body"])
         self.assertIn("Human review required", second["body"])
         for review in first, second:
             self.assertEqual(set(review), {"commit_id", "body", "comments"})
+            summary, details = review["body"].split("<details>")
+            self.assertEqual(summary.strip(), "Shutdown now accepts a timeout override.")
+            self.assertIn("| Requirement |", details.split("</details>")[0])
+            self.assertIn("<!-- struct-review-v1:", details.split("</details>")[1])
 
 
 if __name__ == "__main__":

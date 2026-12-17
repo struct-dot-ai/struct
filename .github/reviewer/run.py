@@ -76,7 +76,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     recommendation = evaluate(result, packet)
     approve = False
     adverse = recommendation["verdict"] == "REQUEST_CHANGES"
-    reason = "Feedback only"
+    reason = ""
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
         checks = [row.get("conclusion") for row in packet["checks"]
@@ -88,7 +88,6 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:
-            reason = "Approved"
             approve = True
     body = recommendation["summary"]
     # No workflow output or model text can supply arbitrary GitHub request fields.
@@ -147,12 +146,12 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
                     f"\n\n<!-- decision-v1:{decision_hash(decision)} -->"
                 )
                 fields["comments"].extend(inline["comments"])
-                body = body.replace(
-                    question, f"- **{label}** · See the question on the changed line."
-                )
+                body = body.replace(question + "\n", "", 1)
     notes = []
     for f in unplaced:
-        notes.append(f"- {md(f['path'])} L{f['line']} — {f['body']}")
+        start, end = f["start_line"], f["line"]
+        span = str(end) if start == end else f"{start}–{end}"
+        notes.append(f"- {md(f['path'])} L{span} — {f['body']}")
     if len(fields["comments"]) > 40:
         raise ValueError("Too many inline findings. Require a human review.")
     saved = {
@@ -164,18 +163,16 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     marker = base64.urlsafe_b64encode(
         json.dumps(saved, separators=(",", ":")).encode()
     ).decode()
-    fields["body"] = "\n\n".join(
-        filter(
-            None,
-            (
-                f"**Struct Review** · {reason} · reviewed commit \x60{revision.head}\x60",
-                body,
-                "\n".join(notes),
-                "CI and the merge decision remain separate." if approve else "This review does not approve the PR.",
-                f"<!-- struct-review-v1:{marker} -->",
-            ),
-        )
-    )
+    summary, separator, verification = body.partition("<details>")
+    if notes:
+        summary = summary.rstrip() + "\n\n### Additional findings outside the diff\n\n" + "\n".join(notes)
+    if separator:
+        verification = separator + verification
+        if reason:
+            verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
+    fields["body"] = "\n\n".join(filter(None, (
+        summary.rstrip(), verification, f"<!-- struct-review-v1:{marker} -->",
+    )))
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
     return (fields, approve, adverse) if policy is not None else fields
@@ -221,7 +218,7 @@ def main(stage):
     if env["STRUCT_REVIEW_MODE"] not in {"feedback", "approve"} or env["GITHUB_EVENT_NAME"] != "issue_comment":
         raise Skip("Review is disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
-        raise Skip("Use a new maintainer /review <full-head-sha> comment to retry")
+        raise Skip("Use a new maintainer /review comment to retry")
     if not re.fullmatch(r"[a-z0-9-]+", env["APP_SLUG"]):
         raise ValueError("Expected the installed App slug")
     bot = env["APP_SLUG"] + "[bot]"

@@ -48,5 +48,4 @@ Independent code review is still required. A fix that restores a documented guar
 needs no new decision.
 
 A human maintainer decides when to merge. The [review guide](.github/REVIEW.md) explains
-how to resolve findings and how maintainers could request another pass with `/review <full-head-sha>`
-during the proposed feedback-only Struct Review trial.
+how to resolve findings and how maintainers can request a new pass with `/review`.

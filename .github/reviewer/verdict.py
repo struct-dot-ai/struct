@@ -771,6 +771,17 @@ def live_proof(detail, context):
 
 
 def matrix(result, old, state, context, warnings, updates, docs_only):
+    scope_hold = False
+    # A test can describe existing runtime behavior while changing no product code.
+    # Limit this exception to human-reviewed changes and check both sides of renames.
+    verification_only = all(
+        path.endswith((".md", ".rst", ".txt"))
+        or (path.startswith("docs/") and path.endswith(".mdx"))
+        or (path.startswith("cli/tests/") and path.endswith(".mjs"))
+        or path == "cli/scripts/pack-smoke.mjs"
+        for file in context["files"]
+        for path in (file["filename"], file.get("previous_filename", file["filename"]))
+    )
     repo = context["repository"]
     prior = index(old.get("requirements", []))
     by_key = index(state["decisions"])
@@ -790,6 +801,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
         else:
             require(not row["decision_key"])
         behavioral = change != "non_behavioral"
+        proof_optional = verification_only and change in {"non_behavioral", "preserved"}
         gaps, columns = [], []
         for field in CELLS:
             status, detail = row[field]["status"], row[field]["detail"]
@@ -801,13 +813,13 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                 )
                 fix = f"cite or update the {field} page and its applicable rule"
             elif field == "code":
-                gap |= status == "na" and (behavioral or not docs_only)
+                gap |= status == "na" and not (proof_optional or (docs_only and not behavioral))
                 fix = "identify the implementation that satisfies the requirement"
             elif field == "tests":
                 gap |= status != "pass"
                 fix = "show the specific assertion or check and its result"
             else:
-                gap |= status == "na" and behavioral
+                gap |= status == "na" and behavioral and not proof_optional
                 if status == "pass":
                     gap |= not live_proof(detail, context)
                     detail = detail.replace(state["head_sha"], state["head_sha"][:12])
@@ -817,6 +829,14 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                             if source == f"Source: comment-{note['id']}":
                                 detail = detail.replace(source, "Source: " + note["url"], 1)
                 fix = "show the scenario, inputs, environment, expected and observed results for the reviewed head"
+            if status == "na" and proof_optional and field in {"live", "code"} and (
+                behavioral or (field == "code" and not docs_only)
+            ):
+                # The omission needs human judgment even when well explained.
+                scope_hold = True
+                # Keep the obligation open across reviews. N/A is not proof.
+                if not gap:
+                    gaps.append(field)
             if gap:
                 gaps.append(field)
                 warnings.append(f"{title} · {fix}.")
@@ -829,7 +849,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                 updates.append(f"{title} · {field} evidence addressed.")
         state["requirements"].append({"key": key, "title": row["title"], "change": change, "gaps": gaps})
         rows.append(f"| {title} · {change.replace('_', ' ')} | " + " | ".join(columns) + " |")
-    return rows
+    return rows, scope_hold
 
 
 def findings(result, old, state, names, updates):
@@ -859,7 +879,8 @@ def findings(result, old, state, names, updates):
             require(path in names)
             inline.append({"path": path, "start_line": start, "line": end, "body": body})
         location = f" · {md(path)} L{end}" if path else ""
-        notes.append(body + location)
+        if key in prior or not path:
+            notes.append(body + location)
         state["findings"].append(item.copy())
     for key, item in resolved.items():
         require(specific(item["evidence"]))
@@ -909,7 +930,8 @@ def evaluate(result, context):
         )
         warnings, updates = [], []
         choices = decisions(result, previous, state, comments, warnings)
-        rows = matrix(
+        questions = list(warnings)
+        rows, scope_hold = matrix(
             result,
             previous,
             state,
@@ -919,20 +941,28 @@ def evaluate(result, context):
             all(name.lower().endswith((".md", ".txt", ".rst")) for name in names),
         )
         inline, notes = findings(result, previous, state, names, updates)
-        blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
+        if scope_hold:
+            reasons.append("confirm verification scope")
+        # A comment alone would leave an earlier approval on this head active.
+        blocked = warnings or (scope_hold and context.get("prior_approval")) or any(
+            f["severity"] != "INFO" for f in state["findings"]
+        )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
-        heading = {
-            "REQUEST_CHANGES": "Changes requested",
-            "COMMENT": "Human review required",
-            "APPROVE": "Eligible for approval",
-        }[verdict]
-        lines = [
-            f"## Struct Review · {heading}",
+        # GitHub owns the review state. A policy hold must not masquerade
+        # as a second set of code findings or a submitted change request.
+        lines = [md(result["summary"])]
+        if notes or questions:
+            lines.extend(["", *[f"- {note}" for note in notes],
+                          *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
+        caption = "Verification"
+        if len(warnings) > len(questions):
+            caption += " · check evidence"
+        lines.extend([
+            "",
+            f"<details><summary>{caption}</summary>",
             "",
             f"Reviewed `{state['head_sha']}` against `{state['base_sha']}`.",
-            "",
-            md(result["summary"]),
-        ]
+        ])
         if reasons:
             lines += ["", "**Human review required** · " + ", ".join(reasons) + "."]
         if choices:
@@ -942,23 +972,17 @@ def evaluate(result, context):
                 "| --- | --- | --- | --- |",
                 *choices,
             ]
-        else:
-            lines += ["", "No new product or architecture decisions identified."]
         lines += [
             "",
             "| Requirement | Product docs | Architecture docs | Code | Tests | Live evidence |",
             "| --- | --- | --- | --- | --- | --- |",
             *rows,
         ]
-        if warnings or notes:
-            lines += [
-                "",
-                "### Findings",
-                *[f"- {LEVELS['WARNING']} {w}" for w in warnings],
-                *[f"- {note}" for note in notes],
-            ]
+        if warnings[len(questions):]:
+            lines += ["", "**Evidence to check**", *[f"- {w}" for w in warnings[len(questions):]]]
         if updates:
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
+        lines += ["", "</details>"]
         summary = "\n".join(lines)
         history({**context, "previous": state})
         require(len(summary.encode()) <= 32000)

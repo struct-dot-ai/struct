@@ -47,12 +47,11 @@ The workflow uses only new PR comments. Keep GitHub's default restrictions on
 `pull_request_target`. Opening a PR, marking it ready and pushing commits never request a
 review. Unrelated comments may appear as skipped workflow runs. The collector checks
 the requester's current repository role before analysis. A maintainer or admin can
-request one pass with a new top-level
-`/review <full-head-sha>` comment. Use the PR's full 40-character lowercase head
-SHA. GitHub's comment event omits the head, so the collector requires the SHA in
-the original command and checks it against the live head at collection and
-delivery. A later push needs a new request on every PR. A workflow approval
-for fork CI does not request a review.
+request one pass with a new top-level `/review` comment. This selects the current
+head when collection starts, including pushes while the request waited in the queue.
+To target only a specific revision, use `/review <full-head-sha>` with its 40 lowercase
+hex digits. Both forms bind the review to the collected base and head. A push during
+analysis invalidates delivery. Approving fork CI does not request a review.
 
 Use a disposable branch and synthetic input. Check the Actions run, App identity, comment
 on the intended SHA, evidence matrix and actual PR review state after each case.
@@ -62,8 +61,8 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Open a ready PR to main or push another commit | No review requested |
 | Maintainer or admin requests the current head directly or via an App acting as that user | One review for the base and head pair |
 | Draft, bot requester, unrelated comment, stale event or replay | No paid review |
-| External contributor or fork | Wait for a maintainer or admin to comment `/review <full-head-sha>`. Require human review |
-| Bare command, abbreviated SHA or push before the queued request starts | Skip before analysis |
+| External contributor or fork | Wait for a maintainer or admin to comment `/review`. Require human review |
+| Abbreviated SHA or push before a pinned request starts | Skip before analysis |
 | Change to `engineering/` or rename out of that directory | Require human review |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
 | Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
@@ -120,6 +119,5 @@ To request a pass from a maintainer account, replace 10 with the PR number.
 ```sh
 repo=struct-dot-ai/struct
 number=10
-sha=$(gh pr view "$number" -R "$repo" --json headRefOid --jq .headRefOid) &&
-  gh pr comment "$number" -R "$repo" --body "/review $sha"
+gh pr comment "$number" -R "$repo" --body "/review"
 ```
