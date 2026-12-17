@@ -56,12 +56,38 @@ export interface StructGlobalState {
   contentCaptureNoticeLogged?: boolean;
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };
+  nodeStart?: {
+    sdk: unknown;
+    version: string;
+    exporters: object[];
+    closeExportAttempts: (exporter: object) => boolean;
+    shutdown: (timeoutMs: number) => Promise<void>;
+  };
   autoInstrument?: StructAutoInstrumentState;
   onEsmModule?: (target: string, ns: unknown) => void;
   cjsHookInstalled?: boolean;
   esmHookInstalled?: boolean;
   integrations?: StructIntegrationsGlobalState;
   observations?: StructObservationsGlobalState;
+}
+
+/** Only an explicit combined preload can supply an SDK to both module formats. */
+export function peekNodeStart(): StructGlobalState["nodeStart"] {
+  try {
+    const owner = peekGlobalState()?.nodeStart;
+    if (!owner) return undefined;
+    // Snapshot under the same guard as the lookup. A throwing field on a
+    // malformed registry must not break an ordinary SDK import or shutdown.
+    const { sdk, version, exporters, closeExportAttempts, shutdown } = owner;
+    if (
+      !sdk || typeof sdk !== "object" || typeof version !== "string" ||
+      !Array.isArray(exporters) || typeof closeExportAttempts !== "function" ||
+      typeof shutdown !== "function"
+    ) return undefined;
+    return { sdk, version, exporters, closeExportAttempts, shutdown };
+  } catch {
+    return undefined;
+  }
 }
 
 let fallbackState: StructGlobalState | undefined;

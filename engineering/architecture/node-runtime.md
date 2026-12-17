@@ -1,6 +1,8 @@
 ---
 covers:
   - sdks/node/src/global-state.ts
+  - sdks/node/src/index.ts
+  - sdks/node/src/start.ts
   - sdks/node/src/context.ts
   - sdks/node/src/core.ts
   - sdks/node/src/integrations/**
@@ -106,3 +108,15 @@ records must see the same table state they would have seen without that event.
 See the test `rolls back the trace and definition slots of an event that cannot be written`.
 
 Verified by: [codec-event-ids.test.ts](../../sdks/node/test/observations/codec-event-ids.test.ts)
+
+## NODE-RUNTIME-11 — Share the combined startup owner across module formats
+
+When the combined preload runs first, ESM and CommonJS imports of the same SDK version
+must reach the same instance. Register one poller and drain both telemetry pipelines
+within a shared two-second budget on natural exit. Cancel retries in the module format
+that created each transport. Keep ordinary imports and explicit constructors independent.
+
+See the tests `shares one preload SDK and stops polling on application shutdown in %s`
+and `drains preload-owned spans at natural exit with $response ingest`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
