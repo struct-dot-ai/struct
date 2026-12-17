@@ -11,6 +11,7 @@ import {
   ServiceView,
   type ServiceSource,
 } from 'struct-web-ui/services';
+import { serviceExploreLink } from 'struct-web-ui/explore';
 import { RangeChart } from './RangeChart';
 import { useInventory, useServiceMonitors, useServiceRead, useSentMetrics } from './reads';
 
@@ -27,6 +28,7 @@ const source: ServiceSource = {
   RangeChart,
   describeFailure: message,
   describeMonitorFailure: message,
+  exploreLink: serviceExploreLink,
   monitorsLink: (service: string) => `/monitors?${new URLSearchParams({ q: service })}`,
 };
 export function ServicesPage() {

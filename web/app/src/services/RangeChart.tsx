@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Sparkline } from 'struct-web-ui';
+import type { ChartPlotProps } from 'struct-web-ui/charts/PlotContext';
 import { chartProfile, withPlotTooltips } from 'struct-web-ui/redesign/chartProfile';
 import {
   drawnSvgSize,
@@ -13,14 +14,21 @@ import {
   usePlotState,
   withFallbackSize,
 } from 'struct-web-ui/redesign/plot';
-import {
-  RangeChart as Chart,
-  type PlotProps,
-  type RangeChartProps,
-} from 'struct-web-ui/redesign/RangeChart';
+import { RangeChart as Chart, type RangeChartProps } from 'struct-web-ui/redesign/RangeChart';
 import { DEFAULT_RANGE_HEIGHT } from 'struct-web-ui/redesign/rangeChartSpec';
 
-export function Plot({ spec, emptyFallback, plotOverlay }: PlotProps) {
+/**
+ * Draws a Vega-Lite spec in the app's chart profile. A click on a mark with data calls
+ * `onPointClick`; a spec that fails to draw shows `errorFallback`, else a short note.
+ */
+export function Plot({
+  spec,
+  className,
+  emptyFallback,
+  errorFallback,
+  onPointClick,
+  plotOverlay,
+}: ChartPlotProps) {
   const node = useRef<HTMLDivElement>(null);
   const {
     mode,
@@ -49,6 +57,7 @@ export function Plot({ spec, emptyFallback, plotOverlay }: PlotProps) {
     config,
     visible,
     interactive: !!plotOverlay,
+    className,
     setColumn,
     placeholderHeight: reservedHeight(sized),
   });
@@ -81,6 +90,14 @@ export function Plot({ spec, emptyFallback, plotOverlay }: PlotProps) {
         return;
       }
       dispose = () => result.finalize();
+      if (onPointClick) {
+        result.view.addEventListener('click', (_event, item) => {
+          const datum: unknown = item && 'datum' in item ? item.datum : undefined;
+          if (typeof datum === 'object' && datum !== null) {
+            onPointClick(datum as Record<string, unknown>);
+          }
+        });
+      }
       onDraw(result);
     }
     void draw().catch(() => {
@@ -91,8 +108,9 @@ export function Plot({ spec, emptyFallback, plotOverlay }: PlotProps) {
       dispose?.();
       target.remove();
     };
-  }, [column, config, key, onDraw, ready, setRenderError, sized, visible]);
+  }, [column, config, key, onDraw, onPointClick, ready, setRenderError, sized, visible]);
   if (renderError !== null) {
+    if (errorFallback) return errorFallback(renderError);
     return (
       <span role="alert" className="text-ink-mid text-small">
         {renderError}

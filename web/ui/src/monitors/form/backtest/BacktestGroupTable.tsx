@@ -25,7 +25,7 @@
  * blow up rendering.
  */
 
-import type { MonitorPreviewGroupResult } from '../backtest/models';
+import type { MonitorPreviewGroupResult } from './models';
 import { useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ArrowUp, ChevronsUpDown, Search } from 'lucide-react';

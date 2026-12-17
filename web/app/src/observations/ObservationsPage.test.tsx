@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
+import { observationFilter } from 'struct-web-ui/observations';
+import { observationExploreLink } from 'struct-web-ui/explore';
 import { SessionContext } from '../session';
 import { json, ME, stubServer, type SentRequest } from '../test/server';
 import { ObservationHistory, ObservationPage, ObservationsListPage } from './ObservationsPage';
@@ -267,7 +269,7 @@ it('cancels a scoped page without starting the next page after the cache clears'
   expect(sent).toHaveLength(2);
 });
 
-it('shows delivery and trace context without offering an unsupported Explore destination', async () => {
+it('shows delivery and trace context, and opens the observation’s records in Explore', async () => {
   const sent = stubServer((request) => {
     if (request.url.startsWith(`${scoped}/verify`)) {
       return json(200, {
@@ -303,7 +305,10 @@ it('shows delivery and trace context without offering an unsupported Explore des
   expect(within(records).getByText('processed')).toBeVisible();
   fireEvent.click(within(records).getByRole('button', { name: /Open job.finished/ }));
   expect(await screen.findByText('Process job')).toBeVisible();
-  expect(screen.queryByRole('link', { name: /Explore/ })).toBeNull();
+  expect(screen.getByRole('link', { name: 'Open in Explore' })).toHaveAttribute(
+    'href',
+    observationExploreLink('logs', observationFilter(scope, id))
+  );
   expect(sent.filter(({ init }) => init.method === 'POST')).toHaveLength(4);
 });
 

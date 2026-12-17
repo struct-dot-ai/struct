@@ -10,7 +10,7 @@
  */
 
 import type { MonitorThreshold } from '../../models';
-import type { MonitorPreviewBucket } from '../backtest/models';
+import type { MonitorPreviewBucket } from './models';
 import { formatUtcTime } from '../../../redesign/timeWords';
 
 /** The backtest shows every time in UTC, as the rest of the Monitors pages do. */

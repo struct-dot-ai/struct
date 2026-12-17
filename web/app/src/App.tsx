@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { DashboardsPage } from './dashboards/DashboardsPage';
-import { SpansPage } from './explore/SpansPage';
+import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { toast } from 'sonner';
 import { MonitorFormPage } from './monitors/form';
 import { MonitorPage, MonitorsPage } from './monitors';
@@ -69,7 +69,8 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="services" element={<ServicesPage />} />
               <Route path="services/:serviceName" element={<ServicePage />} />
               <Route path="dashboards" element={<DashboardsPage />} />
-              <Route path="explore/spans" element={<SpansPage />} />
+              <Route path="explore" element={<ExplorePage />} />
+              <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
               <Route path="monitors/new" element={<MonitorFormPage />} />
               <Route path="monitors/:monitorId/edit" element={<MonitorFormPage />} />
