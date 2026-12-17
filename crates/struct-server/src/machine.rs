@@ -138,24 +138,24 @@ fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
         } else {
             continue;
         };
-        let mounts: Vec<(&str, &str)> = mountinfo
+        let mounts: Vec<(String, String)> = mountinfo
             .lines()
             .filter_map(|line| cgroup_mount(line, v2))
             .collect();
         let shown: Vec<(&str, &str)> = mounts
             .iter()
-            .filter_map(|&(root, mount)| {
+            .filter_map(|(root, mount)| {
                 let rest = if root == "/" {
                     Some(path)
                 } else {
-                    path.strip_prefix(root)
+                    path.strip_prefix(root.as_str())
                         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
                 };
-                rest.map(|rest| (rest, mount))
+                rest.map(|rest| (rest, mount.as_str()))
             })
             .collect();
         if shown.is_empty() {
-            files.extend(mounts.iter().map(|&(_, mount)| Path::new(mount).join(file)));
+            files.extend(mounts.iter().map(|(_, mount)| Path::new(mount).join(file)));
             continue;
         }
         for (rest, mount) in shown {
@@ -176,8 +176,9 @@ fn limit_files(cgroup: &str, mountinfo: &str) -> Vec<PathBuf> {
 }
 
 /// The root and mount point of a `/proc/self/mountinfo` line that mounts cgroup v2 (`v2`), or v1's
-/// `memory` controller.
-fn cgroup_mount(line: &str, v2: bool) -> Option<(&str, &str)> {
+/// `memory` controller, with the kernel's octal escapes (`\040` for a space, `\134` for a
+/// backslash) decoded.
+fn cgroup_mount(line: &str, v2: bool) -> Option<(String, String)> {
     let (before, after) = line.split_once(" - ")?;
     let mut fields = before.split(' ');
     let root = fields.nth(3)?;
@@ -190,7 +191,33 @@ fn cgroup_mount(line: &str, v2: bool) -> Option<(&str, &str)> {
     } else {
         kind == "cgroup" && options.split(',').any(|option| option == "memory")
     };
-    matches.then_some((root, mount))
+    matches.then(|| (unescape(root), unescape(mount)))
+}
+
+/// `field` with each `\` and three octal digits replaced by the byte they name.
+fn unescape(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = bytes
+            .get(index + 1..index + 4)
+            .filter(|digits| {
+                bytes[index] == b'\\' && digits.iter().all(|d| (b'0'..=b'7').contains(d))
+            })
+            .and_then(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok());
+        match octal {
+            Some(byte) => {
+                out.push(byte);
+                index += 4;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -392,6 +419,37 @@ mod tests {
         again.sort();
         sorted.sort();
         assert_eq!(again, sorted);
+    }
+
+    #[test]
+    fn escaped_mount_points_and_roots_are_decoded() {
+        // A v2 hierarchy mounted at "/run/cgroup view", the only one, and a bind mount whose root
+        // has a space: mountinfo writes each space as \040.
+        let v2 = concat!(
+            "29 23 0:26 / /run/cgroup\\040view rw - cgroup2 cgroup2 rw\n",
+            "41 23 0:26 /team\\040a/app /run/app\\134view rw - cgroup2 cgroup2 rw\n",
+        );
+        assert_eq!(
+            limit_files("0::/team a/app\n", v2),
+            [
+                "/run/cgroup view/team a/app/memory.max",
+                "/run/cgroup view/team a/memory.max",
+                "/run/cgroup view/memory.max",
+                "/run/app\\view/memory.max",
+            ]
+            .map(PathBuf::from)
+        );
+        let v1 = "31 23 0:28 / /sys/fs/cgroup/mem\\011ory rw - cgroup cgroup rw,memory\n";
+        assert_eq!(
+            limit_files("4:memory:/docker/abc\n", v1),
+            [
+                "/sys/fs/cgroup/mem\tory/docker/abc/memory.limit_in_bytes",
+                "/sys/fs/cgroup/mem\tory/docker/memory.limit_in_bytes",
+                "/sys/fs/cgroup/mem\tory/memory.limit_in_bytes",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(unescape("a\\134b\\04"), "a\\b\\04");
     }
 
     #[test]
