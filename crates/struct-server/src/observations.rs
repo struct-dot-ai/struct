@@ -31,6 +31,7 @@ use struct_ingest::in_process::Records;
 use struct_observations::channel::{channel, BatchSender};
 use struct_observations::clickhouse::{CatalogCache, ClickHouse, Settings};
 use struct_observations::collector::CollectorSink;
+use struct_observations::combine::Combine;
 use struct_observations::dead_letter_table::ClickHouseDeadLetters;
 use struct_observations::definitions::{Lookup, LookupFailed};
 use struct_observations::installation::{Installation, InstallationCounts};
@@ -66,8 +67,15 @@ fn failed(what: &str, error: String) -> StartError {
     StartError::Other(format!("the Observation consumer's {what}: {error}"))
 }
 
-/// The consumer's writers into ClickHouse: typed rows and dead letters.
-fn writers(config: &Config) -> Result<(TypedWriter, ClickHouseDeadLetters), StartError> {
+/// The consumer's writers into ClickHouse: typed rows and dead letters. With `bounded`, the typed
+/// writer holds at most the shared crate's inserts and bytes in flight; without, at most
+/// `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts and `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`
+/// bytes of their bodies;
+/// its event rows go through one combined writer, exactly once per batch seed ([`Combine`]).
+fn writers(
+    config: &Config,
+    bounded: bool,
+) -> Result<(TypedWriter, ClickHouseDeadLetters), StartError> {
     let settings = Settings {
         endpoint: config.clickhouse.url.clone(),
         username: config.clickhouse.user.clone(),
@@ -78,9 +86,19 @@ fn writers(config: &Config) -> Result<(TypedWriter, ClickHouseDeadLetters), Star
     // Both trust STRUCT_CLICKHOUSE_CA_FILE's certificate authorities as well as the public ones.
     let roots = config.clickhouse.authorities.certificates();
     let typed = TypedWriter {
-        clickhouse: ClickHouse::new(settings.clone())
-            .and_then(|clickhouse| clickhouse.trusting(roots))
-            .map_err(|error| failed("ClickHouse client", error))?,
+        clickhouse: if bounded {
+            ClickHouse::new(settings.clone())
+        } else {
+            ClickHouse::with_bounds(
+                settings.clone(),
+                config.clickhouse.inserts_in_flight,
+                config.clickhouse.insert_bytes_in_flight,
+            )
+            .map(|clickhouse| clickhouse.combining(Combine::OPEN_SOURCE))
+        }
+        .and_then(|clickhouse| clickhouse.trusting(roots))
+        .map(|clickhouse| clickhouse.flushing(config.clickhouse.flush))
+        .map_err(|error| failed("ClickHouse client", error))?,
         catalogs: CatalogCache::default(),
     };
     let dead_letters = ClickHouseDeadLetters::new(settings)
@@ -96,7 +114,7 @@ impl Consumer {
         config: &Config,
         lookup: L,
     ) -> Result<Consumer, StartError> {
-        let (typed, dead_letters) = writers(config)?;
+        let (typed, dead_letters) = writers(config, false)?;
         let collector = CollectorSink::new(&config.collector_url)
             .map_err(|error| failed("collector client", error))?;
         let installation = Installation::new(lookup);
@@ -109,13 +127,14 @@ impl Consumer {
                     let stopped = async {
                         let _ = stopped.await;
                     };
-                    run::run(
+                    run::run_window(
                         &source,
                         &installation,
                         &collector,
                         &dead_letters,
                         &mut counts,
                         &typed,
+                        run::Window::UNBOUNDED,
                         stopped,
                     )
                     .await;
@@ -145,7 +164,7 @@ impl Consumer {
         config: &Config,
         lookup: L,
     ) -> Result<Consumer, StartError> {
-        let (typed, dead_letters) = writers(config)?;
+        let (typed, dead_letters) = writers(config, true)?;
         let source =
             KafkaSource::subscribe(kafka).map_err(|error| failed("Kafka consumer", error))?;
         tracing::info!(

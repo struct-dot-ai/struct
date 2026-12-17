@@ -12,6 +12,14 @@
 //! (`monitor-grouping:<schema>:<monitor>`, the evaluator's store's key on one installation's
 //! tables). It is tried once, never waited for: while a check holds it, the write answers busy
 //! and writes nothing, as the hosted API's writes do.
+//!
+//! A monitor's create or update made under an SLO's write lock on the same schema (an SLO keeping
+//! its burn alerts in step) takes those two locks on the SLO lock's connection instead, until its
+//! write commits or rolls back, so a change of an SLO needs one connection for every lock it holds
+//! and one for its writes ([`crate::slos`]). Its own transaction is begun first, then
+//! the locks are taken as they are here: the same keys, in the same order, waited for or tried.
+//! Such a write, and a delete made under the lock, commits only once the SLO's lock is confirmed
+//! after its statements, and fails otherwise, writing nothing.
 
 use std::collections::BTreeMap;
 
@@ -36,6 +44,7 @@ use struct_api::store::monitoring::{
 };
 use struct_api::store::StoreError;
 
+use crate::slos::{lent_to, MonitorWrite};
 use crate::Schema;
 
 /// How long a write waits for the notification groups' guard before it fails.
@@ -100,6 +109,41 @@ impl PgMonitorStore {
             .await
             .and_then(|row| row.try_get::<bool, _>(0))
             .map_err(failed)
+    }
+
+    /// A monitor write's transaction, its locks taken in it, or, under an SLO's write lock on this
+    /// schema, on that lock's connection until it commits or rolls back.
+    async fn begin_write(&self) -> Result<MonitorWrite, StoreError> {
+        Ok(MonitorWrite::new(
+            self.begin().await?,
+            lent_to(&self.schema),
+        ))
+    }
+
+    /// [`Self::hold_guard`] for `write`, where it takes its locks. On the SLO lock's connection,
+    /// the write's own statements still wait as long for their row locks as beside the guard.
+    async fn hold_guard_for(&self, write: &mut MonitorWrite) -> Result<(), StoreError> {
+        if !write.is_lent() {
+            return self.hold_guard(write).await;
+        }
+        q("SELECT set_config('lock_timeout', $1, true)")
+            .bind(GUARD_WAIT)
+            .execute(&mut ***write)
+            .await
+            .map_err(failed)?;
+        write.wait_lent(&self.guard_key(), GUARD_WAIT).await
+    }
+
+    /// [`Self::try_write_guard`] for `write`, where it takes its locks.
+    async fn try_write_guard_for(
+        &self,
+        write: &mut MonitorWrite,
+        monitor_id: &str,
+    ) -> Result<bool, StoreError> {
+        if !write.is_lent() {
+            return self.try_write_guard(write, monitor_id).await;
+        }
+        write.try_lent(&self.write_guard_key(monitor_id)).await
     }
 
     fn group_columns() -> &'static str {
@@ -1339,10 +1383,10 @@ impl MonitorStore for PgMonitorStore {
         monitor: MonitorRecord,
         groups: Option<GroupsCheck<'_>>,
     ) -> Result<MonitorCreated, StoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         let mut monitor = monitor;
         if let Some(check) = groups {
-            self.hold_guard(&mut tx).await?;
+            self.hold_guard_for(&mut tx).await?;
             let found = self
                 .live_groups_in(&mut tx, &monitor.notification_group_ids)
                 .await?;
@@ -1401,7 +1445,7 @@ impl MonitorStore for PgMonitorStore {
             .bind(&monitor.updated_by)
             .bind(monitor.created_at)
             .bind(monitor.updated_at)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await;
         match inserted {
             Ok(_) => {}
@@ -1411,7 +1455,7 @@ impl MonitorStore for PgMonitorStore {
             Err(error) => return Err(failed(error)),
         }
         let stored = self.live_monitor_in(&mut tx, &monitor.id, false).await?;
-        tx.commit().await.map_err(failed)?;
+        tx.commit().await?;
         Ok(MonitorCreated::Created(Box::new(stored.unwrap_or(monitor))))
     }
 
@@ -1420,11 +1464,11 @@ impl MonitorStore for PgMonitorStore {
         id: &str,
         change: MonitorChange<'_>,
     ) -> Result<MonitorChanged, StoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         if change.groups.is_some() {
-            self.hold_guard(&mut tx).await?;
+            self.hold_guard_for(&mut tx).await?;
         }
-        if !self.try_write_guard(&mut tx, id).await? {
+        if !self.try_write_guard_for(&mut tx, id).await? {
             tx.rollback().await.map_err(failed)?;
             return Ok(MonitorChanged::Busy);
         }
@@ -1491,7 +1535,7 @@ impl MonitorStore for PgMonitorStore {
             .bind(i32_of(changed.group_expiry_seconds))
             .bind(&changed.updated_by)
             .bind(change.now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await;
         match written {
             Ok(_) => {}
@@ -1506,14 +1550,14 @@ impl MonitorStore for PgMonitorStore {
         self.close_firings_in(&mut tx, id, &change.close, change.now)
             .await?;
         let stored = self.live_monitor_in(&mut tx, id, false).await?;
-        tx.commit().await.map_err(failed)?;
+        tx.commit().await?;
         Ok(stored.map_or(MonitorChanged::NotFound, |monitor| {
             MonitorChanged::Updated(Box::new(monitor))
         }))
     }
 
     async fn delete_monitor(&self, id: &str, now: DateTime<Utc>) -> Result<bool, StoreError> {
-        let mut tx = self.begin().await?;
+        let mut tx = self.begin_write().await?;
         if self.live_monitor_in(&mut tx, id, true).await?.is_none() {
             tx.rollback().await.map_err(failed)?;
             return Ok(false);
@@ -1534,16 +1578,16 @@ impl MonitorStore for PgMonitorStore {
         let deleted = q(&sql)
             .bind(id)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(failed)?;
-        tx.commit().await.map_err(failed)?;
+        tx.commit().await?;
         Ok(deleted.rows_affected() == 1)
     }
 
     async fn write_guard_busy(&self, monitor_id: &str) -> Result<bool, StoreError> {
-        let mut tx = self.begin().await?;
-        let taken = self.try_write_guard(&mut tx, monitor_id).await?;
+        let mut tx = self.begin_write().await?;
+        let taken = self.try_write_guard_for(&mut tx, monitor_id).await?;
         // Let it go at once: the write takes it again for itself.
         tx.rollback().await.map_err(failed)?;
         Ok(!taken)

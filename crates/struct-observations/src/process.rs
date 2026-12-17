@@ -240,11 +240,29 @@ pub struct Processed<'b> {
     /// The header's refusal counts and ages as an `ExportMetricsServiceRequest` for
     /// `otlp-metrics-proto`, when it carries any.
     pub metrics: Option<Vec<u8>>,
+    pub(crate) deferred_metrics: bool,
     pub letters: Vec<Letter>,
     pub refused: Vec<Refusal>,
 }
 
 impl<'b> Processed<'b> {
+    fn plan_header(&mut self, header: &Header<'_>, defer: bool) {
+        if defer {
+            self.deferred_metrics = header.liveness.tick_age_ns.is_some()
+                || header.liveness.swap_age_ns.is_some()
+                || header.refusal_reasons().next().is_some()
+                || header.refusal_counters().next().is_some();
+        } else {
+            self.metrics = header_metrics(header, self.origin.arrival_time_unix_ms);
+        }
+    }
+
+    /// Serialize only after the collector has room for another request.
+    pub(crate) fn build_header_metrics(&self) -> Option<Vec<u8>> {
+        let header = read_header(self.bytes).ok()?;
+        header_metrics(&header, self.origin.arrival_time_unix_ms)
+    }
+
     fn new(bytes: &'b [u8], origin: Origin) -> Self {
         Self {
             bytes,
@@ -260,6 +278,7 @@ impl<'b> Processed<'b> {
             spans: Vec::new(),
             span_plan: None,
             metrics: None,
+            deferred_metrics: false,
             letters: Vec::new(),
             refused: Vec::new(),
         }
@@ -345,6 +364,70 @@ impl<'b> Processed<'b> {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Identity of the entire event plan, independent of where its inserts are cut.
+    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>) {
+        let context = self.context.as_ref().expect("event plan has a context");
+        let plan = self.event_plan.as_ref().expect("event plan");
+        (context.seed, plan.positions(&self.typed_inputs()))
+    }
+
+    /// Number of positions in this insert's part of the full plan signature.
+    pub(crate) fn event_insert_rows(&self, index: usize) -> usize {
+        self.event_plan
+            .as_ref()
+            .map_or(0, |plan| plan.insert_inputs(index).count())
+    }
+
+    /// The batch's seed and its accepted events' rows, without the `RowBinaryWithNamesAndTypes`
+    /// header, for the combined writer: only when they are one insert, within the insert cap.
+    /// `None` when the batch has no typed events or its events are more than one insert, which
+    /// keep their own inserts.
+    pub fn event_rows(&self) -> Option<crate::combine::Rows> {
+        let context = self.context.as_ref()?;
+        let plan = self.event_plan.as_ref()?;
+        if plan.insert_count() != 1 {
+            return None;
+        }
+        let header = typed::names_and_types(
+            &[],
+            &typed::columns(context.prefix.columns, &typed::EVENT_COLUMNS),
+        );
+        let inputs = self.typed_inputs();
+        let positions = plan.positions(&inputs);
+        let mut rows = typed::write_events(context, &inputs, plan, 0);
+        debug_assert!(rows.starts_with(&header));
+        rows.drain(..header.len());
+        Some(crate::combine::Rows {
+            seed: context.seed,
+            count: positions.len(),
+            positions,
+            days: plan.event_days(&inputs, 0),
+            header,
+            rows,
+            held: None,
+        })
+    }
+
+    /// A one-insert batch's events insert without the rows at positions ClickHouse already
+    /// stores; `None` when none is missing.
+    pub fn missing_event_rows(&self, stored: &std::collections::HashSet<u16>) -> Option<Vec<u8>> {
+        self.missing_event_insert(0, stored)
+    }
+
+    /// Keep the original insert boundaries even when some rows are already stored.
+    pub(crate) fn missing_event_insert(
+        &self,
+        index: usize,
+        stored: &std::collections::HashSet<u16>,
+    ) -> Option<Vec<u8>> {
+        let (context, plan) = (self.context.as_ref()?, self.event_plan.as_ref()?);
+        let (body, rows) =
+            typed::write_events_except(context, &self.typed_inputs(), plan, index, |position| {
+                stored.contains(&position)
+            });
+        (rows > 0).then_some(body)
     }
 
     /// How many `observation_spans` inserts the accepted spans make.
@@ -562,18 +645,29 @@ pub fn process<'b>(
     definitions: &HashMap<[u8; 32], Arc<Definition>>,
     max_request_bytes: usize,
 ) -> Processed<'b> {
+    process_for_delivery(bytes, origin, prefix, definitions, max_request_bytes, false)
+}
+
+pub(crate) fn process_for_delivery<'b>(
+    bytes: &'b [u8],
+    origin: Origin,
+    prefix: Prefix,
+    definitions: &HashMap<[u8; 32], Arc<Definition>>,
+    max_request_bytes: usize,
+    defer_metrics: bool,
+) -> Processed<'b> {
     let mut processed = Processed::new(bytes, origin);
     let batch = match parse(bytes) {
         Ok(batch) => batch,
         Err(_) => {
             if let Ok(header) = read_header(bytes) {
-                processed.metrics = header_metrics(&header, origin.arrival_time_unix_ms);
+                processed.plan_header(&header, defer_metrics);
             }
             processed.park(reason::UNREADABLE_BATCH);
             return processed;
         }
     };
-    processed.metrics = header_metrics(&batch.header, origin.arrival_time_unix_ms);
+    processed.plan_header(&batch.header, defer_metrics);
 
     for frame in &batch.records {
         match check(&batch, frame.kind, frame.body, frame.position, definitions) {

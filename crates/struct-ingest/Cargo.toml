@@ -28,6 +28,7 @@ prost = "0.14"
 # Observation batches: compact ones are rebuilt into OTLP logs, native ones checked by their frames.
 # Outside this directory until the existing crates move in.
 struct-observation-codec = { path = "../struct-observation-codec" }
+zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"] }
 
 [features]
 # A benchmark build: capacity limits read from INGEST_BENCH_* parameters, and stage timings and

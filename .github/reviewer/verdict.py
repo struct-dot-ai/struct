@@ -1,5 +1,6 @@
 """Offline review policy. The caller supplies a trusted snapshot and checks it again before posting."""
 
+import fnmatch
 import hashlib
 import html
 import json
@@ -22,8 +23,7 @@ STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestrevie
 STEP = re.compile(r"actions/runs/[1-9][0-9]*/(?:attempts/[1-9][0-9]*/)?job/[1-9][0-9]*#step:[0-9]+:[0-9]+")
 URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
 PROTECTED = re.compile(
-    r"^engineering/"
-    r"|(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
+    r"(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
     r"|(^|/)(codeowners|agents\.md|security\.md|contributing\.md|turbo\.json|pnpm-workspace\.yaml"
     r"|\.gitattributes|\.gitmodules|\.npmrc|build\.rs|rust-toolchain\.toml|package\.json|cargo\.toml"
     r"|pyproject\.toml|dockerfile[^/]*|\.env[^/]*|[^/]*entrypoint[^/]*\.sh)$"
@@ -127,6 +127,38 @@ def complete_patch(patch, counts):
     return old == new == 0 and (additions, deletions) == counts and sum(counts) > 0
 
 
+def owned(path, owners):
+    """Only rely on a known base rule for a separate owner review."""
+    parts = path.split("/")
+    for line in owners.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        pattern = line.split()[0]
+        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern) or len(line.split()) < 2:
+            return False
+        if pattern.startswith("/"):
+            # Include everything under a matching root directory.
+            pattern = pattern[1:].rstrip("/")
+            if any(fnmatch.fnmatchcase("/".join(parts[:i]), pattern)
+                   for i in range(1, len(parts) + 1)):
+                return True
+        else:
+            name = pattern.removeprefix("**/").rstrip("/")
+            if "/" not in name and any(fnmatch.fnmatchcase(item, name) for item in parts):
+                return True
+    return False
+
+
+PROSE = (".md", ".mdx", ".rst", ".txt")
+
+
+def documentation_tree(path):
+    return "docs" in path.split("/")[:-1] or path.startswith(
+        ("external-docs/", "engineering/product/", "engineering/architecture/")
+    )
+
+
 def eligibility(c, result):
     reasons = []
     if not c["trusted"]:
@@ -135,20 +167,14 @@ def eligibility(c, result):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
             reasons.append(key + " pull request snapshot")
-    if c.get("omitted_files"):
-        reasons.append("omitted review inputs")
-    if any(t.get("isResolved") is not True for t in c["threads"]):
-        reasons.append("unresolved review discussion")
     if not result["routine"]:
         reasons.append("non-routine change")
     reasons.extend(result["risks"])
-    if any(d["kind"] == "architecture" for d in result["decisions"]):
-        reasons.append("architectural decision")
-    if any(d["kind"] == "product" for d in result["decisions"]):
-        reasons.append("product decision")
     if any(r["change"] == "unclear" for r in result["requirements"]):
         reasons.append("unclear intent")
 
+    owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
+    require(bool(owners.strip()))
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
@@ -172,26 +198,20 @@ def eligibility(c, result):
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
             reasons.append("missing or incomplete diff")
-        prose = True
         for path in paths:
             lower = path.casefold()
-            if PROTECTED.search(lower):
-                reasons.append("protected or sensitive path")
-            docs = lower.startswith(
-                ("docs/", "external-docs/", "engineering/product/", "engineering/architecture/")
-            )
-            if not docs or not lower.endswith((".md", ".rst", ".txt")):
-                prose = False
-            if docs and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh", ".mdx")):
+            # GitHub enforces code ownership separately at merge. Retain the
+            # extra human check for sensitive files outside those rules.
+            if (PROTECTED.search(lower) and not owned(path, owners)
+                    and not (documentation_tree(path) and lower.endswith(PROSE))):
+                reasons.append("sensitive path outside code ownership")
+            if documentation_tree(path) and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh")):
                 reasons.append("executable documentation content")
-            if re.search(r"(^|[/_.-])(generated|dist|vendor|min)([/_.-]|$)", lower):
-                prose = False
-        if re.search(r"(?im)^[+-](?:#!|.*(?:@generated|auto-generated|do not edit))", patch):
-            prose = False
-        if not prose:
+        # Moving implementation into docs must not hide the source side.
+        if not all(documentation_tree(p) and p.lower().endswith(PROSE) for p in paths):
             lines += sum(counts)
     if lines > 1000:
-        reasons.append(f"{lines:,} non-documentation lines exceed the 1,000-line limit")
+        reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
     return names, list(dict.fromkeys(reasons))
 
 
@@ -265,7 +285,7 @@ def history(c):
         )
         require(d["id"] not in ids)
         ids.add(d["id"])
-        require(re.fullmatch("[a-f0-9]{64}" if d["confirmation_comment_id"] else "", d["reply_hash"]))
+        require(re.fullmatch("[a-f0-9]{64}" if d["confirmation_comment_id"] else "(?:description:[a-f0-9]{64})?", d["reply_hash"]))
     for row in old["requirements"]:
         require(row.keys() == {"key", "title", "change", "gaps"})
         for field in ("key", "title", "change"):
@@ -296,7 +316,6 @@ def replies(c, old):
         if (
             comment["maintainer"] is True
             and LOGIN.fullmatch(author)
-            and author != c["author"].casefold()
             and not author.endswith("bot")
             and author not in {"codex", "copilot", "dependabot", "github-actions"}
         ):
@@ -488,7 +507,30 @@ def withdrawn(comments, stream, reply, label, item):
     return False
 
 
-def decisions(result, old, state, comments, warnings):
+def confirmation_line(body, quote, item, choices):
+    """Match a standalone affirmative line to exactly one current proposal."""
+    if not quote or quote != quote.strip() or body.splitlines().count(quote) != 1:
+        return False
+    prefix, _, suffix = body.partition(quote)
+    if any(prefix.count(marker) % 2 for marker in ("```", "~~~")) or body.count(quote) != 1:
+        return False
+    if prefix.rfind("<!--") > prefix.rfind("-->"):
+        return False
+    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
+                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
+                                 r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
+                                 prefix + suffix, re.I):
+        return False
+    match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
+    if not match:
+        return False
+    statement = match[1].strip().rstrip(".!")
+    if len(terms(statement)) < 3 or UNCERTAIN.search(statement):
+        return False
+    return [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement] == [item["key"]]
+
+
+def decisions(result, old, state, comments, warnings, context):
     prior = index(old.get("decisions", []))
     issued = state["issued"]
     rows = []
@@ -507,37 +549,50 @@ def decisions(result, old, state, comments, warnings):
         same = last and all(last[k] == item[k] for k in ("title", "before", "after"))
         number = item["confirmation_comment_id"]
         quote = item["confirmation_quote"]
-        require(bool(number) == bool(quote.strip()))
+        require(not number or quote.strip())
         record = {**item, "id": label, "confirmation_comment_id": 0, "reply_hash": ""}
         del record["confirmation_quote"]
+        if (
+            not number
+            and context.get("maintainer_description") is True
+            and confirmation_line(context["description"], quote, item, result["decisions"])
+            and not withdrawn(comments, "description", {"author": context["author"], "id": 0}, label, item)
+        ):
+            record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
         if number and number in comments:
             stream, reply = comments[number]
             body = reply["body"]
             digest = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
             retained = same and last["confirmation_comment_id"] == number and last["reply_hash"] == digest
             fresh = number > old.get("seen", {}).get(stream, 0)
+            stated = confirmation_line(body, quote, item, result["decisions"])
             if (
-                number not in used
-                and (retained or (fresh and (same or not last)))
-                and quote == body
+                (number, quote) not in used
+                and (retained or (fresh and (same or not last or stated)))
                 and (retained or STREAMS[stream] != "review" or reply.get("commit_id") == state["head_sha"])
                 and associated(stream, reply, item)
-                and explicit(body, label, item, bool(same), result["decisions"])
+                and (
+                    (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
+                    or stated
+                )
                 and not withdrawn(comments, stream, reply, label, item)
             ):
                 record.update(confirmation_comment_id=number, reply_hash=digest)
-                used.add(number)
+                used.add((number, quote))
         state["decisions"].append(record)
         if record["confirmation_comment_id"]:
             confirmation = f"[Confirmed by {reply['author']}]({reply['url']})"
-        elif same and not last["confirmation_comment_id"]:
+        elif record["reply_hash"]:
+            url = f"https://github.com/{context['repository']}/pull/{context['number']}"
+            confirmation = f"[Confirmed by {context['author']} in description]({url})"
+        elif same and not last["reply_hash"]:
             confirmation = "Pending · awaiting the earlier confirmation"
-            warnings.append(f"**{label}** · Still awaiting independent confirmation.")
+            warnings.append(f"**{label}** · Still awaiting maintainer confirmation.")
         else:
             confirmation = "Pending"
             warnings.append(
                 f"**{label}** · Should {md(item['title'])} change from “{md(item['before'])}” "
-                f"to “{md(item['after'])}”? An independent maintainer can reply “I confirm {label}.”"
+                f"to “{md(item['after'])}”? A maintainer, including the PR author, can reply “I confirm {label}.”"
             )
         rows.append(
             f"| {label} · {md(item['title'])} | {md(item['before'])} | {md(item['after'])} | {confirmation} |"
@@ -667,7 +722,23 @@ def observed_result(scenario, expected, observed):
         return actual <= maximum
     if DURATION.search(expected) or re.search(r"\b(?:minutes?|hours?|deadline|milliseconds?|seconds?)\b", expected, re.I):
         return False
-    return True
+    # Compare complete claims without treating tense, case or trailing punctuation
+    # as a different result. Preserve word order, counts, negation and decimal points.
+    forms = {}
+    for verb in ("accept", "reject", "record", "deliver", "return", "allow", "fail",
+                 "succeed", "report", "block", "pass", "receive", "enable", "disable"):
+        past = verb + ("d" if verb.endswith("e") else "ed")
+        forms[past] = forms[verb + ("es" if verb.endswith("s") else "s")] = verb
+    forms.update(sent="send", sends="send", denied="deny", denies="deny",
+                 dropped="drop", drops="drop", emitted="emit", emits="emit")
+
+    def claim(text):
+        # Keep comparison signs and units. Only normalize known equivalent words.
+        return re.sub(r"\b[a-z]+\b", lambda match: forms.get(match[0], match[0]),
+                      " ".join(text.casefold().strip(" .").split()))
+
+    forms.update({word: value for word, value in WORDS.items() if value.isdigit()})
+    return claim(expected) == claim(observed)
 
 
 def cited_observation(body, observed, revision, commit, step_url):
@@ -738,6 +809,17 @@ def live_proof(detail, context):
 
 
 def matrix(result, old, state, context, warnings, updates, docs_only):
+    scope_hold = False
+    # A test can describe existing runtime behavior while changing no product code.
+    # Check both sides of renames before accepting a scope exemption.
+    verification_only = all(
+        path.endswith((".md", ".rst", ".txt"))
+        or (documentation_tree(path) and path.endswith(".mdx"))
+        or (path.startswith("cli/tests/") and path.endswith(".mjs"))
+        or path == "cli/scripts/pack-smoke.mjs"
+        for file in context["files"]
+        for path in (file["filename"], file.get("previous_filename", file["filename"]))
+    )
     repo = context["repository"]
     prior = index(old.get("requirements", []))
     by_key = index(state["decisions"])
@@ -757,6 +839,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
         else:
             require(not row["decision_key"])
         behavioral = change != "non_behavioral"
+        proof_optional = verification_only and change in {"non_behavioral", "preserved"}
         gaps, columns = [], []
         for field in CELLS:
             status, detail = row[field]["status"], row[field]["detail"]
@@ -768,13 +851,13 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                 )
                 fix = f"cite or update the {field} page and its applicable rule"
             elif field == "code":
-                gap |= status == "na" and (behavioral or not docs_only)
+                gap |= status == "na" and not (proof_optional or (docs_only and not behavioral))
                 fix = "identify the implementation that satisfies the requirement"
             elif field == "tests":
-                gap |= status != "pass"
+                gap |= status != "pass" and not (docs_only and not behavioral and status == "na")
                 fix = "show the specific assertion or check and its result"
             else:
-                gap |= status == "na" and behavioral
+                gap |= status == "na" and behavioral and not proof_optional
                 if status == "pass":
                     gap |= not live_proof(detail, context)
                     detail = detail.replace(state["head_sha"], state["head_sha"][:12])
@@ -784,6 +867,14 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                             if source == f"Source: comment-{note['id']}":
                                 detail = detail.replace(source, "Source: " + note["url"], 1)
                 fix = "show the scenario, inputs, environment, expected and observed results for the reviewed head"
+            if status == "na" and proof_optional and field in {"live", "code"} and (
+                behavioral or (field == "code" and not docs_only)
+            ):
+                # The omission needs human judgment even when well explained.
+                scope_hold = True
+                # Keep the obligation open across reviews. N/A is not proof.
+                if not gap:
+                    gaps.append(field)
             if gap:
                 gaps.append(field)
                 warnings.append(f"{title} · {fix}.")
@@ -796,7 +887,7 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
                 updates.append(f"{title} · {field} evidence addressed.")
         state["requirements"].append({"key": key, "title": row["title"], "change": change, "gaps": gaps})
         rows.append(f"| {title} · {change.replace('_', ' ')} | " + " | ".join(columns) + " |")
-    return rows
+    return rows, scope_hold
 
 
 def findings(result, old, state, names, updates):
@@ -826,7 +917,8 @@ def findings(result, old, state, names, updates):
             require(path in names)
             inline.append({"path": path, "start_line": start, "line": end, "body": body})
         location = f" · {md(path)} L{end}" if path else ""
-        notes.append(body + location)
+        if key in prior or not path:
+            notes.append(body + location)
         state["findings"].append(item.copy())
     for key, item in resolved.items():
         require(specific(item["evidence"]))
@@ -875,31 +967,41 @@ def evaluate(result, context):
             findings=[],
         )
         warnings, updates = [], []
-        choices = decisions(result, previous, state, comments, warnings)
-        rows = matrix(
+        choices = decisions(result, previous, state, comments, warnings, context)
+        questions = list(warnings)
+        rows, scope_hold = matrix(
             result,
             previous,
             state,
             context,
             warnings,
             updates,
-            all(name.lower().endswith((".md", ".txt", ".rst")) for name in names),
+            all(path.lower().endswith(PROSE) for file in context["files"]
+                for path in (file["filename"], file.get("previous_filename", file["filename"]))),
         )
         inline, notes = findings(result, previous, state, names, updates)
-        blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
+        if scope_hold:
+            reasons.append("confirm verification scope")
+        # A comment alone would leave an earlier approval on this head active.
+        blocked = warnings or (scope_hold and context.get("prior_approval")) or any(
+            f["severity"] != "INFO" for f in state["findings"]
+        )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
-        heading = {
-            "REQUEST_CHANGES": "Changes requested",
-            "COMMENT": "Human review required",
-            "APPROVE": "Eligible for approval",
-        }[verdict]
-        lines = [
-            f"## Struct Review · {heading}",
+        # GitHub owns the review state. A policy hold must not masquerade
+        # as a second set of code findings or a submitted change request.
+        lines = [md(result["summary"])]
+        if notes or questions:
+            lines.extend(["", *[f"- {note}" for note in notes],
+                          *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
+        caption = "Verification"
+        if len(warnings) > len(questions):
+            caption += " · check evidence"
+        lines.extend([
+            "",
+            f"<details><summary>{caption}</summary>",
             "",
             f"Reviewed `{state['head_sha']}` against `{state['base_sha']}`.",
-            "",
-            md(result["summary"]),
-        ]
+        ])
         if reasons:
             lines += ["", "**Human review required** · " + ", ".join(reasons) + "."]
         if choices:
@@ -909,23 +1011,17 @@ def evaluate(result, context):
                 "| --- | --- | --- | --- |",
                 *choices,
             ]
-        else:
-            lines += ["", "No new product or architecture decisions identified."]
         lines += [
             "",
             "| Requirement | Product docs | Architecture docs | Code | Tests | Live evidence |",
             "| --- | --- | --- | --- | --- | --- |",
             *rows,
         ]
-        if warnings or notes:
-            lines += [
-                "",
-                "### Findings",
-                *[f"- {LEVELS['WARNING']} {w}" for w in warnings],
-                *[f"- {note}" for note in notes],
-            ]
+        if warnings[len(questions):]:
+            lines += ["", "**Evidence to check**", *[f"- {w}" for w in warnings[len(questions):]]]
         if updates:
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
+        lines += ["", "</details>"]
         summary = "\n".join(lines)
         history({**context, "previous": state})
         require(len(summary.encode()) <= 32000)

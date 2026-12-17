@@ -452,3 +452,32 @@ A delete is not refused this way.
 Anomaly monitors (`"detect": {"kind": "anomaly", ...}`) fire once the evaluator has learned their
 bands from a day of history or more; until then they show `"anomalyBandState": "learning"`. See
 [What this release does not do](limits.md#anomaly-monitors).
+
+## SLOs
+
+An SLO (service level objective) is a target share of good requests to one service over a rolling
+window of 7, 30 or 90 days. Struct counts the service's server spans: with the `availability`
+indicator a request is good when it did not fail, and with `latency` when it took at most
+`latencyThresholdMs`. Each SLO makes two burn alerts, ordinary monitors that fire when the error
+budget is spent too fast: a fast one (`critical` unless you choose) and a slow one (`warning`).
+
+```bash
+SLO_ID=$(curl -s -X POST $STRUCT_URL/api/slos \
+  -H "Authorization: Bearer $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\": \"Checkout availability\", \"service\": \"checkout\", \"targetPercent\": 99.9,
+       \"notificationGroupIds\": [\"$GROUP_ID\"]}" | jq -r '.id')
+
+# The SLO with its two burn alerts
+curl -s $STRUCT_URL/api/slos/$SLO_ID -H "Authorization: Bearer $ADMIN_KEY" | jq '.alerts'
+
+# Its error budget over time, as a dashboard panel reads it
+curl -s "$STRUCT_URL/api/slos/panel?sloId=$SLO_ID" -H "Authorization: Bearer $ADMIN_KEY" | jq
+```
+
+`POST /api/slos/preview` shows what an SLO would count before you save it. Change one with
+`PATCH /api/slos/<id>`, sending only the fields to change, and delete it, with its burn alerts, with
+`DELETE /api/slos/<id>`. The burn alerts are changed only through their SLO: the monitor routes
+refuse (`409`) to change or delete them, or to make a monitor with the `struct_slo_id` label they
+carry. You can still change which notification groups a burn alert sends to, silence it, and
+resolve or re-send its firings as for any monitor. See [Alerts](limits.md#alerts) for the limits.

@@ -4,12 +4,14 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::auth::signing::{SigningSecret, Verifier};
+use crate::dashboards::Dashboards;
 use crate::group_tests::GroupTests;
 use crate::monitor_catalog::MonitorCatalog;
 use crate::observations::{MemoryObservations, Observations, ObservationsConfig};
 use crate::receivers::{Receivers, ServerReceivers};
 use crate::routes::monitor_evaluations::Evaluations;
 use crate::store::monitoring::{Monitoring, Network};
+use crate::store::slos::Slos;
 use crate::store::telemetry::Telemetry;
 use crate::store::KeyStore;
 use crate::time::Clock;
@@ -86,6 +88,8 @@ struct Inner {
     /// The monitor templates and presets offered, given with [`App::with_monitor_catalog`];
     /// Struct's own until then.
     monitor_catalog: OnceLock<MonitorCatalog>,
+    slos: OnceLock<Slos>,
+    dashboards: OnceLock<Dashboards>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -113,6 +117,8 @@ impl App {
             group_tests: OnceLock::new(),
             receivers: OnceLock::new(),
             monitor_catalog: OnceLock::new(),
+            slos: OnceLock::new(),
+            dashboards: OnceLock::new(),
         }))
     }
 
@@ -176,6 +182,12 @@ impl App {
         if self.group_tests().is_none() {
             missing.push("the notification group test's senders");
         }
+        if self.slos().is_none() {
+            missing.push("the SLOs");
+        }
+        if self.dashboards().is_none() {
+            missing.push("the saved dashboards");
+        }
         missing
     }
 
@@ -193,6 +205,16 @@ impl App {
 
     /// Send notification group tests with these. Given once, when the server is put together; a
     /// second call changes nothing.
+    /// The saved dashboards: their store and the reader each save's panels run with.
+    pub fn with_dashboards(self, dashboards: Dashboards) -> Self {
+        let _ = self.0.dashboards.set(dashboards);
+        self
+    }
+
+    pub fn dashboards(&self) -> Option<&Dashboards> {
+        self.0.dashboards.get()
+    }
+
     pub fn with_group_tests(self, group_tests: GroupTests) -> Self {
         let _ = self.0.group_tests.set(group_tests);
         self
@@ -272,5 +294,18 @@ impl App {
     /// Where alerts may go: the receivers given, or [`ServerReceivers`].
     pub fn receivers(&self) -> &Arc<dyn Receivers> {
         self.0.receivers.get_or_init(|| Arc::new(ServerReceivers))
+    }
+
+    /// Serve the SLO routes from this store. Given once, when the server is put together; a second
+    /// call changes nothing. Only the owning SLO can then create, change or delete a burn alert,
+    /// except for changes to its notification groups.
+    pub fn with_slos(self, slos: Slos) -> Self {
+        let _ = self.0.slos.set(slos);
+        self
+    }
+
+    /// The SLOs, if the server was given them.
+    pub fn slos(&self) -> Option<&Slos> {
+        self.0.slos.get()
     }
 }

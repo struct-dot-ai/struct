@@ -3,10 +3,12 @@
 //! catalog rows already written.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+
+use crate::combine::{Combine, Combiner};
 
 /// Inserts one process holds in flight, whatever it reads; a login's concurrency caps derive from
 /// it. Each insert waits for its flush, up to [`FLUSH_WINDOW_MS`], holding its permit and its
@@ -40,6 +42,53 @@ pub const INSERT_SETTINGS: [(&str, &str); 6] = [
     ("async_insert_deduplicate", "1"),
     ("throw_on_max_partitions_per_insert_block", "0"),
 ];
+/// When ClickHouse writes a table's buffered inserts as a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flush {
+    /// A fixed [`FLUSH_WINDOW_MS`] after the buffer's first insert ([`INSERT_SETTINGS`]): the
+    /// cloud's consumer.
+    FixedWindow,
+    /// ClickHouse's adaptive timer, which flushes sooner when inserts are sparse, waiting at most
+    /// `max_ms` (`async_insert_busy_timeout_max_ms`), or as soon as the buffer holds `max_bytes`
+    /// (`async_insert_max_data_size`): one installation's server.
+    Adaptive { max_ms: u64, max_bytes: u64 },
+}
+
+impl Flush {
+    /// The open-source server's default: up to 1 s or 64 MiB. Fewer, larger parts than
+    /// ClickHouse's own 200 ms and 10 MiB, so less merge work per event at high rates.
+    pub const OPEN_SOURCE: Flush = Flush::Adaptive {
+        max_ms: OPEN_SOURCE_FLUSH_MAX_MS,
+        max_bytes: OPEN_SOURCE_FLUSH_MAX_BYTES,
+    };
+
+    /// This flush's settings, sent with every insert after [`INSERT_SETTINGS`]' others.
+    fn settings(self) -> Vec<(&'static str, String)> {
+        match self {
+            Flush::FixedWindow => INSERT_SETTINGS
+                .iter()
+                .filter(|(name, _)| FLUSH_SETTING_NAMES.contains(name))
+                .map(|(name, value)| (*name, (*value).to_string()))
+                .collect(),
+            Flush::Adaptive { max_ms, max_bytes } => vec![
+                ("async_insert_busy_timeout_max_ms", max_ms.to_string()),
+                ("async_insert_use_adaptive_busy_timeout", "1".to_string()),
+                ("async_insert_max_data_size", max_bytes.to_string()),
+            ],
+        }
+    }
+}
+
+/// [`Flush::OPEN_SOURCE`]'s longest wait, in milliseconds.
+pub const OPEN_SOURCE_FLUSH_MAX_MS: u64 = 1_000;
+/// [`Flush::OPEN_SOURCE`]'s buffer size that flushes at once: 64 MiB.
+pub const OPEN_SOURCE_FLUSH_MAX_BYTES: u64 = 64 << 20;
+/// The settings of [`INSERT_SETTINGS`] that a [`Flush`] chooses.
+const FLUSH_SETTING_NAMES: [&str; 2] = [
+    "async_insert_busy_timeout_max_ms",
+    "async_insert_use_adaptive_busy_timeout",
+];
+
 /// One insert attempt, flush wait included, before it is given up and retried.
 pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
@@ -102,9 +151,14 @@ pub struct ClickHouse {
     client: reqwest::Client,
     settings: Settings,
     permits: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    pub(crate) event_writes: Arc<tokio::sync::RwLock<()>>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
+    flush: Flush,
+    /// The combined event writer, started on first use: one installation's server without Kafka.
+    combine: Option<(Combine, Arc<OnceLock<Combiner>>)>,
 }
 
 impl ClickHouse {
@@ -118,6 +172,13 @@ impl ClickHouse {
         Self::with_bounds(settings, permits, INSERT_BYTES_IN_FLIGHT)
     }
 
+    /// A client holding at most `permits` inserts in flight, with no bound of its own on their
+    /// bodies' bytes: for a caller whose batches are already bounded by their bytes, as one
+    /// installation's in-process queue bounds them.
+    pub fn with_inserts(settings: Settings, permits: usize) -> Result<Self, String> {
+        Self::with_bounds(settings, permits, (u32::MAX as usize) * 1024)
+    }
+
     /// A client holding at most `permits` inserts and `bytes` of their bodies at once.
     pub fn with_bounds(settings: Settings, permits: usize, bytes: usize) -> Result<Self, String> {
         let kib_total = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
@@ -126,8 +187,12 @@ impl ClickHouse {
             client,
             settings,
             permits: Arc::new(Semaphore::new(permits)),
+            reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
+            event_writes: Arc::default(),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
+            flush: Flush::FixedWindow,
+            combine: None,
         })
     }
 
@@ -139,9 +204,69 @@ impl ClickHouse {
         Ok(self)
     }
 
-    /// One insert attempt into `table`, whose body is `bytes` long. It waits for one of the
-    /// process's [`INSERTS_IN_FLIGHT`] permits and for `bytes` of [`INSERT_BYTES_IN_FLIGHT`]
-    /// before calling `body`, and releases both before the caller's backoff. The live writer
+    /// This client, flushed by `flush` instead of the fixed window. Its bounds stay as they were,
+    /// shared with its clones.
+    pub fn flushing(mut self, flush: Flush) -> Self {
+        self.flush = flush;
+        self
+    }
+
+    /// This client, writing batches' event rows through one combined writer by `combine`
+    /// ([`crate::combine`]). Only for a process that sees every batch: one installation's server
+    /// without Kafka.
+    pub fn combining(mut self, combine: Combine) -> Self {
+        self.combine = Some((combine, Arc::new(OnceLock::new())));
+        self
+    }
+
+    /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.
+    pub fn combiner(&self) -> Option<&Combiner> {
+        let (combine, combiner) = self.combine.as_ref()?;
+        Some(combiner.get_or_init(|| {
+            let mut plain = self.clone();
+            plain.combine = None;
+            Combiner::start(plain, *combine)
+        }))
+    }
+
+    /// The database inserts go to.
+    pub fn database(&self) -> &str {
+        &self.settings.database
+    }
+
+    /// One read query's TSV answer, as the writer's login. ClickHouse holds the answer until the
+    /// query ends (`wait_end_of_query`), so a query that fails late answers with an error status
+    /// rather than rows followed by the exception.
+    pub async fn select(&self, sql: &str) -> Result<String, String> {
+        // Bound recovery reads independently of inserts, including after a restart.
+        let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
+        let response = self
+            .client
+            .post(format!("{}/", self.settings.endpoint))
+            .basic_auth(&self.settings.username, Some(&self.settings.password))
+            .query(&[("wait_end_of_query", "1")])
+            .body(sql.to_string())
+            .send()
+            .await
+            .map_err(|error| format!("select: {error}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| format!("select: {error}"))?;
+        if status.is_success() && !text.contains("DB::Exception") {
+            Ok(text)
+        } else {
+            Err(format!(
+                "select: ClickHouse answered {status}: {}",
+                text.chars().take(300).collect::<String>()
+            ))
+        }
+    }
+
+    /// One insert attempt into `table`, whose body is `bytes` long. It reserves the body's bytes
+    /// in [`INSERT_BYTES_IN_FLIGHT`] before calling `body`, then waits for an insert permit in
+    /// [`ClickHouse::insert_held`]. Both are released before the caller's backoff. The live writer
     /// builds every body, catalog, event and span, only inside `body`; the replay's catalog
     /// bodies are built beforehand and copied per attempt.
     pub async fn insert(
@@ -151,28 +276,59 @@ impl ClickHouse {
         bytes: usize,
         body: impl FnOnce() -> Vec<u8>,
     ) -> Result<(), String> {
+        let _bytes = self.reserve(bytes).await?;
+        self.insert_held(table, columns, body().into()).await
+    }
+
+    /// Room for `bytes` of insert bodies in [`INSERT_BYTES_IN_FLIGHT`], held until dropped: for
+    /// rows kept across attempts, which [`ClickHouse::insert_held`] then sends. Bytes are always
+    /// taken before an insert permit, so a holder of bytes waits only for inserts that hold theirs.
+    pub async fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, String> {
+        let kib = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .clamp(1, self.kib_total);
+        self.kib
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(|_| "insert permits closed".to_string())
+    }
+
+    /// Room for `bytes` in [`INSERT_BYTES_IN_FLIGHT`] if it is free now, without waiting: for
+    /// working memory a caller can do without.
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?.max(1);
+        self.kib.clone().try_acquire_many_owned(kib).ok()
+    }
+
+    /// One insert attempt of a body whose bytes the caller holds under [`ClickHouse::reserve`]:
+    /// it waits only for an insert permit.
+    pub async fn insert_held(
+        &self,
+        table: &str,
+        columns: &[(&str, &str)],
+        body: reqwest::Body,
+    ) -> Result<(), String> {
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
-        let kib = u32::try_from(bytes.div_ceil(1024))
-            .unwrap_or(u32::MAX)
-            .clamp(1, self.kib_total);
-        let _bytes = self
-            .kib
-            .acquire_many(kib)
-            .await
-            .map_err(|_| "insert permits closed".to_string())?;
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
+        let flush = self.flush.settings();
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
-        query.extend(INSERT_SETTINGS);
+        query.extend(
+            INSERT_SETTINGS
+                .iter()
+                .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
+        );
+        query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))
             .basic_auth(&self.settings.username, Some(&self.settings.password))
             .query(&query)
-            .body(body())
+            .body(body)
             .send()
             .await
             .map_err(|error| format!("insert into {table}: {error}"))?;

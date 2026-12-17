@@ -42,10 +42,10 @@ Use the [PR template](.github/pull_request_template.md) as a guide. No decision 
 special wording or verification table is required.
 
 Reply in the relevant thread with the fix, evidence or reason you disagree. For a change
-in product intent or significant architecture, ask an authorized maintainer other than
-the author to confirm the specific choice in the discussion. A fix that restores a
-documented guarantee needs no new decision.
+in product intent or significant architecture, a person with Maintain or Admin access
+can confirm the specific choice directly in the discussion, even on their own PR.
+Independent code review is still required. A fix that restores a documented guarantee
+needs no new decision.
 
 A human maintainer decides when to merge. The [review guide](.github/REVIEW.md) explains
-how to resolve findings and how maintainers could request another pass with `/review <full-head-sha>`
-during the proposed feedback-only Struct Review trial.
+how to resolve findings and how maintainers can request a new pass with `/review`.

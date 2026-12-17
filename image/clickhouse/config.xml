@@ -32,6 +32,12 @@
         </local_directory>
     </user_directories>
 
+    <!-- Queries at once, inserts included: 4000, not ClickHouse's 1000. Observation inserts
+         stay open through their flush and part write. One Struct process allows at most 64
+         inserts at once; copies of Struct and other clients sharing ClickHouse can together
+         pass the default 1000-query limit. -->
+    <max_concurrent_queries>4000</max_concurrent_queries>
+
     <timezone>UTC</timezone>
     <mlock_executable>false</mlock_executable>
     <send_crash_reports>

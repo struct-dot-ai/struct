@@ -74,6 +74,13 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `slack_channel_id_required`.
 - **Webhooks need HTTPS**, and reach only public addresses unless you allow a network with
   `STRUCT_WEBHOOK_ALLOWED_NETWORKS`.
+- **SLOs.** An installation can have 100 SLOs; the next is refused with `400` and `invalid_slo`.
+  One change of an SLO is saved at a time: another change of the same SLO meanwhile is refused
+  with `409` and `slo_busy`. Send it again.
+- **SLOs on a new installation.** An SLO's burn alerts read hours of spans, which only the hourly
+  span rollup holds. Until it has run once, at the first quarter past the hour after the telemetry
+  database is made (up to an hour later), making an SLO is refused with `400` and `invalid_condition` ("raw because no rollup holds
+  traces"). Try again after that.
 
 ## The MCP server
 
@@ -164,14 +171,12 @@ answers them with `501` and the code `not_built_yet`, after it has checked the k
 
 | Area | Routes |
 |---|---|
-| Dashboards | `/api/dashboards` and the routes under it, `/api/dashboard-folders` and `/api/dashboard-home` |
 | Synthetic monitors | `/api/synthetic-monitors` and the routes under it |
 | Metric scrape endpoints | `/api/metric-scrape-endpoints` and the routes under it |
 | Deployments | `GET` and `POST /api/deployments/` |
 | Archiving Observation scopes | `PUT /api/observations/scopes/{scope_id}/archive` |
 
-The scopes `dashboards:read` and `dashboards:write` belong to the dashboard routes, so they allow
-nothing yet. Until the scrape routes are built, a collector of your own can scrape Prometheus
+Until the scrape routes are built, a collector of your own can scrape Prometheus
 endpoints: see [Prometheus metrics](sending-data.md#prometheus-metrics).
 
 ## Unknown routes

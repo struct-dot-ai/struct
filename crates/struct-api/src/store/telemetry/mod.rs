@@ -41,6 +41,7 @@ pub use arrivals::{
 pub use clickhouse::ClickHouseTelemetry;
 pub use known::{ConditionCatalog, KnownFields, TelemetryCatalog};
 pub use memory::{AskedRead, MemoryTelemetry};
+pub(crate) use query::run_document;
 pub use query::{answer_document, bind_variables, QueryResponse};
 pub use rows::{typed_rows, OUTPUT_SETTINGS};
 

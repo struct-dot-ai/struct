@@ -799,12 +799,37 @@ impl InsertPlan {
             .filter(move |input| !self.refused(*input))
     }
 
+    /// Original batch positions in event row order, skipping both kinds of refusal.
+    pub fn positions(&self, inputs: &[LogInput<'_, '_>]) -> Vec<u16> {
+        (0..self.insert_count())
+            .flat_map(|index| self.insert_inputs(index))
+            .map(|i| u16::try_from(inputs[i].position).unwrap_or(u16::MAX))
+            .collect()
+    }
+
+    /// Distinct UTC partitions of the accepted events in one insert.
+    pub(crate) fn event_days(&self, inputs: &[LogInput<'_, '_>], index: usize) -> BTreeSet<u64> {
+        self.insert_inputs(index)
+            .map(|i| record_day(inputs[i].event.time_unix_nano))
+            .collect()
+    }
+
     /// Every input written, across every insert.
     pub fn written(&self) -> usize {
         (0..self.inserts.len())
             .map(|index| self.insert_inputs(index).count())
             .sum()
     }
+}
+
+/// Add a batch's partitions only if the whole batch fits in the current group.
+pub(crate) fn try_add_days(group: &mut BTreeSet<u64>, batch: &BTreeSet<u64>) -> bool {
+    let remaining = MAX_INSERT_DAYS.saturating_sub(group.len());
+    if batch.len() > remaining && batch.difference(group).count() > remaining {
+        return false;
+    }
+    group.extend(batch);
+    true
 }
 
 /// Cut the inputs into inserts, in order: a new insert starts at the first input that would take
@@ -875,6 +900,27 @@ fn plan_inserts(
     plan
 }
 
+/// Insert `index`'s body without the rows whose position `skip` names, and how many rows it holds.
+pub fn write_events_except(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+    skip: impl Fn(u16) -> bool,
+) -> (Vec<u8>, usize) {
+    let mut out = names_and_types(batch.prefix.columns, event_columns());
+    out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
+    let mut rows = 0;
+    let mut last_binding = None;
+    for input in plan.insert_inputs(index) {
+        let position = u16::try_from(inputs[input].position).unwrap_or(u16::MAX);
+        if !skip(position) && write_event_row(&mut out, batch, &inputs[input], &mut last_binding) {
+            rows += 1;
+        }
+    }
+    (out, rows)
+}
+
 /// Insert `index`'s body, built now: the same bytes for the same batch every time.
 pub fn write_events(
     batch: &BatchContext,
@@ -883,6 +929,7 @@ pub fn write_events(
     index: usize,
 ) -> Vec<u8> {
     let mut out = names_and_types(batch.prefix.columns, event_columns());
+    out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     let mut last_binding = None;
     for input in plan.insert_inputs(index) {
         write_event_row(&mut out, batch, &inputs[input], &mut last_binding);
@@ -1576,6 +1623,98 @@ mod cuts {
         // Bytes cut the same way: the third 10-byte record would pass 35 with the header.
         let plan = plan_inserts(10, [Some((10, 1, 1)); 3].into_iter(), 35, 100);
         assert_eq!(plan.insert_count(), 2);
+    }
+
+    #[test]
+    fn combined_batches_share_the_limit_on_distinct_days() {
+        use super::{try_add_days, BTreeSet, MAX_INSERT_DAYS};
+
+        let mut group: BTreeSet<u64> = (0..60).collect();
+        assert!(try_add_days(&mut group, &(40..100).collect()));
+        assert_eq!(group.len(), MAX_INSERT_DAYS);
+        assert!(try_add_days(&mut group, &BTreeSet::from([0, 59, 99])));
+
+        // Keep the next batch whole even when only its last day would cross the limit.
+        let next = BTreeSet::from([99, 100]);
+        assert!(!try_add_days(&mut group, &next));
+        assert_eq!(group, (0..100).collect::<BTreeSet<_>>());
+        let mut carried = next;
+        assert!(try_add_days(&mut carried, &(100..199).collect()));
+        assert_eq!(carried.len(), MAX_INSERT_DAYS);
+        assert!(!try_add_days(&mut carried, &BTreeSet::from([199])));
+    }
+
+    #[test]
+    fn only_written_events_contribute_positions_and_days() {
+        use struct_observation_codec::format2::{
+            decode_event, parse, BatchEncoder, BatchHeader, Event, LogInput, Scope, Trailer,
+        };
+        use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
+
+        let definition = EncodingDefinition::from_json(
+            br#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one",
+                "event_name":"observed","severity":"INFO",
+                "fields":[{"name":"status","type":"int"}],"static":[]}"#,
+        )
+        .unwrap();
+        let binding = Binding {
+            observation_id: "obs_one",
+            overlay_id: None,
+            publication_revision: 1,
+            code_function_name: None,
+            code_file_path: None,
+            code_line_number: None,
+        };
+        let day = super::SECONDS_PER_DAY * 1_000_000_000;
+        let mut encoder = BatchEncoder::new(&BatchHeader {
+            stream_id: [1; 16],
+            sequence: 1,
+            seed: [2; 16],
+            base_time_ns: day,
+            resource: &[],
+            resource_schema_url: "",
+            scope: Scope::default(),
+        })
+        .unwrap();
+        let slot = encoder.add_event_definition(&definition, &binding).unwrap();
+        for time_unix_nano in [day, 2 * day, 3 * day, 4 * day, 4 * day + 1] {
+            encoder
+                .add_event(&Event {
+                    slot,
+                    time_unix_nano,
+                    trace: None,
+                    enclosing_span_id: None,
+                    fields: &[FieldValue::Value(Value::Int(1))],
+                })
+                .unwrap();
+        }
+        let bytes = encoder.finish(&Trailer::default()).unwrap();
+        let batch = parse(&bytes).unwrap();
+        let events: Vec<_> = batch
+            .records
+            .iter()
+            .map(|record| decode_event(&batch, record.body).unwrap())
+            .collect();
+        let inputs: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(i, event)| LogInput {
+                position: 2 * i + 1,
+                event,
+                entry: &batch.entries[0],
+                definition: &definition,
+            })
+            .collect();
+        let measured = [
+            Some((10, 1, 1)),
+            None,
+            Some((101, 1, 3)),
+            Some((10, 1, 4)),
+            Some((10, 1, 4)),
+        ];
+        let plan = plan_inserts(0, measured.into_iter(), 100, 100);
+        assert_eq!(plan.positions(&inputs), [1, 7, 9]);
+        assert_eq!(plan.event_days(&inputs, 0), super::BTreeSet::from([1, 4]));
     }
 }
 

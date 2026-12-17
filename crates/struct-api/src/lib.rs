@@ -34,6 +34,7 @@ pub mod auth;
 pub mod casefold;
 pub mod conformance;
 pub mod contract;
+pub mod dashboards;
 pub mod error;
 pub mod group_tests;
 pub mod logging;

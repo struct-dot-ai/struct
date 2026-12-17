@@ -84,7 +84,8 @@ Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolat
 If another asyncio task closes a scope, skip the detach that would reset a token in the wrong
 context. Close the span without reporting a detach error.
 
-See the test `test_agent_teardown_on_foreign_task_does_not_log_detach_error`.
+See `test_agent_teardown_on_foreign_task_does_not_log_detach_error` and
+`test_agent_stream_disconnect_during_pending_read` for a disconnect while waiting for another chunk.
 
 Verified by: [test_context_lifecycle.py](../../sdks/python/tests/test_context_lifecycle.py)
 

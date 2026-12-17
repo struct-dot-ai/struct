@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Optional, Union
 
@@ -54,13 +55,19 @@ CHUNK = 64 * 1024
 Outcome = Union[tuple[str, str], tuple[Any, ...]]
 
 
+@cache
+def _fixture_bytes(name: str, filename: str) -> bytes:
+    # Reuse only the immutable inputs. Each mutation gets fresh objects and a fresh parse.
+    return (CONFIG / name / filename).read_bytes()
+
+
 def fields(name: str) -> dict[str, Any]:
-    result: dict[str, Any] = json.loads((CONFIG / name / "descriptor.json").read_bytes())
+    result: dict[str, Any] = json.loads(_fixture_bytes(name, "descriptor.json"))
     return result
 
 
 def lines_of(name: str) -> list[bytes]:
-    return (CONFIG / name / "payload.jsonl").read_bytes().splitlines()
+    return _fixture_bytes(name, "payload.jsonl").splitlines()
 
 
 def package(template: str, body: bytes, compressed: Optional[bytes] = None, **changes: Any) -> tuple[Descriptor, bytes]:
