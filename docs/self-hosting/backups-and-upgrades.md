@@ -145,6 +145,18 @@ Things to know:
   [Clear a migration lock left behind](#clear-a-migration-lock-left-behind) says when that is safe,
   and how to clear the lock in the image. The [server's README](https://github.com/struct-dot-ai/struct/blob/main/crates/struct-server/README.md)
   explains the lock.
+- **Observation records of 9 to 121 fields, when you upgrade to the version that stores them.**
+  Older versions refuse such a record as `signature_mismatch`, keep it as a dead letter and store
+  the batch's other records. The new version stores it, so it writes a batch that holds one in
+  different bytes, and ClickHouse cannot recognize those bytes as a repeat. This matters only for
+  a batch that the old version was writing when it stopped and that the new version then writes
+  again: with Kafka, a batch the old version had not acknowledged; without Kafka, a batch that its
+  sender sends again because the old version did not answer. For such a batch, the new version can
+  store its spans of at most eight fields a second time. It also stores the wider records, which the
+  old version had already kept as dead letters. Batches with no record of 9 to 121
+  fields are written in the same bytes as before, and ClickHouse drops their repeats as
+  usual. To avoid the repeat, stop the services that send Observations, or wait until the old
+  version has written everything queued, before you stop it in step 3.
 - **Slack alerts of firings open during an upgrade.** A firing whose Slack alert an older Struct
   posted as the plain message keeps the plain message until it ends: its reminders and its
   all-clear reply in that message's thread. Firings after the upgrade get the

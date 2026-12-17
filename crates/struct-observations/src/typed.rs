@@ -2106,3 +2106,148 @@ mod reuse {
         );
     }
 }
+
+#[cfg(test)]
+mod wide_cuts {
+    use struct_observation_codec::format2::{
+        decode_event, parse, BatchEncoder, BatchHeader, Event, LogInput, Scope, Trailer,
+    };
+    use struct_observation_codec::{
+        Binding, EncodingDefinition, FieldState, FieldValue, Value, ValueType,
+    };
+
+    use super::{
+        event_columns, names_and_types, plan_events, record_day, write_events, write_events_except,
+        BatchContext, Layout, Prefix, MAX_FIELDS, MAX_INSERT_DAYS,
+    };
+
+    fn definition(width: usize) -> EncodingDefinition {
+        let kinds = ["int", "float", "bool", "string"];
+        let fields: Vec<String> = (0..width)
+            .map(|i| format!(r#"{{"name":"f{i}","type":"{}"}}"#, kinds[i % 4]))
+            .collect();
+        EncodingDefinition::from_json(
+            format!(
+                r#"{{"version":1,"kind":"event","definition_id":"def_{width}","output_id":"out_{width}",
+                    "event_name":"observed","severity":"INFO","fields":[{}],"static":[]}}"#,
+                fields.join(",")
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// 121-field and 1-field events over 101 days, cut under a byte cap that forces several
+    /// inserts: every insert stays within the cap and 100 days, is as long as planned and names
+    /// the tail columns, the positions come out once each in order, and a repair that leaves out
+    /// every wide row keeps the tail header.
+    #[test]
+    fn wide_and_narrow_events_cut_by_bytes_and_days_keep_the_tail_header() {
+        let wide = definition(MAX_FIELDS);
+        let narrow = definition(1);
+        assert_eq!(wide.fields().len(), 121);
+        let binding = Binding {
+            observation_id: "obs_wide",
+            overlay_id: None,
+            publication_revision: 1,
+            code_function_name: None,
+            code_file_path: None,
+            code_line_number: None,
+        };
+        let day = super::SECONDS_PER_DAY * 1_000_000_000;
+        let header = BatchHeader {
+            stream_id: [1; 16],
+            sequence: 1,
+            seed: [2; 16],
+            base_time_ns: day,
+            resource: &[],
+            resource_schema_url: "",
+            scope: Scope::default(),
+        };
+        let mut encoder = BatchEncoder::new(&header).unwrap();
+        let wide_slot = encoder.add_event_definition(&wide, &binding).unwrap();
+        let narrow_slot = encoder.add_event_definition(&narrow, &binding).unwrap();
+        let text = "x".repeat(200);
+        let values: Vec<FieldValue<'_>> = wide
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, (_, kind))| match (i, kind) {
+                (29, _) => FieldValue::Unusable(FieldState::Null),
+                (_, ValueType::Int) => FieldValue::Value(Value::Int(i as i64)),
+                (_, ValueType::Float) => FieldValue::Value(Value::Float(i as f64)),
+                (_, ValueType::Bool) => FieldValue::Value(Value::Bool(i % 2 == 0)),
+                (_, ValueType::String) => FieldValue::Value(Value::Str(&text)),
+            })
+            .collect();
+        let one = [FieldValue::Value(Value::Int(7))];
+        // Two events a day for 101 days: wide first, then narrow; the last 20 days narrow only.
+        let mut is_wide = Vec::new();
+        for n in 0..202u64 {
+            let wide_event = n % 2 == 0 && n < 162;
+            is_wide.push(wide_event);
+            encoder
+                .add_event(&Event {
+                    slot: if wide_event { wide_slot } else { narrow_slot },
+                    time_unix_nano: day * (1 + n / 2),
+                    trace: None,
+                    enclosing_span_id: None,
+                    fields: if wide_event { &values } else { &one },
+                })
+                .unwrap();
+        }
+        let bytes = encoder.finish(&Trailer::default()).unwrap();
+        let batch = parse(&bytes).unwrap();
+        let events: Vec<_> = batch
+            .records
+            .iter()
+            .map(|record| decode_event(&batch, record.body).unwrap())
+            .collect();
+        let inputs: Vec<LogInput<'_, '_>> = events
+            .iter()
+            .enumerate()
+            .map(|(position, event)| LogInput {
+                position,
+                event,
+                entry: &batch.entries[usize::from(!is_wide[position])],
+                definition: if is_wide[position] { &wide } else { &narrow },
+            })
+            .collect();
+        let context = BatchContext::new(Prefix::none(), &batch.header);
+        let whole = plan_events(&context, &inputs, usize::MAX, usize::MAX);
+        assert_eq!(whole.layout(), Layout::Tail);
+        // Day 101 alone forces a second insert; the cap forces about seven more.
+        assert_eq!(whole.insert_count(), 2);
+        let cap = whole.insert_bytes(0) / 7;
+        let plan = plan_events(&context, &inputs, cap, usize::MAX);
+        assert!(plan.insert_count() >= 8, "{}", plan.insert_count());
+        assert!(plan.too_large().is_empty() && plan.unstorable().is_empty());
+        let header = names_and_types(&[], event_columns(Layout::Tail));
+        let mut seen = Vec::new();
+        for index in 0..plan.insert_count() {
+            let body = write_events(&context, &inputs, &plan, index);
+            assert_eq!(body.len(), plan.insert_bytes(index));
+            assert!(body.len() <= cap, "{} > {cap}", body.len());
+            assert!(body.starts_with(&header));
+            let days: std::collections::BTreeSet<u64> = plan
+                .insert_inputs(index)
+                .map(|i| record_day(inputs[i].event.time_unix_nano))
+                .collect();
+            assert!(days.len() <= MAX_INSERT_DAYS);
+            let (same, rows) = write_events_except(&context, &inputs, &plan, index, |_| false);
+            assert_eq!(same, body);
+            assert_eq!(rows, plan.insert_inputs(index).count());
+            // A repair of the narrow rows alone: the wide ones are stored.
+            let (repair, rows) =
+                write_events_except(&context, &inputs, &plan, index, |p| is_wide[usize::from(p)]);
+            let narrow_rows = plan.insert_inputs(index).filter(|i| !is_wide[*i]).count();
+            assert_eq!(rows, narrow_rows);
+            assert!(
+                repair.starts_with(&header),
+                "the repair keeps the tail header"
+            );
+            seen.extend(plan.insert_inputs(index).map(|i| inputs[i].position));
+        }
+        assert_eq!(seen, (0..202).collect::<Vec<_>>());
+    }
+}
