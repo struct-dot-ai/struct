@@ -311,7 +311,7 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: INGEST_UNPACKED_BYTES,
-        default: "128 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
+        default: "256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
         meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts 12 times its queued size until ClickHouse answers; the rest wait in the queue",
     },
     Setting {
@@ -1360,7 +1360,7 @@ mod tests {
                 max_in_flight: 64,
                 queue_bytes: 64 * 1024 * 1024,
                 gzip_bodies: 8,
-                unpacked_bytes: 256 * 1024 * 1024,
+                unpacked_bytes: 512 * 1024 * 1024,
                 native_batches: true,
                 machine: SMALL,
             }
@@ -2078,7 +2078,7 @@ mod tests {
         );
         let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "8")]);
         assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 8));
-        assert_eq!(sized.unpacked_bytes, 1 << 30);
+        assert_eq!(sized.unpacked_bytes, 2 << 30);
         let set = on_big(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "268435456")]);
         assert_eq!(
             (set.queue_bytes, set.unpacked_bytes),
