@@ -2,7 +2,7 @@
 //!
 //! The directory is a build of `web/app` (its `dist/`). It is read once when the server starts and
 //! kept in memory, so a request never touches the disk. A `GET` or `HEAD` for a path outside
-//! `/api` and `/mcp` is answered from it: the file at that path, else `index.html`, so a deep link
+//! `/api`, `/mcp` and `/.well-known` is answered from it: the file at that path, else `index.html`, so a deep link
 //! such as `/monitors/m1` loads the app, which then routes. Missing files under `/assets/` are 404,
 //! never the page. Every other request reaches the API unchanged, which answers paths it does not
 //! know with its own 404.
@@ -125,9 +125,10 @@ impl WebApp {
     }
 }
 
-/// The API's paths and the MCP server's, which the web app never answers.
+/// The API's paths, the MCP server's and the server's own `/.well-known` documents (the CLI's
+/// device login reads one), which the web app never answers.
 fn is_api(path: &str) -> bool {
-    ["/api", "/mcp"].iter().any(|root| {
+    ["/api", "/mcp", "/.well-known"].iter().any(|root| {
         path.strip_prefix(root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     })
@@ -263,10 +264,11 @@ mod tests {
             "/api/nothing/here",
             "/mcp",
             "/mcp/x",
+            "/.well-known/oauth-authorization-server",
         ] {
             assert!(app.answer(&Method::GET, path).is_none(), "{path}");
         }
-        for path in ["/apis", "/mcpx", "/x/api"] {
+        for path in ["/apis", "/mcpx", "/x/api", "/.well-knownx"] {
             assert!(app.answer(&Method::GET, path).is_some(), "{path}");
         }
         for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {

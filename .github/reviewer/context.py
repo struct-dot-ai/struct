@@ -178,11 +178,9 @@ def review_context(api, event, bot):
             continue
         # Confirming intent is separate from approving code. The author may
         # confirm a decision under the same role and identity checks as anyone else.
-        can_confirm = (
-            user["type"] == "User"
-            and note.get("author_association") in {"MEMBER", "OWNER", "COLLABORATOR"}
-            and role(user) in MAINTAINERS
-        )
+        # Association describes the relationship reported on the comment.
+        # Use the authenticated account ID and current role for authorization.
+        can_confirm = role(user) in MAINTAINERS
         discussion.append(
             {
                 "id": note["id"],

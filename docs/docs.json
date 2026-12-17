@@ -137,6 +137,7 @@
               "self-hosting/quick-start",
               "self-hosting/first-alert",
               "self-hosting/running",
+              "self-hosting/accounts",
               "self-hosting/keys",
               "self-hosting/sending-data",
               "self-hosting/monitors-and-alerts",

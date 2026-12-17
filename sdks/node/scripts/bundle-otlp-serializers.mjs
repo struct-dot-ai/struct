@@ -98,3 +98,30 @@ if (bindings.imports.some(({ path }) => !shared.has(path)) ||
 for (const dialect of ["esm", "commonjs"]) {
   await writeFile(new URL(`../dist/${dialect}/otel-bindings.cjs`, import.meta.url), metrics.outputFiles[0].contents);
 }
+
+const traceBanner = `/*! Copyright The OpenTelemetry Authors
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Struct to isolate the private trace provider from module load hooks.
+ */`;
+const privateTrace = await build({
+  absWorkingDir: pkg,
+  entryPoints: ["src/private-trace.cjs"],
+  bundle: true,
+  mainFields: ["module", "main"],
+  platform: "node",
+  target: "node18.19",
+  format: "cjs",
+  legalComments: "inline",
+  banner: { js: `${traceBanner}\n${runtimeBanner}` },
+  external: ["@opentelemetry/api", "@opentelemetry/core", "@opentelemetry/resources", "@opentelemetry/context-async-hooks"],
+  metafile: true,
+  write: false,
+});
+const [traceOutput] = Object.values(privateTrace.metafile.outputs);
+if (!traceOutput.imports.some(({ path }) => path === "@opentelemetry/api") ||
+    traceOutput.imports.some(({ path }) => path.startsWith("@opentelemetry/sdk-trace"))) {
+  throw new Error("Private tracing must share the OpenTelemetry API but not the trace provider");
+}
+for (const dialect of ["esm", "commonjs"]) {
+  await writeFile(new URL(`../dist/${dialect}/private-trace.cjs`, import.meta.url), privateTrace.outputFiles[0].contents);
+}

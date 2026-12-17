@@ -3,8 +3,9 @@ title: "API keys"
 description: "Create scoped keys for applications and manage administrator access."
 ---
 
-Struct has no user accounts and no sign-in page. Use the administrator key to create a separate
-key for each application, collector or automation. Give each key only the scopes it needs.
+People sign in to Struct with an account (see [Accounts](accounts.md)). Applications, collectors
+and agents use keys. Use the administrator key or an admin account to create a separate key for
+each application, collector or automation. Give each key only the scopes it needs.
 
 | Key | Starts with | What it can do |
 |---|---|---|
@@ -128,9 +129,9 @@ this release. Runtime SDK scopes (`telemetry:write`, `observations:read`) cannot
 automation scopes (`telemetry:read`, `monitors:read`, `monitors:write`, `observations:publish`,
 `dashboards:read`, `dashboards:write`) on a newly created key; create separate keys instead.
 
-Everything else needs the administrator key: managing keys and notification groups, deleting
-monitors, silencing them, resolving or re-sending a firing, changing a dashboard's visibility,
-deleting a dashboard or bringing it back, the home dashboard and the dashboard folders.
+Everything else needs the administrator key or an admin account: managing keys and notification
+groups, deleting monitors, silencing them, resolving or re-sending a firing, changing a dashboard's
+visibility, deleting a dashboard or bringing it back, the home dashboard and the dashboard folders.
 
 A key that may not call a route gets an error:
 

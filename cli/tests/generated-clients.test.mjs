@@ -53,6 +53,17 @@ async function server(t, mode) {
   };
 }
 
+test('Cloud dashboard listing sends credentials only to the observability origin', async (t) => {
+  const send = await server(t, 'cloud');
+  const reply = { dashboards: [], nextCursor: null };
+  const output = await send(['dashboards', 'list'], {
+    path: '/dashboards',
+    query: { limit: '25' },
+    reply,
+  });
+  assert.deepEqual(output, reply);
+});
+
 for (const [mode, kind, firings] of [
   ['cloud', 'cloud', 'listMonitorFirings'],
   ['self-hosted', 'core', 'listAllMonitorFirings'],
