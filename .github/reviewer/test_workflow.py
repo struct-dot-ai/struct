@@ -21,6 +21,7 @@ LOCK = "crates/struct-telemetry/src/lock.rs"
 PYTHON_GUIDE = "docs/observability/instrumentation/python.mdx"
 POLLER = "sdks/python/src/struct_sdk/_observations/poller.py"
 SITE = "docs/help/faq.mdx"
+RULES = "engineering/product/python-observations.md"
 
 
 class Workflow(unittest.TestCase):
@@ -89,11 +90,12 @@ class Workflow(unittest.TestCase):
             for reviewed, changed in (
                 (GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE),
                 (PYTHON_GUIDE, POLLER), (POLLER, PYTHON_GUIDE), (POLLER, SITE), (SITE, POLLER),
+                (RULES, POLLER), (POLLER, RULES),
             ):
                 git("switch", "--detach", "-q", event_sha)
                 path = root / reviewed
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("new\n")
+                path.write_text("---\ncovers:\n  - sdks/python/**\n---\n" if reviewed == RULES else "new\n")
                 git("add", reviewed)
                 git("commit", "-qm", "proposal")
                 head = git("rev-parse", "HEAD")

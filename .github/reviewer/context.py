@@ -78,6 +78,10 @@ def unchanged_scope(api, pr, current):
         "cli/", "sdks/", "crates/", "web/", "docs/", "docs-tests/", "image/",
     )) for name in changed):
         return False
+    # A proposed engineering page can add or remove mappings. We cannot
+    # establish independence from the trusted checkout alone in that case.
+    if any(name.startswith("engineering/") for name in reviewed):
+        return False
     if {name.split("/")[0] for name in changed} & {name.split("/")[0] for name in reviewed}:
         return False
     # Match CI's cross-directory dependencies, including offline CLI topics
