@@ -150,9 +150,9 @@ Verified by: [token overrides](../../cli/tests/profiles.test.mjs)
 
 ## CLI-MODE-2 — Use the right API for the selected mode
 
-The built-in Cloud target sends shared observability operations to `https://obs-api.struct.ai`.
+The built-in Cloud target sends dashboard and other observability operations to `https://obs-api.struct.ai`.
 Account and Agent requests stay on the main API. A custom Cloud server serves both by default.
-To send shared operations and the Cloud credential to a different origin, bind
+To send these operations and the Cloud credential to a different origin, bind
 `STRUCT_OBSERVABILITY_API_URL` when creating a named Cloud profile. Self-hosted commands use
 one server and ignore this override. An unavailable observability API must surface an error.
 

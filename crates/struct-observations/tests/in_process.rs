@@ -32,6 +32,26 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 
+#[path = "in_process/typed_bytes.rs"]
+mod typed_bytes;
+
+// Fixed SHA-256 vectors cover the complete RowBinaryWithNamesAndTypes body.
+// See typed_bytes for the independent construction of the expected bytes.
+fn assert_body(body: &[u8], expected: &str) {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(hex::encode(Sha256::digest(body)), expected);
+}
+
+// write_missing sends these separately, even when a combined request failed.
+// The stand records only successful requests. Grouped bodies can use another format.
+fn assert_repair(request: &Request, expected: &str) {
+    assert!(request.target.contains("FORMAT RowBinaryWithNamesAndTypes"));
+    assert_body(&request.body, expected);
+}
+
+const DAY_100_BODY: &str = "0ba39ba95bdbd47d07a95c175a6dcc963d5a8ed0b4ce049d24d9713d135a2dc0";
+const LATER_BODY: &str = "1ed9c229377806105018f10cddd79694ee0ce284d53a449638fd151bc0ec11d7";
 const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
 const UNPUBLISHED: &str = r#"{"version":1,"kind":"event","definition_id":"def_later","output_id":"out_later","event_name":"later","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
 const BASE: u64 = 1_800_000_000_000_000_000;
@@ -1246,7 +1266,12 @@ async fn partial_commit_hands_back_the_claim_and_repairs_only_missing_positions(
     assert_eq!(within(written).await, Ok(()));
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
-    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    assert_repair(
+        &inserts[0],
+        "1a0c8f2e780a6b99b2bd3b18466ead9952b3dc623b9d142edf21df48eeeba78f",
+    );
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -1605,8 +1630,13 @@ async fn a_resent_batch_writes_the_event_whose_definition_arrived_later() {
     within(run::write_typed(&typed, &both, Instant::now())).await;
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 2, "the last resend adds nothing");
-    assert_eq!(inserts[0].body, first.event_insert(0));
-    assert_eq!(inserts[1].body, later.event_insert(0));
+    // The first request can be combined. Pin only the standalone serializer here.
+    assert!(!inserts[0].body.is_empty());
+    assert_body(
+        &first.event_insert(0),
+        "fc6217435641d1ccc4ac2284869b6e8fa2125438d0adabc46c0990fec2b0437a",
+    );
+    assert_repair(&inserts[1], LATER_BODY);
 }
 
 /// The last definition adds a 101st partition and forces a second event insert.
@@ -1681,8 +1711,13 @@ async fn a_resend_that_adds_a_101st_day_writes_only_the_new_day() {
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 2);
-    assert_eq!(inserts[0].body, first.event_insert(0));
-    assert_eq!(inserts[1].body, last.event_insert(0));
+    // The first request can be combined. Pin only the standalone serializer here.
+    assert!(!inserts[0].body.is_empty());
+    assert_body(
+        &first.event_insert(0),
+        "7085fe93c6d2ce16c3ce3d7949d2118e7da7f81d4ee915043f2ad374e5330909",
+    );
+    assert_repair(&inserts[1], DAY_100_BODY);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1696,11 +1731,12 @@ async fn partial_repair_rebuilds_the_next_insert_without_committed_positions() {
     within(run::write_typed(&typed, &both, Instant::now())).await;
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 2);
-    let first = checked_with(&batch, &[ONE_INT]);
-    let saved = (0..99).collect();
-    let expected = first.missing_event_rows(&saved).unwrap();
-    assert_eq!(inserts[0].body, expected);
-    assert_eq!(inserts[1].body, both.event_insert(1));
+    // Only position 99 remains in the first insert. Position 100 stays separate.
+    assert_repair(
+        &inserts[0],
+        "8fb491fa01f79a064a1c2039e958857f4c52d2b0d5f2f416c3e5479c938d9309",
+    );
+    assert_repair(&inserts[1], DAY_100_BODY);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1721,7 +1757,7 @@ async fn an_empty_flush_can_confirm_the_first_insert_before_the_second_is_stored
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 1);
-    assert_eq!(inserts[0].body, both.event_insert(1));
+    assert_repair(&inserts[0], DAY_100_BODY);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1743,7 +1779,7 @@ async fn matching_row_counts_after_restart_can_hide_different_positions() {
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 1);
-    assert_eq!(inserts[0].body, later.event_insert(0));
+    assert_repair(&inserts[0], LATER_BODY);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1769,9 +1805,10 @@ async fn a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_writte
     assert_eq!(within(partial).await, Ok(()));
     let inserts = stand.inserts_into("observation_events");
     assert_eq!(inserts.len(), 1, "one insert of the missing row");
-    let body = &inserts[0].body;
-    let has = |value: i64| body.windows(8).any(|bytes| bytes == value.to_le_bytes());
-    assert!(has(213) && !has(212), "only position 1's row");
+    assert_repair(
+        &inserts[0],
+        "ec9ec2118be3c84704be231726c1bcfb7c47e335970c099acfa99c27e65a8a3e",
+    );
     let again = sender
         .send(seeded(12, &[212, 213]), 1_800_000_000_000)
         .await
@@ -2167,20 +2204,24 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
 }
 
 /// The store suite supplies a fresh loopback ClickHouse with a random password.
+fn store_settings(prefix: &str) -> Settings {
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("{prefix}_{}", std::process::id()),
+        ..settings(&endpoint)
+    }
+}
+
 #[tokio::test]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     use struct_observations::combine::Written;
     use struct_observations::typed::EVENT_COLUMNS;
 
-    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
-    assert!(endpoint.starts_with("http://127.0.0.1:"));
-    let settings = Settings {
-        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
-        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
-        database: format!("combined_{}", std::process::id()),
-        ..settings(&endpoint)
-    };
+    let settings = store_settings("combined");
     let connect = || {
         ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
@@ -2237,6 +2278,24 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     assert_eq!(saved, [0, 1].into_iter().collect());
     recovery.stored(false);
     assert!(matches!(send(&writer, 20).await, Written::Stored));
+    // Check the combined transport by its stored rows, independent of its wire format.
+    let rows = writer
+        .select(&format!(
+            "SELECT hex(BatchSeed), Position, Int1, EncodingId, BindingId \
+             FROM {table} ORDER BY BatchSeed, Position FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for seed in [19_u8, 20] {
+        let seed = hex::encode_upper([seed; 16]);
+        for (position, status) in [(0, 201), (1, 202)] {
+            expected.push(format!(
+                "{seed}\t{position}\t{status}\t7664887712731057430\t14411456972716535878\n"
+            ));
+        }
+    }
+    assert_eq!(rows, expected.concat());
     let actual = writer
         .select(&format!(
             "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
