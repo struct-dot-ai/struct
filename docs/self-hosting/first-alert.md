@@ -173,10 +173,10 @@ echo "$MONITOR_ID"
 ```
 
 Struct needs a `presentation` in a new condition monitor: without one, it answers `400` with the
-code `presentation_required` and a `suggestedPresentation` you can use as it is. This release keeps
-the presentation with the monitor, but writes the alerts themselves from the monitor's name,
-description and threshold. [Monitors and alerts](monitors-and-alerts.md#3-make-a-monitor) explains
-every field.
+code `presentation_required` and a `suggestedPresentation` you can use as it is. A Slack alert
+card shows the presentation, as Struct's hosted service's does; the webhook alerts on this page are
+written from the monitor's name, description and threshold.
+[Monitors and alerts](monitors-and-alerts.md#3-make-a-monitor) explains every field.
 
 ## 6. Make it fire
 
@@ -257,7 +257,10 @@ take webhooks only.
 
 - **Slack** needs your own Slack app with the `chat:write` scope, its bot token (`xoxb-...`), the
   app invited to the channel, and the channel's ID, such as `C0123ABCDE`: a name such as `#alerts`
-  is refused. See [Slack destinations](monitors-and-alerts.md#slack-destinations).
+  is refused. See [Slack destinations](monitors-and-alerts.md#slack-destinations). The monitor on
+  this page gets an alert card there, which [Slack](monitors-and-alerts.md#slack) describes: it is
+  closed in place on the all-clear, and while the firing lasts it changes only at a reminder, 4
+  hours after the alert at the soonest.
 - **PagerDuty** needs the Events API v2 routing key of the service to page, and its region, `us` or
   `eu`. See [PagerDuty destinations](monitors-and-alerts.md#pagerduty-destinations).
 

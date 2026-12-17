@@ -6,6 +6,7 @@
 mod health;
 mod keys;
 mod me;
+mod metric_scrape;
 mod monitors;
 pub(crate) mod monitors_body;
 mod monitors_checks;
@@ -672,6 +673,7 @@ pub fn built() -> &'static [Built] {
         ];
         built.extend(slos::routes());
         built.extend(account_routes());
+        built.extend(metric_scrape::routes());
         built
     })
 }

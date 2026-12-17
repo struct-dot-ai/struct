@@ -633,6 +633,7 @@ test('the self-hosted command tree has only the observability commands, with no 
     observations: [
       'guide',
       'validate',
+      'check',
       'draft',
       'diff',
       'publish',

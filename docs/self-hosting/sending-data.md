@@ -111,9 +111,52 @@ exporter `otlphttp` instead.
 
 ## Prometheus metrics
 
-Struct does not scrape Prometheus endpoints yet (see
-[Routes not built yet](limits.md#routes-not-built-yet)), and the collector inside the image takes
-only what ingest hands it. To scrape an endpoint, run a collector as in
+Struct scrapes Prometheus and OpenMetrics endpoints itself. Add an endpoint with the administrator
+key, and Struct reads it once a minute and stores what it answers as metrics, under a service named
+after the endpoint. Try it first: `/test` scrapes once and says what came back, storing nothing.
+
+```bash
+curl -s -X POST $STRUCT_URL/api/metric-scrape-endpoints/test \
+  -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json' \
+  -d '{"name": "billing-db", "url": "https://db.example.com/metrics",
+       "auth": {"type": "bearer", "token": "'"$SCRAPE_TOKEN"'"}}' | jq .
+```
+
+Send the same body to `POST /api/metric-scrape-endpoints` to add the endpoint.
+`GET /api/metric-scrape-endpoints` lists the endpoints with how each one's last scrape went,
+`PATCH /api/metric-scrape-endpoints/{endpoint_id}` with `{"enabled": false}` stops scraping one,
+and `DELETE` removes it with its sign-in.
+
+- **Presets.** `GET /api/metric-scrape-endpoints/presets` lists them: `supabase`,
+  `temporal_cloud`, `redpanda_cloud` and `clickhouse_cloud` build the service's documented URL
+  from a parameter such as `{"parameters": {"project_ref": "…"}}`, and fix the kind of sign-in.
+  `generic`, the default, takes a `name` and a `url`. A URL holds no user name, password or
+  fragment, and only a preset's own URL holds a query string.
+- **Sign-ins.** `auth` is `{"type": "basic", "username": …, "password": …}` or
+  `{"type": "bearer", "token": …}`. Struct seals it with the key in
+  `STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE` (see [Settings](settings.md)) and never returns it.
+  Without that key, an endpoint that needs a sign-in is refused; one that needs none can be added.
+- **Where scrapes go.** Struct scrapes where the evaluator runs. Like webhooks, scrapes reach only
+  public addresses, unless `STRUCT_SCRAPE_ALLOWED_NETWORKS` lists the network, and trust only
+  public certificate authorities, unless `STRUCT_SCRAPE_CA_FILE` adds yours. Link-local addresses
+  and cloud metadata services are never scraped.
+- **What is stored.** Gauges, counters, histograms and summaries, each sample with its labels;
+  monitors can't read summaries yet. Every scrape also stores `up` (1 when the endpoint answered
+  and its answer could be read, 0 otherwise), `scrape_duration_seconds` and
+  `scrape_samples_scraped`. A family of the endpoint's own with one of those names is stored with
+  `exported_` in front, such as `exported_up`. Each series carries `service.name` (the endpoint's
+  name), `struct.scrape.endpoint_id`, `server.address` and `server.port`, so a monitor on `up`
+  can fire when an endpoint stops answering.
+
+An installation has at most 20 endpoints. Each scrape gets 10 seconds and 8 MiB, read compressed
+with gzip or not at all, and reads at most 50,000 samples; five endpoints are scraped at once, and
+each minute's scrapes end within 50 seconds. A minute that was not scraped stays a gap: there is
+nothing to catch up. Several copies of Struct sharing a PostgreSQL scrape each endpoint once a minute
+between them.
+
+### With a collector of your own
+
+For more endpoints, other intervals, or service discovery, run a collector as in
 [OTLP over gRPC](#otlp-over-grpc) and give it a `prometheus` receiver. Add the receiver under
 `receivers:` in `collector.yaml`, with an address the collector can reach. A service in a Docker
 container named `my-service` must be on the collector's network first
