@@ -33,7 +33,7 @@ use crate::routes::router;
 use crate::server::{stop, Drain, FLUSH_TIMEOUT};
 use crate::sink::Sink;
 use crate::state::Ingest;
-use crate::telemetry::log_totals;
+use crate::telemetry::{log_queue_full_refusals, log_refusals, log_totals};
 
 const KEY: &str = "pk-installation-key";
 const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
@@ -1092,4 +1092,56 @@ async fn the_totals_line_names_no_sender() {
     );
     assert_eq!(fields["message"], "Telemetry totals");
     assert_eq!(logged[0]["target"], "struct_ingest");
+}
+
+#[tokio::test]
+async fn queue_refusals_are_logged_apart_once_per_interval_and_not_while_idle() {
+    let collector = accepting_collector().await;
+    let harness = installation(&collector, 64).await;
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    // Four intervals, as `log_totals_every` runs them: refusals, idle, more refusals, idle.
+    let (mut capacity, mut queue_full) = (0, 0);
+    tracing::subscriber::with_default(subscriber, || {
+        for refused in [3, 0, 2, 0] {
+            harness
+                .state
+                .refused_queue_full
+                .fetch_add(refused, Ordering::Relaxed);
+            capacity = log_refusals(&harness.state, capacity);
+            queue_full = log_queue_full_refusals(&harness.state, queue_full);
+        }
+    });
+    let logged: Vec<serde_json::Value> = String::from_utf8_lossy(&lines.0.lock().unwrap())
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let seen: Vec<(String, String, u64, u64)> = logged
+        .iter()
+        .map(|line| {
+            let fields = &line["fields"];
+            (
+                line["level"].as_str().unwrap().to_string(),
+                fields["message"].as_str().unwrap().to_string(),
+                fields["refused"].as_u64().unwrap(),
+                fields["refused_total"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let line = |refused, total| {
+        (
+            "WARN".to_string(),
+            "Observation batches refused: the queue is full".to_string(),
+            refused,
+            total,
+        )
+    };
+    // One line for each interval with refusals, none for the idle ones, and no capacity line.
+    assert_eq!(seen, [line(3, 3), line(2, 5)]);
+    assert_eq!(queue_full, 5);
+    assert_eq!(capacity, 0);
 }
