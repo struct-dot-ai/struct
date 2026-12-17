@@ -151,6 +151,7 @@ pub struct ClickHouse {
     client: reqwest::Client,
     settings: Settings,
     permits: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
@@ -185,6 +186,7 @@ impl ClickHouse {
             client,
             settings,
             permits: Arc::new(Semaphore::new(permits)),
+            reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
@@ -234,6 +236,8 @@ impl ClickHouse {
     /// query ends (`wait_end_of_query`), so a query that fails late answers with an error status
     /// rather than rows followed by the exception.
     pub async fn select(&self, sql: &str) -> Result<String, String> {
+        // Bound recovery reads independently of inserts, including after a restart.
+        let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))
@@ -286,6 +290,13 @@ impl ClickHouse {
             .acquire_many_owned(kib)
             .await
             .map_err(|_| "insert permits closed".to_string())
+    }
+
+    /// Room for `bytes` in [`INSERT_BYTES_IN_FLIGHT`] if it is free now, without waiting: for
+    /// working memory a caller can do without.
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?.max(1);
+        self.kib.clone().try_acquire_many_owned(kib).ok()
     }
 
     /// One insert attempt of a body whose bytes the caller holds under [`ClickHouse::reserve`]:

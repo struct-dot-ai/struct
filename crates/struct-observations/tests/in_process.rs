@@ -1121,6 +1121,30 @@ async fn a_seed_past_its_retention_is_written_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_older_than_the_recent_count_is_confirmed_by_position() {
+    let (stand, endpoint) = stand().await;
+    *stand.refusal.lock().unwrap() = "Code: 49. Invalid partition key size: 0".into();
+    *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
+    assert!(stand.inserts_into("observation_events").is_empty());
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are(
 ) {
     let (stand, endpoint) = stand().await;
@@ -1276,9 +1300,9 @@ async fn restart_recognises_a_seed_among_the_newest_even_after_eight_days() {
     assert_eq!(reads.len(), 2, "{reads:?}");
     assert!(reads[0].contains("WHERE IngestedAt >= now64(9) - INTERVAL 300 SECOND"));
     let order = "GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed";
-    assert!(reads[0].contains(&format!("{order} LIMIT 50001 FORMAT TSV")));
+    assert!(reads[0].contains(&format!("{order} LIMIT 50001 SETTINGS max_rows_to_group_by")));
     assert!(!reads[1].contains("WHERE"), "the floor covers every age");
-    assert!(reads[1].contains(&format!("{order} LIMIT 10000 FORMAT TSV")));
+    assert!(reads[1].contains(&format!("{order} LIMIT 10000 SETTINGS max_rows_to_group_by")));
     let positions = stand.queries(b"SELECT DISTINCT Position");
     assert_eq!(positions.len(), 1);
     assert!(positions[0].contains(&seed));
@@ -1894,4 +1918,86 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
     );
     drop(sender);
     within(consumer).await.unwrap();
+}
+
+/// The store suite supplies a fresh loopback ClickHouse with a random password.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("combined_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let connect = || {
+        ClickHouse::with_inserts(settings.clone(), 8)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(100)))
+    };
+    let writer = connect();
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_events");
+    writer
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9)) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
+        ))
+        .await
+        .unwrap();
+    async fn send(writer: &ClickHouse, seed: u8) -> Written {
+        let batch = seeded(seed, &[201, 202]);
+        let events = checked_with(&batch, &[ONE_INT]);
+        let held = writer.reserve(events.event_insert_bytes(0)).await.unwrap();
+        let mut rows = events.event_rows().unwrap();
+        rows.held = Some(held);
+        let combiner = writer.combiner().unwrap();
+        within(combiner.write(&EVENT_COLUMNS, rows)).await
+    }
+    let (first, second) = tokio::join!(send(&writer, 19), send(&writer, 20));
+    assert!(matches!(first, Written::Stored));
+    assert!(matches!(second, Written::Stored));
+    assert!(matches!(send(&writer, 19).await, Written::Stored));
+    drop(writer);
+
+    let writer = connect();
+    let Written::Separately(recovery) = send(&writer, 20).await else {
+        panic!("a reloaded seed must be checked against stored positions");
+    };
+    let saved = writer
+        .combiner()
+        .unwrap()
+        .stored_positions(&writer, recovery.seed())
+        .await
+        .unwrap();
+    assert_eq!(saved, [0, 1].into_iter().collect());
+    recovery.stored(false);
+    assert!(matches!(send(&writer, 20).await, Written::Stored));
+    let actual = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(actual.trim(), "4\t4");
+    writer
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
 }

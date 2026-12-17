@@ -219,11 +219,16 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
-  A repair keeps its original byte reservation until the missing rows have been written.
+  Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
+  uncached seeds until the retention period ends and the floor has been rebuilt. At most four
+  storage reads run at a time. A lookup without a write does not refresh an old seed.
+- Charge the destination buffer while copying a group. If there is no room, restore each batch's
+  header in its original allocation and send it individually.
 - A combined insert is retried with the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
   counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
-  stored once all its rows are there.
+  stored once all its rows are there. If the recent count falls short, check the original
+  positions without an age cutoff.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table.
@@ -232,6 +237,7 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
 `batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once`,
 `a_seed_past_its_retention_is_written_again`,
+`combined_writer_round_trips_real_rows_and_reloads_their_positions`,
 `restart_recognises_a_seed_among_the_newest_even_after_eight_days`,
 `recovery_keeps_its_bytes_while_reading_positions_under_saturation`,
 `a_resent_batch_writes_the_event_whose_definition_arrived_later`,
