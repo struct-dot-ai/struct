@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use crate::accounts::Accounts;
 use crate::auth::signing::{SigningSecret, Verifier};
 use crate::dashboards::Dashboards;
 use crate::group_tests::GroupTests;
@@ -90,6 +91,7 @@ struct Inner {
     monitor_catalog: OnceLock<MonitorCatalog>,
     slos: OnceLock<Slos>,
     dashboards: OnceLock<Dashboards>,
+    accounts: OnceLock<Accounts>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -119,6 +121,7 @@ impl App {
             monitor_catalog: OnceLock::new(),
             slos: OnceLock::new(),
             dashboards: OnceLock::new(),
+            accounts: OnceLock::new(),
         }))
     }
 
@@ -213,6 +216,17 @@ impl App {
 
     pub fn dashboards(&self) -> Option<&Dashboards> {
         self.0.dashboards.get()
+    }
+
+    /// Give the state its people: the routes under `/api/auth` and `/api/members`, and sign-in
+    /// with a session ([`crate::AccountSignIn`]). Without them those routes answer 404.
+    pub fn with_accounts(self, accounts: Accounts) -> Self {
+        let _ = self.0.accounts.set(accounts);
+        self
+    }
+
+    pub fn accounts(&self) -> Option<&Accounts> {
+        self.0.accounts.get()
     }
 
     pub fn with_group_tests(self, group_tests: GroupTests) -> Self {
