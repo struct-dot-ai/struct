@@ -602,10 +602,10 @@ const fn with_tail<const N: usize, const M: usize>(
     out
 }
 
-/// Whether any of these definitions' fields go past the head. A definition of more than
-/// [`MAX_FIELDS`] fields is refused, so it writes no row and leaves the layout as it is.
-fn needs_tail<'f>(mut fields: impl Iterator<Item = &'f [(String, ValueType)]>) -> Layout {
-    if fields.any(|fields| (HEAD_FIELDS + 1..=MAX_FIELDS).contains(&fields.len())) {
+/// `Tail` when a record the batch stores has fields after the head. A record the typed tables
+/// refuse writes no row, so it leaves the layout as it is.
+fn layout_of(stores_a_wide_record: bool) -> Layout {
+    if stores_a_wide_record {
         Layout::Tail
     } else {
         Layout::Head
@@ -1047,7 +1047,10 @@ pub fn plan_events(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    let layout = needs_tail(inputs.iter().map(|input| input.definition.fields()));
+    let layout =
+        layout_of(inputs.iter().any(|input| {
+            input.definition.fields().len() > HEAD_FIELDS && slotted(input).is_some()
+        }));
     plan_inserts(
         names_and_types(batch.prefix.columns, event_columns(layout)).len(),
         inputs.iter().map(|input| {
@@ -1383,12 +1386,13 @@ pub fn plan_spans(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    let layout = needs_tail(
-        inputs
+    let layout = layout_of(inputs.iter().any(|input| {
+        input
+            .contributions
             .iter()
-            .flat_map(|input| input.contributions.iter())
-            .map(|(_, definition)| definition.fields()),
-    );
+            .any(|(_, definition)| definition.fields().len() > HEAD_FIELDS)
+            && slotted_span(input).is_some()
+    }));
     plan_inserts(
         names_and_types(batch.prefix.columns, span_columns(layout)).len(),
         inputs.iter().map(|input| {

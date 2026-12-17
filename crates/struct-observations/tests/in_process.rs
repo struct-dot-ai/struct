@@ -3457,3 +3457,97 @@ async fn a_refused_wide_span_insert_is_sent_again_unchanged_before_the_batch_is_
     drop(sender);
     within(consumer).await.unwrap();
 }
+
+/// A span refused whole, here for its 122-field update beside a 9-field creator, writes no row and
+/// leaves its batch's layout alone: a narrow span beside it is written in exactly the bytes it has
+/// in a batch of its own, under the head columns.
+#[test]
+fn a_refused_wide_span_leaves_a_narrow_spans_bytes_alone() {
+    use struct_observation_codec::format2::{Completion, Contribution, Span, StatusCode};
+    use struct_observations::typed::SPAN_COLUMNS;
+
+    let texts: Vec<String> = (0..128).map(|i| format!("v{i}")).collect();
+    let shapes = [
+        ("r9", wide_span_fields("a", 9, false), false),
+        ("r122", wide_span_fields("b", 122, true), true),
+        ("n2", wide_span_fields("c", 2, false), false),
+    ];
+    let definitions: Vec<String> = shapes
+        .iter()
+        .map(|(id, fields, update)| wide_span_definition(id, fields, *update))
+        .collect();
+    let values: Vec<Vec<FieldValue<'_>>> = shapes
+        .iter()
+        .map(|(_, fields, _)| {
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, (name, kind))| {
+                    if name == "struct.span.name" {
+                        FieldValue::Value(Value::Str("wide.renamed"))
+                    } else {
+                        wide_span_value(i, kind, &texts[i])
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let encode = |with_refused: bool| {
+        let mut encoder = BatchEncoder::new(&BatchHeader {
+            seed: [43; 16],
+            ..header()
+        })
+        .unwrap();
+        let slots: Vec<u64> = definitions
+            .iter()
+            .map(|text| {
+                let definition =
+                    struct_observation_codec::SpanDefinition::from_json(text.as_bytes()).unwrap();
+                encoder
+                    .add_span_definition(&definition, &binding("obs_wide"))
+                    .unwrap()
+            })
+            .collect();
+        let contribution = |index: usize| Contribution {
+            slot: slots[index],
+            completion: Completion::Ended,
+            fields: &values[index],
+        };
+        let spans: Vec<(u8, Vec<usize>)> = if with_refused {
+            vec![(1, vec![0, 1]), (2, vec![2])]
+        } else {
+            vec![(2, vec![2])]
+        };
+        for (id, contributions) in &spans {
+            let contributions: Vec<Contribution<'_>> =
+                contributions.iter().map(|i| contribution(*i)).collect();
+            encoder
+                .add_span(&Span {
+                    trace_id: [7; 16],
+                    span_id: [*id; 8],
+                    parent_span_id: None,
+                    flags: 1,
+                    trace_state: "",
+                    start_unix_nano: BASE,
+                    duration_ns: 1_000,
+                    status_code: StatusCode::Unset,
+                    status_message: "",
+                    completion: Completion::Ended,
+                    links: &[],
+                    contributions: &contributions,
+                })
+                .unwrap();
+        }
+        encoder.finish(&Trailer::default()).unwrap()
+    };
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let mixed = encode(true);
+    let alone = encode(false);
+    let mixed = checked_with(&mixed, &known);
+    let alone = checked_with(&alone, &known);
+    let refused: Vec<_> = mixed.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, ["signature_mismatch"]);
+    assert_eq!(mixed.span_columns(), SPAN_COLUMNS);
+    assert_eq!(mixed.span_insert_count(), 1);
+    assert_eq!(mixed.span_insert(0), alone.span_insert(0));
+}

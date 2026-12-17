@@ -155,8 +155,14 @@ Things to know:
   store its spans of at most eight fields a second time. It also stores the wider records, which the
   old version had already kept as dead letters. Batches with no record of 9 to 121
   fields are written in the same bytes as before, and ClickHouse drops their repeats as
-  usual. To avoid the repeat, stop the services that send Observations, or wait until the old
-  version has written everything queued, before you stop it in step 3.
+  usual. To avoid the repeat, before step 3, stop the services that send Observations, and
+  then let the old version write and acknowledge everything already queued. Stopping the senders
+  alone is not enough, because batches already queued are still written again by the new version.
+  With Kafka, wait until the `struct-observations` consumer group has no lag on any partition, for
+  example with `rpk group describe struct-observations`: that shows the old version committed its
+  acknowledgements, which writing the rows alone does not. Without Kafka, wait until every sender
+  has had an answer for its last batch. If the old version was stopped by force, or a write or an
+  acknowledgement failed before it stopped, the repeat above can still happen.
 - **Slack alerts of firings open during an upgrade.** A firing whose Slack alert an older Struct
   posted as the plain message keeps the plain message until it ends: its reminders and its
   all-clear reply in that message's thread. Firings after the upgrade get the
