@@ -104,9 +104,17 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Enable supported instrumentors for installed libraries on owned signals. Respect per-library options
 and `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` so a host can exclude individual libraries.
 
-See the test `test_instrumentation_options_disable_a_library`.
+Leave `django` off while `DJANGO_SETTINGS_MODULE` is unset and Django's settings are not configured.
+OpenTelemetry's instrumentor would then configure Django with empty settings, and every request
+would fail. Log one WARNING that says to set the variable in the process environment before the
+app starts. A failing check skips only `django` and logs at DEBUG.
+
+See the tests `test_instrumentation_options_disable_a_library` and
+`test_settings_the_app_names_after_struct_starts_are_kept`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [test_django_settings.py](../../sdks/python/tests/test_django_settings.py)
 
 ## SDK-PY-28 — Full-app metrics are process-level, with delta counters and histograms
 

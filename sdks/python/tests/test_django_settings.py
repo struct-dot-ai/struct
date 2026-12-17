@@ -1,0 +1,122 @@
+"""Full-app mode leaves Django alone until its settings exist.
+
+OpenTelemetry's Django instrumentor reads the app's settings when it is turned on and, when they
+are not there yet, configures Django with empty settings. The app's own settings are then ignored
+and every request fails. Django's generated manage.py and wsgi.py name the settings module only
+once the app starts, after a zero-code start or an early struct.init() already ran, so Struct
+skips Django then and logs one WARNING saying how to fix it. Each test runs a real Django app in
+a fresh process; nothing leaves the machine.
+
+The module skips without Django. CI runs it in the `django` dependency group with
+STRUCT_DJANGO_REQUIRED=1, which turns the skip into a failure:
+`uv run --no-default-groups --group django pytest tests/test_django_settings.py`. Django stays out
+of the shared groups, where every other full-app test would log this hint.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+if os.environ.get("STRUCT_DJANGO_REQUIRED") != "1":
+    pytest.importorskip("django")
+    pytest.importorskip("opentelemetry.instrumentation.django")
+
+from .test_full_app_mode import _QUIET_THIRD_PARTY_IMPORTS, _OtlpReceiver  # noqa: E402
+
+APP = Path(__file__).with_name("django_settings_app.py")
+HINT = (
+    "WARNING:struct_sdk.auto:Struct records no Django spans: DJANGO_SETTINGS_MODULE was not set "
+    "when Struct started, and turning on Django tracing then would replace the app's settings "
+    "with empty ones. Set DJANGO_SETTINGS_MODULE in the process environment before the app "
+    "starts."
+)
+
+
+def _run(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("OTEL_", "STRUCT_", "DJANGO_", "DD_"))}
+    env.update(_QUIET_THIRD_PARTY_IMPORTS)
+    env.update(extra)
+    command = [sys.executable, str(APP)]
+    if zero_code:
+        env.update(
+            OTEL_PYTHON_DISTRO="struct",
+            OTEL_SERVICE_NAME="django-app",
+            STRUCT_INGEST_KEY="pk-test",
+            STRUCT_INGEST_URL=receiver.endpoint,
+        )
+        command = [os.path.join(os.path.dirname(sys.executable), "opentelemetry-instrument"), *command]
+    else:
+        env.update(STRUCT_IN_CODE="1", STRUCT_ENDPOINT=receiver.endpoint)
+    try:
+        # From the app's directory, as Django apps start: opentelemetry-instrument puts it on the path.
+        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, cwd=APP.parent)
+    finally:
+        receiver.server.shutdown()
+
+
+def _response(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def _django_spans(receiver: _OtlpReceiver) -> list[str]:
+    return [s.name for s in receiver.spans if s.name.startswith("GET")]
+
+
+@pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
+def test_settings_the_app_names_after_struct_starts_are_kept(zero_code: bool) -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=zero_code, STRUCT_LOG="1")
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert _django_spans(receiver) == []
+    if not zero_code:
+        # Zero-code logs before the app could add a handler; the same check ran.
+        assert result.stderr.splitlines().count(HINT) == 1
+        assert "INFO:struct_sdk.auto:Auto-instrumented: django" not in result.stderr.splitlines()
+
+
+@pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
+def test_settings_named_in_the_environment_get_django_spans(zero_code: bool) -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=zero_code, STRUCT_LOG="1",
+                  DJANGO_SETTINGS_MODULE="django_settings_app")
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert _django_spans(receiver) == ["GET hello"]
+    assert "Struct records no Django spans" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("setting", "said"),
+    [
+        ({"OTEL_PYTHON_DISABLED_INSTRUMENTATIONS": "django"}, None),
+        ({"STRUCT_DDTRACE_OWNS_DJANGO": "1"},
+         "INFO:struct_sdk.auto:Struct left django to Datadog ddtrace, which instruments them or the "
+         "clients above them, to avoid duplicate spans and conflicting trace headers."),
+    ],
+    ids=["turned-off", "left-to-ddtrace"],
+)
+def test_django_struct_would_not_instrument_gets_no_hint(setting: dict[str, str], said: str | None) -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=False, STRUCT_LOG="1", **setting)
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert "Struct records no Django spans" not in result.stderr
+    if said is not None:
+        assert said in result.stderr.splitlines()
+
+
+def test_a_failing_settings_check_skips_only_django_and_never_breaks_init() -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=False, STRUCT_LOG="1", STRUCT_FAIL_SETTINGS_CHECK="1")
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    lines = result.stderr.splitlines()
+    assert "INFO:struct_sdk:Struct SDK initialized: service=django-app endpoint=" + receiver.endpoint + " content_capture=none" in lines
+    assert "INFO:struct_sdk.auto:Auto-instrumented: requests" in lines
+    assert not [line for line in lines if line.startswith(("WARNING", "ERROR"))]
+    assert _django_spans(receiver) == []
