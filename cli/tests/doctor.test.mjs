@@ -242,6 +242,78 @@ for (const selfHosted of [false, true]) {
     return json.data;
   };
 
+  test(mode + ' distinguishes failed target binding from output errors alongside captures', async () => {
+    const good = { observationId: 'live', enabled: true, status: 'delivering', traceCount: 1 };
+    for (const [key, failed] of [
+      ['binding:private-id', true],
+      ['binding:private-id:baseline', true],
+      ['metric-registration:private-id:v1', false],
+      ['span:private-id', false],
+    ]) {
+      const other = {
+        observationId: 'private-id',
+        enabled: true,
+        status: 'unhealthy',
+        healthIssues: [{ ...issue(key), observationId: 'private-id' }],
+      };
+      serve({ evidence: { observations: [good, other], summary: { total: 2, stopped: 0, unhealthy: 1 } } });
+      const { observations, guidance } = await report();
+      assert.equal(observations.delivery, 'captured');
+      assert.equal(observations.targetPreparation, failed ? 'issue_reported' : 'capture_seen');
+      assert.equal(guidance.some((line) => line.includes('Check target preparation')), failed);
+    }
+  });
+
+  test(mode + ' rejects scope changes and retains counts after denied verification', async () => {
+    for (const changed of [
+      { id: 'other' },
+      { environment: 'other' },
+      { incarnation: 'replacement' },
+      { archivedAt: '2026-01-02T00:00:00Z' },
+    ]) {
+      serve({ evidence: { scope: { ...scope, ...changed }, observations: [{ traceCount: 1 }] } });
+      const mismatch = await run(args, true, selfHosted);
+      assert.equal(mismatch.code, 1);
+      assert.equal(mismatch.data.error.code, 'unexpected_response');
+      assert.deepEqual(Object.keys(mismatch.data), ['error']);
+    }
+    serve({ verifyStatus: 403 });
+    const { observations, telemetry } = await report();
+    assert.equal(calls.at(-1).path, '/api/observations/scopes/scope-1/verify');
+    assert.equal(telemetry.spans, 4);
+    assert.equal(telemetry.logs, 3);
+    assert.equal(observations.verification, 'forbidden');
+    assert.equal(observations.delivery, 'unknown');
+    assert.equal(observations.targetPreparation, 'unknown');
+  });
+
+  test(mode + ' distinguishes metrics, truncated verification and inactive baselines', async () => {
+    serve({ evidence: { observations: [{ metricsSeen: ['checkout'] }] } });
+    const metric = (await report()).observations;
+    assert.equal(metric.delivery, 'metric_name_seen');
+    assert.equal(metric.targetPreparation, 'unknown');
+    for (const evidence of [
+      { truncated: true },
+      { healthTruncated: true },
+      { observations: [{ metricsTruncated: true }] },
+    ]) {
+      serve({ evidence });
+      const partial = (await report()).observations;
+      assert.equal(partial.verification, 'partial');
+      assert.equal(partial.delivery, 'unknown');
+    }
+    for (const total of [0, 2]) {
+      for (const truncated of [true, false]) {
+        serve({ evidence: { summary: { total, stopped: total, unhealthy: 0 }, truncated } });
+        const { observations, guidance } = await report();
+        assert.equal(observations.delivery, truncated ? 'unknown' : 'no_capture_seen');
+        assert.equal(observations.configurationPolling, 'unknown');
+        assert.equal(guidance.some((line) => line.includes('No active Observations found')), !truncated);
+        assert.equal(guidance.some((line) => line.includes('Check SDK initialization')), truncated);
+      }
+    }
+  });
+
   test(mode + ' rejects missing or invalid counts before reporting any results', async () => {
     for (const [field, value] of [
       ['spans', undefined],
@@ -324,78 +396,6 @@ for (const selfHosted of [false, true]) {
             assert.doesNotMatch(stderr, /couldn't check these names/);
           }
         }
-      }
-    }
-  });
-
-  test(mode + ' distinguishes failed target binding from output errors alongside captures', async () => {
-    const good = { observationId: 'live', enabled: true, status: 'delivering', traceCount: 1 };
-    for (const [key, failed] of [
-      ['binding:private-id', true],
-      ['binding:private-id:baseline', true],
-      ['metric-registration:private-id:v1', false],
-      ['span:private-id', false],
-    ]) {
-      const other = {
-        observationId: 'private-id',
-        enabled: true,
-        status: 'unhealthy',
-        healthIssues: [{ ...issue(key), observationId: 'private-id' }],
-      };
-      serve({ evidence: { observations: [good, other], summary: { total: 2, stopped: 0, unhealthy: 1 } } });
-      const { observations, guidance } = await report();
-      assert.equal(observations.delivery, 'captured');
-      assert.equal(observations.targetPreparation, failed ? 'issue_reported' : 'capture_seen');
-      assert.equal(guidance.some((line) => line.includes('Check target preparation')), failed);
-    }
-  });
-
-  test(mode + ' rejects scope changes and retains counts after denied verification', async () => {
-    for (const changed of [
-      { id: 'other' },
-      { environment: 'other' },
-      { incarnation: 'replacement' },
-      { archivedAt: '2026-01-02T00:00:00Z' },
-    ]) {
-      serve({ evidence: { scope: { ...scope, ...changed }, observations: [{ traceCount: 1 }] } });
-      const mismatch = await run(args, true, selfHosted);
-      assert.equal(mismatch.code, 1);
-      assert.equal(mismatch.data.error.code, 'unexpected_response');
-      assert.deepEqual(Object.keys(mismatch.data), ['error']);
-    }
-    serve({ verifyStatus: 403 });
-    const { observations, telemetry } = await report();
-    assert.equal(calls.at(-1).path, '/api/observations/scopes/scope-1/verify');
-    assert.equal(telemetry.spans, 4);
-    assert.equal(telemetry.logs, 3);
-    assert.equal(observations.verification, 'forbidden');
-    assert.equal(observations.delivery, 'unknown');
-    assert.equal(observations.targetPreparation, 'unknown');
-  });
-
-  test(mode + ' distinguishes metrics, truncated verification and inactive baselines', async () => {
-    serve({ evidence: { observations: [{ metricsSeen: ['checkout'] }] } });
-    const metric = (await report()).observations;
-    assert.equal(metric.delivery, 'metric_name_seen');
-    assert.equal(metric.targetPreparation, 'unknown');
-    for (const evidence of [
-      { truncated: true },
-      { healthTruncated: true },
-      { observations: [{ metricsTruncated: true }] },
-    ]) {
-      serve({ evidence });
-      const partial = (await report()).observations;
-      assert.equal(partial.verification, 'partial');
-      assert.equal(partial.delivery, 'unknown');
-    }
-    for (const total of [0, 2]) {
-      for (const truncated of [true, false]) {
-        serve({ evidence: { summary: { total, stopped: total, unhealthy: 0 }, truncated } });
-        const { observations, guidance } = await report();
-        assert.equal(observations.delivery, truncated ? 'unknown' : 'no_capture_seen');
-        assert.equal(observations.configurationPolling, 'unknown');
-        assert.equal(guidance.some((line) => line.includes('No active Observations found')), !truncated);
-        assert.equal(guidance.some((line) => line.includes('Check SDK initialization')), truncated);
       }
     }
   });
