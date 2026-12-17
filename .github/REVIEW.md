@@ -55,9 +55,10 @@ The reviewer reads the [verification evidence](VERIFYING.md) and test assertions
 Contributor code runs separately from the reviewer and its credentials. A passing suite
 alone cannot show which scenario ran.
 
-For the reviewed head SHA, give one concise summary with a verdict, before-and-after
-decisions and links to confirmation, blocking findings, and a verification table. The
-reviewer prepares the table. For each affected requirement, compare product docs,
+Start with a one to three sentence summary. Attach each actionable finding to the
+changed line. Keep findings that cannot be attached in the summary. Put the
+decision record, evidence and review scope in a collapsed **Verification** section
+of the same review. GitHub shows the actual review state. For each affected requirement, compare product docs,
 architecture docs, implementation, tests and runtime evidence. Link the supporting
 material. Mark accurate unchanged docs and cases where a check does not apply.
 
@@ -81,9 +82,9 @@ ask a maintainer to decide. Resolve the thread after addressing the concern.
 Review is opt-in for every PR, including a maintainer's own branch. Opening a PR,
 marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
-`/review <full-head-sha>`. Replace the placeholder with the latest PR commit's
-40-character SHA. A bare `/review` cannot identify the intended revision. After
-a push, use a new comment with the new SHA if another pass is needed.
+`/review`. This reviews the head at the start of collection. To reject any intervening
+push, comment `/review <full-head-sha>` with the full 40-character commit ID instead.
+Either form discards stale results. After a push, request another pass if needed.
 
 A maintainer can also authorize an App to post the command as their GitHub user.
 The requester must still have Maintain or Admin access at collection and delivery.

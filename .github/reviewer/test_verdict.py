@@ -278,7 +278,7 @@ class PolicyTests(unittest.TestCase):
                     result["requirements"][0][field] = cell(status, detail)
                     output = evaluate(result, snapshot())
                     self.assertEqual(output["verdict"], "REQUEST_CHANGES")
-                    self.assertIn("WARNING", output["summary"])
+                    self.assertIn("Evidence to check", output["summary"])
         for change in ("new", "changed", "removed", "architecture"):
             self.row["change"] = change
             self.assertEqual(evaluate(self.result, snapshot())["verdict"], "REQUEST_CHANGES")
@@ -468,7 +468,7 @@ class PolicyTests(unittest.TestCase):
                 self.result["findings"] = [finding(severity, path)]
                 output = evaluate(self.result, snapshot())
                 self.assertEqual(output["verdict"], "APPROVE" if severity == "INFO" else "REQUEST_CHANGES")
-                self.assertIn(f"**{severity}**", output["summary"])
+                self.assertEqual(f"**{severity}**" in output["summary"], not path)
                 self.assertEqual(len(output["findings"]), int(bool(path)))
                 if path:
                     comment = output["findings"][0]
@@ -707,11 +707,11 @@ class ConfirmationTests(unittest.TestCase):
         context = snapshot(previous=previous, comments=[note], head_sha=new_head)
         stale = evaluate(self.result, context)
         self.assertIn("Confirmed by", stale["summary"])
-        self.assertIn("WARNING", stale["summary"])
+        self.assertIn("Unverified", stale["summary"])
         self.result["requirements"][0]["live"] = sample_result(BASE, new_head)["requirements"][0]["live"]
         refreshed = evaluate(self.result, context)
         self.assertIn("Confirmed by", refreshed["summary"])
-        self.assertNotIn("WARNING", refreshed["summary"])
+        self.assertNotIn("Unverified", refreshed["summary"])
 
     def test_changed_proposal_requires_fresh_reply_even_with_same_id(self):
         note = reply("I confirm P1.")
