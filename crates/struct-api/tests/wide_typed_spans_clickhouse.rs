@@ -51,8 +51,8 @@ use struct_api::store::telemetry::encodings::StoredEncodings;
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_telemetry::ClickHouse;
 use wide_support::{
-    answer, answer_from, catalog_row, check_new_rows, connection, encoding_id, micros,
-    row_attributes, slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
+    answer, answer_from, catalog_row, check_new_rows, connection, encoding_id, long_encoding_id,
+    micros, row_attributes, slot_values, state_name, Spec, KINDS, SLOT_COLUMNS,
 };
 
 const DATABASE: &str = "struct_api_wide_typed_spans";
@@ -81,6 +81,8 @@ struct Encoding {
     statics: Vec<(&'static str, &'static str)>,
     /// The span's name when the definition gives it as a literal.
     literal: Option<&'static str>,
+    /// Whether its ID makes a 20-digit `EncodingId`.
+    long_id: bool,
 }
 
 impl Encoding {
@@ -112,11 +114,16 @@ impl Encoding {
             name_at,
             statics: Vec::new(),
             literal: None,
+            long_id: false,
         }
     }
 
     fn id(&self) -> (String, u64) {
-        encoding_id(self.seed as usize)
+        if self.long_id {
+            long_encoding_id(self.seed as usize)
+        } else {
+            encoding_id(self.seed as usize)
+        }
     }
 
     fn number(&self) -> u64 {
@@ -2870,6 +2877,135 @@ async fn span_floats_and_bools_read_exactly_from_lists_past_256_attributes() {
         .await
         .unwrap();
     assert_ne!(lists[0].at, "0", "no read built its map from lists");
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size() {
+    let database = format!("{DATABASE}_long_floats");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // A creator and an update of 121 float fields each, every name 140 bytes and in one of them
+    // only, and 20-digit encoding numbers: 242 attributes, under the 256 that always read from
+    // lists, but an expression a field makes a statement of over 400 KB.
+    let names = |label: &str| -> Vec<String> {
+        (0..121)
+            .map(|i| format!("{label}.{i:03}.{}", "f".repeat(140 - label.len() - 5)))
+            .collect()
+    };
+    let encoding = |seed: u8, label: &'static str| {
+        let fields = names(label);
+        let named: Vec<(usize, &str)> = fields.iter().map(String::as_str).enumerate().collect();
+        let mut e = Encoding::new(seed, label, "span", 121, &named, None);
+        for field in &mut e.fields {
+            field.1 = "float";
+        }
+        e.long_id = true;
+        e
+    };
+    let mut creator = encoding(241, "fc");
+    creator.literal = Some("float span");
+    let update = encoding(242, "fu");
+    let filter_name = update.field(120).to_string();
+    // The texts floats read as: zero, finite values, exponents as the reader writes them, NaN and
+    // both infinities.
+    const FLOATS: [&str; 9] = [
+        "0",
+        "2.5",
+        "-0.125",
+        "1e+21",
+        "1.5e-7",
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "42",
+    ];
+    // Field i of contribution k of span p: a float, null or missing. The update's last field is
+    // always captured by the first update, so every span matches the filter.
+    let state = |p: usize, k: usize, i: usize| -> u8 {
+        if k == 1 && i == 120 {
+            return 0;
+        }
+        match (i * 5 + k * 3 + p) % 7 {
+            0 => 2,
+            1 => 1,
+            _ => 0,
+        }
+    };
+    let text = |p: usize, k: usize, i: usize| FLOATS[(i + 2 * k + p) % FLOATS.len()];
+    const SPANS: usize = 4;
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for p in 0..SPANS {
+        let mut contributions = Vec::new();
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        // The creator, then the update twice: the second update's unusable fields keep the
+        // first's values.
+        for (k, e) in [&creator, &update, &update].into_iter().enumerate() {
+            let states: Vec<(String, u8)> = (0..121)
+                .map(|i| (e.field(i).to_string(), state(p, k, i)))
+                .collect();
+            let set: Vec<(&str, &str, u8)> = states
+                .iter()
+                .enumerate()
+                .map(|(i, (n, code))| {
+                    let value = if *code == 0 { text(p, k, i) } else { "" };
+                    (n.as_str(), value, *code)
+                })
+                .collect();
+            rows.push(span_row(
+                e,
+                at,
+                0x1500 + p as u64,
+                k as u8,
+                3,
+                1_000,
+                "complete",
+                &e.values(&set),
+            ));
+            for (i, (field, code)) in states.iter().enumerate() {
+                if *code == 0 {
+                    values.insert(field.clone(), text(p, k, i).to_string());
+                }
+            }
+            contributions.push(states);
+        }
+        expected.push((merged_states(&contributions), values));
+    }
+    let telemetry = store(&admin, &database, &[&creator, &update], &[], &rows).await;
+
+    let since = server_now(&admin).await;
+    let read = raw(&telemetry, at, "traces", &format!("{filter_name} EXISTS")).await;
+    assert_eq!(read.len(), SPANS);
+    let mut seen = Vec::new();
+    for (name, attributes) in &read {
+        assert_eq!(name.as_deref(), Some("float span"));
+        let read_values: BTreeMap<String, String> = attributes
+            .iter()
+            .filter(|(k, _)| !k.starts_with("struct.capture.") && !k.starts_with("code."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let p = expected
+            .iter()
+            .position(|(_, values)| *values == read_values)
+            .unwrap_or_else(|| panic!("no span reads {read_values:?}"));
+        let states: Option<BTreeMap<String, String>> = attributes
+            .get("struct.capture.field_states")
+            .map(|text| serde_json::from_str(text).unwrap());
+        assert_eq!(states, expected[p].0, "span {p}");
+        seen.push(p);
+    }
+    seen.sort();
+    assert_eq!(seen, (0..SPANS).collect::<Vec<_>>());
+    let logged = reads_since(&admin, &database, &since).await;
+    assert_within_limits(&logged);
+    let largest = logged.iter().map(|r| r.sql).max().unwrap();
+    eprintln!("{} reads, the largest {largest} bytes", logged.len());
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])

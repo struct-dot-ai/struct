@@ -142,14 +142,29 @@ ClickHouse says it took is taken off each window's time before its rate per row 
 Planning time varies by about its own size between statements, so a window whose remaining time
 is no more than the planning time gives no rate, and the next window grows as if none were known.
 
+When the estimate does not say how long it took, the planning cannot be taken off. A rate per
+microsecond of range measured over wide windows spreads that planning thin, so a narrower window,
+sized as the time left runs down, would take longer than its share. When the time cap would make
+the next window narrower than the last, the walk also sizes it by a fixed cost and a rate drawn
+through the narrowest and widest windows it timed. A fixture on ClickHouse reads three hours of
+dense logs and typed events two to a page through a reader whose summaries say each statement
+takes 0.3 seconds to plan, and the reader takes that long. Every window but the first, a remainder
+that reaches the range's start and one held to a minute stays within 2 GB and 6 seconds or half the
+time left, give or take a granule of each source, which ClickHouse reads whole. The pages and
+cursors match a reader with ClickHouse's own summaries. Without the fixed cost, one such window
+took 2.08 seconds of the 1.84 it was allowed.
+
 See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`,
 `a_window_s_planning_time_is_not_counted_per_row`,
-`a_window_whose_time_past_the_plan_is_within_its_variation_gives_no_rate` and
+`a_window_whose_time_past_the_plan_is_within_its_variation_gives_no_rate`,
+`with_planning_time_dense_windows_stay_within_the_time_and_byte_caps`,
+`dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse_s_own_summaries_do` and
 `field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields`.
 
 Verified by: [raw_walk_clickhouse.rs](../../crates/struct-api/tests/raw_walk_clickhouse.rs)
 Verified by: [windows.rs](../../crates/struct-ql/src/windows.rs)
 Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
+Verified by: [window_caps_clickhouse.rs](../../crates/struct-api/tests/window_caps_clickhouse.rs)
 
 ## STORE-READ-5 — Read every field of a typed record, up to 121
 
@@ -174,18 +189,28 @@ groups each contribution's encoding and states only, with field names numbered f
 count over 100 spans of 256 contributions of 121 fields stays within the query route's time and
 memory limits.
 
-A span or event read whose encodings set more than 256 attributes would outgrow ClickHouse's
-256 KiB statement limit with an expression for each field. It reads them from lists of numbers
-instead: for each encoding, where each attribute's value sits, its position for its state and its
-rank in the map's order, with the names in a bound parameter. A captured value wins over a static
-one. A span's contributions merge in order, the last value set winning, and the field-state checks
+A span or event read with an expression for each field grows with its fields and their names,
+and enough of them would outgrow ClickHouse's 256 KiB statement limit. A typed read whose statement
+would be longer than 64 KiB, a quarter of that limit, is built again from lists of numbers: for
+each encoding, where each attribute's value sits, its position for its state and its rank in the
+map's order, with the names in a bound parameter. Narrower reads keep their statements. A captured
+value wins over a static one. Each row's texts and states are put in the lists' order by sorting
+them on a list of keys, never by indexing a row's arrays inside a lambda, which ClickHouse would
+copy once per attribute: 100 spans of 256 contributions of 121 long names otherwise needed about
+1 GB against the route's 477 MiB. When no encoding sets a name of the map itself, as when a read
+scope's stamp supplies an encoding's only field, the lists are typed empty arrays, and the stamp
+and the record's own columns still fill the map. A span's contributions merge in order, the last value set winning, and the field-state checks
 read the same lists. The statement then grows with the encodings, not their fields: one of 17
 encodings and 1,936 names is about 16 KB. Raw event reads and each-new-row checks read the same
 way. An event read filtered to some events names only those events' attributes. Nine event
 encodings of 121 distinct 256-byte names, 278,784 bytes of names, read in statements of at most
 about 21 KB, and 17 of 2,057 names in statements of at most about 23 KB. Floats and bools read
 from the lists as from their own columns: zero, false, NaN and both infinities as the reader
-writes them, and a null or missing value left out.
+writes them, and a null or missing value left out. Catalogs made by a fixed seed at the definition
+limits, with names as long as a definition allows, 20-digit encoding numbers, 121 fields of mixed
+types, shared and disjoint names, span creators with updates and mixes of events, compile every
+read shape in statements of at most about 64 KB. ClickHouse's query log counts bound values in a
+statement's length, so it shows some reads longer than the text that was sent.
 
 See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `nine_encodings_of_121_long_names_read_and_check_within_the_statement_limit`,
@@ -201,9 +226,13 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `field_states_past_16_kib_are_left_out_of_reads_new_rows_and_exists`,
 `field_states_of_a_merged_span_exist_when_the_merged_map_is_within_16_kib`,
 `field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields`,
-`field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_codec_merge` and
+`field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_codec_merge`,
+`a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
+`events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
+`typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
 
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
 Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
+Verified by: [typed_statement_sizes.rs](../../crates/struct-api/tests/typed_statement_sizes.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)

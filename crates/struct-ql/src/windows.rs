@@ -37,6 +37,12 @@
 //! past it is no more than it again gives no rate: its rows are too few to tell from the variation.
 //! Such a window took at most twice the fixed cost, and the next grows from it as a window with no
 //! rate does, under the byte cap.
+//!
+//! When the estimate doesn't say how long it took, the walk can't take the planning off: a rate per
+//! microsecond of range, measured over wide windows, spreads it thin, and a narrower window would
+//! take longer than the time cap allows. So when that cap would make the next window narrower than
+//! the last, it is also sized by a fixed cost and a rate drawn through the narrowest and widest
+//! windows the walk timed, whichever is narrower, unless those two show no fixed cost.
 
 use crate::compile::spans::Span;
 use crate::errors::{Fail, Refusal};
@@ -370,7 +376,14 @@ impl TimeWalk {
                 if let Some(per_row) = self.rate(what, Per::Row)?.filter(|rate| *rate != 0.0) {
                     // A window of width w reads about fixed_rows + density * w rows.
                     let rows = allowed / per_row - fixed as f64;
-                    out.push(whole(rows / density, f64::floor)?.max(0));
+                    let mut width = whole(rows / density, f64::floor)?.max(0);
+                    if let What::Seconds = what {
+                        if let Some(narrower) = self.narrowed(width, allowed, Per::Row)? {
+                            let rows = narrower - fixed as f64;
+                            width = width.min(whole(rows / density, f64::floor)?.max(0));
+                        }
+                    }
+                    out.push(width);
                     continue;
                 }
             }
@@ -378,10 +391,59 @@ impl TimeWalk {
                 .rate(what, Per::Microsecond)?
                 .filter(|rate| *rate != 0.0)
             {
-                out.push(whole(allowed / per_us, f64::floor)?);
+                let mut width = whole(allowed / per_us, f64::floor)?;
+                if let What::Seconds = what {
+                    if let Some(narrower) = self.narrowed(width, allowed, Per::Microsecond)? {
+                        width = width.min(whole(narrower, f64::floor)?);
+                    }
+                }
+                out.push(width);
             }
         }
         Ok(out)
+    }
+
+    /// When the time cap would make the next window narrower than the last and the estimate didn't
+    /// say what planning costs: the rows or microseconds `seconds` allows by a fixed cost and a rate
+    /// drawn through the narrowest and the widest window the walk timed. A rate over wide windows
+    /// spreads the planning thin, so alone it would let a narrower window run over its time. None
+    /// when the two windows show no fixed cost.
+    fn narrowed(&self, width: i128, seconds: f64, per: Per) -> Result<Option<f64>, Fail> {
+        let Some(last) = self.reads.last() else {
+            return Ok(None);
+        };
+        if self.fixed_seconds.is_some() || width >= last.width {
+            return Ok(None);
+        }
+        let timed = self.reads.iter().filter_map(|read| {
+            let unit = match per {
+                Per::Row => read.read_rows,
+                Per::Microsecond => Some(read.width),
+            };
+            Some((unit? as f64, read.seconds?))
+        });
+        let mut low: Option<(f64, f64)> = None;
+        let mut high: Option<(f64, f64)> = None;
+        for (unit, secs) in timed {
+            if low.is_none_or(|(u, _)| unit < u) {
+                low = Some((unit, secs));
+            }
+            if high.is_none_or(|(u, _)| unit > u) {
+                high = Some((unit, secs));
+            }
+        }
+        let (Some((u1, s1)), Some((u2, s2))) = (low, high) else {
+            return Ok(None);
+        };
+        let rate = (s2 - s1) / (u2 - u1);
+        if u2 <= u1 || !rate.is_finite() || rate <= 0.0 {
+            return Ok(None);
+        }
+        let fixed = s1 - rate * u1;
+        if fixed <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some((seconds - fixed).max(0.0) / rate))
     }
 
     /// `TimeWalk._rate`: `what` the walk read per `per` (a row read, or a microsecond of range): the
@@ -897,6 +959,10 @@ mod tests {
         first_slower: f64,
         /// The rows a minute `EXPLAIN ESTIMATE` answers, when it counts more than are read.
         estimated_per_minute: Option<i128>,
+        /// The document's time left when the walk starts, and whether each window's seconds come
+        /// off it.
+        budget: f64,
+        spends: bool,
     }
 
     /// What one walk read: each window's minutes and bytes (today's), the typed relation's bytes,
@@ -907,6 +973,9 @@ mod tests {
         bytes: Vec<i128>,
         typed_bytes: Vec<i128>,
         estimates: Vec<f64>,
+        /// Each window's seconds, and the document's time left when it was sized.
+        seconds: Vec<f64>,
+        left: Vec<f64>,
     }
 
     impl Walked {
@@ -935,6 +1004,8 @@ mod tests {
                 plan_said: false,
                 first_slower: 0.0,
                 estimated_per_minute: None,
+                budget: 60.0,
+                spends: false,
             }
         }
 
@@ -951,7 +1022,8 @@ mod tests {
             let span = Span::window(at(T), length).unwrap();
             let mut walk = TimeWalk::start(span, true, None);
             let mut walked = Walked::default();
-            while let Some(w) = walk.next(0, 3, Some(60.0)).unwrap() {
+            let mut left = self.budget;
+            while let Some(w) = walk.next(0, 3, Some(left)).unwrap() {
                 let m = minutes_of(&w);
                 let today = Transport::rows(self.fixed, self.per_minute, m);
                 let typed = self
@@ -968,6 +1040,11 @@ mod tests {
                         0
                     };
                 walked.minutes.push(m);
+                walked.seconds.push(ns as f64 / 1e9);
+                walked.left.push(left);
+                if self.spends {
+                    left -= ns as f64 / 1e9;
+                }
                 walked.bytes.push(today * self.row_bytes);
                 walked
                     .typed_bytes
@@ -991,8 +1068,32 @@ mod tests {
                         walk.estimated(answers.then_some(rows), plan).unwrap();
                     }
                 }
+                if left <= 0.0 {
+                    break;
+                }
             }
             walked
+        }
+
+        /// Whether every window but the first, a remainder and one held to the first's width was
+        /// sized within the caps: 2 GB, and 6 seconds or half the time left, whichever is less.
+        fn within_caps(&self, walked: &Walked) -> Result<(), String> {
+            let last = walked.minutes.len() - 1;
+            for (i, minutes) in walked.minutes.iter().enumerate() {
+                let bytes = walked.bytes[i] + walked.typed_bytes[i];
+                let allowed = WINDOW_SECONDS.min(walked.left[i] / 2.0);
+                let held = (minutes - 1.0).abs() < 1e-9;
+                if i == 0 || i == last || held {
+                    continue;
+                }
+                if bytes > WINDOW_BYTES || walked.seconds[i] > allowed + 1e-4 {
+                    return Err(format!(
+                        "window {i} of {minutes} minutes: {bytes} bytes, {} s of {allowed} s",
+                        walked.seconds[i]
+                    ));
+                }
+            }
+            Ok(())
         }
     }
 
@@ -1069,6 +1170,58 @@ mod tests {
             model.walk(HOUR, true, true).rounded(),
             [1.0, 4.0, 16.0, 39.0]
         );
+    }
+
+    #[test]
+    fn with_planning_time_dense_windows_stay_within_the_time_and_byte_caps() {
+        // 0.6 s to plan a window's statements. Each case reads past that in its first minute, so
+        // the planning comes off a real rate.
+        let planned = |fixed, per_minute, row_bytes, row_seconds| {
+            let mut model = Transport::new(fixed, per_minute, row_bytes, row_seconds);
+            model.plan_seconds = 0.6;
+            model.plan_said = true;
+            model
+        };
+        let mut cases: Vec<(&str, Transport, i64)> = Vec::new();
+        // The time cap: 200,000 rows a minute of 100 bytes at 5 µs each, a second a minute.
+        cases.push(("time", planned(10_000, 200_000, 100, 0.000_005), HOUR));
+        // The byte cap: 7,000 rows a minute of 50 kB at a microsecond each.
+        cases.push(("bytes", planned(10_000, 7_000, 50_000, 0.000_001), HOUR));
+        // The time cap over a day, with 20 seconds left that each window's time comes off.
+        let mut shrinking = planned(10_000, 50_000, 100, 0.000_005);
+        shrinking.budget = 20.0;
+        shrinking.spends = true;
+        cases.push(("shrinking", shrinking, DAY));
+        let mut shrinking_unsaid = planned(10_000, 50_000, 100, 0.000_005);
+        shrinking_unsaid.budget = 20.0;
+        shrinking_unsaid.spends = true;
+        shrinking_unsaid.plan_said = false;
+        cases.push(("shrinking, unsaid", shrinking_unsaid, DAY));
+        let mut shrinking_typed = planned(5_000, 25_000, 100, 0.000_005);
+        shrinking_typed.typed = Some((5_000, 25_000));
+        shrinking_typed.budget = 20.0;
+        shrinking_typed.spends = true;
+        cases.push(("shrinking, typed", shrinking_typed, DAY));
+        // Typed records read beside today's, each half the rows.
+        let mut typed = planned(5_000, 100_000, 100, 0.000_005);
+        typed.typed = Some((5_000, 100_000));
+        cases.push(("typed", typed, HOUR));
+        let mut typed_bytes = planned(5_000, 3_500, 50_000, 0.000_001);
+        typed_bytes.typed = Some((5_000, 3_500));
+        cases.push(("typed bytes", typed_bytes, HOUR));
+        // An estimate that doesn't say how long it took: the planning counts per row, as before.
+        let mut unsaid = planned(10_000, 200_000, 100, 0.000_005);
+        unsaid.plan_said = false;
+        cases.push(("unsaid", unsaid, HOUR));
+        for (what, model, length) in &cases {
+            for answers in [true, false] {
+                let walked = model.walk(*length, true, answers);
+                assert!(walked.minutes.len() > 2, "{what}: {:?}", walked.rounded());
+                if let Err(why) = model.within_caps(&walked) {
+                    panic!("{what}, answers {answers}: {why}: {:?}", walked.rounded());
+                }
+            }
+        }
     }
 
     #[test]

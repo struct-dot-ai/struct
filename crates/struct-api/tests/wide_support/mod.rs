@@ -43,6 +43,19 @@ pub fn encoding_id(width: usize) -> (String, u64) {
     (hex, u64::from_le_bytes(first))
 }
 
+/// [`encoding_id`] with the eighth byte set high, so its `EncodingId` has 20 digits.
+pub fn long_encoding_id(seed: usize) -> (String, u64) {
+    let (hex, _) = encoding_id(seed);
+    let hex = format!("{}f3{}", &hex[..14], &hex[16..]);
+    let mut first = [0u8; 8];
+    for (i, byte) in first.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    let number = u64::from_le_bytes(first);
+    assert_eq!(number.to_string().len(), 20);
+    (hex, number)
+}
+
 pub fn state_name(code: u8) -> &'static str {
     match code {
         1 => "missing",
