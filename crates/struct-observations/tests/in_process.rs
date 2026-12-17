@@ -2802,7 +2802,7 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
 /// It can also fail the next calls, or answer them for one seed fewer (giving out only the seeds it
 /// answers for) or one more, record what `probe` reads at each call, hold each reply for `replying`
 /// after taking the seeds it grants (giving them back itself if the call is dropped meanwhile), and
-/// pause a `done` halfway for `pausing`.
+/// pause the `done` of the seed in `pausing` halfway.
 #[derive(Default)]
 struct MemorySeeds {
     writing: Mutex<std::collections::HashSet<[u8; 16]>>,
@@ -2815,7 +2815,7 @@ struct MemorySeeds {
     replying: Mutex<Option<Duration>>,
     cleaned: AtomicUsize,
     done_calls: AtomicUsize,
-    pausing: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    pausing: Mutex<Option<([u8; 16], std::sync::mpsc::Sender<()>)>>,
 }
 
 impl MemorySeeds {
@@ -2932,7 +2932,14 @@ impl SharedSeeds for MemorySeeds {
         self.done_calls.fetch_add(1, Ordering::SeqCst);
         let mut writing = self.writing.lock().unwrap();
         writing.remove(&seed);
-        if let Some(paused) = self.pausing.lock().unwrap().take() {
+        let paused = {
+            let mut pausing = self.pausing.lock().unwrap();
+            match &*pausing {
+                Some((paused, _)) if *paused == seed => pausing.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, paused)) = paused {
             let _ = paused.send(());
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -2958,7 +2965,7 @@ fn a_seed_being_marked_done_is_never_granted_as_new() {
         "B waits while A holds it"
     );
     let (paused, halfway) = std::sync::mpsc::channel();
-    *shared.pausing.lock().unwrap() = Some(paused);
+    *shared.pausing.lock().unwrap() = Some(([82; 16], paused));
     let completing = std::thread::spawn({
         let shared = shared.clone();
         move || shared.done([82; 16])
@@ -2996,6 +3003,49 @@ fn writer(
     });
     let (sender, source) = channel(1 << 20);
     (sender, consume_combined(endpoint, source, typed))
+}
+
+/// Writer A stores two batches in one insert. Writer B gets one of them again while A's `done` for
+/// it is halfway: B is told it may be stored, finds its position, and inserts nothing, so the batch
+/// is not stored again in a body of its own that block deduplication would not recognise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_seed_sent_again_while_its_writer_is_done_with_it_is_stored_once() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    let (a, a_consumer) = writer(&endpoint, Some(shared.clone()));
+    let (b, b_consumer) = writer(&endpoint, Some(shared.clone()));
+    let warm = b.send(seeded(85, &[285]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    let (paused, halfway) = std::sync::mpsc::channel();
+    *shared.pausing.lock().unwrap() = Some(([83; 16], paused));
+    let first = a.send(seeded(83, &[283]), 1_800_000_000_000).await.unwrap();
+    let second = a.send(seeded(84, &[284]), 1_800_000_000_000).await.unwrap();
+    within(tokio::task::spawn_blocking(move || halfway.recv()))
+        .await
+        .unwrap()
+        .unwrap();
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let again = b.send(seeded(83, &[283]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    assert_eq!(within(first).await, Ok(()));
+    assert_eq!(within(second).await, Ok(()));
+    let holding = |insert: &Request, seed: u8| insert.body.windows(16).any(|w| w == [seed; 16]);
+    let inserts = stand.inserts_into("observation_events");
+    assert!(
+        inserts
+            .iter()
+            .any(|insert| holding(insert, 83) && holding(insert, 84)),
+        "A stored both batches in one insert"
+    );
+    assert_eq!(
+        inserts.iter().filter(|insert| holding(insert, 83)).count(),
+        1,
+        "the batch sent again is not inserted again"
+    );
+    assert!(shared.writing.lock().unwrap().is_empty());
+    drop((a, b));
+    within(a_consumer).await.unwrap();
+    within(b_consumer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
