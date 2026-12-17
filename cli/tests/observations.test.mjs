@@ -705,7 +705,7 @@ test('preview starts a counting copy for --for and preview-status reads its coun
   assert.equal(calls.length, 4);
   Object.assign(status, { status: 'no_data_yet', processesReporting: 0, outputs: [], processes: [], complete: false });
   assert.match((await run(['preview-status', 'preview-draft-1-1'], { json: false })).stdout,
-    /No counts received; incomplete: a read reached its row limit, so counts or health may be partial/);
+    /No counts received; incomplete: a read reached its row limit, so counts, health or coverage may be partial/);
   Object.assign(status, { complete: true });
   assert.match((await run(['preview-status', 'preview-draft-1-1'], { json: false })).stdout,
     /No counts received yet \(SDKs report every 60 seconds\); not final until 2026-11-24T10:10:00Z/);

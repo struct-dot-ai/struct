@@ -989,6 +989,71 @@ async fn stored_streams_keep_their_precedence_freshness_finality_and_wide_totals
     done(&client, &database).await;
 }
 
+/// `receipt` stored with its sequence spelled `sequence`.
+fn spelled(receipt: &Receipt, sequence: &str) -> Value {
+    let mut stored = stored(receipt, PREVIEW, "production");
+    stored["LogAttributes"]["struct.observations.receipt_sequence"] = json!(sequence);
+    stored
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn stored_sequences_count_once_by_value_and_an_invalid_one_counts_as_missing() {
+    let at_sequence = |instance: &str, to: i64, matches: i64, sequence: i64| {
+        let mut receipt = receipt(instance, "s", at(to), matches);
+        receipt.sequence = sequence;
+        receipt
+    };
+    let finish = |mut receipt: Receipt| {
+        receipt.state = "removed";
+        receipt.reason = "ended";
+        receipt.last = true;
+        receipt
+    };
+    // A stray sequence 0, then the final receipt 3: sequences 1 and 2 never arrived.
+    let zero = [
+        spelled(&at_sequence("zero", 60, 0, 0), "0"),
+        spelled(&finish(at_sequence("zero", 300, 7, 3)), "3"),
+    ];
+    // 1 and 01 are the same sequence: only 2 never arrived.
+    let padded = [
+        spelled(&at_sequence("padded", 60, 2, 1), "1"),
+        spelled(&at_sequence("padded", 120, 4, 1), "01"),
+        spelled(&finish(at_sequence("padded", 300, 7, 3)), "3"),
+    ];
+    // Sequence 1 is valid, but the latest, 2, gives a negative total: the stream is left out.
+    let mut negative = finish(at_sequence("invalid-latest", 120, 7, 2));
+    negative.matches = -7;
+    let invalid = [
+        spelled(&at_sequence("invalid-latest", 60, 2, 1), "1"),
+        spelled(&negative, "2"),
+    ];
+    let once: Vec<Value> = [&zero[..], &padded, &invalid].concat();
+    let twice: Vec<Value> = once.iter().chain(&once).cloned().collect();
+    for (name, logs) in [("sequences", &once), ("resent", &twice)] {
+        let (client, database, reader) = holding(name, &[], logs).await;
+        let (code, answer) = status(at(601), reader).await;
+        let missing = |instance| process(&answer, instance)["missingReceipts"].clone();
+        println!(
+            "{name} ({} rows): {code}, missingReceipts zero {}, padded {}, invalid latest listed {}",
+            logs.len(),
+            missing("zero"),
+            missing("padded"),
+            answer["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["instanceId"] == "invalid-latest")
+        );
+        assert_eq!(code, 200, "{answer}");
+        assert_eq!(missing("zero"), 2, "{answer}");
+        assert_eq!(missing("padded"), 1, "{answer}");
+        assert_eq!(process(&answer, "padded")["matchesReported"], 7);
+        assert_eq!(answer["processes"].as_array().unwrap().len(), 2, "{answer}");
+        done(&client, &database).await;
+    }
+}
+
 /// What the proxy does with the status reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {

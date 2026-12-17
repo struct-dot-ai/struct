@@ -1067,7 +1067,7 @@ export async function previewObservations(id: string, options: PreviewOptions): 
 
 function previewStatusText(status: ObservationPreviewStatus): string {
   const finality = !status.complete
-    ? 'incomplete: a read reached its row limit, so counts or health may be partial'
+    ? 'incomplete: a read reached its row limit, so counts, health or coverage may be partial'
     : status.final
       ? 'final'
       : `not final until ${status.finalizesAt}`;

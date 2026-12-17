@@ -126,7 +126,8 @@ for totals near the 64-bit limit.
 
 Each receipt carries the stream's running totals and a sequence, so the status reads one latest receipt
 per stream: a receipt stored twice changes nothing, and `missingReceipts` counts the sequences that never
-arrived. A stream whose latest receipt is invalid is left out: a needed field is missing or not a
+arrived. Only positive whole-number sequences count as arrived, each once by value, so `01` is `1` and
+a sequence of `0` or text counts for nothing. A stream whose latest receipt is invalid is left out: a needed field is missing or not a
 number, its state is unknown, its sequence is below 1, or a total (`matches`, hook calls or unavailable
 Observations) is negative. An earlier receipt of that stream is not used in its place, and a process
 with no valid receipt is listed only if counter points arrived, as `unknown`. Once the status is final,

@@ -46,7 +46,7 @@ const RECEIPT_EVENT: &str = "struct.observations.preview.receipt";
 pub const RECEIPT_STALE: chrono::Duration = chrono::Duration::seconds(150);
 
 pub const TRUNCATED_NOTE: &str =
-    "A preview read exceeded 10,000 rows: counts or health may be partial, and the result \
+    "A preview read exceeded 10,000 rows: counts, health or coverage may be partial, and the result \
      cannot become final. Preview fewer Observations or a narrower target.";
 pub const NOTES: [&str; 4] = [
     "Counts are an upper bound: a counter fires when the hook and its when conditions match, even where the real \
@@ -208,15 +208,16 @@ pub fn health_sql(scope: &ReadScope) -> String {
 }
 
 /// One row per stream that sent a coverage receipt for the preview: its latest receipt by
-/// sequence, and how many distinct sequences arrived, so a resent batch stored twice changes
-/// neither. The health read's service, environment and window. Read from `scope`'s `logs`.
+/// sequence, and how many distinct valid sequences (positive integers, compared by value)
+/// arrived, so a resent batch stored twice changes neither. The health read's service, environment and window. Read from `scope`'s `logs`.
 pub fn receipts_sql(scope: &ReadScope) -> String {
     let table = scope.table("logs");
     format!(
         "\nSELECT\n    ServiceName AS service_name,\n    \
          ResourceAttributes['service.instance.id'] AS instance_id,\n    \
          LogAttributes['struct.observations.stream_id'] AS stream_id,\n    \
-         uniqExact(LogAttributes['struct.observations.receipt_sequence']) AS received,\n    \
+         uniqExactIf(toInt64OrZero(LogAttributes['struct.observations.receipt_sequence']), \
+         toInt64OrZero(LogAttributes['struct.observations.receipt_sequence']) >= 1) AS received,\n    \
          argMax(LogAttributes, (toInt64OrZero(LogAttributes['struct.observations.receipt_sequence']), Timestamp)) AS latest\n\
          FROM {table}\nWHERE EventName = '{RECEIPT_EVENT}'\n  AND ServiceName = {{service:String}}\n  AND (\n      \
          ResourceAttributes['deployment.environment.name'] = {{environment:String}}\n      OR (\n          \
@@ -1229,6 +1230,11 @@ mod tests {
         assert!(sql.contains("WHERE EventName = 'struct.observations.preview.receipt'"));
         assert!(sql.contains("GROUP BY service_name, instance_id, stream_id"));
         assert!(sql.contains(&format!("LIMIT {}", MAX_ROWS + 1)));
+        // Only positive sequences count as received, each once by value, so "01" is "1".
+        let sequence = "toInt64OrZero(LogAttributes['struct.observations.receipt_sequence'])";
+        assert!(sql.contains(&format!(
+            "uniqExactIf({sequence}, {sequence} >= 1) AS received,"
+        )));
         let quoted = ReadScope::single("struct-telemetry");
         assert!(receipts_sql(&quoted).contains("\nFROM `struct-telemetry`.logs\n"));
     }
