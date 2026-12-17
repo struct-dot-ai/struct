@@ -49,7 +49,7 @@ Read the [SIL reference](/observability/observations/sil-reference) for syntax a
 
 ## Check a source change before deployment
 
-In the upcoming CLI release, run `struct observations check` when changing a function that Observations target. For example, renaming `charge(units)` to `charge(quantity)` can break an Observation that reads `args['units']`.
+Run `struct observations check` before refactoring an instrumented function. Check for this command with `struct observations check --help` if you use an older CLI. For example, renaming `charge(units)` to `charge(quantity)` can break an Observation that reads `args['units']`.
 
 ```bash
 struct observations scopes --json
