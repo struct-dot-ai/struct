@@ -885,6 +885,12 @@ def healthy_site(tmp_path):
     return site, project
 
 
+# Whether the checker counts the interpreter running these tests as capture-capable (3.14.0 to 3.14.4 isn't).
+needs_capture = pytest.mark.skipif(
+    not (sys.version_info[:2] in ((3, 12), (3, 13)) or sys.version_info[:3] >= (3, 14, 5)),
+    reason="the checker reports no capture on this interpreter")
+
+
 def _check(project: Path, pythonpath: str, *args: str) -> subprocess.CompletedProcess:
     env = {key: value for key, value in os.environ.items() if not key.startswith(("STRUCT_", "OTEL_"))}
     env.update(PYTHONPATH=pythonpath)
@@ -906,6 +912,7 @@ def test_a_local_struct_sdk_that_shadows_the_installed_one_is_named(healthy_site
     assert str(project) not in done.stdout and str(site) not in done.stdout
 
 
+@needs_capture
 @pytest.mark.parametrize("reported", ["client_not_approved", "invalid_plan"])
 def test_an_sdk_version_that_is_not_a_version_never_reaches_a_version_conclusion(healthy_site, reported):
     site, project = healthy_site
@@ -918,6 +925,7 @@ def test_an_sdk_version_that_is_not_a_version_never_reaches_a_version_conclusion
     assert "should be approved" not in found["recovery"] and "current package pair" not in found["why"]
 
 
+@needs_capture
 def test_a_native_version_that_is_not_a_version_never_reaches_a_current_pair_claim(healthy_site):
     site, project = healthy_site
     metadata = site / "struct_sdk_native-0.2.3.dist-info" / "METADATA"
@@ -1147,6 +1155,7 @@ sys.platform = spec["platform"]
 platform.machine = lambda: spec["machine"]
 platform.mac_ver = lambda: (spec["macos"], ("", "", ""), "")
 platform.libc_ver = lambda *args, **kwargs: ("", "")
+platform.python_version = lambda: "3.12.8"  # a capture-capable CPython, whatever runs the tests
 real = subprocess.Popen
 class Recorded(real):
     def __init__(self, *args, **kwargs):
