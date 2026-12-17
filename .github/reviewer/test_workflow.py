@@ -15,6 +15,10 @@ from test_review import Service, command
 from test_verdict import file, sample_result
 
 
+GUIDE = "docs/self-hosting/backups-and-upgrades.md"
+SMOKE = "image/tests/smoke.sh"
+
+
 class Workflow(unittest.TestCase):
     def test_request_lifecycle(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
@@ -66,12 +70,36 @@ class Workflow(unittest.TestCase):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
-    def rehearse(self, tmp, root, event_sha, base, head, case):
+            # Exercise both directions of the image test's dependency on the guide.
+            for reviewed, changed in ((GUIDE, SMOKE), (SMOKE, GUIDE)):
+                git("switch", "--detach", "-q", event_sha)
+                path = root / reviewed
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("new\n")
+                git("add", reviewed)
+                git("commit", "-qm", "proposal")
+                head = git("rev-parse", "HEAD")
+                git("update-ref", "refs/remotes/pr/head", head)
+                git("switch", "--detach", "-q", base)
+                other = root / changed
+                other.parent.mkdir(parents=True, exist_ok=True)
+                other.write_text("changed recovery command\n")
+                git("add", changed)
+                git("commit", "-qm", "updated commands")
+                advance = git("rev-parse", "HEAD")
+                self.assertEqual(git("merge-base", advance, head), git("merge-base", base, head))
+                git("switch", "--detach", "-q", base)
+                for case in ("commands-cached", "commands-refreshed"):
+                    with self.subTest(case=case, path=reviewed), tempfile.TemporaryDirectory() as tmp:
+                        self.rehearse(Path(tmp), root, event_sha, base, head, case, reviewed, changed, advance)
+
+    def rehearse(self, tmp, root, event_sha, base, head, case,
+                 reviewed="cli/test.ts", changed=None, advance=None):
         api = Service()
         api.base = api.main = base
         api.pr["base"]["sha"] = base
         api.pr["head"]["sha"] = head
-        api.rows["pulls/3/files"] = [dict(file("cli/test.ts"), status="added", deletions=0,
+        api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
         event = command()
         event["comment"]["body"] = "/review"
@@ -121,16 +149,16 @@ class Workflow(unittest.TestCase):
                     (tmp / "codex-output.json").write_text(json.dumps(sample_result(base, head)))
                     stage(run.entrypoint, "validate", **settings)
                     if case != "fresh":
-                        api.main = "e" * 40
-                        if case == "unrelated-refreshed":
+                        api.main = advance or "e" * 40
+                        if case.endswith("-refreshed"):
                             api.pr["base"]["sha"] = api.main
                         for sha in (base, api.main):
                             api.bases[f"compare/{sha}...{head}?per_page=1"] = event_sha
-                        delta = "cli/other.ts" if case == "overlap" else "web/app.ts"
+                        delta = changed or ("cli/other.ts" if case == "overlap" else "web/app.ts")
                         api.deltas[f"compare/{base}...{api.main}?per_page=1"] = dict(
                             status="diverged" if case == "rewrite" else "ahead",
                             merge_base_commit={"sha": base},
-                            files=[] if case == "incomplete" else [file(delta)],
+                            files=[] if case == "incomplete" else [dict(file(delta), status="added" if changed else "modified")],
                         )
                     publish.return_value = dict(id=8, commit_id=head, state="COMMENTED")
                     outcome = stage(run.entrypoint, "deliver", REVIEW_TOKEN="fixture",
@@ -156,4 +184,4 @@ class Workflow(unittest.TestCase):
                 reason = "cancelled" if case == "cancel" else "head" if case in ("push", "lost-check") else "base"
                 for expected in (status.REASONS[reason], "#issuecomment-80", "actions/runs/100"):
                     self.assertIn(expected, calls[-1][2]["body"])
-            print(f"Review rehearsal {case} delivered={delivered} check=100 eyes=cleared")
+            print(f"Review rehearsal {case} {reviewed} delivered={delivered} check=100 eyes=cleared")

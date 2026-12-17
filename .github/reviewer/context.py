@@ -88,6 +88,10 @@ def unchanged_scope(api, pr, current):
         # even when CI exercises these parts with separate jobs.
         if any(name.startswith(("web/", "image/", "crates/")) for name in names):
             jobs.add("standalone-image")
+        # The image smoke test checks the exact recovery commands in this guide.
+        if ("docs/self-hosting/backups-and-upgrades.md" in names
+                or any(name.startswith("image/") for name in names)):
+            jobs.add("migration-guide")
         return jobs
 
     return consumers(changed).isdisjoint(consumers(reviewed))

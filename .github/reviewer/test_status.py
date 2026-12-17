@@ -163,6 +163,13 @@ from test_review import Service
 import os, runpy, sys, transport
 def service(*args):
     api = Service()
+    if os.environ.get("PERMISSION_ERROR"):
+        def unavailable(path):
+            assert path == "collaborators/owner/permission"
+            if os.environ["PERMISSION_ERROR"] == "timeout":
+                raise TimeoutError("permission read timeout")
+            raise transport.HTTPFailure(int(os.environ["PERMISSION_ERROR"]))
+        api.get = unavailable
     if os.environ.get("REVOKED"):
         api.roles["owner"] = "read"
     if sys.argv[1] == "finish":
@@ -201,6 +208,16 @@ runpy.run_module("status", run_name="__main__")
             self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE"])
             self.assertTrue(writes[-1][1].endswith("issues/comments/80/reactions/71"))
             print("Cancelled startup after access loss removed only the owned reaction")
+            for error in ("403", "503", "timeout"):
+                calls.write_text("")
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                        JOB_RESULT="skipped", REVIEW_STATE="", PERMISSION_ERROR=error)
+                self.assertIn(error, failure.exception.stderr.decode())
+                writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE"])
+                self.assertTrue(writes[-1][1].endswith("issues/comments/80/reactions/71"))
+                print(f"Permission read {error} propagated after owned reaction cleanup only")
             # The first runner persists the original target before check allocation.
             run("begin")
             recorded = output.read_text().splitlines()

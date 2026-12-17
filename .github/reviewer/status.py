@@ -183,18 +183,21 @@ def main(stage):
         if not env.get("TARGET"):
             # No target means progress could not start. Revalidate before
             # clearing the reaction or reporting a startup failure.
-            api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
+            authorized = False
             try:
+                api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
                 requester(api, event)
+                authorized = True
             except Skip:
-                # The requester may have lost access after we posted eyes.
-                # Only remove our reaction on this exact event. Never allocate
-                # a check or publish anything on this recovery path.
-                try:
-                    clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
-                except (RuntimeError, subprocess.TimeoutExpired):
-                    print("::warning::Could not clear the review reaction")
                 return
+            finally:
+                # A role change or failed permission read must not strand
+                # the owned reaction. Keep transport errors visible to Actions.
+                if not authorized:
+                    try:
+                        clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
+                    except (RuntimeError, subprocess.TimeoutExpired):
+                        print("::warning::Could not clear the review reaction")
         finish(int(event["issue"]["number"]), url, env)
 
 
