@@ -48,6 +48,13 @@ monitor guards, the other commits individual writes. With no turn available the 
 returns busy. If a later write fails, the handler tries to undo its earlier writes while
 it still holds the lock. This is not a single transaction across the SLO and both alerts.
 
+`PgScrapeStore` (`src/metric_scrape.rs`, feature `api`) stores metric scrape endpoints in
+`metric_scrape_endpoints`; the server serves the scrape routes and runs the minute's scrapes from
+it. An add counts and inserts under a transaction-scoped advisory lock on the table, so adds at
+once never pass the limit. A claim sets `last_scrape_at` only when the last scrape started at least
+the gap before, so one process scrapes an endpoint in a minute; a scrape's result is recorded only
+when no later one is.
+
 `PgEvaluationStore` (`src/evaluations.rs`) is `struct-api`'s `EvaluationStore`: the latest-evaluation
 read over `monitors` and `monitor_evaluation_outcomes`. A read is one read-only, repeatable-read
 transaction with a two-second statement timeout; the outcome's service projection is read in SQL, so
@@ -159,8 +166,8 @@ scripts/test-postgres.sh down
 [`scripts/store-tests.sh`](../../scripts/store-tests.sh), run from `struct/`, runs these suites
 through PgBouncer with every other crate's tests that need PostgreSQL or ClickHouse, and
 removes its containers when it ends.
-`tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs`, `tests/slos_postgres.rs` and
-`tests/dashboards_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
+`tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs`, `tests/slos_postgres.rs`,
+`tests/dashboards_postgres.rs` and `tests/metric_scrape_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
 above runs `tests/postgres.rs` alone.
 
 `tests/evaluations_postgres.rs` runs `PgEvaluationStore` the same way: every recorded case of the
@@ -194,6 +201,10 @@ copy of the server holds (`slos:<schema>`) taking the last place once; a second 
 refused at once while the first holds its lock; no lock on a pool of one, and on a pool of two one
 lock across every schema on it; two schemas keeping their own SLOs, names, limits and locks; and a
 write under a lock whose connection ended rolled back as `LockLost`.
+
+`tests/metric_scrape_postgres.rs` runs `PgScrapeStore` the same way: endpoints stored, listed by
+name, turned off and removed; a taken name refused; eight adds at once never past the limit; six
+claims of one endpoint's minute won once; and an older scrape's result never replacing a newer one.
 
 They check that an empty database reaches the last migration with nothing in `public`; that a
 second start changes nothing (catalog, ledger and rows); that eight starts at once apply the

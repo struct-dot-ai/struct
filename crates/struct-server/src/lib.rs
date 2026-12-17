@@ -11,6 +11,7 @@
 //! - [`keys`]: ingest's key check over the API's key store. [`definitions`]: the encoding
 //!   definitions compact Observation batches decode against, from PostgreSQL. [`readiness`]:
 //!   `/readyz` and `/healthz`. [`logging`]: lines that name their role and never hold a key.
+//! - [`metrics`]: where the server writes metric points of its own, where ingest hands telemetry on.
 //! - [`web`]: the web app's build, served beside the API.
 
 pub mod api;
@@ -22,8 +23,10 @@ pub mod ingest;
 pub mod kafka;
 pub mod keys;
 pub mod logging;
+pub mod metrics;
 pub mod observations;
 pub mod readiness;
+pub mod scrape;
 pub mod server;
 pub mod stores;
 pub mod web;

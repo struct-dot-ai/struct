@@ -2503,12 +2503,14 @@ dependencies = [
  "serde_json",
  "sil-core",
  "struct-alerts",
+ "struct-credentials",
  "struct-monitor-evaluator",
  "struct-monitors",
  "struct-monitors-test-store",
  "struct-notify",
  "struct-observation-codec",
  "struct-ql",
+ "struct-scrape",
  "struct-telemetry",
  "tokio",
  "tokio-rustls",
@@ -2539,6 +2541,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "struct-alerts",
  "struct-api",
  "struct-monitor-evaluator",
  "struct-monitors",
@@ -2722,6 +2725,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "struct-scrape"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "flate2",
+ "opentelemetry-proto",
+ "prost",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "struct-credentials",
+ "struct-notify",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "struct-server"
 version = "0.1.0"
 dependencies = [
@@ -2746,6 +2770,7 @@ dependencies = [
  "struct-notify",
  "struct-observation-codec",
  "struct-observations",
+ "struct-scrape",
  "struct-store",
  "struct-telemetry",
  "tokio",
@@ -2767,6 +2792,7 @@ dependencies = [
  "sqlx",
  "struct-api",
  "struct-ql",
+ "struct-scrape",
  "struct-telemetry",
  "tokio",
  "tracing",

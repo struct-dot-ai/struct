@@ -73,6 +73,30 @@ entries. Check the exit code before using the result. If a page is stale or inco
 the whole command. The snapshot supports up to 10,000 Observations and 32 MiB of unique
 definition records. Use `struct observations verify <scope-id>` to check live delivery.
 
+## Check Observations before merging a refactor
+
+From a Node package directory or a Python import root, choose the scope for your service and environment.
+
+```sh
+struct observations scopes --json
+struct observations check --root . --scope "$SCOPE_ID" --json
+```
+
+For CI, export one snapshot and check it against both source trees. Your CI system
+chooses the revisions. Keep the snapshot private and stop if the export fails.
+
+```sh
+struct observations status "$SCOPE_ID" --snapshot --json > snapshot.json &&
+  struct observations check --root ./before --file snapshot.json --json > before.json &&
+  struct observations check --root ./after --file snapshot.json --json > after.json
+```
+
+Compare `status` by `observationId`. Renaming a parameter can break a capture or
+cause a different `selectedDefinitionId` to bind. An exit code of zero means the
+report completed. Review `unknown` and `unsupported` separately. The checker runs
+locally without starting the application. Confirm delivery with fresh traffic and
+`struct observations verify` after deployment.
+
 ## Moving to CLI 7
 
 For MCP setup, replace bare `struct connect` or `struct connect --agent claude_code` with `struct mcp install --client claude --print`. Replace `struct connect --agent cursor` with `struct mcp install --client cursor --print`. Omit `--print` to apply the configuration. Replace `struct connect --agent other_mcp` with `struct mcp url` and enter the URL in your client. Use `struct connect <provider>` for Cloud integrations.
