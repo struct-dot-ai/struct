@@ -54,6 +54,11 @@ jobs:
     if: needs.begin.result == 'success' && needs.begin.outputs.head != '' && github.run_attempt == 1
     outputs:
       review_state: ${{ steps.deliver.outputs.review_state }}
+    # Serialize collection through delivery. Each fresh review must see the
+    # preceding receipt before it decides whether to supersede an approval.
+    concurrency:
+      group: struct-review-feedback-${{ github.event.issue.number }}
+      cancel-in-progress: false
     environment: struct-review
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -73,7 +78,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_HEAD: ${{ needs.begin.outputs.head }}
         run: python3 -B .github/reviewer/run.py collect
-      - name: Verify the requested source and prepare read-only context
+      - id: source
+        name: Verify the requested source and prepare read-only context
         if: steps.collect.outputs.eligible == 'true'
         env:
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -84,7 +90,7 @@ jobs:
           git fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"
           python3 -B .github/reviewer/source.py
       - name: Review trusted base and proposed Git objects
-        if: steps.collect.outputs.eligible == 'true'
+        if: steps.source.outputs.current == 'true'
         timeout-minutes: 30
         uses: openai/codex-action@52fe01ec70a42f454c9d2ebd47598f9fd6893d56 # v1.11
         with:
@@ -102,10 +108,10 @@ jobs:
           output-schema-file: ${{ runner.temp }}/review-schema.json
           output-file: ${{ runner.temp }}/codex-output.json
       - name: Bind the structured response to the requested commits
-        if: steps.collect.outputs.eligible == 'true'
+        if: steps.source.outputs.current == 'true'
         run: python3 -B .github/reviewer/run.py validate
       - id: app
-        if: steps.collect.outputs.eligible == 'true'
+        if: steps.source.outputs.current == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.STRUCT_REVIEW_CLIENT_ID }}
@@ -114,7 +120,7 @@ jobs:
           permission-pull-requests: write
       - id: deliver
         name: Recheck the revision and submit the policy decision
-        if: steps.collect.outputs.eligible == 'true'
+        if: steps.source.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_TOKEN: ${{ steps.app.outputs.token }}

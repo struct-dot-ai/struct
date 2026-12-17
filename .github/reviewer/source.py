@@ -9,6 +9,10 @@ from findings import SHA
 from mapper import map_changes
 
 
+class StaleRevision(ValueError):
+    """The requested head changed after metadata collection."""
+
+
 def prepare_source(root, directory):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root)
@@ -16,8 +20,10 @@ def prepare_source(root, directory):
     metadata = json.loads((directory / "pr.json").read_text())
     base, head = metadata["base_sha"], metadata["head_sha"]
     for ref, expected in (("HEAD", base), ("refs/remotes/pr/head", head)):
-        if not SHA.fullmatch(expected) or git("rev-parse", "--verify", ref).strip().decode() != expected:
-            raise ValueError("Review revision changed. Request a fresh review.")
+        if not SHA.fullmatch(expected):
+            raise ValueError("Invalid review revision")
+        if git("rev-parse", "--verify", ref).strip().decode() != expected:
+            raise StaleRevision("Review revision changed. Request a fresh review.")
 
     # Include both paths of moves. Only trusted base files supply mappings.
     comparison = f"{base}...{head}"
@@ -37,4 +43,10 @@ def prepare_source(root, directory):
 
 
 if __name__ == "__main__":
-    prepare_source(Path.cwd(), Path(os.environ["RUNNER_TEMP"]))
+    try:
+        prepare_source(Path.cwd(), Path(os.environ["RUNNER_TEMP"]))
+    except StaleRevision as stale:
+        print(stale)
+    else:
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("current=true", file=output)

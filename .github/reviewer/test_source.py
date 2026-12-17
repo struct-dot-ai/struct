@@ -10,12 +10,19 @@ import unittest
 from unittest.mock import patch
 
 import run
-from source import prepare_source
+from source import StaleRevision, prepare_source
 from test_review import Service, command
 from test_verdict import finding, sample_result
 
 
 class GitReview(unittest.TestCase):
+    def test_delivery_is_serialized_and_requires_a_current_checkout(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
+        feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
+        self.assertIn("group: struct-review-feedback-${{ github.event.issue.number }}\n", feedback)
+        self.assertIn("cancel-in-progress: false", feedback)
+        self.assertEqual(feedback.count("if: steps.source.outputs.current == 'true'"), 4)
+
     def test_large_divergent_review(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -54,7 +61,7 @@ class GitReview(unittest.TestCase):
                 prepare_source(root, directory)
 
             for left, right in ((head, head), (base, base)):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(StaleRevision):
                     bind(left, right)
             bind(base, head)
             mapping = json.loads((directory / "mapping.json").read_text())
