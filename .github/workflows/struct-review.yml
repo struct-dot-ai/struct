@@ -63,9 +63,13 @@ jobs:
           allow-users: ${{ github.actor }}
           openai-api-key: ${{ secrets.STRUCT_REVIEW_AZURE_KEY }}
           responses-api-endpoint: https://${{ vars.STRUCT_REVIEW_AZURE_RESOURCE }}.openai.azure.com/openai/v1/responses
-          codex-version: 0.160.1
-          model: gpt-6.1-sol
+          # gpt-6.3-astra needs Codex CLI 0.177.0 or newer.
+          codex-version: 0.178.0
+          model: gpt-6.3-astra
           effort: high
+          # Newer CLIs run `codex exec` with on-request approval and reject every
+          # request. Keep the earlier behavior: run only sandboxed commands.
+          codex-args: '["--config", "approval_policy=\"never\""]'
           permission-profile: ':read-only'
           safety-strategy: drop-sudo
           codex-home: ${{ runner.temp }}/codex-home
