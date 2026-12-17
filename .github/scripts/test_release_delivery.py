@@ -12,13 +12,14 @@ import tomllib
 import unittest
 from pathlib import Path
 
+import release
 import release_image
 
 WORKFLOW = Path(".github/workflows/release.yml").read_text()
 
 
 class ReleaseOutcome(unittest.TestCase):
-    def outcome(self, expected, selection=True, event="release", **changes):
+    def outcome(self, expected, event="release", **changes):
         program = textwrap.dedent(
             WORKFLOW.split("  outcome:\n")[1].split("run: |\n")[1]
         )
@@ -29,8 +30,6 @@ class ReleaseOutcome(unittest.TestCase):
             GITHUB_REF_NAME="tag",
             GITHUB_SHA="sha",
             PRODUCT="node",
-            SELECTED_TAG="tag" if selection else "",
-            SELECTED_SHA="sha" if selection else "",
             WRITERS="skipped:skipped:skipped",
             BUILT="success",
             VERIFIED="success",
@@ -43,26 +42,87 @@ class ReleaseOutcome(unittest.TestCase):
         )
         self.assertEqual(result.returncode, expected, result)
 
-    def test_dispatch_and_disabled(self):
+    def test_dispatch_never_writes(self):
         self.outcome(0, event="workflow_dispatch")
-        self.outcome(0, selection=False)
         self.outcome(1, event="workflow_dispatch", WRITERS="success:skipped:skipped")
-        self.outcome(1, VERIFIED="failure", selection=False)
+        self.outcome(1, event="workflow_dispatch", VERIFIED="failure")
 
     def test_release_requires_one_correct_writer(self):
+        # A published release always publishes; no writer is a blocked release.
         self.outcome(1)
-        self.outcome(1, SELECTED_SHA="other")
+        self.outcome(1, VERIFIED="failure")
         self.outcome(1, WRITERS="success:skipped:success")
         self.outcome(1, WRITERS="failure:skipped:skipped")
-        for p, states in {
+        writers = {
             "node": "success:skipped:skipped",
             "cli": "success:skipped:skipped",
             "python": "skipped:success:skipped",
             "native": "skipped:success:skipped",
             "image": "skipped:skipped:success",
-        }.items():
+        }
+        for p, states in writers.items():
             self.outcome(0, PRODUCT=p, WRITERS=states)
-            self.outcome(1, PRODUCT=p, WRITERS=states, SELECTED_TAG="other")
+            for other in set(writers.values()) - {states}:
+                self.outcome(1, PRODUCT=p, WRITERS=other)
+
+    def test_every_publishing_environment_requires_another_reviewer(self):
+        program = textwrap.dedent(
+            WORKFLOW.split("Require another person's approval in every publishing environment")[1]
+            .split("run: |\n", 1)[1]
+            .split("\n\n", 1)[0]
+        )
+        environments = program.split("for environment in ", 1)[1].split(";", 1)[0].split()
+        # The guard covers the environment of every product a release tag can select.
+        self.assertIn("environment: npm-${{ needs.plan.outputs.product }}", WORKFLOW)
+        self.assertIn("environment: pypi-${{ needs.plan.outputs.product }}", WORKFLOW)
+        self.assertIn("environment: container\n", WORKFLOW)
+        publishing = {"node": "npm", "cli": "npm", "python": "pypi", "native": "pypi"}
+        self.assertEqual(
+            sorted(environments),
+            sorted(
+                f"{publishing[product]}-{product}" if product in publishing else "container"
+                for product, _, _ in release.PRODUCTS.values()
+            ),
+        )
+        gate = {
+            "type": "required_reviewers",
+            "prevent_self_review": True,
+            "reviewers": [{"type": "Team", "reviewer": {"slug": "example"}}],
+        }
+        branch = {"type": "branch_policy"}
+        # GitHub's API stub: one JSON file per environment; a missing file is a failed request.
+        stub = 'gh() { cat "$2" 2>/dev/null || { echo "HTTP 404" >&2; return 1; }; }\n'
+        for label, change, expected in (
+            ("configured", {}, 0),
+            ("admin bypass is not checked", {"can_admins_bypass": True}, 0),
+            ("self-review allowed", {"protection_rules": [{**gate, "prevent_self_review": False}, branch]}, 1),
+            ("no reviewers", {"protection_rules": [{**gate, "reviewers": []}]}, 1),
+            ("no reviewer rule", {"protection_rules": [branch]}, 1),
+            ("no rules", {"protection_rules": []}, 1),
+            ("unreadable", None, 1),
+        ):
+            for broken in environments:
+                with self.subTest(label=label, environment=broken), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    for environment in environments:
+                        body = {"name": environment, "can_admins_bypass": False, "protection_rules": [gate, branch]}
+                        if environment == broken:
+                            if change is None:
+                                continue
+                            body.update(change)
+                        path = root / "repos/struct-dot-ai/struct/environments" / environment
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_text(json.dumps(body))
+                    result = subprocess.run(
+                        ["bash", "-c", stub + program],
+                        cwd=root,
+                        env=dict(os.environ, GITHUB_REPOSITORY="struct-dot-ai/struct"),
+                        capture_output=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result)
+                    if expected:
+                        self.assertIn(f"Environment {broken} must".encode(), result.stdout)
 
     def test_pypi_requires_one_available_file_per_receipt_entry(self):
         program = textwrap.dedent(

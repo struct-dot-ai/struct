@@ -21,7 +21,7 @@ import { Plot } from '../services/RangeChart';
 import { useSession } from '../session';
 import { exploreApi, exploreTransport } from './api';
 
-/** Create monitor on a chart is offered to an administrator key. */
+/** Create monitor on a chart is offered to a person with the admin role. */
 function AdminPermission({ children }: { children: (canConfigure: boolean) => ReactNode }) {
   const { me } = useSession();
   return children(me.permission === 'admin');
@@ -41,17 +41,17 @@ function ExplorePlot(props: ExplorePlotProps) {
  * dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
-  const { key, signal } = useSession();
+  const { csrf, signal } = useSession();
   const { search } = useLocation();
   const source = useMemo<ExploreSource>(
     () => ({
       read: exploreTransport(signal),
-      api: exploreApi(key),
+      api: exploreApi(csrf),
       Plot: ExplorePlot,
       MonitorPermission: AdminPermission,
       newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
     }),
-    [key, signal]
+    [csrf, signal]
   );
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const initial = useMemo(() => readExploreLink(params), [params]);

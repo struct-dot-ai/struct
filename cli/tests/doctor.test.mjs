@@ -242,6 +242,30 @@ for (const selfHosted of [false, true]) {
     return json.data;
   };
 
+  test(mode + ' recognizes Node fetch spans from Undici without inferring Observation readiness', async () => {
+    // Model one ordinary span. Derive the count from the actual scope filter.
+    for (const [scopeName, expected] of [
+      ['@opentelemetry/instrumentation-undici', 'scope_seen'],
+      ['example-client', 'unknown'],
+    ]) {
+      serve({
+        response: ({ queries }) => {
+          const http = queries.find((query) => query.name === 'http' && query.signal === 'traces');
+          const scopes = http?.filter.match(/scope\.name IN \(([^)]+)\)/)?.[1].split(/,\s*/) ?? [];
+          const values = http
+            ? { spans: 1, http: scopes.includes(`'${scopeName}'`) ? 1 : 0 }
+            : { logs: 0 };
+          return { body: { ok: true, result: { rows: [{ values }] } } };
+        },
+      });
+      const { telemetry, observations } = await report();
+      assert.equal(telemetry.spans, 1);
+      assert.equal(telemetry.httpInstrumentation, expected);
+      assert.equal(observations.targetPreparation, 'unknown');
+      assert.equal(observations.configurationPolling, 'unknown');
+    }
+  });
+
   test(mode + ' distinguishes failed target binding from output errors alongside captures', async () => {
     const good = { observationId: 'live', enabled: true, status: 'delivering', traceCount: 1 };
     for (const [key, failed] of [
@@ -289,7 +313,9 @@ for (const selfHosted of [false, true]) {
 
   test(mode + ' distinguishes metrics, truncated verification and inactive baselines', async () => {
     serve({ evidence: { observations: [{ metricsSeen: ['checkout'] }] } });
-    const metric = (await report()).observations;
+    const targeted = 'struct observations verify <scope-id> --observation <id>';
+    const { observations: metric, guidance: completeGuidance } = await report();
+    assert.ok(!completeGuidance.some((line) => line.includes(targeted)));
     assert.equal(metric.delivery, 'metric_name_seen');
     assert.equal(metric.targetPreparation, 'unknown');
     for (const evidence of [
@@ -298,7 +324,8 @@ for (const selfHosted of [false, true]) {
       { observations: [{ metricsTruncated: true }] },
     ]) {
       serve({ evidence });
-      const partial = (await report()).observations;
+      const { observations: partial, guidance } = await report();
+      assert.ok(guidance.some((line) => line.includes(targeted)));
       assert.equal(partial.verification, 'partial');
       assert.equal(partial.delivery, 'unknown');
     }

@@ -423,6 +423,10 @@ fn decode(text: &str) -> String {
 /// An all-native Observation batch of `count` events of one definition, the definition's
 /// canonical text, as the SDK would send them.
 pub fn native_batch(count: usize) -> (Vec<u8>, String) {
+    native_batch_for(count, "checkout", 6)
+}
+
+pub fn native_batch_for(count: usize, service: &str, seed: u8) -> (Vec<u8>, String) {
     use struct_observation_codec::format2::{
         AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
     };
@@ -436,12 +440,9 @@ pub fn native_batch(count: usize) -> (Vec<u8>, String) {
     let header = BatchHeader {
         stream_id: [5; 16],
         sequence: 1,
-        seed: [6; 16],
+        seed: [seed; 16],
         base_time_ns: now,
-        resource: &[(
-            "service.name",
-            AttributeValue::Scalar(Value::Str("checkout")),
-        )],
+        resource: &[("service.name", AttributeValue::Scalar(Value::Str(service)))],
         resource_schema_url: "",
         scope: Scope {
             name: "struct.capture",

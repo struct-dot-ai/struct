@@ -16,8 +16,11 @@ A member who calls a route that needs an admin gets `403` with the code `admin_r
 
 ## Make the first admin
 
-The administrator key makes the first account, once. Use the CLI, logged in with the
-administrator key:
+The administrator key makes the first account, once. The easiest way is the web app: open Struct
+in a browser while it has no account, and it asks for the administrator key, your name, your email
+address and a password. The key is used for that step only; the page does not keep it.
+
+Or use the CLI, logged in with the administrator key:
 
 ```bash
 struct --profile local setup admin --email ada@example.com --name Ada
@@ -56,6 +59,9 @@ privately: anyone with the link can use it once.
 struct --profile local members invite grace@example.com --role member
 ```
 
+In the web app, an admin opens **Members** from the account menu, chooses **Invite**, and copies the
+link. The page shows it once. Admins also change roles, revoke invitations and remove people there.
+
 The person opens the link and chooses a password. The link works for 7 days.
 `struct members invites list` shows pending invitations and `struct members invites revoke <id>`
 stops one at once.
@@ -80,6 +86,8 @@ admin (`409 last_admin`).
 ```bash
 struct --profile local members reset-password grace@example.com
 ```
+
+In the web app, an admin chooses **Reset password** next to the person on **Members**.
 
 This prints a one-time link that works for 7 days. Using it sets a new password and ends all of
 that person's sessions. People who know their password can change it with
@@ -113,12 +121,46 @@ After 5 wrong passwords in a row, an account refuses every password for 15 minut
 password, a locked account and an unknown email get the same answer: `401` with the code
 `invalid_credentials`.
 
+## Sign in to the CLI
+
+People with an account can sign the CLI in as themselves, without a key:
+
+```bash
+struct login --profile local --mode self-hosted --server https://struct.example.com --device
+```
+
+The CLI prints a link and a code such as `BCDF-GHJK`. Open the link on any device, sign in to
+Struct, check that the code matches and approve it. The CLI then works with your role: an admin's
+CLI can do what an admin can, and a member's what a member can. The code works for 10 minutes.
+
+The CLI keeps a token of its own, which ends:
+
+- after 30 days without use, or 90 days after sign-in;
+- at `struct logout`, which signs it out on the server;
+- when you are removed, or your password changes or is reset.
+
+Only a person signed in to the web app can approve a code, and only for themselves. Agents and
+other programs use [keys](keys.md); the [MCP server](mcp.md) takes keys only.
+
+The device login follows RFC 8628, with the same paths as Struct Cloud:
+
+| Route | What it does |
+|---|---|
+| `GET /.well-known/oauth-authorization-server` | Where the CLI asks for a code and polls |
+| `POST /api/oauth/device/authorize` | A form with `client_id=struct-cli`. Answers the device code, the code to show and the link |
+| `POST /api/oauth/token` | The CLI polls with its device code. Until approval: `400` with `authorization_pending`, `slow_down`, `access_denied` or `expired_token` |
+| `POST /api/oauth/device/verify` | `{"userCode"}`: what asked for this code. Signed-in people only |
+| `POST /api/oauth/device/approve` | `{"userCode", "approved"}`: approve or deny it for yourself. Signed-in people only |
+
+At most 100 codes wait for approval at once; another request gets `429` with `Retry-After`.
+
 ## What Struct keeps
 
-Struct stores an Argon2id hash of each password, and a hash of each session's and each link's
-token, never the secrets themselves. It keeps a record of every sign-in, sign-out, setup,
-invitation, role change, removal and password change, with who did it and the outcome, in the
-`account_audit` table and in its log. That record never holds a password or a token.
+Struct stores an Argon2id hash of each password, and a hash of each session's, each link's and
+each device code's token, never the secrets themselves. It keeps a record of every sign-in,
+sign-out, setup, invitation, role change, removal, password change and device login, with who did
+it and the outcome, in the `account_audit` table and in its log. That record never holds a
+password or a token.
 
 The [MCP server](mcp.md) takes keys only. Agents get a key from an admin, made with the CLI or the
 API ([Keys](keys.md)).

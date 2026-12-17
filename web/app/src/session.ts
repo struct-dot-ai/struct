@@ -1,8 +1,11 @@
 import { createContext, useContext } from 'react';
 import type { MeResponse } from './api';
 
-/** A signed-in key and whose it is. It lives in the page's memory and nowhere else. */
-export type Session = { key: string; me: MeResponse };
+/**
+ * A signed-in person: the CSRF token of their session and who they are. The session itself is the
+ * server's cookie, which the page cannot read; the CSRF token lives in the page's memory only.
+ */
+export type Session = { csrf: string; me: MeResponse };
 
 export type SignedIn = Session & { signal: AbortSignal; signOut: () => void };
 

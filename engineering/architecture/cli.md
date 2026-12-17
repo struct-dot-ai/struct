@@ -226,16 +226,23 @@ Verified by: [Core scope handling](../../cli/tests/core.test.mjs)
 
 ## CLI-API-3 — Route Cloud calls by method and path
 
-Generate the Cloud observability table from the exact intersection of method and path templates
-in the two inputs. Apply it per request relative to `/api`. Ignore query strings and a trailing
+Generate the Cloud observability table from the [endpoint inventory](../../crates/struct-api/contract/endpoints.json).
+Select `first_release` routes in the hosted groups for API keys, dashboards, ingest keys,
+monitors, notification groups, Observations, SLOs and telemetry. Review new groups before
+routing their requests to a separate origin. The two client contracts cover different
+subsets of those routes. For example, the Cloud client exposes six dashboard operations
+that the self-hosted CLI does not expose.
+
+Apply the table per request relative to `/api`. Ignore query strings and a trailing
 slash. Match a parameter to one nonempty segment, except that an Observation detail read allows
 the final ID to span segments. Keep static GET routes for phone numbers and PagerDuty services
-on the main API even though they resemble notification group IDs. Cloud-only operations such
-as telemetry usage also stay there. Core uses a single origin without this adapter.
+on the main API even though they resemble notification group IDs. Telemetry usage also stays there. Core uses a single origin without this adapter.
 
 See `isObservabilityRoute`, `route every projected operation to the correct Cloud origin`,
 `sign-in, /me, MCP and the later operations stay on the API server` and
 `each call reaches its server with the login and the CLI’s version`.
+
+Verified by: [Cloud route generation](../../cli/scripts/generate.mjs)
 
 Verified by: [route matching](../../cli/src/api/observability-routes.ts)
 
