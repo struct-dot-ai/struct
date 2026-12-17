@@ -115,12 +115,12 @@ Delivery checks GitHub's current hunks for placement and completeness. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
 Findings and decision questions share a limit of 40 inline comments per review.
 The reviewer keeps additional findings and questions with their locations in
-the review body or the linked Actions run summary and withholds automatic approval
-when the inline limit is exceeded. If the rendered report exceeds 32,000 bytes,
-the reviewer links the full report in the run summary and withholds approval.
-Omitting a prior requirement or decision without resolving it makes the review
-incomplete. The reviewer keeps earlier rules and open blockers, ignores proposed
-resolutions and records new blockers. Oversized incomplete reports preserve
+the review body or the linked Actions run summary. Placement alone does not affect
+severity. If the rendered report exceeds 32,000 bytes, the reviewer links the
+full report in the run summary and withholds approval. A complete review evaluates
+earlier findings again. Omitting an earlier decision without explaining its
+withdrawal makes the review incomplete. Incomplete reviews preserve earlier
+decisions and record new blockers. Oversized incomplete reports preserve
 all finding text and locations in the run summary, including informational notes.
 If a complete review exceeds the history budget, the report preserves informational
 notes and their locations while the history keeps decisions, requirements and open
@@ -131,27 +131,24 @@ A CI link needs a matching successful job on this head and an observation. The r
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.
 
-The validator looks for a completed outcome on the same line as its revision
-or step link. It checks simple elapsed-time limits in seconds or milliseconds.
-For other outcomes, use the same subject, verb and result in the expectation and
-observation. The comparison handles common verb forms and number words. A materially
-different description needs human review. A reviewer still needs to compare
-the observation with the expected behavior and inspect the underlying evidence.
+The reviewer compares observations, including measurements and units, to the
+expected outcome and reports missing or contradictory evidence as a warning
+or error. The delivery step uses finding severity across inline and summary
+comments. It does not parse prose for pass phrases or infer coverage from job names.
 
 ## Approval safeguards
 
-Require dismissal of stale approvals on new commits in the active main ruleset. This
-covers the interval between the final API read and GitHub accepting a review. Preserve
-one independent review, code-owner review, conversation resolution and CI Status.
-Run this read-only preflight with an account that can read effective rules.
+Keep independent review, code-owner review, conversation resolution and CI Status
+enabled on main. Dismissing stale reviews protects the interval after the last
+API read. When it is disabled, verify the approved commit before merging.
+Audit these settings separately with an account that can read effective rules.
 
 ```sh
 gh api repos/struct-dot-ai/struct/rules/branches/main | python3 .github/reviewer/rollout.py
 ```
 
-In approval mode the delivery step checks the current rules for each eligible review.
-GitHub enforces successful CI Status and conversation resolution at merge.
-It posts a comment for an ineligible change or incomplete protections. If this App
+The audit is independent of review delivery. GitHub enforces the configured
+merge rules. The reviewer comments on ineligible changes. If this App
 already approved the same commit, a later adverse verdict requests changes so the
 older approval cannot stand. A failed API
 request stops delivery. A green workflow alone never counts as an approval. Confirm
