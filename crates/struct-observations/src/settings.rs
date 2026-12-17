@@ -27,3 +27,7 @@ pub const BATCH_BYTES_IN_FLIGHT: usize = 256 * 1024;
 /// batch of a few KiB can name 256 definitions near 64 KiB each: without it, batches in flight
 /// would hold their own copies of every one. A batch over it reserves all of it.
 pub const DEFINITION_BYTES_IN_FLIGHT: usize = 64 << 20;
+/// What a batch reserves of the unpacked bound for each byte of its packed payload while it is
+/// processed and written: its decoded events and the rows built from them. Compact events of about
+/// 73 bytes held about 820 bytes each while they waited for ClickHouse.
+pub const UNPACKED_PER_PACKED: usize = 12;

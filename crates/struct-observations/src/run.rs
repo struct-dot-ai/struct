@@ -859,6 +859,7 @@ pub async fn run<S, D, O, L, N>(
         counts,
         typed,
         Window::default(),
+        usize::MAX,
         stop,
     )
     .await;
@@ -904,7 +905,13 @@ impl<B: Batch> Lane<B> {
     }
 }
 
-/// [`run`], keeping up to `window` batches in flight.
+/// [`run`], keeping up to `window` batches in flight, and the unpacked copies of the batches being
+/// processed and written within `unpacked_bytes` across the process.
+///
+/// Each batch reserves [`settings::UNPACKED_PER_PACKED`] times its packed size before it is
+/// unpacked, and gives it back once it is written, refused or dropped (a stop, say). A batch over
+/// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
+/// a source that bounds what it holds (the in-process queue) fills, and turns new batches away.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_window<'s, S, D, O, L, N>(
     source: &'s S,
@@ -914,6 +921,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     counts: &mut N,
     typed: &TypedWriter,
     window: Window,
+    unpacked_bytes: usize,
     stop: impl Future<Output = ()>,
 ) where
     S: BatchSource,
@@ -928,7 +936,10 @@ pub async fn run_window<'s, S, D, O, L, N>(
             .then(|| Semaphore::new(collector::REQUESTS_IN_FLIGHT)),
     };
     let counts = Shared(Mutex::new(counts));
-    let definitions = DefinitionBound::new(settings::DEFINITION_BYTES_IN_FLIGHT);
+    let bounds = Bounds {
+        definitions: ByteBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
+        unpacked: ByteBound::new(unpacked_bytes),
+    };
     let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
     let mut in_flight = FuturesUnordered::new();
     // A batch taken that could not start or be set aside: no other batch is taken until it starts.
@@ -964,7 +975,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         dead_letters,
                         &counts,
                         typed,
-                        &definitions,
+                        &bounds,
                         batch,
                         (partition, taken),
                     ));
@@ -985,7 +996,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         dead_letters,
                         &counts,
                         typed,
-                        &definitions,
+                        &bounds,
                         batch,
                         (partition, taken),
                     ));
@@ -1072,14 +1083,21 @@ fn stop_ending(nothing_in_flight: bool) -> &'static str {
     }
 }
 
-/// Room for the definitions of the batches in flight ([`settings::DEFINITION_BYTES_IN_FLIGHT`]),
-/// counted in KiB.
-pub struct DefinitionBound {
+/// What the batches in flight across one process hold at once.
+struct Bounds {
+    /// Definitions' canonical bytes: [`settings::DEFINITION_BYTES_IN_FLIGHT`].
+    definitions: ByteBound,
+    /// Unpacked copies of batches being processed and written.
+    unpacked: ByteBound,
+}
+
+/// Room for what the batches in flight hold (definitions, unpacked copies), counted in KiB.
+pub struct ByteBound {
     kib: tokio::sync::Semaphore,
     total: u32,
 }
 
-impl DefinitionBound {
+impl ByteBound {
     pub fn new(bytes: usize) -> Self {
         let total = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
         Self {
@@ -1105,16 +1123,16 @@ impl DefinitionBound {
     }
 }
 
-/// Room held in a [`DefinitionBound`], released when dropped.
+/// Room held in a [`ByteBound`], released when dropped.
 pub struct Held<'b> {
-    bound: &'b DefinitionBound,
+    bound: &'b ByteBound,
     kib: u32,
 }
 
 impl Held<'_> {
     /// Keep only `bytes` of the room held, releasing the rest now.
     pub fn keep(&mut self, bytes: usize) {
-        let keep = DefinitionBound::kib(bytes, self.bound.total).min(self.kib);
+        let keep = ByteBound::kib(bytes, self.bound.total).min(self.kib);
         self.bound.kib.add_permits((self.kib - keep) as usize);
         self.kib = keep;
     }
@@ -1134,7 +1152,7 @@ async fn written<B, D, O, L, N>(
     dead_letters: &L,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
-    definitions: &DefinitionBound,
+    bounds: &Bounds,
     batch: B,
     place: (u64, u64),
 ) -> ((u64, u64), B)
@@ -1153,7 +1171,7 @@ where
             &batch,
             counts,
             typed,
-            definitions,
+            bounds,
         )
         .await;
     }
@@ -1168,7 +1186,7 @@ async fn handle<B, D, O, L, N>(
     batch: &B,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
-    definitions: &DefinitionBound,
+    bounds: &Bounds,
 ) where
     B: Batch,
     D: Deployment<Context = B::Context>,
@@ -1178,11 +1196,18 @@ async fn handle<B, D, O, L, N>(
 {
     let context = batch.context();
     let payload = batch.payload();
+    // Reserved before the definitions' room, as every batch does, so no two wait on each other;
+    // given back when the batch is written, or when this future is dropped.
+    let _unpacked = bounds
+        .unpacked
+        .reserve(payload.len().saturating_mul(settings::UNPACKED_PER_PACKED))
+        .await;
     let ids = process::encoding_ids(payload);
     // Each attempt reserves room for the largest definitions the IDs could name, and keeps only
     // what they weigh once read; a failed attempt releases it before its backoff.
     let (verdict, _held) = until_ok("definition lookup", || async {
-        let mut held = definitions
+        let mut held = bounds
+            .definitions
             .reserve(ids.len() * struct_observation_codec::MAX_DEFINITION_BYTES)
             .await;
         let verdict = deployment.resolve(context, &ids).await?;
@@ -1217,6 +1242,25 @@ async fn handle<B, D, O, L, N>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_comes_back_when_a_holder_is_dropped_and_a_cancelled_wait_takes_none() {
+        let bound = ByteBound::new(4 * 1024);
+        let held = bound.reserve(3 * 1024).now_or_never().unwrap();
+        // No room for 2 KiB beside 3: the wait is pending, then cancelled.
+        let mut waiting = Box::pin(bound.reserve(2 * 1024));
+        assert!((&mut waiting).now_or_never().is_none());
+        drop(waiting);
+        // The cancelled wait took nothing: 1 KiB is still free, and 4 once the holder is gone.
+        drop(bound.reserve(1024).now_or_never().unwrap());
+        assert!(bound.reserve(2 * 1024).now_or_never().is_none());
+        drop(held);
+        let all = bound.reserve(4 * 1024).now_or_never().unwrap();
+        // A reservation over the bound takes all of it, and waits for all of it.
+        assert!(bound.reserve(64 * 1024).now_or_never().is_none());
+        drop(all);
+        drop(bound.reserve(64 * 1024).now_or_never().unwrap());
+    }
 
     #[test]
     fn dead_letters_are_bounded_per_key_and_reason_per_minute() {

@@ -192,6 +192,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per CPU core, at least `64` (see below) | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
 | `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
 | `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. One more gets `503` with `Retry-After: 2`. Each can take up to 34 MiB of memory while it is unpacked |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 128 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes. Each batch counts 12 times its size in the queue until ClickHouse has stored it; the rest wait in the queue, which answers `503` once it is full. With Kafka, this setting does nothing |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once, 1 to 1000000. One more gets `503`. The [MCP server](mcp.md) at `/mcp` serves as many requests again, and its tools' calls take the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body, from 1024 to 1073741824 bytes. A larger one gets `413` |
@@ -200,7 +201,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 | `STRUCT_MIGRATION_LOCK_WAIT_SECONDS` | `300` | How long a start waits while another copy updates the database tables, 0 to 86400 |
 | `STRUCT_SHUTDOWN_TIMEOUT_SECONDS` | `7` | How long the server may take to stop, 1 to 3600. The supervisor gives it one second more. A longer value makes the whole container's stop longer by as much, so raise `--stop-timeout` too |
 
-Without a setting, the ingest queue, requests in flight and gzip bodies grow with the machine. Struct
+Without a setting, the ingest queue, requests in flight, gzip bodies and unpacked batches grow with the machine. Struct
 counts the CPU cores and memory it may use, including a container's CPU and memory limits, and
 takes the smaller of two sizes:
 
@@ -209,12 +210,16 @@ takes the smaller of two sizes:
 | `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB | 1/32 of memory | 64 MiB |
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 | 1/32 of memory at 2 MiB a request | 64 |
 | `STRUCT_INGEST_GZIP_BODIES` | 4 | 1/16 of memory at 34 MiB a body | 8 |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 128 MiB | 1/16 of memory | 256 MiB |
 
-For example, on 8 cores and 32 GiB of memory the queue holds 256 MiB, and Struct serves 256
-requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 64 MiB, 64 and 8.
-The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
-data. The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its
-value.
+For example, on 8 cores and 32 GiB of memory the queue holds 256 MiB, Struct serves 256 requests
+and unpacks 32 gzip bodies at once, and the batches being written take up to 1 GiB unpacked. On 2
+cores and 8 GiB the values are 64 MiB, 64, 8 and 256 MiB. The queue is what lets Struct ride out a
+few seconds when ClickHouse writes slowly without refusing data. A queued batch is packed: written,
+it takes about twelve times as much memory, so `STRUCT_INGEST_UNPACKED_BYTES` keeps a slow
+ClickHouse from having every queued batch unpacked at once. The log line `ingest is ready to serve`
+shows the ingest values in use, and `the Observation consumer reads ingest's queue` the unpacked
+bound. Set a variable to fix its value.
 
 ## The MCP server
 

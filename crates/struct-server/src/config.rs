@@ -78,6 +78,7 @@ pub const SHUTDOWN_TIMEOUT_SECONDS: &str = "STRUCT_SHUTDOWN_TIMEOUT_SECONDS";
 pub const INGEST_MAX_IN_FLIGHT: &str = "STRUCT_INGEST_MAX_IN_FLIGHT";
 pub const INGEST_QUEUE_BYTES: &str = "STRUCT_INGEST_QUEUE_BYTES";
 pub const INGEST_GZIP_BODIES: &str = "STRUCT_INGEST_GZIP_BODIES";
+pub const INGEST_UNPACKED_BYTES: &str = "STRUCT_INGEST_UNPACKED_BYTES";
 pub const INGEST_NATIVE_BATCHES: &str = "STRUCT_INGEST_NATIVE_BATCHES";
 pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
 pub const API_MAX_BODY_BYTES: &str = "STRUCT_API_MAX_BODY_BYTES";
@@ -309,6 +310,11 @@ pub const SETTINGS: &[Setting] = &[
         meaning: "Gzip request bodies ingest decodes at once, 1 to 4096; one more gets a retryable 503",
     },
     Setting {
+        name: INGEST_UNPACKED_BYTES,
+        default: "128 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
+        meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts 12 times its queued size until ClickHouse answers; the rest wait in the queue",
+    },
+    Setting {
         name: INGEST_NATIVE_BATCHES,
         default: "`on`",
         meaning: "`off` answers every all-native Observation batch with a retryable 503 before it is queued for the Observation consumer",
@@ -448,6 +454,7 @@ pub struct Ingest {
     pub max_in_flight: usize,
     pub queue_bytes: usize,
     pub gzip_bodies: usize,
+    pub unpacked_bytes: usize,
     pub native_batches: bool,
     /// The machine the defaults were sized for ([`crate::machine`]).
     pub machine: Machine,
@@ -692,6 +699,12 @@ impl Config {
             ) as usize,
             gzip_bodies: read.whole(INGEST_GZIP_BODIES, machine.ingest_gzip_bodies(), 1, 4096)
                 as usize,
+            unpacked_bytes: read.whole(
+                INGEST_UNPACKED_BYTES,
+                machine.observation_unpacked_bytes(),
+                MIN_QUEUE_BYTES,
+                1 << 40,
+            ) as usize,
             native_batches: read.switch(INGEST_NATIVE_BATCHES, true),
             machine,
         };
@@ -1347,6 +1360,7 @@ mod tests {
                 max_in_flight: 64,
                 queue_bytes: 64 * 1024 * 1024,
                 gzip_bodies: 8,
+                unpacked_bytes: 256 * 1024 * 1024,
                 native_batches: true,
                 machine: SMALL,
             }
@@ -1416,6 +1430,7 @@ mod tests {
             (INGEST_MAX_IN_FLIGHT, "128"),
             (INGEST_QUEUE_BYTES, "33554432"),
             (INGEST_GZIP_BODIES, "12"),
+            (INGEST_UNPACKED_BYTES, "536870912"),
             (INGEST_NATIVE_BATCHES, "Off"),
             (API_MAX_IN_FLIGHT, "16"),
             (API_MAX_BODY_BYTES, "2048"),
@@ -1492,6 +1507,7 @@ mod tests {
                 max_in_flight: 128,
                 queue_bytes: 32 * 1024 * 1024,
                 gzip_bodies: 12,
+                unpacked_bytes: 512 * 1024 * 1024,
                 native_batches: false,
                 machine: SMALL,
             }
@@ -2062,6 +2078,16 @@ mod tests {
         );
         let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "8")]);
         assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 8));
+        assert_eq!(sized.unpacked_bytes, 1 << 30);
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "268435456")]);
+        assert_eq!(
+            (set.queue_bytes, set.unpacked_bytes),
+            (256 << 20, 256 << 20)
+        );
+        assert_eq!(
+            problems(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "1024")]),
+            vec!["STRUCT_INGEST_UNPACKED_BYTES is \"1024\", not a whole number from 16777216 to 1099511627776"]
+        );
         assert_eq!(
             problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "0")]),
             vec!["STRUCT_INGEST_GZIP_BODIES is \"0\", not a whole number from 1 to 4096"]

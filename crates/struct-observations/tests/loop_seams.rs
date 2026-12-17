@@ -802,6 +802,7 @@ async fn a_full_partition_is_paused_while_the_others_are_read() {
             per_partition: 2,
             bytes_per_partition: 1 << 20,
         },
+        usize::MAX,
         std::future::pending(),
     );
     let checks = async {
@@ -873,6 +874,7 @@ async fn a_full_collector_bounds_built_requests_only_without_a_partition_window(
             &mut counts,
             &typed,
             window,
+            usize::MAX,
             std::future::pending(),
         );
         let checks = async {
@@ -967,6 +969,7 @@ async fn the_window_bounds_a_partitions_batches_and_their_bytes() {
             &mut counts,
             &typed,
             window,
+            usize::MAX,
             std::future::pending(),
         );
         let checks = async {
@@ -1055,6 +1058,7 @@ async fn a_stop_that_arrives_during_an_acknowledgement_starts_no_waiting_batch()
             per_partition: 1,
             bytes_per_partition: 1 << 20,
         },
+        usize::MAX,
         async {
             let _ = stopped.await;
         },

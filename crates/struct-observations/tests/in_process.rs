@@ -373,6 +373,18 @@ fn consume_typed(
     typed: Arc<TypedWriter>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
+    consume_unpacked(endpoint, source, window, usize::MAX, typed, stop)
+}
+
+/// [`consume_typed`], holding the unpacked copies of batches within `unpacked_bytes`.
+fn consume_unpacked(
+    endpoint: &str,
+    source: ChannelSource,
+    window: run::Window,
+    unpacked_bytes: usize,
+    typed: Arc<TypedWriter>,
+    stop: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
     let settings = settings(endpoint);
     let store = MemoryEncodings::new();
     store.insert(ONE_INT).unwrap();
@@ -389,6 +401,7 @@ fn consume_typed(
             &mut counts,
             &typed,
             window,
+            unpacked_bytes,
             stop,
         )
         .await;
@@ -933,6 +946,101 @@ async fn with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse() {
         stand.inserts_into("observation_events").len(),
         batches as usize
     );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// Room in the unpacked bound for `batches` batches of `payload`'s size, as each reserves it.
+fn unpacked_room(payload: &[u8], batches: usize) -> usize {
+    (payload.len() * struct_observations::settings::UNPACKED_PER_PACKED).div_ceil(1024)
+        * 1024
+        * batches
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_no_window_the_unpacked_bound_holds_a_burst_to_the_batches_it_has_room_for() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        unpacked_room(&batch(ONE_INT, &[300]), 5),
+        typed,
+        std::future::pending(),
+    );
+    stand.hold("observation_events");
+    // Every batch is queued at once, and the writer would take them all.
+    let batches = 30;
+    let mut sent = Vec::new();
+    for status in 0..batches {
+        sent.push(
+            sender
+                .send(batch(ONE_INT, &[300 + status]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == 5).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        stand.most_held(),
+        5,
+        "no more batches unpacked than the bound holds"
+    );
+    stand.release();
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        batches as usize
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_gives_its_unpacked_room_back_once_written_refused_or_retried() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    // Room for one batch at a time: a batch that kept its room would stop every later one.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        unpacked_room(&batch(UNPUBLISHED, &[1, 2]), 1),
+        typed,
+        std::future::pending(),
+    );
+    // The first insert of each events table fails and is written again.
+    stand.fail_next("observation_events", 1);
+    let mut sent = Vec::new();
+    for payload in [
+        batch(ONE_INT, &[300]),
+        // Refused whole: each record is dead-lettered.
+        batch(UNPUBLISHED, &[1, 2]),
+        // Does not frame: parked whole.
+        b"not a batch".to_vec(),
+        batch(ONE_INT, &[301]),
+        batch(ONE_INT, &[302]),
+    ] {
+        sent.push(sender.send(payload, 1_800_000_000_000).await.unwrap());
+    }
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(stand.failures_left("observation_events"), 0);
+    assert_eq!(stand.inserts_into("observation_events").len(), 3);
+    assert_eq!(dead_letter_rows(&stand).len(), 3);
     drop(sender);
     within(consumer).await.unwrap();
 }
