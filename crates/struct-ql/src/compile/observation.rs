@@ -2489,7 +2489,9 @@ impl<'c> TypedRead<'c> {
     /// Whether `name`'s value comes from an encoding's fields and statics alone
     /// ([`TypedRead::row_value`]), not from the binding, the record or the catalog's stamp.
     fn plain_attribute(&self, name: &str) -> bool {
+        let event_record = ["log.record.uid", "struct.capture.enclosing_span_id"];
         !(code_column(name).is_some()
+            || (self.signal == Signal::Logs && event_record.contains(&name))
             || [
                 "struct.capture.completion",
                 "struct.capture.completion_reason",
@@ -2553,8 +2555,17 @@ impl<'c> TypedRead<'c> {
         Some(Wide { encodings, statics })
     }
 
+    /// The names of the attribute map: every name of the signal's encodings, but of an event read
+    /// only those of the encodings it reads, as no other encoding's row is in its relation.
     fn map_names(&self) -> Vec<String> {
-        let names = self.catalog.names(self.signal);
+        let names = match (self.signal, self.events_read()) {
+            (Signal::Logs, Some(read)) => read
+                .iter()
+                .flat_map(|e| e.attribute_names())
+                .map(str::to_owned)
+                .collect(),
+            _ => self.catalog.names(self.signal),
+        };
         let mut out: Vec<String> = names.iter().cloned().collect();
         out.extend(
             typed_record_names(self.signal, self.catalog.stamp.as_ref())
@@ -2563,6 +2574,22 @@ impl<'c> TypedRead<'c> {
                 .map(str::to_string),
         );
         out
+    }
+
+    /// The encodings an event read's rows can have, when its pruning or [`TypedRead::narrow_events`]
+    /// left fewer than the catalog's: `None` when it reads every encoding of the signal.
+    fn events_read(&self) -> Option<Vec<&'c ObservationEncoding>> {
+        let read: Vec<&ObservationEncoding> = self
+            .encodings
+            .iter()
+            .copied()
+            .filter(|e| {
+                self.prune
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&e.number))
+            })
+            .collect();
+        (read.len() < self.catalog.of(self.signal).len()).then_some(read)
     }
 
     fn prune_where(&self) -> Option<String> {
@@ -2581,9 +2608,19 @@ impl<'c> TypedRead<'c> {
         let mut where_ = self.where_(params);
         where_.extend(self.prune_where());
         let inner = self.inner("obs_events", &RAW_EVENT_COLUMNS, &where_);
-        if needed.contains("LogAttributes") {
-            for name in self.map_names() {
-                self.attr(&name);
+        let map_names = if needed.contains("LogAttributes") {
+            self.map_names()
+        } else {
+            Vec::new()
+        };
+        let wide = if needed.contains("LogAttributes") {
+            self.wide(&map_names, self.prune.as_ref())
+        } else {
+            None
+        };
+        for name in &map_names {
+            if wide.is_none() || !self.plain_attribute(name) {
+                self.attr(name);
             }
         }
         let mut cols: Vec<String> = vec![
@@ -2602,7 +2639,10 @@ impl<'c> TypedRead<'c> {
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
         ];
-        let mut arrays = EncodingArrays::default();
+        let mut arrays = EncodingArrays {
+            params: self.wide_fields().then_some(params),
+            ..Default::default()
+        };
         if needed.contains("EventName") {
             cols.push(format!(
                 "{} AS EventName",
@@ -2659,11 +2699,38 @@ impl<'c> TypedRead<'c> {
             cols.push(format!("{text} AS a{index}"));
             cols.push(format!("{is_set} AS p{index}"));
         }
-        if needed.contains("LogAttributes") {
+        if let Some(wide) = &wide {
+            let (names, columns) = self.wide_names(&map_names, params, &mut arrays);
+            let entries = wide.entries("r", &mut arrays);
+            cols.push(format!(
+                "{} AS LogAttributes",
+                wide.map(&entries, &names, &columns)
+            ));
+        } else if needed.contains("LogAttributes") {
             cols.push(format!("{} AS LogAttributes", self.attribute_map()));
         }
         let joins = self.catalog_joins(needed, params);
         format!("SELECT {} FROM ({inner}) AS r{joins}", cols.join(", "))
+    }
+
+    /// A wide map's names, bound as one parameter, and the rank and column of each name it reads
+    /// from its own column ([`Wide::map`]).
+    fn wide_names(
+        &self,
+        map_names: &[String],
+        params: &Params,
+        arrays: &mut EncodingArrays,
+    ) -> (String, Vec<(usize, usize)>) {
+        let texts = map_names.iter().map(ParamValue::str).collect();
+        let names = arrays.bind(params, texts, "Array(String)");
+        let index = |n: &str| self.names.borrow().iter().position(|x| x == n);
+        let columns = map_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !self.plain_attribute(n))
+            .filter_map(|(rank, n)| index(n).map(|i| (rank, i)))
+            .collect();
+        (names, columns)
     }
 
     fn attribute_map(&self) -> String {
@@ -2979,18 +3046,9 @@ impl<'c> TypedRead<'c> {
             }
         }
         // A wide map's names travel as a parameter, its per-name columns only for the others.
-        let wide_map = wide.as_ref().map(|_| {
-            let texts = map_names.iter().map(ParamValue::str).collect();
-            let names = arrays.bind(params, texts, "Array(String)");
-            let index = |n: &str| self.names.borrow().iter().position(|x| x == n);
-            let columns: Vec<(usize, usize)> = map_names
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| !self.plain_attribute(n))
-                .filter_map(|(rank, n)| index(n).map(|i| (rank, i)))
-                .collect();
-            (names, columns)
-        });
+        let wide_map = wide
+            .as_ref()
+            .map(|_| self.wide_names(&map_names, params, &mut arrays));
         if let (Some(wide), Some((names, columns))) = (&wide, &wide_map) {
             let entries = wide.entries("r", &mut arrays);
             single.push(format!(

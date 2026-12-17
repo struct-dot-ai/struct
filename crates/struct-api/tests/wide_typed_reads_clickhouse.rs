@@ -35,6 +35,17 @@
 //! tail fields emit each event once, with every captured field's exact text and its
 //! `struct.capture.field_states` and `struct.capture.refs`. A check from the cursor the last one
 //! returned emits only events stored since.
+//!
+//! The same events in a catalog of 25, 117 and 121 fields, 263 attributes, read their exact values
+//! and states from the lists of numbers that reads of more than 256 attributes use.
+//!
+//! Nine event encodings of 121 fields, each name 256 bytes and every name distinct: 278,784 bytes
+//! of names, past ClickHouse's 256 KiB `max_query_size` were they written into a statement; and
+//! 17 encodings of 2,057 names of 100 bytes. With two events of each, an unfiltered raw read, a
+//! read filtered to one event and each-new-row checks from a cursor return every event once with
+//! its exact values, states and record ID, and every statement the reads send finishes under the
+//! server's normal limits. For the logged statement lengths to be whole, the server's
+//! `log_queries_cut_to_length` must be above 256 KiB.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -667,6 +678,66 @@ fn number_specs(width: usize, row: usize) -> Vec<Spec> {
         .collect()
 }
 
+/// A raw read's attributes of an event of the numbers test, of `width` fields: a captured zero or
+/// false reads back, a null or missing field is absent with its state, a tail float writes NaN and
+/// the infinities as the head float does, and every other field holds its exact text. Returns the
+/// event's row.
+fn check_number_row(attributes: &Value, width: usize) -> usize {
+    let attributes: BTreeMap<String, Value> = serde_json::from_value(attributes.clone()).unwrap();
+    let tag = attributes[&field_name(ROW_TAG)].as_str().unwrap();
+    let index: usize = tag.strip_prefix("row ").unwrap().parse().unwrap();
+    let (int, float, boolean, code) = NUMBER_ROWS[index];
+    let expected = |text: &str| (code == 0).then(|| json!(text));
+    assert_eq!(
+        attributes.get(&field_name(HEAD_FLOAT)).cloned(),
+        expected(float)
+    );
+    for (i, f, b) in number_positions(width) {
+        let at_ = |n: usize| attributes.get(&field_name(n)).cloned();
+        assert_eq!(at_(i), expected(int), "{width} fields, {tag}, field {i}");
+        assert_eq!(at_(f), expected(float), "{width} fields, {tag}, field {f}");
+        assert_eq!(
+            at_(b),
+            expected(boolean),
+            "{width} fields, {tag}, field {b}"
+        );
+        assert_eq!(at_(f), at_(HEAD_FLOAT), "{width} fields, {tag}");
+    }
+    for (n, spec) in number_specs(width, index).iter().enumerate() {
+        if spec.state == 0 {
+            assert_eq!(
+                attributes.get(&field_name(n)),
+                Some(&json!(spec.text)),
+                "{width} fields, {tag}, field {n}"
+            );
+        }
+    }
+    let fields = attributes
+        .keys()
+        .filter(|k| k.starts_with("wide.f"))
+        .count();
+    let captured = number_specs(width, index)
+        .iter()
+        .filter(|s| s.state == 0)
+        .count();
+    assert_eq!(fields, captured, "{width} fields, {tag}");
+    let states: BTreeMap<String, String> = match attributes.get("struct.capture.field_states") {
+        Some(text) => serde_json::from_str(text.as_str().unwrap()).unwrap(),
+        None => BTreeMap::new(),
+    };
+    let unusable: BTreeMap<String, String> = std::iter::once(HEAD_FLOAT)
+        .chain(
+            number_positions(width)
+                .into_iter()
+                .flat_map(|(i, f, b)| [i, f, b]),
+        )
+        .filter(|_| code != 0)
+        .map(|n| (field_name(n), state_name(code).to_string()))
+        .collect();
+    assert_eq!(states, unusable, "{width} fields, {tag}");
+    index
+}
+
 #[tokio::test]
 #[ignore]
 async fn tail_ints_floats_and_bools_filter_group_and_sum_like_head_fields() {
@@ -711,42 +782,7 @@ async fn tail_ints_floats_and_bools_filter_group_and_sum_like_head_fields() {
         let read = page["result"]["rows"].as_array().unwrap();
         assert_eq!(read.len(), NUMBER_ROWS.len(), "{width} fields: {page}");
         for row in read {
-            let attributes: BTreeMap<String, Value> =
-                serde_json::from_value(row["fields"]["attributes"].clone()).unwrap();
-            let tag = attributes[&field_name(ROW_TAG)].as_str().unwrap();
-            let index: usize = tag.strip_prefix("row ").unwrap().parse().unwrap();
-            let (int, float, boolean, code) = NUMBER_ROWS[index];
-            let expected = |text: &str| (code == 0).then(|| json!(text));
-            assert_eq!(
-                attributes.get(&field_name(HEAD_FLOAT)).cloned(),
-                expected(float)
-            );
-            for (i, f, b) in number_positions(width) {
-                let at_ = |n: usize| attributes.get(&field_name(n)).cloned();
-                assert_eq!(at_(i), expected(int), "{width} fields, {tag}, field {i}");
-                assert_eq!(at_(f), expected(float), "{width} fields, {tag}, field {f}");
-                assert_eq!(
-                    at_(b),
-                    expected(boolean),
-                    "{width} fields, {tag}, field {b}"
-                );
-                assert_eq!(at_(f), at_(HEAD_FLOAT), "{width} fields, {tag}");
-            }
-            let states: BTreeMap<String, String> =
-                match attributes.get("struct.capture.field_states") {
-                    Some(text) => serde_json::from_str(text.as_str().unwrap()).unwrap(),
-                    None => BTreeMap::new(),
-                };
-            let unusable: BTreeMap<String, String> = std::iter::once(HEAD_FLOAT)
-                .chain(
-                    number_positions(width)
-                        .into_iter()
-                        .flat_map(|(i, f, b)| [i, f, b]),
-                )
-                .filter(|_| code != 0)
-                .map(|n| (field_name(n), state_name(code).to_string()))
-                .collect();
-            assert_eq!(states, unusable, "{width} fields, {tag}");
+            check_number_row(&row["fields"]["attributes"], width);
         }
 
         for (i, f, b) in number_positions(width) {
@@ -866,6 +902,83 @@ async fn tail_ints_floats_and_bools_filter_group_and_sum_like_head_fields() {
         }
     }
 
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The numbers test's events in a catalog of 25, 117 and 121 fields: 263 attributes, so reads build
+/// the attribute map from lists of numbers. Each event's raw read, filtered to its encoding and
+/// unfiltered, holds the same exact values and states.
+#[tokio::test]
+#[ignore]
+async fn tail_ints_floats_and_bools_read_exactly_past_256_attributes() {
+    let database = format!("{DATABASE}_numbers_lists");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = Utc::now().duration_trunc(TimeDelta::minutes(1)).unwrap() - TimeDelta::minutes(5);
+    let widths = [25, 117, MAX_TYPED_FIELDS];
+    assert!(widths.iter().sum::<usize>() > 256);
+    let rows: Vec<String> = widths
+        .iter()
+        .flat_map(|width| {
+            (0..NUMBER_ROWS.len()).map(move |row| {
+                let time = at + TimeDelta::seconds(row as i64);
+                event_with(*width, time, row, &number_specs(*width, row), time)
+            })
+        })
+        .collect();
+    store_events(&admin, &database, &widths, &rows).await;
+    let encodings: Vec<(String, String)> = widths
+        .iter()
+        .map(|w| (encoding_id(*w).0, definition(*w)))
+        .collect();
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, encodings)));
+    let since: Vec<ServerNow> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    let since = &since[0].at;
+
+    let read = |filter: Option<String>| {
+        let mut query = json!({"name": "rows", "signal": "logs", "limit": 50,
+                               "select": ["log.event_name", "attributes"]});
+        if let Some(filter) = filter {
+            query["filter"] = json!(filter);
+        }
+        answer(&telemetry, at, json!({"result": "raw", "queries": [query]}))
+    };
+    let events = |page: &Value| -> Vec<(usize, usize)> {
+        let mut seen: Vec<(usize, usize)> = page["result"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let name = row["fields"]["log.event_name"].as_str().unwrap();
+                let width: usize = name.strip_prefix("wide.").unwrap().parse().unwrap();
+                (width, check_number_row(&row["fields"]["attributes"], width))
+            })
+            .collect();
+        seen.sort();
+        seen
+    };
+    for width in widths {
+        let page = read(Some(format!("log.event_name = 'wide.{width}'"))).await;
+        let want: Vec<(usize, usize)> = (0..NUMBER_ROWS.len()).map(|r| (width, r)).collect();
+        assert_eq!(events(&page), want, "{page}");
+    }
+    let page = read(None).await;
+    let mut want: Vec<(usize, usize)> = widths
+        .iter()
+        .flat_map(|w| (0..NUMBER_ROWS.len()).map(move |r| (*w, r)))
+        .collect();
+    want.sort();
+    assert_eq!(events(&page), want, "{page}");
+
+    let sent = assert_statements_fit(&admin, &database, since).await;
+    assert!(sent.iter().any(|s| s.lists == 1), "{sent:#?}");
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
@@ -1060,4 +1173,372 @@ async fn each_new_row_checks_emit_wide_events_once_with_their_exact_fields_and_s
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
         .unwrap();
+}
+
+/// Field `index` of encoding `enc`: `bytes` long, distinct across every encoding.
+fn long_name(enc: usize, index: usize, bytes: usize) -> String {
+    let head = format!("long{enc}.f{index:03}.");
+    format!("{head}{}", "n".repeat(bytes - head.len()))
+}
+
+/// The encoding ID of encoding `enc`, apart from those of the other tests.
+fn long_id(enc: usize) -> (String, u64) {
+    encoding_id(200 + enc)
+}
+
+fn long_definition(enc: usize, bytes: usize) -> String {
+    let fields: Vec<Value> = (0..MAX_TYPED_FIELDS)
+        .map(|i| json!({"name": long_name(enc, i, bytes), "type": kind(i)}))
+        .collect();
+    json!({
+        "definition_id": format!("def_long_{enc}"),
+        "event_name": format!("long.{enc}"),
+        "fields": fields,
+        "kind": "event",
+        "output_id": format!("out_long_{enc}"),
+        "severity": "info",
+        "static": [],
+        "version": 1,
+    })
+    .to_string()
+}
+
+/// The fields of event `row` of encoding `enc`: [`new_row_specs`]' values and states, the first
+/// string naming the event.
+fn long_specs(enc: usize, row: usize) -> Vec<Spec> {
+    (0..MAX_TYPED_FIELDS)
+        .map(|index| Spec {
+            kind: kind(index),
+            text: if index == ROW_TAG {
+                format!("event {row} of {enc}")
+            } else {
+                text(MAX_TYPED_FIELDS, index)
+            },
+            state: new_row_state(MAX_TYPED_FIELDS, index),
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct ServerNow {
+    at: String,
+}
+
+/// One statement the reads sent, from `system.query_log`.
+#[derive(Debug, serde::Deserialize)]
+struct Sent {
+    kind: String,
+    sql: u64,
+    start: String,
+    query_size: String,
+    error: String,
+    /// Whether it reads attributes from lists of numbers (`arraySlice` of a bound list).
+    lists: u8,
+}
+
+#[tokio::test]
+#[ignore]
+async fn nine_encodings_of_121_long_names_read_and_check_within_the_statement_limit() {
+    // 278,784 bytes of names.
+    long_names_read_and_check("nine", 9, 256).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn seventeen_encodings_of_121_names_read_and_check_within_the_statement_limit() {
+    // 2,057 names, 205,700 bytes, each written more than once into a statement of its own.
+    long_names_read_and_check("seventeen", 17, 100).await;
+}
+
+/// `count` event encodings of 121 distinct names of `bytes` each, two events each, stored 5 minutes
+/// and 5 seconds ago. An unfiltered raw read and one of a single event, and each-new-row checks
+/// from a cursor (by service, not event), return every event once with its exact values, states,
+/// refs and record ID, and every statement they send finishes under the server's own
+/// `max_query_size`.
+async fn long_names_read_and_check(label: &str, count: usize, bytes: usize) {
+    let database = format!("{DATABASE}_long_{label}");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let ago = |seconds: i64| now - TimeDelta::seconds(seconds);
+    // Each encoding's two events, each a second after its time; the second is too new for the
+    // first check. All are of one batch, each at a position of its own.
+    let stored = [300 + count as i64, 5];
+    let ingested = |enc: usize, row: usize| ago(stored[row] - enc as i64 % 3);
+    let mut rows = Vec::new();
+    for enc in 0..count {
+        let (_, number) = long_id(enc);
+        for row in 0..stored.len() {
+            let at = ingested(enc, row);
+            rows.push(format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (at - TimeDelta::seconds(1)).timestamp_micros(),
+                enc * stored.len() + row,
+                slot_values(&long_specs(enc, row)),
+                at.timestamp_micros(),
+            ));
+        }
+    }
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+                 ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+                rows.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let bindings: Vec<String> = (0..count)
+        .map(|enc| {
+            let (_, number) = long_id(enc);
+            format!("({number}, {number}, 'long.obs.{enc}', '', 1, NULL, NULL, NULL, now())")
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_bindings VALUES {}",
+                bindings.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_resources VALUES \
+                 (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let encodings: Vec<(String, String)> = (0..count)
+        .map(|enc| (long_id(enc).0, long_definition(enc, bytes)))
+        .collect();
+    assert!(encodings.iter().all(|(_, d)| d.len() < 64 * 1024));
+    let (catalog, skipped) = ObservationCatalog::from_encodings(1, &encodings).unwrap();
+    assert_eq!(skipped.len(), 0, "{skipped:?}");
+    assert_eq!(catalog.of(struct_ql::contract::Signal::Logs).len(), count);
+    let names = catalog.names(struct_ql::contract::Signal::Logs);
+    assert_eq!(names.len(), count * MAX_TYPED_FIELDS);
+    eprintln!(
+        "{} names, {} bytes",
+        names.len(),
+        names.iter().map(String::len).sum::<usize>()
+    );
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, encodings)));
+    let since: Vec<ServerNow> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    let since = &since[0].at;
+
+    // What event `row` of encoding `enc` holds: every captured or truncated field's exact text,
+    // no null or missing field, their states and the refs.
+    let expected = |enc: usize, row: usize| -> BTreeMap<String, String> {
+        let mut attributes = BTreeMap::new();
+        let mut states = BTreeMap::new();
+        for (index, spec) in long_specs(enc, row).into_iter().enumerate() {
+            if matches!(spec.state, 0 | 8) {
+                attributes.insert(long_name(enc, index, bytes), spec.text);
+            }
+            if spec.state != 0 {
+                states.insert(
+                    long_name(enc, index, bytes),
+                    state_name(spec.state).to_string(),
+                );
+            }
+        }
+        attributes.insert(
+            "struct.capture.field_states".into(),
+            serde_json::to_string(&states).unwrap(),
+        );
+        attributes.insert("struct.capture.metadata_version".into(), "1".into());
+        attributes.insert(
+            "struct.capture.refs".into(),
+            format!(
+                r#"[{{"definition_id":"def_long_{enc}","observation_id":"long.obs.{enc}","output_id":"out_long_{enc}","owner":{{"kind":"baseline"}},"publication_revision":1}}]"#
+            ),
+        );
+        attributes
+    };
+    // The event an attribute map is, by its first string; and its record ID, a UUID's 32 hex
+    // digits, taken out.
+    let event_of = |attributes: &mut BTreeMap<String, String>| -> ((usize, usize), String) {
+        let uid = attributes.remove("log.record.uid").unwrap();
+        assert!(
+            uid.len() == 32 && uid.chars().all(|c| c.is_ascii_hexdigit()),
+            "{uid}"
+        );
+        let tag = attributes
+            .iter()
+            .find(|(k, _)| k.contains(".f000."))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let event = tag
+            .strip_prefix("event ")
+            .and_then(|t| t.split_once(" of "))
+            .map(|(r, e)| (e.parse().unwrap(), r.parse().unwrap()))
+            .unwrap();
+        (event, uid)
+    };
+    // The events a raw page holds, each checked, and their record IDs.
+    let raw_events = |page: &Value| -> BTreeMap<(usize, usize), String> {
+        let mut seen = BTreeMap::new();
+        for row in page["result"]["rows"].as_array().unwrap() {
+            let mut attributes: BTreeMap<String, String> =
+                serde_json::from_value(row["fields"]["attributes"].clone()).unwrap();
+            let ((enc, event), uid) = event_of(&mut attributes);
+            assert_eq!(
+                row["fields"]["log.event_name"],
+                json!(format!("long.{enc}"))
+            );
+            assert_eq!(attributes, expected(enc, event), "event {event} of {enc}");
+            assert!(
+                seen.insert((enc, event), uid).is_none(),
+                "event {event} of {enc} twice"
+            );
+        }
+        seen
+    };
+    let raw = |filter: Option<String>| {
+        let mut query = json!({"name": "rows", "signal": "logs", "limit": 100,
+                               "select": ["log.event_name", "attributes"]});
+        if let Some(filter) = filter {
+            query["filter"] = json!(filter);
+        }
+        answer(
+            &telemetry,
+            now,
+            json!({"result": "raw", "queries": [query]}),
+        )
+    };
+
+    // Unfiltered: both events of every encoding, once each, each with its own record ID.
+    let page = raw(None).await;
+    let all: Vec<(usize, usize)> = (0..count)
+        .flat_map(|enc| (0..stored.len()).map(move |row| (enc, row)))
+        .collect();
+    let uids = raw_events(&page);
+    assert_eq!(uids.keys().copied().collect::<Vec<_>>(), all, "{page}");
+    let distinct: std::collections::BTreeSet<&String> = uids.values().collect();
+    assert_eq!(distinct.len(), all.len());
+
+    // One event's encoding: its two events, with the same record IDs.
+    let page = raw(Some("log.event_name = 'long.4'".into())).await;
+    let one = raw_events(&page);
+    let want: BTreeMap<(usize, usize), String> = uids
+        .iter()
+        .filter(|((enc, _), _)| *enc == 4)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    assert_eq!(one, want, "{page}");
+
+    // Each new row from a cursor 15 minutes back: every encoding's first event, then from the
+    // cursor it returns a minute on, every second event, and then nothing.
+    let check = |emitted: &[RawRow]| -> BTreeMap<(usize, usize), String> {
+        let mut seen = BTreeMap::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for row in emitted {
+            let mut attributes = row_attributes(row);
+            let ((enc, event), uid) = event_of(&mut attributes);
+            assert_eq!(attributes, expected(enc, event), "event {event} of {enc}");
+            assert_eq!(
+                row_field(row, "ingested_at"),
+                &RowValue::Str(micros(ingested(enc, event)).iso_us())
+            );
+            assert!(ids.insert(row.id.clone()), "row {} twice", row.id);
+            assert!(
+                seen.insert((enc, event), uid).is_none(),
+                "event {event} of {enc} twice"
+            );
+        }
+        seen
+    };
+    let of_row = |row: usize| -> BTreeMap<(usize, usize), String> {
+        uids.iter()
+            .filter(|((_, r), _)| *r == row)
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
+    };
+    let from = RowCursor {
+        ingested_at: micros(ago(900)),
+        row_hash: None,
+    };
+    let first = check_new_rows(&telemetry, now, Some(from)).await;
+    assert_eq!(first.error, None);
+    let first_rows = first.new_rows.unwrap();
+    assert_eq!(check(&first_rows.rows), of_row(0));
+    let later = now + TimeDelta::seconds(60);
+    let second = check_new_rows(&telemetry, later, first_rows.cursor.clone()).await;
+    assert_eq!(second.error, None);
+    let second_rows = second.new_rows.unwrap();
+    assert_eq!(check(&second_rows.rows), of_row(1));
+    let both: Vec<RawRow> = first_rows
+        .rows
+        .iter()
+        .chain(&second_rows.rows)
+        .cloned()
+        .collect();
+    assert_eq!(check(&both), uids);
+    let third = check_new_rows(
+        &telemetry,
+        later + TimeDelta::seconds(60),
+        second_rows.cursor.clone(),
+    )
+    .await;
+    assert_eq!(third.error, None);
+    assert_eq!(third.new_rows.unwrap().rows, Vec::new());
+
+    let sent = assert_statements_fit(&admin, &database, since).await;
+    assert!(sent.iter().any(|s| s.lists == 1), "{sent:#?}");
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// Every statement sent for `database` since `since` finished, under the server's own
+/// `max_query_size` of 262,144 bytes. Returns them.
+async fn assert_statements_fit(admin: &ClickHouse, database: &str, since: &str) -> Vec<Sent> {
+    admin.execute("SYSTEM FLUSH LOGS", &[]).await.unwrap();
+    let sent: Vec<Sent> = admin
+        .rows(
+            &format!(
+                "SELECT toString(type) AS kind, length(query) AS sql, \
+                 substring(query, 1, 40) AS start, Settings['max_query_size'] AS query_size, \
+                 substring(exception, 1, 200) AS error, \
+                 toUInt8(position(query, 'arraySlice(') > 0) AS lists FROM system.query_log \
+                 WHERE type != 'QueryStart' \
+                 AND (has(databases, '{database}') OR position(query, '{database}.') > 0) \
+                 AND event_time_microseconds >= toDateTime64('{since}', 6) \
+                 AND position(query, 'system.query_log') = 0 \
+                 ORDER BY event_time_microseconds"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(sent.len() > 4, "{sent:#?}");
+    let largest = sent.iter().max_by_key(|s| s.sql).unwrap();
+    eprintln!(
+        "{} statements, the largest {} bytes: {}",
+        sent.len(),
+        largest.sql,
+        largest.start
+    );
+    for statement in &sent {
+        assert_eq!(statement.error, "", "{statement:?}");
+        assert_eq!(statement.kind, "QueryFinish", "{statement:?}");
+        assert_eq!(statement.query_size, "", "{statement:?}");
+        assert!(statement.sql < 262_144, "{statement:?}");
+    }
+    sent
 }

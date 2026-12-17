@@ -79,7 +79,7 @@ A `read` is a safe path, never an arbitrary expression (no function calls, opera
 | `start['name']` | Paired `on` rules | Value retained by the matching named capture in `start.capture` |
 | `{"literal": 1}` | Any point | Typed constant matching `type` (`1` is `int`, `1.0` is `float`; never `null`) |
 
-Events and spans omit unreadable values and record the reason in `struct.capture.field_states`. A metric skips its sample when the value or any unmasked attribute is unreadable. The SDK avoids executing properties and ORM descriptors during capture. For example, `locals['row'].status` can yield `blocked_read` for a SQLAlchemy row even when the application reads `row.status` successfully. If the application already assigned the value to a scalar local (`status`) or passed it to another function, capture that local or argument at the corresponding point.
+Events and spans omit unreadable values and record the reason in `struct.capture.field_states`. That record has a limit of 16,384 bytes. When the reasons would take more, an event, or a span without updates, has no `struct.capture.field_states`; a span with updates keeps the last record that fit. A metric skips its sample when the value or any unmasked attribute is unreadable. The SDK avoids executing properties and ORM descriptors during capture. For example, `locals['row'].status` can yield `blocked_read` for a SQLAlchemy row even when the application reads `row.status` successfully. If the application already assigned the value to a scalar local (`status`) or passed it to another function, capture that local or argument at the corresponding point.
 
 ## Outputs and conditions
 

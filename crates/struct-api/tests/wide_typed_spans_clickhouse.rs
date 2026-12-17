@@ -33,6 +33,10 @@
 //!   hour takes a few windows: each window's planning time is not counted per row. Spans of 256
 //!   contributions of 17 encodings with disjoint names and mixed states read the codec's merged
 //!   map and the last value set of every name, in statements far under ClickHouse's 256 KiB.
+//! - Spans of a creator and updates of 266 attributes in all, with floats and bools at different
+//!   head and tail slots in each: single and merged spans read 0, false, finite values, NaN and
+//!   both infinities exactly, leave null and missing values out, and take each value from the last
+//!   contribution that captured it.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2604,6 +2608,268 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
     let logged = reads_since(&admin, &database, &since).await;
     eprintln!("{logged:#?}");
     assert_within_limits(&logged);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The four number attributes of the list-read spans test.
+const HEAD_FLOAT_NAME: &str = "num.head_float";
+const HEAD_BOOL_NAME: &str = "num.head_bool";
+const TAIL_FLOAT_NAME: &str = "num.tail_float";
+const TAIL_BOOL_NAME: &str = "num.tail_bool";
+const NUMBER_NAMES: [&str; 4] = [
+    HEAD_FLOAT_NAME,
+    HEAD_BOOL_NAME,
+    TAIL_FLOAT_NAME,
+    TAIL_BOOL_NAME,
+];
+
+#[tokio::test]
+#[ignore]
+async fn span_floats_and_bools_read_exactly_from_lists_past_256_attributes() {
+    let database = format!("{DATABASE}_number_lists");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // A creator and two updates of 121, 121 and 25 fields, 266 attributes, so reads build the
+    // attribute map from lists of numbers. Each holds the four number attributes at slots of its
+    // own: the creator's head float and bool in Float1 and bit 0, the first update's in Float2 and
+    // bit 1, the second update's all in the tail, each tail one at a different element.
+    let creator = Encoding::new(
+        231,
+        "nc",
+        "span",
+        121,
+        &[
+            (2, HEAD_FLOAT_NAME),
+            (3, HEAD_BOOL_NAME),
+            (50, TAIL_FLOAT_NAME),
+            (51, TAIL_BOOL_NAME),
+        ],
+        Some(20),
+    );
+    let update = Encoding::new(
+        232,
+        "nu",
+        "span",
+        121,
+        &[
+            (6, HEAD_FLOAT_NAME),
+            (7, HEAD_BOOL_NAME),
+            (98, TAIL_FLOAT_NAME),
+            (99, TAIL_BOOL_NAME),
+        ],
+        None,
+    );
+    let later = Encoding::new(
+        233,
+        "nv",
+        "span",
+        25,
+        &[
+            (10, HEAD_FLOAT_NAME),
+            (11, HEAD_BOOL_NAME),
+            (14, TAIL_FLOAT_NAME),
+            (15, TAIL_BOOL_NAME),
+        ],
+        None,
+    );
+    let encodings = [&creator, &update, &later];
+    assert!(encodings.iter().map(|e| e.fields.len()).sum::<usize>() > 256);
+    let slots = |e: &Encoding| -> Vec<String> {
+        let pairs: Vec<(String, String)> = e
+            .fields
+            .iter()
+            .map(|(n, k)| (n.clone(), k.to_string()))
+            .collect();
+        let slots: BTreeMap<String, String> = struct_ql::compile::observation::assign_slots(&pairs)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.name, f.slot))
+            .collect();
+        NUMBER_NAMES.iter().map(|n| slots[*n].clone()).collect()
+    };
+    assert_eq!(slots(&creator)[..2], ["Float1", "Bools.0"]);
+    assert_eq!(slots(&update)[..2], ["Float2", "Bools.1"]);
+    let tails: Vec<Vec<String>> = encodings.iter().map(|e| slots(e)).collect();
+    for (k, a) in tails.iter().enumerate() {
+        for b in &tails[k + 1..] {
+            assert_ne!(a[2], b[2]);
+            assert_ne!(a[3], b[3]);
+        }
+    }
+    assert!(slots(&later).iter().all(|s| s.starts_with("Tail")));
+
+    // Each span: its contributions in order, each one's encoding and the four numbers' texts and
+    // state codes (2 null, 1 missing).
+    type Numbers = [(&'static str, u8); 4];
+    const NULL: Numbers = [("", 2); 4];
+    const MISSING: Numbers = [("", 1); 4];
+    let spans: Vec<(&str, Vec<(usize, Numbers)>)> = vec![
+        (
+            "zero",
+            vec![(0, [("0", 0), ("false", 0), ("0", 0), ("false", 0)])],
+        ),
+        (
+            "finite",
+            vec![(0, [("2.5", 0), ("true", 0), ("-0.125", 0), ("true", 0)])],
+        ),
+        (
+            "nan",
+            vec![(0, [("NaN", 0), ("false", 0), ("Infinity", 0), ("true", 0)])],
+        ),
+        (
+            "infinite",
+            vec![(0, [("-Infinity", 0), ("true", 0), ("NaN", 0), ("false", 0)])],
+        ),
+        ("null", vec![(0, NULL)]),
+        ("missing", vec![(0, MISSING)]),
+        (
+            "mixed",
+            vec![(0, [("", 2), ("false", 0), ("", 1), ("true", 0)])],
+        ),
+        (
+            "update zero",
+            vec![
+                (0, [("2.5", 0), ("true", 0), ("2.5", 0), ("true", 0)]),
+                (1, [("0", 0), ("false", 0), ("0", 0), ("false", 0)]),
+            ],
+        ),
+        (
+            "update unusable",
+            vec![
+                (0, [("2.5", 0), ("true", 0), ("NaN", 0), ("true", 0)]),
+                (1, [("", 2), ("", 2), ("", 1), ("", 1)]),
+            ],
+        ),
+        (
+            "update after null",
+            vec![
+                (0, NULL),
+                (
+                    1,
+                    [("Infinity", 0), ("true", 0), ("-Infinity", 0), ("false", 0)],
+                ),
+            ],
+        ),
+        (
+            "later update",
+            vec![
+                (0, [("1.5", 0), ("false", 0), ("1.5", 0), ("false", 0)]),
+                (1, NULL),
+                (2, [("-Infinity", 0), ("true", 0), ("0", 0), ("false", 0)]),
+            ],
+        ),
+        (
+            "later unusable",
+            vec![
+                (0, [("NaN", 0), ("true", 0), ("Infinity", 0), ("true", 0)]),
+                (1, [("0", 0), ("false", 0), ("0", 0), ("false", 0)]),
+                (2, [("", 1), ("", 1), ("", 2), ("", 2)]),
+            ],
+        ),
+    ];
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for (p, (name, parts)) in spans.iter().enumerate() {
+        let mut contributions = Vec::new();
+        // Each name's value from the last contribution that captured it.
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        for (k, (e, numbers)) in parts.iter().enumerate() {
+            let e = encodings[*e];
+            let mut set: Vec<(&str, &str, u8)> = NUMBER_NAMES
+                .iter()
+                .zip(numbers)
+                .map(|(n, (text, code))| (*n, *text, *code))
+                .collect();
+            set.push((SPAN_NAME, name, 0));
+            let fields = e.values(&set);
+            rows.push(span_row(
+                e,
+                at,
+                0x1400 + p as u64,
+                k as u8,
+                parts.len() as u16,
+                1_000,
+                "complete",
+                &fields,
+            ));
+            let mut states = Vec::new();
+            for (i, spec) in fields.iter().enumerate() {
+                if e.name_at == Some(i) {
+                    continue;
+                }
+                if spec.state == 0 {
+                    values.insert(e.field(i).to_string(), spec.text.clone());
+                }
+                states.push((e.field(i).to_string(), spec.state));
+            }
+            contributions.push(states);
+        }
+        expected.push((*name, merged_states(&contributions), values));
+    }
+    let telemetry = store(&admin, &database, &encodings, &[], &rows).await;
+
+    let since = server_now(&admin).await;
+    for (name, states, values) in &expected {
+        let filter = format!("span.name = '{name}'");
+        let read = raw(&telemetry, at, "traces", &filter).await;
+        assert_eq!(read.len(), 1, "{name}");
+        let (span_name, attributes) = &read[0];
+        assert_eq!(span_name.as_deref(), Some(*name));
+        let got: Option<BTreeMap<String, String>> = attributes
+            .get("struct.capture.field_states")
+            .map(|text| serde_json::from_str(text).unwrap());
+        assert_eq!(&got, states, "{name}");
+        let read_values: BTreeMap<String, String> = attributes
+            .iter()
+            .filter(|(k, _)| !k.starts_with("struct.capture.") && !k.starts_with("code."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(&read_values, values, "{name}");
+    }
+    // The four numbers of every span, from one read of them all.
+    let every: Vec<String> = spans.iter().map(|(n, _)| format!("'{n}'")).collect();
+    let read = raw(
+        &telemetry,
+        at,
+        "traces",
+        &format!("span.name IN ({})", every.join(", ")),
+    )
+    .await;
+    assert_eq!(read.len(), spans.len());
+    for (span_name, attributes) in &read {
+        let name = span_name.as_deref().unwrap();
+        let (_, _, values) = expected.iter().find(|(n, ..)| *n == name).unwrap();
+        for number in NUMBER_NAMES {
+            assert_eq!(
+                attributes.get(number),
+                values.get(number),
+                "{name} {number}"
+            );
+        }
+    }
+    let logged = reads_since(&admin, &database, &since).await;
+    assert_within_limits(&logged);
+    assert!(
+        logged.iter().any(|r| r.start.starts_with("SELECT SpanId")),
+        "{logged:#?}"
+    );
+    let lists: Vec<Since> = admin
+        .rows(
+            &format!(
+                "SELECT toString(count()) AS at FROM system.query_log WHERE type = 'QueryFinish' \
+                 AND has(databases, '{database}') \
+                 AND event_time_microseconds >= toDateTime64('{since}', 6) \
+                 AND position(query, 'SELECT SpanId') = 1 AND position(query, 'arraySlice(') > 0"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_ne!(lists[0].at, "0", "no read built its map from lists");
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
