@@ -1663,21 +1663,23 @@ impl<'c> TypedRead<'c> {
             })
             .collect();
         let entries = by_encoding(&cases, &format!("CAST([], '{ENTRIES}')"), "r", arrays);
-        let contributions = "__field_states_contributions";
         let lens: Vec<String> = (0..1usize << STATE_BITS)
             .map(|code| state_text_len(code).to_string())
             .collect();
         let lens = format!("[{}]", lens.join(", "));
         let truncated = state_text_len(TRUNCATED);
-        // 2 when the last contribution up to k naming x truncated it, 1 when it captured it.
-        let touch = format!(
-            "arrayLast(t -> t != 0, arrayMap(j -> multiIf(arrayExists(e -> e.1 = x.1 AND e.2 = {TRUNCATED}, {contributions}[j].2), 2, arrayExists(e -> e.1 = x.1 AND e.2 = 0, {contributions}[j].2), 1, 0), range(1, k + 1)))"
+        // One pass in contribution order. The accumulator holds each name's last touch, 2 when a
+        // contribution truncated it and 1 when one captured it, and whether a map was written.
+        let touched = format!("arrayFilter(e -> e.2 = 0 OR e.2 = {TRUNCATED}, c.2)");
+        let touches = format!(
+            "mapUpdate(acc.1, mapFromArrays(arrayMap(e -> e.1, {touched}), arrayMap(e -> if(arrayExists(f -> f.1 = e.1 AND f.2 = {TRUNCATED}, c.2), 2, 1), {touched})))"
         );
-        let kept = format!(
-            "arrayFilter(x -> {touch} != 1, arrayFilter(x -> x.2 != 0, {contributions}[k].2))"
+        let kept = "x.2 != 0 AND m[x.1] != 1";
+        let fits = format!(
+            "notEmpty(arrayFilter(x -> x.2 != 0, c.2)) AND arrayCount(x -> {kept}, c.2) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> if({kept}, x.3 + if(m[x.1] = 2, {truncated}, {lens}[x.2 + 1]), 0), c.2) <= {MAX_FIELD_STATES_BYTES}"
         );
         Some(format!(
-            "toUInt8(arrayExists(k -> notEmpty(arrayFilter(x -> x.2 != 0, {contributions}[k].2)) AND length({kept}) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> x.3 + if({touch} = 2, {truncated}, {lens}[x.2 + 1]), {kept}) <= {MAX_FIELD_STATES_BYTES}, arrayEnumerate((arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))) AS {contributions}))))"
+            "arrayFold((acc, c) -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))), CAST(tuple(map(), 0), 'Tuple(Map(String, UInt8), UInt8)')).2"
         ))
     }
 
