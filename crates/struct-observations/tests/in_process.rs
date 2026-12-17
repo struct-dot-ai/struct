@@ -3551,3 +3551,65 @@ fn a_refused_wide_span_leaves_a_narrow_spans_bytes_alone() {
     assert_eq!(mixed.span_insert_count(), 1);
     assert_eq!(mixed.span_insert(0), alone.span_insert(0));
 }
+
+/// A wide batch stored in part is repaired under a saturated 16 MiB writer budget: the repair
+/// keeps its bytes while it reads the stored positions, a copy of the batch arriving meanwhile
+/// writes nothing of its own, the one repair insert is exactly the missing narrow rows under the
+/// tail header, and the whole budget is free again after each is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wide_repair_keeps_its_bytes_under_a_saturated_budget_and_returns_them_all() {
+    const BUDGET: usize = 16 << 20;
+    let (stand, endpoint) = stand().await;
+    // 30 events of 121 fields, then 30 of one field; the wide ones are stored.
+    let widths: Vec<usize> = (0..60).map(|i| if i < 30 { 121 } else { 1 }).collect();
+    let (batch, definitions) = wide_events(73, &widths);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let stored: String = (0..30).map(|p| format!("{p}\n")).collect();
+    let all: String = (0..60).map(|p| format!("{p}\n")).collect();
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([73u8; 16])));
+    *stand.positions.lock().unwrap() = vec![stored, all];
+    stand.hold("positions");
+    let (sender, source) = channel(1 << 22);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
+            .unwrap()
+            .combining(Combine::OPEN_SOURCE.within(BUDGET)),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed.clone(),
+        std::future::pending(),
+        &known,
+    );
+    let first = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    until(|| stand.holding() == 1).await;
+    assert!(free_kib(&typed.clickhouse, BUDGET / 1024) < BUDGET / 1024);
+
+    // A contender for the whole budget waits: the repair holds its bytes while it reads.
+    let mut contender = std::pin::pin!(typed.clickhouse.reserve(BUDGET));
+    assert!(futures::poll!(&mut contender).is_pending());
+    let copy = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    stand.release();
+    assert_eq!(within(first).await, Ok(()));
+    // The repair's bytes are all back once it is acknowledged: the contender gets the budget.
+    drop(within(contender).await.unwrap());
+    assert_eq!(within(copy).await, Ok(()));
+    assert_eq!(free_kib(&typed.clickhouse, BUDGET / 1024), BUDGET / 1024);
+
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1, "one repair, none for the copy");
+    let processed = checked_with(&batch, &known);
+    let expected = processed.missing_event_rows(&(0..30).collect()).unwrap();
+    assert_eq!(inserts[0].body, expected, "the 30 narrow rows, exactly");
+    let named = column_names(&inserts[0].body);
+    assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
+    drop(sender);
+    within(consumer).await.unwrap();
+}
