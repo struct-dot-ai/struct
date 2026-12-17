@@ -50,16 +50,26 @@ pub fn status(
     let swap_age = metrics
         .and_then(Metrics::last_swap)
         .map(|swap| now.saturating_sub(swap) as f64 / 1e9);
+    // With a health lane, its sender's answers count as the data senders' do: the most recent
+    // success and the most recent failure of either.
     let senders = delivery
         .and_then(|delivery| guard::contain(|| delivery.stats()).ok())
-        .map(|read| Senders {
-            ok_age: read.success_age,
-            failure: read.last_failure.map(super::http::Reason::code),
-            failure_age: read.failure_age,
-            probe: read.probe.map(|answer| match answer {
-                Ok(()) => "ok".to_owned(),
-                Err(reason) => reason.code(),
-            }),
+        .map(|read| {
+            let lanes = || std::iter::once(&read).chain(read.health.as_deref());
+            let ok_age = lanes().filter_map(|lane| lane.success_age).reduce(f64::min);
+            let failed = lanes()
+                .filter_map(|lane| lane.failure_age.map(|age| (age, lane)))
+                .min_by(|(one, _), (other, _)| one.total_cmp(other));
+            Senders {
+                ok_age,
+                failure: failed
+                    .and_then(|(_, lane)| lane.last_failure.clone().map(super::http::Reason::code)),
+                failure_age: failed.map(|(age, _)| age),
+                probe: read.probe.clone().map(|answer| match answer {
+                    Ok(()) => "ok".to_owned(),
+                    Err(reason) => reason.code(),
+                }),
+            }
         });
     let mut refused = Vec::new();
     if let Some(queue) = queue {

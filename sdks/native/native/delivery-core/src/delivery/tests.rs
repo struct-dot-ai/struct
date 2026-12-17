@@ -1607,6 +1607,124 @@ fn a_suspend_past_the_permit_retires_held_and_queued_records_without_sending() {
     shut(&delivery);
 }
 
+/// The host's gates hold captured data only. With data's permit ended, its records withdrawn, or
+/// its first write refused by the host's fence, data settles `retired` without a write, while a
+/// health record offered beside it is sent once and accepted.
+#[test]
+fn health_is_sent_while_the_hosts_gates_retire_captured_data() {
+    use crate::event_budget::Budget;
+    use crate::event_compact::tests::{plan, record, resource};
+    use crate::event_compact::{BuiltinValue, CompactPlan};
+    use crate::event_queue::{EventQueue, HealthLimits, HealthSource, Limits, Offered, RingSource};
+    use crate::testing::Held as _;
+    use struct_observation_codec::format2::health;
+    for gate in ["permit", "withdraw", "fence"] {
+        let queue = EventQueue::new_compact(
+            Arc::new(Budget::new(100, 1 << 20)),
+            Limits {
+                record_bytes: 1024,
+                batch_records: 16,
+                batch_bytes: 1 << 20,
+                delay: Duration::ZERO,
+            },
+            resource(),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            crate::testing::host_reasons,
+        )
+        .expect("ring");
+        queue.attach_health(HealthLimits {
+            records: 16,
+            bytes: 1 << 16,
+            delay: Duration::ZERO,
+        });
+        let condition = queue
+            .register_plan(Arc::new(
+                CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap(),
+            ))
+            .unwrap();
+        let anchor = plan();
+        let slot = queue.register_plan(Arc::clone(&anchor)).expect("slot");
+        let receiver = Receiver::start(vec![], Reply::Status(200, None));
+        let route = Route::new(&receiver.url, &[], http::COMPACT).expect("route");
+        queue.connect_reader();
+        let delivery = Delivery::with_health(
+            Arc::new(RingSource(Arc::clone(&queue))),
+            route,
+            fast(),
+            1,
+            Arc::new(HealthSource(Arc::clone(&queue))),
+            fast(),
+        );
+        delivery.set_routing(
+            1,
+            http::Routing::default()
+                .client(Vec::new(), false, http::TEST_USER_AGENT)
+                .into(),
+        );
+        match gate {
+            "permit" => queue.permit_until(0, Duration::from_secs(60)),
+            _ => queue.fence_on(true),
+        }
+        delivery.start_lanes();
+        assert!(eventually(Duration::from_secs(5), || delivery
+            .stats()
+            .probe
+            .is_some()));
+        assert!(eventually(Duration::from_secs(5), || {
+            let before = queue.stats()["admitted"];
+            matches!(
+                queue.offer_compact(&record(&anchor, 1, 1), slot.slot(), slot.plan()),
+                Offered::Handled
+            ) && queue.stats()["admitted"] > before
+        }));
+        let report = condition
+            .plan()
+            .builtin_record(&[
+                BuiltinValue::Str("obs-1"),
+                BuiltinValue::Str("binding:obs-1"),
+                BuiltinValue::Str("recovered"),
+                BuiltinValue::Str(""),
+                BuiltinValue::Int(1),
+                BuiltinValue::Int(0),
+            ])
+            .unwrap();
+        assert!(queue.offer_health(&condition, &report));
+        // Health does not wait on the host: it is accepted while data is still held.
+        assert!(
+            eventually(Duration::from_secs(5), || health_count(
+                &delivery, "accepted"
+            ) == 1),
+            "{gate}"
+        );
+        match gate {
+            "withdraw" => {
+                // Withdrawn while the data batch waits at its first write; the host then lets
+                // it go ahead, and the withdrawal still holds it back.
+                let asked = queue.fence_wait(Duration::from_secs(5)).expect("asked");
+                queue.withdraw();
+                queue.fence_answer(asked, true);
+            }
+            "fence" => {
+                let asked = queue.fence_wait(Duration::from_secs(5)).expect("asked");
+                queue.fence_answer(asked, false);
+            }
+            _ => {}
+        }
+        assert!(
+            eventually(Duration::from_secs(5), || count(&delivery, "retired") == 1),
+            "{gate}"
+        );
+        assert_eq!(
+            receiver.requests(),
+            1,
+            "{gate}: only the health batch was written"
+        );
+        assert_eq!(count(&delivery, "accepted"), 0, "{gate}");
+        shut(&delivery);
+        assert_eq!(health_count(&delivery, "accepted"), 1, "{gate}");
+    }
+}
+
 /// A delivery with the health lane: `data_senders` data senders over one test source, and the
 /// health sender over another.
 fn lanes(
@@ -1786,6 +1904,42 @@ fn health_retries_under_its_own_policy_and_a_final_answer_ends_it_at_once() {
 fn shut_quietly(delivery: &Delivery) {
     delivery.close(Duration::ZERO);
     let _ = delivery.finish();
+}
+
+#[test]
+fn a_health_failure_after_a_data_success_is_the_latest_answer_in_the_status() {
+    let matcher: Matcher = Arc::new(|body: &[u8]| {
+        Some(if health_body(body) {
+            Reply::Status(400, None)
+        } else {
+            Reply::Status(200, None)
+        })
+    });
+    let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));
+    let (delivery, data, health) = lanes(&receiver, fast(), 1, fast());
+    data.push(b"data-1", 1);
+    assert!(eventually(Duration::from_secs(5), || count(
+        &delivery, "accepted"
+    ) == 1));
+    std::thread::sleep(Duration::from_millis(20));
+    health.push(b"health-1", 1);
+    assert!(eventually(Duration::from_secs(5), || health_count(
+        &delivery, "rejected"
+    ) == 1));
+    let read = status::status(&AtomicU64::new(0), None, Some(&delivery), None);
+    let senders = read.senders.expect("the senders' side");
+    assert_eq!(senders.failure.as_deref(), Some("http_400"));
+    let (ok, failed) = (senders.ok_age.unwrap(), senders.failure_age.unwrap());
+    assert!(failed < ok, "failure {failed} s ago, success {ok} s ago");
+    // A later data success is the latest answer again.
+    data.push(b"data-2", 1);
+    assert!(eventually(Duration::from_secs(5), || count(
+        &delivery, "accepted"
+    ) == 2));
+    let read = status::status(&AtomicU64::new(0), None, Some(&delivery), None);
+    let senders = read.senders.expect("the senders' side");
+    assert!(senders.ok_age.unwrap() < senders.failure_age.unwrap());
+    shut_quietly(&delivery);
 }
 
 #[test]

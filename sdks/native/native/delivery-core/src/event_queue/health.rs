@@ -72,6 +72,8 @@ pub const HEALTH_STAT_KEYS: [&str; 11] = [
 struct Queued {
     number: u64,
     stamp: u64,
+    /// The plan slot its bytes name, pinned (`State::pinned`) until the record is framed.
+    slot: u32,
     body: Vec<u8>,
 }
 
@@ -94,6 +96,9 @@ struct State {
     leased_bytes: usize,
     /// Recent `mark` tokens, oldest first, each with the health records it covers.
     marks: VecDeque<(u64, u64)>,
+    /// The plan slots that records waiting or being framed name, with how many name each. The
+    /// plan table frees none of them, even once their binding is gone.
+    pinned: BTreeMap<u32, usize>,
     /// The next record's number.
     next: u64,
     /// Batches in flight, by their first record's number.
@@ -212,6 +217,16 @@ impl Drop for HealthBatch {
     }
 }
 
+/// One record naming `slot` no longer needs it.
+fn unpin(state: &mut State, slot: u32) {
+    if let Some(pins) = state.pinned.get_mut(&slot) {
+        *pins = pins.saturating_sub(1);
+        if *pins == 0 {
+            state.pinned.remove(&slot);
+        }
+    }
+}
+
 /// The health lane as Rust delivery's source: health batches only.
 pub struct HealthSource(pub Arc<EventQueue>);
 
@@ -291,7 +306,9 @@ impl EventQueue {
         let Ok(mut state) = lane.state.lock() else {
             return refuse("snapshot_failed");
         };
-        if state.abandoned {
+        // Again under the lock: a close between the first look and here has let the sender go
+        // once it found the lane empty, so nothing admitted now would be sent.
+        if state.abandoned || lane.closed.load(Ordering::Acquire) {
             drop(state);
             return refuse("after_shutdown");
         }
@@ -314,8 +331,11 @@ impl EventQueue {
         state.queued.push_back(Queued {
             number,
             stamp: monotonic_nanos(),
+            slot: slot.slot(),
             body,
         });
+        let pins = state.pinned.entry(slot.slot()).or_default();
+        *pins = pins.saturating_add(1);
         lane.wake.notify_all();
         drop(state);
         lane.count("admitted", 1);
@@ -476,12 +496,21 @@ impl EventQueue {
         let mut state = lane.state.lock().ok()?;
         state.leased_records = state.leased_records.saturating_sub(leased);
         state.leased_bytes = state.leased_bytes.saturating_sub(leased_bytes);
+        // Framed or lost, these records no longer need their slots.
+        for record in &kept {
+            unpin(&mut state, record.slot);
+        }
         // Gone when shutdown's deadline ended the lease while it was built, and counted every
         // record.
-        state.in_flight.remove(&first)?;
-        if state.abandoned {
+        if state.in_flight.remove(&first).is_none() || state.abandoned {
+            let ended = state.abandoned;
+            for record in &rest {
+                unpin(&mut state, record.slot);
+            }
             drop(state);
-            lane.count("shutdown_abandoned", kept.len().saturating_add(rest.len()));
+            if ended {
+                lane.count("shutdown_abandoned", kept.len().saturating_add(rest.len()));
+            }
             return None;
         }
         for record in rest.into_iter().rev() {
@@ -569,6 +598,10 @@ impl EventQueue {
         };
         state.abandoned = true;
         let queued = state.queued.len();
+        let slots: Vec<u32> = state.queued.iter().map(|record| record.slot).collect();
+        for slot in slots {
+            unpin(&mut state, slot);
+        }
         state.queued.clear();
         state.queued_bytes = 0;
         state.leased_records = 0;
@@ -632,8 +665,10 @@ impl EventQueue {
     }
 
     /// What `wait(token)` waits for: the ring position, and the health records numbered below
-    /// the second part. A token the lane does not remember (older than its last marks, or never
-    /// made) is taken as a ring position, with every health record offered so far.
+    /// the second part. A token the lane no longer remembers was made before the oldest it
+    /// does, `kept`: both parts of its snapshot are at most `kept`'s and at most the token, so
+    /// it waits for no more than the smaller of each. A token above every mark was never made:
+    /// it is taken as a ring position, with every health record offered so far.
     pub(super) fn mark_targets(&self, token: u64) -> (u64, Option<u64>) {
         let Some(lane) = self.health.get() else {
             return (token, None);
@@ -641,13 +676,20 @@ impl EventQueue {
         let Ok(state) = lane.state.lock() else {
             return (token, None);
         };
-        let found = state
+        let at = match state
             .marks
             .binary_search_by_key(&token, |(token, _)| *token)
-            .ok()
-            .and_then(|found| state.marks.get(found));
-        match found {
-            Some((token, health)) => (token.saturating_sub(*health), Some(*health)),
+        {
+            Ok(at) | Err(at) => at,
+        };
+        match state.marks.get(at) {
+            Some((kept, health)) if *kept == token => {
+                (token.saturating_sub(*health), Some(*health))
+            }
+            Some((kept, health)) => {
+                let ring = kept.saturating_sub(*health);
+                (ring.min(token), Some((*health).min(token)))
+            }
             None => (token, Some(state.next)),
         }
     }
@@ -662,6 +704,19 @@ impl EventQueue {
                 state.abandoned || state.pending_from() >= target
             })
         })
+    }
+
+    /// The plan slots health records still need: those waiting or being framed name them.
+    pub(super) fn health_pinned_slots(&self) -> std::collections::BTreeSet<u32> {
+        self.health
+            .get()
+            .and_then(|lane| {
+                lane.state
+                    .lock()
+                    .ok()
+                    .map(|state| state.pinned.keys().copied().collect())
+            })
+            .unwrap_or_default()
     }
 
     /// The lane's counts, and what waits or is in flight now, for `stats`.
@@ -1017,6 +1072,74 @@ mod tests {
         assert_eq!(
             (sent, queue.stats()["health_admitted"]),
             (admitted, admitted)
+        );
+    }
+
+    #[test]
+    fn a_token_older_than_the_lanes_memory_still_waits_only_for_its_snapshot() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        let mut first = None;
+        for sequence in 0..=i64::try_from(MARKS).unwrap() {
+            assert!(queue.offer_health(&slot, &condition(&slot, sequence)));
+            first.get_or_insert(queue.mark().unwrap());
+            EventQueue::finish_health(&take(&queue));
+        }
+        let first = first.unwrap();
+        // Forgotten, yet everything it covered has settled: it returns at once.
+        assert!(queue.wait(first, Duration::ZERO));
+        // A token no mark made waits for what it names as a ring position, and times out.
+        assert!(!queue.wait(usize::MAX, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_queued_health_record_keeps_its_slot_after_the_binding_lets_it_go() {
+        let (queue, _, _) = lane(16, 512, LANE);
+        let plan =
+            Arc::new(CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap());
+        let slot = queue.register_plan(plan).unwrap();
+        let number = slot.slot();
+        assert!(queue.offer_health(&slot, &condition(&slot, 7)));
+        drop(slot);
+        queue.collect_retired_plans(true);
+        let batch = take(&queue);
+        let (_, _, rows) = decode(batch.body());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(queue.stats()["health_encode_failed"], 0);
+        EventQueue::finish_health(&batch);
+        // Framed: the slot is the table's to free again.
+        assert!(queue.health_pinned_slots().is_empty());
+        queue.collect_retired_plans(true);
+        let again = queue
+            .register_plan(Arc::new(
+                CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(again.slot(), number);
+    }
+
+    #[test]
+    fn an_offer_that_meets_a_close_under_the_lock_is_refused() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        let health = queue.health.get().unwrap();
+        let held = health.state.lock().unwrap();
+        let offering = {
+            let queue = Arc::clone(&queue);
+            let record = condition(&slot, 1);
+            let slot = queue.register_plan(Arc::clone(slot.plan())).unwrap();
+            std::thread::spawn(move || queue.offer_health(&slot, &record))
+        };
+        // The offer has passed its first look and waits for the lock; the lane closes meanwhile.
+        std::thread::sleep(Duration::from_millis(50));
+        health.closed.store(true, Ordering::Release);
+        drop(held);
+        assert!(!offering.join().unwrap());
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats["health_after_shutdown"],
+                stats["health_queued_records"]
+            ),
+            (1, 0)
         );
     }
 

@@ -1674,7 +1674,7 @@ impl EventQueue {
             compact.plans.try_lock().ok()
         };
         if let Some(table) = table {
-            Self::free_retired_in(compact, table, read);
+            self.free_retired_in(table, read);
         }
     }
 
@@ -1688,14 +1688,11 @@ impl EventQueue {
         let Ok(table) = compact.plans.lock() else {
             return;
         };
-        Self::free_retired_in(compact, table, read);
+        self.free_retired_in(table, read);
     }
 
-    fn free_retired_in(
-        compact: &Compact,
-        mut table: std::sync::MutexGuard<'_, PlanTable>,
-        read: u64,
-    ) {
+    fn free_retired_in(&self, mut table: std::sync::MutexGuard<'_, PlanTable>, read: u64) {
+        let compact = &self.compact;
         if compact.retiring.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1706,18 +1703,32 @@ impl EventQueue {
             retired,
             ..
         } = &mut *table;
+        let due: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.as_ref().is_some_and(|plan| plan.retired_by(read)))
+            .map(|(index, _)| index)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        // Read after the retirements above: a health record offered under a slot before its
+        // binding let it go is seen here, and the slot stays until that record is framed.
+        let pinned = self.health_pinned_slots();
         let mut retired_plans: Vec<Arc<CompactPlan>> = Vec::new();
         let mut freed = 0_usize;
-        for (index, entry) in slots.iter_mut().enumerate() {
-            if entry.as_ref().is_some_and(|plan| plan.retired_by(read)) {
-                if let Some(plan) = entry.take() {
-                    retired_plans.push(plan);
-                }
-                if let Ok(index) = u32::try_from(index) {
-                    free.push(index);
-                }
-                freed = freed.saturating_add(1);
+        for index in due {
+            let Ok(slot) = u32::try_from(index) else {
+                continue;
+            };
+            if pinned.contains(&slot) {
+                continue;
             }
+            if let Some(plan) = slots.get_mut(index).and_then(Option::take) {
+                retired_plans.push(plan);
+            }
+            free.push(slot);
+            freed = freed.saturating_add(1);
         }
         for plan in &retired_plans {
             Self::release_counters(counters, retired, plan.encoding_id());

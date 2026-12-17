@@ -110,8 +110,12 @@ Verified by: [test_observation_health.py](../../sdks/python/tests/test_observati
 
 Native delivery queues condition records in a health lane of their own, up to 16,384 records and
 4 MiB, and sends them from a sender of their own. A report never waits behind captured data or its
-retries, and a full capture allowance never refuses one. The lane refuses at its own bounds and
-counts each refusal.
+retries, and a full capture allowance never refuses one. A record waits at most 50 ms, or the ring's
+batching delay when that is shorter, for the rest of its pass before its batch leaves. The lane
+refuses at its own bounds and counts each refusal: in the lane's `health_*` counts, as a processor
+loss in self-metrics (SDK-PY-107) and against the record's definition in the next batch trailer.
+The configuration request's admission refusals remain the capture ring's; its delivery status
+counts the health sender's answers with the data sender's.
 
 See the test `test_a_health_report_arrives_while_the_data_sender_retries_a_failing_batch`.
 
@@ -121,7 +125,8 @@ Verified by: [test_observation_rust_delivery.py](../../sdks/python/tests/test_ob
 
 Count processor loss separately from terminal export outcomes. A record discarded before handoff is
 only a processor loss. A retry does not add another terminal export. A rearmed child reports its own
-counters.
+counters. Health records count as log records too: the health lane's refusals as processor losses,
+and its sender's answers as terminal export outcomes.
 
 See the test `test_standard_metrics_count_processing_before_export_and_retries_once`.
 
