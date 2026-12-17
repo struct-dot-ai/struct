@@ -129,6 +129,46 @@
         "detail": "Request timed out"
       },
       "when": "The request ran longer than the configured limit and was stopped. A change may have been saved before it stopped."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "admin_required",
+          "message": "Only an admin can do this. Ask an admin of this Struct."
+        }
+      },
+      "when": "A signed-in member on a route only an admin may call: an admin route, or a key:<scope> route outside the six automation scopes."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "csrf_token_invalid",
+          "message": "This change needs the session's CSRF token in the x-struct-csrf header. Read it from GET /api/auth/session."
+        }
+      },
+      "when": "A request signed in by its session cookie, other than GET or HEAD, without the session's CSRF token in x-struct-csrf."
+    },
+    {
+      "status": 400,
+      "body": {
+        "detail": {
+          "code": "invalid_user_code",
+          "message": "This code is wrong, has expired or was already used. Run `struct login --device` again for a new one."
+        }
+      },
+      "when": "Verifying or approving a user code that no device code waiting for approval has."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "browser_session_required",
+          "message": "Approve a device code in the web app, signed in there."
+        }
+      },
+      "when": "Verifying or approving a device code with a CLI session's token instead of a browser session."
     }
   ],
   "endpoints": [
@@ -138,13 +178,13 @@
     {"method": "POST", "path": "/metric-scrape-endpoints", "group": "metric-scrape-endpoints", "status": "first_release", "credential": "admin"},
     {"method": "PATCH", "path": "/metric-scrape-endpoints/{endpoint_id}", "group": "metric-scrape-endpoints", "status": "first_release", "credential": "admin"},
     {"method": "DELETE", "path": "/metric-scrape-endpoints/{endpoint_id}", "group": "metric-scrape-endpoints", "status": "first_release", "credential": "admin"},
-    {"method": "GET", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "POST", "path": "/synthetic-monitors/test", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "POST", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "GET", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "PATCH", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "DELETE", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
-    {"method": "POST", "path": "/synthetic-monitors/{monitor_id}/run", "group": "synthetic-monitors", "status": "later", "reason": "Synthetic checks follow the first release.", "credential": "admin"},
+    {"method": "GET", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "POST", "path": "/synthetic-monitors/test", "group": "synthetic-monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/synthetic-monitors", "group": "synthetic-monitors", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "first_release", "credential": "key:monitors:read"},
+    {"method": "PATCH", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/synthetic-monitors/{monitor_id}", "group": "synthetic-monitors", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/synthetic-monitors/{monitor_id}/run", "group": "synthetic-monitors", "status": "first_release", "credential": "admin"},
     {"method": "GET", "path": "/dashboards", "group": "dashboards", "status": "first_release", "credential": "key:dashboards:read"},
     {"method": "POST", "path": "/dashboards", "group": "dashboards", "status": "first_release", "credential": "key:dashboards:write"},
     {"method": "GET", "path": "/dashboards/{dashboard_id}", "group": "dashboards", "status": "first_release", "credential": "key:dashboards:read"},
@@ -171,6 +211,24 @@
     {"method": "POST", "path": "/api-keys/{key_id}/observation-grants", "group": "api-keys", "status": "first_release", "credential": "admin"},
     {"method": "DELETE", "path": "/api-keys/{key_id}/observation-grants/{grant_id}", "group": "api-keys", "status": "first_release", "credential": "admin"},
     {"method": "GET", "path": "/me", "group": "me", "status": "first_release", "credential": "any_key"},
+    {"method": "GET", "path": "/auth/state", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/auth/setup", "group": "auth", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/auth/sign-in", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/auth/sign-out", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "GET", "path": "/auth/session", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/auth/password", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/auth/links/accept", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "GET", "path": "/members", "group": "members", "status": "first_release", "credential": "person_or_admin"},
+    {"method": "POST", "path": "/members/invitations", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/members/invitations", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/members/invitations/{invitation_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "PATCH", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/members/{user_id}/password-reset", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/oauth/device/authorize", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/oauth/token", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/oauth/device/verify", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/oauth/device/approve", "group": "auth", "status": "first_release", "credential": "person"},
     {"method": "GET", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/observations/validate", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},

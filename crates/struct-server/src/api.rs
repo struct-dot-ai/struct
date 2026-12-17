@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use sqlx::PgPool;
+use struct_api::accounts::{AccountStore, Accounts, AccountsConfig, MemoryAccounts};
 use struct_api::auth::signing::SigningSecret;
 use struct_api::dashboards::{Dashboards, DashboardsConfig};
 use struct_api::group_tests::{GroupTests, NotifyGroupTestSender};
@@ -23,10 +24,13 @@ use struct_api::store::monitoring::{Monitoring, SaveChecks, SystemResolver};
 use struct_api::store::slos::{MemorySloStore, Slos};
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_api::store::KeyStore;
+use struct_api::synthetic::store::MemorySyntheticStore;
+use struct_api::synthetic::Synthetics;
 use struct_api::time::SystemClock;
-use struct_api::{ApiConfig, App, AppParts, InstallationKeys};
+use struct_api::{AccountSignIn, ApiConfig, App, AppParts, InstallationKeys};
 use struct_mcp::McpConfig;
 use struct_store::dashboards::PgDashboardStore;
+use struct_store::PgAccountStore;
 use struct_store::{
     PgEvaluationStore, PgMonitorStore, PgObservations, PgSloStore, Schema, SloTurns,
 };
@@ -99,7 +103,8 @@ pub fn with_stores(
                     pool.clone(),
                     schema.clone(),
                     SloTurns::for_pool(pool),
-                ))));
+                ))))
+                .with_synthetics(crate::synthetic::synthetics(config, pool));
             (app, Some(builder))
         }
         None => {
@@ -110,7 +115,12 @@ pub fn with_stores(
                     ..Monitoring::in_memory()
                 })
                 .with_evaluations(Evaluations::new(Arc::new(MemoryEvaluationStore::new())))
-                .with_slos(Slos::new(Arc::new(MemorySloStore::new())));
+                .with_slos(Slos::new(Arc::new(MemorySloStore::new())))
+                .with_synthetics(Synthetics::new(
+                    Arc::new(MemorySyntheticStore::new()),
+                    config.synthetic_http.clone(),
+                    config.credentials.clone(),
+                ));
             (app, None)
         }
     };
@@ -154,6 +164,19 @@ pub fn with_stores(
             ..DashboardsConfig::default()
         },
         reader,
+    ));
+    // The people who sign in, beside the keys.
+    let people: Arc<dyn AccountStore> = match pool {
+        Some(pool) => Arc::new(PgAccountStore::new(pool.clone(), schema.clone())),
+        None => Arc::new(MemoryAccounts::new()),
+    };
+    let app = app.with_accounts(Accounts::new(
+        people,
+        AccountsConfig {
+            web_url: config.notify.web_url.clone(),
+            cookie_secure: config.session_cookie_secure,
+            ..AccountsConfig::default()
+        },
     ));
     let app = app.with_scrapes(crate::scrape::scrapes(config, pool));
     let app = match app.monitoring() {
@@ -207,11 +230,11 @@ pub fn group_tests(config: &Config, monitoring: &Monitoring) -> Result<GroupTest
     })
 }
 
-/// The API's routes, signed in with the installation's keys and served from `app`, within the
-/// configured limits, and the MCP server at `/mcp`, whose tools call those routes in process with
-/// the caller's key; each request in the API's log span.
+/// The API's routes, signed in with the installation's keys or a person's session and served from
+/// `app`, within the configured limits, and the MCP server at `/mcp`, whose tools call those routes
+/// in process with the caller's key (never a session); each request in the API's log span.
 pub fn router(config: &Config, app: App) -> Router {
-    let api = struct_api::router(InstallationKeys::new(app.clone()), config.api.clone());
+    let api = struct_api::router(AccountSignIn::new(app.clone()), config.api.clone());
     let mcp = struct_mcp::router(
         api.clone(),
         InstallationKeys::new(app),
@@ -256,7 +279,8 @@ mod tests {
                 "the notification group test's senders",
                 "the SLOs",
                 "the saved dashboards",
-                "the metric scrape endpoints"
+                "the metric scrape endpoints",
+                "the synthetic monitors"
             ]
         );
         let (given, builder) = with_stores(bare, &config, None).unwrap();

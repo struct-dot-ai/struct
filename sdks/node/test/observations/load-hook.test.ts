@@ -1934,7 +1934,7 @@ describe('the built SDK metric dependencies', () => {
       const loaded = (name) => Object.keys(require.cache).some((file) =>
         file.replaceAll('\\\\', '/').includes('/node_modules/@opentelemetry/' + name + '/')
       );
-      const metrics = () => [loaded('sdk-metrics'), loaded('exporter-metrics-otlp-http')];
+      const metrics = () => [loaded('sdk-metrics'), loaded('exporter-metrics-otlp-http'), loaded('otlp-transformer')];
       const { struct, structMetricReader } = ${dialect === 'esm' ? "await import('@struct-ai/sdk')" : "require('@struct-ai/sdk')"};
       const imported = metrics();
       struct.init({ ingestKey: 'pk-test', endpoint: 'http://127.0.0.1:9' });
@@ -1954,11 +1954,11 @@ describe('the built SDK metric dependencies', () => {
     `], { STRUCT_OBSERVATIONS: 'off' });
     expect(run.status, run.stderr).toBe(0);
     expect(run.result).toEqual({
-      imported: [false, false],
+      imported: [false, false, false],
       initialized: true,
-      shutDown: [false, false],
-      afterInert: [true, false],
-      afterReader: [true, true],
+      shutDown: [false, false, false],
+      afterInert: [true, false, false],
+      afterReader: [true, false, false],
       readers: [true, true],
     });
   });

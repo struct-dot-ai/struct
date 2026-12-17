@@ -14,11 +14,13 @@ Follow [Contributing](CONTRIBUTING.md) and the [review guide](.github/REVIEW.md)
 - Keep credentials, private links, customer data and real telemetry out of changes and
   evidence. Leave hosted checks to maintainers. Never run contributor code with review
   credentials or repository write access.
-- Agents cannot confirm human intent or approve on a person's behalf. Ask a human with
-  Maintain or Admin access to confirm the decision directly in the PR discussion.
-  The author may do this if qualified. Independent code review is still required.
-  Link an existing reply only if it covers the current decision. Request feedback with `/review` only when a maintainer
-  authorizes the request as their GitHub user. Leave merge decisions to maintainers.
+- Obtain explicit human confirmation of each product or architecture decision from
+  someone with Maintain or Admin access, including a qualified PR author. You may
+  relay their exact decision as their GitHub user when they authorize you to do so.
+  Never infer consent or approve code on their behalf. Link an existing confirmation
+  only if it covers the current decision. Independent review is still required.
+  Request feedback with `/review` only when a maintainer authorizes the request
+  as their GitHub user. Leave merge decisions to maintainers.
 
 ## Before sharing a change
 

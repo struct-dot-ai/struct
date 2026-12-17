@@ -55,11 +55,15 @@ function monitorRecord(data: Monitor, id = data.id) {
 const firingsKey: MonitorSource['firingsKey'] = (params) =>
   params ? ['monitors', 'firings', params] : ['monitors', 'firings'];
 
-export function monitorReads(key: string) {
+export function monitorReads(csrf: string) {
   const listFirings: MonitorSource['listFirings'] = async (params, signal) => {
-    const page = await apiRequest<MonitorFiringPage>(key, withParams('/monitors/firings', params), {
-      signal,
-    });
+    const page = await apiRequest<MonitorFiringPage>(
+      csrf,
+      withParams('/monitors/firings', params),
+      {
+        signal,
+      }
+    );
     if (
       !Array.isArray(page.firings) ||
       typeof page.hasMore !== 'boolean' ||
@@ -81,7 +85,7 @@ export function monitorReads(key: string) {
         queryKey: ['monitors', 'list'],
         queryFn: async ({ signal }) => {
           const data = await apiRequest<{ monitors: Monitor[] }>(
-            key,
+            csrf,
             '/monitors/?include_review_reasons=true',
             { signal }
           );
@@ -103,7 +107,7 @@ export function monitorReads(key: string) {
       return useQuery({
         queryKey: ['monitors', 'detail', id],
         queryFn: async ({ signal }) =>
-          monitorRecord(await apiRequest<Monitor>(key, monitorPath(id), { signal }), id),
+          monitorRecord(await apiRequest<Monitor>(csrf, monitorPath(id), { signal }), id),
         enabled,
         staleTime: 0,
         refetchInterval: (query) => {
@@ -120,7 +124,7 @@ export function monitorReads(key: string) {
         queryKey: ['monitors', 'detail', id, 'series', params],
         queryFn: async ({ signal }) => {
           const data = await apiRequest<MonitorTimeseriesResult>(
-            key,
+            csrf,
             withParams(`${monitorPath(id)}/timeseries`, params),
             { signal }
           );
@@ -140,7 +144,7 @@ export function monitorReads(key: string) {
         queryKey: ['monitors', 'detail', monitorId, 'firing', firingId],
         queryFn: async ({ signal }) => {
           const detail = await apiRequest<MonitorFiringDetail>(
-            key,
+            csrf,
             firingPath(monitorId, firingId),
             { signal }
           );
@@ -165,7 +169,7 @@ export function monitorReads(key: string) {
     firingsKey,
     countFirings: async (params, signal) => {
       const summary = await apiRequest<MonitorFiringSummary>(
-        key,
+        csrf,
         withParams('/monitors/firings/summary', params),
         { signal }
       );
