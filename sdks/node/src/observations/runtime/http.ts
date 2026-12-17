@@ -11,6 +11,7 @@ import { context } from '@opentelemetry/api';
 import { suppressTracing } from '@opentelemetry/core';
 import type * as http from 'node:http';
 
+import { cancelSetup, routeTo } from '../../network-route.js';
 import { untraced } from '../../untraced.js';
 import { append, byteLength, matches, on, saved, slice, startTimer, startsWith, stopTimer, trim } from './primordials.js';
 
@@ -52,7 +53,13 @@ const responseHeaders = (res: http.IncomingMessage): http.IncomingHttpHeaders =>
     ? (saved.apply(saved.incomingMessageHeaders, res, []) as http.IncomingHttpHeaders)
     : res.headers; // primordials: a Node without the getter keeps headers as an own property
 
-export const nodeHttp: HttpSend = (request) =>
+export function observationTransport(apiUrl: string, endpoint: string, env?: NodeJS.ProcessEnv): HttpSend {
+  const reads = routeTo(new saved.URL(apiUrl), env, true)();
+  const writes = routeTo(new saved.URL(endpoint), env, true)();
+  return (request) => nodeHttp(request, request.method === 'GET' ? reads : writes);
+}
+
+export const nodeHttp = (request: HttpRequest, agent?: http.Agent): Promise<HttpResponse> =>
   new saved.SafePromise<HttpResponse>((resolve, reject) => {
     let url: URL;
     try {
@@ -72,6 +79,7 @@ export const nodeHttp: HttpSend = (request) =>
     const hostname = urlPart(url, saved.urlHostname);
     const port = urlPart(url, saved.urlPort);
     const target = {
+      agent,
       protocol,
       hostname: startsWith(hostname, '[') ? slice(hostname, 1, hostname.length - 1) : hostname,
       port: port === '' ? undefined : port,
@@ -180,6 +188,7 @@ export const nodeHttp: HttpSend = (request) =>
     const destroy = (): void => {
       try {
         saved.apply(saved.clientRequestDestroy, started, []);
+        cancelSetup(started);
       } catch {
         // Already gone.
       }

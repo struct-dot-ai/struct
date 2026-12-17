@@ -297,6 +297,25 @@ See the test `fall back to STRUCT_INGEST_KEY and STRUCT_INGEST_URL, and options 
 
 Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.ts)
 
+## SDK-TS-75 — Choose a proxy separately for each Struct destination
+
+Read the [proxy settings](../../sdks/node/README.md#company-proxies) when building
+Struct's exporters and Observation transport. This applies to explicit initialization,
+factories and preloads without a global switch. Use the destination scheme's proxy,
+then the fallback, unless a bypass matches. Keep host agents, dispatchers and
+OpenTelemetry trust and identity settings independent.
+
+Forward HTTP requests with the absolute URL. For HTTPS, send only proxy credentials
+and the target authority on CONNECT, then verify TLS to the target. Verify a secure
+proxy separately. Never switch to a direct route on failure. Ordinary exports retry
+transient errors within their existing budget; a rejected tunnel or invalid proxy
+can lose a batch immediately. Later requests can recover when the proxy returns,
+but changes to the proxy URL, credentials or trusted roots require a restart.
+
+Verified by: [routing tests](../../sdks/node/test/network-routing.test.ts)
+
+Verified by: [tunnel and cancellation tests](../../sdks/node/test/tunnel.test.ts)
+
 ## SDK-TS-32 — Factory batching and attempt limits
 
 Batch spans and logs with a queue of 10,000, a maximum batch of 100 and a 1,000 ms interval.
