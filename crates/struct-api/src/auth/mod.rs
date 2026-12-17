@@ -67,6 +67,9 @@ pub struct Vouched {
     /// Observations or end an overlay; it publishes and previews only drafts it created, and
     /// changes, ends and stops only the overlays and previews it published.
     pub key_rules: bool,
+    /// Whether its sign-in found an administrator of the workspace: one may choose the home
+    /// dashboard, and delete or restore a team dashboard someone else owns.
+    pub admin: bool,
     /// How Observations record it, and how what it made is found again: by its kind and the
     /// fields that name it, or, for what a legacy credential made, by its credential id alone
     /// ([`ObservationActor::same_actor`]).
@@ -341,6 +344,7 @@ mod tests {
             actor: "person:p-1".into(),
             credential_id: "session-1".into(),
             key_rules: true,
+            admin: false,
             observation_actor: actor.clone(),
         }));
         assert_eq!(person.key_id(), "session-1");

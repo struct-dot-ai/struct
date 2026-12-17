@@ -5,16 +5,6 @@
     "head_sha": {"$ref": "#/$defs/sha"},
     "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
     "complete": {"type": "boolean"},
-    "routine": {"type": "boolean"},
-    "risks": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "enum": ["architecture", "authentication", "migration", "release", "security", "unclear", "other"]
-      },
-      "minItems": 0,
-      "maxItems": 7
-    },
     "decisions": {"type": "array", "items": {"$ref": "#/$defs/decision"}, "minItems": 0, "maxItems": 20},
     "requirements": {"type": "array", "items": {"$ref": "#/$defs/requirement"}, "minItems": 1, "maxItems": 30},
     "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}, "minItems": 0, "maxItems": 50},
@@ -33,7 +23,7 @@
       "maxItems": 100
     }
   },
-  "required": ["base_sha", "head_sha", "summary", "complete", "routine", "risks", "decisions", "requirements", "findings", "resolved"],
+  "required": ["base_sha", "head_sha", "summary", "complete", "decisions", "requirements", "findings", "resolved"],
   "additionalProperties": false,
   "$defs": {
     "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},

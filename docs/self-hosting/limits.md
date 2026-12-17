@@ -12,7 +12,10 @@ by trying. Where something is planned to change, the page says what happens toda
   [quick start](quick-start.md#1-build-the-image)).
 - **No web app.** You use Struct through its API, with `curl` or your own tools. `STRUCT_WEB_URL`
   sets where links in alerts point, but this release has no web app for them to open.
-- **No command-line client** yet.
+- **The command-line client works with your server** through a self-hosted profile: see
+  [Optional CLI access](quick-start.md#optional-cli-access). Commands such as `struct observations`
+  and `struct notification-groups` then work against it. Its source is in
+  [`cli/`](https://github.com/struct-dot-ai/struct/tree/main/cli).
 - **No user accounts.** Everything is done with keys: one administrator key, and API keys and
   ingest keys that it makes. See [Keys](keys.md).
 - **No TLS.** Struct speaks plain HTTP. Put a proxy or load balancer that handles TLS in front of
@@ -72,6 +75,21 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `receiver_not_available`.
 - **Slack channels by ID only.** A name such as `#alerts` is refused with
   `slack_channel_id_required`.
+- **Slack alert cards for plain threshold monitors only, without a chart or a mute menu.** A firing
+  of a condition monitor whose `detect` is one threshold, with no `groupBy`, gets the alert card.
+  Struct's hosted service has more cards (anomaly, forecast, several signals at once, went quiet,
+  new rows, several groups in one card, monitors made from a template); in this release those
+  firings get the plain message. The card has no chart and no `⋯` menu to mute it. See
+  [Slack](monitors-and-alerts.md#slack).
+- **No plain message when Slack refuses an alert card.** If Slack refuses a card's post or an edit
+  of it (`invalid_blocks`, `invalid_attachments`, `cant_update_message`), Struct tries again for
+  24 hours and then drops that alert, without sending the plain message instead.
+- **An alert card is edited only by the Slack app that posted it.** If a channel's token changes to
+  another Slack app's while a firing's card is open (the token is replaced, or a renamed group puts
+  another destination first), the card can't be edited or closed: it stays as it last read.
+- **An alert card changes only at a reminder.** For a monitor whose receivers are all notification
+  groups, that is 4 hours after the page at the soonest; a destination without
+  `repeatIntervalSeconds` gets no reminder replies. See [Slack](monitors-and-alerts.md#slack).
 - **Webhooks need HTTPS**, and reach only public addresses unless you allow a network with
   `STRUCT_WEBHOOK_ALLOWED_NETWORKS`.
 - **SLOs.** An installation can have 100 SLOs; the next is refused with `400` and `invalid_slo`.
@@ -84,10 +102,12 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
 
 ## The MCP server
 
-The [MCP server](mcp.md) at `/mcp` has tools for notification groups, monitors, firings and
-telemetry. It does not have:
+The [MCP server](mcp.md) at `/mcp` has tools for notification groups, monitors, firings, telemetry
+and Observations. It does not have:
 
-- **Tools for keys or Observations.** Use the API for them.
+- **Tools for keys.** Use the API for them.
+- **`stop_observation`.** Stop a baseline Observation with a `stopObservation` draft and its
+  publication.
 - **Tools for some routes:** re-sending a firing's alerts, moving a group's monitors before deleting
   it, monitor presets, the firing summary, metric labels, the services list and session filter
   options.
@@ -171,15 +191,8 @@ answers them with `501` and the code `not_built_yet`, after it has checked the k
 
 | Area | Routes |
 |---|---|
-| Dashboards | `/api/dashboards` and the routes under it, `/api/dashboard-folders` and `/api/dashboard-home` |
-| Synthetic monitors | `/api/synthetic-monitors` and the routes under it |
-| Metric scrape endpoints | `/api/metric-scrape-endpoints` and the routes under it |
 | Deployments | `GET` and `POST /api/deployments/` |
 | Archiving Observation scopes | `PUT /api/observations/scopes/{scope_id}/archive` |
-
-The scopes `dashboards:read` and `dashboards:write` belong to the dashboard routes, so they allow
-nothing yet. Until the scrape routes are built, a collector of your own can scrape Prometheus
-endpoints: see [Prometheus metrics](sending-data.md#prometheus-metrics).
 
 ## Unknown routes
 

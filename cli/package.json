@@ -1,7 +1,7 @@
 {
   "name": "@struct-ai/cli",
   "version": "7.0.0",
-  "description": "Struct observability CLI — set up a workspace, query telemetry, change telemetry live in seconds with dynamic Observations, manage monitors and alerts, and create dashboards from your terminal or coding agent.",
+  "description": "Struct CLI — set up a workspace, query telemetry, change telemetry live in seconds with dynamic Observations, manage monitors and alerts, and create dashboards from your terminal or coding agent.",
   "type": "module",
   "bin": {
     "struct": "dist/index.js"
@@ -39,6 +39,9 @@
   "homepage": "https://struct.ai",
   "bugs": {
     "url": "https://struct.ai/help"
+  },
+  "optionalDependencies": {
+    "@struct-ai/sdk": "0.5.3"
   },
   "dependencies": {
     "commander": "^12.0.0",

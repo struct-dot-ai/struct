@@ -183,6 +183,22 @@ See `an_all_clear_reaches_a_deleted_groups_receivers_it_paged` and
 
 Verified by: [sender_pg.rs](../../crates/struct-evaluator/tests/sender_pg.rs)
 
+## AGENT-NOTIFY-9 — Keep one Slack alert card per firing and close it in place
+
+Post one alert card per firing and channel for a condition monitor whose `detect` is one threshold,
+with no `groupBy`: the severity and the monitor's name, the presentation's `headline` with the value
+at its worst, the limit, the `note`, the presentation's `links`, and **Open in Struct** when
+`STRUCT_WEB_URL` is set. At a reminder, edit the card when what it shows has changed, and reply in
+its thread as the receiver's repeat interval allows. On the all-clear, edit the card in place. A
+firing an older release announced as the plain message keeps that message and its thread, and so
+does every firing this release has no card for.
+
+See `a_threshold_cards_life_is_posted_reminded_and_closed_in_place`,
+`open_in_struct_links_to_the_web_address_when_there_is_one` and
+`a_firing_paged_as_the_plain_message_before_this_release_keeps_it`.
+
+Verified by: [cards_pg.rs](../../crates/struct-evaluator/tests/cards_pg.rs)
+
 ## AGENT-NOTIFY-18 — Sign both webhook transitions
 
 When `hmac_secret` is configured, send `X-Struct-Signature` as `sha256=` followed by the hexadecimal

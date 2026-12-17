@@ -23,6 +23,7 @@ use super::check::{
 };
 use super::model::{Issue, PanelRead, PanelResult};
 use super::text::grouped;
+use crate::store::telemetry::names::NameChecker;
 
 pub struct ProbeRead {
     pub outcome: QueryOutcome,
@@ -33,6 +34,12 @@ pub struct ProbeRead {
 #[async_trait]
 pub trait PanelReader: Send + Sync {
     fn scope(&self) -> &ReadScope;
+
+    /// The names the save check looks the dashboard's names up in, in this reader's scope; a
+    /// reader without them checks no names.
+    fn names(&self) -> Option<&NameChecker> {
+        None
+    }
 
     async fn read(
         &self,
@@ -49,7 +56,12 @@ pub trait PanelReader: Send + Sync {
 pub(super) struct ProbeOutcome {
     pub panels: Vec<PanelResult>,
     pub warnings: Vec<Issue>,
+    /// How many of the first `warnings` are the raw-read warnings, which come before the SLO
+    /// lookup's.
+    pub raw: usize,
     pub refusals: Vec<Issue>,
+    /// The refusals are a grouped stat's, whose answer carries the static check's warnings only.
+    pub grouped: bool,
 }
 
 /// How long a save's check may read.
@@ -815,8 +827,10 @@ impl Plan {
         if !refusals.is_empty() {
             return ProbeOutcome {
                 panels: Vec::new(),
+                raw: raw_warnings.len(),
                 warnings: raw_warnings,
                 refusals,
+                grouped: false,
             };
         }
         let grouped = self.grouped_refusals(outcomes);
@@ -824,7 +838,9 @@ impl Plan {
             return ProbeOutcome {
                 panels: Vec::new(),
                 warnings: Vec::new(),
+                raw: 0,
                 refusals: grouped,
+                grouped: true,
             };
         }
         let panels = self
@@ -832,6 +848,7 @@ impl Plan {
             .iter()
             .map(|panel| panel_result(panel, outcomes))
             .collect();
+        let raw = raw_warnings.len();
         let mut warnings = raw_warnings;
         for panel in &self.panels {
             let ran: Vec<&Outcome> = panel.reads.iter().map(|(_, at)| &outcomes[*at]).collect();
@@ -866,7 +883,9 @@ impl Plan {
         ProbeOutcome {
             panels,
             warnings,
+            raw,
             refusals: Vec::new(),
+            grouped: false,
         }
     }
 
@@ -1117,21 +1136,32 @@ async fn read_one(
     }
 }
 
+async fn read_at(
+    reader: &dyn PanelReader,
+    i: usize,
+    run: &Run,
+    now: DateTime<Utc>,
+    ends: Instant,
+) -> (usize, Outcome) {
+    (i, read_one(reader, run, now, ends).await)
+}
+
+/// Run each panel's reads before `ends`, the save check's deadline.
 pub(super) async fn run(
     reader: &dyn PanelReader,
     surface: &Json,
     checked: &Checked,
     now: DateTime<Utc>,
+    ends: Instant,
 ) -> ProbeOutcome {
-    let ends = Instant::now() + CHECK_DEADLINE;
     let plan = Plan::of(surface, checked);
-    let mut reads = stream::iter(
-        plan.runs
-            .iter()
-            .enumerate()
-            .map(|(i, run)| async move { (i, read_one(reader, run, now, ends).await) }),
-    )
-    .buffer_unordered(READS_AT_ONCE);
+    let reads: Vec<_> = plan
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(i, run)| read_at(reader, i, run, now, ends))
+        .collect();
+    let mut reads = stream::iter(reads).buffer_unordered(READS_AT_ONCE);
     let mut outcomes = vec![not_checked(None); plan.runs.len()];
     while let Some((i, outcome)) = reads.next().await {
         outcomes[i] = outcome;

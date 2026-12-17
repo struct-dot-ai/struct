@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use struct_api::auth::bootstrap::{ensure_admin_key, ensure_signing_secret, AdminKeySource};
+use struct_api::observations::{MemoryObservations, Observations, ObservationsConfig};
 use struct_api::store::monitoring::{MemoryMonitorStore, Monitoring, SaveChecks, TableResolver};
+use struct_api::store::telemetry::{MemoryTelemetry, Telemetry};
 use struct_api::store::MemoryStore;
 use struct_api::time::FixedClock;
 use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
@@ -40,6 +42,18 @@ pub struct Server {
 
 impl Server {
     pub async fn start() -> Server {
+        Self::start_with(|app| app).await
+    }
+
+    /// A server that also reads telemetry, from an empty store in memory.
+    pub async fn with_telemetry() -> Server {
+        Self::start_with(|app| {
+            app.with_telemetry(Telemetry::new(Arc::new(MemoryTelemetry::default())))
+        })
+        .await
+    }
+
+    async fn start_with(more: impl FnOnce(App) -> App) -> Server {
         let monitors = Arc::new(MemoryMonitorStore::new());
         let store = Arc::new(MemoryStore::new());
         let clock = Arc::new(FixedClock::new(now()));
@@ -54,7 +68,7 @@ impl Server {
         let signing_secret = ensure_signing_secret(store.as_ref(), None).await.unwrap();
         let app = App::new(AppParts {
             store,
-            clock,
+            clock: clock.clone(),
             signing_secret,
             verify_only: Vec::new(),
             config: ApiConfig::default(),
@@ -64,7 +78,15 @@ impl Server {
             resolver: Arc::new(TableResolver::for_cases()),
             webhook_networks: Vec::new(),
             save_checks: SaveChecks::Pass,
-        });
+        })
+        .with_observations(Observations::new(
+            Arc::new(MemoryObservations::new(clock)),
+            ObservationsConfig {
+                build_in_background: false,
+                ..ObservationsConfig::default()
+            },
+        ));
+        let app = more(app);
         let api = router(InstallationKeys::new(app.clone()), Limits::default());
         let mcp = struct_mcp::router(
             api.clone(),
@@ -210,6 +232,21 @@ pub fn group_with_secrets() -> Value {
                                              "label": "Payments on-call"}}
         ]
     })
+}
+
+/// One Python Observation in SIL: a job's status when it returns, as an event and a counter.
+pub const DOCUMENT: &str = r#"{"version": "0.1.0", "runtime": "python", "observations": [
+  {"id": "job.done", "description": "When a job finishes", "versions": [{"definition": {
+    "target": {"module": "acme.jobs", "symbol": "run"}, "at": {"event": "return"},
+    "capture": {"status": {"read": "result", "type": "int"}},
+    "emit": {"event": {"name": "job.done", "attributes": {"job.status": {"field": "status"}}},
+             "metrics": [{"type": "counter", "name": "jobs.finished", "unit": "{job}", "value": 1}]}}}]}]}"#;
+
+/// A draft that adds the Observation in [`DOCUMENT`] to checkout's production baseline.
+pub fn baseline_draft() -> Value {
+    json!({"serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+           "expectedTargetRevision": 0, "document": DOCUMENT,
+           "operations": [{"kind": "addObservation", "observationId": "job.done"}]})
 }
 
 pub fn condition() -> Value {

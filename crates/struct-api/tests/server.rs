@@ -922,7 +922,7 @@ async fn the_server_serves_the_openapi_document_it_writes() {
         true
     );
     assert_eq!(
-        document.json["paths"]["/synthetic-monitors/{monitor_id}/run"]["post"]["x-struct-built"],
+        document.json["paths"]["/deployments/"]["get"]["x-struct-built"],
         false
     );
     assert_eq!(&document.json, struct_api::openapi::document());

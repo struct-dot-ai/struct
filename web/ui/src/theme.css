@@ -1,0 +1,530 @@
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/geist-mono';
+
+@custom-variant dark (&:is(.dark *));
+@custom-variant skin (&:is([data-skin='redesign'] *));
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-gold: var(--gold);
+  --color-gold-foreground: var(--gold-foreground);
+  --color-traceline: var(--traceline);
+  --color-brand-primary: var(--brand-primary);
+}
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.977 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: var(--sidebar);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.96 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.96 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.96 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --destructive-foreground: oklch(1 0 0);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+  --chart-1: oklch(0.646 0.222 41.116);
+  --chart-2: oklch(0.6 0.118 184.704);
+  --chart-3: oklch(0.398 0.07 227.392);
+  --chart-4: oklch(0.828 0.189 84.429);
+  --chart-5: oklch(0.769 0.188 70.08);
+  --sidebar: oklch(1 0 0);
+  --sidebar-foreground: oklch(0.145 0 0);
+  --sidebar-primary: oklch(0.205 0 0);
+  --sidebar-primary-foreground: oklch(0.985 0 0);
+  --sidebar-accent: oklch(0.96 0 0);
+  --sidebar-accent-foreground: oklch(0.205 0 0);
+  --sidebar-border: oklch(0.922 0 0);
+  --sidebar-ring: oklch(0.708 0 0);
+  --gold: #ffd700;
+  --gold-foreground: oklch(0.145 0 0);
+  --traceline: oklch(0.84 0.1425 207.21);
+  --brand-primary: #eb711f;
+}
+
+.dark {
+  --background: #121212;
+  --foreground: #e0e0de;
+  --card: #202020;
+  --card-foreground: #e0e0de;
+  --popover: #202020;
+  --popover-foreground: #e0e0de;
+  --primary: #eb711f;
+  --primary-foreground: #ffffff;
+  --secondary: #2c2c2b;
+  --secondary-foreground: #e0e0de;
+  --muted: #1a1a1a;
+  --muted-foreground: #818181;
+  --accent: #2c2c2b;
+  --accent-foreground: #e0e0de;
+  --destructive: oklch(0.704 0.191 22.216);
+  --destructive-foreground: #121212;
+  --border: #454444;
+  --input: #454444;
+  --ring: #eb711f;
+  --chart-1: oklch(0.488 0.243 264.376);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.769 0.188 70.08);
+  --chart-4: oklch(0.627 0.265 303.9);
+  --chart-5: oklch(0.645 0.246 16.439);
+  --sidebar: #121212;
+  --sidebar-foreground: #e0e0de;
+  --sidebar-primary: #eb711f;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #2c2c2b;
+  --sidebar-accent-foreground: #e0e0de;
+  --sidebar-border: #454444;
+  --sidebar-ring: #eb711f;
+  --gold: #ffd700;
+  --gold-foreground: #121212;
+  --traceline: oklch(0.84 0.1425 207.21);
+  --brand-primary: #eb711f;
+}
+
+@theme inline {
+  --color-shell: var(--shell);
+  --color-sheet: var(--sheet);
+  --color-raised: var(--raised);
+  --color-ink: var(--ink);
+  --color-ink-sec: var(--ink-sec);
+  --color-ink-mid: var(--ink-mid);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-faint: var(--ink-faint);
+  --color-on-ink: var(--on-ink);
+  --color-edge: var(--edge);
+  --color-edge-strong: var(--edge-strong);
+  --color-edge-control: var(--edge-control);
+  --color-hair: var(--hair);
+  --color-fill-hover: var(--fill-hover);
+  --color-fill-selected: var(--fill-selected);
+  --color-fill-code: var(--fill-code);
+  --color-bar: var(--bar);
+  --color-dot: var(--dot);
+  --color-track: var(--track);
+  --color-status: var(--status);
+  --color-status-strong: var(--status-strong);
+  --color-status-soft: var(--status-soft);
+  --color-status-faint: var(--status-faint);
+  --color-status-tint: var(--status-tint);
+  --color-status-tint-strong: var(--status-tint-strong);
+  --color-agent: var(--agent);
+  --color-scrim: var(--scrim);
+  --color-series-0: var(--series-0);
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
+  --color-series-4: var(--series-4);
+  --color-series-5: var(--series-5);
+  --color-series-6: var(--series-6);
+  --color-series-7: var(--series-7);
+  /* Floats: a menu or popover, a dialog, a tooltip, a switch's knob, the sheet on the shell. */
+  --shadow-raised: var(--raised-shadow);
+  --shadow-dialog: var(--dialog-shadow);
+  --shadow-tooltip: var(--tooltip-shadow);
+  --shadow-knob: var(--knob-shadow);
+  --shadow-sheet: var(--sheet-shadow);
+  /* Corners: the sheet, a box (a section, a menu, a dialog), a control, a group of controls. */
+  --radius-sheet: 10px;
+  --radius-box: 8px;
+  --radius-control: 6px;
+  --radius-group: 8px;
+}
+
+/* The design's type: Inter at 12px (small 11px) with a line height of 1.35, labels at
+   500, titles 20px/500/−0.02em, section titles 13px/600, Geist Mono for code. */
+@theme static {
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.35;
+  --text-title--font-weight: 500;
+  --text-title--letter-spacing: -0.02em;
+  --text-section: 0.8125rem;
+  --text-section--line-height: 1.35;
+  --text-section--font-weight: 600;
+  --text-body: 0.75rem;
+  --text-body--line-height: 1.35;
+  --text-small: 0.6875rem;
+  --text-small--line-height: 1.35;
+  --text-tiny: 0.625rem;
+  --text-tiny--line-height: 1.35;
+  --font-ui: 'Inter Variable', 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-code:
+    'Geist Mono Variable', 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+:root {
+  /* Surfaces: the window, the page that sits on it, and what floats above the page. */
+  --shell: #f3f3f0;
+  --sheet: #ffffff;
+  --raised: #ffffff;
+  /* Text, from strongest to faintest, and the text on an ink-filled control. */
+  --ink: #16161a;
+  --ink-sec: #3b3b43;
+  --ink-mid: #62626b;
+  --ink-muted: #8a8a85;
+  --ink-faint: #a3a39e;
+  --on-ink: #ffffff;
+  /* Lines and fills, all washes of ink: a box's edge (8%), a strong edge (14%), a control's
+     edge (28%), a hairline between rows (4.8%), hover (4%), selected (6%), a code chip (4.5%). */
+  --edge: rgba(22, 22, 26, 0.08);
+  --edge-strong: rgba(22, 22, 26, 0.14);
+  --edge-control: rgba(22, 22, 26, 0.28);
+  --hair: rgba(22, 22, 26, 0.048);
+  --fill-hover: rgba(22, 22, 26, 0.04);
+  --fill-selected: rgba(22, 22, 26, 0.06);
+  --fill-code: rgba(22, 22, 26, 0.045);
+  --scrollbar-thumb: rgba(22, 22, 26, 0.22);
+  --selection: rgba(22, 22, 26, 0.14);
+  /* Greys of marks: a bar, a dot, the track a bar runs in. */
+  --bar: #b9b9b3;
+  --dot: #c4c4be;
+  --track: #e3e3de;
+  /* Red is the only colour of status. */
+  --status: #c03030;
+  --status-strong: #7f1212;
+  --status-soft: #d4695e;
+  --status-faint: #dda39c;
+  --status-tint: rgba(192, 48, 48, 0.06);
+  --status-tint-strong: rgba(192, 48, 48, 0.1);
+  /* Orange marks what Struct Agent did, and work that is still running. */
+  --agent: #eb711f;
+  /* What covers the page behind a dialog. */
+  --scrim: rgba(22, 22, 26, 0.32);
+  /* Floats. In Light a soft shadow; the ring is empty. */
+  --raised-ring: 0 0 0 0 transparent;
+  --raised-shadow: 0 8px 24px rgba(22, 22, 26, 0.12), var(--raised-ring);
+  --dialog-shadow: 0 16px 48px rgba(22, 22, 26, 0.24), var(--raised-ring);
+  --tooltip-shadow: 0 4px 14px rgba(22, 22, 26, 0.18), var(--raised-ring);
+  --knob-shadow: 0 1px 2px rgba(22, 22, 26, 0.2), var(--raised-ring);
+  --sheet-shadow: 0 1px 2px rgba(22, 22, 26, 0.04);
+  /* Chart series stay grey; neighbours alternate light and dark. */
+  --series-0: #16161a;
+  --series-1: #8a8a85;
+  --series-2: #c4c4be;
+  --series-3: #5c5c62;
+  --series-4: #a9a9b0;
+  --series-5: #d6d6d1;
+  --series-6: #3b3b43;
+  --series-7: #b8b8b2;
+}
+
+.dark {
+  --shell: #16161a;
+  --sheet: #1e1e23;
+  --raised: #29292f;
+  --ink: #f3f3f0;
+  --ink-sec: #cecfd4;
+  --ink-mid: #b2b3b8;
+  --ink-muted: #98989d;
+  --ink-faint: #737378;
+  --on-ink: #16161a;
+  --edge: rgba(243, 243, 240, 0.11);
+  --edge-strong: rgba(243, 243, 240, 0.185);
+  --edge-control: rgba(243, 243, 240, 0.36);
+  --hair: rgba(243, 243, 240, 0.07);
+  --fill-hover: rgba(243, 243, 240, 0.06);
+  --fill-selected: rgba(243, 243, 240, 0.085);
+  --fill-code: rgba(243, 243, 240, 0.066);
+  --scrollbar-thumb: rgba(243, 243, 240, 0.285);
+  --selection: rgba(243, 243, 240, 0.185);
+  --bar: #6e6f74;
+  --dot: #6e6f74;
+  --track: #333338;
+  --status: #f16562;
+  --status-strong: #ff988c;
+  --status-soft: #bb4a48;
+  --status-faint: #852d2c;
+  --status-tint: rgba(241, 101, 98, 0.078);
+  --status-tint-strong: rgba(241, 101, 98, 0.13);
+  --agent: #eb711f;
+  --scrim: rgba(0, 0, 0, 0.5);
+  /* In Dark a float has no shadow; a 1px ring of ink at 13.5% tells it apart. */
+  --raised-ring: inset 0 0 0 1px rgba(243, 243, 240, 0.135);
+  --raised-shadow: var(--raised-ring);
+  --dialog-shadow: var(--raised-ring);
+  --tooltip-shadow: var(--raised-ring);
+  --knob-shadow: var(--raised-ring);
+  /* No shadow in Dark. Written as a zero-size transparent shadow, not `none`, so the
+     shadow-sheet utility still combines with a ring in one box-shadow list. */
+  --sheet-shadow: 0 0 #0000;
+  --series-0: #f2f2f7;
+  --series-1: #a1a1a5;
+  --series-2: #dddde2;
+  --series-3: #8e8e92;
+  --series-4: #c9c9cd;
+  --series-5: #7b7b7f;
+  --series-6: #b5b5b9;
+  --series-7: #69696d;
+}
+
+/* The skin: the app's existing roles and Tailwind's type scale, pointed at the
+   design's. One block serves Light and Dark, because the roles above already
+   differ by mode. Fills are washes of ink, so they read on the sheet and on a
+   raised surface alike. */
+:root[data-skin='redesign'] {
+  --background: var(--sheet);
+  --foreground: var(--ink);
+  --card: var(--sheet);
+  --card-foreground: var(--ink);
+  --popover: var(--raised);
+  --popover-foreground: var(--ink);
+  --primary: var(--ink);
+  --primary-foreground: var(--on-ink);
+  --secondary: var(--fill-selected);
+  --secondary-foreground: var(--ink);
+  --muted: var(--fill-hover);
+  /* Secondary text in existing components: ink-mid keeps 4.5:1 on the sheet and on a float.
+     The prototype's lighter ink-muted stays a role of its own. */
+  --muted-foreground: var(--ink-mid);
+  --accent: var(--fill-selected);
+  --accent-foreground: var(--ink);
+  --destructive: var(--status);
+  --destructive-foreground: var(--on-ink);
+  --border: var(--edge);
+  --input: var(--edge-strong);
+  --ring: var(--ink-muted);
+  --chart-1: var(--series-0);
+  --chart-2: var(--series-1);
+  --chart-3: var(--series-2);
+  --chart-4: var(--series-3);
+  --chart-5: var(--series-4);
+  --sidebar: var(--shell);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--ink);
+  --sidebar-primary-foreground: var(--on-ink);
+  --sidebar-accent: var(--fill-selected);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--edge);
+  --sidebar-ring: var(--ink-muted);
+  --brand-primary: var(--agent);
+
+  /* Corners: rounded-sm 4px, rounded-md 6px (a control), rounded-lg 8px (a box). */
+  --radius: 0.5rem;
+
+  /* Type: Inter and Geist Mono, and the scale moved down so text-sm is the design's
+     12px text and text-xs its 11px small text. */
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-code);
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: 1.35;
+  --text-sm: 0.75rem;
+  --text-sm--line-height: 1.35;
+  --text-base: 0.8125rem;
+  --text-base--line-height: 1.35;
+  --text-lg: 0.9375rem;
+  --text-lg--line-height: 1.35;
+  --text-xl: 1.0625rem;
+  --text-xl--line-height: 1.3;
+  --text-2xl: 1.25rem;
+  --text-2xl--line-height: 1.3;
+  --text-3xl: 1.5rem;
+  --text-3xl--line-height: 1.25;
+  --text-4xl: 1.75rem;
+  --text-4xl--line-height: 1.2;
+  --text-5xl: 2.25rem;
+  --text-5xl--line-height: 1.1;
+}
+
+/* On a phone, form fields keep 16px text, so iOS does not zoom in when one takes focus.
+   Input and Textarea are text-base below md and text-sm from md up. */
+@media (width < 48rem) {
+  :root[data-skin='redesign'] :is(input, textarea, select) {
+    --text-base: 1rem;
+    --text-base--line-height: 1.5;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+
+  .dark body {
+    font-weight: 300;
+    letter-spacing: 0.012em;
+  }
+
+  /* Scrollbar styling for light and dark modes */
+  ::-webkit-scrollbar {
+    width: 12px;
+    height: 12px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: oklch(0.977 0 0);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: oklch(0.75 0 0);
+    border-radius: 6px;
+    border: 2px solid oklch(0.977 0 0);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: oklch(0.65 0 0);
+  }
+
+  .dark ::-webkit-scrollbar-track {
+    background: #121212;
+  }
+
+  .dark ::-webkit-scrollbar-thumb {
+    background: #454444;
+    border-color: #121212;
+  }
+
+  .dark ::-webkit-scrollbar-thumb:hover {
+    background: #555555;
+  }
+
+  /* Firefox scrollbar styling */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.75 0 0) oklch(0.977 0 0);
+  }
+
+  .dark * {
+    scrollbar-color: #454444 #121212;
+  }
+}
+
+@layer base {
+  :root[data-skin='redesign'] body {
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: var(--text-sm--line-height);
+    /* Cancels the dark mode's light weight and wide tracking. */
+    font-weight: 400;
+    letter-spacing: normal;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* A fallback for elements with no focus style of their own. Shared controls that set
+     outline-none draw their own focus ring instead. */
+  :root[data-skin='redesign'] :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  :root[data-skin='redesign'] ::selection {
+    background-color: var(--selection);
+  }
+
+  /* One thin real scrollbar per pane: no track, a quiet thumb. A browser without
+     scrollbar-color keeps the ::-webkit-scrollbar rules above. */
+  :root[data-skin='redesign'],
+  :root[data-skin='redesign'] * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+/* Vega-Lite chart tooltip */
+#vg-tooltip-element {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  font-size: 11px !important;
+  background: #fafafa !important;
+  color: #18181b !important;
+  border: 1px solid #e4e4e7 !important;
+  border-radius: 6px !important;
+  padding: 6px 10px !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08) !important;
+  max-width: 260px !important;
+}
+
+#vg-tooltip-element td.key {
+  color: #71717a !important;
+  font-weight: 400 !important;
+  padding-right: 8px !important;
+}
+
+#vg-tooltip-element td.value {
+  color: #ea580c !important;
+  font-weight: 600 !important;
+}
+
+.dark #vg-tooltip-element {
+  background: #18181b !important;
+  color: #fafafa !important;
+  border-color: #3f3f46 !important;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3) !important;
+}
+
+.dark #vg-tooltip-element td.key {
+  color: #a1a1aa !important;
+}
+
+.dark #vg-tooltip-element td.value {
+  color: #f97316 !important;
+}
+
+/* Under the redesign's skin, the chart tooltip is the design's tooltip: ink, with
+   the label on ink, and no orange. */
+:root[data-skin='redesign'] #vg-tooltip-element {
+  font-family: var(--font-sans) !important;
+  font-size: var(--text-small) !important;
+  font-variant-numeric: tabular-nums !important;
+  line-height: 16px !important;
+  background: var(--ink) !important;
+  color: var(--on-ink) !important;
+  border: 0 !important;
+  border-radius: var(--radius-control) !important;
+  padding: 5px 9px !important;
+  box-shadow: var(--tooltip-shadow) !important;
+}
+
+:root[data-skin='redesign'] #vg-tooltip-element td.key {
+  color: color-mix(in srgb, var(--on-ink) 65%, transparent) !important;
+}
+
+:root[data-skin='redesign'] #vg-tooltip-element td.value {
+  color: var(--on-ink) !important;
+  font-weight: 500 !important;
+}

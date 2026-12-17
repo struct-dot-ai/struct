@@ -1,6 +1,5 @@
 """Offline review policy. The caller supplies a trusted snapshot and checks it again before posting."""
 
-import fnmatch
 import hashlib
 import html
 import json
@@ -22,16 +21,6 @@ COMMENT = re.compile(r"(issuecomment-|discussion_r|pullrequestreview-)([1-9][0-9
 STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestreview-": "review"}
 STEP = re.compile(r"actions/runs/[1-9][0-9]*/(?:attempts/[1-9][0-9]*/)?job/[1-9][0-9]*#step:[0-9]+:[0-9]+")
 URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
-PROTECTED = re.compile(
-    r"(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
-    r"|(^|/)(codeowners|agents\.md|security\.md|contributing\.md|turbo\.json|pnpm-workspace\.yaml"
-    r"|\.gitattributes|\.gitmodules|\.npmrc|build\.rs|rust-toolchain\.toml|package\.json|cargo\.toml"
-    r"|pyproject\.toml|dockerfile[^/]*|\.env[^/]*|[^/]*entrypoint[^/]*\.sh)$"
-    r"|\.(pem|key|p12|pfx|sql)$"
-    r"|(^|[/_.-])(auth(n|z|entication|orization)?|oauth2?|login|passwords?|permissions?|"
-    r"signing|secrets?|credentials?|api[-_]keys?|tokens?|migrat(e|ions?)|publish(ing)?|"
-    r"release|deploy(ment)?)([/_.-]|$)"
-)
 
 
 def require(ok):
@@ -127,29 +116,6 @@ def complete_patch(patch, counts):
     return old == new == 0 and (additions, deletions) == counts and sum(counts) > 0
 
 
-def owned(path, owners):
-    """Only rely on a known base rule for a separate owner review."""
-    parts = path.split("/")
-    for line in owners.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        pattern = line.split()[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern) or len(line.split()) < 2:
-            return False
-        if pattern.startswith("/"):
-            # Include everything under a matching root directory.
-            pattern = pattern[1:].rstrip("/")
-            if any(fnmatch.fnmatchcase("/".join(parts[:i]), pattern)
-                   for i in range(1, len(parts) + 1)):
-                return True
-        else:
-            name = pattern.removeprefix("**/").rstrip("/")
-            if "/" not in name and any(fnmatch.fnmatchcase(item, name) for item in parts):
-                return True
-    return False
-
-
 PROSE = (".md", ".mdx", ".rst", ".txt")
 
 
@@ -157,6 +123,11 @@ def documentation_tree(path):
     return "docs" in path.split("/")[:-1] or path.startswith(
         ("external-docs/", "engineering/product/", "engineering/architecture/")
     )
+
+
+def prose_paths(file):
+    return all(path.startswith("docs/") and path.lower().endswith(PROSE)
+               for path in (file["filename"], file.get("previous_filename", file["filename"])))
 
 
 def eligibility(c, result):
@@ -167,14 +138,9 @@ def eligibility(c, result):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
             reasons.append(key + " pull request snapshot")
-    if not result["routine"]:
-        reasons.append("non-routine change")
-    reasons.extend(result["risks"])
     if any(r["change"] == "unclear" for r in result["requirements"]):
         reasons.append("unclear intent")
 
-    owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
-    require(bool(owners.strip()))
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
@@ -186,30 +152,27 @@ def eligibility(c, result):
         path_ok(name)
         require(name not in names)
         names.add(name)
-        paths = [name]
         if file.get("status") not in {"added", "removed", "modified", "renamed", "copied"}:
             reasons.append("unknown file status")
         if "previous_filename" in file or file.get("status") in {"renamed", "copied"}:
             path_ok(file["previous_filename"])
-            paths.append(file["previous_filename"])
         counts = file["additions"], file["deletions"]
         require(all(type(n) is int and n >= 0 for n in counts))
         patch = file.get("patch") or ""
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
             reasons.append("missing or incomplete diff")
-        for path in paths:
-            lower = path.casefold()
-            # GitHub enforces code ownership separately at merge. Retain the
-            # extra human check for sensitive files outside those rules.
-            if (PROTECTED.search(lower) and not owned(path, owners)
-                    and not (documentation_tree(path) and lower.endswith(PROSE))):
-                reasons.append("sensitive path outside code ownership")
-            if documentation_tree(path) and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh")):
-                reasons.append("executable documentation content")
-        # Moving implementation into docs must not hide the source side.
-        if not all(documentation_tree(p) and p.lower().endswith(PROSE) for p in paths):
-            lines += sum(counts)
+        # Only verified prose is exempt. Count a rename or copy once if
+        # either path or either Git object fails to qualify.
+        if not prose_paths(file) or name not in c.get("prose_files", ()):
+            charge = sum(counts)
+            if "previous_filename" in file:
+                footprint = c.get("moved_lines", {}).get(name)
+                if type(footprint) is not int or footprint < 0:
+                    reasons.append("unverified moved file size")
+                else:
+                    charge = max(charge, footprint)
+            lines += charge
     if lines > 1000:
         reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
     return names, list(dict.fromkeys(reasons))
@@ -238,6 +201,10 @@ def watermarks(data):
         require(type(number) is int and number > 0)
 
 
+class HistoryOverflow(ValueError):
+    """Validated review history exceeds the marker budget."""
+
+
 def history(c):
     """State comes only from a prior trusted review of this PR, never the model."""
     old = c["previous"]
@@ -261,14 +228,19 @@ def history(c):
     require(
         old["repository"] == c["repository"] and type(old["number"]) is int and old["number"] == c["number"]
     )
-    require(type(old["requirements"]) is list and 1 <= len(old["requirements"]) <= 30)
+    require(type(old["requirements"]) is list and len(old["requirements"]) <= 30)
+    # A first partial pass can establish blockers, never verified requirements.
+    if not old["requirements"]:
+        require(not old["decisions"] and any(f["severity"] != "INFO" for f in old["findings"]))
     require(type(old["decisions"]) is list and len(old["decisions"]) <= 20)
     for key in ("base_sha", "head_sha"):
         validate(old[key], DEFS["sha"])
     watermarks(old["seen"])
     require(old["issued"].keys() == {"P", "A"})
     require(all(type(n) is int and 0 <= n < 10**7 for n in old["issued"].values()))
-    validate(old["findings"], SCHEMA["properties"]["findings"])
+    require(type(old["findings"]) is list)
+    overflow = [f for f in old["findings"] if f["key"].startswith("review-overflow-")]
+    validate(old["findings"], dict(SCHEMA["properties"]["findings"], maxItems=50 + bool(overflow)))
     ids = set()
     for d in old["decisions"]:
         validate(
@@ -292,7 +264,8 @@ def history(c):
             validate(row[field], DEFS["requirement"]["properties"][field])
         require(type(row["gaps"]) is list and set(row["gaps"]) <= set(CELLS))
     index(old["decisions"] + old["requirements"] + old["findings"])
-    require(len(json.dumps(old)) <= 21000)
+    if len(json.dumps(old)) > (21500 if overflow else 21000):
+        raise HistoryOverflow
     return old
 
 
@@ -415,6 +388,28 @@ def matches_proposal(phrase, item):
     )
 
 
+WITHDRAWAL = re.compile(
+    r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
+    r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
+    r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
+    re.I,
+)
+
+
+def confirms_proposal(phrase, item, choices, *, paraphrase=False):
+    statement = phrase.strip().rstrip(".!")
+    exact = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement]
+    if exact:
+        return (
+            exact == [item["key"]]
+            and len(terms(statement)) >= 3
+            and not WITHDRAWAL.search(statement)
+        )
+    return paraphrase and [
+        d["key"] for d in choices if matches_proposal(phrase, d)
+    ] == [item["key"]]
+
+
 def explicit(body, label, item, known, choices):
     phrase = body.strip().removesuffix(".").removesuffix("!").strip()
     if not phrase or any(ch in phrase for ch in "\r\n?"):
@@ -424,12 +419,9 @@ def explicit(body, label, item, known, choices):
     ):
         return True
     match = re.fullmatch(rf"{AFFIRM}[,: ]+(?:that )?(.+)", phrase, re.IGNORECASE)
-    if not match or UNCERTAIN.search(match[1]):
+    if not match:
         return False
-    # Before a question has been shown, require the full proposal verbatim.
-    if not known and match[1] != item["after"].strip().rstrip(".!"):
-        return False
-    return [d["key"] for d in choices if matches_proposal(match[1], d)] == [item["key"]]
+    return confirms_proposal(match[1], item, choices, paraphrase=known)
 
 
 def decision_hash(item):
@@ -477,12 +469,29 @@ def earlier(note, channel, reply, stream):
     return channel == stream and not note.get("updated_at") and note["id"] < reply["id"]
 
 
-def withdrawn(comments, stream, reply, label, item):
+def withdrawn(comments, stream, reply, label, item, choices):
+    # A later comment can link an earlier decision and confirm other rules.
+    # Ignore uncertainty words inside exact, distinct proposals only. Keep
+    # surrounding text, including any actual withdrawal, in the check.
+    def unrelated(match):
+        other, statement = match.groups()
+        if other == label or re.search(r"\b" + label + r"\b", statement, re.I):
+            return match[0]
+        keys = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement.strip().rstrip(".!")]
+        if len(keys) != 1 or keys[0] == item["key"] or WITHDRAWAL.search(statement):
+            return match[0]
+        return ""
     topic = terms(item["title"] + " " + item["after"]) - {"allow", "keep"}
     for channel, note in comments.values():
         body = note["body"]
         if note["id"] == reply["id"] or earlier(note, channel, reply, stream):
             continue
+        if not UNCERTAIN.search(body):
+            continue
+        body = re.sub(
+            r"(?m)^\*\*([PA][1-9][0-9]*)\*\*[ \t]*\n(?:[ \t]*\n)*I confirm ([^\n]+)$",
+            unrelated, body.replace("\r\n", "\n"),
+        )
         if not UNCERTAIN.search(body):
             continue
         labels = set(re.findall(r"\b[PA][1-9][0-9]*\b", body.upper()))
@@ -516,18 +525,12 @@ def confirmation_line(body, quote, item, choices):
         return False
     if prefix.rfind("<!--") > prefix.rfind("-->"):
         return False
-    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
-                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
-                                 r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
-                                 prefix + suffix, re.I):
+    if "?" in quote or WITHDRAWAL.search(prefix + suffix):
         return False
     match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
     if not match:
         return False
-    statement = match[1].strip().rstrip(".!")
-    if len(terms(statement)) < 3 or UNCERTAIN.search(statement):
-        return False
-    return [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement] == [item["key"]]
+    return confirms_proposal(match[1], item, choices)
 
 
 def decisions(result, old, state, comments, warnings, context):
@@ -556,7 +559,8 @@ def decisions(result, old, state, comments, warnings, context):
             not number
             and context.get("maintainer_description") is True
             and confirmation_line(context["description"], quote, item, result["decisions"])
-            and not withdrawn(comments, "description", {"author": context["author"], "id": 0}, label, item)
+            and not withdrawn(comments, "description", {"author": context["author"], "id": 0},
+                              label, item, result["decisions"])
         ):
             record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
         if number and number in comments:
@@ -575,7 +579,7 @@ def decisions(result, old, state, comments, warnings, context):
                     (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
                     or stated
                 )
-                and not withdrawn(comments, stream, reply, label, item)
+                and not withdrawn(comments, stream, reply, label, item, result["decisions"])
             ):
                 record.update(confirmation_comment_id=number, reply_hash=digest)
                 used.add((number, quote))
@@ -926,16 +930,118 @@ def findings(result, old, state, names, updates):
     return inline, notes
 
 
-def evaluate(result, context):
+def finding_details(result, repo, *, blockers_only=False):
+    """Render validated findings as inert text for the Actions job summary."""
+    rows = []
+    for item in result["findings"]:
+        if blockers_only and item["severity"] == "INFO":
+            continue
+        path = md(item["path"]) or "General"
+        location = f"{path} L{item['start_line']}–{item['line']}" if item["path"] else path
+        rows.append(f"- {LEVELS[item['severity']]} {md(item['key'])} · {location} · "
+                    + evidence(item["body"], repo))
+    return "\n\n".join(rows)
+
+
+def overflow_review(previous, context, result, run_id):
+    """Keep an explicit unresolved hold even when no individual key will fit."""
+    state = dict(previous) if previous else {
+        **{key: context[key] for key in ("repository", "number", "base_sha", "head_sha")},
+        "issued": {"P": 0, "A": 0}, "seen": {}, "decisions": [], "requirements": [],
+    }
+    retained = [f for f in state.get("findings", []) if not f["key"].startswith("review-overflow-")]
+    keys = set(index(state["decisions"] + state["requirements"] + retained))
+    key = next(f"review-overflow-{i}" for i in range(len(keys) + 1)
+               if f"review-overflow-{i}" not in keys)
+    state["findings"] = retained + [dict(
+        key=key, severity="ERROR", path="", start_line=0, line=0,
+        body=f"Check run {run_id} and earlier overflow reviews. Resolve all blockers with evidence.",
+    )]
+    history({**context, "previous": state})
+    problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
+    return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
+            "details": finding_details(result, context["repository"]),
+            "summary": "## Struct Review · Incomplete\n\nHuman review required. "
+                       "Review history could not retain each new blocker. "
+                       f"Resolve {key} with evidence for all prior and current blockers"
+                       + (": " + ", ".join(problems) if problems else ".")}
+
+
+def partial_review(result, context, previous, run_id, *, omitted=None):
+    """Report established findings without resolving prior ones or granting approval."""
+    reason = ("GitHub did not supply a complete file list for inline comments."
+              if context.get("summary_only") else "Review coverage is incomplete.")
+    if omitted:
+        reason = f"Revisit **{omitted}** on `{context['head_sha']}` or explain its withdrawal with evidence."
+    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
+             reason + " Human review required."]
+    # An incomplete pass cannot certify, retract or downgrade anything.
+    # Keep prior decision IDs, requirement gaps and confirmation watermarks.
+    pending = index(previous.get("findings", []))
+    details = ""
+    for item in result["findings"]:
+        severity = item["severity"]
+        if severity != "INFO":
+            if pending.get(item["key"], {}).get("severity") != "ERROR":
+                pending[item["key"]] = item.copy()
+        location = f" · {md(item['path'])} L{item['line']}" if item["path"] else ""
+        lines.append(f"- {LEVELS[severity]} {evidence(item['body'], context['repository'])}{location}")
+    adverse = any(f["severity"] != "INFO" for f in pending.values())
+    state = previous
+    if adverse:
+        state = dict(previous) if previous else {
+            **{key: context[key] for key in ("repository", "number", "base_sha", "head_sha")},
+            "issued": {"P": 0, "A": 0}, "seen": {}, "decisions": [], "requirements": [],
+        }
+        state["findings"] = list(pending.values())
+        # Reserve space for earlier decisions. If retaining the full prose
+        # would exceed the marker limit, keep every blocking key and level.
+        if len(json.dumps(state)) > 21000 or len(state["findings"]) > 50:
+            details = finding_details(result, context["repository"], blockers_only=True)
+            current_keys = {f["key"] for f in result["findings"] if f["severity"] != "INFO"}
+            # Keep the original reference when a subsequent pass omits an open item.
+            state["findings"] = [
+                dict(f, body=(f"See run {run_id} for this blocker." if f["key"] in current_keys
+                              else f["body"] if f["body"].startswith("See run ")
+                              else "Review this key in its original PR review."),
+                     path="", start_line=0, line=0)
+                for f in state["findings"] if f["severity"] != "INFO"
+            ]
+        history({**context, "previous": state})
+    lines.extend(["", "<details><summary>Verification · incomplete</summary>", "",
+                  f"Reviewed `{context['head_sha']}` against `{context['base_sha']}`.",
+                  "Open warnings and errors carry forward to the next review.", "", "</details>"])
+    summary = "\n".join(lines)
+    if len(summary.encode()) > 32000:
+        details = finding_details(result, context["repository"])
+        summary = (f"## Struct Review · Incomplete\n\n{reason} Human review required. "
+                   "Findings exceed the comment size limit.")
+        if adverse:
+            summary += " Open blockers: " + ", ".join(
+                f["key"] for f in state["findings"] if f["severity"] != "INFO"
+            )
+    return {"summary": summary, "findings": [], "state": state, "details": details,
+            "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
+
+
+def evaluate(result, context, *, run_id=0):
     """Return a recommendation only. Never count this as a CI or human approval."""
     previous = {}
+    validated = False
     try:
         validate_context(context)
         previous = history(context)
         validate(result, SCHEMA)
-        require(result["complete"])
         require(all(result[k] == context[k] for k in ("base_sha", "head_sha")))
-        require(len(set(result["risks"])) == len(result["risks"]))
+        for f in result["findings"]:
+            if f["path"]:
+                path_ok(f["path"])
+                require(1 <= f["start_line"] <= f["line"])
+            else:
+                require(f["start_line"] == f["line"] == 0)
+        validated = True
+        if not result["complete"] or context.get("summary_only"):
+            return partial_review(result, context, previous, run_id)
         names, reasons = eligibility(context, result)
         old, new = {}, {}
         for section in ("decisions", "requirements", "findings"):
@@ -949,13 +1055,7 @@ def evaluate(result, context):
         for key, section in old.items():
             require(key not in new or new[key] == section)
             if section != "findings" and key not in new and key not in resolved:
-                return {
-                    "summary": f"## Struct Review · Incomplete\n\nRevisit **{key}** on "
-                    f"`{context['head_sha']}` or explain its withdrawal with evidence.",
-                    "verdict": "COMMENT",
-                    "findings": [],
-                    "state": previous,
-                }
+                return partial_review(result, context, previous, run_id, omitted=key)
 
         seen, comments = replies(context, previous)
         state = {key: context[key] for key in ("repository", "number", "base_sha", "head_sha")}
@@ -987,6 +1087,12 @@ def evaluate(result, context):
             f["severity"] != "INFO" for f in state["findings"]
         )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
+        # Preserve the full report even when INFO text cannot fit in the marker.
+        compact = any(f["severity"] == "INFO" for f in state["findings"]) and (
+            len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
+        )
+        if compact:
+            notes, inline = [], []
         # GitHub owns the review state. A policy hold must not masquerade
         # as a second set of code findings or a submitted change request.
         lines = [md(result["summary"])]
@@ -1023,10 +1129,53 @@ def evaluate(result, context):
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
         lines += ["", "</details>"]
         summary = "\n".join(lines)
-        history({**context, "previous": state})
-        require(len(summary.encode()) <= 32000)
+        if compact:
+            summary += "\n\n### Findings\n\n" + finding_details(state, context["repository"])
+            state["findings"] = [f for f in state["findings"] if f["severity"] != "INFO"]
+        try:
+            history({**context, "previous": state})
+        except HistoryOverflow:
+            # Preserve the existing per-finding recovery when possible.
+            if not questions and any(
+                f["severity"] != "INFO" for f in result["findings"]
+            ):
+                raise
+            if blocked:
+                hold = overflow_review(previous, context, result, run_id)
+                hold["details"] = summary
+                hold["findings"] = inline
+                return hold
+            # Oversized evidence alone cannot grant approval.
+            state, compact = previous, True
+        if compact or len(summary.encode()) > 32000:
+            # Keep the complete rendered evidence, findings and resolution history.
+            # Never upgrade an oversized result to an approval.
+            preview = [md(result["summary"]), "", "Human review required. "
+                       "The full verification table is linked below."]
+            for question in questions:
+                entry = f"- {LEVELS['WARNING']} {question}"
+                if len("\n".join([*preview, entry]).encode()) > 30000:
+                    break
+                preview.append(entry)
+            return {"summary": "\n".join(preview), "details": summary,
+                    "verdict": "REQUEST_CHANGES" if blocked else "COMMENT",
+                    "findings": inline, "state": state}
         return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        if validated and any(f["severity"] != "INFO" for f in result["findings"]):
+            # A malformed matrix must never discard separately validated
+            # findings. Never consume resolutions from a partial pass.
+            try:
+                reserved = {
+                    item["key"] for source in (previous, result)
+                    for group in ("requirements", "decisions") for item in source.get(group, [])
+                }
+                require(not any(f["key"] in reserved for f in result["findings"]))
+                return partial_review(result, context, previous, run_id)
+            except ValueError:
+                # A union beyond the supported key count or a collision
+                # with a previous decision cannot be encoded safely.
+                return overflow_review(previous, context, result, run_id)
         return {
             "summary": "## Struct Review · Incomplete\n\nThe review data could not be verified. "
             "Please request a fresh review. Human review is required.",

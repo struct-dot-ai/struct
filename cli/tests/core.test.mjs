@@ -602,6 +602,7 @@ test('the self-hosted command tree has only the observability commands, with no 
       'login',
       'logout',
       'docs',
+      'doctor',
       'telemetry',
       'monitors',
       'notification-groups',
@@ -628,6 +629,7 @@ test('the self-hosted command tree has only the observability commands, with no 
     observations: [
       'guide',
       'validate',
+      'check',
       'draft',
       'diff',
       'publish',
