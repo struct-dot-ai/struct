@@ -140,7 +140,9 @@ function readInput(input: unknown) {
   for (const item of list(data.observations)) {
     const row = record(item);
     const observationId = id(local ? row.id : row.observationId);
-    const description = text(row.description);
+    // Snapshots preserve the server's description, which may be empty.
+    const description = local ? text(row.description) : row.description;
+    if (typeof description !== 'string') invalid('Expected a snapshot description.');
     let definitionIds;
     if (local) {
       if (row.enabled !== undefined && typeof row.enabled !== 'boolean')

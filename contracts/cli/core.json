@@ -1270,6 +1270,73 @@
         ],
         "type": "object"
       },
+      "MonitorCardPreview": {
+        "properties": {
+          "byline": {
+            "type": "string"
+          },
+          "heading": {
+            "type": "string"
+          },
+          "headline": {
+            "type": "string"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/MonitorCardPreviewLink"
+            },
+            "type": "array"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "suggestedPresentation": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "heading",
+          "headline",
+          "byline"
+        ],
+        "type": "object"
+      },
+      "MonitorCardPreviewLink": {
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "url"
+        ],
+        "type": "object"
+      },
       "MonitorCreate": {
         "properties": {
           "cadenceSeconds": {
@@ -1905,6 +1972,31 @@
             },
             "type": "array"
           },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sourceConfig": {
             "additionalProperties": true,
             "type": "object"
@@ -1945,6 +2037,16 @@
               "$ref": "#/components/schemas/MonitorPreviewBucket"
             },
             "type": "array"
+          },
+          "cardPreview": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MonitorCardPreview"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "groups": {
             "items": {

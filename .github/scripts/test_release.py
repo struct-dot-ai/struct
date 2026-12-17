@@ -114,6 +114,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "parity", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "parity", "native", "licenses"})
         self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
+        self.assertEqual(ci_scope.scope(["web/app/src/App.tsx", "web/pnpm-lock.yaml"]), {"web"})
         for path in (
             "contracts/sil/schema", "crates/sil-core/src/lib.rs", "Cargo.lock",
             ".github/workflows/ci.yml", "new-directory/input",
@@ -137,7 +138,10 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(ci_scope.scope([f".github/workflows/{name}"]), expected)
 
         review = ".github/workflows/struct-review.yml"
-        self.assertEqual(ci_scope.scope([review, ".github/reviewer/README.md"]), set())
+        policy = ".github/PR_REVIEW_POLICY.md"
+        self.assertEqual(ci_scope.scope([review, policy, ".github/reviewer/README.md"]), set())
+        self.assertEqual(ci_scope.scope([policy, "cli/src/index.ts"]), {"cli"})
+        self.assertEqual(ci_scope.scope([policy, ".github/scripts/ci_scope.py"]), ci_scope.ALL)
         self.assertEqual(ci_scope.scope([review, "cli/src/index.ts"]), {"cli"})
         self.assertEqual(ci_scope.scope([".github/workflows/integration.yml", review,
                                          ".github/workflows/licenses.yml"]), {"stores", "licenses"})
@@ -235,9 +239,11 @@ class ReleaseTests(unittest.TestCase):
         }
         jobs["scope"]["outputs"] = {
             "native": "false", "sdk": "true", "parity": "true", "stores": "false",
-            "docs": "true", "cli": "true", "rust": "true", "licenses": "true",
+            "docs": "true", "cli": "true", "rust": "true", "licenses": "true", "web": "false",
         }
-        jobs.update(native={"result": "skipped"}, stores={"result": "skipped"})
+        jobs.update(
+            native={"result": "skipped"}, stores={"result": "skipped"}, web={"result": "skipped"}
+        )
 
         def passes():
             return (
@@ -258,7 +264,7 @@ class ReleaseTests(unittest.TestCase):
         jobs["cli"]["result"] = "skipped"
         self.assertFalse(passes())
         jobs["cli"]["result"] = "success"
-        for key in ("native", "stores", "cli", "rust", "licenses", "docs", "sdk", "parity"):
+        for key in ("native", "stores", "cli", "rust", "licenses", "docs", "sdk", "parity", "web"):
             before = jobs[key]["result"]
             jobs[key]["result"] = "cancelled"
             self.assertFalse(passes())

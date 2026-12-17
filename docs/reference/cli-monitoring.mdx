@@ -25,6 +25,32 @@ Give your agent the task and the workspace you intend to use. Switch to **For ag
 
 These examples use Struct Cloud. For CLI 7.0.0 on your own server, see [self-hosted setup](/self-hosting/quick-start#optional-cli-access) and run `struct --mode self-hosted --help` to check available commands.
 
+## Diagnose telemetry setup
+
+Send a request to the service, then use the exact service name and deployment environment.
+
+```bash
+struct doctor --service checkout-api --environment development --since 15m --json
+```
+
+Doctor reads existing data and changes nothing. On a self-hosted server, telemetry queries
+need `telemetry:read` and Observation verification needs `observations:publish`.
+The default window is 15 minutes. Choose between one minute and 30 days.
+
+- In `telemetry`, look for ordinary spans and logs. Counts exclude Observation captures
+  and health reports. A missing environment field can leave a count unknown.
+  `httpInstrumentation: scope_seen` means Struct recognized a Node HTTP or Python
+  ASGI, FastAPI or Flask instrumentation scope. Other instrumentation can work too.
+- In `observations`, check `verification`, `targetPreparation`, `configurationPolling` and
+  `delivery` separately. A recent span or event shows capture on at least one instance.
+  A transform or target binding issue can appear alongside a successful capture.
+  A metric name can also come from application code. For a published revision, a ready artifact
+  means the server has a configuration available for download. Neither proves a process is polling now.
+- Exit 0 means the report completed, even if access to verification was denied or a
+  signal is missing. Read `guidance` and check for partial results. To prove delivery,
+  exercise a known target and check the new value with
+  [Observation verification](/observability/observations/overview).
+
 ## Poll native firings
 
 Run `struct monitors firings --json` to read open native firings across the workspace,

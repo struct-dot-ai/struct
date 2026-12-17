@@ -69,7 +69,7 @@ Every setting is an environment variable. A blank value counts as unset, except
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_DATA_DIR` | `/var/lib/struct` | Where everything that must survive a restart lives. Mount a volume here. |
-| `STRUCT_PORT` | `8080` | The Struct binary's HTTP port. Publish it with `-p`. |
+| `STRUCT_PORT` | `8080` | The Struct binary's HTTP port: the web app, the API and telemetry. Publish it with `-p`. |
 | `STRUCT_POSTGRES_URL` | Unset: PostgreSQL is bundled | An external PostgreSQL, as a `postgres://` or `postgresql://` URL with its user, password and database. When set, the bundled PostgreSQL does not run. |
 | `STRUCT_CLICKHOUSE_URL` | Unset: ClickHouse is bundled | An external ClickHouse's HTTP interface: `http://` or `https://`, a host and an optional port, and nothing else. With `https://`, its certificate must come from a public certificate authority or from one in `STRUCT_CLICKHOUSE_CA_FILE` ([ClickHouse over TLS](../docs/self-hosting/running.md#clickhouse-over-tls)). When set, the bundled ClickHouse does not run. |
 | `STRUCT_CLICKHOUSE_USER` | None | The login Struct and its collector use on the external ClickHouse. Required with `STRUCT_CLICKHOUSE_URL`, refused without it. |
@@ -110,6 +110,7 @@ Of the binary's own settings, these matter most in the container:
 | `STRUCT_WEBHOOK_CA_FILE` | None | PEM certificates that webhook and Slack receivers' TLS is also trusted with. Mount the file into the container |
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | None | Networks webhooks may reach although they are not public, such as `10.0.0.0/8`, for a receiver on a private network |
 | `STRUCT_WEB_URL` | None | The web app's address, which links in alerts start with |
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web` | The web app's build, which the image holds and the binary serves at every path outside `/api` and `/mcp`. Empty serves no web app |
 | `STRUCT_LOG_FORMAT` | `json` | The binary's log lines: `json`, or `text` for a person at a terminal |
 
 The container does not start, and exits with code 2 and a message naming each variable at fault,

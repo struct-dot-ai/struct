@@ -3,7 +3,7 @@
 import os
 import subprocess
 
-ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native"})
+ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native", "web"})
 
 # Only workflows with a known, isolated consumer belong here. The scope job
 # validates the workflows and runs the review and release helper tests.
@@ -29,7 +29,7 @@ def scope(paths):
         # repository links and the self-hosting navigation.
         if path.startswith(("engineering/", ".github/reviewer/")) or path in {
             "AGENTS.md", "SECURITY.md", ".github/REVIEW.md", ".github/VERIFYING.md",
-            ".github/RELEASING.md", ".github/pull_request_template.md",
+            ".github/PR_REVIEW_POLICY.md", ".github/RELEASING.md", ".github/pull_request_template.md",
         }:
             continue
         if path.startswith("docs-tests/") or path in {"README.md", "CONTRIBUTING.md"}:
@@ -61,6 +61,8 @@ def scope(paths):
             selected.update(("rust", "stores", "licenses"))
         elif path.startswith("image/"):
             selected.update(("stores", "licenses"))
+        elif path.startswith("web/"):
+            selected.add("web")
         else:
             # Includes shared contracts, toolchains, locks, CI selection and unknown workflows.
             return ALL

@@ -6,10 +6,10 @@
 //! still pending. With several batches in flight, a partition's batches are acknowledged in the
 //! order they were taken, and the window bounds how many of a partition run at once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use struct_observation_codec::format2::{
 };
 use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
 use struct_observations::clickhouse::{CatalogCache, ClickHouse, Settings};
+use struct_observations::collector::REQUESTS_IN_FLIGHT;
 use struct_observations::deadletter::DeadLetter;
 use struct_observations::definitions::{built_in, LookupFailed};
 use struct_observations::process::{Origin, Processed};
@@ -63,6 +64,7 @@ type Delivery = Pin<Box<dyn Future<Output = bool> + Send>>;
 type Attempts = Vec<(&'static str, bool)>;
 
 struct Script {
+    full: AtomicBool,
     plans: Mutex<VecDeque<Plan>>,
     write_failures: AtomicUsize,
     log: Log,
@@ -71,6 +73,7 @@ struct Script {
 impl Script {
     fn new(plans: Vec<Plan>, write_failures: usize, log: &Log) -> Self {
         Self {
+            full: AtomicBool::new(false),
             plans: Mutex::new(plans.into()),
             write_failures: AtomicUsize::new(write_failures),
             log: log.clone(),
@@ -87,7 +90,11 @@ impl Script {
     }
 
     fn submit(&self, to: &'static str, bytes: &[u8]) -> Result<Delivery, Refused> {
-        let plan = self.plans.lock().unwrap().pop_front();
+        let plan = if self.full.load(Ordering::SeqCst) {
+            Some(Plan::Full)
+        } else {
+            self.plans.lock().unwrap().pop_front()
+        };
         match plan.unwrap_or(Plan::Answer(true)) {
             Plan::Full => {
                 self.attempt(to, bytes, "refused full", false);
@@ -382,6 +389,10 @@ fn header() -> BatchHeader<'static> {
 /// One health record (an OTLP logs request), three events under a definition nobody published
 /// (three dead letters) and a tick age in the trailer (the header's OTLP metrics request).
 fn batch() -> Vec<u8> {
+    batch_with_sequence(3)
+}
+
+fn batch_with_sequence(sequence: i64) -> Vec<u8> {
     let unknown = EncodingDefinition::from_json(UNKNOWN.as_bytes()).unwrap();
     let mut encoder = BatchEncoder::new(&header()).unwrap();
     let condition = encoder
@@ -406,7 +417,7 @@ fn batch() -> Vec<u8> {
         text("bind:obs_checkout"),
         text("incompatible"),
         text("parameter_not_found"),
-        FieldValue::Value(Value::Int(3)),
+        FieldValue::Value(Value::Int(sequence)),
         FieldValue::Value(Value::Int(0)),
     ];
     encoder
@@ -812,6 +823,93 @@ async fn a_full_partition_is_paused_while_the_others_are_read() {
     let at = |outcome: &Outcome| log.iter().position(|o| o == outcome).unwrap();
     assert!(at(&Outcome::Paused(0)) < at(&Outcome::Resumed(0)));
     assert_eq!(log.last(), Some(&Outcome::Stopped));
+}
+
+#[tokio::test]
+async fn a_full_collector_bounds_built_requests_only_without_a_partition_window() {
+    let batches = REQUESTS_IN_FLIGHT + 1;
+    for (window, expected) in [
+        (run::Window::UNBOUNDED, REQUESTS_IN_FLIGHT),
+        (run::Window::default(), batches),
+    ] {
+        let log: Log = Arc::default();
+        // Each batch has a distinct logs request followed by header metrics. Hold every
+        // delivery once the queue opens to check that enqueue alone releases build capacity.
+        let (releases, plans): (Vec<_>, Vec<_>) = (0..2 * batches)
+            .map(|_| {
+                let (release, held) = oneshot::channel();
+                (release, Plan::Hold(held))
+            })
+            .unzip();
+        let otlp = FakeOtlp(Script::new(plans, 0, &log));
+        otlp.0.full.store(true, Ordering::SeqCst);
+        let dead_letters = FakeDeadLetters(Script::new(Vec::new(), 0, &log));
+        let source = FiniteSource {
+            queued: Mutex::new(
+                (0..batches)
+                    .map(|i| FakeBatch {
+                        payload: batch_with_sequence(i as i64 + 1),
+                        // Independent Kafka partitions must still make progress together.
+                        partition: if window == run::Window::UNBOUNDED {
+                            0
+                        } else {
+                            i as u64
+                        },
+                        offset: i as u64,
+                        skipped: false,
+                    })
+                    .collect(),
+            ),
+            log: log.clone(),
+        };
+        let starts = CountingStarts::default();
+        let mut counts = LoggedCounts(log.clone());
+        let typed = typed();
+        let looping = run::run_window(
+            &source,
+            &starts,
+            &otlp,
+            &dead_letters,
+            &mut counts,
+            &typed,
+            window,
+            std::future::pending(),
+        );
+        let checks = async {
+            until("every batch started", || {
+                starts.0.load(Ordering::SeqCst) == batches
+            })
+            .await;
+            // A full queue can see the same request repeatedly.
+            let attempted = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    Outcome::Attempt { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .collect::<HashSet<_>>()
+                .len();
+            assert_eq!(attempted, expected, "{window:?}");
+            otlp.0.full.store(false, Ordering::SeqCst);
+            until("all requests enqueued", || {
+                otlp.0.plans.lock().unwrap().is_empty()
+            })
+            .await;
+            assert!(acknowledged(&log).is_empty());
+            for release in releases {
+                release.send(true).unwrap();
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            futures::future::join(looping, checks),
+        )
+        .await
+        .expect("the loop drains when the collector recovers");
+        assert_eq!(acknowledged(&log).len(), batches);
+    }
 }
 
 #[tokio::test]

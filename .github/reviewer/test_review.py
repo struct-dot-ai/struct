@@ -70,8 +70,8 @@ class Service:
     def pages(self, path):
         return self.rows[path]
 
-    def threads(self, number):
-        return []
+    def discussion(self, number):
+        return [], {"body": self.pr["body"], "lastEditedAt": None, "editor": None}
 
     def checks(self, head):
         return []
@@ -403,6 +403,18 @@ class Flow(unittest.TestCase):
         del note["performed_via_github_app"]
         note["user"] = {**AUTHOR, "id": 151}
         self.assertFalse(can_confirm())
+
+    def test_description_requires_current_maintainer_and_matching_editor(self):
+        self.assertFalse(self.collect()[1]["maintainer_description"])
+        self.api.roles["alex"] = "maintain"
+        self.assertTrue(self.collect()[1]["maintainer_description"])
+        for editor, expected in ((None, False), (OWNER, False), (AUTHOR, True)):
+            meta = dict(body=PR["body"], lastEditedAt="2026-01-01T00:00:00Z",
+                        editor={"databaseId": editor["id"]} if editor else None)
+            with patch.object(self.api, "discussion", return_value=([], meta)):
+                self.assertIs(self.collect()[1]["maintainer_description"], expected)
+                meta["body"] = "Stale"
+                self.assertFalse(self.collect()[1]["maintainer_description"])
 
     def test_push_during_review_and_context_change(self):
         _, packet = self.collect()

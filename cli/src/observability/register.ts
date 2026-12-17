@@ -1,5 +1,5 @@
 /**
- * The observability commands both modes of the `struct` CLI register: `docs`, `telemetry`,
+ * The observability commands both modes of the `struct` CLI register: `docs`, `doctor`, `telemetry`,
  * `monitors`, `notification-groups`, `keys` and `observations`. Wording that differs between the
  * modes comes from the edition (`edition().text`); commands, options and destination kinds only
  * one mode has are added through the extras each function takes, at fixed places, so the shared
@@ -10,6 +10,7 @@ import { Option, type Command } from 'commander';
 import type { DescribeTelemetrySignal } from '../generated/cloud.js';
 import { usageError } from '../cli/runtime.js';
 import { collectValues } from '../cli/validation.js';
+import { doctorCommand } from '../commands/doctor.js';
 import { docsListCommand, docsSearchCommand, docsShowCommand } from '../commands/docs.js';
 import {
   API_KEYS,
@@ -129,8 +130,15 @@ export interface TelemetryExtras {
   afterServices?(telemetry: Command): void;
 }
 
-/** `struct telemetry services|query|describe|guide|span|log`. */
+/** `struct doctor` and `struct telemetry services|query|describe|guide|span|log`. */
 export function registerTelemetryCommands(program: Command, extras: TelemetryExtras = {}): void {
+  program
+    .command('doctor')
+    .description('Diagnose telemetry and live Observation setup without changing the service')
+    .requiredOption('--service <name>', 'exact service.name')
+    .requiredOption('--environment <name>', 'exact deployment.environment.name')
+    .option('--since <when>', 'look back from now (default: 15m, at least 1m and at most 30d)')
+    .action(doctorCommand);
   const telemetry = program
     .command('telemetry')
     .description('Check the telemetry your services send to Struct');
