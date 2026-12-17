@@ -129,7 +129,7 @@ class ReleaseTests(unittest.TestCase):
             "sdk-integration.yml": {"parity"},
             "sdk-rehearsal.yml": {"sdk"},
             "native-wheels.yml": {"native"},
-            "release.yml": {"sdk", "native", "cli", "licenses"},
+            "release.yml": set(),
             "ci.yml": ci_scope.ALL,
             "unknown.yml": ci_scope.ALL,
         }
@@ -145,6 +145,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope([review, "cli/src/index.ts"]), {"cli"})
         self.assertEqual(ci_scope.scope([".github/workflows/integration.yml", review,
                                          ".github/workflows/licenses.yml"]), {"stores", "licenses"})
+        release = ".github/workflows/release.yml"
+        release_test = ".github/scripts/test_release_delivery.py"
+        self.assertEqual(ci_scope.scope([release, release_test, ".github/RELEASING.md"]), set())
+        self.assertEqual(ci_scope.scope([release, "sdks/python/pyproject.toml"]),
+                         {"sdk", "parity", "native", "licenses"})
+        for helper in (".github/scripts/release.py", ".github/scripts/release_archives.py",
+                       ".github/scripts/test_struct_sdk_native_wheels.py"):
+            self.assertEqual(ci_scope.scope([release, helper]), ci_scope.ALL)
         for shared in ("Cargo.lock", ".github/scripts/ci_scope.py", ".github/workflows/new.yml"):
             self.assertEqual(ci_scope.scope([review, shared]), ci_scope.ALL)
             self.assertEqual(ci_scope.scope([shared, review]), ci_scope.ALL)

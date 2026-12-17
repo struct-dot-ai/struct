@@ -14,8 +14,9 @@ WORKFLOW_JOBS = {
     ".github/workflows/native-wheels.yml": {"native"},
     ".github/workflows/sdk-rehearsal.yml": {"sdk"},
     ".github/workflows/sdk-integration.yml": {"parity"},
-    # Exercise package builds and notices without triggering a release.
-    ".github/workflows/release.yml": {"sdk", "native", "cli", "licenses"},
+    # No suite runs this workflow. The scope job lints it and runs its release tests;
+    # a manual Release dispatch rehearses the candidate.
+    ".github/workflows/release.yml": set(),
 }
 
 
@@ -24,6 +25,9 @@ def scope(paths):
     for path in paths:
         if path in WORKFLOW_JOBS:
             selected.update(WORKFLOW_JOBS[path])
+            continue
+        # The scope job runs every release test module.
+        if path.startswith(".github/scripts/test_release") and path.endswith(".py"):
             continue
         # The scope job always checks engineering mappings, reviewer behavior,
         # repository links and the self-hosting navigation.
