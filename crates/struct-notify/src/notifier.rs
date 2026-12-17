@@ -89,6 +89,18 @@ pub struct Report {
     pub sends: Vec<Sent>,
 }
 
+impl Report {
+    /// The report of `sends`, made elsewhere too: the delivery's outcome combined from theirs as
+    /// [`Notifier::deliver`] combines its own (retriable when any is, permanent when every one
+    /// failed for good, else delivered).
+    pub fn of(sends: Vec<Sent>) -> Report {
+        Report {
+            outcome: combined(&sends),
+            sends,
+        }
+    }
+}
+
 /// Sends deliveries to webhook, Slack, and PagerDuty receivers.
 #[derive(Clone, Debug)]
 pub struct Notifier {
@@ -127,6 +139,22 @@ impl Notifier {
     pub fn with_pagerduty(mut self, pagerduty: PagerDutySender) -> Notifier {
         self.pagerduty = pagerduty;
         self
+    }
+
+    /// The Slack sender, for messages of the caller's own ([`SlackSender::post_message`] and
+    /// [`SlackSender::update_message`]).
+    pub fn slack(&self) -> &SlackSender {
+        &self.slack
+    }
+
+    /// How this notifier bounds its sends.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// One delivery's turns to send: [`Limits::concurrency`] of them, and at least one.
+    pub fn permits(&self) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(self.limits.concurrency.max(1)))
     }
 
     /// Send `delivery` to one receiver, bounded by [`Limits::per_send`].
@@ -172,6 +200,19 @@ impl Notifier {
         receivers: &[Receiver],
         deadline: Instant,
     ) -> Report {
+        self.deliver_with_permits(delivery, receivers, deadline, &self.permits())
+            .await
+    }
+
+    /// [`Notifier::deliver`], each send taking its turn from `permits`, which the caller's own
+    /// sends of the delivery share.
+    pub async fn deliver_with_permits(
+        &self,
+        delivery: &Delivery,
+        receivers: &[Receiver],
+        deadline: Instant,
+        permits: &Arc<Semaphore>,
+    ) -> Report {
         if let Some(reason) = delivery.dropped() {
             return Report {
                 outcome: Outcome::Dropped {
@@ -182,12 +223,11 @@ impl Notifier {
         }
         let notifier = Arc::new(self.clone());
         let delivery = Arc::new(delivery.clone());
-        let permits = Arc::new(Semaphore::new(self.limits.concurrency.max(1)));
         let mut running = JoinSet::new();
         for (index, receiver) in receivers.iter().cloned().enumerate() {
             let notifier = Arc::clone(&notifier);
             let delivery = Arc::clone(&delivery);
-            let permits = Arc::clone(&permits);
+            let permits = Arc::clone(permits);
             running.spawn(async move {
                 let _permit = permits.acquire_owned().await;
                 let sent = if Instant::now() + notifier.limits.per_send > deadline {

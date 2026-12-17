@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="396" viewBox="0 0 920 396" role="img" aria-labelledby="title desc">
+<title id="title">Time added to the calling function</title>
+<desc id="desc">Struct Observations, OpenTelemetry Python, Datadog in microseconds. Event: 1.50, 9.89, 21.60. Span: 5.26, 17.85, 22.48. Count and total duration: 3.14, 10.15, 9.47.</desc>
+<rect width="920" height="396" rx="12" fill="#f6f6f4"/>
+<g font-family="system-ui, sans-serif" font-size="17" fill="#17171b">
+<rect x="28" y="23" width="13" height="13" rx="2" fill="#007c68"/><text x="50" y="36">Struct Observations</text>
+<rect x="253" y="23" width="13" height="13" rx="2" fill="#727989"/><text x="275" y="36">OpenTelemetry Python</text>
+<rect x="487" y="23" width="13" height="13" rx="2" fill="#7956ad"/><text x="509" y="36">Datadog</text>
+<text x="890" y="36" text-anchor="end" font-size="15" fill="#565b64">Median µs per call, lower is better</text>
+<path d="M28 62H892" stroke="#dedfdb"/><text x="28" y="111" font-weight="600">Event</text><text x="28" y="133" fill="#565b64" font-size="15">One integer</text>
+<rect x="245" y="82" width="36.93" height="15" rx="3" fill="#007c68"/><text font-family="monospace" x="291.93" y="96">1.50</text>
+<rect x="245" y="107" width="244.06" height="15" rx="3" fill="#727989"/><text font-family="monospace" x="499.06" y="121">9.89</text>
+<rect x="245" y="132" width="533.25" height="15" rx="3" fill="#7956ad"/><text font-family="monospace" x="788.25" y="146">21.60</text>
+<path d="M28 172H892" stroke="#dedfdb"/><text x="28" y="221" font-weight="600">Span</text><text x="28" y="243" fill="#565b64" font-size="15">One integer attribute</text>
+<rect x="245" y="192" width="129.86" height="15" rx="3" fill="#007c68"/><text font-family="monospace" x="384.86" y="206">5.26</text>
+<rect x="245" y="217" width="440.55" height="15" rx="3" fill="#727989"/><text font-family="monospace" x="695.55" y="231">17.85</text>
+<rect x="245" y="242" width="555.0" height="15" rx="3" fill="#7956ad"/><text font-family="monospace" x="810.0" y="256">22.48</text>
+<path d="M28 282H892" stroke="#dedfdb"/><text x="28" y="331" font-weight="600">Metrics</text><text x="28" y="353" fill="#565b64" font-size="15">Count and total duration</text>
+<rect x="245" y="302" width="77.47" height="15" rx="3" fill="#007c68"/><text font-family="monospace" x="332.47" y="316">3.14</text>
+<rect x="245" y="327" width="250.53" height="15" rx="3" fill="#727989"/><text font-family="monospace" x="505.53" y="341">10.15</text>
+<rect x="245" y="352" width="233.82" height="15" rx="3" fill="#7956ad"/><text font-family="monospace" x="488.82" y="366">9.47</text>
+</g></svg>

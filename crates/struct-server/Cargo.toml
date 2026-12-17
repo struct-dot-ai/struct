@@ -22,6 +22,8 @@ struct-ingest = { path = "../struct-ingest" }
 struct-notify = { path = "../struct-notify" }
 # The key stored secrets are sealed with (STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE).
 struct-credentials = { path = "../struct-credentials" }
+# Metric scrapes: the endpoints' routes' state and the loop beside the evaluator (src/scrape.rs).
+struct-scrape = { path = "../struct-scrape" }
 struct-observations = { path = "../struct-observations" }
 struct-store = { path = "../struct-store", features = ["api"] }
 struct-telemetry = { path = "../struct-telemetry" }

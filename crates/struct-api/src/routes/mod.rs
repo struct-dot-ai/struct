@@ -6,6 +6,7 @@
 mod health;
 mod keys;
 mod me;
+mod metric_scrape;
 mod monitors;
 pub(crate) mod monitors_body;
 mod monitors_checks;
@@ -30,11 +31,14 @@ mod slos_budget;
 mod slos_burn;
 mod slos_ownership;
 mod slos_reads;
+mod synthetic_monitors;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
 
 pub mod monitor_evaluations;
+
+use crate::dashboards::routes::handlers as dashboards;
 
 pub(crate) use monitors_condition::goldens as condition_goldens;
 pub(crate) use monitors_condition::{card_summary, resolve_no_data_behavior};
@@ -81,6 +85,9 @@ pub fn built() -> &'static [Built] {
             responses,
         };
         let publish = |body, responses| scoped(Scope::ObservationsPublish, body, responses);
+        let read_dashboards = |responses| scoped(Scope::DashboardsRead, None, responses);
+        let write_dashboards = |body, responses| scoped(Scope::DashboardsWrite, body, responses);
+        let saved: &[(u16, &str)] = &[(200, "DashboardSaveResult")];
         let mut built = vec![
             Built {
                 method: Method::POST,
@@ -568,8 +575,106 @@ pub fn built() -> &'static [Built] {
                     responses: &[(200, "MonitorEvaluationQueryResult")],
                 },
             },
+            Built {
+                method: Method::GET,
+                path: "/dashboards",
+                handler: dashboards::list,
+                declares: read_dashboards(&[(200, "DashboardList")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards",
+                handler: dashboards::create,
+                declares: write_dashboards(
+                    Some("CreateDashboardRequest"),
+                    &[(201, "DashboardSaveResult"), (200, "DashboardSaveResult")],
+                ),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::get,
+                declares: read_dashboards(&[(200, "DashboardDetail")]),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::update,
+                declares: write_dashboards(Some("UpdateDashboardRequest"), saved),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}/panels/{panel_id}",
+                handler: dashboards::update_panel,
+                declares: write_dashboards(Some("UpdateDashboardPanelRequest"), saved),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/versions",
+                handler: dashboards::versions,
+                declares: read_dashboards(&[(200, "DashboardVersionList")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/versions/{version}",
+                handler: dashboards::get_version,
+                declares: read_dashboards(&[(200, "DashboardDetail")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/diff",
+                handler: dashboards::diff,
+                declares: read_dashboards(&[(200, "DashboardDiff")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards/{dashboard_id}/versions/{version}/restore",
+                handler: dashboards::restore_version,
+                declares: write_dashboards(Some("RestoreDashboardVersionRequest"), saved),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}/visibility",
+                handler: dashboards::set_visibility,
+                declares: admin(
+                    Some("UpdateDashboardVisibilityRequest"),
+                    &[(200, "DashboardDetail")],
+                ),
+            },
+            Built {
+                method: Method::DELETE,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::delete,
+                declares: admin(None, &[(200, "DashboardSummary")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards/{dashboard_id}/restore",
+                handler: dashboards::restore,
+                declares: admin(None, &[(200, "DashboardSummary")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboard-home",
+                handler: dashboards::get_home,
+                declares: admin(None, &[(200, "DashboardHome")]),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboard-home",
+                handler: dashboards::set_home,
+                declares: admin(Some("SetDashboardHomeRequest"), &[(200, "DashboardHome")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboard-folders",
+                handler: dashboards::list_folders,
+                declares: admin(None, &[(200, "DashboardFolderList")]),
+            },
         ];
         built.extend(slos::routes());
+        built.extend(metric_scrape::routes());
+        built.extend(synthetic_monitors::routes());
         built
     })
 }
@@ -617,6 +722,15 @@ pub(crate) fn body_error(path: &str, error: crate::error::ApiError) -> axum::res
     }
     if path == LATEST_EVALUATIONS {
         return monitor_evaluations::body_error(error);
+    }
+    // A synthetic monitor's body can hold a header's value.
+    if synthetic_monitors::input_free_validation(path) {
+        if let crate::error::Detail::Validation(issues) = &error.detail {
+            return crate::error::json_response(
+                error.status,
+                &monitors_receivers::input_free(issues, &[], &[]),
+            );
+        }
     }
     let known = notification_groups::takes_secrets(path).or_else(|| monitors::takes_secrets(path));
     match (&error.detail, known) {

@@ -18,6 +18,8 @@ pub mod dashboards;
 pub mod evaluations;
 #[cfg(feature = "api")]
 pub mod keys;
+#[cfg(feature = "api")]
+pub mod metric_scrape;
 mod migrate;
 #[cfg(feature = "api")]
 pub mod monitoring;
@@ -28,6 +30,8 @@ pub mod observations;
 mod schema;
 #[cfg(feature = "api")]
 pub mod slos;
+#[cfg(feature = "api")]
+pub mod synthetic;
 
 use sqlx::postgres::PgConnectOptions;
 
@@ -39,6 +43,8 @@ pub use band_training::{
 pub use evaluations::PgEvaluationStore;
 #[cfg(feature = "api")]
 pub use keys::PgKeyStore;
+#[cfg(feature = "api")]
+pub use metric_scrape::PgScrapeStore;
 pub use migrate::{migrate, migrate_with, MigrateError, MigrateOptions, MigrationReport, MIGRATOR};
 #[cfg(feature = "api")]
 pub use monitoring::PgMonitorStore;
@@ -47,6 +53,8 @@ pub use observations::{InstallationTables, PgObservations, Surroundings};
 pub use schema::{InvalidSchemaName, Schema};
 #[cfg(feature = "api")]
 pub use slos::{PgSloStore, SloTurns};
+#[cfg(feature = "api")]
+pub use synthetic::PgSyntheticStore;
 
 /// Connection options for `url`, directly or through PgBouncer in transaction mode.
 ///

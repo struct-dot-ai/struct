@@ -6,14 +6,14 @@ use struct_ql::dashboards::variables::{
 };
 use struct_ql::errors::Fail;
 use struct_ql::evaluate::check_query_document;
-use struct_ql::fields::{resolve as resolve_field, FieldKind};
+use struct_ql::fields::{resolve as resolve_field, resolve_known, FieldKind};
 use struct_ql::json::Json;
 use struct_ql::model_errors::query_document_issues;
 use struct_ql::monitor_conditions::issue;
 use struct_ql::parse::{filter_variables, guard, VariablePosition};
 use struct_ql::pyfmt::strip;
 use struct_ql::scope::ReadScope;
-use struct_ql::validate::{validate_condition, Document};
+use struct_ql::validate::{validate_condition, Catalog, Document};
 use struct_ql::{ParseFailure, TextParser};
 
 use super::model::Issue;
@@ -1985,7 +1985,7 @@ pub(super) fn query_duration(text: &str) -> String {
     }
 }
 
-fn model_document(query: &Json) -> Json {
+pub(super) fn model_document(query: &Json) -> Json {
     let normalized = |items: &[(String, Json)], key: &str| -> Vec<(String, Json)> {
         items
             .iter()
@@ -2034,7 +2034,7 @@ fn model_refusal(document: &Json) -> Option<Vec<String>> {
         .map(|validation| validation.errors)
 }
 
-fn struct_ql_issue(id: &str, query: &Json, error: &str) -> Issue {
+pub(super) fn struct_ql_issue(id: &str, query: &Json, error: &str) -> Issue {
     let (path, problem) = error.split_once(": ").unwrap_or(("", error));
     let mut steps = vec!["queries".to_owned(), id.to_owned()];
     if !path.is_empty() {
@@ -2936,17 +2936,17 @@ fn syntax_diagnostic(expanded: &str) -> Option<String> {
     }
 }
 
-struct Variable<'a> {
+pub(super) struct Variable<'a> {
     name: &'a str,
-    field: &'a str,
+    pub field: &'a str,
     multi: bool,
     concrete: bool,
     at: String,
-    used_on: Vec<(Signal, &'a str)>,
+    pub used_on: Vec<(Signal, &'a str)>,
 }
 
 impl Variable<'_> {
-    fn picker_problem(&self) -> Option<Issue> {
+    pub(super) fn picker_problem(&self, catalog: Option<&dyn Catalog>) -> Option<Issue> {
         let Self { name, field, .. } = self;
         let problem = |error: struct_ql::ConditionError| issue("", &error.message, &error.fix);
         let message = if self.used_on.is_empty() {
@@ -2961,7 +2961,8 @@ impl Variable<'_> {
             )
         } else {
             self.used_on.iter().find_map(|(signal, id)| {
-                let error = resolve_field(*signal, field).err()?;
+                let known = catalog.and_then(|c| c.fields(*signal));
+                let error = resolve_known(*signal, field, known).err()?;
                 Some(format!("Variable '{name}' picker field '{field}' can't be read on {} (query '{id}' uses '${name}'): {}.", signal.as_str(), problem(error)))
             })?
         };
@@ -2974,7 +2975,7 @@ fn variable_problems<'a>(
     defaults: &[Selection],
     problems: &mut Vec<Issue>,
     warnings: &mut Vec<Issue>,
-) -> HashMap<&'a str, Filters> {
+) -> (HashMap<&'a str, Filters>, Vec<Variable<'a>>) {
     let mut declared = Vec::<Variable>::new();
     for (index, variable) in surface
         .get("variables")
@@ -3137,8 +3138,8 @@ fn variable_problems<'a>(
         }
     }
     if complete {
-        for variable in declared {
-            problems.extend(variable.picker_problem());
+        for variable in &declared {
+            problems.extend(variable.picker_problem(None));
             if variable.used_on.is_empty() {
                 let name = variable.name;
                 warnings.push(Issue::new(
@@ -3149,7 +3150,7 @@ fn variable_problems<'a>(
         }
     }
     problems.extend(expansions);
-    filters
+    (filters, declared)
 }
 
 fn references<'a>(
@@ -3234,15 +3235,24 @@ fn references<'a>(
 /// Check what the storage needs of a parsed document. Err: every problem of the first stage that
 /// has any.
 pub fn check(surface: &Json, scope: &ReadScope) -> Result<Checked, Vec<Issue>> {
-    check_with_warnings(surface, scope).map_err(|(problems, _)| problems)
+    check_with_warnings(surface, scope)
+        .map(|result| result.checked)
+        .map_err(|(problems, _)| problems)
+}
+
+pub(super) struct Validated<'a> {
+    pub checked: Checked,
+    pub variables: Vec<Variable<'a>>,
+    pub defaults: Vec<Selection>,
+    pub bindings: HashSet<&'a str>,
 }
 
 /// [`check`], whose refusal also carries the warnings the check gave by then, as the save answers
 /// it: none before the variables, the header's, the variables' and the references' with them.
-pub(super) fn check_with_warnings(
-    surface: &Json,
+pub(super) fn check_with_warnings<'a>(
+    surface: &'a Json,
     scope: &ReadScope,
-) -> Result<Checked, (Vec<Issue>, Vec<Issue>)> {
+) -> Result<Validated<'a>, (Vec<Issue>, Vec<Issue>)> {
     let Json::Object(_) = surface else {
         return Err((
             vec![Issue::new(
@@ -3284,7 +3294,7 @@ pub(super) fn check_with_warnings(
         .collect();
     let mut problems = Vec::new();
     let defaults = default_selections(surface.get("variables"));
-    let filters = variable_problems(surface, &defaults, &mut problems, &mut warnings);
+    let (filters, variables) = variable_problems(surface, &defaults, &mut problems, &mut warnings);
     let mut faulted = HashSet::new();
     let panel_problems = references(surface, &mut warnings, &mut faulted);
     problems.extend(query_problems(
@@ -3294,7 +3304,7 @@ pub(super) fn check_with_warnings(
     if !problems.is_empty() {
         return Err((problems, warnings));
     }
-    Ok(Checked {
+    let checked = Checked {
         id: text("id"),
         title: text("title").unwrap_or_default(),
         folder: text("folder"),
@@ -3304,6 +3314,12 @@ pub(super) fn check_with_warnings(
             .unwrap_or_default()
             .to_vec(),
         warnings,
+    };
+    Ok(Validated {
+        checked,
+        variables,
+        defaults,
+        bindings: filters.into_keys().collect(),
     })
 }
 

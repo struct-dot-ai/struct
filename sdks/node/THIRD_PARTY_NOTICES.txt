@@ -1,6 +1,10 @@
 The ESM and CommonJS otlp-serializers.js bundles include the trace and
 log serializers from @opentelemetry/otlp-transformer 0.222.0.
 Modified by Struct to bundle only the OTLP trace and log serializers.
+The otel-bindings.cjs bundles include the metric serializer from
+@opentelemetry/otlp-transformer 0.222.0 and the exporter base and
+temporality preference from @opentelemetry/exporter-metrics-otlp-http 0.222.0.
+Modified by Struct to bundle the OTLP metric serializer and exporter base.
 Copyright The OpenTelemetry Authors. Licensed under Apache-2.0.
 https://github.com/open-telemetry/opentelemetry-js
 
@@ -206,7 +210,7 @@ https://github.com/open-telemetry/opentelemetry-js
    See the License for the specific language governing permissions and
    limitations under the License.
 
-The CommonJS otlp-serializers.js bundle includes runtime helpers from
+The CommonJS otlp-serializers.js and otel-bindings.cjs bundles include runtime helpers from
 esbuild 0.28.2.
 https://github.com/evanw/esbuild
 

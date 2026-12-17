@@ -148,21 +148,15 @@ fn service(stop: Option<BudgetLimit>) -> (Dashboards, Arc<Reader>) {
 }
 
 #[test]
-fn library_does_not_register_dashboard_routes() {
+fn every_dashboard_route_is_served_in_the_first_release() {
     let routes: Vec<_> = contract_routes()
         .into_iter()
         .filter(|(e, _)| e.group == "dashboards")
         .collect();
     assert_eq!(routes.len(), 15);
     for (endpoint, handler) in routes {
-        assert_eq!(endpoint.status, Status::Later);
-        assert!(handler.is_none());
-        let refusal = struct_api::error::ApiError::not_built_yet(
-            endpoint.method.as_str(),
-            &endpoint.full_path(),
-        );
-        assert_eq!(refusal.status, 501);
-        assert_eq!(refusal.body()["detail"]["code"], "not_built_yet");
+        assert_eq!(endpoint.status, Status::FirstRelease);
+        assert!(handler.is_some(), "{} {}", endpoint.method, endpoint.path);
     }
 }
 

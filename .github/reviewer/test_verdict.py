@@ -4,9 +4,8 @@ import copy
 import hashlib
 import json
 import unittest
-from pathlib import Path
 
-from verdict import decision_hash, evaluate, owned, observed_result
+from verdict import decision_hash, evaluate, observed_result
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -34,8 +33,6 @@ def sample_result(base_sha=BASE, head_sha=HEAD):
         "head_sha": head_sha,
         "summary": "The shutdown refactor preserves the five-second deadline.",
         "complete": True,
-        "routine": True,
-        "risks": [],
         "decisions": [],
         "requirements": [
             {
@@ -146,17 +143,6 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 self.assertEqual(evaluate(self.result, snapshot(**change))["verdict"], "COMMENT")
-        for risk in (
-            "authentication",
-            "architecture",
-            "security",
-            "release",
-            "migration",
-            "other",
-            "unclear",
-        ):
-            self.assertEqual(evaluate(dict(self.result, risks=[risk]), snapshot())["verdict"], "COMMENT")
-        self.assertEqual(evaluate(dict(self.result, routine=False), snapshot())["verdict"], "COMMENT")
 
     def test_truncated_hunk_and_incomplete_history(self):
         truncated = dict(file(), patch="@@ -1,2 +1,2 @@\n-old\n+new")
@@ -190,28 +176,14 @@ class PolicyTests(unittest.TestCase):
         ):
             for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
                 with self.subTest(path=path):
-                    self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "APPROVE")
+                    data = snapshot(files=[item], moved_lines={item["filename"]: 2})
+                    self.assertEqual(evaluate(self.result, data)["verdict"], "APPROVE")
 
-    def test_rule_confirmation_and_ownership_are_separate(self):
-        owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
-        for path in ("engineering/product/server.md", "engineering/architecture/cli.md"):
-            self.assertFalse(owned(path, owners))
-            self.assertEqual(evaluate(self.result, snapshot(files=[file(path)]))["verdict"], "APPROVE")
-        for path in ("engineering/README.md", ".github/REVIEW.md", ".github/CODEOWNERS"):
-            self.assertTrue(owned(path, owners))
-
-    def test_sensitive_unowned_paths_and_rename_sources(self):
-        for path in (
-            "CODEOWNERS",
-            "src/oauth.ts",
-            "scripts/release.sh",
-            "scripts/publish.py",
-            "src/migrate.rs",
-            "docs/runner.py",
-        ):
-            for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
-                with self.subTest(path=path):
-                    self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "COMMENT")
+    def test_path_labels_alone_do_not_withhold_approval(self):
+        for path in ("cli/package.json", "src/oauth.ts", "scripts/publish.py",
+                     "docs/runner.py", "engineering/product/server.md"):
+            with self.subTest(path=path):
+                self.assertEqual(evaluate(self.result, snapshot(files=[file(path)]))["verdict"], "APPROVE")
 
     def test_matching_subject_does_not_override_conflicting_counts(self):
         self.assertFalse(observed_result("receiver delivery", "receiver recorded 10 events",
@@ -225,18 +197,49 @@ class PolicyTests(unittest.TestCase):
         ):
             self.assertFalse(observed_result("receiver delivery", expected, observed))
 
-    def test_mixed_paths_exclude_prose_on_both_sides_only(self):
+    def test_moved_lines_floor_and_missing_measurement(self):
+        for status in ("renamed", "copied"):
+            move = dict(file("docs/moved.md"), status=status, previous_filename="src/old.py")
+            for size, expected in ((1000, "APPROVE"), (1001, "COMMENT"), (None, "COMMENT")):
+                with self.subTest(status=status, size=size):
+                    measured = {} if size is None else {move["filename"]: size}
+                    data = snapshot(files=[move], moved_lines=measured)
+                    self.assertEqual(evaluate(self.result, data)["verdict"], expected)
+            move.update(additions=501, deletions=500,
+                        patch="@@ -1,500 +1,501 @@\n" + "-old\n" * 500 + "+new\n" * 501)
+            data = snapshot(files=[move], moved_lines={move["filename"]: 900})
+            self.assertIn("1,001 changed lines", evaluate(self.result, data)["summary"])
+
+    def test_mixed_paths_exclude_verified_prose_only(self):
         for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
             files = [file(lines=lines), file("docs/page.md", 1400)]
-            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
+            data = snapshot(files=files, prose_files=["docs/page.md"])
+            self.assertEqual(evaluate(self.result, data)["verdict"], expected)
+            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], "COMMENT")
 
-    def test_base_ownership_patterns(self):
-        owners = "/protected/ @owner\n**/*.restricted @owner\nfile.txt @owner\n"
-        self.assertTrue(owned("protected/app.py", owners))
-        self.assertFalse(owned("inner/protected/app.py", owners))
-        self.assertTrue(owned("a/b/c.restricted", owners))
-        self.assertTrue(owned("doc/file.txt", owners))
-        self.assertFalse(owned("file", "unsupported[abc] @owner"))
+    def test_threshold_checks_both_paths_and_never_ignores_findings(self):
+        for change, verdict in (
+            (file("cli/package.json", 999), "APPROVE"),
+            (file("cli/package.json", 1000), "COMMENT"),
+            (file("docs/script.js", 999), "APPROVE"),
+            (file("docs/script.js", 1000), "COMMENT"),
+            (dict(file("docs/moved.rs", 1200), status="renamed", previous_filename="src/lib.rs"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="src/lib.rs"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="docs/run.sh"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="copied", previous_filename="src/old.md"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="docs/old.rst"), "APPROVE"),
+            (dict(file("src/new.md", 1200), status="renamed", previous_filename="docs/old.md"), "COMMENT"),
+            (dict(file("src/lib.rs", 1200), status="renamed", previous_filename="docs/moved.rs"), "COMMENT"),
+            (file("engineering/product/cli.md", 1200), "COMMENT"),
+            (file("external-docs/guide.md", 1200), "COMMENT"),
+        ):
+            with self.subTest(path=change["filename"], count=change["additions"]):
+                # A regular text blob alone cannot exempt a script or a move.
+                data = snapshot(files=[change], prose_files=[change["filename"]])
+                self.assertEqual(evaluate(self.result, data)["verdict"], verdict)
+                for level in ("WARNING", "ERROR"):
+                    result = dict(self.result, findings=[finding(level, change["filename"])])
+                    self.assertEqual(evaluate(result, data)["verdict"], "REQUEST_CHANGES")
 
     def test_non_documentation_lines_count(self):
         for path, lines, verdict in (
@@ -247,13 +250,16 @@ class PolicyTests(unittest.TestCase):
             ("docs/generated/list.md", 1000, "APPROVE"),
             ("docs/prose.mdx", 1000, "APPROVE"),
             ("docs/credentials.mdx", 1300, "APPROVE"),
-            ("nested/docs/guide.md", 1300, "APPROVE"),
-            ("engineering/architecture/cli.md", 1300, "APPROVE"),
+            ("nested/docs/guide.md", 1300, "COMMENT"),
+            ("engineering/architecture/cli.md", 1300, "COMMENT"),
             ("docs/runner.js", 1000, "COMMENT"),
+            ("docs/runner.py", 1000, "COMMENT"),
+            ("docs/notes.txt", 1000, "APPROVE"),
+            ("docs/guide.rst", 1000, "APPROVE"),
             ("src/generated.rs", 1000, "COMMENT"),
         ):
             with self.subTest(path=path):
-                output = evaluate(self.result, snapshot(files=[file(path, lines)]))
+                output = evaluate(self.result, snapshot(files=[file(path, lines)], prose_files=[path]))
                 self.assertEqual(output["verdict"], verdict)
 
     def test_inconclusive_or_malformed_results_are_not_actionable(self):
@@ -516,6 +522,92 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(set(comment), {"path", "start_line", "line", "body"})
                     self.assertIn(f"**{severity}**", comment["body"])
 
+    def test_large_incomplete_results_cannot_silently_lose_blockers(self):
+        for count in (17, 50):
+            findings = [dict(finding("ERROR"), key=f"problem-{i}", body="x" * 1250)
+                        for i in range(count)]
+            partial = dict(self.result, complete=False, findings=findings)
+            response = evaluate(partial, snapshot(prior_approval=True))
+            self.assertEqual(response["verdict"], "REQUEST_CHANGES")
+            self.assertLessEqual(len(response["summary"].encode()), 32000)
+            old = response["state"]
+            self.assertEqual([f["key"] for f in old["findings"]], [f["key"] for f in findings])
+            again = evaluate(self.result, snapshot(previous=old))
+            self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+            if count == 50:
+                more = dict(self.result, complete=False, findings=[finding()])
+                over = evaluate(more, snapshot(previous=old))
+                self.assertEqual(over["verdict"], "REQUEST_CHANGES")
+                self.assertIn("review-overflow", over["summary"])
+                again = evaluate(self.result, snapshot(previous=over["state"]))
+                self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+
+    def test_omitted_decision_keeps_prior_state_and_ignores_resolutions(self):
+        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
+        first = dict(sample_result(), decisions=[decision], findings=[finding()])
+        first["requirements"][0].update(change="changed", decision_key="deadline")
+        old = evaluate(first, snapshot())["state"]
+        self.assertEqual(old["decisions"][0]["id"], "P1")
+        issue = dict(finding("ERROR"), key="new-error")
+        result = dict(self.result, findings=[issue], resolved=[
+            dict(key="late-flush", evidence="A later test exercises the stalled receiver."),
+        ])
+        output = evaluate(result, snapshot(previous=old))
+        self.assertIn("Revisit **deadline**", output["summary"])
+        self.assertEqual(output["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(output["state"], dict(old, findings=[finding(), issue]))
+
+    def test_compact_info_history_preserves_the_prior_rule_and_error(self):
+        self.row.update(change="changed", decision_key="deadline")
+        self.result["decisions"] = [dict(
+            key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+            after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="",
+        )]
+        old = evaluate(dict(self.result, findings=[finding("ERROR")]), snapshot())["state"]
+        self.assertEqual(old["decisions"][0]["id"], "P1")
+        self.result["findings"] = [
+            dict(finding("INFO"), key=f"note-{i}", body="x" * 1250) for i in range(50)
+        ]
+        output = evaluate(self.result, snapshot(previous=old))
+        self.assertEqual(output["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(output["state"], old)
+        self.assertIn("note-49", output["details"])
+        self.assertIn(finding("ERROR")["body"], output["details"])
+
+    def test_invalid_matrix_cannot_hide_a_valid_warning(self):
+        issue = dict(finding(), key=self.row["key"])
+        response = evaluate(dict(self.result, findings=[issue]), snapshot())
+        self.assertEqual(response["verdict"], "REQUEST_CHANGES")
+        self.assertIn("Incomplete", response["summary"])
+
+    def test_partial_reviews_retain_blockers_until_a_complete_resolution(self):
+        resolution = [{"key": "late-flush", "evidence": "test_stalled_receiver now asserts the deadline."}]
+        for summary_only in (True, False):
+            for level in ("WARNING", "ERROR"):
+                result = dict(self.result, complete=summary_only, findings=[finding(level)])
+                first = evaluate(result, snapshot(summary_only=summary_only))
+                self.assertEqual(first["verdict"], "REQUEST_CHANGES")
+                self.assertEqual(first["state"]["requirements"], [])
+                self.assertEqual(first["state"]["decisions"], [])
+                prior = snapshot(previous=first["state"])
+                partial = evaluate(dict(self.result, complete=False, resolved=resolution), prior)
+                self.assertEqual(partial["state"], first["state"])
+                for current in ([], [finding("INFO")]):
+                    again = evaluate(dict(self.result, findings=current), prior)
+                    self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+                    self.assertEqual(again["state"]["findings"], [finding(level)])
+                done = evaluate(dict(self.result, resolved=resolution), prior)
+                self.assertEqual(done["verdict"], "APPROVE")
+
+    def test_partial_review_retains_prior_findings_and_requirements(self):
+        old = evaluate(dict(self.result, findings=[finding("INFO")]), snapshot())["state"]
+        result = dict(self.result, complete=False, findings=[finding("ERROR")])
+        state = evaluate(result, snapshot(previous=old))["state"]
+        self.assertEqual(state["requirements"], old["requirements"])
+        self.assertEqual(state["findings"], [finding("ERROR")])
+        self.assertEqual(evaluate(self.result, snapshot(previous=state))["verdict"], "REQUEST_CHANGES")
+
     def test_open_findings_survive_omissions_and_do_not_repeat_inline(self):
         self.result["findings"] = [finding()]
         old = evaluate(self.result, snapshot())["state"]
@@ -581,6 +673,65 @@ class ConfirmationTests(unittest.TestCase):
                 self.assertIn(f"[Confirmed by maintainer]({reply(text)['url']})", output["summary"])
                 self.assertNotIn(text, json.dumps(output["state"]))
                 self.assertEqual(output["state"]["decisions"][0]["confirmation_comment_id"], 123)
+
+    def test_consolidated_verbatim_confirmations(self):
+        first = "Remove routine warnings; unclear intent prevents approval."
+        second = "Only verified receipts count; labels never grant approval."
+        q1, q2 = f"I confirm {first}", f"I confirm {second}"
+        note = reply(f"**P1**\n\n{q1}\n\n**P2**\n\n{q2}")
+        self.decision.update(after=first)
+        self.result["decisions"].append(dict(
+            self.decision, key="receipt", after=second,
+            confirmation_comment_id=123, confirmation_quote=q2,
+        ))
+        output = self.review(note, quote=q1)
+        self.assertEqual(output["verdict"], "APPROVE", output["summary"])
+        self.assertEqual(
+            [d["confirmation_comment_id"] for d in output["state"]["decisions"]],
+            [123, 123],
+        )
+
+    def test_link_to_earlier_decision_and_separate_exact_confirmation(self):
+        first = reply("I confirm P1.")
+        prior = self.review(first)["state"]
+        proposal = "Only verified receipts count, never labels."
+        quote = f"I confirm {proposal}"
+        self.result["decisions"].append(dict(
+            self.decision, key="receipt", after=proposal,
+            confirmation_comment_id=124, confirmation_quote=quote,
+        ))
+        body = f"P1 was confirmed earlier.\r\n\r\n**P2**\r\n\r\n{quote}"
+        answer = self.review(first, prior, others=[reply(body, 124)])
+        self.assertEqual(answer["verdict"], "APPROVE", answer["summary"])
+        for change in ("\nI withdraw P1.", "\nHold off on P1.", " if the tests pass."):
+            with self.subTest(change=change):
+                out = self.review(first, prior, others=[reply(body + change, 124)])
+                self.assertFalse(out["state"]["decisions"][0]["reply_hash"])
+                self.assertEqual(out["verdict"], "REQUEST_CHANGES")
+
+    def test_verbatim_confirmation_guards(self):
+        after = "Remove the timeout only for idle clients"
+        self.decision.update(after=after)
+        prior = evaluate(self.result, snapshot())["state"]
+        quote = f"I confirm {after}."
+        for text in (quote, f"Yes, {after}."):
+            self.assertEqual(self.review(reply(text), prior)["verdict"], "APPROVE")
+        for text in (
+            f"I do not confirm {after}.",
+            f"I confirm {after} if tests pass.",
+            f"I confirm {after}?",
+            "I confirm Remove the timeout for idle clients.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.review(reply(text), prior)["verdict"], "REQUEST_CHANGES")
+        for body in (f"{quote}\nI withdraw.", f"{quote}\n{quote}", f"```\n{quote}\n```"):
+            self.assertEqual(self.review(reply(body), prior, quote=quote)["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(
+            self.review(reply(quote), prior, others=[reply("I retract P1.", 124)])["verdict"],
+            "REQUEST_CHANGES",
+        )
+        self.result["decisions"].append(dict(self.decision, key="duplicate"))
+        self.assertNotIn("Confirmed by", self.review(reply(quote), prior)["summary"])
 
     def test_unrelated_negated_ambiguous_or_compound(self):
         for body in (

@@ -8,6 +8,7 @@ use base64::Engine;
 use chrono::{DateTime, TimeDelta, Timelike, Utc};
 use serde_json::Value;
 use struct_ql::json::Json;
+use tokio::time::{timeout_at, Instant};
 
 use super::check::{self, Checked};
 use super::diff::diff_documents;
@@ -15,6 +16,7 @@ use super::model::{
     ActorView, Detail, Diff, Folder, FolderList, Home, Issue, List, SaveResult, Summary,
     VersionList, VersionSummary,
 };
+use super::preflight;
 use super::probe::{self, PanelReader};
 use super::text::{self, content_hash, sha256_hex, Refused};
 use crate::auth::KeyKind;
@@ -263,6 +265,7 @@ struct Inner {
     store: Arc<dyn DashboardStore>,
     config: DashboardsConfig,
     probe: Arc<dyn PanelReader>,
+    names: Option<Arc<dyn Names>>,
 }
 
 /// Names read for one answer.
@@ -356,7 +359,24 @@ impl Dashboards {
             store,
             config,
             probe,
+            names: None,
         }))
+    }
+
+    /// Show people and keys by these names, in place of the installation's own
+    /// ([`InstallationNames`]).
+    pub fn with_names(self, names: Arc<dyn Names>) -> Self {
+        Self(Arc::new(Inner {
+            store: Arc::clone(&self.0.store),
+            config: self.0.config.clone(),
+            probe: Arc::clone(&self.0.probe),
+            names: Some(names),
+        }))
+    }
+
+    /// The names given with [`Dashboards::with_names`], if any.
+    pub fn names(&self) -> Option<&Arc<dyn Names>> {
+        self.0.names.as_ref()
     }
 
     pub fn store(&self) -> &Arc<dyn DashboardStore> {
@@ -724,23 +744,39 @@ impl Dashboards {
 
     // ── saves ──
 
-    /// The save check: what the storage needs, then each panel's run, then the header warnings.
+    /// The save check (`DashboardProbe.check`): what the storage needs, the names the dashboard
+    /// reads, the SLOs its panels name, then each panel's run, then the header warnings, all
+    /// within [`probe::CHECK_DEADLINE`] of its start.
     async fn check(
         &self,
         surface: &Json,
         now: DateTime<Utc>,
     ) -> Result<(Checked, SaveChecks), DashboardError> {
-        let checked = check::check_with_warnings(surface, self.0.probe.scope())
+        let deadline = Instant::now() + probe::CHECK_DEADLINE;
+        let reader = self.0.probe.as_ref();
+        let validated = check::check_with_warnings(surface, reader.scope())
             .map_err(|(errors, warnings)| DashboardError::Invalid { errors, warnings })?;
-        let ran = probe::run(self.0.probe.as_ref(), surface, &checked, now).await;
+        let name_warnings = preflight::check(reader, surface, &validated).await?;
+        let checked = validated.checked;
+        let slo_warnings = self
+            .check_slos(&checked, &reader.scope().words.place, deadline)
+            .await?;
+        let ran = probe::run(reader, surface, &checked, now, deadline).await;
         let mut warnings = checked.warnings.clone();
-        warnings.extend(ran.warnings);
+        if !ran.grouped {
+            warnings.extend(name_warnings);
+        }
+        let mut ran_warnings = ran.warnings;
+        let after_raw = ran_warnings.split_off(ran.raw.min(ran_warnings.len()));
+        warnings.extend(ran_warnings);
         if !ran.refusals.is_empty() {
             return Err(DashboardError::Invalid {
                 errors: ran.refusals,
                 warnings,
             });
         }
+        warnings.extend(slo_warnings);
+        warnings.extend(after_raw);
         warnings.extend(check::stored_elsewhere(surface));
         Ok((
             checked,
@@ -749,6 +785,67 @@ impl Dashboards {
                 warnings,
             },
         ))
+    }
+
+    /// Refuse an SLO panel naming an SLO the store hasn't. A lookup that fails, or isn't done by
+    /// `deadline`, warns and saves.
+    async fn check_slos(
+        &self,
+        checked: &Checked,
+        place: &str,
+        deadline: Instant,
+    ) -> Result<Vec<Issue>, DashboardError> {
+        let named: Vec<(&str, &str)> = checked
+            .panels
+            .iter()
+            .filter(|(_, panel)| panel.get("type").and_then(Json::as_str) == Some("slo"))
+            .filter_map(|(id, panel)| Some((id.as_str(), panel.get("slo")?.as_str()?)))
+            .filter(|(_, slo)| !slo.is_empty())
+            .collect();
+        if named.is_empty() {
+            return Ok(Vec::new());
+        }
+        let known = match timeout_at(deadline, self.0.store.slo_ids()).await {
+            Ok(Ok(None)) => return Ok(Vec::new()),
+            Ok(Ok(Some(known))) => known,
+            failed => {
+                if let Ok(Err(error)) = failed {
+                    tracing::warn!(%error, "a dashboard save could not look its SLOs up");
+                } else {
+                    tracing::warn!("a dashboard save's SLO lookup ran out of time");
+                }
+                return Ok(named
+                    .iter()
+                    .map(|(id, _)| {
+                        Issue::new(
+                            format!("/panels/{id}/slo"),
+                            format!("Panel '{id}': Struct couldn't check that its SLO exists."),
+                        )
+                    })
+                    .collect());
+            }
+        };
+        let missing: Vec<Issue> = named
+            .iter()
+            .filter(|(_, slo)| !known.contains(*slo))
+            .map(|(id, slo)| {
+                Issue::new(
+                    format!("/panels/{id}/slo"),
+                    format!(
+                        "Panel '{id}' names SLO '{slo}', which this {place} doesn't have. Use the \
+                         id of one of its SLOs, or name a service to show every SLO of that service."
+                    ),
+                )
+            })
+            .collect();
+        if missing.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(DashboardError::Invalid {
+                errors: missing,
+                warnings: checked.warnings.clone(),
+            })
+        }
     }
 
     fn result(

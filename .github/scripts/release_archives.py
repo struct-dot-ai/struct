@@ -357,8 +357,17 @@ def check_npm(files, name, version):
             b" * Modified by Struct to bundle only the OTLP trace and log serializers.\n */\n"
         )
         require(serializer.startswith(banner), "missing serializer attribution")
+        runtime = b"/*! esbuild runtime\n" + esbuild_license + b"*/\n"
+        metric_banner = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to bundle the OTLP metric serializer and exporter base.\n */\n"
+        )
+        require(
+            files[base + "otel-bindings.cjs"].startswith(metric_banner + runtime),
+            "missing metric serializer attribution or esbuild runtime license",
+        )
         if folder == "commonjs":
-            runtime = b"/*! esbuild runtime\n" + esbuild_license + b"*/\n"
             require(
                 serializer.startswith(banner + runtime), "missing esbuild runtime license"
             )
