@@ -372,10 +372,16 @@ class PolicyTests(unittest.TestCase):
                 previous = evaluate(dict(sample_result(), findings=[
                     dict(finding("ERROR", ""), key=key),
                 ]), snapshot())["state"]
-            result = dict(sample_result(), resolved=[dict(key=key, evidence=".")])
-            response = evaluate(result, snapshot(previous=previous))
-            self.assertNotEqual(response["verdict"], "APPROVE")
-            self.assertEqual(response["state"], previous)
+            for evidence in (".", "not verified", "no evidence"):
+                result = dict(sample_result(), resolved=[dict(key=key, verified=False, evidence=evidence)])
+                response = evaluate(result, snapshot(previous=previous))
+                self.assertNotEqual(response["verdict"], "APPROVE")
+                self.assertEqual(response["state"], previous)
+            for source in (PATH, HEAD):
+                result = dict(sample_result(), resolved=[
+                    dict(key=key, verified=True, evidence=f"Rechecked {source}. The timeout override was removed.")
+                ])
+                self.assertEqual(evaluate(result, snapshot(previous=previous))["verdict"], "APPROVE")
 
     def test_omitted_decision_keeps_prior_state_and_ignores_resolutions(self):
         decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
@@ -386,7 +392,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(old["decisions"][0]["id"], "P1")
         issue = dict(finding("ERROR"), key="new-error")
         result = dict(self.result, findings=[issue], resolved=[
-            dict(key="late-flush", evidence="A later test exercises the stalled receiver."),
+            dict(key="late-flush", verified=True, evidence="A later test exercises the stalled receiver."),
         ])
         output = evaluate(result, snapshot(previous=old))
         self.assertIn("Revisit **deadline**", output["summary"])
@@ -417,7 +423,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("Incomplete", response["summary"])
 
     def test_partial_reviews_retain_blockers_until_a_complete_resolution(self):
-        resolution = [{"key": "late-flush", "evidence": "test_stalled_receiver now asserts the deadline."}]
+        resolution = [{"key": "late-flush", "verified": True, "evidence": "test_stalled_receiver now asserts the deadline."}]
         for summary_only in (True, False):
             for level in ("WARNING", "ERROR"):
                 result = dict(self.result, complete=summary_only, findings=[finding(level)])
@@ -451,7 +457,7 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(output["findings"])
             expected = "REQUEST_CHANGES" if current == [finding()] else "APPROVE"
             self.assertEqual(output["verdict"], expected)
-        resolved = [{"key": "late-flush", "evidence": "test_stalled_receiver now asserts the deadline."}]
+        resolved = [{"key": "late-flush", "verified": True, "evidence": "test_stalled_receiver now asserts the deadline."}]
         output = evaluate(dict(self.result, findings=[], resolved=resolved), snapshot(previous=old))
         self.assertIn("Resolved late-flush", output["summary"])
         self.assertEqual(output["verdict"], "APPROVE")

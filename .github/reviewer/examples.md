@@ -17,7 +17,7 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 | Bound shutdown by the default deadline (P1) · changed | Updated · The shutdown guide documents the override and default. | N/A · No change to deadline ownership. | Covered · src/task.py uses the supplied timeout when set. | Pass · test\_shutdown\_deadline asserts the elapsed time. | ⚠️ Missing · Install this SDK and delay the receiver for ten seconds. Check that shutdown without an override returns within five seconds. |
 
 **Evidence to check**
-- Bound shutdown by the default deadline (P1) · show the scenario, inputs, environment, expected and observed results for the reviewed head.
+- ⚠️ **WARNING** Bound shutdown by the default deadline (P1) · The reviewer reported missing or failed evidence for live. See Verification.
 
 </details>
 
@@ -40,6 +40,6 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 | Bound shutdown by the default deadline (P1) · changed | Updated · The shutdown guide documents the override and default. | N/A · No change to deadline ownership. | Covered · src/task.py uses the supplied timeout when set. | Pass · test\_shutdown\_deadline asserts the elapsed time. | Pass · Source: description &#124; Head: bbbbbbbbbbbb &#124; Scenario: Installed SDK shutdown with a delayed receiver &#124; Expected: shutdown within five seconds &#124; Observed: Shutdown took 4.99 seconds and the receiver recorded one flush. |
 
 ### Re-review
-- Bound shutdown by the default deadline (P1) · live evidence addressed.
+- Bound shutdown by the default deadline (P1) · live evidence reassessed.
 
 </details>

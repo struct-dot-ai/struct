@@ -628,6 +628,8 @@ def matrix(result, old, state, warnings, updates):
             status, detail = row[field]["status"], row[field]["detail"]
             if status in {"missing", "fail"}:
                 gaps.append(field)
+            if field == "live":
+                detail = detail.replace(state["head_sha"], state["head_sha"][:12])
             display = "N/A" if status == "na" else status.capitalize()
             columns.append(f"{'⚠️ ' if field in gaps else ''}{display} · {evidence(detail, repo)}")
         if not has_blocker and (gaps or change == "unclear"):
@@ -673,6 +675,7 @@ def findings(result, old, state, names, updates):
             notes.append(body + location)
         state["findings"].append(item.copy())
     for key, item in resolved.items():
+        require(item["verified"])
         updates.append(f"Resolved {md(key)} · {evidence(item['evidence'], state['repository'])}")
     return inline, notes
 
@@ -804,7 +807,7 @@ def evaluate(result, context, *, run_id=0):
             if section == "decisions" or key.startswith("review-overflow-"):
                 # Withdrawals of confirmed rules or incomplete reports must
                 # explain the change. A marker alone cannot retire them.
-                if key in resolved and len(terms(resolved[key]["evidence"])) < 2:
+                if key in resolved and not resolved[key]["verified"]:
                     return partial_review(result, context, previous, run_id, omitted=key)
                 if section == "decisions" and key not in new and key not in resolved:
                     return partial_review(result, context, previous, run_id, omitted=key)
@@ -820,7 +823,9 @@ def evaluate(result, context, *, run_id=0):
         )
         warnings, updates = [], []
         choices = decisions(result, previous, state, comments, warnings, context)
+        questions = list(warnings)
         rows = matrix(result, previous, state, warnings, updates)
+        evidence_warnings = warnings[len(questions):]
         inline, notes = findings(result, previous, state, names, updates)
         # Count every current finding before splitting inline and deferred feedback.
         blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
@@ -834,10 +839,10 @@ def evaluate(result, context, *, run_id=0):
         # GitHub owns the review state. A policy hold must not masquerade
         # as a second set of code findings or a submitted change request.
         lines = [md(result["summary"])]
-        if notes or warnings:
+        if notes or questions:
             lines.extend(["", *[f"- {note}" for note in notes],
-                          *[f"- {LEVELS['WARNING']} {q}" for q in warnings]])
-        caption = "Verification"
+                          *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
+        caption = "Verification · check evidence" if evidence_warnings else "Verification"
         lines.extend([
             "",
             f"<details><summary>{caption}</summary>",
@@ -859,6 +864,8 @@ def evaluate(result, context, *, run_id=0):
             "| --- | --- | --- | --- | --- | --- |",
             *rows,
         ]
+        if evidence_warnings:
+            lines += ["", "**Evidence to check**", *[f"- {LEVELS['WARNING']} {w}" for w in evidence_warnings]]
         if updates:
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
         lines += ["", "</details>"]

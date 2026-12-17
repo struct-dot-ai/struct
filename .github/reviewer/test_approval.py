@@ -258,7 +258,10 @@ class Delivery(unittest.TestCase):
             result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
             return {"fingerprint": run.fingerprint(data, result), "result": result}
 
+        inline = []
+
         def send(number, fields, *, approve=False, supersede=False):
+            inline.extend(fields["comments"])
             state = "APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"
             receipt = dict(user=dict(login=BOT, type="Bot"), commit_id=HEAD, body=fields["body"],
                            state=state, id=50 + len(reviews))
@@ -282,4 +285,6 @@ class Delivery(unittest.TestCase):
             state = history(body)["state"]
             self.assertEqual(state["requirements"][0]["key"], "replacement")
             self.assertEqual(state["findings"], [issue])
-            self.assertIn(issue["body"], body)
+            self.assertEqual(len(inline), 1)
+            self.assertIn(issue["body"], inline[0]["body"])
+            self.assertNotIn(issue["body"], body)

@@ -574,7 +574,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(again["verdict"], "REQUEST_CHANGES")
         self.assertEqual(again["state"]["findings"], [hold])
         resolved = dict(sample_result(), resolved=[dict(
-            key=hold["key"], evidence="All proposed changes were withdrawn and verified.",
+            key=hold["key"], verified=True, evidence="All proposed changes were withdrawn and verified.",
         )])
         self.assertEqual(run.evaluate(resolved, prior)["verdict"], "APPROVE")
 
