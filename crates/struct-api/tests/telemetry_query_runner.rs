@@ -457,6 +457,10 @@ impl TelemetryReader for Summarizing {
         &self,
         request: &ReadRequest,
     ) -> Result<(Vec<Row>, Option<struct_ql::ReadSummary>), QueryReadError> {
+        // The walk's estimate is no window.
+        if request.sql.starts_with("EXPLAIN ESTIMATE ") {
+            return self.query(request).await.map(|rows| (rows, None));
+        }
         let minutes = Summarizing::minutes(request);
         self.windows.lock().unwrap().push(minutes);
         let rows = Summarizing::rows(minutes);

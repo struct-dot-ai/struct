@@ -29,8 +29,10 @@
 //!   `EXISTS` follows the merged map: entries the creator captured drop out, a truncated one is
 //!   renamed, and an earlier map within the limit stands. 100 spans of 256 contributions, each
 //!   sending the same 121 long fields null, read within the query route's time and memory limits,
-//!   and a count stopped at its caller's deadline leaves ClickHouse. Spans of 256 contributions of
-//!   encodings with disjoint names and mixed states read the codec's merged map.
+//!   and a count stopped at its caller's deadline leaves ClickHouse. A raw read of them over an
+//!   hour takes a few windows: each window's planning time is not counted per row. Spans of 256
+//!   contributions of 17 encodings with disjoint names and mixed states read the codec's merged
+//!   map and the last value set of every name, in statements far under ClickHouse's 256 KiB.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2118,6 +2120,7 @@ async fn server_now(admin: &ClickHouse) -> String {
 #[derive(Debug, serde::Deserialize)]
 struct Logged {
     kind: String,
+    sql: u64,
     start: String,
     duration_ms: u64,
     memory: u64,
@@ -2132,7 +2135,7 @@ async fn reads_since(admin: &ClickHouse, database: &str, since: &str) -> Vec<Log
     admin
         .rows(
             &format!(
-                "SELECT toString(type) AS kind, \
+                "SELECT toString(type) AS kind, length(query) AS sql, \
                  substring(query, 1, 30) AS start, query_duration_ms AS duration_ms, \
                  toUInt64(memory_usage) AS memory, \
                  toUInt64OrZero(Settings['max_memory_usage']) AS limit, \
@@ -2149,10 +2152,12 @@ async fn reads_since(admin: &ClickHouse, database: &str, since: &str) -> Vec<Log
         .unwrap()
 }
 
-/// Each read finished within its memory and time limits.
+/// Each read finished within its memory and time limits, its statement within ClickHouse's
+/// 256 KiB `max_query_size`.
 fn assert_within_limits(logged: &[Logged]) {
     for read in logged {
         assert_eq!(read.kind, "QueryFinish", "{read:?}");
+        assert!(read.sql < 256 * 1024, "{read:?}");
         assert!(read.limit > 0 && read.timeout > 0, "{read:?}");
         assert!(read.memory < read.limit, "{read:?}");
         assert!(read.duration_ms < read.timeout * 1_000, "{read:?}");
@@ -2251,6 +2256,32 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
     assert_eq!(counts.count(), 2, "{logged:?}");
     assert!(logged.iter().any(|r| r.start.starts_with("SELECT SpanId")));
     assert_within_limits(&logged);
+
+    // Over the hour before them, newest first: each window's statements take ClickHouse most of a
+    // second to plan, which the walk counts once a window, not once a row. It reads the hour in a
+    // few windows, of a statement for each source it reads.
+    let since = server_now(&admin).await;
+    let started = std::time::Instant::now();
+    let read = raw(&telemetry, at, "traces", filter).await;
+    let took = started.elapsed();
+    assert_eq!(read.len(), SPANS as usize);
+    let logged = reads_since(&admin, &database, &since).await;
+    let windows = logged
+        .iter()
+        .filter(|r| r.start.starts_with("SELECT SpanId"))
+        .count();
+    let (duration, memory) = (
+        logged.iter().map(|r| r.duration_ms).sum::<u64>(),
+        logged.iter().map(|r| r.memory).max().unwrap_or(0),
+    );
+    eprintln!(
+        "an hour's raw read: {took:?}, {} reads ({windows} of rows), {duration} ms in ClickHouse, \
+         at most {memory} bytes",
+        logged.len()
+    );
+    assert_within_limits(&logged);
+    assert!(windows <= 8, "{logged:#?}");
+    assert!(duration < 30_000, "{logged:#?}");
 
     // A caller whose deadline passes while the count runs: the read leaves ClickHouse, and an
     // ordinary read runs next.
@@ -2364,9 +2395,13 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
     let database = format!("{DATABASE}_merged_mixed");
     let admin = clickhouse_support::fresh(&connection(), &database, true).await;
     let at = minute_ago();
-    // 2 updates of 121 string fields each, every name 140 bytes and found in one update only, and
-    // a creator of the first update's first 120 names and the span's name.
-    const LABELS: [&str; 2] = ["u0", "u1"];
+    // 16 updates of 121 string fields each, every name 140 bytes and found in one update only,
+    // and a creator of the first update's first 120 names and the span's name: 17 encodings and
+    // 1,936 names on one span.
+    const LABELS: [&str; 16] = [
+        "u0", "u1", "u2", "u3", "u4", "u5", "u6", "u7", "u8", "u9", "u10", "u11", "u12", "u13",
+        "u14", "u15",
+    ];
     let field_names = |label: &str| -> Vec<String> {
         (0..121)
             .map(|index| format!("{label}.{index:03}.{}", "b".repeat(140 - label.len() - 5)))
@@ -2385,7 +2420,7 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
         .enumerate()
         .map(|(j, label)| encoding(160 + j as u8, label, &field_names(label), None))
         .collect();
-    let creator = encoding(170, "mixed", &field_names("u0"), Some(120));
+    let creator = encoding(190, "mixed", &field_names("u0"), Some(120));
     for e in updates.iter().chain([&creator]) {
         assert!(e.definition().len() < 64 * 1024);
     }
@@ -2403,6 +2438,8 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
     let mut expected = Vec::new();
     for (p, name) in SPANS.iter().enumerate() {
         let mut contributions = Vec::new();
+        // The span's attributes: each name's value from the last contribution that set it.
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
         for k in 0..256usize {
             let e = if k == 0 {
                 &creator
@@ -2430,16 +2467,23 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
                 "complete",
                 &fields,
             ));
+            for (i, (field, code)) in states.iter().enumerate() {
+                match code {
+                    0 => values.insert(field.clone(), e.default_text(i)),
+                    8 => values.insert(field.clone(), "a value".into()),
+                    _ => None,
+                };
+            }
             contributions.push(states);
         }
-        expected.push((*name, merged_states(&contributions)));
+        expected.push((*name, merged_states(&contributions), values));
     }
     let all: Vec<&Encoding> = updates.iter().chain([&creator]).collect();
     let telemetry = store(&admin, &database, &all, &[], &rows).await;
 
     let since = server_now(&admin).await;
     let mut present = 0.0;
-    for (name, want) in &expected {
+    for (name, want, values) in &expected {
         let filter = format!("span.name = '{name}'");
         let read = raw_from(
             &telemetry,
@@ -2454,8 +2498,19 @@ async fn field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_cod
             .1
             .get("struct.capture.field_states")
             .map(|text| serde_json::from_str(text).unwrap());
-        eprintln!("{name}: {:?} states", want.as_ref().map(BTreeMap::len));
+        eprintln!(
+            "{name}: {:?} states, {} values",
+            want.as_ref().map(BTreeMap::len),
+            values.len()
+        );
         assert_eq!(&got, want, "{name}");
+        let read_values: BTreeMap<String, String> = read[0]
+            .1
+            .iter()
+            .filter(|(k, _)| !k.starts_with("struct.capture.") && !k.starts_with("code."))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(&read_values, values, "{name}");
         let exists = f64::from(u8::from(want.is_some()));
         present += exists;
         for (test, want) in [("EXISTS", exists), ("NOT EXISTS", 1.0 - exists)] {

@@ -1476,7 +1476,8 @@ pub(crate) async fn raw(
                             settings: limits.clone(),
                         })
                         .collect();
-                    walk.estimated(runner.estimate(statements).await?)?;
+                    let (rows, seconds) = runner.estimate(statements).await?;
+                    walk.estimated(rows, seconds)?;
                 }
             }
         }

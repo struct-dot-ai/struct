@@ -27,6 +27,16 @@
 //! no estimate is asked for; a read without window estimates asks for none and sizes its windows from
 //! the summaries alone. The page a walk returns is the same however its windows are sized
 //! (`results._raw`'s docstring); only its reads differ.
+//!
+//! A window's time is a fixed cost, ClickHouse parsing and planning its statements, plus the time its
+//! rows take. For a typed read of many wide encodings the fixed part can be most of it, and counted
+//! per row it would keep every window at the first's width. The estimate plans the same statements
+//! and reads no data, so the time ClickHouse says it took is taken as that fixed cost: it comes off
+//! each window's seconds before a rate is worked out, and off the seconds a window may take. That
+//! planning time varies by about its own size from one statement to the next, so a window whose time
+//! past it is no more than it again gives no rate: its rows are too few to tell from the variation.
+//! Such a window took at most twice the fixed cost, and the next grows from it as a window with no
+//! rate does, under the byte cap.
 
 use crate::compile::spans::Span;
 use crate::errors::{Fail, Refusal};
@@ -91,6 +101,7 @@ pub(crate) struct TimeWalk {
     reads: Vec<WindowRead>,
     fixed_rows: Option<i128>,
     density: Option<f64>,
+    fixed_seconds: Option<f64>,
     rest_at_once: bool,
 }
 
@@ -112,6 +123,7 @@ impl TimeWalk {
             reads: Vec::new(),
             fixed_rows: None,
             density: None,
+            fixed_seconds: None,
             rest_at_once: false,
         }
     }
@@ -248,8 +260,15 @@ impl TimeWalk {
 
     /// `TimeWalk.estimated`: ClickHouse's estimate of the rows the rest of the range reads (`EXPLAIN
     /// ESTIMATE`; None when it gave none), after the first window, whose read it is weighed against
-    /// (the module's documentation).
-    pub(crate) fn estimated(&mut self, rest_rows: Option<i128>) -> Result<(), Fail> {
+    /// (the module's documentation). `fixed_seconds` is how long the estimate took, when ClickHouse
+    /// said: parsing and planning the window's statements, which every window pays whatever it
+    /// reads.
+    pub(crate) fn estimated(
+        &mut self,
+        rest_rows: Option<i128>,
+        fixed_seconds: Option<f64>,
+    ) -> Result<(), Fail> {
+        self.fixed_seconds = fixed_seconds.filter(|s| s.is_finite() && *s > 0.0);
         let rest = self.rest_us();
         let Some(first) = self.reads.first() else {
             return Ok(());
@@ -264,7 +283,7 @@ impl TimeWalk {
         // `rest_rows * first.seconds / first.read_rows`: the int times a float, over an int.
         let seconds = first
             .seconds
-            .map(|s| rest_rows as f64 * s / first_rows as f64);
+            .map(|s| rest_rows as f64 * self.work(s) / first_rows as f64);
         let rows_bound = first_rows
             .checked_mul(REST_ROWS_FACTOR)
             .ok_or_else(|| Refusal::invalid("a window's rows past 128 bits"))?;
@@ -312,6 +331,24 @@ impl TimeWalk {
         Ok(width.max(FIRST_WINDOW))
     }
 
+    /// The seconds of a read past the fixed cost each window pays ([`TimeWalk::estimated`]).
+    fn work(&self, seconds: f64) -> f64 {
+        match self.fixed_seconds {
+            Some(fixed) => (seconds - fixed).max(0.0),
+            None => seconds,
+        }
+    }
+
+    /// A window's work when it is more than the fixed cost, as a rate needs (the module's
+    /// documentation), else None.
+    fn measured(&self, seconds: f64) -> Option<f64> {
+        let work = self.work(seconds);
+        match self.fixed_seconds {
+            Some(fixed) if work <= fixed => None,
+            _ => Some(work),
+        }
+    }
+
     /// `fixed_rows` and `density` when both are set and neither is zero (`if self.fixed_rows and
     /// self.density`).
     fn estimate(&self) -> Option<(i128, f64)> {
@@ -327,6 +364,7 @@ impl TimeWalk {
     fn caps(&self, seconds: f64) -> Result<Vec<i128>, Fail> {
         let mut out = Vec::with_capacity(2);
         // `WINDOW_BYTES` is an int below 2^53: as a float it is exact, as Python's division takes it.
+        let seconds = self.work(seconds);
         for (what, allowed) in [(What::Bytes, WINDOW_BYTES as f64), (What::Seconds, seconds)] {
             if let Some((fixed, density)) = self.estimate() {
                 if let Some(per_row) = self.rate(what, Per::Row)?.filter(|rate| *rate != 0.0) {
@@ -382,7 +420,8 @@ impl TimeWalk {
                 // (`crate::pyfmt::py_sum`), over an int's sum.
                 let (mut seconds, mut units) = (Vec::new(), 0i128);
                 for read in &self.reads {
-                    if let (Some(value), Some(u)) = (read.seconds, unit(read)) {
+                    let work = read.seconds.and_then(|s| self.measured(s));
+                    if let (Some(value), Some(u)) = (work, unit(read)) {
                         seconds.push(value);
                         units = units.checked_add(u).ok_or_else(too_large)?;
                     }
@@ -391,7 +430,8 @@ impl TimeWalk {
                     return Ok(None);
                 }
                 let overall = crate::pyfmt::py_sum(seconds) / units as f64;
-                Ok(Some(match (last.seconds, unit(last)) {
+                let latest = last.seconds.and_then(|s| self.measured(s));
+                Ok(Some(match (latest, unit(last)) {
                     (Some(latest), Some(u)) => py_max(overall, latest / u as f64),
                     _ => overall,
                 }))
@@ -849,6 +889,14 @@ mod tests {
         row_bytes: i128,
         row_seconds: f64,
         typed: Option<(i128, i128)>,
+        /// What ClickHouse takes to plan a window's statements, whatever they read, and whether
+        /// the estimate says how long it took.
+        plan_seconds: f64,
+        plan_said: bool,
+        /// Seconds more the first window took than the rest would for its rows.
+        first_slower: f64,
+        /// The rows a minute `EXPLAIN ESTIMATE` answers, when it counts more than are read.
+        estimated_per_minute: Option<i128>,
     }
 
     /// What one walk read: each window's minutes and bytes (today's), the typed relation's bytes,
@@ -883,6 +931,10 @@ mod tests {
                 row_bytes,
                 row_seconds,
                 typed: None,
+                plan_seconds: 0.0,
+                plan_said: false,
+                first_slower: 0.0,
+                estimated_per_minute: None,
             }
         }
 
@@ -907,7 +959,14 @@ mod tests {
                     .map(|(fixed, per_minute)| Transport::rows(fixed, per_minute, m));
                 let rows = today + typed.unwrap_or(0);
                 let elapsed = |rows: i128| (rows as f64 * self.row_seconds * 1e9).trunc() as i128;
-                let ns = elapsed(today) + typed.map_or(0, elapsed);
+                let ns = elapsed(today)
+                    + typed.map_or(0, elapsed)
+                    + (self.plan_seconds * 1e9).trunc() as i128
+                    + if walk.windows() == 1 {
+                        (self.first_slower * 1e9).trunc() as i128
+                    } else {
+                        0
+                    };
                 walked.minutes.push(m);
                 walked.bytes.push(today * self.row_bytes);
                 walked
@@ -921,13 +980,15 @@ mod tests {
                 if walk.windows() == 1 && window_estimates {
                     if let Some(rest) = walk.rest().unwrap() {
                         let m = minutes_of(&rest);
-                        let mut rows = Transport::rows(self.fixed, self.per_minute, m);
+                        let per_minute = self.estimated_per_minute.unwrap_or(self.per_minute);
+                        let mut rows = Transport::rows(self.fixed, per_minute, m);
                         walked.estimates.push(m);
                         if let Some((fixed, per_minute)) = self.typed {
                             rows += Transport::rows(fixed, per_minute, m);
                             walked.estimates.push(m);
                         }
-                        walk.estimated(answers.then_some(rows)).unwrap();
+                        let plan = (self.plan_said && answers).then_some(self.plan_seconds);
+                        walk.estimated(answers.then_some(rows), plan).unwrap();
                     }
                 }
             }
@@ -977,6 +1038,37 @@ mod tests {
         );
         assert_eq!(busy.estimates, [1439.0]);
         assert!(busy.bytes.iter().all(|read| *read <= WINDOW_BYTES));
+    }
+
+    #[test]
+    fn a_window_s_planning_time_is_not_counted_per_row() {
+        // Statements that take 0.6 s to plan, then read 9 rows of boundary granules and 400 rows a
+        // minute at a microsecond each. Counted per row, the planning holds the walk to windows
+        // growing fourfold from a minute; with the estimate's 0.6 s taken off, an hour's rest is
+        // one window.
+        let mut model = Transport::new(9, 400, 1_000, 0.000_001);
+        model.plan_seconds = 0.6;
+        let walked = model.walk(HOUR, true, true).rounded();
+        assert_eq!(walked, [1.0, 4.0, 16.0, 39.0]);
+        model.plan_said = true;
+        assert_eq!(model.walk(HOUR, true, true).rounded(), [1.0, 59.0]);
+    }
+
+    #[test]
+    fn a_window_whose_time_past_the_plan_is_within_its_variation_gives_no_rate() {
+        // A quiet hour: 9 rows a window, the estimate counting the 868 rows a minute of whole
+        // granules, 0.65 s of planning. The first window takes half a second more, as a statement
+        // planned again may. Taken as 54 ms a row it would hold the walk to minute windows; within
+        // the planning's own variation, it gives no rate, and the windows grow as with none.
+        let mut model = Transport::new(9, 0, 1_000, 0.000_001);
+        model.plan_seconds = 0.65;
+        model.plan_said = true;
+        model.estimated_per_minute = Some(868);
+        model.first_slower = 0.49;
+        assert_eq!(
+            model.walk(HOUR, true, true).rounded(),
+            [1.0, 4.0, 16.0, 39.0]
+        );
     }
 
     #[test]
