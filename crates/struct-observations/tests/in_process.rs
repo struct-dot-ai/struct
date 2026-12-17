@@ -1331,7 +1331,9 @@ async fn a_full_recent_read_checks_unlisted_seeds_on_demand() {
     let positions = stand.queries(b"SELECT DISTINCT Position");
     assert_eq!(positions.len(), 2);
     for (query, seed) in positions.iter().zip([42u8, 43]) {
-        assert!(query.to_ascii_lowercase().contains(&hex::encode([seed; 16])));
+        assert!(query
+            .to_ascii_lowercase()
+            .contains(&hex::encode([seed; 16])));
     }
     assert_eq!(stand.inserts_into("observation_events").len(), 1);
     drop(sender);

@@ -628,7 +628,10 @@ mod tests {
         let mut seen = Seen::new(Duration::from_secs(300), 0);
         let start = Instant::now();
         seen.remember([1; 16], State::Stored(start, [0; 32]));
-        seen.remember([2; 16], State::Stored(start + Duration::from_secs(200), [0; 32]));
+        seen.remember(
+            [2; 16],
+            State::Stored(start + Duration::from_secs(200), [0; 32]),
+        );
         seen.forget_before(start + Duration::from_secs(299));
         assert!(matches!(seen.states.get(&[1; 16]), Some(State::Stored(..))));
         seen.forget_before(start + Duration::from_secs(300));

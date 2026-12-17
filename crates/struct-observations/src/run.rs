@@ -628,8 +628,15 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
     // future as the claim, even if a span insert is waiting for those bytes.
     let write = async {
         if let combine::Written::Separately(recovery) = combiner.write(event_columns, rows).await {
-            let inserted =
-                write_missing(writer, combiner, processed, event_columns, &recovery, started).await;
+            let inserted = write_missing(
+                writer,
+                combiner,
+                processed,
+                event_columns,
+                &recovery,
+                started,
+            )
+            .await;
             recovery.stored(inserted);
         }
     };
