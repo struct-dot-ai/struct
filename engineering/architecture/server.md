@@ -23,6 +23,7 @@ covers:
   - crates/struct-api/src/dashboards/**
   - crates/struct-api/src/store/dashboards/**
   - crates/struct-api/tests/saved_dashboards.rs
+  - crates/struct-api/tests/dashboard_routes.rs
   - crates/struct-api/tests/support/**
 ---
 # Process lifecycle and trust boundaries
@@ -156,11 +157,18 @@ See `the_document_lists_every_served_route_and_no_other`,
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
 
-The saved dashboard library does not register handlers. The 15 dashboard operations still check
-the caller's key and return `501` to authorized callers. The library checks the full default filter
-before probing panels or saving a version. If omitting a predicate would exceed 10,000 characters,
-the save probe keeps the valid first expansion. This fallback does not change viewer selections.
+The server serves the 15 dashboard operations from the saved dashboard library, over the
+installation's PostgreSQL. `dashboards:read` reads dashboards, their versions and diffs.
+`dashboards:write` creates and saves them and restores a version. Visibility, deletion, undeletion,
+the home dashboard and the folders take the administrator key. Every answer carries
+`Cache-Control: private, no-store`. A save checks the document, then the names its filters read,
+then the SLOs its SLO panels name, then each panel's queries, within one 30-second deadline. The
+library checks the full default filter before probing panels or saving a version. If omitting a
+predicate would exceed 10,000 characters, the save probe keeps the valid first expansion. This
+fallback does not change viewer selections.
 
-Verified by: [dashboard route isolation](../../crates/struct-api/tests/saved_dashboards.rs#library_does_not_register_dashboard_routes)
+Verified by: [every dashboard route is served](../../crates/struct-api/tests/saved_dashboards.rs#every_dashboard_route_is_served_in_the_first_release)
+Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.rs#a_key_reads_and_writes_only_with_its_dashboard_scopes)
+Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
 Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
 Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)
