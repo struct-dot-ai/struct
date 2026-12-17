@@ -815,9 +815,9 @@ async fn a_call_counter_id_of_255_characters_is_published_and_one_of_256_is_left
             started
                 .observations
                 .iter()
-                .map(|item| item.preview_observation_id.clone())
+                .map(|item| item.preview_observation_id.as_str())
                 .collect::<Vec<_>>(),
-            [copy.clone()]
+            [copy.as_str()]
         );
         let expected = if published {
             vec![copy, calls]
