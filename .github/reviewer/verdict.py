@@ -960,6 +960,12 @@ def evaluate(result, context):
         previous = history(context)
         validate(result, SCHEMA)
         require(all(result[k] == context[k] for k in ("base_sha", "head_sha")))
+        for f in result["findings"]:
+            if f["path"]:
+                path_ok(f["path"])
+                require(1 <= f["start_line"] <= f["line"])
+            else:
+                require(f["start_line"] == f["line"] == 0)
         validated = True
         if not result["complete"] or context.get("summary_only"):
             return partial_review(result, context, previous)

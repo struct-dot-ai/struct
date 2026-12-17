@@ -20,12 +20,13 @@ def change(method, path, **data):
     return json.loads(response.stdout or "{}")
 
 
-def begin(api, event, url, emit=lambda **values: None):
+def begin(api, event, url, emit=lambda **values: None, target=None):
     try:
         _, revision, _ = authorize(api, event)
     except Skip:
         return {}
-    emit(target=revision.head)
+    if target is not None and target != revision.head:
+        return {}
     result = {"head": revision.head}
     check = change("POST", "check-runs", name="PR Review", head_sha=revision.head,
                    status="in_progress", details_url=url)
@@ -102,12 +103,19 @@ if __name__ == "__main__":
     url = f"https://github.com/{REPOSITORY}/actions/runs/{int(env['GITHUB_RUN_ID'])}"
     if event["repository"]["full_name"] != REPOSITORY or env["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("Unexpected repository or replay")
-    if sys.argv[1] == "begin":
+    if sys.argv[1] in {"authorize", "begin"}:
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
         def emit(**values):
             with open(env["GITHUB_OUTPUT"], "a") as output:
                 for key, value in values.items():
                     print(f"{key}={value}", file=output)
-        begin(api, event, url, emit)
+        if sys.argv[1] == "authorize":
+            try:
+                _, revision, _ = authorize(api, event)
+            except Skip:
+                sys.exit(0)
+            emit(target=revision.head)
+        else:
+            begin(api, event, url, emit, env["TARGET"])
     elif sys.argv[1] == "finish":
         finish(int(event["issue"]["number"]), url, env)

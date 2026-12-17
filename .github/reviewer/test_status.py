@@ -95,14 +95,18 @@ runpy.run_module("status", run_name="__main__")
 
             def run(stage, **values):
                 subprocess.run([sys.executable, "-B", "-c", driver, stage],
-                               env={**env, **values}, cwd=Path(__file__).parent, check=True)
+                               env={**env, **values}, cwd=Path(__file__).parent, check=True,
+                               stderr=subprocess.PIPE if values.get("FAIL_PATCH") else None)
 
             for request in (command(AUTHOR), command(head="c" * 40)):
                 event.write_text(json.dumps(request))
-                run("begin")
-                self.assertFalse(calls.exists())
+                run("authorize")
+                self.assertFalse(output.exists() or calls.exists())
             event.write_text(json.dumps(command()))
-            run("begin")
+            run("authorize")
+            run("begin", TARGET="c" * 40)
+            self.assertFalse(calls.exists())
+            run("begin", TARGET=HEAD)
             lines = output.read_text().splitlines()
             self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
             self.assertEqual(lines[2:], ["head=" + HEAD, "reaction=71"])
@@ -111,6 +115,7 @@ runpy.run_module("status", run_name="__main__")
                 (4, "success", "APPROVED"), (4, "success", "COMMENTED"),
                 (4, "success", "CHANGES_REQUESTED"),
             ):
+                # Only the prior authorization job survives full runner loss.
                 # Simulate the output visible when startup dies immediately
                 # after allocation or before receiving the reaction receipt.
                 step = dict(line.split("=", 1) for line in lines[:saved])
