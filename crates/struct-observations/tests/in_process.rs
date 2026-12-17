@@ -1145,6 +1145,54 @@ async fn a_duplicate_older_than_the_recent_count_is_confirmed_by_position() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
+    let (stand, endpoint) = stand().await;
+    *stand.refusal.lock().unwrap() = "gateway timeout".into();
+    *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
+    assert!(stand.inserts_into("observation_events").is_empty());
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_commit_hands_back_the_claim_and_repairs_only_missing_positions() {
+    let (stand, endpoint) = stand().await;
+    *stand.refusal.lock().unwrap() = "gateway timeout".into();
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are(
 ) {
     let (stand, endpoint) = stand().await;
@@ -2099,6 +2147,33 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
     assert_eq!(actual.trim(), "4\t4");
+    // Rebuild with one cache slot. The other seed can still be in the
+    // table's deduplication window. Never mix it with a fresh batch.
+    drop(writer);
+    let writer = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(Combine {
+            retain: Duration::ZERO,
+            keep: 1,
+            ..waiting(Duration::from_millis(100))
+        });
+    let (older, fresh) = tokio::join!(send(&writer, 19), send(&writer, 22));
+    let Written::Separately(recovered) = older else {
+        panic!("expected a stored seed to be checked separately");
+    };
+    recovered.stored(false);
+    assert!(matches!(fresh, Written::Stored));
+    let Written::Separately(recovered) = send(&writer, 20).await else {
+        panic!("expected an evicted seed to be checked separately");
+    };
+    recovered.stored(false);
+    let actual = writer
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {table} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(actual.trim(), "6\t6");
     // A dense recent interval overflows the bounded startup aggregate. An
     // absent seed must still progress via an indexed position lookup.
     writer
