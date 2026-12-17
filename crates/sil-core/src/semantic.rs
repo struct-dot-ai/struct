@@ -305,10 +305,11 @@ fn runtime_support(root: &Object, runtime: Runtime, path: &Path, problems: &mut 
     let target = Path::Key(path, "target");
     let target_object = root.get("target").and_then(object);
     if runtime == Runtime::Rust {
-        if !problems.is_full() {
-            if let Err(problem) = crate::rust_profile::check_authored(root, path) {
-                problems.list.push(problem);
+        for problem in crate::rust_profile::check_authored(root, path) {
+            if problems.is_full() {
+                break;
             }
+            problems.list.push(problem);
         }
         return;
     }
@@ -1129,6 +1130,13 @@ impl DefinitionCheck<'_, '_> {
                 return None;
             }
         };
+        if self.runtime == Runtime::Rust {
+            if let Some(message) = crate::rust_profile::unsupported_read(&parsed, phase.event) {
+                self.problems
+                    .report(Code::UnsupportedOnRuntime, path, || message.to_owned());
+                return Some(parsed);
+            }
+        }
         match parsed.root {
             "locals" if self.runtime == Runtime::Node => {
                 self.problems.report(Code::UnsupportedOnRuntime, path, || {

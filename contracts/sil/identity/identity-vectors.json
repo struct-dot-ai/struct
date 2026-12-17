@@ -8593,5 +8593,605 @@
       }
     },
     "content_digest": "sha256:c3515aa8fa8f2e225fb99100e63252b40193d359c0871f5bf527c3c2ebb6ac83"
+  },
+  {
+    "name": "rust-capture-limits/acme.backoff.limit/0",
+    "runtime": "rust",
+    "definition": {
+      "target": {
+        "cargo_target": "lib:acme_jobs",
+        "module": "acme_jobs::retry::Scheduler",
+        "symbol": "schedule"
+      },
+      "at": {
+        "event": "enter"
+      },
+      "capture": {
+        "limit": {
+          "read": "args['self'].config.limit",
+          "type": "int"
+        },
+        "team": {
+          "read": "args['job'].owner.team.name",
+          "type": "string"
+        },
+        "dry_run": {
+          "read": "args['dry_run']",
+          "type": "bool"
+        }
+      },
+      "when": {
+        "eq": [
+          {
+            "field": "dry_run"
+          },
+          false
+        ]
+      },
+      "emit": {
+        "event": {
+          "name": "acme.retry.limit_read",
+          "requires": [
+            "limit"
+          ],
+          "attributes": {
+            "retry.limit": {
+              "field": "limit"
+            },
+            "job.team": {
+              "field": "team"
+            }
+          }
+        }
+      }
+    },
+    "normalized": {
+      "normalization": "sil-normalized/1",
+      "language_version": "0.1.0",
+      "runtime": "rust",
+      "definition": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "dry_run": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "dry_run"
+                ]
+              ]
+            },
+            "type": "bool"
+          },
+          "limit": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "self"
+                ],
+                [
+                  "stored",
+                  "config"
+                ],
+                [
+                  "stored",
+                  "limit"
+                ]
+              ]
+            },
+            "type": "int"
+          },
+          "team": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "job"
+                ],
+                [
+                  "stored",
+                  "owner"
+                ],
+                [
+                  "stored",
+                  "team"
+                ],
+                [
+                  "stored",
+                  "name"
+                ]
+              ]
+            },
+            "type": "string"
+          }
+        },
+        "emit": {
+          "event": {
+            "attributes": {
+              "job.team": {
+                "field": "team"
+              },
+              "retry.limit": {
+                "field": "limit"
+              }
+            },
+            "name": "acme.retry.limit_read",
+            "requires": [
+              "limit"
+            ],
+            "severity": "info"
+          }
+        },
+        "target": {
+          "cargo_target": "lib:acme_jobs",
+          "module": "acme_jobs::retry::Scheduler",
+          "symbol": "schedule"
+        },
+        "when": {
+          "eq": [
+            {
+              "field": "dry_run"
+            },
+            false
+          ]
+        }
+      }
+    },
+    "content_digest": "sha256:95f6e436bd8f9f6b4e0acda6da4728117cad428d0dea0c96e362b1183beb0a62"
+  },
+  {
+    "name": "rust-capture-limits/acme.backoff.decision/0",
+    "runtime": "rust",
+    "definition": {
+      "target": {
+        "cargo_target": "lib:acme_jobs",
+        "module": "acme_jobs::retry::Scheduler",
+        "symbol": "choose_backoff"
+      },
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "choice": {
+          "read": "result",
+          "type": "string"
+        }
+      },
+      "emit": {
+        "event": {
+          "name": "acme.retry.backoff_chosen",
+          "attributes": {
+            "retry.backoff": {
+              "field": "choice"
+            }
+          }
+        }
+      }
+    },
+    "normalized": {
+      "normalization": "sil-normalized/1",
+      "language_version": "0.1.0",
+      "runtime": "rust",
+      "definition": {
+        "at": {
+          "event": "return"
+        },
+        "capture": {
+          "choice": {
+            "read": {
+              "root": "result",
+              "steps": []
+            },
+            "type": "string"
+          }
+        },
+        "emit": {
+          "event": {
+            "attributes": {
+              "retry.backoff": {
+                "field": "choice"
+              }
+            },
+            "name": "acme.retry.backoff_chosen",
+            "requires": [],
+            "severity": "info"
+          }
+        },
+        "target": {
+          "cargo_target": "lib:acme_jobs",
+          "module": "acme_jobs::retry::Scheduler",
+          "symbol": "choose_backoff"
+        }
+      }
+    },
+    "content_digest": "sha256:c6dff5f92acb33207b02bb1f1b219d8fb0a001612f51df67e0355db39a74a4b6"
+  },
+  {
+    "name": "rust-capture-limits/acme.backoff.attempt/0",
+    "runtime": "rust",
+    "definition": {
+      "target": {
+        "cargo_target": "lib:acme_jobs",
+        "module": "acme_jobs::retry",
+        "symbol": "run_attempt"
+      },
+      "start": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "attempt": {
+            "read": "args['attempt'].number",
+            "type": "int"
+          }
+        }
+      },
+      "end": {
+        "events": [
+          "return",
+          "unwind"
+        ]
+      },
+      "on": [
+        {
+          "at": {
+            "event": "return"
+          },
+          "capture": {
+            "took": {
+              "read": "duration_s",
+              "type": "float"
+            },
+            "ok": {
+              "read": "result.ok",
+              "type": "bool"
+            }
+          },
+          "emit": {
+            "event": {
+              "name": "acme.retry.attempt_finished",
+              "attributes": {
+                "retry.attempt": {
+                  "field": "attempt"
+                },
+                "retry.ok": {
+                  "field": "ok"
+                }
+              }
+            },
+            "metrics": [
+              {
+                "type": "histogram",
+                "name": "acme.retry.attempt_duration",
+                "value": {
+                  "field": "took"
+                },
+                "unit": "s"
+              }
+            ]
+          }
+        },
+        {
+          "at": {
+            "event": "unwind"
+          },
+          "capture": {
+            "took": {
+              "read": "duration_s",
+              "type": "float"
+            }
+          },
+          "emit": {
+            "event": {
+              "name": "acme.retry.attempt_panicked",
+              "attributes": {
+                "retry.attempt": {
+                  "field": "attempt"
+                },
+                "retry.duration_s": {
+                  "field": "took"
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "normalized": {
+      "normalization": "sil-normalized/1",
+      "language_version": "0.1.0",
+      "runtime": "rust",
+      "definition": {
+        "emit": {},
+        "end": {
+          "events": [
+            "return",
+            "unwind"
+          ]
+        },
+        "on": [
+          {
+            "at": {
+              "event": "return"
+            },
+            "capture": {
+              "ok": {
+                "read": {
+                  "root": "result",
+                  "steps": [
+                    [
+                      "stored",
+                      "ok"
+                    ]
+                  ]
+                },
+                "type": "bool"
+              },
+              "took": {
+                "read": {
+                  "root": "duration_s",
+                  "steps": []
+                },
+                "type": "float"
+              }
+            },
+            "emit": {
+              "event": {
+                "attributes": {
+                  "retry.attempt": {
+                    "field": "attempt"
+                  },
+                  "retry.ok": {
+                    "field": "ok"
+                  }
+                },
+                "name": "acme.retry.attempt_finished",
+                "requires": [],
+                "severity": "info"
+              },
+              "metrics": [
+                {
+                  "attributes": {},
+                  "name": "acme.retry.attempt_duration",
+                  "type": "histogram",
+                  "unit": "s",
+                  "value": {
+                    "field": "took"
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "at": {
+              "event": "unwind"
+            },
+            "capture": {
+              "took": {
+                "read": {
+                  "root": "duration_s",
+                  "steps": []
+                },
+                "type": "float"
+              }
+            },
+            "emit": {
+              "event": {
+                "attributes": {
+                  "retry.attempt": {
+                    "field": "attempt"
+                  },
+                  "retry.duration_s": {
+                    "field": "took"
+                  }
+                },
+                "name": "acme.retry.attempt_panicked",
+                "requires": [],
+                "severity": "info"
+              }
+            }
+          }
+        ],
+        "start": {
+          "at": {
+            "event": "enter"
+          },
+          "capture": {
+            "attempt": {
+              "read": {
+                "root": "args",
+                "steps": [
+                  [
+                    "key",
+                    "attempt"
+                  ],
+                  [
+                    "stored",
+                    "number"
+                  ]
+                ]
+              },
+              "type": "int"
+            }
+          }
+        },
+        "target": {
+          "cargo_target": "lib:acme_jobs",
+          "module": "acme_jobs::retry",
+          "symbol": "run_attempt"
+        }
+      }
+    },
+    "content_digest": "sha256:11bfe381be02b820b45ea99868ceeabafc9931d285315ef113b788e2a26236ac"
+  },
+  {
+    "name": "rust-capture-limits/acme.backoff.exhausted/0",
+    "runtime": "rust",
+    "definition": {
+      "target": {
+        "cargo_target": "lib:acme_jobs",
+        "module": "acme_jobs::retry::Scheduler",
+        "symbol": "choose_backoff"
+      },
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "choice": {
+          "read": "result",
+          "type": "string"
+        }
+      },
+      "when": {
+        "eq": [
+          {
+            "field": "choice"
+          },
+          "Exhausted"
+        ]
+      },
+      "emit": {
+        "event": {
+          "name": "acme.retry.exhausted",
+          "attributes": {
+            "retry.backoff": {
+              "field": "choice"
+            }
+          }
+        }
+      }
+    },
+    "normalized": {
+      "normalization": "sil-normalized/1",
+      "language_version": "0.1.0",
+      "runtime": "rust",
+      "definition": {
+        "at": {
+          "event": "return"
+        },
+        "capture": {
+          "choice": {
+            "read": {
+              "root": "result",
+              "steps": []
+            },
+            "type": "string"
+          }
+        },
+        "emit": {
+          "event": {
+            "attributes": {
+              "retry.backoff": {
+                "field": "choice"
+              }
+            },
+            "name": "acme.retry.exhausted",
+            "requires": [],
+            "severity": "info"
+          }
+        },
+        "target": {
+          "cargo_target": "lib:acme_jobs",
+          "module": "acme_jobs::retry::Scheduler",
+          "symbol": "choose_backoff"
+        },
+        "when": {
+          "eq": [
+            {
+              "field": "choice"
+            },
+            "Exhausted"
+          ]
+        }
+      }
+    },
+    "content_digest": "sha256:627b90938673528f3ee75f19e53f9a186f88526316b33eb8f0a17de4d0182e42"
+  },
+  {
+    "name": "rust-capture-limits/acme.backoff.unlimited/0",
+    "runtime": "rust",
+    "definition": {
+      "target": {
+        "cargo_target": "lib:acme_jobs",
+        "module": "acme_jobs::retry::Scheduler",
+        "symbol": "schedule"
+      },
+      "at": {
+        "event": "enter"
+      },
+      "capture": {
+        "limit": {
+          "read": "args['self'].config.limit",
+          "type": "int"
+        }
+      },
+      "when": {
+        "is_null": {
+          "field": "limit"
+        }
+      },
+      "emit": {
+        "event": {
+          "name": "acme.retry.unlimited"
+        }
+      }
+    },
+    "normalized": {
+      "normalization": "sil-normalized/1",
+      "language_version": "0.1.0",
+      "runtime": "rust",
+      "definition": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {
+          "limit": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "self"
+                ],
+                [
+                  "stored",
+                  "config"
+                ],
+                [
+                  "stored",
+                  "limit"
+                ]
+              ]
+            },
+            "type": "int"
+          }
+        },
+        "emit": {
+          "event": {
+            "attributes": {},
+            "name": "acme.retry.unlimited",
+            "requires": [],
+            "severity": "info"
+          }
+        },
+        "target": {
+          "cargo_target": "lib:acme_jobs",
+          "module": "acme_jobs::retry::Scheduler",
+          "symbol": "schedule"
+        },
+        "when": {
+          "is_null": {
+            "field": "limit"
+          }
+        }
+      }
+    },
+    "content_digest": "sha256:0e83fd413c049e90bff6c7cf7114a40c69523548433b627dafb0ab203cc806eb"
   }
 ]

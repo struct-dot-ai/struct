@@ -103,8 +103,11 @@ SIL is the JSON language agents use to say what a running Python or Node service
   entry definitions and the server's counting-copy shape.
   These examples do not prove that a loaded Go program binds or delivers.
   [`rust-preview-entry`](examples/compiler-only/rust-preview-entry.json) pins one named Rust
-  entry argument and its event. The target includes the Cargo target, module and function, not
-  a build fingerprint.
+  entry argument and its event. [`rust-capture-limits`](examples/compiler-only/rust-capture-limits.json)
+  reads method fields with a condition, a returned value, an enum compared by its variant name,
+  an `Option` tested for `None` with `is_null`, and a tracked operation from entry to return and
+  unwind with a duration metric. The target includes the Cargo target, module and function, not a
+  build fingerprint.
 - **Identity of equivalent spellings.** `query-result` omits `severity` and
   `event-severities/query.count.result.info` writes `"info"`, so they share one digest.
 
