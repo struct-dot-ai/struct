@@ -42,18 +42,64 @@ test('route every projected operation to the correct Cloud origin', () => {
   const key = ([method, path]) => `${method} ${path}`;
   const core = new Set(operations('core').map(key));
   const cloud = operations('cloud');
-  const shared = cloud.filter((op) => core.has(key(op)));
+  const dashboardCalls = new Set([
+    'GET /dashboards',
+    'POST /dashboards',
+    'GET /dashboards/{dashboard_id}',
+    'PUT /dashboards/{dashboard_id}',
+    'DELETE /dashboards/{dashboard_id}',
+    'POST /dashboards/{dashboard_id}/restore',
+  ]);
+  const routes = new Set(OBSERVABILITY_ROUTES.map(key));
+  assert.equal(routes.size, 87);
+  assert.equal(routes.size, OBSERVABILITY_ROUTES.length);
   if (!process.env.STRUCT_CLI_CONTRACTS) {
-    assert.equal(shared.length, 50);
     assert.equal(cloud.length, 193);
+    assert.equal(cloud.filter((op) => routes.has(key(op))).length, 56);
   }
-  assert.ok(shared.length > 0);
-  assert.ok(cloud.length > shared.length);
-  assert.deepEqual(OBSERVABILITY_ROUTES.map(key).sort(), shared.map(key).sort());
   for (const [verb, path] of cloud) {
     const operation = key([verb, path]);
-    assert.equal(isObservabilityRoute(verb, concrete(path)), core.has(operation), operation);
+    const expected = core.has(operation) || dashboardCalls.has(operation);
+    assert.equal(routes.has(operation), expected, operation);
+    assert.equal(isObservabilityRoute(verb, concrete(path)), expected, operation);
   }
+});
+
+test('all hosted dashboard and SLO methods use the observability API', () => {
+  const expected = [
+    ['GET', '/dashboards'],
+    ['POST', '/dashboards'],
+    ['GET', '/dashboards/{dashboard_id}'],
+    ['PUT', '/dashboards/{dashboard_id}'],
+    ['DELETE', '/dashboards/{dashboard_id}'],
+    ['POST', '/dashboards/{dashboard_id}/restore'],
+    ['PUT', '/dashboards/{dashboard_id}/panels/{panel_id}'],
+    ['GET', '/dashboards/{dashboard_id}/versions'],
+    ['GET', '/dashboards/{dashboard_id}/versions/{version}'],
+    ['GET', '/dashboards/{dashboard_id}/diff'],
+    ['POST', '/dashboards/{dashboard_id}/versions/{version}/restore'],
+    ['PUT', '/dashboards/{dashboard_id}/visibility'],
+    ['GET', '/dashboard-home'],
+    ['PUT', '/dashboard-home'],
+    ['GET', '/dashboard-folders'],
+    ['GET', '/slos'],
+    ['POST', '/slos'],
+    ['POST', '/slos/preview'],
+    ['GET', '/slos/panel'],
+    ['GET', '/slos/{slo_id}'],
+    ['PATCH', '/slos/{slo_id}'],
+    ['DELETE', '/slos/{slo_id}'],
+  ];
+  const keys = new Set(OBSERVABILITY_ROUTES.map(([method, path]) => method + ' ' + path));
+  for (const [method, path] of expected) {
+    assert.ok(keys.has(method + ' ' + path), method + ' ' + path);
+    assert.equal(isObservabilityRoute(method, concrete(path) + '?page=1'), true);
+  }
+  assert.equal(isObservabilityRoute('PATCH', '/dashboards/d1'), false);
+  assert.equal(isObservabilityRoute('POST', '/dashboards//restore'), false);
+  assert.equal(isObservabilityRoute('POST', '/slos/other'), false);
+  assert.equal(isObservabilityRoute('GET', '/metric-scrape-endpoints'), false);
+  assert.equal(isObservabilityRoute('GET', '/synthetic-monitors'), false);
 });
 
 test('sign-in, /me, MCP and the later operations stay on the API server', () => {
@@ -146,6 +192,10 @@ test('each call reaches its server with the login and the CLI’s version', asyn
   await axios.get('/me', options());
   await axios.get('/monitors/', { ...options(), params: { limit: 5 } });
   await axios.post('/telemetry/query', { queries: [] }, options());
+  await axios.get('/dashboards', options());
+  await axios.post('/dashboards/d1/restore', {}, options());
+  await axios.post('/slos/preview', {}, options());
+  await axios.get('/slos/panel', options());
   await axios.get('/telemetry/usage', options());
   await axios.get('/notification-groups/phone-numbers', options());
   await axios.delete('/api-keys/k1', options());
@@ -157,6 +207,10 @@ test('each call reaches its server with the login and the CLI’s version', asyn
       'api GET /api/me',
       'obs GET /api/monitors/?limit=5',
       'obs POST /api/telemetry/query',
+      'obs GET /api/dashboards',
+      'obs POST /api/dashboards/d1/restore',
+      'obs POST /api/slos/preview',
+      'obs GET /api/slos/panel',
       'api GET /api/telemetry/usage',
       'api GET /api/notification-groups/phone-numbers',
       'obs DELETE /api/api-keys/k1',
