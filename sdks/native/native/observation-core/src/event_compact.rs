@@ -2119,17 +2119,27 @@ pub mod tests {
         (plan, record)
     }
 
-    /// A plan of one field of `kind`, read from the capture `v`, with no code location.
-    fn one_field(kind: &str) -> Arc<CompactPlan> {
+    /// A plan of one field `f` of `kind`, read from the capture `v`, with no code location.
+    pub fn one_field(kind: &str) -> Arc<CompactPlan> {
+        one_field_with(kind, "f", false)
+    }
+
+    /// [`one_field`] with the field and its attribute named `name`, redacted when `redacted`.
+    pub fn one_field_with(kind: &str, name: &str, redacted: bool) -> Arc<CompactPlan> {
         let encoding = format!(
-            r#"{{"definition_id":"def_1","event_name":"done","fields":[{{"name":"f","type":"{kind}"}}],"kind":"event","output_id":"out_1","severity":"INFO","static":[],"version":1}}"#
+            r#"{{"definition_id":"def_1","event_name":"done","fields":[{{"name":{},"type":"{kind}"}}],"kind":"event","output_id":"out_1","severity":"INFO","static":[],"version":1}}"#,
+            json!(name)
         );
         let id = EncodingDefinition::from_json(encoding.as_bytes())
             .unwrap()
             .encoding_id_hex();
-        let attributes = vec![("f".to_owned(), json!({"field": "v"}))];
+        let attributes = vec![(name.to_owned(), json!({"field": "v"}))];
         let mut source = source(&attributes, &[], &id);
         source.encoding = encoding.as_bytes();
+        let field = |key: &str| key == name;
+        if redacted {
+            source.redacted = &field;
+        }
         Arc::new(CompactPlan::prepare(&source, &resource()).unwrap())
     }
 
@@ -2231,6 +2241,79 @@ pub mod tests {
         // A plan of several fields has no single record.
         assert!(super::tests::plan()
             .single("def_1", None, 1, 1, FieldRef::Int(1))
+            .is_none());
+    }
+
+    /// A redacted field is sent `redacted` from a single record too, whatever the caller holds:
+    /// a value of the field's type and one it could not hold alike, and neither is written.
+    #[test]
+    fn a_single_record_of_a_redacted_field_is_sent_redacted_whatever_it_holds() {
+        let plan = one_field_with("int", "f", true);
+        for field in [FieldRef::Int(7_654_321), FieldRef::Str("secret-value")] {
+            let record = plan
+                .single("def_1", None, 1, 1, field)
+                .expect("redacted, not refused");
+            let bytes = ring_bytes(&record);
+            assert!(!bytes.windows(12).any(|w| w == b"secret-value"));
+            assert!(!bytes.windows(8).any(|w| w == 7_654_321_i64.to_le_bytes()));
+            assert_eq!(
+                decoded_states(&plan, &record).as_deref(),
+                Some(r#"{"f":"redacted"}"#)
+            );
+            assert_eq!(decoded_string(&plan, &record, "f"), None);
+        }
+    }
+
+    /// A single record's field state is held to the same bound as an owned capture's, to the
+    /// byte: with a 4,082-byte name, "missing" is exactly 4,096 bytes of JSON and is sent,
+    /// "type_mismatch" is over it and refused.
+    #[test]
+    fn a_single_records_field_state_is_held_to_the_metadata_bound() {
+        let name = "n".repeat(4082);
+        let plan = one_field_with("int", &name, false);
+        assert!(!plan.states_always_fit);
+        let missing = plan
+            .single("def_1", None, 1, 1, FieldRef::Absent(FieldState::Missing))
+            .expect("exactly the bound is carried");
+        let states = decoded_states(&plan, &missing).unwrap();
+        assert_eq!(states.len(), MAX_METADATA_BYTES);
+        assert_eq!(states, format!(r#"{{"{name}":"missing"}}"#));
+        assert!(plan
+            .single(
+                "def_1",
+                None,
+                1,
+                1,
+                FieldRef::Absent(FieldState::TypeMismatch)
+            )
+            .is_none());
+    }
+
+    /// A kept start of exactly `MAX_STRING_CHARS` bytes is sent marked truncated; one byte more
+    /// is refused.
+    #[test]
+    fn a_single_records_kept_start_is_held_to_the_string_bound() {
+        let plan = one_field("string");
+        let text = "y".repeat(MAX_STRING_CHARS + 1);
+        let kept = plan
+            .single(
+                "def_1",
+                None,
+                1,
+                1,
+                FieldRef::Truncated(&text[..MAX_STRING_CHARS]),
+            )
+            .expect("the bound is carried");
+        assert_eq!(
+            decoded_states(&plan, &kept).as_deref(),
+            Some(r#"{"f":"truncated"}"#)
+        );
+        assert_eq!(
+            decoded_string(&plan, &kept, "f").as_deref(),
+            Some(&text[..MAX_STRING_CHARS])
+        );
+        assert!(plan
+            .single("def_1", None, 1, 1, FieldRef::Truncated(&text))
             .is_none());
     }
 
@@ -2418,7 +2501,7 @@ pub mod tests {
 
     /// The decoded `struct.capture.field_states` text of a one-record batch, if it has one.
     #[cfg(test)]
-    fn decoded_states(plan: &Arc<CompactPlan>, record: &CompactRecord) -> Option<String> {
+    fn decoded_states(plan: &Arc<CompactPlan>, record: &impl RingRecord) -> Option<String> {
         decoded_string(plan, record, "struct.capture.field_states")
     }
 
@@ -2426,12 +2509,22 @@ pub mod tests {
     #[cfg(test)]
     fn decoded_string(
         plan: &Arc<CompactPlan>,
-        record: &CompactRecord,
+        record: &impl RingRecord,
         key: &str,
     ) -> Option<String> {
-        let Encoded::Batch { body, taken: 1, .. } =
-            encode_owned(&resource(), [1; 16], 0, [2; 16], &[record])
-        else {
+        let bytes = ring_bytes(record);
+        let views = [BatchRecord::Event(
+            plan.as_ref(),
+            RecordView::parse(&bytes).unwrap(),
+        )];
+        let Encoded::Batch { body, taken: 1, .. } = encode_batch(
+            &resource(),
+            [1; 16],
+            0,
+            [2; 16],
+            &views,
+            &Trailer::default(),
+        ) else {
             panic!("a queued record must always encode");
         };
         let definition = event_definition(plan);
