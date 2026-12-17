@@ -138,7 +138,7 @@ These settings put your own Kafka or Redpanda between ingest and the writers. Se
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | Unset: public addresses only | Networks that webhooks may reach although they are not public, separated by commas, such as `10.0.0.0/8,192.168.1.20` |
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for webhook and Slack receivers whose certificate your own authority signed. Mount the file into the container |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API: an `https://` address that ends in `/`. Change it only if your Slack's API has another address |
-| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. Unset, the card has no **Open in Struct** button |
+| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. It is also the start of every [invitation and password reset link](accounts.md#invite-people). Unset, the card has no **Open in Struct** button, and an invitation or reset link starts with the address its request was sent to |
 
 There is no setting for a Slack bot token, and Struct does not read `STRUCT_SLACK_BOT_TOKEN`: each
 Slack destination holds the token that its alerts and its test are posted with. The command-line
@@ -208,7 +208,13 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api` and `/mcp`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+
+## Accounts
+
+| Variable | Default | What it does |
+|---|---|---|
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the [sign-in](accounts.md) cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost`. Only for testing: anyone on the network can then read the cookie |
 
 ## Logs
 

@@ -15,11 +15,13 @@ import {
   type MonitorFiring,
   type MonitorSource,
 } from 'struct-web-ui/monitors';
+import { SyntheticCheckPage, SyntheticsTab } from 'struct-web-ui/monitors/synthetics';
 import { monitorExploreHref } from 'struct-web-ui/explore';
 import { apiRequest, describeApiError, withParams } from '../api';
 import { useSession } from '../session';
 import { NotificationsTab } from './notifications';
 import { firingPath, monitorPath, monitorReads } from './reads';
+import { Synthetics } from './synthetics';
 
 function Monitors({ children }: { children: ReactNode }) {
   const { key, me, signal } = useSession();
@@ -115,13 +117,28 @@ function Monitors({ children }: { children: ReactNode }) {
   return <MonitorContext value={source}>{children}</MonitorContext>;
 }
 
-const adminTabs = [...MONITOR_TABS, { ...monitorTabs.notifications, Content: NotificationsTab }];
+const [monitorsTab, ...laterTabs] = MONITOR_TABS;
+const tabs = [monitorsTab, { ...monitorTabs.synthetics, Content: SyntheticsTab }, ...laterTabs];
+const adminTabs = [...tabs, { ...monitorTabs.notifications, Content: NotificationsTab }];
 
 export function MonitorsPage() {
   const { me } = useSession();
   return (
     <Monitors>
-      <List tabs={me.permission === 'admin' ? adminTabs : MONITOR_TABS} />
+      <Synthetics>
+        <List tabs={me.permission === 'admin' ? adminTabs : tabs} />
+      </Synthetics>
+    </Monitors>
+  );
+}
+
+export function SyntheticPage() {
+  const { checkId } = useParams();
+  return (
+    <Monitors key={checkId ?? 'new'}>
+      <Synthetics>
+        <SyntheticCheckPage />
+      </Synthetics>
     </Monitors>
   );
 }

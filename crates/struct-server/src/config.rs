@@ -81,6 +81,7 @@ pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
 pub const API_MAX_BODY_BYTES: &str = "STRUCT_API_MAX_BODY_BYTES";
 pub const API_REQUEST_TIMEOUT_SECONDS: &str = "STRUCT_API_REQUEST_TIMEOUT_SECONDS";
 pub const MCP_ALLOWED_ORIGINS: &str = "STRUCT_MCP_ALLOWED_ORIGINS";
+pub const SESSION_COOKIE_SECURE: &str = "STRUCT_SESSION_COOKIE_SECURE";
 pub const LOG_FORMAT: &str = "STRUCT_LOG_FORMAT";
 pub const LOG_FILTER: &str = "RUST_LOG";
 
@@ -239,7 +240,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: WEB_DIR,
         default: "Unset: no web app",
-        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
+        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
     },
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
@@ -330,6 +331,11 @@ pub const SETTINGS: &[Setting] = &[
         name: MCP_ALLOWED_ORIGINS,
         default: "Unset: none",
         meaning: "Browser origins that may call the MCP server at `/mcp`, such as `https://agent.example.com`, separated by commas. A request whose `Origin` header names another is refused with `403`; agents and command-line clients send none",
+    },
+    Setting {
+        name: SESSION_COOKIE_SECURE,
+        default: "`on`",
+        meaning: "`off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie",
     },
     Setting {
         name: LOG_FORMAT,
@@ -489,6 +495,8 @@ pub struct Config {
     pub api: Limits,
     /// The origins that may call `/mcp`, each as [`struct_mcp::origin`] writes it.
     pub mcp_allowed_origins: Vec<String>,
+    /// Whether the sign-in cookie is marked `Secure`.
+    pub session_cookie_secure: bool,
     pub log_format: LogFormat,
 }
 
@@ -683,6 +691,7 @@ impl Config {
             )),
         };
         let mcp_allowed_origins = read.origins(MCP_ALLOWED_ORIGINS);
+        let session_cookie_secure = read.switch(SESSION_COOKIE_SECURE, true);
         let log_format = match read.text(LOG_FORMAT).map(|f| f.trim().to_ascii_lowercase()) {
             None => LogFormat::Json,
             Some(format) if format == "json" => LogFormat::Json,
@@ -719,6 +728,7 @@ impl Config {
             ingest,
             api,
             mcp_allowed_origins,
+            session_cookie_secure,
             log_format,
         })
     }

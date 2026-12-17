@@ -44,6 +44,10 @@ pub enum Credential {
     AnyKey,
     /// A signed ingest key, or an API key with `observations:read`.
     ConfigReader,
+    /// A signed-in person; no key.
+    Person,
+    /// A signed-in person, or the administrator key.
+    PersonOrAdmin,
     /// No key.
     None,
 }
@@ -54,6 +58,8 @@ impl Credential {
             "admin" => Credential::Admin,
             "any_key" => Credential::AnyKey,
             "config_reader" => Credential::ConfigReader,
+            "person" => Credential::Person,
+            "person_or_admin" => Credential::PersonOrAdmin,
             "none" => Credential::None,
             _ => Credential::Scope(Scope::parse(text.strip_prefix("key:")?)?),
         })
@@ -65,6 +71,8 @@ impl Credential {
             Credential::Scope(scope) => format!("key:{}", scope.as_str()),
             Credential::AnyKey => "any_key".into(),
             Credential::ConfigReader => "config_reader".into(),
+            Credential::Person => "person".into(),
+            Credential::PersonOrAdmin => "person_or_admin".into(),
             Credential::None => "none".into(),
         }
     }

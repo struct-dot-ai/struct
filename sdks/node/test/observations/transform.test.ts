@@ -1194,7 +1194,50 @@ describe('compact guards', () => {
     ).join('\n');
     const result = guard(source, 'src/large.mjs');
     expect(result.sites).toHaveLength(count);
-    expect(result.code.length - source.length).toBeLessThan(count * 400);
+    expect(result.code.length - source.length).toBeLessThan(count * 320);
+  });
+
+  it.each([15, 16, 100])('preserves %i sites and separate empty parameter arrays', (count) => {
+    const source = Array.from(
+      { length: count },
+      (_, index) => `export function f${index}() { return ${index}; }`
+    ).join('\n');
+    const result = guard(source, 'src/table.ts');
+    const runtime = installRuntime({ bind: (symbol) => symbol === `f${count - 1}` });
+    const mod = evaluate(result.code, 'src/table.ts');
+    const { sites } = runtime.modules[0]!;
+    expect(sites).toStrictEqual(result.sites);
+    expect(sites).toHaveLength(count);
+    expect(new Set(sites.map((site) => site.params)).size).toBe(count);
+    expect(mod.f0()).toBe(0);
+    expect(mod[`f${count - 1}`]()).toBe(count - 1);
+    expect(endings(runtime.calls)).toEqual([{ symbol: `f${count - 1}`, kind: 0, value: count - 1 }]);
+  });
+
+  it('expands mixed sites before lazy CommonJS registration without calling module bindings', () => {
+    const source = [
+      "'use strict';",
+      'const Object = null, JSON = null, Array = null;',
+      ...Array.from({ length: 16 }, (_, index) => `function f${index}(x) { return x; }`),
+      'const __proto__ = (constructor) => constructor;',
+      'const prototype = async ({ x }, ...rest) => x;',
+      'class Worker { constructor() {} run(first, second = 1) { return first + second; } }',
+      'module.exports = { Worker, f0, f15 };',
+    ].join('\n');
+    const result = guard(source, 'src/worker.cjs');
+    const mod = evaluateScript(result.code, 'src/worker.cjs');
+    const global = (globalThis as Record<symbol, any>)[RUNTIME_KEY];
+    const record = global.modules[0].deref();
+    expect(record.sites).toStrictEqual(result.sites);
+    expect(record.skipped).toStrictEqual(result.skipped);
+    expect(record.slots).toEqual(Array(result.sites.length).fill(0));
+    expect(record.sites).toContainEqual(
+      expect.objectContaining({ symbol: '__proto__', params: ['constructor'] })
+    );
+    expect(record.sites).toContainEqual(
+      expect.objectContaining({ symbol: 'prototype', params: [null, null], async: true, kind: 'arrow' })
+    );
+    expect(new mod.Worker().run(3)).toBe(4);
   });
 
   it('does not shadow a compact name used through an escaped identifier', () => {

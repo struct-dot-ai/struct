@@ -138,8 +138,8 @@ pub fn bearer(header: Option<&HeaderValue>) -> Option<&str> {
 /// The kinds of key a route can take; any other is refused with 401 before the store is read.
 fn takes(credential: Credential, kind: KeyKind) -> bool {
     match credential {
-        Credential::None => false,
-        Credential::Admin => kind == KeyKind::Admin,
+        Credential::None | Credential::Person => false,
+        Credential::Admin | Credential::PersonOrAdmin => kind == KeyKind::Admin,
         Credential::Scope(_) | Credential::AnyKey => kind != KeyKind::Ingest,
         Credential::ConfigReader => true,
     }
@@ -211,7 +211,7 @@ pub fn authorize(credential: Credential, caller: &Caller) -> Result<(), ApiError
         .any(|scope| caller.has_scope(*scope));
     match (credential, caller) {
         (_, Caller::Vouched(_)) => Ok(()),
-        (Credential::Admin, Caller::Admin { .. }) => Ok(()),
+        (Credential::Admin | Credential::PersonOrAdmin, Caller::Admin { .. }) => Ok(()),
         (Credential::AnyKey, Caller::Admin { .. } | Caller::ApiKey { .. }) => Ok(()),
         (Credential::Scope(_), Caller::Admin { .. }) => Ok(()),
         (Credential::Scope(scope), Caller::ApiKey { .. }) if caller.has_scope(scope) => Ok(()),

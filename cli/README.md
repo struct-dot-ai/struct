@@ -21,7 +21,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 
 ## Self-hosted Struct
 
-Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`.
+Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
 struct login --profile local --mode self-hosted --server http://localhost:8080
@@ -32,7 +32,7 @@ struct --profile local monitors list --json
 struct --profile local logout
 ```
 
-Self-hosted commands cover telemetry, monitors, notification groups, keys and Observations. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+Self-hosted commands cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
 
 ## Diagnose telemetry and live Observations
 
@@ -81,6 +81,12 @@ From a Node package directory or a Python import root, choose the scope for your
 struct observations scopes --json
 struct observations check --root . --scope "$SCOPE_ID" --json
 ```
+
+The Node checker does not apply the SDK's `STRUCT_OBSERVATIONS_INCLUDE` or
+`STRUCT_OBSERVATIONS_EXCLUDE` environment filters. For example, a function in
+`cart.js` can be `compatible` even if `STRUCT_OBSERVATIONS_EXCLUDE=cart.js`
+keeps the SDK from instrumenting that file at startup. Check the deployed filters
+before relying on the result.
 
 For CI, export one snapshot and check it against both source trees. Your CI system
 chooses the revisions. Keep the snapshot private and stop if the export fails.
