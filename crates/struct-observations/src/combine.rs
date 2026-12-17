@@ -249,6 +249,15 @@ impl Seen {
         }
     }
 
+    fn acknowledge(&mut self, seed: [u8; 16], signature: Signature, inserted: Option<Instant>) {
+        if let Some(at) = inserted {
+            self.remember(seed, State::Stored(at, signature));
+        } else {
+            // A historical duplicate does not consume a new slot in the floor.
+            self.states.remove(&seed);
+        }
+    }
+
     /// Forget the seeds remembered longer than `retain` ago, except the newest `keep` and one
     /// being written again.
     fn forget_before(&mut self, now: Instant) {
@@ -411,6 +420,10 @@ async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSe
         .collect()
 }
 
+fn fits_rows(current: usize, next: usize) -> bool {
+    next <= typed::MAX_INSERT_ROWS.saturating_sub(current)
+}
+
 async fn serve(
     clickhouse: ClickHouse,
     mut jobs: mpsc::UnboundedReceiver<Job>,
@@ -431,16 +444,19 @@ async fn serve(
         };
         let deadline = tokio::time::Instant::now() + combine.wait;
         let mut bytes = first.rows.header.len() + first.rows.rows.len();
+        let mut count = first.rows.count;
         let mut days = first.rows.days.clone();
         let mut group = vec![first];
-        while bytes < combine.max_bytes {
+        while bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
             match tokio::time::timeout_at(deadline, jobs.recv()).await {
                 Ok(Some(job))
                     if job.rows.header == group[0].rows.header
                         && bytes + job.rows.rows.len() <= combine.max_bytes
+                        && fits_rows(count, job.rows.count)
                         && typed::try_add_days(&mut days, &job.rows.days) =>
                 {
                     bytes += job.rows.rows.len();
+                    count += job.rows.count;
                     group.push(job);
                 }
                 Ok(Some(job)) => {
@@ -455,7 +471,7 @@ async fn serve(
         let scratch = if group.len() > 1 {
             let Some(room) = clickhouse.try_reserve(bytes) else {
                 for job in group {
-                    let single = assemble(&clickhouse, None, vec![job]).await;
+                    let single = assemble(&clickhouse, None, None, vec![job]).await;
                     tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
                 }
                 continue;
@@ -465,8 +481,7 @@ async fn serve(
             None
         };
         let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
-        let group = assemble(&clickhouse, native, group).await;
-        drop(scratch);
+        let group = assemble(&clickhouse, native, scratch, group).await;
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
 }
@@ -496,7 +511,12 @@ fn row_binary(jobs: &mut [Job]) -> Vec<u8> {
 /// With `native`, a sorted `Native` block when the room to build it is free in the writer's
 /// bound. Keep the output charged through retries. Fall back to RowBinary without waiting.
 /// Either way the body is within the bound its rows were.
-async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<Job>) -> Group {
+async fn assemble(
+    clickhouse: &ClickHouse,
+    native: Option<usize>,
+    mut scratch: Option<tokio::sync::OwnedSemaphorePermit>,
+    mut jobs: Vec<Job>,
+) -> Group {
     let rows: usize = jobs.iter().map(|job| job.rows.rows.len()).sum();
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     for job in &mut jobs {
@@ -512,7 +532,19 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
     let covered = held.as_ref().map_or(0, |p| p.num_permits()) >= rows.div_ceil(1024);
     let room = if native.is_some() && covered {
         crate::native::reservation(&jobs[0].columns, rows, jobs.len())
-            .and_then(|bytes| clickhouse.try_reserve(bytes))
+            .and_then(|bytes| {
+                // Joining RowBinary is the alternative to conversion. Share the
+                // scratch reservation and acquire only the extra Native space.
+                let reserved = scratch.as_ref().map_or(0, |p| p.num_permits()) * 1024;
+                if bytes <= reserved {
+                    return scratch.take();
+                }
+                let mut extra = clickhouse.try_reserve(bytes - reserved)?;
+                if let Some(room) = scratch.take() {
+                    extra.merge(room);
+                }
+                Some(extra)
+            })
     } else {
         None
     };
@@ -527,15 +559,15 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
             .map(|job| std::mem::take(&mut job.rows.rows))
             .collect();
         // A blocking task can outlive its caller. Keep both reservations with the allocations.
-        let (built, permits) = tokio::task::spawn_blocking(move || {
+        let (built, permits, fallback) = tokio::task::spawn_blocking(move || {
             let result = crate::native::bounded_block(&columns, pieces, limit);
             drop(columns);
             match result {
                 Ok(block) => {
                     let body = crate::native::retain_body(room, block.capacity());
-                    (Ok(block), Some(body))
+                    (Ok(block), Some(body), None)
                 }
-                Err(pieces) => (Err(pieces), held),
+                Err(pieces) => (Err(pieces), held, Some(room)),
             }
         })
         .await
@@ -551,6 +583,7 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
                 };
             }
             Err(pieces) => {
+                scratch = fallback;
                 held = permits;
                 for (job, rows) in jobs.iter_mut().zip(pieces) {
                     job.rows.rows = rows;
@@ -559,6 +592,7 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
         }
     }
     let body = row_binary(&mut jobs);
+    drop(scratch);
     Group {
         jobs,
         body: body.into(),
@@ -586,7 +620,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
     let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
     let jobs = &group;
-    crate::run::until_ok_since(
+    let recent = crate::run::until_ok_since(
         started,
         "insert into observation_events (combined)",
         || async move {
@@ -605,10 +639,11 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                                 return Err(error);
                             }
                         }
+                        return Ok(false);
                     }
-                    Ok(())
+                    Ok(true)
                 }
-                other => other,
+                other => other.map(|()| true),
             }
         },
     )
@@ -616,7 +651,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let now = Instant::now();
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
-        seen.remember(job.rows.seed, State::Stored(now, job.signature));
+        seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
         let _ = job.claim.send(Some(job.signature));
     }
 }
@@ -821,6 +856,24 @@ mod tests {
         seen.forget_before(start + Duration::from_secs(300));
         assert!(!seen.states.contains_key(&[1; 16]));
         assert!(matches!(seen.states.get(&[2; 16]), Some(State::Stored(..))));
+    }
+
+    #[test]
+    fn complete_batches_respect_the_row_limit() {
+        assert!(fits_rows(15 * 4096, 4096));
+        assert!(!fits_rows(16 * 4096, 4096));
+        assert!(!fits_rows(typed::MAX_INSERT_ROWS - 1, 2));
+    }
+
+    #[test]
+    fn a_historical_confirmation_does_not_evict_a_newer_batch() {
+        let mut seen = Seen::new(Duration::from_secs(300), 1);
+        let start = Instant::now();
+        seen.acknowledge([2; 16], [0; 32], Some(start));
+        seen.acknowledge([1; 16], [0; 32], None);
+        seen.forget_before(start + Duration::from_secs(600));
+        assert!(seen.states.contains_key(&[2; 16]));
+        assert!(!seen.states.contains_key(&[1; 16]));
     }
 
     #[test]

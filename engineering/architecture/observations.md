@@ -206,7 +206,7 @@ insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of 
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
 
-- A group spans at most 100 distinct UTC record days. A batch that would cross the limit
+- A group spans at most 100 distinct UTC record days and 65,536 rows. A batch that would cross the limit
   starts the next group intact.
 - Wait for a concurrent insert of the same seed. Only acknowledge it directly when the accepted
   record positions match. When more definitions become available, check stored positions and
@@ -222,14 +222,15 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
   Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
   uncached seeds until the retention period ends and the floor has been rebuilt. At most four
-  storage reads run at a time. A lookup without a write does not refresh an old seed.
+  storage reads run at a time. Migration 0041 adds a Bloom filter on `BatchSeed` for point
+  lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
 - A combined insert is retried with the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
   counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
   stored once all its rows are there. If the recent count falls short, check the original
-  positions without an age cutoff.
+  positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table.
