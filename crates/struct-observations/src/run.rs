@@ -909,7 +909,8 @@ impl<B: Batch> Lane<B> {
 /// processed and written within `unpacked_bytes` across the process.
 ///
 /// Each batch reserves [`process::unpacked_charge`] before it is decoded (the larger of 12 times its
-/// packed size and 640 bytes a record, plus 4 KiB), keeps it through its writes and their retries,
+/// packed size and 640 bytes a record or span contribution plus 32 a value, plus 4 KiB), keeps it
+/// through its writes and their retries,
 /// and gives it back once it is written, refused or dropped (a stop, say). A batch over
 /// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
 /// a source that bounds what it holds (the in-process queue) fills, and turns new batches away.

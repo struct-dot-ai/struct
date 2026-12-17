@@ -8,10 +8,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use struct_observation_codec::format2::{
-    AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
+    Aggregate, AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event,
+    Liveness, MetricPoint, Refusals, Scope, Span, StatusCode, Trailer,
 };
 use struct_observation_codec::{
-    Binding, Definition, EncodingDefinition, FieldValue, Value, MAX_RECORDS,
+    Binding, Definition, EncodingDefinition, FieldState, FieldValue, MetricDefinition,
+    SpanDefinition, Value, MAX_RECORDS,
 };
 use struct_observations::process::{self, Origin};
 use struct_observations::typed::Prefix;
@@ -53,10 +55,8 @@ const EMPTY: &str = r#"{"version":1,"kind":"event","definition_id":"def_empty","
 const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
 const TEXT: &str = r#"{"version":1,"kind":"event","definition_id":"def_text","output_id":"out_text","event_name":"request","severity":"INFO","fields":[{"name":"route","type":"string"},{"name":"status","type":"int"},{"name":"took","type":"float"}],"static":[]}"#;
 
-/// `records` events under `definition`, each with `fields`, all at the batch's base time with no
-/// trace context: the densest framing the format allows.
-fn batch(definition: &str, records: usize, fields: &[FieldValue<'_>]) -> Vec<u8> {
-    let header = BatchHeader {
+fn header() -> BatchHeader<'static> {
+    BatchHeader {
         stream_id: [5; 16],
         sequence: 1,
         seed: [6; 16],
@@ -70,33 +70,19 @@ fn batch(definition: &str, records: usize, fields: &[FieldValue<'_>]) -> Vec<u8>
             name: "struct.capture",
             ..Scope::default()
         },
-    };
-    let definition = EncodingDefinition::from_json(definition.as_bytes()).unwrap();
-    let mut encoder = BatchEncoder::new(&header).unwrap();
-    let slot = encoder
-        .add_event_definition(
-            &definition,
-            &Binding {
-                observation_id: "obs_one",
-                overlay_id: None,
-                publication_revision: 1,
-                code_function_name: None,
-                code_file_path: None,
-                code_line_number: None,
-            },
-        )
-        .unwrap();
-    for _ in 0..records {
-        encoder
-            .add_event(&Event {
-                slot,
-                time_unix_nano: BASE,
-                trace: None,
-                enclosing_span_id: None,
-                fields,
-            })
-            .unwrap();
     }
+}
+
+const BINDING: Binding<'static> = Binding {
+    observation_id: "obs_one",
+    overlay_id: None,
+    publication_revision: 1,
+    code_function_name: None,
+    code_file_path: None,
+    code_line_number: None,
+};
+
+fn finish(encoder: BatchEncoder) -> Vec<u8> {
     encoder
         .finish(&Trailer {
             liveness: Liveness {
@@ -108,11 +94,127 @@ fn batch(definition: &str, records: usize, fields: &[FieldValue<'_>]) -> Vec<u8>
         .unwrap()
 }
 
-/// The most the heap held above its level before, while `payload` was processed and its event
-/// rows were built and kept, as a writer waiting on ClickHouse keeps them.
-fn held(payload: &[u8], definition: &str) -> usize {
-    let definition = Definition::from_json(definition.as_bytes()).unwrap();
-    let definitions: HashMap<_, _> = [(definition.encoding_id(), Arc::new(definition))].into();
+/// `records` events under `definition`, each with `fields`, all at the batch's base time with no
+/// trace context: the densest framing the format allows.
+fn batch(definition: &str, records: usize, fields: &[FieldValue<'_>]) -> Vec<u8> {
+    let definition = EncodingDefinition::from_json(definition.as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let slot = encoder.add_event_definition(&definition, &BINDING).unwrap();
+    for _ in 0..records {
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: BASE,
+                trace: None,
+                enclosing_span_id: None,
+                fields,
+            })
+            .unwrap();
+    }
+    finish(encoder)
+}
+
+/// `count` names `prefix0`.. of `kind`, as a definition's fields.
+fn field_names(prefix: &str, count: usize, kind: &str) -> String {
+    (0..count)
+        .map(|index| format!(r#"{{"name":"{prefix}{index}","type":"{kind}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// A gauge with 128 int attributes.
+fn wide_gauge() -> String {
+    format!(
+        r#"{{"version":1,"kind":"metric","instrument":"gauge","name":"pool.load","unit":"1","temporality":"cumulative","monotonic":false,"fields":[{}],"static":[]}}"#,
+        field_names("a", 128, "int")
+    )
+}
+
+/// 4,096 points of [`wide_gauge`], every attribute missing, every number zero.
+fn gauge_batch() -> Vec<u8> {
+    let definition = MetricDefinition::from_json(wide_gauge().as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let slot = encoder
+        .add_metric_definition(&definition, &BINDING)
+        .unwrap();
+    let missing = [FieldValue::Unusable(FieldState::Missing); 128];
+    for _ in 0..MAX_RECORDS {
+        encoder
+            .add_metric_point(&MetricPoint {
+                slot,
+                attributes: &missing,
+                time_unix_nano: BASE,
+                start_time_unix_nano: BASE,
+                flags: 0,
+                new_series: false,
+                overflow: false,
+                aggregate: Aggregate::IntGauge(0),
+            })
+            .unwrap();
+    }
+    finish(encoder)
+}
+
+/// The span creator's definition: no fields.
+const CREATOR: &str = r#"{"version":1,"kind":"span","definition_id":"def_span","output_id":"out_start","span_kind":"internal","span_name":{"literal":"work"},"fields":[],"static":[]}"#;
+
+/// A definition contributing `fields` int fields to a span another created.
+fn contributor(fields: usize) -> String {
+    format!(
+        r#"{{"version":1,"kind":"span","definition_id":"def_span","output_id":"out_more","span_kind":null,"span_name":null,"fields":[{}],"static":[]}}"#,
+        field_names("f", fields, "int")
+    )
+}
+
+/// As many spans as fit, each created by [`CREATOR`] with `contributions - 1` more contributions
+/// of `fields` missing values each.
+fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
+    let creator = SpanDefinition::from_json(CREATOR.as_bytes()).unwrap();
+    let more = SpanDefinition::from_json(contributor(fields).as_bytes()).unwrap();
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    let first = encoder.add_span_definition(&creator, &BINDING).unwrap();
+    let slot = encoder.add_span_definition(&more, &BINDING).unwrap();
+    let missing = vec![FieldValue::Unusable(FieldState::Missing); fields];
+    let each: Vec<Contribution<'_>> = (0..contributions)
+        .map(|index| Contribution {
+            slot: if index == 0 { first } else { slot },
+            completion: Completion::Ended,
+            fields: if index == 0 { &[] } else { &missing },
+        })
+        .collect();
+    for index in 0..MAX_RECORDS as u64 {
+        let added = encoder.add_span(&Span {
+            trace_id: [7; 16],
+            span_id: (index + 1).to_le_bytes(),
+            parent_span_id: None,
+            flags: 0,
+            trace_state: "",
+            start_unix_nano: BASE,
+            duration_ns: 0,
+            status_code: StatusCode::Unset,
+            status_message: "",
+            completion: Completion::Ended,
+            links: &[],
+            contributions: &each,
+        });
+        if added.is_err() {
+            break;
+        }
+    }
+    finish(encoder)
+}
+
+/// The most the heap held above its level before, while `payload` was processed and everything it
+/// writes was built and kept (event rows, span inserts, metric and log requests), as a writer
+/// waiting on ClickHouse and the collector keeps them.
+fn held(payload: &[u8], known: &[String]) -> usize {
+    let definitions: HashMap<_, _> = known
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
     let before = LIVE.load(Ordering::SeqCst);
     PEAK.store(before, Ordering::SeqCst);
     let processed = process::process(
@@ -122,10 +224,25 @@ fn held(payload: &[u8], definition: &str) -> usize {
         &definitions,
         struct_observation_codec::MAX_OTLP_BYTES,
     );
+    if let Some(refused) = processed.refused.first() {
+        panic!(
+            "{} records refused: {}",
+            processed.refused.len(),
+            refused.reason
+        );
+    }
     let rows = processed.event_rows();
-    assert!(rows.is_some(), "the batch's events are one insert");
+    let spans: Vec<Vec<u8>> = (0..processed.span_insert_count())
+        .map(|index| processed.span_insert(index))
+        .collect();
+    let points: Vec<Option<Vec<u8>>> = (0..processed.point_request_count())
+        .map(|index| processed.point_request(index))
+        .collect();
+    let logs: Vec<Option<Vec<u8>>> = (0..processed.request_count())
+        .map(|index| processed.request(index))
+        .collect();
     let peak = PEAK.load(Ordering::SeqCst) - before;
-    drop((rows, processed));
+    drop((rows, spans, points, logs, processed));
     peak
 }
 
@@ -137,34 +254,53 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
         FieldValue::Value(Value::Int(200)),
         FieldValue::Value(Value::Float(0.125)),
     ];
-    for (name, definition, payload) in [
+    let one = |text: &str| vec![text.to_string()];
+    let spans = |fields| vec![CREATOR.to_string(), contributor(fields)];
+    let cases = [
         (
             "4,096 zero-field events",
-            EMPTY,
+            one(EMPTY),
             batch(EMPTY, MAX_RECORDS, &[]),
         ),
-        ("1 zero-field event", EMPTY, batch(EMPTY, 1, &[])),
+        ("1 zero-field event", one(EMPTY), batch(EMPTY, 1, &[])),
         (
             "4,096 one-int events",
-            ONE_INT,
+            one(ONE_INT),
             batch(ONE_INT, MAX_RECORDS, &int),
         ),
-        ("512 one-int events", ONE_INT, batch(ONE_INT, 512, &int)),
-        ("512 three-field events", TEXT, batch(TEXT, 512, &text)),
-    ] {
-        let held = held(&payload, definition);
+        (
+            "512 one-int events",
+            one(ONE_INT),
+            batch(ONE_INT, 512, &int),
+        ),
+        ("512 three-field events", one(TEXT), batch(TEXT, 512, &text)),
+        (
+            "4,096 gauge points, 128 missing attributes",
+            one(&wide_gauge()),
+            gauge_batch(),
+        ),
+        (
+            "spans of 256 contributions, 8 missing fields",
+            spans(8),
+            span_batch(256, 8),
+        ),
+        (
+            "spans of 256 contributions, no fields",
+            spans(0),
+            span_batch(256, 0),
+        ),
+        (
+            "spans of 2 contributions, 8 missing fields",
+            spans(8),
+            span_batch(2, 8),
+        ),
+    ];
+    for (name, known, payload) in cases {
+        let held = held(&payload, &known);
         let charge = process::unpacked_charge(&payload);
         println!(
-            "{name}: {} packed bytes, held {held} bytes ({:.0} a record), charged {charge}",
-            payload.len(),
-            held as f64
-                / name
-                    .split(' ')
-                    .next()
-                    .unwrap()
-                    .replace(',', "")
-                    .parse::<f64>()
-                    .unwrap(),
+            "{name}: {} packed bytes, held {held}, charged {charge}",
+            payload.len()
         );
         assert!(
             held <= charge,

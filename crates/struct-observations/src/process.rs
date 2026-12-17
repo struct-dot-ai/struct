@@ -621,16 +621,61 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
 }
 
 /// What `bytes` reserves of the consumer's unpacked bound while it is processed and written: the
-/// larger of [`settings::UNPACKED_PER_PACKED`] times its size and [`settings::UNPACKED_PER_RECORD`]
-/// for each record it frames, plus [`settings::UNPACKED_PER_BATCH`]. A record can take as few as
-/// six packed bytes and still build a whole row, so the size alone does not bound a dense batch.
+/// larger of [`settings::UNPACKED_PER_PACKED`] times its size and what its records decode to, plus
+/// [`settings::UNPACKED_PER_BATCH`]. A record (and each contribution of a span) counts
+/// [`settings::UNPACKED_PER_RECORD`], and each value it carries [`settings::UNPACKED_PER_FIELD`]:
+/// a record framed in six bytes still builds a whole row, and a missing value takes no packed
+/// byte but is still decoded. Events and metric points name their entry first, whose signature
+/// gives their values; a span is decoded to count its contributions' values.
 pub fn unpacked_charge(bytes: &[u8]) -> usize {
-    let records = parse(bytes).map_or(0, |batch| batch.records.len());
-    bytes
-        .len()
-        .saturating_mul(settings::UNPACKED_PER_PACKED)
-        .max(records.saturating_mul(settings::UNPACKED_PER_RECORD))
+    let packed = bytes.len().saturating_mul(settings::UNPACKED_PER_PACKED);
+    let Ok(batch) = parse(bytes) else {
+        return packed.saturating_add(settings::UNPACKED_PER_BATCH);
+    };
+    let (mut records, mut fields) = (0usize, 0usize);
+    for frame in &batch.records {
+        records += 1;
+        match frame.kind {
+            RecordKind::Event | RecordKind::MetricPoint => {
+                fields += leading_varint(frame.body)
+                    .and_then(|slot| batch.entry(slot))
+                    .map_or(0, |entry| entry.signature().count());
+            }
+            RecordKind::Span => {
+                if let Ok(span) = decode_span(&batch, frame.body) {
+                    records += span.contributions.len();
+                    fields += span
+                        .contributions
+                        .iter()
+                        .map(|contribution| contribution.fields.len())
+                        .sum::<usize>();
+                    fields += span
+                        .links
+                        .iter()
+                        .map(|link| link.attributes.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+    }
+    let decoded = records
+        .saturating_mul(settings::UNPACKED_PER_RECORD)
+        .saturating_add(fields.saturating_mul(settings::UNPACKED_PER_FIELD));
+    packed
+        .max(decoded)
         .saturating_add(settings::UNPACKED_PER_BATCH)
+}
+
+/// The unsigned LEB128 number `body` starts with.
+fn leading_varint(body: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for (index, byte) in body.iter().take(10).enumerate() {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// A batch its deployment refuses whole: nothing is written and nothing is kept, and each of its

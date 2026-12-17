@@ -28,10 +28,11 @@ pub const BATCH_BYTES_IN_FLIGHT: usize = 256 * 1024;
 /// would hold their own copies of every one. A batch over it reserves all of it.
 pub const DEFINITION_BYTES_IN_FLIGHT: usize = 64 << 20;
 /// What a batch reserves of the unpacked bound while it is processed and written (its decoded
-/// events and the rows built from them): the larger of these per packed byte and per record, plus
-/// [`UNPACKED_PER_BATCH`]. Measured (`tests/unpacked_charge.rs`), a batch held 420 to 510 bytes a
-/// record, with as few as 6 packed bytes a record, and about 3 KiB for a batch of one; compact
-/// events of about 73 bytes held about 820 bytes each.
+/// records and what is built from them): the larger of [`UNPACKED_PER_PACKED`] per packed byte and
+/// [`UNPACKED_PER_RECORD`] per record (and span contribution) plus [`UNPACKED_PER_FIELD`] per
+/// value, plus [`UNPACKED_PER_BATCH`]. See `process::unpacked_charge`, and
+/// `tests/unpacked_charge.rs` for what batches of each shape held.
 pub const UNPACKED_PER_PACKED: usize = 12;
 pub const UNPACKED_PER_RECORD: usize = 640;
+pub const UNPACKED_PER_FIELD: usize = 32;
 pub const UNPACKED_PER_BATCH: usize = 4096;

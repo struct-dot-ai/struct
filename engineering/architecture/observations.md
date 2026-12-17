@@ -182,8 +182,11 @@ batches in flight. The consumer takes every batch the queue hands out at once, w
 per-partition window of 16 batches and 256 KiB. A batch then waits for room in
 `STRUCT_INGEST_UNPACKED_BYTES` (256 MiB a core, at most 1/16 of the memory the process may use, at
 least 256 MiB) before its definitions are looked up or it is decoded. It reserves the larger of 12
-times its packed size and 640 bytes a record, plus 4 KiB: what its decoded records and built rows
-hold, measured at 420 to 510 bytes a record and about 820 bytes for a 73-byte event. It keeps the
+times its packed size and what its records decode to, plus 4 KiB: 640 bytes for each record and
+each span contribution, and 32 bytes for each value they carry, counted from the definition table's
+signatures (a span is decoded to count its contributions). Measured, a batch held 420 to 510 bytes
+a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
 reservation through its writes and their retries, and gives it back once it is written, refused,
 or dropped by a stop. It takes this room before the definitions' room and never holds room while it
 waits for more: it frames its records within its size's share and gives that back before it waits

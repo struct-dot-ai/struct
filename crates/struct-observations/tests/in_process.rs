@@ -1104,6 +1104,110 @@ async fn with_room_for_less_than_one_batch_the_combining_writer_writes_one_batch
     within(consumer).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_room_for_less_than_one_batch_a_combined_retry_keeps_the_room_until_it_is_written() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = combining(&endpoint, waiting(Duration::from_millis(200)));
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        4 * 1024,
+        typed,
+        std::future::pending(),
+    );
+    // The first events insert fails and is written again before the next batch starts.
+    stand.fail_next("observation_events", 1);
+    stand.hold("observation_events");
+    let mut sent = Vec::new();
+    for seed in 1..=3u8 {
+        sent.push(
+            sender
+                .send(seeded(seed, &[400 + i64::from(seed)]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stand.release();
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    assert_eq!(
+        stand.most_held(),
+        1,
+        "one batch at a time, its retry included"
+    );
+    assert_eq!(stand.failures_left("observation_events"), 0);
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        3,
+        "the retried batch and each later one stored in its own insert"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_drains_batches_waiting_for_unpacked_room_one_at_a_time() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_inserts(settings(&endpoint), 1_024).unwrap(),
+        catalogs: CatalogCache::default(),
+    });
+    // Room for one batch: the others wait for its reservation.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        unpacked_room(&batch(ONE_INT, &[500]), 1),
+        typed,
+        async {
+            let _ = stopped.await;
+        },
+    );
+    stand.hold("observation_events");
+    let first = sender
+        .send(batch(ONE_INT, &[500]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    until(|| stand.holding() == 1).await;
+    let second = sender
+        .send(batch(ONE_INT, &[501]), 1_800_000_000_100)
+        .await
+        .unwrap();
+    let third = sender
+        .send(batch(ONE_INT, &[502]), 1_800_000_000_200)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stand.most_held(), 1, "the others wait for its room");
+
+    // Batches waiting for room have started: a stop finishes them, still one at a time.
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !consumer.is_finished(),
+        "a stop waits for the batches started"
+    );
+    stand.release();
+    for written in [first, second, third] {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    within(consumer).await.unwrap();
+    assert_eq!(stand.most_held(), 1, "never more than the room allows");
+    assert_eq!(stand.inserts_into("observation_events").len(), 3);
+    assert_eq!(
+        sender.try_send(b"x".to_vec(), 0).err(),
+        Some(SendError::Closed),
+        "nothing is taken after the stop"
+    );
+}
+
 /// A writer combining event rows by `combine`, with no window: one installation's server.
 fn combining(stand_endpoint: &str, combine: Combine) -> Arc<TypedWriter> {
     Arc::new(TypedWriter {
