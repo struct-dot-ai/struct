@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from typing import Any
 
 import flask
@@ -65,4 +66,12 @@ if struct_on:
     struct.shutdown()
 tracer.flush()
 with open(os.environ["OUT"], "w") as out:
-    json.dump({"spans": spans, "instrumented": instrumented}, out)
+    json.dump(
+        {
+            "spans": spans,
+            "instrumented": instrumented,
+            # ddtrace sets this before its post-preload steps and clears it if one raises.
+            "bootstrap_loaded": getattr(sys.modules.get("ddtrace.bootstrap.sitecustomize"), "loaded", None),
+        },
+        out,
+    )

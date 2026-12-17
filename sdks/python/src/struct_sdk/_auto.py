@@ -353,7 +353,9 @@ def enable(sdk: "StructSDK", options: Mapping[str, Mapping[str, Any]]) -> None:
     )
     meter_provider = metrics.get_meter_provider()
     _after_ddtrace_patches(
-        lambda: _instrument_libraries(tracer_provider, meter_provider, options, signals), site="auto.instrument"
+        lambda: _instrument_libraries(tracer_provider, meter_provider, options, signals),
+        site="auto.instrument",
+        cancelled=lambda: sdk._activation_cancelled,
     )
     if owns_traces and _enabled(options, AZURE_SDK):
         _safe(_instrument_azure_sdk, site="auto.azure_sdk")
@@ -637,18 +639,24 @@ def _ddtrace_instrumented() -> set[str]:
         return {"*"} if "ddtrace.bootstrap.sitecustomize" in sys.modules else set()
 
 
-def _after_ddtrace_patches(run: Callable[[], None], *, site: str) -> None:
+def _after_ddtrace_patches(run: Callable[[], None], *, site: str, cancelled: Callable[[], bool]) -> None:
     """Run ``run``, which asks ddtrace what it patched, once ddtrace can answer.
 
     ``ddtrace-run`` imports the next ``sitecustomize`` (``opentelemetry-instrument``'s, which
     starts Struct's zero-code distro) before its post-preload step patches libraries, so until
     that step ddtrace reports nothing patched. Inside that import ``run`` waits for the step,
-    which follows the import before any app code; everywhere else it runs now."""
+    which follows the import before any app code, and is skipped if ``cancelled()`` by then
+    (the app shut Struct down); everywhere else it runs now."""
     bootstrap = sys.modules.get("ddtrace.bootstrap.sitecustomize")
     register = getattr(sys.modules.get("ddtrace.bootstrap.preload"), "register_post_preload", None)
     if bootstrap is not None and not hasattr(bootstrap, "loaded") and callable(register):
+
+        def deferred() -> None:
+            if not cancelled():
+                run()
+
         # Inside ddtrace's bootstrap nothing may escape: not a BaseException, nor a failing log handler.
-        register(lambda: _contain_logged(run, site=site))
+        register(lambda: _contain_logged(deferred, site=site))
     else:
         _safe(run, site=site)
 

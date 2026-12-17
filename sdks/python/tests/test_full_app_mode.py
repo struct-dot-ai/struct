@@ -2924,6 +2924,29 @@ def test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init(
     assert "openai" in _patched_integrations
 
 
+def test_shutting_down_inside_ddtrace_run_bootstrap_leaves_nothing_patched_after_it(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.instrumentation.starlette import StarletteInstrumentor
+
+    # A sitecustomize starts Struct and shuts it down; then a library ddtrace does not own is
+    # imported, all before ddtrace's post-preload step.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
+    caplog.set_level(logging.DEBUG)
+    later: list[str] = []
+    _init(sdk)
+    sys.modules["ddtrace.bootstrap.preload"].register_post_preload(lambda: later.append("ddtrace's next step"))  # type: ignore[attr-defined]
+    sdk.shutdown()
+    import anthropic  # noqa: F401 — loaded, so a GenAI patch would apply at once
+
+    finish_bootstrap()
+
+    assert "anthropic" not in _patched_integrations
+    assert not StarletteInstrumentor().is_instrumented_by_opentelemetry
+    assert later == ["ddtrace's next step"]
+    assert _warnings_or_worse(caplog) == []
+
+
 class _RaisingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         raise RuntimeError("the app's log handler failed")
