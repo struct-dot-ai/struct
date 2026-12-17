@@ -148,24 +148,13 @@ const saveResult = (extra) => ({
 
 /** A fake of the dashboard routes: one store per test, the requests it saw, and switches. */
 function fakeDashboards() {
-  const state = { dashboards: [], seen: [], disabled: false, invalid: false, drop: false };
+  const state = { dashboards: [], seen: [], invalid: false, drop: false };
   const find = (idOrSlug, { slug = true } = {}) =>
     state.dashboards.find((d) => d.id === idOrSlug || (slug && d.slug === idOrSlug));
   struct.state.api = async ({ method, path: requestPath, query, body, grant }) => {
     if (!requestPath.startsWith('/api/dashboards')) return undefined;
     if (!grant) return { status: 401, body: { detail: 'Unauthorized' } };
     state.seen.push({ method, path: requestPath, query: Object.fromEntries(query), body });
-    if (state.disabled) {
-      return {
-        status: 404,
-        body: {
-          detail: {
-            code: 'dashboards_disabled',
-            message: 'Dashboards are not enabled for this workspace.',
-          },
-        },
-      };
-    }
     if (state.drop && method !== 'GET') return { drop: true };
     const notFound = {
       status: 404,
@@ -313,6 +302,14 @@ async function documentFile(text = DOCUMENT, name = 'dashboard.json') {
 }
 
 const saves = () => store.seen.filter((r) => r.method !== 'GET');
+
+test('dashboard help explains validation without a workspace feature gate', async () => {
+  const help = await runCli(['dashboards', '--help'], opts());
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /dashboard_invalid/);
+  assert.doesNotMatch(help.stdout, /dashboards_disabled|dashboards are in preview/i);
+  assert.deepEqual(store.seen, []);
+});
 
 test('create --dry-run sends the exact text, saves nothing and reports every panel and how it read', async () => {
   const file = await documentFile();
@@ -577,17 +574,8 @@ test('delete needs --yes without a terminal, deletes the latest version reviewed
   assert.equal(store.dashboards[0].deletedAt, null);
 });
 
-test('a workspace without dashboards, a read-only login and a lost save answer have stable codes', async () => {
+test('a missing dashboard, a read-only login and a lost save answer have stable codes', async () => {
   const file = await documentFile();
-  store.disabled = true;
-  const off = await json(['dashboards', 'list']);
-  assert.equal(off.code, 1);
-  assert.deepEqual(off.data.error, {
-    code: 'dashboards_disabled',
-    message: 'Dashboards are not enabled for this workspace.',
-  });
-  store.disabled = false;
-
   const missing = await json(['dashboards', 'get', 'sk-live-0123456789SECRET']);
   assert.equal(missing.data.error.code, 'dashboard_not_found');
   assert.doesNotMatch(missing.stdout + missing.stderr, /SECRET/);
