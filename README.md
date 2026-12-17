@@ -18,6 +18,7 @@ while the migration is in progress.
 | `crates/` | The Rust crates, built together from `Cargo.toml` |
 | [`cli/`](cli/README.md) | The command-line client for Struct Cloud and self-hosted Struct |
 | [`image/`](image/README.md) | The container image |
+| `web/` | The web app the server serves: `web/ui` holds the pages and `web/app` the app. Run `pnpm install`, then `pnpm run typecheck`, `lint`, `format:check`, `test` and `build` there |
 | [`docs/self-hosting/`](docs/self-hosting/overview.md) | How to run it |
 | [`scripts/`](scripts/store-tests.sh) | `store-tests.sh`: the crates' tests that need PostgreSQL or ClickHouse, against containers it starts and removes |
 

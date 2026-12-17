@@ -26,6 +26,7 @@
 #   PostgreSQL 16.15, from the postgres image (PGDG's Debian 12 build)
 #   ClickHouse 26.6.8.7
 #   OpenTelemetry Collector Contrib 0.165.0
+#   Node.js 24.22.3, which builds the web app only: the image does not hold it
 #
 # Changing a version means changing its tag and digest together:
 #   docker buildx imagetools inspect <image>:<tag>
@@ -35,6 +36,7 @@ ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c
 ARG POSTGRES_IMAGE=postgres:16.15-bookworm@sha256:5264710be20f409750ac6dc4e5706dcef929c87e241605463f0f9aefa932a8d9
 ARG CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:26.6.8.7@sha256:2c870d77ea76e955fb1c8dad536ad40a1236b6093db0c4966e22d21d4428982b
 ARG COLLECTOR_IMAGE=otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+ARG NODE_IMAGE=node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
 # Where the Struct binary and the supervisor come from: source (compiled here) or prebuilt.
 ARG STRUCT_BINARIES=source
 
@@ -144,6 +146,32 @@ RUN --mount=type=cache,id=struct-image-cargo-registry-${TARGETARCH},target=/usr/
 FROM scratch AS acceptance-tools
 COPY --from=acceptance-tools-build /out/ /
 
+# The web app (web/app), built once on the machine that builds: its output is the same on every
+# platform. pnpm is the version web/package.json names, installed by corepack, and the install
+# takes exactly the lockfile's packages. Only the build and the licences of the packages it bundles
+# leave this stage.
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
+WORKDIR /src/struct/web
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml /src/struct/web/
+COPY web/patches/ /src/struct/web/patches/
+COPY web/ui/package.json /src/struct/web/ui/
+COPY web/app/package.json /src/struct/web/app/
+RUN --mount=type=cache,id=struct-image-pnpm-store,target=/pnpm-store,sharing=locked \
+    set -eux; \
+    corepack enable; \
+    pnpm config set store-dir /pnpm-store; \
+    pnpm install --frozen-lockfile --ignore-scripts
+COPY web/ /src/struct/web/
+COPY image/web-licences.mjs /src/struct/
+RUN --mount=type=cache,id=struct-image-pnpm-store,target=/pnpm-store,sharing=locked \
+    set -eux; \
+    pnpm --filter struct-web-app run build; \
+    mkdir -p /out/usr/share/struct/licenses; \
+    cp -a app/dist /out/usr/share/struct/web; \
+    test -f /out/usr/share/struct/web/index.html; \
+    pnpm --filter struct-web-app licenses list --prod --json > /tmp/web-packages.json; \
+    node /src/struct/web-licences.mjs /tmp/web-packages.json > /out/usr/share/struct/licenses/web-packages.txt
+
 FROM ${DEBIAN_IMAGE} AS runtime
 # The libraries PostgreSQL's programs link (from Debian 12, the postgres image's own release),
 # tzdata (PostgreSQL reads the system's time zones), curl (the supervisor's checks of ClickHouse,
@@ -164,6 +192,7 @@ COPY --from=clickhouse /usr/bin/clickhouse /usr/bin/clickhouse
 COPY --from=collector /otelcol-contrib /usr/local/bin/otelcol-contrib
 COPY --from=binaries /out/struct-server /out/struct-supervisor /usr/local/bin/
 COPY --from=binaries /out/rust-crates-licences.txt /usr/share/struct/licenses/
+COPY --from=web /out/ /
 
 # The collector's configuration is the telemetry crate's, which writes into its tables, with the
 # image's overlay over it (loopback only, an absolute memory limit), and the telemetry crate's
@@ -193,9 +222,11 @@ RUN set -eux; \
     otelcol-contrib --version; \
     struct-server --version; \
     struct-supervisor --version; \
+    test -f /usr/share/struct/web/index.html; \
     curl --version | head -1
 
 ENV PATH=/usr/lib/postgresql/16/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    STRUCT_WEB_DIR=/usr/share/struct/web \
     HOME=/home/struct \
     LANG=C.UTF-8 \
     TZ=UTC
@@ -203,7 +234,7 @@ LABEL org.opencontainers.image.title="Struct" \
       org.opencontainers.image.description="Struct in one container: the Struct binary, the OpenTelemetry collector, PostgreSQL and ClickHouse"
 USER 10001:10001
 WORKDIR /home/struct
-# The Struct binary's port (STRUCT_PORT). PostgreSQL, ClickHouse and the collector listen
+# The Struct binary's port (STRUCT_PORT): the API, ingest and the web app. PostgreSQL, ClickHouse and the collector listen
 # inside the container only.
 EXPOSE 8080
 VOLUME ["/var/lib/struct"]
