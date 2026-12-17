@@ -33,8 +33,14 @@ An absent or invalid key gets 401. If a lookup is needed and the key store fails
 five-second check timeout, respond with 503 and `Retry-After: 2`. The exporter can retry unchanged.
 Treating this as a bad credential would prompt needless key replacement during an outage.
 
-See `a_wrong_or_missing_key_is_refused_before_anything_is_decoded` and
-`a_key_store_that_cannot_answer_gets_the_retryable_503_never_401`.
+One exception comes before the key is checked: while the in-process queue of Observation batches is
+at least 90% full, an Observation batch request gets 503 with `Retry-After: 2` whatever key it
+carries, so a full queue costs no key lookup. Once the queue has room, the same request with a
+missing or invalid key gets 401. OTLP routes always check the key.
+
+See `a_wrong_or_missing_key_is_refused_before_anything_is_decoded`,
+`a_key_store_that_cannot_answer_gets_the_retryable_503_never_401` and
+`a_nearly_full_queue_refuses_batches_before_their_bodies_are_read`.
 
 Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 

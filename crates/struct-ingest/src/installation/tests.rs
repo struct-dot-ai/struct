@@ -878,6 +878,25 @@ async fn a_nearly_full_queue_refuses_batches_before_their_bodies_are_read() {
     assert_eq!(text(refused).await, "Telemetry queue is full; retry");
     assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
     assert_eq!(harness.state.refused_at_capacity.load(Ordering::Relaxed), 0);
+    // The gate comes before the key is checked: a missing or wrong key gets the same 503.
+    let batch_with_headers = |headers: &[(&str, &str)]| {
+        post(
+            BATCHES_PATH,
+            "application/octet-stream",
+            headers,
+            batch.clone(),
+        )
+    };
+    let unkeyed = [
+        batch_with_headers(&[]),
+        batch_with_headers(&[("x-struct-ingest-key", "pk-not-a-key")]),
+    ];
+    for request in unkeyed {
+        let refused = send(&harness, request).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()["retry-after"], "2");
+    }
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 3);
     // OTLP does not wait on this queue and is admitted as before.
     let traces = send(
         &harness,
@@ -896,7 +915,15 @@ async fn a_nearly_full_queue_refuses_batches_before_their_bodies_are_read() {
         send(&harness, post_batch(batch.clone())).await.status(),
         StatusCode::ACCEPTED
     );
-    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 1);
+    drop(records.try_recv().unwrap());
+    // With room again, a missing or wrong key is checked and gets its 401.
+    for headers in [&[][..], &[("x-struct-ingest-key", "pk-not-a-key")][..]] {
+        assert_eq!(
+            send(&harness, batch_with_headers(headers)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(harness.state.refused_queue_full.load(Ordering::Relaxed), 3);
 }
 
 #[tokio::test]
