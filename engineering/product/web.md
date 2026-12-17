@@ -9,17 +9,18 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 `web/app` signs in, routes and reads the server's API. The server serves its build on `STRUCT_PORT`
 ([SERVER-9](server.md)); `pnpm dev` and `pnpm preview` in `web/app` serve it on `127.0.0.1` and
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
-`/services/:serviceName`, `/dashboards`, `/explore`, `/monitors`, `/monitors/new`,
-`/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/scrape-endpoints` and `/scrape-endpoints/new`;
-`/explore/spans` opens Explore. It has no dashboard viewer and sends no telemetry.
+`/services/:serviceName`, `/dashboards`, `/dashboards/:dashboardId`, `/explore`, `/monitors`,
+`/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/observations`,
+`/observations/history`, `/observations/:scopeId/:observationId`, `/scrape-endpoints` and
+`/scrape-endpoints/new`; `/explore/spans` opens Explore. It sends no telemetry.
 
 ## WEB-1 — Sign-in checks the key with `/api/me` and keeps it in memory
 
 The app accepts a key only when `GET /api/me` answers a JSON object with a string `user.id` and a
 `permission` of `member`, `configure` or `admin`. The key stays in the page's memory: nothing writes
 it to `localStorage`, `sessionStorage` or a cookie, so reloading or closing the page signs out.
-Signing in keeps the address the page was opened at; `/` goes on to `/services`. A key refused with
+Signing in keeps the address the page was opened at; `/` shows the home dashboard when one is set
+and the key may read it, else goes on to `/services`. A key refused with
 401 or 403 says `This key was not accepted. Check it and try again.`; a page or JSON without a user
 says `The server at /api did not answer as a Struct server.`; no answer or a redirect says
 `Could not reach the Struct server. Try again.` The sidebar names the user, else their email, else
@@ -49,6 +50,9 @@ Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 Reads are not retried and are not refetched on focus or reconnect. A failed read waits for Try
 again. Answers are fresh for 5 minutes, monitors and open firings for 30 seconds; a page that
 mounts again reads stale answers again. The dashboards list is discarded when its page unmounts.
+A dashboard reads its panels again at the auto refresh interval the person picks, an open version
+history reads again when the page regains focus, and an SLO panel reads its burn monitors' health
+again every minute.
 
 Verified by: [ServicesPage.test.tsx](../../web/app/src/services/ServicesPage.test.tsx)
 
@@ -81,12 +85,21 @@ Observation pages.
 
 Verified by: [Monitors.test.tsx](../../web/app/src/monitors/Monitors.test.tsx)
 
-## WEB-8 — Dashboards: 25 at a time by cursor, and no viewer
+## WEB-8 — Dashboards: the shared list and viewer
 
-The Dashboards list reads `GET /api/dashboards?limit=25`, then the next page by its `nextCursor` on
-Show more. A whole-list refresh that fails replaces the rows with the error; a later page that fails
-keeps the rows read and offers Try again for that page. A 501 says
-`This server does not list dashboards yet`. A row opens nothing: there is no viewer yet.
+**Dashboards** opens `/dashboards`, the Dashboards pages in `web/ui` that Struct's hosted app also
+renders. The list reads `GET /api/dashboards` 25 at a time by cursor, with its search, folder and
+access filters in the link, and pages with Next and Previous. A row opens its dashboard at
+`/dashboards/:dashboardId`; its menu copies the link, changes access, sets the home dashboard and
+deletes it. The viewer shows the dashboard's tabs, sections and panels over the time range and
+variables in the link, with auto refresh, version history and restore, Edit in Explore, and
+editing and arranging panels. Time charts mark monitor firings; deploy marks are not shown. An SLO
+panel links to no SLO page. Folders, the home dashboard, access changes and deletion use routes
+that need an `admin` key; a key the server refuses lists dashboards without folders or the home
+mark, and a refused change shows the server's message. A list that fails before any rows were read
+shows its error with Try again; a refresh that fails keeps the rows read.
+
+See [App.test.tsx](../../web/app/src/App.test.tsx) for `/` and `/dashboards/:dashboardId`.
 
 Verified by: [DashboardsPage.test.tsx](../../web/app/src/dashboards/DashboardsPage.test.tsx)
 
@@ -99,9 +112,10 @@ detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu
 `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
 `POST /api/telemetry/metric-labels` under the signed-in key, and signing out cancels them. A link's
 `q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
-last hour. Recent runs stay in the page's memory. Saved queries and Add to dashboard are not
-offered. A chart's Create monitor is offered to an `admin` key and opens the new monitor form with
-the chart's condition. Monitors and Observations link into Explore.
+last hour. Recent runs stay in the page's memory. Saved queries are not offered. Add to dashboard
+adds the query that ran as a panel; opened from a dashboard, Explore links back to it, and from a
+panel it offers Update panel. A chart's Create monitor is offered to an `admin` key and opens the
+new monitor form with the chart's condition. Monitors and Observations link into Explore.
 
 See [App.test.tsx](../../web/app/src/App.test.tsx) and
 [api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
