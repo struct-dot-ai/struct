@@ -168,6 +168,7 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
           CHECK_ID: ${{ needs.begin.outputs.check }}
           REACTION_ID: ${{ needs.begin.outputs.reaction }}
+          BEGIN_RESULT: ${{ needs.begin.result }}
           JOB_RESULT: ${{ needs.feedback.result }}
           REVIEW_STATE: ${{ needs.feedback.outputs.review_state }}
         run: python3 -B .github/reviewer/status.py finish

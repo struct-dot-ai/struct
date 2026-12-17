@@ -98,6 +98,10 @@ decisions and documentation paths. No source or diff is bundled into these files
 The reviewer must inspect the entire change, even above the approval threshold.
 Delivery checks GitHub's current hunks for placement and completeness. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
+If an incomplete review exceeds the GitHub review or history limits, the review
+links to the Actions run summary with the full blocker text and locations. Review
+these before the run expires. If the details become unavailable, request another
+full review and verify every outstanding blocker before resolving the hold.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.

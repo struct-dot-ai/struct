@@ -63,7 +63,7 @@ def recover_check(env, url):
 def finish(number, url, env):
     issue = f"issues/{number}"
     state = env["REVIEW_STATE"]
-    failed = env["JOB_RESULT"] == "failure"
+    failed = "failure" in (env.get("BEGIN_RESULT"), env["JOB_RESULT"])
     delivered = state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:

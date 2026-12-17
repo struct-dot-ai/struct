@@ -480,6 +480,53 @@ class Flow(unittest.TestCase):
             if issues:
                 self.assertIn("Flush may outlast", fields["body"])
 
+    def test_overflow_publishes_recoverable_details_and_keeps_hold(self):
+        from test_verdict import finding, sample_result
+
+        reviews = self.api.rows["pulls/3/reviews"]
+        records = [dict(finding("ERROR", FILE["filename"]), key=f"defect-{i}",
+                        body=f"Trigger {i} @someone <img> " + "x" * 1200 + f" use correction {i}.")
+                   for i in range(51)]
+
+        def send(number, fields):
+            self.assertLess(len(fields["body"].encode()), 64000)
+            self.assertFalse(fields["comments"])
+            review = dict(id=800 + len(reviews), body=fields["body"], commit_id=HEAD,
+                          user=dict(login=BOT, type="Bot"), state="COMMENTED")
+            reviews.append(review)
+            return review
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, batch in enumerate((records[:50], records[50:]), 1):
+                summary = Path(tmp) / str(i)
+                self.event["comment"]["id"] += 1
+                _, metadata = self.collect()
+                result = dict(sample_result(), complete=False, findings=batch)
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GITHUB_RUN_ID=str(i)):
+                    run.deliver(self.api, self.event, BOT, bundle, send)
+                body = reviews[-1]["body"]
+                self.assertIn(f"https://github.com/{context.REPOSITORY}/actions/runs/{i}", body)
+                details = summary.read_text()
+                self.assertNotIn("@someone", details)
+                self.assertNotIn("<img>", details)
+                self.assertIn("src/task.py L1–1", details)
+                for item in batch:
+                    self.assertIn(item["key"] + " ·", details)
+                    self.assertIn(item["body"].split(" @")[0] + " &#64;", details)
+                    self.assertIn(item["body"][-20:], details)
+                state = context.history(body)["state"]
+                self.assertEqual(len(state["findings"]), 49 + i)
+                self.assertIn(f"run {i}", state["findings"][-1]["body"])
+            self.assertIn("review-overflow", body)
+            self.assertIn("run 1", state["findings"][0]["body"])
+            self.event["comment"]["id"] += 1
+            rev, metadata = self.collect()
+            packet = context.delivery_files(self.api, rev, metadata)
+            _, approved, adverse = run.payload(rev, PR, packet, sample_result(), "4", policy=self.fail)
+            self.assertFalse(approved)
+            self.assertTrue(adverse)
+
     def test_withdrawal_during_file_download_blocks_delivery(self):
         from test_verdict import sample_result
 

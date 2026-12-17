@@ -75,12 +75,13 @@ def verified_tests(result, metadata):
     return True
 
 
-def payload(revision, current, metadata, result, event_id, *, policy=None):
+def payload(revision, current, metadata, result, event_id, *, policy=None, appendix=None):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
-    recommendation = evaluate(result, metadata)
+    run_id = int(os.environ.get("GITHUB_RUN_ID", "0"))
+    recommendation = evaluate(result, metadata, run_id=run_id)
     approve = False
     adverse = recommendation["verdict"] == "REQUEST_CHANGES"
     reason = ""
@@ -93,6 +94,13 @@ def payload(revision, current, metadata, result, event_id, *, policy=None):
         else:
             approve = True
     body = recommendation["summary"]
+    if recommendation.get("details"):
+        if run_id <= 0 or appendix is None:
+            raise ValueError("Missing destination for review overflow")
+        url = f"https://github.com/{metadata['repository']}/actions/runs/{run_id}"
+        body += f"\n\n[Full blocker details in the review run summary]({url})"
+        appendix.append(f"## Review findings for PR #{revision.number} at `{revision.head}`\n\n"
+                        + recommendation["details"] + "\n")
     # No workflow output or model text can supply arbitrary GitHub request fields.
     if metadata.get("summary_only"):
         revision.check_current(current)
@@ -189,15 +197,24 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
     metadata = delivery_files(api, revision, metadata)
     current = current_pr(api, revision.number)
     args = (revision, current, metadata, bundle["result"], trigger_id(event))
+    appendix = []
     if approvals:
-        fields, approve, adverse = payload(*args, policy=lambda: api.get("rules/branches/main"))
+        fields, approve, adverse = payload(
+            *args, policy=lambda: api.get("rules/branches/main"), appendix=appendix
+        )
     else:
-        fields, approve, adverse = payload(*args), False, False
+        fields, approve, adverse = payload(*args, appendix=appendix), False, False
     # Pagination and rule checks can outlive a confirmation or cited check.
     final_revision, latest = review_context(api, event, bot)
     if final_revision != revision or fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before submission")
     revision.check_current(current_pr(api, revision.number))
+    if appendix:
+        details = "".join(appendix)
+        if len(details.encode()) > 1024 * 1024:
+            raise ValueError("Review details exceed the Actions step summary limit")
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
+            output.write(details)
     if approve:
         expected = "APPROVED"
         response = send(revision.number, fields, approve=True)

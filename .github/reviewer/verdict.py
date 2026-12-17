@@ -883,7 +883,20 @@ def findings(result, old, state, names, updates):
     return inline, notes
 
 
-def overflow_review(previous, context, result):
+def blocker_details(result, repo):
+    """Render validated findings as inert text for the Actions job summary."""
+    rows = []
+    for item in result["findings"]:
+        if item["severity"] == "INFO":
+            continue
+        path = md(item["path"]) or "General"
+        location = f"{path} L{item['start_line']}–{item['line']}" if item["path"] else path
+        rows.append(f"- {LEVELS[item['severity']]} {md(item['key'])} · {location} · "
+                    + evidence(item["body"], repo))
+    return "\n\n".join(rows)
+
+
+def overflow_review(previous, context, result, run_id):
     """Keep an explicit unresolved hold even when no individual key will fit."""
     state = dict(previous) if previous else {
         **{key: context[key] for key in ("repository", "number", "base_sha", "head_sha")},
@@ -895,18 +908,19 @@ def overflow_review(previous, context, result):
                if f"review-overflow-{i}" not in keys)
     state["findings"] = retained + [dict(
         key=key, severity="ERROR", path="", start_line=0, line=0,
-        body="Account for all overflowed findings in prior incomplete reviews before resolving.",
+        body=f"Check run {run_id} and earlier overflow reviews. Resolve all blockers with evidence.",
     )]
     history({**context, "previous": state})
     problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
     return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
+            "details": blocker_details(result, context["repository"]),
             "summary": "## Struct Review · Incomplete\n\nHuman review required. "
                        "Review history could not retain each new blocker. "
                        f"Resolve {key} with evidence for all prior and current blockers: "
                        + ", ".join(problems)}
 
 
-def partial_review(result, context, previous):
+def partial_review(result, context, previous, run_id):
     """Report established findings without resolving prior ones or granting approval."""
     reason = ("GitHub did not supply a complete file list for inline comments."
               if context.get("summary_only") else "Review coverage is incomplete.")
@@ -915,6 +929,7 @@ def partial_review(result, context, previous):
     # An incomplete pass cannot certify, retract or downgrade anything.
     # Keep prior decision IDs, requirement gaps and confirmation watermarks.
     pending = index(previous.get("findings", []))
+    details = ""
     for item in result["findings"]:
         severity = item["severity"]
         if severity != "INFO":
@@ -933,8 +948,13 @@ def partial_review(result, context, previous):
         # Reserve space for earlier decisions. If retaining the full prose
         # would exceed the marker limit, keep every blocking key and level.
         if len(json.dumps(state)) > 21000 or len(state["findings"]) > 50:
+            details = blocker_details(result, context["repository"])
+            current_keys = {f["key"] for f in result["findings"] if f["severity"] != "INFO"}
+            # Keep the original reference when a subsequent pass omits an open item.
             state["findings"] = [
-                dict(f, body="Recheck this open finding in the preceding review.",
+                dict(f, body=(f"See run {run_id} for this blocker." if f["key"] in current_keys
+                              else f["body"] if f["body"].startswith("See run ")
+                              else "Review this key in its original PR review."),
                      path="", start_line=0, line=0)
                 for f in state["findings"] if f["severity"] != "INFO"
             ]
@@ -944,14 +964,15 @@ def partial_review(result, context, previous):
                   "Open warnings and errors carry forward to the next review.", "", "</details>"])
     summary = "\n".join(lines)
     if len(summary.encode()) > 32000:
+        details = blocker_details(result, context["repository"])
         summary = ("## Struct Review · Incomplete\n\nFindings exceed the comment size limit. "
                    "Human review required. Open blockers: " +
                    ", ".join(f["key"] for f in state.get("findings", []) if f["severity"] != "INFO"))
-    return {"summary": summary, "findings": [], "state": state,
+    return {"summary": summary, "findings": [], "state": state, "details": details,
             "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
 
 
-def evaluate(result, context):
+def evaluate(result, context, *, run_id=0):
     """Return a recommendation only. Never count this as a CI or human approval."""
     previous = {}
     validated = False
@@ -968,7 +989,7 @@ def evaluate(result, context):
                 require(f["start_line"] == f["line"] == 0)
         validated = True
         if not result["complete"] or context.get("summary_only"):
-            return partial_review(result, context, previous)
+            return partial_review(result, context, previous, run_id)
         names, reasons = eligibility(context, result)
         old, new = {}, {}
         for section in ("decisions", "requirements", "findings"):
@@ -1069,11 +1090,11 @@ def evaluate(result, context):
                     for group in ("requirements", "decisions") for item in source.get(group, [])
                 }
                 require(not any(f["key"] in reserved for f in result["findings"]))
-                return partial_review(result, context, previous)
+                return partial_review(result, context, previous, run_id)
             except ValueError:
                 # A union beyond the supported key count or a collision
                 # with a previous decision cannot be encoded safely.
-                return overflow_review(previous, context, result)
+                return overflow_review(previous, context, result, run_id)
         return {
             "summary": "## Struct Review · Incomplete\n\nThe review data could not be verified. "
             "Please request a fresh review. Human review is required.",

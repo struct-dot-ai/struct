@@ -108,6 +108,10 @@ runpy.run_module("status", run_name="__main__")
             run("authorize")
             run("begin", TARGET="c" * 40)
             self.assertFalse(calls.exists())
+            run("finish", TARGET=HEAD, CHECK_ID="", REACTION_ID="", BEGIN_RESULT="success",
+                JOB_RESULT="skipped", REVIEW_STATE="", RECOVERY="missing")
+            self.assertFalse(any(json.loads(line)[0] in ("POST", "PATCH")
+                                 for line in calls.read_text().splitlines()))
             run("begin", TARGET=HEAD)
             lines = output.read_text().splitlines()
             self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
@@ -133,6 +137,24 @@ runpy.run_module("status", run_name="__main__")
                 self.assertEqual(any(d.get("content") == "+1" for _, _, d in writes), bool(receipt))
                 self.assertEqual(any(d.get("labels") for _, _, d in writes), receipt == "APPROVED")
                 self.assertFalse(any("/reviews" in p for _, p, _ in writes))
+
+            # Feedback skips when begin never hands off a head. Recover only this run.
+            for startup in ("failure", "cancelled", "success"):
+                with self.subTest(startup=startup):
+                    calls.write_text("")
+                    run("finish", TARGET=HEAD, CHECK_ID="", REACTION_ID="", BEGIN_RESULT=startup,
+                        JOB_RESULT="skipped", REVIEW_STATE="")
+                    writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                    methods = [m for m, _, _ in writes]
+                    self.assertEqual(methods, ["GET", "PATCH", "GET", "DELETE"]
+                                     + (["POST"] if startup == "failure" else []))
+                    self.assertTrue(writes[1][1].endswith("/check-runs/100"))
+                    self.assertEqual(writes[1][2]["conclusion"],
+                                     "failure" if startup == "failure" else "cancelled")
+                    self.assertTrue(writes[3][1].endswith("/comments/80/reactions/71"))
+                    if startup == "failure":
+                        self.assertTrue(writes[-1][1].endswith("/issues/3/comments"))
+                        self.assertIn("review failed", writes[-1][2]["body"])
 
             for recovery in ("error", "missing"):
                 with self.subTest(recovery=recovery):
