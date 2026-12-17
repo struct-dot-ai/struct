@@ -35,7 +35,7 @@ With struct-sdk 0.4.12 or newer the SDK also instruments OpenAI Chat Completions
 pip install "struct-sdk[auto,anthropic]"
 ```
 
-Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI) call it in each worker:
+Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) call it in each worker; see [Servers that fork workers](#servers-that-fork-workers):
 
 ```python
 import os
@@ -57,6 +57,61 @@ opentelemetry-instrument python app.py
 ```
 
 By default the SDK covers your whole service. If your service already has its own OpenTelemetry setup, Struct adds its exporters to your tracer and logger providers and still instruments the supported AI libraries, but adds no full-app instrumentation, no logging bridge and no host metrics. Send host metrics through [Any OpenTelemetry SDK](/observability/instrumentation/opentelemetry) or [Your own collector](/observability/instrumentation/opentelemetry#your-own-opentelemetry-collector). Pass `auto_instrument=False` to send only AI agent calls. AI prompt and answer capture is off by default (`ContentCaptureMode.NONE`), including `pydantic-ai` message structure and tool definitions when Struct instruments `pydantic-ai`; opting in with `content_capture` (or `capture_content=True`) emits a one-time `UserWarning` per process. That setting does not filter your app's own log messages, which full-app mode sends.
+
+## Servers that fork workers
+
+Start Struct in the process that does the work, and shut it down before that process exits. A process that called `struct.init()` must not fork workers that are expected to send: a worker forked after `struct.init()` sends what it records while it runs, but its exit hook and `struct.shutdown()` flush none of its spans, logs or metrics, so it loses about the last second of spans and logs, and the metrics since the last minute's export, when it exits. A worker that recycles after a few requests, or a job process that exits right after its job, can lose everything it recorded. Zero-code launches of these servers (`opentelemetry-instrument gunicorn …`, `… celery worker`, `… rq worker`) start Struct in the process that forks, so call `struct.init()` in code with one of these setups instead.
+
+**Gunicorn with `--preload`.** Start Struct in each worker from the Gunicorn config file. Without `--preload`, `struct.init()` at app import already runs in each worker.
+
+```python
+# gunicorn.conf.py
+import os
+from struct_sdk import struct
+
+def post_fork(server, worker):
+    struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
+
+def worker_exit(server, worker):
+    struct.shutdown()
+```
+
+To keep the options in one place, call `struct.init(..., defer_start=True)` at the top of the config file and `struct.start()` in `post_fork` instead. A deferred `init()` creates nothing until `start()`.
+
+**Celery prefork.** Start Struct in each pool process with Celery's worker signals, in the module that defines your Celery app. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
+
+```python
+import os
+from celery.signals import worker_process_init, worker_process_shutdown
+from struct_sdk import struct
+
+@worker_process_init.connect(weak=False)
+def start_struct(**_):
+    struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="billing-worker")
+
+@worker_process_shutdown.connect(weak=False)
+def stop_struct(**_):
+    struct.shutdown()
+```
+
+**RQ.** RQ's default worker runs each job in a new process that exits as soon as the job ends, so Struct starts and stops inside it. Use a worker class like this one, for example with `rq worker --worker-class myapp.workers.StructWorker`, and don't call `struct.init()` in the worker process itself:
+
+```python
+# myapp/workers.py
+import os
+from rq import Worker
+from struct_sdk import struct
+
+class StructWorker(Worker):
+    def perform_job(self, job, queue, *args, **kwargs):
+        struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="email-worker")
+        try:
+            return super().perform_job(job, queue, *args, **kwargs)
+        finally:
+            struct.shutdown()
+```
+
+Starting and stopping Struct adds about 0.4 seconds to each job.
 
 ## Observations options
 
@@ -124,6 +179,20 @@ struct.init(
 ```
 
 When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on the `struct_sdk.auto` logger that names them and this setting.
+
+**Use ddtrace 4.1 or later with ddtrace's OpenTelemetry settings.** If you turn on `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED`, upgrade ddtrace to 4.1.0 or later. With earlier releases, Struct receives no `struct.tool()` spans. With the logs or metrics setting, some of your app's outgoing HTTP requests can also fail with `AttributeError: 'int' object has no attribute 'sampled'`, for example `urllib` requests, which then return errors such as 500 from your app. With all three settings off, older ddtrace releases are not affected.
+
+**Start ddtrace before Struct in code.** If your code starts ddtrace itself rather than using `ddtrace-run`, put `import ddtrace.auto` (or `ddtrace.patch_all()`) before `struct.init()`:
+
+```python
+import ddtrace.auto  # first: ddtrace patches your libraries
+import os
+from struct_sdk import struct
+
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
+```
+
+In the other order, Struct can't see what ddtrace patches, so both trace the same libraries. Datadog then shows extra spans for each request (two more per Flask request, four more per Django request), and outgoing calls carry trace headers for two different traces, so Datadog's and Struct's traces no longer line up. With `ddtrace-run`, ddtrace always starts first.
 
 ## Verify the result
 

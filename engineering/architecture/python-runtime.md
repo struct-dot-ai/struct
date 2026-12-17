@@ -75,3 +75,48 @@ during a partial start need a path to completion even when no configuration is a
 See the test `test_concurrent_retry_and_shutdown_never_drops_pending_cleanup_jobs`.
 
 Verified by: [test_worker_lifecycle.py](../../sdks/python/tests/test_worker_lifecycle.py)
+
+## PY-RUNTIME-8 — Start in the process that sends
+
+The process that calls `init()` or `start()` must not fork workers that are expected to send.
+Start the SDK inside each worker and shut it down before that worker exits. The after-fork hook
+drops the inherited shutdown job, so in a child forked after activation the exit hook and
+`struct.shutdown()` flush none of the inherited spans, logs or metrics; a child that re-armed
+Observations drains only those. Flushing there would run exporters whose
+locks and threads the fork left behind. Whatever the child still holds when it exits is lost: up
+to one batch delay (one second) of spans and logs, and the metrics since the last export. A
+worker that recycles after a few requests, or a job process that exits right after its job, can
+lose everything it recorded. Zero-code launches of a forking server
+(`opentelemetry-instrument gunicorn`, `celery worker` or `rq worker`) start the SDK in the
+process that forks, so every worker inherits it.
+
+Each supported setup starts the SDK in the process that does the work:
+
+- gunicorn `--preload`: `post_fork` calls `init()`, or `start()` after a deferred `init()`;
+  `worker_exit` calls `shutdown()`.
+- Celery prefork: `worker_process_init` calls `init()`; `worker_process_shutdown` calls
+  `shutdown()` before the pool process leaves through `os._exit`. Celery's
+  `worker_hijack_root_logger` clears the root logger's handlers when the worker starts, which
+  removes the log bridge of an SDK started earlier.
+- RQ's forking worker: a `Worker` subclass whose `perform_job` calls `init()` before the job and
+  `shutdown()` after it, because each job runs in a new process that leaves through `os._exit`.
+  Each job pays for one `init()`.
+
+Verified by: [after-fork hook](../../sdks/python/src/struct_sdk/core.py#_sdk_after_fork)
+
+Verified by: Gap — No automated test runs gunicorn, Celery or RQ workers; the setups were checked live against a local receiver.
+
+## PY-RUNTIME-9 — Start after ddtrace patches
+
+Full-app mode reads ddtrace's patched-module list once, when it activates. An application that
+starts both tracers in code must import `ddtrace.auto` or call `ddtrace.patch_all()` before
+`init()`. Otherwise ddtrace has patched nothing yet, the SDK instruments the same libraries, and
+both tracers record the same calls: ddtrace records the OpenTelemetry framework hooks as extra
+spans, and an outgoing request carries a `traceparent` and `x-datadog-*` headers that name two
+different traces. Under `ddtrace-run`, ddtrace patches before application code runs.
+
+See the test `test_ddtrace_imported_without_patching_changes_nothing`.
+
+Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [ddtrace ownership check](../../sdks/python/src/struct_sdk/_auto.py#_ddtrace_instrumented)

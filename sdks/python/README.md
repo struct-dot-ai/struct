@@ -748,6 +748,12 @@ Forking an already-active telemetry pipeline is not a supported recovery mode:
 child `init()`/`start()` leaves Observations inactive and does not repair inherited
 host provider locks. Active inherited frames can retain objects until exit. The
 first ordinary export from an inherited provider keeps its existing INFO diagnostic.
+In such a child, the exit hook and `struct.shutdown()` flush none of its spans, logs
+or metrics, so it loses what it still holds when it exits. A process that called
+`init()` must not fork workers that are expected to send, and zero-code launches of
+a forking server start Struct in the process that forks. Celery (`worker_process_init` / `worker_process_shutdown`)
+and RQ (a `Worker` subclass that starts and shuts down Struct around `perform_job`)
+setups are in the [Python instrumentation guide](../../docs/observability/instrumentation/python.mdx#servers-that-fork-workers).
 
 ### Redaction
 
@@ -874,6 +880,13 @@ from ddtrace 4.17.0. With `DD_TRACE_OTEL_ENABLED=true`,
 ddtrace's OpenTelemetry provider isn't the OpenTelemetry SDK, so Struct attaches no
 span exporter to it. AI spans go to Struct on Struct's own provider, and Struct installs
 its provider for metrics and logs if you left those unset.
+
+`DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` and `DD_METRICS_OTEL_ENABLED` need
+ddtrace 4.1.0 or later: earlier releases make Struct drop every `struct.tool()` span,
+and with the logs or metrics setting some app HTTP requests fail with
+`AttributeError: 'int' object has no attribute 'sampled'`. When your code starts
+ddtrace itself, `import ddtrace.auto` (or `ddtrace.patch_all()`) must come before
+`struct.init()`; in the other order both tracers instrument the same libraries.
 
 ### Zero-code activation
 

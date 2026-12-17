@@ -185,11 +185,23 @@ Verified by: [test_core.py](../../sdks/python/tests/test_core.py)
 ## SDK-PY-36 — Libraries Datadog ddtrace patches are left to it, except AWS clients
 
 In owned mode leave libraries already patched by ddtrace to it, with the AWS client exception.
-Duplicating instrumentation can report the same operation twice.
+Duplicating instrumentation can report the same operation twice. An application that starts both
+tracers in code must start ddtrace first
+([PY-RUNTIME-9](../architecture/python-runtime.md#py-runtime-9--start-after-ddtrace-patches)).
 
 See the test `test_libraries_ddtrace_instruments_are_left_to_it`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+With `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED` on, the SDK
+requires ddtrace 4.1.0 or later. Earlier releases give OpenTelemetry span contexts whose trace
+flags are a plain integer. The sampler then raises under ddtrace's current span, so the SDK skips
+every `struct.tool()` span inside `struct.agent()`. With the logs or metrics setting, the
+OpenTelemetry HTTP client instrumentations that the SDK turns on raise while recording their
+duration metric, so the application's own request fails. The SDK cannot repair the context
+ddtrace returns.
+
+Verified by: Gap — No automated test runs ddtrace releases before 4.1; the requirement was checked live with several ddtrace releases.
 
 ## SDK-PY-37 — Redact exported copies only
 
