@@ -27,7 +27,8 @@
 //! - Field states over the codec's 16 KiB limit are left out of raw reads and each-new-row rows,
 //!   and `EXISTS` agrees; at the limit they are written. On a span of several contributions,
 //!   `EXISTS` follows the merged map: entries the creator captured drop out, a truncated one is
-//!   renamed, and an earlier map within the limit stands.
+//!   renamed, and an earlier map within the limit stands. A span of 256 contributions, each
+//!   sending the same 121 long fields null, reads within the query route's time and memory limits.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -213,7 +214,7 @@ fn span_row(
     at: DateTime<Utc>,
     span: u64,
     index: u8,
-    of: u8,
+    of: u16,
     duration_ns: u64,
     completion: &str,
     fields: &[Spec],
@@ -677,13 +678,27 @@ async fn a_span_update_keeps_the_earlier_value_unless_it_captured_or_truncated_i
             (COUNT, "1", 0),
         ]);
         rows.push(span_row(
-            &creator, at, span, 0, of, 1_000, "complete", &fields,
+            &creator,
+            at,
+            span,
+            0,
+            of.into(),
+            1_000,
+            "complete",
+            &fields,
         ));
         for (index, ((status, s), (count, c))) in updates.iter().enumerate() {
             let fields = update.values(&[(STATUS, status, *s), (COUNT, count, *c)]);
             let index = index as u8 + 1;
             rows.push(span_row(
-                &update, at, span, index, of, 1_000, "complete", &fields,
+                &update,
+                at,
+                span,
+                index,
+                of.into(),
+                1_000,
+                "complete",
+                &fields,
             ));
         }
     }
@@ -1395,7 +1410,7 @@ async fn span_rollups_take_the_last_usable_tail_name_and_replace_statics_with_ca
                 at,
                 span,
                 index as u8,
-                of,
+                of.into(),
                 ms * 1_000_000,
                 completion,
                 &fields,
@@ -1673,7 +1688,7 @@ async fn span_rollups_read_float_and_bool_tail_dimensions() {
                 at,
                 span,
                 index as u8,
-                of,
+                of.into(),
                 ms * 1_000_000,
                 completion,
                 &fields,
@@ -2064,6 +2079,110 @@ async fn field_states_of_a_merged_span_exist_when_the_merged_map_is_within_16_ki
     let missing = format!("{all} AND struct.capture.field_states NOT EXISTS");
     assert_eq!(count(&telemetry, at, "traces", &exists).await, 3.0);
     assert_eq!(count(&telemetry, at, "traces", &missing).await, 2.0);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[derive(serde::Deserialize)]
+struct Since {
+    at: String,
+}
+
+/// One finished read of `system.query_log`: its start, time, peak memory and limits.
+#[derive(Debug, serde::Deserialize)]
+struct Logged {
+    start: String,
+    duration_ms: u64,
+    memory: u64,
+    limit: u64,
+    timeout: u64,
+}
+
+#[tokio::test]
+#[ignore]
+async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields() {
+    let database = format!("{DATABASE}_merged_worst");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // A creator named by a literal and an update, of the same 121 string fields of 256-byte
+    // names: every contribution sends all of them null, so each map is over the limit and nothing
+    // is ever captured or truncated.
+    let names: Vec<String> = (0..121)
+        .map(|index| format!("w{index:03}.{}", "a".repeat(251)))
+        .collect();
+    let named: Vec<(usize, &str)> = names.iter().map(String::as_str).enumerate().collect();
+    let encoding = |seed: u8, label: &'static str, literal: Option<&'static str>| {
+        let mut e = Encoding::new(seed, label, "span", 121, &named, None);
+        for field in &mut e.fields {
+            field.1 = "string";
+        }
+        e.literal = literal;
+        e
+    };
+    let creator = encoding(247, "worst", Some("worst"));
+    let update = encoding(248, "wupdate", None);
+    assert!(names.iter().all(|n| n.len() == 256));
+    for e in [&creator, &update] {
+        let definition = e.definition();
+        assert!(definition.len() < 64 * 1024, "{}", definition.len());
+    }
+    let nulls: Vec<(&str, u8)> = names.iter().map(|n| (n.as_str(), 2)).collect();
+    assert!(states_text(&nulls).len() > FIELD_STATES_LIMIT);
+    let set: Vec<(&str, &str, u8)> = names.iter().map(|n| (n.as_str(), "", 2)).collect();
+    let rows: Vec<String> = (0..=u8::MAX)
+        .map(|index| {
+            let e = if index == 0 { &creator } else { &update };
+            let fields = e.values(&set);
+            span_row(e, at, 0x1200, index, 256, 1_000, "complete", &fields)
+        })
+        .collect();
+    let telemetry = store(&admin, &database, &[&creator, &update], &[], &rows).await;
+
+    // The server's clock before the reads: query_log keeps earlier runs' reads of this database.
+    let since: Vec<Since> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    let filter = "span.name = 'worst'";
+    for (test, want) in [("EXISTS", 0.0), ("NOT EXISTS", 1.0)] {
+        let both = format!("{filter} AND struct.capture.field_states {test}");
+        assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
+    }
+    let read = raw(&telemetry, at, "traces", filter).await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].1.get("struct.capture.field_states"), None);
+    admin.execute("SYSTEM FLUSH LOGS", &[]).await.unwrap();
+    let logged: Vec<Logged> = admin
+        .rows(
+            &format!(
+                "SELECT substring(query, 1, 30) AS start, query_duration_ms AS duration_ms, \
+                 toUInt64(memory_usage) AS memory, \
+                 toUInt64OrZero(Settings['max_memory_usage']) AS limit, \
+                 toUInt64OrZero(Settings['max_execution_time']) AS timeout \
+                 FROM system.query_log WHERE type = 'QueryFinish' \
+                 AND has(databases, '{database}') \
+                 AND event_time_microseconds >= toDateTime64('{}', 6) \
+                 AND position(query, 'arrayFold') > 0 \
+                 AND position(query, 'EXPLAIN') != 1 ORDER BY event_time_microseconds",
+                since[0].at
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    eprintln!("{logged:?}");
+    let counts = logged
+        .iter()
+        .filter(|r| r.start.starts_with("SELECT count()"));
+    assert_eq!(counts.count(), 2, "{logged:?}");
+    for read in &logged {
+        assert!(read.limit > 0 && read.timeout > 0, "{read:?}");
+        assert!(read.memory < read.limit, "{read:?}");
+        assert!(read.duration_ms < read.timeout * 1_000, "{read:?}");
+    }
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])

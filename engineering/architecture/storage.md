@@ -152,7 +152,9 @@ most eight fields. An encoding of more than 121 fields is left out of the catalo
 as before. That is the codec's 128 attributes less the 7 that every native record also carries.
 As in the codec's OTLP output, a record's `struct.capture.field_states` text over 16 KiB is left
 out, and `struct.capture.field_states EXISTS` does not match that record. On a span of several
-contributions the limit applies to the merged map, as the span's metadata writes it.
+contributions the limit applies to the merged map, as the span's metadata writes it. The read
+checks it in one pass over the contributions, keeping each field's last capture or truncation, so a
+span of 256 contributions of 121 fields stays within the query route's time and memory limits.
 
 See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`,
@@ -162,7 +164,8 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `span_rollups_take_the_last_usable_tail_name_and_replace_statics_with_captured_values`,
 `span_rollups_read_float_and_bool_tail_dimensions`,
 `field_states_past_16_kib_are_left_out_of_reads_new_rows_and_exists`,
-`field_states_of_a_merged_span_exist_when_the_merged_map_is_within_16_kib` and
+`field_states_of_a_merged_span_exist_when_the_merged_map_is_within_16_kib`,
+`field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
 
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
