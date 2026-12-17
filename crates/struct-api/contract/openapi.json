@@ -2105,6 +2105,171 @@
         "x-struct-credential": "admin"
       }
     },
+    "/explore/saved-queries": {
+      "get": {
+        "operationId": "listSavedQueries",
+        "parameters": [
+          {
+            "name": "signal",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "logs",
+                "traces",
+                "metrics"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedQueryList"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      },
+      "post": {
+        "operationId": "createSavedQuery",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedQueryCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedQuery"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "detail.code: invalid_saved_query"
+          },
+          "409": {
+            "description": "detail.code: saved_queries_full"
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
+    "/explore/saved-queries/{query_id}": {
+      "patch": {
+        "operationId": "updateSavedQuery",
+        "parameters": [
+          {
+            "name": "query_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 36
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SavedQueryUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedQuery"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "detail.code: saved_query_not_found (none with this id, or someone else's private one)"
+          },
+          "403": {
+            "description": "detail.code: saved_query_forbidden (someone else's team query)"
+          },
+          "422": {
+            "description": "detail.code: invalid_saved_query"
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      },
+      "delete": {
+        "operationId": "deleteSavedQuery",
+        "parameters": [
+          {
+            "name": "query_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 36
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "detail.code: saved_query_not_found (none with this id, or someone else's private one)"
+          },
+          "403": {
+            "description": "detail.code: saved_query_forbidden (someone else's team query)"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
     "/ingest-keys/": {
       "post": {
         "operationId": "create_ingest_key_ingest_keys__post",
@@ -21833,6 +21998,167 @@
           "removed"
         ],
         "description": "The person removed."
+      },
+      "SavedQuery": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "signal": {
+            "type": "string",
+            "enum": [
+              "logs",
+              "traces",
+              "metrics"
+            ]
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "private",
+              "team"
+            ]
+          },
+          "document": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "ownerName": {
+            "type": "string"
+          },
+          "mine": {
+            "type": "boolean"
+          },
+          "canDelete": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "signal",
+          "visibility",
+          "document",
+          "ownerName",
+          "mine",
+          "canDelete",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "SavedQueryCreate": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "signal": {
+            "type": "string",
+            "enum": [
+              "logs",
+              "traces",
+              "metrics"
+            ]
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "private",
+              "team"
+            ],
+            "default": "private"
+          },
+          "document": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "signal",
+          "document"
+        ]
+      },
+      "SavedQueryList": {
+        "properties": {
+          "queries": {
+            "items": {
+              "$ref": "#/components/schemas/SavedQuery"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object",
+        "required": [
+          "queries"
+        ]
+      },
+      "SavedQueryUpdate": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "logs",
+                  "traces",
+                  "metrics"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "private",
+                  "team"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "document": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
       },
       "DeviceAuthorizationForm": {
         "properties": {

@@ -1,5 +1,5 @@
 import { useEffect, type ReactNode } from 'react';
-import { Check, Copy, Terminal } from 'lucide-react';
+import { Check, Copy, ExternalLink, Terminal } from 'lucide-react';
 import { cn } from '../cn';
 import { outlinedButton } from '../redesign/classes';
 import { useClipboardFeedback } from '../redesign/useClipboardFeedback';
@@ -18,6 +18,23 @@ export function CliSetupButton({ onClick }: { onClick: () => void }) {
     <button type="button" className={cn(outlinedButton, 'h-7 px-3')} onClick={onClick}>
       Set up with CLI
     </button>
+  );
+}
+
+/** The footer link to the guide the prompt and commands follow. */
+export function CliQuickstartLink({ href }: { href: string }) {
+  return (
+    <div className="flex flex-wrap items-center gap-4 text-[12px]">
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="text-ink-mid hover:text-ink inline-flex items-center gap-1 underline-offset-2 hover:underline"
+      >
+        Quickstart docs
+        <ExternalLink className="size-3" aria-hidden />
+      </a>
+    </div>
   );
 }
 

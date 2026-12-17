@@ -11,6 +11,7 @@ import {
 } from 'struct-web-ui';
 import { readCatalog } from 'struct-web-ui/services/catalog';
 import { refusedAsAbsent } from 'struct-web-ui/services/documents';
+import { ExploreRejected } from 'struct-web-ui/services';
 import { readOpenFirings } from 'struct-web-ui/monitors';
 import { apiRequest, withParams } from '../api';
 import { useSession } from '../session';
@@ -28,12 +29,12 @@ export type ServiceAnswer = { result: unknown; evalTime: number };
 
 function serviceAnswer(data: TelemetryQueryResponse, optional: readonly string[]): ServiceAnswer {
   if (data.error) {
-    throw new Error(data.error);
+    throw new ExploreRejected([data.error]);
   }
   if (!data.ok) {
     const errors = data.errors ?? [];
     if (refusedAsAbsent(errors, optional)) return { result: null, evalTime: Date.now() };
-    throw new Error(errors.length ? errors.join(' ') : 'The query is not valid.');
+    throw new ExploreRejected(errors.length ? errors : ['The query is not valid.'], true);
   }
   const evalTime = data.evalTime ? Date.parse(data.evalTime) : NaN;
   return { result: data.result, evalTime: Number.isFinite(evalTime) ? evalTime : Date.now() };
@@ -137,7 +138,7 @@ export function useSentMetrics(service: string) {
           });
           return apiRequest(csrf, `/telemetry/describe?${params}`, { signal });
         },
-        (message) => new Error(message)
+        (message) => new ExploreRejected([message])
       ),
   });
 }

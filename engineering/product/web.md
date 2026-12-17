@@ -10,7 +10,8 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 ([SERVER-9](server.md)); `pnpm dev` and `pnpm preview` in `web/app` serve it on `127.0.0.1` and
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
 `/services/:serviceName`, `/dashboards`, `/dashboards/:dashboardId`, `/explore`, `/monitors`,
-`/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/synthetics/new`,
+`/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/slos/new`,
+`/monitors/slos/:sloId`, `/monitors/slos/:sloId/edit`, `/monitors/synthetics/new`,
 `/monitors/synthetics/:checkId/edit`, `/observations`, `/observations/history`,
 `/observations/:scopeId/:observationId`, `/members`, `/device`, `/join`, `/reset-password`,
 `/scrape-endpoints` and `/scrape-endpoints/new`; `/explore/spans` opens Explore. It sends no
@@ -28,7 +29,8 @@ token, in the page's memory; nothing writes a key, password or token to `localSt
 dashboard when one is set and the person may read it, else goes on to `/services`. A refused
 sign-in shows the server's message; a page or JSON that is not Struct's says `The server at /api
 did not answer as a Struct server.`; no answer or a redirect says `Could not reach the Struct
-server. Try again.` The account menu names the person, else their email, never their id.
+server. Try again.` The account menu names the person, else their email, never their id. Its
+**Appearance** item picks Light, Dark or System, kept by this browser.
 
 Verified by: [App.test.tsx](../../web/app/src/App.test.tsx)
 
@@ -85,7 +87,10 @@ Verified by: [ServicePage.test.tsx](../../web/app/src/services/ServicePage.test.
 
 Monitors, their history and their forms, and the Observation catalog, history and details read and
 change through the same API routes the CLI uses, as the signed-in person. Controls their role may
-not use are not offered, and a route the server refuses shows its message.
+not use are not offered, and a route the server refuses shows its message. A person without the
+admin role sees an existing monitor's form read only, saying `You can see monitors but not change
+them.`, and the form reads no presets or notification groups for them; the new monitor form says
+`Only an admin can set up monitors.`
 
 See [ObservationsPage.test.tsx](../../web/app/src/observations/ObservationsPage.test.tsx) for the
 Observation pages.
@@ -101,7 +106,7 @@ access filters in the link, and pages with Next and Previous. A row opens its da
 deletes it. The viewer shows the dashboard's tabs, sections and panels over the time range and
 variables in the link, with auto refresh, version history and restore, Edit in Explore, and
 editing and arranging panels. Time charts mark monitor firings; deploy marks are not shown. An SLO
-panel links to no SLO page. Folders, the home dashboard, access changes and deletion use routes
+panel links to its SLO page (WEB-15). Folders, the home dashboard, access changes and deletion use routes
 that need the admin role; a person the server refuses lists dashboards without folders or the
 home mark, and a refused change shows the server's message. A list that fails before any rows
 were read shows its error with Try again; a refresh that fails keeps the rows read.
@@ -187,3 +192,16 @@ allow networks of its own (`STRUCT_SYNTHETIC_ALLOWED_NETWORKS`). Turn off and De
 name the alert they turn off or delete.
 
 Verified by: [Synthetics.test.tsx](../../web/app/src/monitors/Synthetics.test.tsx)
+
+## WEB-15 — SLOs: the shared list, page and form
+
+The Monitors page's **SLOs** tab, between Monitors and Synthetics, and `/monitors/slos/:sloId`,
+`/monitors/slos/new` and `/monitors/slos/:sloId/edit` are the SLO pages in `web/ui` that Struct's
+hosted app also renders. They read `GET /api/slos`, `GET /api/slos/:sloId` and the burn monitors'
+health from `GET /api/monitors/`; the form also reads `GET /api/telemetry/services` and previews
+with `POST /api/slos/preview`. A person with the admin role may make, change, turn off, delete and
+silence an SLO with `POST /api/slos`, `PATCH` and `DELETE /api/slos/:sloId` and the burn monitors'
+silence routes. Anyone else reads SLOs, and an SLO's page says how many groups its alerts send to
+instead of naming them. The new monitor form's **SLO** choice opens the SLO form.
+
+Verified by: [Slos.test.tsx](../../web/app/src/slos/Slos.test.tsx)
