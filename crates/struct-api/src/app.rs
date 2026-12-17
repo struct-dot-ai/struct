@@ -4,6 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::auth::signing::{SigningSecret, Verifier};
+use crate::dashboards::Dashboards;
 use crate::group_tests::GroupTests;
 use crate::monitor_catalog::MonitorCatalog;
 use crate::observations::{MemoryObservations, Observations, ObservationsConfig};
@@ -86,6 +87,7 @@ struct Inner {
     /// The monitor templates and presets offered, given with [`App::with_monitor_catalog`];
     /// Struct's own until then.
     monitor_catalog: OnceLock<MonitorCatalog>,
+    dashboards: OnceLock<Dashboards>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -113,6 +115,7 @@ impl App {
             group_tests: OnceLock::new(),
             receivers: OnceLock::new(),
             monitor_catalog: OnceLock::new(),
+            dashboards: OnceLock::new(),
         }))
     }
 
@@ -176,6 +179,9 @@ impl App {
         if self.group_tests().is_none() {
             missing.push("the notification group test's senders");
         }
+        if self.dashboards().is_none() {
+            missing.push("the saved dashboards");
+        }
         missing
     }
 
@@ -193,6 +199,16 @@ impl App {
 
     /// Send notification group tests with these. Given once, when the server is put together; a
     /// second call changes nothing.
+    /// The saved dashboards: their store and the reader each save's panels run with.
+    pub fn with_dashboards(self, dashboards: Dashboards) -> Self {
+        let _ = self.0.dashboards.set(dashboards);
+        self
+    }
+
+    pub fn dashboards(&self) -> Option<&Dashboards> {
+        self.0.dashboards.get()
+    }
+
     pub fn with_group_tests(self, group_tests: GroupTests) -> Self {
         let _ = self.0.group_tests.set(group_tests);
         self

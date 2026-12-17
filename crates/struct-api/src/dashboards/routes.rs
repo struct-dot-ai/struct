@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use http::header::CACHE_CONTROL;
@@ -15,8 +18,9 @@ use crate::auth::Caller;
 use crate::error::{json_response, ApiError};
 use crate::observations::model::ObservationActor;
 use crate::observations::request::input_free_error;
-use crate::server::Ctx;
+use crate::server::{Ctx, HandlerFuture};
 use crate::store::dashboards::DashboardRecord;
+use crate::store::StoreError;
 use crate::validation::{
     self, expected_values, field, query_bool, query_int, query_literal, query_values, Issues, Path,
 };
@@ -53,10 +57,42 @@ fn caller(ctx: &Ctx) -> Result<DashboardCaller, ApiError> {
     ctx.caller().map(dashboard_caller)
 }
 
-fn names(ctx: &Ctx) -> InstallationNames<'_> {
-    InstallationNames {
-        keys: ctx.app.store(),
-        now: ctx.app.clock().now(),
+/// The names views show: the ones the dashboards were given, else the installation's.
+fn names<'a>(ctx: &'a Ctx, dashboards: &'a Dashboards) -> ServedNames<'a> {
+    match dashboards.names() {
+        Some(given) => ServedNames::Given(given.as_ref()),
+        None => ServedNames::Installation(InstallationNames {
+            keys: ctx.app.store(),
+            now: ctx.app.clock().now(),
+        }),
+    }
+}
+
+enum ServedNames<'a> {
+    Given(&'a dyn Names),
+    Installation(InstallationNames<'a>),
+}
+
+#[async_trait]
+impl Names for ServedNames<'_> {
+    async fn people(
+        &self,
+        user_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        match self {
+            ServedNames::Given(names) => names.people(user_ids).await,
+            ServedNames::Installation(names) => names.people(user_ids).await,
+        }
+    }
+
+    async fn keys(
+        &self,
+        key_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        match self {
+            ServedNames::Given(names) => names.keys(key_ids).await,
+            ServedNames::Installation(names) => names.keys(key_ids).await,
+        }
     }
 }
 
@@ -446,7 +482,7 @@ pub async fn list(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiError
     list_for(
         &dashboards,
         &caller,
-        &names(&ctx),
+        &names(&ctx, &dashboards),
         ctx.query.as_deref(),
         now(&ctx),
     )
@@ -533,7 +569,7 @@ pub async fn create(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiErr
     };
     let (result, saved) = done!(
         dashboards
-            .create(&names(&ctx), &caller, request, now(&ctx))
+            .create(&names(&ctx, &dashboards), &caller, request, now(&ctx))
             .await
     );
     if let Some(dashboard) = &saved {
@@ -553,7 +589,7 @@ pub async fn get(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiError>
     get_for(
         &dashboards,
         &caller,
-        &names(&ctx),
+        &names(&ctx, &dashboards),
         ctx.param("dashboard_id"),
         ctx.query.as_deref(),
     )
@@ -608,7 +644,7 @@ pub async fn update(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiErr
     };
     let (result, saved) = done!(
         dashboards
-            .update(&names(&ctx), &caller, id, request, now(&ctx))
+            .update(&names(&ctx, &dashboards), &caller, id, request, now(&ctx))
             .await
     );
     if let Some(dashboard) = &saved {
@@ -660,7 +696,7 @@ pub async fn update_panel(ctx: Ctx, dashboards: Dashboards) -> Result<Response, 
     let (result, saved) = done!(
         dashboards
             .update_panel(
-                &names(&ctx),
+                &names(&ctx, &dashboards),
                 &caller,
                 id,
                 ctx.param("panel_id"),
@@ -694,7 +730,7 @@ pub async fn versions(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiE
     }
     let list = done!(
         dashboards
-            .versions(&names(&ctx), &caller, id, before, limit)
+            .versions(&names(&ctx, &dashboards), &caller, id, before, limit)
             .await
     );
     answer(StatusCode::OK, &list)
@@ -712,7 +748,11 @@ pub async fn get_version(ctx: Ctx, dashboards: Dashboards) -> Result<Response, A
     if let Some(refused) = nul_in("dashboard_id", Some(id)) {
         return refused;
     }
-    let detail = done!(dashboards.get(&names(&ctx), &caller, id, version).await);
+    let detail = done!(
+        dashboards
+            .get(&names(&ctx, &dashboards), &caller, id, version)
+            .await
+    );
     answer(StatusCode::OK, &detail)
 }
 
@@ -761,7 +801,7 @@ pub async fn restore_version(ctx: Ctx, dashboards: Dashboards) -> Result<Respons
     let (result, saved) = done!(
         dashboards
             .restore_version(
-                &names(&ctx),
+                &names(&ctx, &dashboards),
                 &caller,
                 id,
                 version.unwrap_or(1),
@@ -810,7 +850,7 @@ pub async fn set_visibility(ctx: Ctx, dashboards: Dashboards) -> Result<Response
     let (detail, changed) = done!(
         dashboards
             .set_visibility(
-                &names(&ctx),
+                &names(&ctx, &dashboards),
                 &caller,
                 id,
                 &visibility,
@@ -854,7 +894,7 @@ pub async fn delete(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiErr
     let expected = i32::try_from(expected.unwrap_or(1)).unwrap_or(i32::MAX);
     let (summary, dashboard) = done!(
         dashboards
-            .delete(&names(&ctx), &caller, id, expected, now(&ctx))
+            .delete(&names(&ctx, &dashboards), &caller, id, expected, now(&ctx))
             .await
     );
     audit("delete", &dashboard, &caller, ctx.channel);
@@ -870,7 +910,7 @@ pub async fn restore(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiEr
     }
     let (summary, dashboard) = done!(
         dashboards
-            .restore(&names(&ctx), &caller, id, now(&ctx))
+            .restore(&names(&ctx, &dashboards), &caller, id, now(&ctx))
             .await
     );
     audit("restore", &dashboard, &caller, ctx.channel);
@@ -880,7 +920,7 @@ pub async fn restore(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiEr
 /// `GET /dashboard-home`: the dashboard the app opens on, and whether it was chosen.
 pub async fn get_home(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiError> {
     caller(&ctx)?;
-    let home = done!(dashboards.home(&names(&ctx)).await);
+    let home = done!(dashboards.home(&names(&ctx, &dashboards)).await);
     answer(StatusCode::OK, &home)
 }
 
@@ -921,7 +961,12 @@ pub async fn set_home(ctx: Ctx, dashboards: Dashboards) -> Result<Response, ApiE
     }
     let (home, change) = done!(
         dashboards
-            .set_home(&names(&ctx), &caller, chosen.as_deref(), now(&ctx))
+            .set_home(
+                &names(&ctx, &dashboards),
+                &caller,
+                chosen.as_deref(),
+                now(&ctx)
+            )
             .await
     );
     if let Some((before, after)) = change {
@@ -935,4 +980,48 @@ pub async fn list_folders(ctx: Ctx, dashboards: Dashboards) -> Result<Response, 
     let caller = caller(&ctx)?;
     let folders = done!(dashboards.folders(&caller).await);
     answer(StatusCode::OK, &folders)
+}
+
+/// The dashboard service a request is served from; a server built without one answers 500.
+fn served(ctx: &Ctx) -> Result<Dashboards, ApiError> {
+    ctx.app.dashboards().cloned().ok_or_else(|| {
+        tracing::error!("dashboards are not configured: the server was built without their store");
+        ApiError::internal()
+    })
+}
+
+/// The handlers the router registers: each route above, over the request's dashboard service.
+pub(crate) mod handlers {
+    use super::*;
+
+    macro_rules! handler {
+        ($($name:ident),* $(,)?) => {
+            $(
+                pub(crate) fn $name(ctx: Ctx) -> HandlerFuture {
+                    Box::pin(async move {
+                        let dashboards = served(&ctx)?;
+                        super::$name(ctx, dashboards).await
+                    })
+                }
+            )*
+        };
+    }
+
+    handler!(
+        list,
+        create,
+        get,
+        update,
+        update_panel,
+        versions,
+        get_version,
+        diff,
+        restore_version,
+        set_visibility,
+        delete,
+        restore,
+        get_home,
+        set_home,
+        list_folders,
+    );
 }

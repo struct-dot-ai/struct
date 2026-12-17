@@ -701,7 +701,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:read"
       },
       "post": {
@@ -805,7 +805,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:write"
       }
     },
@@ -917,7 +917,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:read"
       },
       "put": {
@@ -1021,7 +1021,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:write"
       },
       "delete": {
@@ -1124,7 +1124,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -1238,7 +1238,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:write"
       }
     },
@@ -1361,7 +1361,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:read"
       }
     },
@@ -1466,7 +1466,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:read"
       }
     },
@@ -1587,7 +1587,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:read"
       }
     },
@@ -1702,7 +1702,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "key:dashboards:write"
       }
     },
@@ -1808,7 +1808,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -1904,7 +1904,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -1967,7 +1967,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       },
       "put": {
@@ -2038,7 +2038,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -2101,7 +2101,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },

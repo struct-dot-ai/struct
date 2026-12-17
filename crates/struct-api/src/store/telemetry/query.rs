@@ -27,7 +27,9 @@
 //! refuses as unsupported. A document whose trace operators pass their checks is answered `ok: false`,
 //! as the hosted route answers it: the query engine doesn't run trace operators.
 
-use std::collections::{BTreeMap, HashMap};
+mod panels;
+
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -41,15 +43,19 @@ use struct_ql::compile::runner::PlannedRead;
 use struct_ql::contract::{QueryDoc, ResultKind, Signal};
 use struct_ql::dashboards::variables::{bind_query_variables, BindError, Selection};
 use struct_ql::errors::{Fail, Refusal};
-use struct_ql::limits::{deadline_settings, time_budget_error, CONDITION_TIME_BUDGET_SECONDS};
+use struct_ql::limits::{
+    budget_stop, deadline_settings, time_budget_error, BudgetLimit, CONDITION_TIME_BUDGET_SECONDS,
+};
 use struct_ql::results::{
     Measured, QueryAnswer, QueryAsk, QueryEnd, QueryOptions, QueryReply, QueryRun, QueryStep,
+    WidenedStep,
 };
 use struct_ql::rollups::Routing;
 use struct_ql::scope::ReadScope;
-use struct_ql::validate::{catalog_lookups, validate_condition, Catalog, Document};
+use struct_ql::validate::{catalog_lookups, validate_condition, Catalog, Document, Validation};
 use struct_ql::{
-    Json, Parser, ReadError, ReadOutcome, ReadRequest, ReadSummary, RowValue, TextParser, Timestamp,
+    ConditionError, Json, Parser, ReadError, ReadOutcome, ReadRequest, ReadSummary, RowValue,
+    TextParser, Timestamp,
 };
 use tokio::time::Instant;
 
@@ -73,6 +79,26 @@ const ANSWER_SECONDS: f64 = 2.0;
 const KIND_REFUSAL: &str = "kind: this tool runs query documents; write kind \"query\" with a \
      range and a result (a monitor's window and detect belong in probe_condition)";
 const BUSY_MESSAGE: &str = "Struct's telemetry reads are busy right now. Try again in 5 seconds.";
+
+/// The members of the named sets `queries` read, on `now`'s date, or why they can't be read.
+fn named_set_members(
+    telemetry: &Telemetry,
+    queries: &[struct_ql::contract::Query],
+    now: DateTime<Utc>,
+    parser: &dyn Parser,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    named_sets::of_queries(telemetry.named_sets(), queries, now, parser)
+}
+
+/// A refusal's lines, naming the sets this telemetry holds.
+fn presented_lines(telemetry: &Telemetry, lines: Vec<String>) -> Vec<String> {
+    named_sets::presented_lines(telemetry.named_sets(), lines)
+}
+
+/// A refusal the language raised, naming the sets this telemetry holds.
+fn presented_error(telemetry: &Telemetry, error: ConditionError) -> ConditionError {
+    named_sets::presented_error(telemetry.named_sets(), error)
+}
 
 /// The one parser every query shares, with its caches.
 fn parser() -> Arc<dyn Parser> {
@@ -235,44 +261,57 @@ struct Ran {
     asked: Vec<Option<ReadRequest>>,
     busy: bool,
     logged: Option<String>,
+    /// The step a time series was read at when it was wider than asked.
+    widened: Option<Box<WidenedStep>>,
+    /// What ClickHouse reported for the run's reads, added up; kept only under a read budget.
+    summary: Option<ReadSummary>,
+    /// Which limit of the read budget stopped the run, if one did.
+    stop: Option<BudgetLimit>,
 }
 
-/// The document's run, read by read, under the 60-second budget, with the members of the named sets
-/// it reads and the installation's Observation encodings when the telemetry has a source of them.
+/// The document's run, read by read, with `options` (the members of the named sets it reads, the
+/// rollups and any read budget) and the installation's Observation encodings when the telemetry has
+/// a source of them, under `budget_seconds` or until `deadline` when one is given.
+#[allow(clippy::too_many_arguments)]
 async fn run(
     telemetry: &Telemetry,
     installation: &str,
     scope: ReadScope,
     doc: QueryDoc,
     now: Timestamp,
-    routing: Routing,
-    named_sets: HashMap<String, Vec<String>>,
+    mut options: QueryOptions,
+    budget_seconds: f64,
+    deadline: Option<Instant>,
 ) -> Result<Ran, ApiError> {
     let encodings = telemetry.encodings();
-    let options = QueryOptions {
-        named_sets,
-        rollups: Some(routing),
-        encodings: encodings.is_some(),
-        ..QueryOptions::default()
-    };
+    options.encodings = encodings.is_some();
+    let budget = options.budget;
     let mut query = QueryRun::new(doc, now, scope, installation, options, parser());
-    let deadline = Instant::now() + Duration::from_secs_f64(CONDITION_TIME_BUDGET_SECONDS);
+    let deadline =
+        deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs_f64(budget_seconds));
     let budget_error = || ReadError {
-        message: time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
+        message: time_budget_error(budget_seconds),
         type_name: "ConditionTimeBudgetError".into(),
     };
     // An encodings read past the budget raises the budget's own error (`_encodings_read`): the
     // document's error, with no plan.
     let past_budget = |asked: Vec<Option<ReadRequest>>| Ran {
         end: QueryEnd::Raised(struct_ql::ConditionError::new(
-            time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
+            time_budget_error(budget_seconds),
             "",
         )),
         planned: Vec::new(),
         asked,
         busy: false,
         logged: None,
+        widened: None,
+        summary: None,
+        stop: budget.map(|_| BudgetLimit::Time),
     };
+    // Under a read budget: what the reads reported so far, and whether the last read's failure was
+    // a stop at one of the budget's limits.
+    let mut total: Option<ReadSummary> = None;
+    let mut last_stop = Ok(None);
     // Whether the last read that failed was refused for capacity, and what a log line says of it.
     let mut last_failure_busy = false;
     let mut last_failure_logged: Option<String> = None;
@@ -299,7 +338,7 @@ async fn run(
                 let outcome = match deadline_settings(
                     &request.settings,
                     left.as_secs_f64(),
-                    CONDITION_TIME_BUDGET_SECONDS,
+                    budget_seconds,
                 ) {
                     Err(_) => ReadOutcome::Failed(budget_error()),
                     Ok(settings) => {
@@ -329,6 +368,22 @@ async fn run(
                         last_failure_logged = Some(e.message.clone());
                     }
                 }
+                if budget.is_some() {
+                    last_stop = match &outcome {
+                        ReadOutcome::Failed(error) => budget_stop(error, Some(&request.settings)),
+                        ReadOutcome::Rows(_) => Ok(None),
+                    };
+                    if let Some(said) = summary {
+                        total = Some(match total {
+                            None => said,
+                            Some(old) => ReadSummary {
+                                read_rows: old.read_rows.saturating_add(said.read_rows),
+                                read_bytes: old.read_bytes.saturating_add(said.read_bytes),
+                                elapsed_ns: old.elapsed_ns.saturating_add(said.elapsed_ns),
+                            },
+                        });
+                    }
+                }
                 query.resume_measured(QueryAnswer::Read(outcome), measured(summary))
             }
             // A raw result's walk asks once how much the rest of its range reads; no planned read.
@@ -352,6 +407,7 @@ async fn run(
             // error, one that fails answers the failure's class, which the run words as
             // `ENCODINGS_UNAVAILABLE`.
             QueryStep::Need(QueryAsk::EncodingVersion) if encodings.is_some() => {
+                last_stop = Ok(None);
                 let Some(source) = encodings else {
                     return Err(ApiError::internal());
                 };
@@ -370,6 +426,7 @@ async fn run(
                 query.resume_measured(QueryAnswer::Reply(reply), measured(None))
             }
             QueryStep::Need(QueryAsk::Encodings) if encodings.is_some() => {
+                last_stop = Ok(None);
                 let Some(source) = encodings else {
                     return Err(ApiError::internal());
                 };
@@ -394,14 +451,22 @@ async fn run(
             }
             QueryStep::Done(outcome) => {
                 // The final check: the work after the last read counts toward the budget too.
-                let end = match outcome.end {
-                    QueryEnd::Result { .. } if Instant::now() >= deadline => {
-                        QueryEnd::Raised(struct_ql::ConditionError::new(
-                            time_budget_error(CONDITION_TIME_BUDGET_SECONDS),
-                            "",
-                        ))
-                    }
-                    end => end,
+                let late =
+                    matches!(outcome.end, QueryEnd::Result { .. }) && Instant::now() >= deadline;
+                let stop = if late {
+                    budget.map(|_| BudgetLimit::Time)
+                } else if matches!(outcome.end, QueryEnd::Failed(_)) {
+                    last_stop.map_err(|failure| unbuilt(Fail::Refused(failure)))?
+                } else {
+                    None
+                };
+                let end = if late {
+                    QueryEnd::Raised(struct_ql::ConditionError::new(
+                        time_budget_error(budget_seconds),
+                        "",
+                    ))
+                } else {
+                    outcome.end
                 };
                 return Ok(Ran {
                     end,
@@ -409,6 +474,9 @@ async fn run(
                     asked,
                     busy: last_failure_busy,
                     logged: last_failure_logged,
+                    widened: if late { None } else { outcome.widened },
+                    summary: total,
+                    stop,
                 });
             }
             QueryStep::Refused(refusal) => {
@@ -426,6 +494,9 @@ async fn run(
                             asked,
                             busy: false,
                             logged: None,
+                            widened: None,
+                            summary: total,
+                            stop: None,
                         });
                     }
                     Refusal::Invalid { problem } => {
@@ -478,17 +549,14 @@ fn seconds_since(clock: &dyn Clock, started: DateTime<Utc>) -> f64 {
         .map_or(f64::MAX, |us| us as f64 / 1e6)
 }
 
-/// The tool's answer (`QueryStructTelemetryTool._run`) for a document, its `boundDocument` set.
-async fn answer(
+/// `_validate`: the document checked against the names it uses, each looked up within 2 seconds,
+/// with the names that couldn't be checked.
+async fn checked(
     telemetry: &Telemetry,
-    clock: Arc<dyn Clock>,
-    installation: &str,
-    json: Json,
-) -> Result<QueryResponse, ApiError> {
-    let started = clock.now();
+    json: &Json,
+) -> Result<(Validation, Option<NamesUnchecked>), ApiError> {
     let parser = parser();
-    // `_validate`: the names the check looks up, each within 2 seconds.
-    let lookups = catalog_lookups(&json, &*parser).map_err(unbuilt)?;
+    let lookups = catalog_lookups(json, &*parser).map_err(unbuilt)?;
     let (catalog, names_unchecked) = if lookups.is_empty() {
         (None, None)
     } else {
@@ -500,11 +568,23 @@ async fn answer(
         (Some(check.catalog), unchecked)
     };
     let validation =
-        validate_condition(&json, catalog.as_ref().map(|c| c as &dyn Catalog), &*parser)
+        validate_condition(json, catalog.as_ref().map(|c| c as &dyn Catalog), &*parser)
             .map_err(unbuilt)?;
+    Ok((validation, names_unchecked))
+}
+
+/// The tool's answer (`QueryStructTelemetryTool._run`) for a document, its `boundDocument` set.
+async fn answer(
+    telemetry: &Telemetry,
+    clock: Arc<dyn Clock>,
+    installation: &str,
+    json: Json,
+) -> Result<QueryResponse, ApiError> {
+    let started = clock.now();
+    let (validation, names_unchecked) = checked(telemetry, &json).await?;
     let mut response = QueryResponse {
         ok: validation.ok,
-        errors: named_sets::presented_lines(telemetry.named_sets(), validation.errors),
+        errors: presented_lines(telemetry, validation.errors),
         parsed_filters: (!validation.parsed_filters.is_empty())
             .then_some(ParsedFilters(validation.parsed_filters)),
         eval_time: None,
@@ -536,7 +616,7 @@ async fn answer(
         ));
     }
     let now = clock.now();
-    let named_sets = named_sets::of_queries(telemetry.named_sets(), &doc.queries, now, &*parser)
+    let named_sets = named_set_members(telemetry, &doc.queries, now, &*parser())
         .map_err(|reason| not_built(format_args!("{reason}.")))?;
     let now_ts =
         Timestamp::from_unix_micros(now.timestamp_micros()).ok_or_else(ApiError::internal)?;
@@ -567,8 +647,13 @@ async fn answer(
         scope.clone(),
         doc,
         now_ts,
-        routing,
-        named_sets,
+        QueryOptions {
+            named_sets,
+            rollups: Some(routing),
+            ..QueryOptions::default()
+        },
+        CONDITION_TIME_BUDGET_SECONDS,
+        None,
     )
     .await?;
     super::rollup_log::plans(&ran.planned);
@@ -590,8 +675,7 @@ async fn answer(
         QueryEnd::Raised(error) => {
             // The document can't run: fix it. No plan.
             response.ok = false;
-            response.errors =
-                vec![named_sets::presented_error(telemetry.named_sets(), error).to_string()];
+            response.errors = vec![presented_error(telemetry, error).to_string()];
             return Ok(response);
         }
         QueryEnd::Failed(text) => {

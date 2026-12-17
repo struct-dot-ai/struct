@@ -1,0 +1,304 @@
+//! The dashboard routes through the router, as a request reaches them: the key each takes, the
+//! answers' shapes and cache policy, and a save whose panels run over the installation's
+//! telemetry.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use axum::body::Body;
+use axum::Router;
+use chrono::{DateTime, Utc};
+use http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use struct_api::auth::bootstrap::{ensure_admin_key, ensure_signing_secret, AdminKeySource};
+use struct_api::dashboards::service::Names;
+use struct_api::dashboards::{Dashboards, DashboardsConfig};
+use struct_api::store::dashboards::MemoryDashboards;
+use struct_api::store::telemetry::{MemoryTelemetry, Telemetry};
+use struct_api::store::MemoryStore;
+use struct_api::store::StoreError;
+use struct_api::time::FixedClock;
+use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
+
+fn now() -> DateTime<Utc> {
+    "2026-12-03T00:00:00Z".parse().unwrap()
+}
+
+struct Answer {
+    status: StatusCode,
+    cache: Option<String>,
+    json: Value,
+}
+
+async fn send(router: &Router, method: &str, path: &str, key: &str, body: Option<Value>) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {key}"));
+    let body = match body {
+        Some(body) => {
+            request = request.header("content-type", "application/json");
+            Body::from(body.to_string())
+        }
+        None => Body::empty(),
+    };
+    let response = router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let cache = response
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    Answer {
+        status,
+        cache,
+        json: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+/// A server whose dashboards are in memory and whose save checks read the installation's
+/// telemetry, with its administrator key.
+async fn server(web_url: Option<&str>) -> (Router, String) {
+    server_named(web_url, None).await
+}
+
+/// [`server`], its views naming people and keys with `names` when given.
+async fn server_named(web_url: Option<&str>, names: Option<Arc<dyn Names>>) -> (Router, String) {
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(FixedClock::new(now()));
+    let admin_key = struct_api::auth::keys::new_admin_key();
+    ensure_admin_key(
+        store.as_ref(),
+        clock.as_ref(),
+        AdminKeySource::Given(admin_key.clone()),
+    )
+    .await
+    .unwrap();
+    let signing_secret = ensure_signing_secret(store.as_ref(), None).await.unwrap();
+    let telemetry = Telemetry::new(Arc::new(MemoryTelemetry::default()));
+    let reader = telemetry.dashboard_reader("local");
+    let app = App::new(AppParts {
+        store,
+        clock,
+        signing_secret,
+        verify_only: Vec::new(),
+        config: ApiConfig::default(),
+    })
+    .with_observations_in_memory()
+    .with_telemetry(telemetry)
+    .with_dashboards({
+        let dashboards = Dashboards::new(
+            Arc::new(MemoryDashboards::new()),
+            DashboardsConfig {
+                web_url: web_url.map(str::to_owned),
+                ..DashboardsConfig::default()
+            },
+            reader,
+        );
+        match names {
+            Some(names) => dashboards.with_names(names),
+            None => dashboards,
+        }
+    });
+    (
+        router(InstallationKeys::new(app), Limits::default()),
+        admin_key,
+    )
+}
+
+fn board(title: &str) -> String {
+    json!({
+        "format":"struct.dashboard/v1", "title":title, "time":{"range":"1h"},
+        "queries":{"size":{"kind":"query","result":"scalar","queries":[
+            {"name":"n","signal":"traces","aggregation":"count()"}
+        ]}},
+        "panels":{"depth":{"type":"stat","query":"size"}}, "layout":[["depth"]]
+    })
+    .to_string()
+}
+
+async fn api_key(router: &Router, admin: &str, scopes: &[&str]) -> String {
+    let created = send(
+        router,
+        "POST",
+        "/api/api-keys/",
+        admin,
+        Some(json!({"name": "automation", "scopes": scopes})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.json);
+    created.json["token"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_saved_dashboard_is_served_through_the_routes() {
+    let (router, admin) = server(Some("https://struct.example")).await;
+    let created = send(
+        &router,
+        "POST",
+        "/api/dashboards",
+        &admin,
+        Some(json!({"document": board("Queue"), "visibility": "team"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json);
+    assert_eq!(created.cache.as_deref(), Some("private, no-store"));
+    let id = created.json["dashboard"]["dashboard"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created.json["link"],
+        format!("https://struct.example/dashboards/{id}")
+    );
+    let panel = &created.json["panels"][0];
+    assert_eq!(panel["panelId"], "depth");
+    assert_eq!(panel["queries"], json!(["size"]));
+    assert_ne!(panel["status"], "not_run");
+
+    let listed = send(&router, "GET", "/api/dashboards", &admin, None).await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.json);
+    assert_eq!(listed.json["dashboards"][0]["id"], id);
+
+    let read = send(
+        &router,
+        "GET",
+        &format!("/api/dashboards/{id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.json["documentText"], board("Queue"));
+
+    let versions = send(
+        &router,
+        "GET",
+        &format!("/api/dashboards/{id}/versions"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(versions.status, StatusCode::OK);
+    assert_eq!(versions.json["versions"].as_array().unwrap().len(), 1);
+
+    let home = send(
+        &router,
+        "PUT",
+        "/api/dashboard-home",
+        &admin,
+        Some(json!({"dashboardId": id})),
+    )
+    .await;
+    assert_eq!(home.status, StatusCode::OK, "{}", home.json);
+    assert_eq!(home.json["source"], "chosen");
+    let folders = send(&router, "GET", "/api/dashboard-folders", &admin, None).await;
+    assert_eq!(folders.status, StatusCode::OK, "{}", folders.json);
+}
+
+#[tokio::test]
+async fn a_key_reads_and_writes_only_with_its_dashboard_scopes() {
+    let (router, admin) = server(None).await;
+    let reader = api_key(&router, &admin, &["dashboards:read"]).await;
+    let writer = api_key(&router, &admin, &["dashboards:read", "dashboards:write"]).await;
+    let body = Some(json!({"document": board("Queue")}));
+
+    let refused = send(&router, "POST", "/api/dashboards", &reader, body.clone()).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(refused.json["detail"]["code"], "api_key_scope_required");
+
+    let created = send(&router, "POST", "/api/dashboards", &writer, body).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json);
+    let summary = &created.json["dashboard"]["dashboard"];
+    assert_eq!(summary["visibility"], "team");
+    let id = summary["id"].as_str().unwrap().to_owned();
+    assert_eq!(created.json["link"], format!("/dashboards/{id}"));
+
+    let listed = send(&router, "GET", "/api/dashboards", &reader, None).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.json["dashboards"][0]["id"], id);
+
+    // Visibility, deletion, the home and the folders take the administrator key: an API key is
+    // not one.
+    for (method, path) in [
+        ("DELETE", format!("/api/dashboards/{id}")),
+        ("GET", "/api/dashboard-home".to_owned()),
+        ("GET", "/api/dashboard-folders".to_owned()),
+    ] {
+        let answer = send(&router, method, &path, &writer, None).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_document_is_refused_and_nothing_is_saved() {
+    let (router, admin) = server(None).await;
+    let refused = send(
+        &router,
+        "POST",
+        "/api/dashboards",
+        &admin,
+        Some(json!({"document": "{\"format\": \"struct.dashboard/v1\"}"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.json["detail"]["code"], "dashboard_invalid");
+    let listed = send(&router, "GET", "/api/dashboards", &admin, None).await;
+    assert_eq!(listed.json["dashboards"], json!([]));
+}
+
+/// Everyone named by their id, upper-cased.
+struct Shouted;
+
+#[async_trait]
+impl Names for Shouted {
+    async fn people(
+        &self,
+        user_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        Ok(user_ids
+            .iter()
+            .map(|id| (id.clone(), id.to_uppercase()))
+            .collect())
+    }
+
+    async fn keys(
+        &self,
+        key_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        Ok(key_ids
+            .iter()
+            .map(|id| (id.clone(), id.to_uppercase()))
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn the_names_the_dashboards_are_given_name_their_people() {
+    let (router, admin) = server_named(None, Some(Arc::new(Shouted))).await;
+    let created = send(
+        &router,
+        "POST",
+        "/api/dashboards",
+        &admin,
+        Some(json!({"document": board("Queue")})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.json);
+    assert_eq!(
+        created.json["dashboard"]["dashboard"]["owner"]["name"],
+        "ADMIN"
+    );
+    let listed = send(&router, "GET", "/api/dashboards", &admin, None).await;
+    assert_eq!(listed.json["dashboards"][0]["updatedBy"]["name"], "ADMIN");
+}
