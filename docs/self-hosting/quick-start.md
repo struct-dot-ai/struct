@@ -68,6 +68,9 @@ docker exec struct rm /var/lib/struct/admin-key
 Struct stores only a hash of the key, so it cannot show it again. If you lose it, give Struct a new
 one: see [Keys](keys.md#the-administrator-key).
 
+To sign in as yourself, use the key once to make the first admin account: see
+[Accounts](accounts.md#make-the-first-admin).
+
 ## 4. Make an ingest key
 
 Applications send telemetry with an ingest key, never with the administrator key.
@@ -185,9 +188,11 @@ The duration is in milliseconds. A query that Struct cannot run answers `"ok": f
 
 ## Open the web app
 
-Open http://localhost:8080 in a browser and sign in with the administrator key from step 3. The
-key stays in the page's memory, so signing in again is needed after a reload. **Services** lists
-`checkout`; **Monitors**, **Observations**, **Dashboards** and **Explore** read the same API.
+Open http://localhost:8080 in a browser. The first time, Struct asks for the administrator key
+from step 3 to make the first admin account: enter it with your name, email address and a
+password. After that, sign in with your email address and password, and invite others from
+**Members** in the account menu (see [Accounts](accounts.md)). **Services** lists `checkout`;
+**Monitors**, **Observations**, **Dashboards** and **Explore** read the same API.
 
 ## Optional CLI access
 
@@ -207,6 +212,8 @@ to the same login command with `--with-token`. Check that the profile shows
 `self-hosted` and your server origin. An empty monitor list is normal on a new server.
 The CLI saves the verified key under the named profile. Run `struct --profile local logout`
 to remove the saved copy. Revoke the key on the server to invalidate it.
+Once you have an [account](accounts.md), add `--device` to the login command instead to sign the
+CLI in as yourself with a code you approve in the web app.
 
 ## Next
 

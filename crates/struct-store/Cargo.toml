@@ -94,5 +94,9 @@ name = "metric_scrape_postgres"
 required-features = ["api"]
 
 [[test]]
+name = "synthetic_postgres"
+required-features = ["api"]
+
+[[test]]
 name = "band_training_postgres"
 required-features = ["band-training"]

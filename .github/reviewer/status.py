@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +17,10 @@ def change(method, path, **data):
         args += ["--input", "-"]
     response = subprocess.run(args, input=json.dumps(data), text=True, capture_output=True, timeout=30)
     if response.returncode:
-        raise RuntimeError(f"GitHub could not update {path}")
+        # Never print raw API output. Keep the status for diagnosing failed writes.
+        code = re.search(r"\(HTTP ([1-5][0-9]{2})\)", response.stderr)
+        suffix = f" (HTTP {code[1]})" if code else ""
+        raise RuntimeError(f"GitHub could not update {path}{suffix}")
     return json.loads(response.stdout or "{}")
 
 

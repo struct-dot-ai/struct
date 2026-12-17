@@ -4,7 +4,6 @@ import { generate } from 'orval';
 
 const root = process.env.STRUCT_CLI_CONTRACTS || '../contracts/cli';
 await mkdir('src/generated', { recursive: true });
-const operations = {};
 for (const kind of ['cloud', 'core']) {
   const path = resolve(root, kind + '.json');
   const target = JSON.parse(await readFile(path, 'utf8'));
@@ -12,8 +11,8 @@ for (const kind of ['cloud', 'core']) {
     throw Error('Expected a projected CLI contract at ' + path);
   }
   const ids = new Set();
-  operations[kind] = Object.entries(target.paths).flatMap(([route, item]) =>
-    Object.entries(item).map(([method, op]) => {
+  Object.values(target.paths).forEach((item) =>
+    Object.values(item).forEach((op) => {
       const id = op.operationId;
       const allowed =
         kind === 'cloud'
@@ -21,7 +20,6 @@ for (const kind of ['cloud', 'core']) {
           : op['x-struct-status'] === 'first_release' && op['x-struct-credential'];
       if (!allowed || !id || ids.has(id)) throw Error('Unexpected operation in ' + path);
       ids.add(id);
-      return [method.toUpperCase(), route];
     })
   );
   JSON.stringify(target, (key, value) => {
@@ -46,12 +44,29 @@ for (const kind of ['cloud', 'core']) {
   });
 }
 
-// Cloud serves the shared methods on its observability origin. Cloud-only
-// operations, including usage and archive, stay on the primary origin.
-const shared = operations.core.filter(([method, path]) =>
-  operations.cloud.some(([verb, route]) => verb === method && path === route)
-);
+// The two clients expose different subsets. Cloud routing follows the public
+// endpoint inventory, including operations used only by the Cloud client.
+const inventory = new URL('../../crates/struct-api/contract/endpoints.json', import.meta.url);
+const { format, base_path, endpoints } = JSON.parse(await readFile(inventory, 'utf8'));
+if (format !== 'struct-api-contract/1' || base_path !== '/api') {
+  throw Error('Unexpected API endpoint inventory');
+}
+
+// New groups stay on the main API until Cloud serves them on the observability origin.
+const hostedGroups = new Set([
+  'api-keys',
+  'dashboards',
+  'ingest-keys',
+  'monitors',
+  'notification-groups',
+  'observations',
+  'slos',
+  'telemetry',
+]);
+const routes = endpoints
+  .filter(({ group, status }) => hostedGroups.has(group) && status === 'first_release')
+  .map(({ method, path }) => [method, path]);
 await writeFile(
   'src/generated/routes.ts',
-  'export const OBSERVABILITY_ROUTES = ' + JSON.stringify(shared) + ' as const;\n'
+  'export const OBSERVABILITY_ROUTES = ' + JSON.stringify(routes) + ' as const;\n'
 );
