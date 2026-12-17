@@ -4,7 +4,7 @@ import { ApiError } from '../api';
 import { json, stubServer } from '../test/server';
 import { exploreApi, exploreTransport } from './api';
 
-const KEY = 'test-key-not-real';
+const CSRF = 'csrf-synthetic';
 const document: ExploreDocument = {
   version: 'struct-condition/1',
   kind: 'query',
@@ -14,9 +14,9 @@ const document: ExploreDocument = {
 };
 
 describe('exploreApi', () => {
-  it('sends each telemetry read to its route under the key, with its signal', async () => {
+  it('sends each telemetry read to its route with the session, and the CSRF token on a POST', async () => {
     const sent = stubServer(({ url }) => json(200, { url }));
-    const api = exploreApi(KEY);
+    const api = exploreApi(CSRF);
     const { signal } = new AbortController();
     await api.queryTelemetry({ document }, { signal });
     await api.describeTelemetry({ signal: 'logs', field: 'service.name', page: 2 }, { signal });
@@ -37,7 +37,10 @@ describe('exploreApi', () => {
       ],
     ]);
     for (const { init } of sent) {
-      expect(new Headers(init.headers).get('Authorization')).toBe(`Bearer ${KEY}`);
+      const headers = new Headers(init.headers);
+      expect(headers.get('Authorization')).toBeNull();
+      expect(headers.get('x-struct-csrf')).toBe(init.method === 'POST' ? CSRF : null);
+      expect(init.credentials).toBe('same-origin');
       expect(init.signal).toBeDefined();
     }
   });
@@ -50,7 +53,7 @@ describe('exploreApi', () => {
           headers: { 'Content-Type': 'application/json', 'Retry-After': '7' },
         })
     );
-    const refused = exploreApi(KEY).queryTelemetry({ document });
+    const refused = exploreApi(CSRF).queryTelemetry({ document });
     await expect(refused).rejects.toBeInstanceOf(ApiError);
     await expect(refused).rejects.toMatchObject({ status: 429, retryAfter: 7 });
   });

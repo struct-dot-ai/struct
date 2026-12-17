@@ -3,8 +3,9 @@
 //! when it names PgBouncer (README.md, "Tests that need PostgreSQL").
 //!
 //! One scenario runs against `struct-api`'s in-memory store and against `PgAccountStore`, and the
-//! two must answer alike, call for call. The rest are what only a database can show: setups and
-//! demotions racing, and a publication's recheck of a person's session.
+//! two must answer alike, call for call, and so must a scenario of the CLI's device codes. The rest
+//! are what only a database can show: setups and demotions racing, and a publication's recheck of
+//! a person's session.
 
 use std::fmt::Debug;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::Connection;
 use struct_api::accounts::{
-    AccountStore, Guarded, LinkKind, LinkRecord, MemoryAccounts, Redeemed, Role, SessionRecord,
-    UserRecord,
+    AccountStore, DeviceCodeRecord, DeviceStatus, Guarded, LinkKind, LinkRecord, MemoryAccounts,
+    Redeemed, Role, SessionKind, SessionRecord, UserRecord,
 };
 use struct_api::auth::keys::key_hash;
 use struct_store::{
@@ -113,12 +114,38 @@ fn user(id: &str, email: &str, role: Role) -> UserRecord {
 fn session(id: &str, user_id: &str, created: i64) -> SessionRecord {
     SessionRecord {
         id: id.into(),
+        kind: SessionKind::Browser,
         user_id: user_id.into(),
         token_hash: key_hash(&format!("token-{id}")),
         csrf_hash: key_hash(&format!("csrf-{id}")),
         created_at: at(created),
         last_seen_at: at(created),
         expires_at: at(created + 7 * 86_400),
+    }
+}
+
+fn device(id: &str, created: i64) -> DeviceCodeRecord {
+    DeviceCodeRecord {
+        id: id.into(),
+        device_code_hash: key_hash(&format!("device-{id}")),
+        user_code_hash: key_hash(&format!("user-{id}")),
+        client_id: "struct-cli".into(),
+        device_name: Some(format!("Struct CLI on {id}")),
+        status: DeviceStatus::Pending,
+        user_id: None,
+        interval_seconds: 5,
+        last_polled_at: None,
+        created_at: at(created),
+        expires_at: at(created + 600),
+        decided_at: None,
+    }
+}
+
+fn cli_session(id: &str, created: i64) -> SessionRecord {
+    SessionRecord {
+        kind: SessionKind::Cli,
+        user_id: String::new(),
+        ..session(id, "", created)
     }
 }
 
@@ -459,6 +486,185 @@ async fn scenario(store: &dyn AccountStore) -> Vec<String> {
     store.delete_session("ses_3").await.unwrap();
     note(&mut seen, "count", store.count_users().await.unwrap());
     seen
+}
+
+async fn device_scenario(store: &dyn AccountStore) -> Vec<String> {
+    let mut seen = Vec::new();
+    fn note(seen: &mut Vec<String>, what: &str, value: impl Debug) {
+        seen.push(format!("{what}: {value:?}"));
+    }
+    store
+        .insert_first_user(user("u1", "ada@example.com", Role::Admin))
+        .await
+        .unwrap();
+    let hash = |id: &str, kind: &str| key_hash(&format!("{kind}-{id}"));
+    for id in ["dev_a", "dev_b", "dev_c"] {
+        note(
+            &mut seen,
+            &format!("insert {id}, at most 2 waiting"),
+            store
+                .insert_device_code(device(id, 0), 2, at(0))
+                .await
+                .unwrap(),
+        );
+    }
+    note(
+        &mut seen,
+        "pending a",
+        store
+            .pending_device_code(&hash("dev_a", "user"), at(10))
+            .await
+            .unwrap(),
+    );
+    for (what, second) in [("poll", 10), ("poll early", 12), ("poll after 10 s", 30)] {
+        note(
+            &mut seen,
+            what,
+            store
+                .poll_device_code(
+                    &hash("dev_a", "device"),
+                    cli_session("ses_x", second),
+                    at(second),
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    note(
+        &mut seen,
+        "approve a",
+        store
+            .decide_device_code(&hash("dev_a", "user"), "u1", true, at(40))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "approve a again",
+        store
+            .decide_device_code(&hash("dev_a", "user"), "u1", true, at(41))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "deny b",
+        store
+            .decide_device_code(&hash("dev_b", "user"), "u1", false, at(42))
+            .await
+            .unwrap()
+            .map(|d| d.status),
+    );
+    note(
+        &mut seen,
+        "redeem a",
+        store
+            .poll_device_code(&hash("dev_a", "device"), cli_session("ses_cli", 50), at(50))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "cli session",
+        store.session_by_id("ses_cli").await.unwrap(),
+    );
+    note(
+        &mut seen,
+        "redeem a again",
+        store
+            .poll_device_code(&hash("dev_a", "device"), cli_session("ses_y", 70), at(70))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "poll b",
+        store
+            .poll_device_code(&hash("dev_b", "device"), cli_session("ses_z", 70), at(70))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "unknown",
+        store
+            .poll_device_code(&hash("dev_q", "device"), cli_session("ses_q", 70), at(70))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "insert c once none waits",
+        store
+            .insert_device_code(device("dev_c", 100), 2, at(100))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "expired c",
+        store
+            .poll_device_code(&hash("dev_c", "device"), cli_session("ses_c", 701), at(701))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "expired c is not pending",
+        store
+            .pending_device_code(&hash("dev_c", "user"), at(701))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "insert d a day later",
+        store
+            .insert_device_code(device("dev_d", 90_000), 2, at(90_000))
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "a day-old code is gone",
+        store
+            .poll_device_code(
+                &hash("dev_b", "device"),
+                cli_session("ses_w", 90_000),
+                at(90_000),
+            )
+            .await
+            .unwrap(),
+    );
+    note(
+        &mut seen,
+        "the cli session stays",
+        store
+            .session_by_id("ses_cli")
+            .await
+            .unwrap()
+            .map(|(s, _)| s.kind),
+    );
+    seen
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn postgres_answers_the_device_scenario_as_memory_does() {
+    let db = TestDb::create("accounts_devices").await;
+    let memory = device_scenario(&MemoryAccounts::new()).await;
+    let postgres = device_scenario(&db.store()).await;
+    for (left, right) in memory.iter().zip(&postgres) {
+        assert_eq!(left, right);
+    }
+    assert_eq!(memory.len(), postgres.len());
+    assert!(
+        memory
+            .iter()
+            .any(|line| line.starts_with("redeem a: Redeemed")),
+        "{memory:#?}"
+    );
+    db.finish().await;
 }
 
 #[tokio::test]

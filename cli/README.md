@@ -4,7 +4,7 @@
 
 ## Struct Cloud
 
-Without overrides the target is Struct Cloud at `https://api.struct.ai`. Shared observability operations use `https://obs-api.struct.ai`. Account, Agent and other Cloud operations use the main API.
+Without overrides the target is Struct Cloud at `https://api.struct.ai`. Dashboard and other observability requests use `https://obs-api.struct.ai`. Account, Agent and other Cloud operations use the main API.
 
 ```sh
 struct profile show
@@ -21,7 +21,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 
 ## Self-hosted Struct
 
-Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`.
+Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
 struct login --profile local --mode self-hosted --server http://localhost:8080
@@ -144,7 +144,7 @@ struct monitors list --json
 
 ## Build and verify
 
-Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. No server checkout, service account or running server is needed.
+Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
 
 Offline guides come from the public docs tree (`../docs` when unified, otherwise `../external-docs` and `../docs/self-hosting`). Set `STRUCT_CLI_DOCS` to build against another reviewed public docs root. The public SIL reference supplies the worked examples. Generated files stay out of version control.
 

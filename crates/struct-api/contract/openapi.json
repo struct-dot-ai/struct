@@ -9477,6 +9477,172 @@
         "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
+    },
+    "/oauth/device/authorize": {
+      "post": {
+        "operationId": "authorize_device_oauth_device_authorize_post",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceAuthorizationForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceAuthorization"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "RFC 6749 error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many device codes waiting (Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "none"
+      }
+    },
+    "/oauth/token": {
+      "post": {
+        "operationId": "device_token_oauth_token_post",
+        "requestBody": {
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceTokenForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "RFC 6749 error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OAuthError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "none"
+      }
+    },
+    "/oauth/device/verify": {
+      "post": {
+        "operationId": "verify_device_oauth_device_verify_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceVerificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceVerification"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
+    "/oauth/device/approve": {
+      "post": {
+        "operationId": "approve_device_oauth_device_approve_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeviceApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeviceApprovalResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
     }
   },
   "components": {
@@ -21627,6 +21793,227 @@
           "removed"
         ],
         "description": "The person removed."
+      },
+      "DeviceAuthorizationForm": {
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "enum": [
+              "struct-cli"
+            ]
+          },
+          "scope": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "Space-separated: read, write, admin. The token acts with its person's role whatever it asks."
+          },
+          "device_name": {
+            "type": "string",
+            "maxLength": 100,
+            "description": "Shown when approving, such as Struct CLI on build-7."
+          }
+        },
+        "type": "object",
+        "required": [
+          "client_id"
+        ],
+        "description": "RFC 8628 device authorization request."
+      },
+      "DeviceAuthorization": {
+        "properties": {
+          "device_code": {
+            "type": "string"
+          },
+          "user_code": {
+            "type": "string"
+          },
+          "verification_uri": {
+            "type": "string"
+          },
+          "verification_uri_complete": {
+            "type": "string"
+          },
+          "expires_in": {
+            "type": "integer"
+          },
+          "interval": {
+            "type": "integer"
+          }
+        },
+        "type": "object",
+        "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "verification_uri_complete",
+          "expires_in",
+          "interval"
+        ],
+        "description": "RFC 8628 device authorization response."
+      },
+      "DeviceTokenForm": {
+        "properties": {
+          "grant_type": {
+            "type": "string",
+            "enum": [
+              "urn:ietf:params:oauth:grant-type:device_code"
+            ]
+          },
+          "device_code": {
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string",
+            "enum": [
+              "struct-cli"
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "grant_type",
+          "device_code",
+          "client_id"
+        ],
+        "description": "RFC 8628 device access token request."
+      },
+      "DeviceTokenResponse": {
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "A CLI session's token (ut-), sent as a bearer key."
+          },
+          "token_type": {
+            "type": "string",
+            "enum": [
+              "Bearer"
+            ]
+          },
+          "expires_in": {
+            "type": "integer"
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "scope"
+        ],
+        "description": "The CLI's token, once its device code is approved. Before then: 400 with error authorization_pending, slow_down, access_denied, expired_token or invalid_grant."
+      },
+      "DeviceVerificationRequest": {
+        "properties": {
+          "userCode": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "As shown by the CLI, such as BCDF-GHJK; case, spaces and the dash do not matter."
+          }
+        },
+        "type": "object",
+        "required": [
+          "userCode"
+        ],
+        "description": "A user code typed in the web app."
+      },
+      "DeviceVerification": {
+        "properties": {
+          "userCode": {
+            "type": "string"
+          },
+          "clientId": {
+            "type": "string"
+          },
+          "deviceName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "type": "object",
+        "required": [
+          "userCode",
+          "clientId",
+          "deviceName",
+          "createdAt",
+          "expiresAt"
+        ],
+        "description": "The device code waiting for approval."
+      },
+      "DeviceApprovalRequest": {
+        "properties": {
+          "userCode": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "description": "As shown by the CLI, such as BCDF-GHJK; case, spaces and the dash do not matter."
+          },
+          "approved": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "userCode",
+          "approved"
+        ],
+        "description": "Approve or deny a user code for yourself."
+      },
+      "DeviceApprovalResult": {
+        "properties": {
+          "userCode": {
+            "type": "string"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "deviceName": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "userCode",
+          "approved",
+          "deviceName"
+        ],
+        "description": "The decision."
+      },
+      "OAuthError": {
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        },
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "description": "RFC 6749 error."
       }
     }
   }

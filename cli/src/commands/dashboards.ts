@@ -4,8 +4,8 @@
  * written, checks every save against the workspace's telemetry and runs each panel once; the
  * CLI prints what each panel showed and how each of its queries was read (rollups or raw rows,
  * rows read, seconds). `get` prints the document, so `get > d.json`, an edit and
- * `update --file d.json` round-trip. Validation, access and the `explore_dashboards` gate stay
- * on the server; every refusal keeps the server's `code`.
+ * `update --file d.json` round-trip. The server validates each document and checks access.
+ * Every refusal keeps the server’s `code`.
  */
 
 import {
@@ -92,8 +92,8 @@ const issueLine = (issue: DashboardIssue) =>
   `  ${plainText(issue.where || '/')}: ${plainText(issue.problem)}`;
 
 /**
- * Every refusal keeps the server's code (`dashboards_disabled`, `dashboard_not_found`,
- * `dashboard_conflict`, …). A document Struct can't save (`dashboard_invalid`) lists each
+ * Every refusal keeps the server's code (`dashboard_not_found`, `dashboard_conflict`, …).
+ * A document Struct can't save (`dashboard_invalid`) lists each
  * problem at its JSON Pointer, in the message and as `errors`/`warnings` in the JSON error.
  */
 function dashboardError(error: unknown): unknown {
