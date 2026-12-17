@@ -17,6 +17,7 @@
 //! [`Deployment`]'s to answer, and what it counts is the [`Counts`]'; each is given the batch's
 //! context. One installation answers the same for every batch.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
@@ -26,8 +27,11 @@ use std::time::{Duration, Instant};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use struct_observation_codec::Definition;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::clickhouse::{CatalogCache, ClickHouse};
+use crate::collector;
+use crate::combine;
 use crate::definitions::LookupFailed;
 use crate::process::{self, Letter, Processed};
 use crate::settings;
@@ -100,6 +104,15 @@ impl<N> Shared<'_, N> {
 pub struct Window {
     pub per_partition: usize,
     pub bytes_per_partition: usize,
+}
+
+impl Window {
+    /// No window: every batch the source hands out starts at once. For a source that already
+    /// bounds what its batches hold, as one installation's in-process queue does by its bytes.
+    pub const UNBOUNDED: Window = Window {
+        per_partition: usize::MAX,
+        bytes_per_partition: usize::MAX,
+    };
 }
 
 impl Default for Window {
@@ -421,8 +434,8 @@ impl Pending {
 }
 
 /// Hand one record to its sink, which copies it into its own bounded queue, and return the
-/// acknowledgement to wait for. Waits while that queue is full, so the consumer never holds more
-/// than one built request or envelope at a time, taking completed deliveries meanwhile.
+/// acknowledgement to wait for. While that queue is full, this batch holds one built request or
+/// envelope and takes completed deliveries.
 async fn enqueue<D>(
     mut submit: impl FnMut() -> Result<D, Refused>,
     pending: &mut Pending,
@@ -446,7 +459,7 @@ async fn enqueue<D>(
 /// dead letter is built only when it is written, and the rate bound is applied to each letter at
 /// the moment it is written.
 async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
-    otlp: &O,
+    otlp: &Otlp<'_, O>,
     dead_letters: &L,
     context: &C,
     processed: &Processed<'_>,
@@ -455,7 +468,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
 ) {
     let mut items: Vec<Item> = (0..processed.request_count()).map(Item::Request).collect();
     items.extend((0..processed.point_request_count()).map(Item::PointRequest));
-    if processed.metrics.is_some() {
+    if processed.deferred_metrics || processed.metrics.is_some() {
         items.push(Item::Metrics);
     }
     let mut pending = Pending::since(started);
@@ -510,15 +523,18 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                 .await;
             }
             otlp_item => {
-                let Some((signal, bytes)) = build(processed, otlp_item) else {
+                let Some(request) = otlp.build(processed, otlp_item).await else {
                     continue;
                 };
-                let what = format!("write to {}", otlp.name(signal));
+                let what = format!("write to {}", otlp.sink.name(request.signal));
                 paced_write::<C, N, _>(
                     started,
                     &what,
                     context,
-                    || otlp.write_once(context, signal, &bytes),
+                    || {
+                        otlp.sink
+                            .write_once(context, request.signal, &request.bytes)
+                    },
                     None,
                 )
                 .await;
@@ -568,35 +584,131 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
     let event_columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
     let span_columns = typed::columns(prefix.columns, &typed::SPAN_COLUMNS);
     let (event_columns, span_columns) = (&event_columns, &span_columns);
-    let events = (0..processed.event_insert_count()).map(|index| {
-        futures::future::Either::Left(until_ok_since(
-            started,
-            "insert into observation_events",
-            move || {
-                writer.clickhouse.insert(
-                    typed::EVENTS,
-                    event_columns,
-                    processed.event_insert_bytes(index),
-                    move || processed.event_insert(index),
-                )
-            },
-        ))
-    });
     let spans = (0..processed.span_insert_count()).map(|index| {
-        futures::future::Either::Right(until_ok_since(
-            started,
-            "insert into observation_spans",
-            move || {
-                writer.clickhouse.insert(
-                    typed::SPANS,
-                    span_columns,
-                    processed.span_insert_bytes(index),
-                    move || processed.span_insert(index),
-                )
-            },
-        ))
+        until_ok_since(started, "insert into observation_spans", move || {
+            writer.clickhouse.insert(
+                typed::SPANS,
+                span_columns,
+                processed.span_insert_bytes(index),
+                move || processed.span_insert(index),
+            )
+        })
     });
-    futures::future::join_all(events.chain(spans)).await;
+    let events = async {
+        let count = processed.event_insert_count();
+        if count == 0 {
+            return;
+        }
+        let Some(combiner) = writer.clickhouse.combiner() else {
+            futures::future::join_all((0..count).map(|index| {
+                until_ok_since(started, "insert into observation_events", move || {
+                    writer.clickhouse.insert(
+                        typed::EVENTS,
+                        event_columns,
+                        processed.event_insert_bytes(index),
+                        move || processed.event_insert(index),
+                    )
+                })
+            }))
+            .await;
+            return;
+        };
+
+        // Reserve before claiming the seed. A duplicate can wait for us holding bytes,
+        // so the owner must never need another reservation. Repairs build one insert at
+        // a time and reuse this space, including across position checks and retries.
+        let bytes = (0..count)
+            .map(|index| processed.event_insert_bytes(index))
+            .max()
+            .expect("nonempty event plan");
+        let held = until_ok_since(started, "reserve event rows", || {
+            writer.clickhouse.reserve(bytes)
+        })
+        .await;
+        // The whole plan owns the seed. Only a single insert can travel in a group.
+        let written = if let Some(mut rows) = processed.event_rows() {
+            rows.held = Some(held);
+            combiner.write(event_columns, rows).await
+        } else {
+            let (seed, positions) = processed.event_identity();
+            combiner.claim_separate(seed, positions, held).await
+        };
+        if let combine::Written::Separately(recovery) = written {
+            let inserted = write_missing(
+                writer,
+                combiner,
+                processed,
+                event_columns,
+                &recovery,
+                started,
+            )
+            .await;
+            recovery.stored(inserted);
+        }
+    };
+    futures::future::join(events, futures::future::join_all(spans)).await;
+}
+
+/// After a partial commit, rebuild only the missing positions under the same reservation.
+/// An empty flush can confirm only the current insert. Later inserts may still be missing.
+async fn write_missing(
+    writer: &TypedWriter,
+    combiner: &combine::Combiner,
+    processed: &Processed<'_>,
+    columns: &[(&str, &str)],
+    recovery: &combine::Recovery,
+    started: Instant,
+) -> bool {
+    let seed = recovery.seed();
+    let clickhouse = &writer.clickhouse;
+    let mut stored = until_ok_since(started, "read stored positions", || {
+        combiner.stored_positions(clickhouse, seed)
+    })
+    .await;
+    let mut remaining = recovery.positions.as_slice();
+    let mut inserted = false;
+    for index in 0..processed.event_insert_count() {
+        let (positions, rest) = remaining.split_at(processed.event_insert_rows(index));
+        remaining = rest;
+        while let Some(body) = processed.missing_event_insert(index, &stored) {
+            let body = bytes::Bytes::from(body);
+            let body = &body;
+            let previous = &stored;
+            let progress = until_ok_since(
+                started,
+                "insert into observation_events (missing rows)",
+                || async move {
+                    let attempt = body.clone().into();
+                    let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
+                    let result = combine::send_events(clickhouse, send).await;
+                    let Err(error) = result else {
+                        return Ok(None);
+                    };
+                    let saved = until_ok_since(started, "verify repaired positions", || {
+                        combiner.stored_positions(clickhouse, seed)
+                    })
+                    .await;
+                    if positions.iter().all(|p| saved.contains(p)) {
+                        return Ok(None);
+                    }
+                    for position in positions {
+                        if saved.contains(position) && !previous.contains(position) {
+                            return Ok(Some(saved));
+                        }
+                    }
+                    Err(error)
+                },
+            )
+            .await;
+            inserted = true;
+            let Some(saved) = progress else {
+                break;
+            };
+            stored.extend(saved);
+        }
+    }
+    debug_assert!(remaining.is_empty());
+    inserted
 }
 
 /// Insert the catalog rows of `keys` a batch owns, one insert per table, in parallel, each
@@ -656,36 +768,69 @@ pub async fn write_catalogs(
     futures::future::join_all(writes).await;
 }
 
-/// Build one OTLP item's bytes now.
-fn build(processed: &Processed<'_>, item: Item) -> Option<(Signal, Vec<u8>)> {
-    let built = match item {
-        Item::Request(index) => processed.request(index).map(|bytes| (Signal::Logs, bytes)),
-        Item::PointRequest(index) => processed
-            .point_request(index)
-            .map(|bytes| (Signal::Metrics, bytes)),
-        Item::Metrics => processed
-            .metrics
-            .clone()
-            .map(|bytes| (Signal::Metrics, bytes)),
-        Item::Letter(_) => None,
-    };
-    if built.is_none() {
-        tracing::error!("Observation consumer could not build a planned request");
-    }
-    built
+/// The collector limits the copies it accepts, but a full queue leaves the original with
+/// the caller. Without a partition window, bound those originals across all batches too.
+struct Otlp<'a, O> {
+    sink: &'a O,
+    builds: Option<Semaphore>,
 }
 
-/// Build one OTLP item and hand it to the OTLP sink; its bytes are dropped once the sink has
-/// copied them.
+struct Request<'a> {
+    signal: Signal,
+    bytes: Cow<'a, [u8]>,
+    _permit: Option<SemaphorePermit<'a>>,
+}
+
+impl<O> Otlp<'_, O> {
+    /// Reserve before expanding a request. Keep the permit for as long as we hold its bytes,
+    /// including a wait for queue space or a rebuild for the retrying writer.
+    async fn build<'a>(&'a self, processed: &'a Processed<'_>, item: Item) -> Option<Request<'a>> {
+        let permit = match &self.builds {
+            Some(builds) => Some(builds.acquire().await.expect("never closed")),
+            None => None,
+        };
+        let built = match item {
+            Item::Request(index) => processed
+                .request(index)
+                .map(|bytes| (Signal::Logs, Cow::Owned(bytes))),
+            Item::PointRequest(index) => processed
+                .point_request(index)
+                .map(|bytes| (Signal::Metrics, Cow::Owned(bytes))),
+            Item::Metrics if processed.deferred_metrics => processed
+                .build_header_metrics()
+                .map(|bytes| (Signal::Metrics, Cow::Owned(bytes))),
+            Item::Metrics => processed
+                .metrics
+                .as_deref()
+                .map(|bytes| (Signal::Metrics, Cow::Borrowed(bytes))),
+            Item::Letter(_) => None,
+        };
+        let Some((signal, bytes)) = built else {
+            tracing::error!("Observation consumer could not build a planned request");
+            return None;
+        };
+        Some(Request {
+            signal,
+            bytes,
+            _permit: permit,
+        })
+    }
+}
+
+/// Release build capacity as soon as the sink copies the request, before its acknowledgement.
 async fn send_otlp<C, O: OtlpSink<C>>(
-    otlp: &O,
+    otlp: &Otlp<'_, O>,
     context: &C,
     processed: &Processed<'_>,
     item: Item,
     pending: &mut Pending,
 ) -> Result<O::Delivery, ()> {
-    let (signal, bytes) = build(processed, item).ok_or(())?;
-    enqueue(|| otlp.submit(context, signal, &bytes), pending).await
+    let request = otlp.build(processed, item).await.ok_or(())?;
+    enqueue(
+        || otlp.sink.submit(context, request.signal, &request.bytes),
+        pending,
+    )
+    .await
 }
 
 /// Take, write and acknowledge batches until `stop` resolves or the source ends, with the default
@@ -777,6 +922,11 @@ pub async fn run_window<'s, S, D, O, L, N>(
     L: DeadLetterSink<S::Context>,
     N: Counts<S::Context>,
 {
+    let otlp = Otlp {
+        sink: otlp,
+        builds: (window == Window::UNBOUNDED)
+            .then(|| Semaphore::new(collector::REQUESTS_IN_FLIGHT)),
+    };
     let counts = Shared(Mutex::new(counts));
     let definitions = DefinitionBound::new(settings::DEFINITION_BYTES_IN_FLIGHT);
     let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
@@ -810,7 +960,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                     lane.start(&batch, taken);
                     in_flight.push(written(
                         deployment,
-                        otlp,
+                        &otlp,
                         dead_letters,
                         &counts,
                         typed,
@@ -831,7 +981,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                     lane.start(&batch, taken);
                     in_flight.push(written(
                         deployment,
-                        otlp,
+                        &otlp,
                         dead_letters,
                         &counts,
                         typed,
@@ -875,8 +1025,9 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 let Some(lane) = lanes.get_mut(&partition) else {
                     continue;
                 };
-                if let Some(slot) = lane.batches.iter_mut().find(|(taken, _)| *taken == id) {
-                    slot.1 = Some(batch);
+                // A lane holds its batches in the order they were taken, so by ascending ID.
+                if let Ok(slot) = lane.batches.binary_search_by_key(&id, |(taken, _)| *taken) {
+                    lane.batches[slot].1 = Some(batch);
                 }
                 // Acknowledge the partition's written batches up to the first that is not.
                 while lane.batches.front().is_some_and(|(_, batch)| batch.is_some()) {
@@ -979,7 +1130,7 @@ impl Drop for Held<'_> {
 #[allow(clippy::too_many_arguments)]
 async fn written<B, D, O, L, N>(
     deployment: &D,
-    otlp: &O,
+    otlp: &Otlp<'_, O>,
     dead_letters: &L,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
@@ -1012,7 +1163,7 @@ where
 /// Resolve, process and write one batch; the loop acknowledges it in its partition's order.
 async fn handle<B, D, O, L, N>(
     deployment: &D,
-    otlp: &O,
+    otlp: &Otlp<'_, O>,
     dead_letters: &L,
     batch: &B,
     counts: &Shared<'_, N>,
@@ -1046,12 +1197,13 @@ async fn handle<B, D, O, L, N>(
     })
     .await;
     let processed = match verdict {
-        Verdict::Check(definitions) => process::process(
+        Verdict::Check(definitions) => process::process_for_delivery(
             payload,
             batch.origin(),
             deployment.prefix(context),
             &definitions,
             settings::MAX_REQUEST_BYTES,
+            otlp.builds.is_some(),
         ),
         Verdict::Refuse(why) => process::refuse_whole(payload, batch.origin(), why),
     };

@@ -174,3 +174,82 @@ See `an_adaptive_flush_replaces_the_fixed_window_in_every_insert`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+
+## OBS-READ-6 — Bound the in-process writer by inserts and built bytes
+
+Without Kafka, the server's in-process queue is a single partition whose bytes already bound the
+batches in flight. The consumer therefore starts every batch the queue hands out at once, without
+the per-partition window of 16 batches and 256 KiB. Its writer holds at most
+`STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes of insert bodies (1 GiB by default). Event rows are
+several times larger than the compact batches the queue counts, so every body reserves its bytes
+before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
+inserts and 64 MiB stay in place.
+
+The byte setting counts insert bodies only, not the server's total memory. The queue's batches,
+request bodies and working memory come on top of it. Size the server's memory for both.
+
+See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
+`with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
+`insert_bodies_wait_for_room_in_their_byte_bound` and
+`combined_rows_are_built_only_within_the_writers_byte_bound`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+
+## OBS-READ-7 — Store each combined batch once by its seed
+
+Without Kafka, one process sees every batch. It combines the event rows of batches arriving within
+20 ms, up to 16 MiB, into one `observation_events` insert. A batch whose events need more than one
+insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of its body, but a
+resent batch lands in a different group with a different body. The writer therefore recognises
+batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
+
+- A group spans at most 100 distinct UTC record days and 65,536 rows. A batch that would cross the limit
+  starts the next group intact.
+- Wait for a concurrent insert of the same seed. Only acknowledge it directly when the accepted
+  record positions match. When more definitions become available, check stored positions and
+  write just the missing events.
+- A stored seed is remembered for 300 s, and the 10,000 most recently stored seeds are remembered
+  whatever their age. Without combining, the table's own deduplication remembers the last 10,000
+  inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
+  that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
+  is dropped. One resent later than both may be stored twice.
+- On first use, the writer waits until ClickHouse holds no insert into this database's events table.
+  It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
+  interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
+  seeds across all retained rows. After restart it checks the actual stored positions on a resend.
+  Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
+  uncached seeds until the retention period ends and the floor has been rebuilt. At most four
+  storage reads run at a time. Migration 0041 adds a Bloom filter on `BatchSeed` for point
+  lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
+  Once the cache may omit stored seeds, check each new group against that index in chunks of
+  at most 1,000 seeds. Verify matches individually before combining the remaining batches.
+  This costs an extra read but avoids treating a silent duplicate as a new write.
+- Charge the destination buffer while copying a group. If there is no room, restore each batch's
+  header in its original allocation and send it individually.
+- On a lost acknowledgement, pause new event writes and drain pending inserts before
+  checking stored positions. A later partition can still be committing. If some positions
+  committed, each producer repairs just its missing rows under the group's byte reservation.
+  When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
+  dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
+  counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
+  stored once all its rows are there. If the recent count falls short, check the original
+  positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
+
+Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
+same resent batch, so this holds only where one server writes the table.
+
+See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
+`a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
+`batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once`,
+`a_seed_past_its_retention_is_written_again`,
+`combined_writer_round_trips_real_rows_and_reloads_their_positions`,
+`restart_recognises_a_seed_among_the_newest_even_after_eight_days`,
+`recovery_keeps_its_bytes_while_reading_positions_under_saturation`,
+`a_resent_batch_writes_the_event_whose_definition_arrived_later`,
+`a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
+`a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)

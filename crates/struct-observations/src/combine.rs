@@ -1,0 +1,976 @@
+//! The combined event writer, for one installation's server without Kafka: batches' event rows
+//! go into one `observation_events` insert per group, whatever arrived within [`Combine::wait`]
+//! up to [`Combine::max_bytes`], instead of one insert per batch.
+//!
+//! ClickHouse drops a re-sent insert by its body's hash, so a batch sent again inside another
+//! group would be stored twice. Instead the writer drops it by the batch's seed: 16 random bytes
+//! the SDK draws once per batch and resends unchanged, stored in every row as `BatchSeed`.
+//! - A seed this process has stored is acknowledged without an insert; one being inserted is
+//!   waited for.
+//! - A stored seed is remembered for [`Combine::retain`], well past an SDK's retry budget, and
+//!   the [`Combine::keep`] most recently stored seeds are remembered whatever their age. A batch
+//!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
+//!   stored again.
+//! - On first use it waits until ClickHouse holds no insert into this database's table, in its
+//!   queue or in progress, then reloads a bounded set of recent seeds and the newest seeds
+//!   regardless of age. On overflow, misses are checked against storage during the retention
+//!   window. The writer checks positions for a reloaded seed or a changed set of accepted
+//!   records. One copy inserts any missing rows while the others wait.
+//!   Its original byte reservation covers the entire recovery, including retries.
+//! - Only a batch whose events fit one insert is combined; a larger one keeps its per-batch
+//!   inserts and participates in the same seed and position checks.
+//! - A combined insert is retried with the same body, so ClickHouse drops a retry it already
+//!   stored by the body's hash. ClickHouse 26.6 can answer such a dropped retry with
+//!   `Invalid partition key size: 0` (`LOGICAL_ERROR`, code 49) instead of success, every time it
+//!   is sent again. On that answer the writer counts the group's rows stored under its seeds, and
+//!   checks positions if the count falls short. On a lost acknowledgement it checks stored
+//!   positions before retrying. A partially committed group repairs missing rows by seed.
+//!
+//! The seeds live in one process, so this holds only where one writer sees every batch: never
+//! with Kafka, where the copies share the partitions.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, watch};
+
+use crate::clickhouse::ClickHouse;
+use crate::typed;
+
+/// How the combined writer groups and remembers batches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combine {
+    /// How long a group waits for more batches after its first. Under ClickHouse's 50 ms minimum
+    /// adaptive flush wait, so groups arriving apart still share a part.
+    pub wait: Duration,
+    /// A group's most bytes, its header included.
+    pub max_bytes: usize,
+    /// How long a stored seed is remembered, and how far back the seeds are read on first use.
+    pub retain: Duration,
+    /// How many of the most recently stored seeds are remembered whatever their age.
+    pub keep: usize,
+}
+
+impl Combine {
+    /// The open-source server's: 20 ms, 16 MiB, 300 s and the newest 10,000 seeds. 10,000 is
+    /// the inserts a table's own deduplication remembers (`non_replicated_deduplication_window`,
+    /// set by the migrations), which drops a batch resent as its own insert: one insert per batch
+    /// without combining. Combined, a batch is still recognised among as many batches.
+    pub const OPEN_SOURCE: Combine = Combine {
+        wait: Duration::from_millis(20),
+        max_bytes: typed::MAX_INSERT_BYTES,
+        retain: Duration::from_secs(300),
+        keep: 10_000,
+    };
+}
+
+/// One batch's event rows, as [`crate::process::Processed::event_rows`] builds them.
+pub struct Rows {
+    pub seed: [u8; 16],
+    /// How many rows `rows` holds.
+    pub count: usize,
+    /// Original batch positions in the same order as the accepted event rows.
+    pub positions: Vec<u16>,
+    /// Distinct UTC days touched by these rows.
+    pub days: std::collections::BTreeSet<u64>,
+    /// The `RowBinaryWithNamesAndTypes` header every batch of the same columns shares.
+    pub header: Vec<u8>,
+    pub rows: Vec<u8>,
+    /// The bytes these rows hold in the writer's bound ([`ClickHouse::reserve`]), taken before
+    /// they were built and kept until their group's insert ends.
+    pub held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// What [`Combiner::write`] did with a batch.
+#[derive(Debug)]
+pub enum Written {
+    /// Its rows are stored, by this call or an earlier one with the same seed.
+    Stored,
+    /// ClickHouse holds only some of its rows: write the missing ones, then call
+    /// [`Recovery::stored`]. Until then this caller owns the seed, and a copy waits for it.
+    Separately(Recovery),
+}
+
+type Signature = [u8; 32];
+
+fn signature(positions: &[u16]) -> Signature {
+    let mut digest = Sha256::new();
+    for position in positions {
+        digest.update(position.to_le_bytes());
+    }
+    digest.finalize().into()
+}
+
+/// Own a position check and any repair. The input rows are discarded before
+/// rebuilding, but their reservation stays with this claim until it finishes.
+pub struct Recovery {
+    seed: [u8; 16],
+    previous: Option<State>,
+    signature: Signature,
+    seen: Arc<Mutex<Seen>>,
+    claim: Option<watch::Sender<Option<Signature>>>,
+    pub(crate) positions: Vec<u16>,
+    _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Recovery {
+    pub fn seed(&self) -> [u8; 16] {
+        self.seed
+    }
+
+    pub fn stored(mut self, inserted: bool) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let prior = self.previous.as_ref().and_then(State::since);
+        if let Some(at) = prior {
+            seen.order.remove(&(at, self.seed));
+        }
+        let now = Instant::now();
+        if let Some(at) = if inserted { Some(now) } else { prior } {
+            seen.remember(self.seed, State::Stored(at, self.signature));
+        } else {
+            // An overflow lookup found old data. A read is not a fresh insert:
+            // leave it uncached rather than displacing a newer stored seed.
+            seen.evicted = true;
+            seen.states.remove(&self.seed);
+        }
+        if let Some(claim) = self.claim.take() {
+            let _ = claim.send(Some(self.signature));
+        }
+    }
+}
+
+impl std::fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recovery")
+            .field("seed", &hex::encode(self.seed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if self.claim.is_some() {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(previous) = self.previous.take() {
+                seen.remember(self.seed, previous);
+            } else {
+                // A cancelled repair may have committed a subset.
+                seen.evicted = true;
+                seen.states.remove(&self.seed);
+            }
+        }
+    }
+}
+
+struct Job {
+    repair: tokio::sync::oneshot::Sender<Recovery>,
+    rows: Rows,
+    columns: Vec<(&'static str, &'static str)>,
+    claim: watch::Sender<Option<Signature>>,
+    signature: Signature,
+}
+
+/// A group's insert: its body, built once and sent unchanged on every attempt (each attempt shares
+/// it rather than copying it), and the bytes it holds.
+struct Group {
+    jobs: Vec<Job>,
+    body: bytes::Bytes,
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+enum State {
+    /// Stored, remembered at that time.
+    Stored(Instant, Signature),
+    Writing(watch::Receiver<Option<Signature>>),
+    /// Counts alone cannot distinguish two different subsets of the same batch.
+    Reloaded(Instant),
+}
+
+impl State {
+    fn since(&self) -> Option<Instant> {
+        match self {
+            State::Stored(at, _) | State::Reloaded(at) => Some(*at),
+            State::Writing(_) => None,
+        }
+    }
+}
+
+struct Seen {
+    states: HashMap<[u8; 16], State>,
+    order: BTreeSet<(Instant, [u8; 16])>,
+    retain: Duration,
+    keep: usize,
+    /// If the recent query filled its limit, check uncached seeds until
+    /// even the newest omitted row is outside the retention interval.
+    overflow: Option<Instant>,
+    rebuilding: bool,
+    evicted: bool,
+}
+
+impl Seen {
+    fn new(retain: Duration, keep: usize) -> Self {
+        Self {
+            states: HashMap::new(),
+            order: BTreeSet::new(),
+            retain,
+            keep,
+            overflow: None,
+            rebuilding: false,
+            evicted: false,
+        }
+    }
+
+    fn remember(&mut self, seed: [u8; 16], state: State) {
+        let Some(at) = state.since() else {
+            return;
+        };
+        self.forget_before(at);
+        self.states.insert(seed, state);
+        self.order.insert((at, seed));
+        if self.order.len() >= self.keep {
+            self.rebuilding = false;
+        }
+    }
+
+    fn acknowledge(&mut self, seed: [u8; 16], signature: Signature, inserted: Option<Instant>) {
+        if let Some(at) = inserted {
+            self.remember(seed, State::Stored(at, signature));
+        } else {
+            // No new slot for a historical duplicate. Future misses must
+            // check storage even if this was our first acknowledged group.
+            self.evicted = true;
+            self.states.remove(&seed);
+        }
+    }
+
+    /// Forget the seeds remembered longer than `retain` ago, except the newest `keep` and one
+    /// being written again.
+    fn forget_before(&mut self, now: Instant) {
+        while let Some((at, seed)) = self.order.first().copied() {
+            if self.order.len() <= self.keep || now.duration_since(at) < self.retain {
+                return;
+            }
+            self.order.pop_first();
+            self.evicted = self.keep > 0;
+            // Only the entry this one remembered: a seed remembered again later stays.
+            if self.states.get(&seed).and_then(State::since) == Some(at) {
+                self.states.remove(&seed);
+            }
+        }
+    }
+}
+
+/// The process's combined writer. Its task starts with it, on the caller's runtime.
+pub struct Combiner {
+    jobs: mpsc::UnboundedSender<Job>,
+    seen: Arc<Mutex<Seen>>,
+    loaded: watch::Receiver<bool>,
+}
+
+impl Combiner {
+    /// Start the writer on `clickhouse`, which must not combine itself.
+    pub fn start(clickhouse: ClickHouse, combine: Combine) -> Self {
+        let (jobs, receiver) = mpsc::unbounded_channel();
+        let (loaded_tx, loaded) = watch::channel(false);
+        let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
+        tokio::spawn(serve(
+            clickhouse,
+            receiver,
+            seen.clone(),
+            loaded_tx,
+            combine,
+        ));
+        Self { jobs, seen, loaded }
+    }
+
+    /// Store one batch's event rows once. Returns when they are stored, by this call or an
+    /// earlier one with the same seed, or when the batch must be written separately. Cancelling
+    /// it after the rows are handed over still marks the seed stored once their insert is.
+    pub async fn write(&self, columns: &[(&'static str, &'static str)], rows: Rows) -> Written {
+        self.claim(columns, rows, true).await
+    }
+
+    /// Claim the complete seed before writing a plan that spans multiple inserts.
+    pub(crate) async fn claim_separate(
+        &self,
+        seed: [u8; 16],
+        positions: Vec<u16>,
+        held: tokio::sync::OwnedSemaphorePermit,
+    ) -> Written {
+        let rows = Rows {
+            seed,
+            count: positions.len(),
+            positions,
+            days: BTreeSet::new(),
+            header: Vec::new(),
+            rows: Vec::new(),
+            held: Some(held),
+        };
+        self.claim(&[], rows, false).await
+    }
+
+    async fn claim(
+        &self,
+        columns: &[(&'static str, &'static str)],
+        rows: Rows,
+        can_group: bool,
+    ) -> Written {
+        let mut loaded = self.loaded.clone();
+        loaded
+            .wait_for(|done| *done)
+            .await
+            .expect("the combined writer stopped during startup");
+        let seed = rows.seed;
+        let signature = signature(&rows.positions);
+        let mut rows = Some(rows);
+        loop {
+            let mut repair = None;
+            let mut waiting = {
+                let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = Instant::now();
+                seen.forget_before(now);
+                match seen.states.get(&seed) {
+                    Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
+                    Some(State::Writing(receiver)) => receiver.clone(),
+                    None if can_group
+                        && !seen.rebuilding
+                        && seen.overflow.is_none_or(|until| now >= until) =>
+                    {
+                        let (claim, receiver) = watch::channel(None);
+                        seen.states.insert(seed, State::Writing(receiver.clone()));
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        repair = Some(rx);
+                        let job = Job {
+                            repair: tx,
+                            rows: rows.take().expect("rows are sent once"),
+                            columns: columns.to_vec(),
+                            claim,
+                            signature,
+                        };
+                        if self.jobs.send(job).is_err() {
+                            seen.states.remove(&seed);
+                            panic!("the combined writer stopped");
+                        }
+                        receiver
+                    }
+                    _ => {
+                        let (claim, receiver) = watch::channel(None);
+                        let previous = seen.states.insert(seed, State::Writing(receiver));
+                        let rows = rows.take().expect("recovery owns the input");
+                        return Written::Separately(Recovery {
+                            seed,
+                            previous,
+                            signature,
+                            seen: self.seen.clone(),
+                            claim: Some(claim),
+                            positions: rows.positions,
+                            _held: rows.held.map(Arc::new),
+                        });
+                    }
+                }
+            };
+            if let Some(rx) = repair {
+                let result = rx.await;
+                if let Ok(recovery) = result {
+                    return Written::Separately(recovery);
+                }
+            }
+            // A concurrent copy may have used a different set of definitions.
+            // Recheck under the lock if it did not store our exact positions.
+            if let Ok(saved) = waiting.wait_for(Option::is_some).await {
+                if *saved == Some(signature) {
+                    return Written::Stored;
+                }
+                continue;
+            }
+            assert!(rows.is_some(), "the combined writer stopped");
+        }
+    }
+
+    /// Recover every stored position, including seeds older than the recent window.
+    pub async fn stored_positions(
+        &self,
+        clickhouse: &ClickHouse,
+        seed: [u8; 16],
+    ) -> Result<HashSet<u16>, String> {
+        positions_for(clickhouse, seed).await
+    }
+}
+
+async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSet<u16>, String> {
+    let sql = format!(
+        "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') FORMAT TSV",
+        database = clickhouse.database(),
+        table = typed::EVENTS,
+        seed = hex::encode(seed),
+    );
+    clickhouse
+        .select(&sql)
+        .await?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.parse()
+                .map_err(|_| format!("stored positions: not a position: {line}"))
+        })
+        .collect()
+}
+
+/// Once the cache starts evicting, an acknowledged batch can still be among
+/// ClickHouse's newest writes. Commits and responses need not be in order,
+/// and a dropped duplicate can look like a successful write. Check the seeds
+/// together against the skipping index before constructing another group.
+async fn existing(clickhouse: &ClickHouse, jobs: &[Job]) -> Result<HashSet<[u8; 16]>, String> {
+    let mut found = HashSet::new();
+    for chunk in jobs.chunks(SEEDS_PER_COUNT) {
+        let list = chunk
+            .iter()
+            .map(|job| format!("unhex('{}')", hex::encode(job.rows.seed)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT DISTINCT hex(BatchSeed) FROM `{}`.`{}` WHERE BatchSeed IN ({list}) FORMAT TSV",
+            clickhouse.database(),
+            typed::EVENTS
+        );
+        for line in clickhouse.select(&query).await?.lines() {
+            let mut seed = [0; 16];
+            hex::decode_to_slice(line, &mut seed).map_err(|e| e.to_string())?;
+            found.insert(seed);
+        }
+    }
+    Ok(found)
+}
+
+/// Transfer the claim to its producer, which still has the original batch.
+/// On a partial commit, keep the group's byte budget until all repairs end.
+fn hand_back(
+    job: Job,
+    seen: &Arc<Mutex<Seen>>,
+    held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+) {
+    let recovery = Recovery {
+        seed: job.rows.seed,
+        previous: None,
+        signature: job.signature,
+        seen: seen.clone(),
+        claim: Some(job.claim),
+        positions: job.rows.positions,
+        _held: held.or_else(|| job.rows.held.map(Arc::new)),
+    };
+    let _ = job.repair.send(recovery);
+}
+
+async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: &mut Vec<Job>) {
+    if !seen.lock().unwrap_or_else(PoisonError::into_inner).evicted {
+        return;
+    }
+    let batch = jobs.as_slice();
+    let found = crate::run::until_ok_since(Instant::now(), "check evicted seeds", || {
+        existing(clickhouse, batch)
+    })
+    .await;
+    if found.is_empty() {
+        return;
+    }
+    let mut fresh = Vec::with_capacity(jobs.len());
+    for job in jobs.drain(..) {
+        if found.contains(&job.rows.seed) {
+            hand_back(job, seen, None);
+        } else {
+            fresh.push(job);
+        }
+    }
+    *jobs = fresh;
+}
+
+fn fits_rows(current: usize, next: usize) -> bool {
+    next <= typed::MAX_INSERT_ROWS.saturating_sub(current)
+}
+
+async fn serve(
+    clickhouse: ClickHouse,
+    mut jobs: mpsc::UnboundedReceiver<Job>,
+    seen: Arc<Mutex<Seen>>,
+    loaded: watch::Sender<bool>,
+    combine: Combine,
+) {
+    load(&clickhouse, &seen, combine).await;
+    let _ = loaded.send(true);
+    let mut carry: Option<Job> = None;
+    loop {
+        let first = match carry.take() {
+            Some(job) => job,
+            None => match jobs.recv().await {
+                Some(job) => job,
+                None => return,
+            },
+        };
+        let deadline = tokio::time::Instant::now() + combine.wait;
+        let mut bytes = first.rows.header.len() + first.rows.rows.len();
+        let mut count = first.rows.count;
+        let mut days = first.rows.days.clone();
+        let mut group = vec![first];
+        while bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
+            match tokio::time::timeout_at(deadline, jobs.recv()).await {
+                Ok(Some(job))
+                    if job.rows.header == group[0].rows.header
+                        && bytes + job.rows.rows.len() <= combine.max_bytes
+                        && fits_rows(count, job.rows.count)
+                        && typed::try_add_days(&mut days, &job.rows.days) =>
+                {
+                    bytes += job.rows.rows.len();
+                    count += job.rows.count;
+                    group.push(job);
+                }
+                Ok(Some(job)) => {
+                    carry = Some(job);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        separate_known(&clickhouse, &seen, &mut group).await;
+        if group.is_empty() {
+            continue;
+        }
+        // Never wait while holding input permits. Under pressure, send each
+        // batch from its own allocation instead of copying into a second body.
+        let scratch = if group.len() > 1 {
+            let Some(room) = clickhouse.try_reserve(bytes) else {
+                for job in group {
+                    let single = assemble(vec![job]);
+                    tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
+                }
+                continue;
+            };
+            Some(room)
+        } else {
+            None
+        };
+        let group = assemble(group);
+        drop(scratch);
+        tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
+    }
+}
+
+/// Reuse the original allocation for one batch. The encoder drained the header,
+/// so restoring it fits without expanding the allocation. A joined body needs a
+/// separate reservation until the inputs are gone.
+fn row_binary(jobs: &mut [Job]) -> Vec<u8> {
+    if let [job] = jobs {
+        let mut body = std::mem::take(&mut job.rows.rows);
+        let header = &job.rows.header;
+        debug_assert!(body.capacity() >= header.len() + body.len());
+        body.splice(0..0, header.iter().copied());
+        return body;
+    }
+    let total =
+        jobs[0].rows.header.len() + jobs.iter().map(|job| job.rows.rows.len()).sum::<usize>();
+    let mut body = Vec::with_capacity(total);
+    body.extend_from_slice(&jobs[0].rows.header);
+    for job in jobs {
+        body.extend_from_slice(&std::mem::take(&mut job.rows.rows));
+    }
+    body
+}
+
+/// The group's body, built here, one group at a time: each batch's rows are freed once copied,
+/// and their held bytes become the body's, so the body is within the bound its rows were.
+fn assemble(mut jobs: Vec<Job>) -> Group {
+    let body = row_binary(&mut jobs);
+    let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    for job in &mut jobs {
+        if let Some(permit) = job.rows.held.take() {
+            match held.as_mut() {
+                Some(all) => all.merge(permit),
+                None => held = Some(permit),
+            }
+        }
+    }
+    Group {
+        jobs,
+        body: body.into(),
+        _held: held,
+    }
+}
+
+/// A timeout can leave later partitions of a block committing after the
+/// first are already visible. Do not split it into repairs during that gap.
+/// Normal writes share the lock. An uncertain result takes it exclusively
+/// so a steady stream of new groups cannot prevent the table from draining.
+pub(crate) async fn send_events(
+    clickhouse: &ClickHouse,
+    send: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let result = {
+        let _writing = clickhouse.event_writes.read().await;
+        send.await
+    };
+    if result.is_err() {
+        let _draining = clickhouse.event_writes.write().await;
+        let sql = busy_query(clickhouse.database());
+        crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
+            let busy = clickhouse.select(&sql).await?;
+            if busy.trim() == "0" {
+                Ok(())
+            } else {
+                Err(format!("pending event inserts: {}", busy.trim()))
+            }
+        })
+        .await;
+    }
+    result
+}
+
+async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
+    let started = Instant::now();
+    let Group {
+        jobs: group,
+        body,
+        _held: budget,
+    } = group;
+    let columns = &group[0].columns;
+    // Rows this group's insert stores are ingested after its first attempt; a minute's margin
+    // covers clock differences. Fixed for the group, so a long outage still finds them.
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs())
+        .saturating_sub(60);
+    let count: usize = group.iter().map(|job| job.rows.count).sum();
+    let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
+    let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
+    let jobs = &group;
+    let outcome = crate::run::until_ok_since(
+        started,
+        "insert into observation_events (combined)",
+        || async move {
+            let attempt = body.clone().into();
+            let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
+            match send_events(clickhouse, send).await {
+                Err(error) => {
+                    // A lost HTTP acknowledgement can outlive ClickHouse's
+                    // block cache. Never replay before checking the records.
+                    let confirmed = crate::run::until_ok_since(started, "verify insert", || {
+                        stored(clickhouse, seeds, since)
+                    })
+                    .await;
+                    if !dropped_as_stored(&error) || confirmed < count {
+                        // ClickHouse can remember an insert longer than the
+                        // seed cache. Its original rows can predate this retry.
+                        let mut any = false;
+                        let mut all = true;
+                        for job in jobs {
+                            let saved = crate::run::until_ok_since(started, "verify seed", || {
+                                positions_for(clickhouse, job.rows.seed)
+                            })
+                            .await;
+                            any |= job.rows.positions.iter().any(|p| saved.contains(p));
+                            all &= job.rows.positions.iter().all(|p| saved.contains(p));
+                        }
+                        if !any {
+                            return Err(error);
+                        }
+                        // Missing positions must be repaired individually.
+                        return Ok(all.then_some(confirmed >= count));
+                    }
+                    Ok(Some(true))
+                }
+                Ok(()) => Ok(Some(true)),
+            }
+        },
+    )
+    .await;
+    let Some(recent) = outcome else {
+        let held = budget.map(Arc::new);
+        for job in group {
+            hand_back(job, &seen, held.clone());
+        }
+        return;
+    };
+    let now = Instant::now();
+    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    for job in group {
+        seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
+        let _ = job.claim.send(Some(job.signature));
+    }
+}
+
+/// ClickHouse's answer to an asynchronous insert whose every row it dropped as already stored
+/// (ClickHouse 26.6: the flush's empty block has no partition key).
+pub fn dropped_as_stored(error: &str) -> bool {
+    error.contains("Code: 49.") && error.contains("Invalid partition key size: 0")
+}
+
+/// Seeds per count query: about 43 bytes each, well under ClickHouse's 256 KiB query size.
+const SEEDS_PER_COUNT: usize = 1_000;
+
+/// How many event rows ClickHouse stores under `seeds`, ingested since `since` (Unix seconds),
+/// counted [`SEEDS_PER_COUNT`] seeds at a time. `IngestedAt`'s index limits the scan to that time.
+async fn stored(clickhouse: &ClickHouse, seeds: &[[u8; 16]], since: u64) -> Result<usize, String> {
+    let mut total = 0;
+    for chunk in seeds.chunks(SEEDS_PER_COUNT) {
+        total += clickhouse
+            .select(&count_query(clickhouse.database(), chunk, since))
+            .await
+            .and_then(|text| {
+                text.trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("stored rows: not a count: {}", text.trim()))
+            })?;
+    }
+    Ok(total)
+}
+
+fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
+    let list = seeds
+        .iter()
+        .map(|seed| format!("unhex('{}')", hex::encode(seed)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT count() FROM `{database}`.`{table}` WHERE IngestedAt >= toDateTime64({since}, 9) \
+         AND BatchSeed IN ({list}) FORMAT TSV",
+        table = typed::EVENTS
+    )
+}
+
+/// The query counting the inserts into this database's events table that ClickHouse still holds,
+/// queued or running.
+/// An asynchronous flush has its own query kind and ClickHouse may format
+/// its identifiers without the backticks used by the original request.
+fn busy_query(database: &str) -> String {
+    let table = typed::EVENTS;
+    format!(
+        "SELECT (SELECT count() FROM system.asynchronous_inserts WHERE database = '{database}' \
+         AND table = '{table}') + (SELECT count() FROM system.processes \
+         WHERE query_kind IN ('Insert', 'AsyncInsertFlush') \
+         AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0)"
+    )
+}
+
+/// Bound the startup response even after a burst of single-event batches.
+const RECENT_LIMIT: usize = 50_000;
+
+fn seeds_query(database: &str, back: Option<Duration>, limit: usize) -> String {
+    let filter = back.map_or_else(String::new, |window| {
+        format!(
+            "WHERE IngestedAt >= now64(9) - INTERVAL {} SECOND ",
+            window.as_secs()
+        )
+    });
+    format!(
+        "SELECT hex(BatchSeed), count(), toUInt64(greatest(0, dateDiff('millisecond', \
+         max(IngestedAt), now64(3)))) FROM `{database}`.`{table}` {filter}\
+         GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed LIMIT {limit} \
+         SETTINGS max_rows_to_group_by = 100000, max_execution_time = 10 FORMAT TSV",
+        table = typed::EVENTS,
+    )
+}
+
+/// Retry a transient failure once. Repeated aggregation failures switch to
+/// bounded point lookups while the in-memory floor is rebuilt.
+async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, String> {
+    match clickhouse.select(query).await {
+        Ok(rows) => Ok(rows),
+        Err(_) => clickhouse.select(query).await,
+    }
+}
+
+/// The recent window can be sparse. Fetch the newest seeds across the retained
+/// table in that case. Limiting both responses avoids loading an entire older burst.
+async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
+    let database = clickhouse.database().to_string();
+    let busy = busy_query(&database);
+    let limit = RECENT_LIMIT.max(combine.keep);
+    let recent = seeds_query(&database, Some(combine.retain), limit + 1);
+    let floor = seeds_query(&database, None, combine.keep);
+    let started = Instant::now();
+    let (mut reloaded, overflow, rebuilding) =
+        crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
+            let busy = clickhouse.select(&busy).await?;
+            if busy.trim() != "0" {
+                return Err(format!(
+                    "{} inserts into the events table still in ClickHouse",
+                    busy.trim()
+                ));
+            }
+            // A dense table may exceed the bounded aggregation. Keep
+            // malformed responses retryable, but fall back to exact lookups
+            // on a failed query instead of blocking all writes at startup.
+            let Ok(recent_rows) = read_seeds(clickhouse, &recent).await else {
+                return Ok((Vec::new(), true, true));
+            };
+            let mut rows = parse_seeds(&recent_rows)?;
+            if rows.len() < combine.keep {
+                let Ok(floor_rows) = read_seeds(clickhouse, &floor).await else {
+                    return Ok((Vec::new(), true, true));
+                };
+                rows = parse_seeds(&floor_rows)?;
+            }
+            let overflow = rows.len() > limit;
+            rows.truncate(limit);
+            Ok((rows, overflow, false))
+        })
+        .await;
+    let now = Instant::now();
+    reloaded.sort_by_key(|(_, _, age)| std::cmp::Reverse(*age));
+    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.evicted = combine.keep > 0 && (rebuilding || overflow || reloaded.len() >= combine.keep);
+    seen.rebuilding = rebuilding && combine.keep > 0;
+    if overflow {
+        seen.overflow = Some(now + combine.retain);
+    }
+    for (seed, _, age) in reloaded {
+        let at = now.checked_sub(age).unwrap_or(now);
+        seen.remember(seed, State::Reloaded(at));
+    }
+    seen.forget_before(now);
+    tracing::info!(
+        remembered = seen.order.len(),
+        overflow,
+        ms = started.elapsed().as_millis() as u64,
+        "the combined Observation writer read the batches ClickHouse stored recently"
+    );
+}
+
+/// Every line of the seed read, or an error: a line that is not a seed, a count and an age means
+/// the answer is not whole, and the read is retried before any seed is used.
+fn parse_seeds(text: &str) -> Result<Vec<([u8; 16], usize, Duration)>, String> {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let (Some(hex_seed), Some(rows), Some(age), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(format!(
+                    "stored seeds: not a seed, a count and an age: {line}"
+                ));
+            };
+            let mut seed = [0u8; 16];
+            hex::decode_to_slice(hex_seed, &mut seed)
+                .map_err(|_| format!("stored seeds: not a seed: {line}"))?;
+            let rows = rows
+                .parse()
+                .map_err(|_| format!("stored seeds: not a count: {line}"))?;
+            let age = age
+                .parse()
+                .map(Duration::from_millis)
+                .map_err(|_| format!("stored seeds: not an age: {line}"))?;
+            Ok((seed, rows, age))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_seed_read_with_anything_but_seeds_and_counts_is_not_used() {
+        let whole = format!("{}\t3\t10\n{}\t1\t0\n", "AB".repeat(16), "CD".repeat(16));
+        assert_eq!(parse_seeds(&whole).unwrap().len(), 2);
+        let cut = format!(
+            "{}\t3\t0\nCode: 241. DB::Exception: memory limit",
+            "AB".repeat(16)
+        );
+        assert!(parse_seeds(&cut).is_err());
+    }
+
+    #[test]
+    fn a_count_query_stays_under_clickhouses_query_size_and_names_its_time() {
+        let seeds = vec![[7u8; 16]; SEEDS_PER_COUNT];
+        let query = count_query("db", &seeds, 1_800_000_000);
+        assert!(query.len() < 256 * 1024 / 4, "{} bytes", query.len());
+        assert!(query.contains("IngestedAt >= toDateTime64(1800000000, 9)"));
+    }
+
+    #[test]
+    fn a_stored_seed_is_remembered_for_the_retention_and_forgotten_after() {
+        let mut seen = Seen::new(Duration::from_secs(300), 0);
+        let start = Instant::now();
+        seen.remember([1; 16], State::Stored(start, [0; 32]));
+        seen.remember(
+            [2; 16],
+            State::Stored(start + Duration::from_secs(200), [0; 32]),
+        );
+        seen.forget_before(start + Duration::from_secs(299));
+        assert!(matches!(seen.states.get(&[1; 16]), Some(State::Stored(..))));
+        seen.forget_before(start + Duration::from_secs(300));
+        assert!(!seen.states.contains_key(&[1; 16]));
+        assert!(matches!(seen.states.get(&[2; 16]), Some(State::Stored(..))));
+    }
+
+    #[test]
+    fn complete_batches_respect_the_row_limit() {
+        assert!(fits_rows(15 * 4096, 4096));
+        assert!(!fits_rows(16 * 4096, 4096));
+        assert!(!fits_rows(typed::MAX_INSERT_ROWS - 1, 2));
+    }
+
+    #[test]
+    fn a_historical_confirmation_does_not_evict_a_newer_batch() {
+        let mut seen = Seen::new(Duration::from_secs(300), 1);
+        let start = Instant::now();
+        seen.acknowledge([2; 16], [0; 32], Some(start));
+        seen.acknowledge([1; 16], [0; 32], None);
+        seen.forget_before(start + Duration::from_secs(600));
+        assert!(seen.states.contains_key(&[2; 16]));
+        assert!(!seen.states.contains_key(&[1; 16]));
+    }
+
+    #[test]
+    fn the_newest_seeds_are_remembered_past_the_retention() {
+        let mut seen = Seen::new(Duration::from_secs(300), 2);
+        let start = Instant::now();
+        for n in 1..=3u8 {
+            seen.remember(
+                [n; 16],
+                State::Stored(start + Duration::from_secs(u64::from(n)), [0; 32]),
+            );
+        }
+        seen.forget_before(start + Duration::from_secs(3_600));
+        assert!(!seen.states.contains_key(&[1; 16]));
+        assert!(seen.states.contains_key(&[2; 16]) && seen.states.contains_key(&[3; 16]));
+    }
+
+    #[test]
+    fn however_many_seeds_arrive_none_is_forgotten_within_the_retention() {
+        let mut seen = Seen::new(Duration::from_secs(300), 0);
+        let start = Instant::now();
+        for n in 0..200_000u32 {
+            let mut seed = [0; 16];
+            seed[..4].copy_from_slice(&n.to_be_bytes());
+            seen.remember(
+                seed,
+                State::Stored(start + Duration::from_micros(u64::from(n)), [0; 32]),
+            );
+        }
+        assert_eq!(seen.states.len(), 200_000);
+    }
+
+    #[test]
+    fn only_this_databases_inserts_hold_the_start() {
+        let query = busy_query("installation_a");
+        assert!(query.contains("database = 'installation_a'"));
+        assert!(query.contains("'Insert', 'AsyncInsertFlush'"));
+        assert!(query.contains("replaceAll(query, '`', '')"));
+        assert!(query.contains("INSERT INTO installation_a.observation_events"));
+    }
+
+    #[test]
+    fn only_clickhouses_empty_flush_error_counts_as_dropped() {
+        let empty =
+            "insert into observation_events: ClickHouse answered 500 Internal Server Error \
+                     (code 49): Code: 49. DB::Exception: Invalid partition key size: 0: While \
+                     executing WaitForAsyncInsert. (LOGICAL_ERROR)";
+        assert!(dropped_as_stored(empty));
+        assert!(!dropped_as_stored(
+            "insert into observation_events: ClickHouse answered 500 Internal Server Error \
+             (code 241): memory limit exceeded"
+        ));
+    }
+}

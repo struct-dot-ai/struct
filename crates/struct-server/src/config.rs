@@ -48,6 +48,8 @@ pub const CLICKHOUSE_DATABASE: &str = "STRUCT_CLICKHOUSE_DATABASE";
 pub const CLICKHOUSE_ROOM_WAIT_SECONDS: &str = "STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS";
 pub const CLICKHOUSE_FLUSH_MAX_MS: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_MS";
 pub const CLICKHOUSE_FLUSH_MAX_BYTES: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES";
+pub const CLICKHOUSE_INSERTS_IN_FLIGHT: &str = "STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT";
+pub const CLICKHOUSE_INSERT_BYTES_IN_FLIGHT: &str = "STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT";
 pub const COLLECTOR_URL: &str = "STRUCT_COLLECTOR_URL";
 pub const KAFKA_BROKERS: &str = "STRUCT_KAFKA_BROKERS";
 pub const KAFKA_TOPIC_PREFIX: &str = "STRUCT_KAFKA_TOPIC_PREFIX";
@@ -162,6 +164,16 @@ pub const SETTINGS: &[Setting] = &[
         name: CLICKHOUSE_FLUSH_MAX_BYTES,
         default: "`67108864` (64 MiB)",
         meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
+    },
+    Setting {
+        name: CLICKHOUSE_INSERTS_IN_FLIGHT,
+        default: "`2048`",
+        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each waits for its flush, so this bounds the queries and memory ClickHouse holds for them; keep it under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
+    },
+    Setting {
+        name: CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
+        default: "`1073741824` (1 GiB)",
+        meaning: "Without Kafka: how many bytes of Observation insert bodies the server holds at once, from 16 MiB, the largest insert, to 64 GiB. The in-process queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not the server's total memory: the queue's batches, request bodies and working memory come on top, so a server set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka the server holds 64 MiB",
     },
     Setting {
         name: COLLECTOR_URL,
@@ -369,6 +381,10 @@ pub struct ClickHouse {
     pub room_wait: Duration,
     /// When ClickHouse writes the Observation consumer's buffered inserts as a part.
     pub flush: struct_observations::clickhouse::Flush,
+    /// Without Kafka: the Observation inserts in flight at once.
+    pub inserts_in_flight: usize,
+    /// Without Kafka: the bytes of Observation insert bodies in flight at once.
+    pub insert_bytes_in_flight: usize,
     /// The PEM file of certificate authorities ClickHouse's certificate is also checked against,
     /// when one is named.
     pub ca_file: Option<PathBuf>,
@@ -492,6 +508,16 @@ impl std::error::Error for ConfigErrors {}
 /// request.
 pub const MIN_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Observation inserts in flight at once without Kafka. Event inserts may combine several
+/// requests; ClickHouse's own limit in the image is 4000 queries.
+pub const DEFAULT_INSERTS_IN_FLIGHT: u64 = 2_048;
+
+/// Bytes of Observation insert bodies in flight at once without Kafka. Event rows measured 256
+/// bytes an event, and an event insert took at most 2.5 s (p99 1.9 s) at 72,000 events a second:
+/// 640,000 events a second keep about 640,000 x 256 x 1.9 = 297 MiB in flight, about a third of
+/// this.
+pub const DEFAULT_INSERT_BYTES_IN_FLIGHT: u64 = 1 << 30;
+
 /// The longest flush wait: well inside the typed writer's insert timeout, which an insert waiting
 /// for its flush must not reach.
 pub const MAX_FLUSH_MS: u64 = 10_000;
@@ -584,6 +610,18 @@ impl Config {
                     1 << 30,
                 ),
             },
+            inserts_in_flight: read.whole(
+                CLICKHOUSE_INSERTS_IN_FLIGHT,
+                DEFAULT_INSERTS_IN_FLIGHT,
+                1,
+                65_536,
+            ) as usize,
+            insert_bytes_in_flight: read.whole(
+                CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
+                DEFAULT_INSERT_BYTES_IN_FLIGHT,
+                struct_observations::typed::MAX_INSERT_BYTES as u64,
+                64 << 30,
+            ) as usize,
             ca_file,
             authorities,
         };
@@ -1249,6 +1287,8 @@ mod tests {
                 max_bytes: 64 * 1024 * 1024,
             }
         );
+        assert_eq!(config.clickhouse.inserts_in_flight, 2_048);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 1 << 30);
         assert_eq!(config.clickhouse.ca_file, None);
         assert!(config.clickhouse.authorities.is_empty());
         assert_eq!(config.collector_url, "http://127.0.0.1:4318");
@@ -1316,6 +1356,8 @@ mod tests {
             (CLICKHOUSE_ROOM_WAIT_SECONDS, "0"),
             (CLICKHOUSE_FLUSH_MAX_MS, "250"),
             (CLICKHOUSE_FLUSH_MAX_BYTES, "16777216"),
+            (CLICKHOUSE_INSERTS_IN_FLIGHT, "512"),
+            (CLICKHOUSE_INSERT_BYTES_IN_FLIGHT, "268435456"),
             (COLLECTOR_URL, "http://127.0.0.1:14318"),
             (KAFKA_BROKERS, "kafka-1:9092, kafka-2:9092"),
             (KAFKA_TOPIC_PREFIX, "obs."),
@@ -1364,6 +1406,8 @@ mod tests {
                 max_bytes: 16 * 1024 * 1024,
             }
         );
+        assert_eq!(config.clickhouse.inserts_in_flight, 512);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 256 << 20);
         assert_eq!(config.clickhouse.ca_file, Some(ca_file));
         assert_eq!(config.clickhouse.authorities.len(), 1);
         assert_eq!(config.collector_url, "http://127.0.0.1:14318");
@@ -1433,6 +1477,8 @@ mod tests {
             (CLICKHOUSE_DATABASE, "my-db"),
             (CLICKHOUSE_FLUSH_MAX_MS, "10001"),
             (CLICKHOUSE_FLUSH_MAX_BYTES, "16777215"),
+            (CLICKHOUSE_INSERTS_IN_FLIGHT, "0"),
+            (CLICKHOUSE_INSERT_BYTES_IN_FLIGHT, "1048576"),
             (COLLECTOR_URL, "http://127.0.0.1:4318/v1/traces"),
             (KAFKA_BROKERS, "kafka:9092,,kafka"),
             (WEBHOOK_ALLOWED_NETWORKS, "10.0.0.0/8,10.0.0.0/33"),
@@ -1453,6 +1499,8 @@ mod tests {
             CLICKHOUSE_DATABASE,
             CLICKHOUSE_FLUSH_MAX_MS,
             CLICKHOUSE_FLUSH_MAX_BYTES,
+            CLICKHOUSE_INSERTS_IN_FLIGHT,
+            CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
             COLLECTOR_URL,
             KAFKA_BROKERS,
             KAFKA_BROKERS,
