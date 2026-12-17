@@ -209,9 +209,10 @@ async fn a_preview_starts_lists_stops_and_reads_back() {
             .overlay_definition_ids(scope_id, &preview_id)
             .await
             .unwrap();
-        assert_eq!(definitions.len(), 1);
-        assert_ne!(
-            definitions[0], draft.definitions[0].definition_id,
+        // The counting copy and the call counter beside it.
+        assert_eq!(definitions.len(), 2);
+        assert!(
+            !definitions.contains(&draft.definitions[0].definition_id),
             "the copy is its own definition"
         );
         assert_eq!(
@@ -706,10 +707,10 @@ async fn previews_are_admitted_up_to_the_sdk_s_slots_even_when_they_race() {
     let db = TestDb::create("obs_preview_capacity").await;
     let store = store(&db).await;
     let side = Arc::new(over(&store, None));
-    add_and_publish(&side, "checkout", metric_observations(987)).await;
-    add_and_publish(&side, "billing", metric_observations(988)).await;
+    add_and_publish(&side, "checkout", metric_observations(986)).await;
+    add_and_publish(&side, "billing", metric_observations(987)).await;
 
-    // 988 + 2 is past the 989 slots the SDK leaves.
+    // A two-output preview takes 3 slots with its call counter: 987 + 3 is past the 989 the SDK leaves.
     let over_draft = two_output_draft(&side, "billing", "over.two").await;
     let refused = side
         .start_preview(&admin(), &over_draft, 300, chrono::Utc::now())
@@ -717,7 +718,7 @@ async fn previews_are_admitted_up_to_the_sdk_s_slots_even_when_they_race() {
         .unwrap_err();
     assert_eq!(code(refused), "preview_capacity");
 
-    // Two previews prepared against 987: B publishes while A pauses, and A is refused.
+    // Two previews prepared against 986: B publishes while A pauses, and A is refused.
     let (a, b) = (
         two_output_draft(&side, "checkout", "a.two").await,
         two_output_draft(&side, "checkout", "b.two").await,

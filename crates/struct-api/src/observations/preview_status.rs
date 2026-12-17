@@ -20,8 +20,8 @@ use super::drafts::PREVIEW_OBSERVATION_PREFIX;
 use super::encoding::python_strip;
 use super::error::{Failure, ObservationError};
 use super::preview::{
-    parse_preview_id, preview_observation_id, LATE_DATA_GRACE, OBSERVATION_ATTRIBUTE,
-    OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC, STOP_PICKUP,
+    parse_preview_id, preview_member, preview_observation_id, LATE_DATA_GRACE,
+    OBSERVATION_ATTRIBUTE, OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC, STOP_PICKUP,
 };
 use super::service::Observations;
 use crate::error::ApiError;
@@ -420,7 +420,8 @@ fn fold_active_health_issues(
 
 /// The preview Observations an active condition names: directly, or as a whole-slice
 /// condition's representatives at the condition's latest process sequence. A whole-slice
-/// condition naming none of them is listed with no Observation: it may hold one unnamed.
+/// condition naming none of them is listed with no Observation: it may hold one unnamed. A call
+/// counter is listed as its source Observation, whose hook it shares.
 fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavailable> {
     let mut representatives: HashMap<(String, String, i128), Vec<String>> = HashMap::new();
     for row in rows.iter().filter(|row| row.event == REPRESENTATIVE_EVENT) {
@@ -437,7 +438,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
                     sequence,
                 ))
                 .or_default()
-                .push(observation_id);
+                .push(preview_member(&observation_id, prefix));
         }
     }
     let conditions: Vec<&HealthRow> = rows
@@ -450,7 +451,7 @@ fn unavailable(rows: &[HealthRow], prefix: &str) -> Vec<ObservationPreviewUnavai
         if observation_id.starts_with(prefix) {
             for issue in issues {
                 found.insert((
-                    observation_id.clone(),
+                    preview_member(observation_id, prefix),
                     issue.stream_id.clone(),
                     issue.reason.clone(),
                     issue.code.clone(),

@@ -107,8 +107,11 @@ matches. Beside it, a call counter counts every call of the same hook. The call 
 version's target, point and captures, so it binds as the copy does. It drops the version's
 conditions and rules. In a paired definition, it counts each operation the definition starts. The
 call counter uses the counting copy's own counter format, which a Go preview also accepts. Its
-`observation_preview.observation_id` is its own reserved Observation ID,
-`observation_preview.calls.<draft>.<attempt>.<source>`. No source Observation can have that ID.
+`observation_preview.observation_id` is the label `observation_preview.calls.<source>`, and its ID is
+the usual preview ID for that label, `observation_preview.<draft>.<attempt>.observation_preview.calls.<source>`,
+as a Go preview requires. No source Observation ID starts with `observation_preview.`, so neither
+collides with a source's or a copy's. A health record naming a call counter is listed under its
+source Observation.
 Each call counter takes one more metric slot. If the compiler refuses a call counter, the preview
 leaves it out and counts as before.
 

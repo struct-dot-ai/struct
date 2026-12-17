@@ -43,6 +43,8 @@ pub const OBSERVATION_ATTRIBUTE: &str = "observation_preview.observation_id";
 pub const OUTPUT_ATTRIBUTE: &str = "observation_preview.output";
 /// A call counter's output attribute: the one a Go preview counter must have.
 pub const CALLS_OUTPUT: &str = "/emit/event";
+/// What a call counter's Observation attribute starts with, before its source Observation's ID.
+pub const CALLS_PREFIX: &str = "observation_preview.calls.";
 
 /// How long a preview counts unless asked otherwise, and the shortest and longest it may.
 pub const DEFAULT_SECONDS: i64 = 300;
@@ -168,10 +170,28 @@ pub fn preview_observation_id(draft_id: &str, attempt: u64, source_id: &str) -> 
     format!("{PREVIEW_OBSERVATION_PREFIX}{draft_id}.{attempt}.{source_id}")
 }
 
-/// The reserved ID of the Observation that counts calls of a source Observation's hook. A draft ID
-/// is never `calls`, so it is never a counting copy's ID, and no source Observation's.
+/// The Observation attribute a call counter's points carry for a source Observation. A source
+/// Observation's ID never starts with the reserved prefix, so it is never a source's own.
+pub fn preview_calls_label(source_id: &str) -> String {
+    format!("{CALLS_PREFIX}{source_id}")
+}
+
+/// The reserved ID of the Observation that counts calls of a source Observation's hook: a preview
+/// Observation ID, as every preview Observation has, for its label in place of the source's ID.
 pub fn preview_calls_id(draft_id: &str, attempt: u64, source_id: &str) -> String {
-    format!("{PREVIEW_OBSERVATION_PREFIX}calls.{draft_id}.{attempt}.{source_id}")
+    preview_observation_id(draft_id, attempt, &preview_calls_label(source_id))
+}
+
+/// The preview Observation ID a health report names, with a call counter's ID mapped back to the
+/// counting copy of its source Observation.
+pub fn preview_member(observation_id: &str, prefix: &str) -> String {
+    match observation_id
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(CALLS_PREFIX))
+    {
+        Some(source) => format!("{prefix}{source}"),
+        None => observation_id.to_owned(),
+    }
 }
 
 /// The definitions an overlay's first draft adds: every version of its `addObservation`
@@ -406,12 +426,12 @@ pub fn counter_definition(
 
 /// The SIL source of one version's call counter: the version's target, point and captures, so it
 /// binds as the counting copy does, without its conditions or rules, emitting one counter in the
-/// counting copy's own format whose Observation attribute is `calls_id`. A paired definition counts
+/// counting copy's own format whose Observation attribute is `label`. A paired definition counts
 /// each operation it starts.
 pub fn calls_definition(
     definition: &Json,
     preview_id: &str,
-    calls_id: &str,
+    label: &str,
 ) -> Result<Json, &'static str> {
     let mut copy = source_read(definition)?;
     let Json::Object(pairs) = &mut copy else {
@@ -430,7 +450,7 @@ pub fn calls_definition(
             "attributes".to_owned(),
             Json::Object(vec![
                 (PREVIEW_ID_ATTRIBUTE.to_owned(), text(preview_id)),
-                (OBSERVATION_ATTRIBUTE.to_owned(), text(calls_id)),
+                (OBSERVATION_ATTRIBUTE.to_owned(), text(label)),
                 (OUTPUT_ATTRIBUTE.to_owned(), text(CALLS_OUTPUT)),
             ]),
         ),
@@ -600,6 +620,7 @@ impl CopyBuilder {
                 )));
             }
             let calls_id = preview_calls_id(&self.draft_id, self.attempt, source);
+            let calls_label = preview_calls_label(source);
             let mut versions: Vec<(String, Vec<Json>)> = Vec::new();
             let mut order: Vec<String> = Vec::new();
             let mut calls: Vec<(String, Vec<Json>)> = Vec::new();
@@ -646,7 +667,7 @@ impl CopyBuilder {
                 let definition =
                     member(&artifact, "definition").ok_or_else(|| bad("no definition"))?;
                 let call =
-                    calls_definition(definition, &self.preview_id, &calls_id).map_err(bad)?;
+                    calls_definition(definition, &self.preview_id, &calls_label).map_err(bad)?;
                 let key = python_dumps(&Json::Array(vec![text(&runtime), call.clone()]).sorted());
                 if calls_seen.insert(key) {
                     let item = Json::Object(vec![("definition".to_owned(), call)]);
@@ -1633,18 +1654,14 @@ mod tests {
                 "when": {"gt": [{"field": "s"}, 0]},
                 "emit": {"event": {"name": "e"}}}"#,
         );
-        let copy = calls_definition(
-            &point,
-            "preview-d-1",
-            "observation_preview.calls.d.1.job.done",
-        )
-        .unwrap();
+        let copy =
+            calls_definition(&point, "preview-d-1", &preview_calls_label("job.done")).unwrap();
         // Keys sorted.
         assert_eq!(
             copy.sorted().text(),
             "{\"at\":{\"event\":\"return\"},\"capture\":{\"s\":{\"read\":\"result\",\"type\":\"int\"}},\
              \"emit\":{\"metrics\":[{\"attributes\":{\"observation_preview.id\":\"preview-d-1\",\
-             \"observation_preview.observation_id\":\"observation_preview.calls.d.1.job.done\",\
+             \"observation_preview.observation_id\":\"observation_preview.calls.job.done\",\
              \"observation_preview.output\":\"/emit/event\"},\"name\":\"observation_preview\",\
              \"type\":\"counter\",\"unit\":\"{match}\",\"value\":1}]},\
              \"target\":{\"module\":\"m\",\"symbol\":\"f\"}}"
@@ -1656,7 +1673,7 @@ mod tests {
                 "end": {"events": ["return", "unwind"]}, "emit": {"span": {"name": "s"}},
                 "on": [{"at": {"event": "return"}, "emit": {"event": {"name": "done"}}}]}"#,
         );
-        let copy = calls_definition(&paired, "p", "observation_preview.calls.d.1.o").unwrap();
+        let copy = calls_definition(&paired, "p", &preview_calls_label("o")).unwrap();
         assert!(copy.get("on").is_none());
         assert!(copy.get("start").unwrap().get("when").is_none());
         assert!(copy.get("start").unwrap().get("capture").is_some());
@@ -1696,9 +1713,15 @@ mod tests {
             copy.runtimes,
             [
                 ("observation_preview.d.1.job.go", "go"),
-                ("observation_preview.calls.d.1.job.go", "go"),
+                (
+                    "observation_preview.d.1.observation_preview.calls.job.go",
+                    "go"
+                ),
                 ("observation_preview.d.1.job.py", "python"),
-                ("observation_preview.calls.d.1.job.py", "python"),
+                (
+                    "observation_preview.d.1.observation_preview.calls.job.py",
+                    "python"
+                ),
             ]
             .map(|(id, runtime)| (id.to_owned(), vec![runtime.to_owned()]))
         );
@@ -1716,7 +1739,7 @@ mod tests {
         // The Go document the server publishes: its counting copy, then its call counter.
         assert_eq!(
             go,
-            r#"{"version": "0.1.0", "runtime": "go", "observations": [{"id": "observation_preview.d.1.job.go", "description": "Preview of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}, "when": {"eq": [{"field": "n"}, 1]}}}]}, {"id": "observation_preview.calls.d.1.job.go", "description": "Calls of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "observation_preview.calls.d.1.job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}}}]}]}"#
+            r#"{"version": "0.1.0", "runtime": "go", "observations": [{"id": "observation_preview.d.1.job.go", "description": "Preview of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}, "when": {"eq": [{"field": "n"}, 1]}}}]}, {"id": "observation_preview.d.1.observation_preview.calls.job.go", "description": "Calls of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "observation_preview.calls.job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}}}]}]}"#
         );
         for (_, document) in &copy.documents {
             assert!(super::super::compiler::validate(document.as_bytes()).is_ok());
@@ -1760,7 +1783,7 @@ mod tests {
             let calls = copy
                 .runtimes
                 .iter()
-                .filter(|(id, _)| id.starts_with("observation_preview.calls."))
+                .filter(|(id, _)| id.starts_with(&preview_calls_id("d", 1, "")))
                 .count();
             assert_eq!(calls, changes.len(), "{name}");
             for (_, document) in &copy.documents {

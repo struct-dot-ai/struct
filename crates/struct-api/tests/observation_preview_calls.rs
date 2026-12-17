@@ -45,7 +45,7 @@ use tower::ServiceExt;
 
 const DRAFT: &str = "d0c5a1e0-0000-4000-8000-000000000006";
 const PREVIEW: &str = "preview-d0c5a1e0-0000-4000-8000-000000000006-1";
-const CALLS: &str = "observation_preview.calls.d0c5a1e0-0000-4000-8000-000000000006.1.job.done";
+const CALLS: &str = "observation_preview.calls.job.done";
 
 fn published() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2030, 6, 1, 12, 0, 0).unwrap()
@@ -117,6 +117,12 @@ fn count(instance: &str, observation_id: &str, total: i128, last: DateTime<Utc>)
 
 /// An SDK health record saying stream `stream` could not install the preview's `job.done`.
 fn not_installed(stream: &str) -> Row {
+    not_installed_member(stream, "job.done")
+}
+
+/// An SDK health record saying stream `stream` could not install the preview Observation for
+/// `member`: a source Observation's ID, or a call counter's label.
+fn not_installed_member(stream: &str, member: &str) -> Row {
     let field = |name: &str, value: &str| (format!("struct.observations.{name}"), text(value));
     Row::new(vec![
         ("timestamp".into(), text("2030-06-01 12:00:30.000000000")),
@@ -130,7 +136,7 @@ fn not_installed(stream: &str) -> Row {
                 field("process_sequence", "1"),
                 field(
                     "observation_id",
-                    &format!("observation_preview.{DRAFT}.1.job.done"),
+                    &format!("observation_preview.{DRAFT}.1.{member}"),
                 ),
             ]),
         ),
@@ -277,6 +283,35 @@ fn process<'a>(answer: &'a Value, instance: &str) -> &'a Value {
         .iter()
         .find(|process| process["instanceId"] == instance)
         .unwrap_or_else(|| panic!("{instance} is not listed: {answer}"))
+}
+
+#[tokio::test]
+async fn a_call_counter_s_health_is_listed_as_its_source_observation() {
+    let reads = Arc::new(Reads {
+        counts: Vec::new(),
+        // Once for a process whose copy is also unavailable.
+        health: vec![
+            not_installed("s1"),
+            not_installed_member("s1", CALLS),
+            not_installed_member("s2", CALLS),
+        ],
+        asked: Mutex::new(Vec::new()),
+    });
+    let (code, answer) = status(at(120), reads).await;
+    assert_eq!(code, 200, "{answer}");
+    let listed: Vec<(&str, &str)> = answer["unavailable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["streamId"].as_str().unwrap(),
+                item["observationId"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(listed, [("s1", "job.done"), ("s2", "job.done")]);
+    assert_eq!(answer["coverage"]["unavailable"], 2);
 }
 
 #[tokio::test]
