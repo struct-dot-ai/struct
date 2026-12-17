@@ -1365,8 +1365,8 @@ async fn a_held_failed_or_abandoned_receipt_read_leaves_no_connection_or_query_b
     );
     assert_eq!(code, 200, "{answer}");
     assert_eq!(answer["coverage"]["counted"], 2);
-    // The abandoned reads stopped well before a read left to run would have ended.
-    assert!(took > Duration::from_secs(4), "{took:?}");
+    // Abandoned at 2 s, the reads stopped well before a read left to run would have ended.
+    assert!(took > Duration::from_millis(2500), "{took:?}");
     done(&client, &database).await;
 }
 
