@@ -172,6 +172,76 @@ class Delivery(unittest.TestCase):
             with self.subTest(keys=list(change)):
                 self.assertFalse(self.submit(**change))
 
+    def test_revalidate_authority_and_cited_job_after_file_pagination(self):
+        for case in ("unchanged", "unrelated", "cited", "requester", "confirmer"):
+            with self.subTest(case=case):
+                self.check_delivery_after_pagination(case)
+
+    def check_delivery_after_pagination(self, case):
+        from test_review import AUTHOR, Service
+        from test_verdict import REPO, STEP
+
+        job = dict(name="sdk / native-and-python", app_id=15368, conclusion="success",
+                   url=STEP.split("#")[0])
+        other = dict(job, url=job["url"] + "0", conclusion=None)
+
+        class API(Service):
+            def get(self, path):
+                return RULES if path == "rules/branches/main" else super().get(path)
+
+            def checks(self, head):
+                if head != HEAD:
+                    raise AssertionError("Wrong check revision")
+                return [job.copy(), other.copy()]
+
+            def pages(self, path):
+                if path == "pulls/3/files":
+                    if case == "cited":
+                        job["conclusion"] = "failure"
+                    elif case == "unrelated":
+                        other["conclusion"] = "success"
+                    elif case in ("requester", "confirmer"):
+                        self.roles["owner" if case == "requester" else "alex"] = "write"
+                return super().pages(path)
+
+        api = API()
+        api.pr["body"] = snapshot()["description"]
+        api.roles["alex"] = "maintain"
+        api.rows["pulls/3/files"] = [file()]
+        proposal = "The SDK shuts down within five seconds"
+        quote = f"I confirm {proposal}."
+        api.rows["issues/3/comments"].append(dict(
+            id=124, user=AUTHOR, body=quote, author_association="MEMBER",
+            html_url=f"https://github.com/{REPO}/pull/3#issuecomment-124",
+            performed_via_github_app={"id": 4},
+        ))
+        result = sample_result()
+        requirement = result["requirements"][0]
+        requirement.update(change="changed", decision_key="timeout")
+        requirement["tests"]["detail"] = f"Shutdown test passed. {STEP}"
+        result["decisions"] = [dict(
+            key="timeout", kind="product", title="Shutdown deadline",
+            before="Unbounded shutdown", after=proposal, confirmation_comment_id=124,
+            confirmation_quote=quote, path=file()["filename"], line=1,
+        )]
+        event = command()
+        _, metadata = run.review_context(api, event, BOT)
+        bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+        submissions, receipts = [], []
+
+        def send(number, fields, *, approve=False):
+            submissions.append(approve)
+            return dict(id=77, state="APPROVED" if approve else "COMMENTED", commit_id=HEAD)
+
+        args = (api, event, BOT, bundle, send)
+        if case in ("unchanged", "unrelated"):
+            run.deliver(*args, approvals=True, receipt=receipts.append)
+            self.assertEqual((submissions, receipts), ([True], ["APPROVED"]))
+        else:
+            with self.assertRaises(run.Skip):
+                run.deliver(*args, approvals=True, receipt=receipts.append)
+            self.assertEqual((submissions, receipts), ([], []))
+
     def test_queued_request_sees_preceding_approval_and_supersedes_it(self):
         from test_review import Service
 

@@ -71,10 +71,12 @@ with open(os.environ["CALLS"], "a") as log:
 if method == "PATCH" and os.environ.get("FAIL_PATCH"):
     sys.exit(1)
 if method == "GET" and "check-runs" in path:
+    if os.environ.get("RECOVERY") == "error":
+        sys.exit(1)
     print(json.dumps({"check_runs": [
         dict(id=n, app=dict(id=15368), head_sha=os.environ["TARGET"], name="PR Review",
              details_url="https://github.com/struct-dot-ai/struct/actions/runs/" + str(n))
-        for n in [99, 100]]}))
+        for n in ([99] if os.environ.get("RECOVERY") == "missing" else [99, 100])]}))
 elif method == "GET":
     print(json.dumps([dict(id=71, user=dict(login="github-actions[bot]")),
                       dict(id=72, user=dict(login="owner"))]))
@@ -96,7 +98,7 @@ runpy.run_module("status", run_name="__main__")
             def run(stage, **values):
                 subprocess.run([sys.executable, "-B", "-c", driver, stage],
                                env={**env, **values}, cwd=Path(__file__).parent, check=True,
-                               stderr=subprocess.PIPE if values.get("FAIL_PATCH") else None)
+                               stderr=subprocess.PIPE if values.get("FAIL_PATCH") or values.get("RECOVERY") else None)
 
             for request in (command(AUTHOR), command(head="c" * 40)):
                 event.write_text(json.dumps(request))
@@ -131,6 +133,22 @@ runpy.run_module("status", run_name="__main__")
                 self.assertEqual(any(d.get("content") == "+1" for _, _, d in writes), bool(receipt))
                 self.assertEqual(any(d.get("labels") for _, _, d in writes), receipt == "APPROVED")
                 self.assertFalse(any("/reviews" in p for _, p, _ in writes))
+
+            for recovery in ("error", "missing"):
+                with self.subTest(recovery=recovery):
+                    calls.write_text("")
+                    params = dict(TARGET=HEAD, CHECK_ID="", REACTION_ID="", RECOVERY=recovery,
+                                  REVIEW_STATE="APPROVED", JOB_RESULT="success")
+                    if recovery == "error":
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            run("finish", **params)
+                    else:
+                        run("finish", **params)
+                    writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                    self.assertEqual([m for m, _, _ in writes], ["GET", "GET", "DELETE"])
+                    self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
+                    self.assertIn("comments/80/reactions?content=eyes", writes[1][1])
+                    self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))
 
             calls.write_text("")
             with self.assertRaises(subprocess.CalledProcessError):

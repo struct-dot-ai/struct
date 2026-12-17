@@ -38,8 +38,9 @@ CI, thread resolution and human owner approval separately at merge. A later adve
 commit by requesting changes. GitHub enforces those rules at merge. Missing
 permissions, incomplete review or an outage cannot grant approval.
 
-Search for `label:ai-approved` to find previously approved PRs. A completed PR Review
-check or a reaction indicates delivery and does not establish approval.
+Search for `label:ai-approved` to find previously approved PRs. A successful PR Review
+check or a thumbs-up reaction indicates delivery. Only a verified APPROVED review
+receipt establishes approval.
 For each change use the PR's review history to verify the App account, approved
 commit, review verdict, verification table and any human approvals. Check the current
 head and required checks before merging. A workflow success or an older approval

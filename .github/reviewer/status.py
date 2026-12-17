@@ -61,15 +61,15 @@ def recover_check(env, url):
 
 
 def finish(number, url, env):
-    check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
-    if not check:
-        return
     issue = f"issues/{number}"
     state = env["REVIEW_STATE"]
     failed = env["JOB_RESULT"] == "failure"
     delivered = state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:
+        check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
+        if not check:
+            return
         change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
     finally:
         reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
