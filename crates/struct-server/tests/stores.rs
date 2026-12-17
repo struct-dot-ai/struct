@@ -708,7 +708,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             assert_eq!(stored.trim(), format!("{total}\t{total}"));
             let group = header + bytes * size / rows * count.min(fit);
             writeln!(
-                std::io::stdout(),
+                std::io::stdout().lock(),
                 "budget={budget} batches={count} rows_each={size} queued={queued} \
                  largest_input_group={group} drain_ms={elapsed} count/unique={}",
                 stored.trim()
@@ -729,7 +729,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
                  AND position(query, '`{db}`.`observation_events`') > 0 ORDER BY written_rows FORMAT TSV"
             ))
             .await;
-        writeln!(std::io::stdout(), "budget={budget} inserts\n{inserts}").unwrap();
+        writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
         let full = rows * fit;
         let mut expected = format!("1\tNative\n{rows}\tNative\n{rows}\tNative\n{full}\tNative\n");
         if budget == 16 << 20 {

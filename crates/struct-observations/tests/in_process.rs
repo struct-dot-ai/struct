@@ -1230,26 +1230,19 @@ async fn partial_commit_hands_back_the_claim_and_repairs_only_missing_positions(
     *stand.positions.lock().unwrap() = vec!["0\n".into()];
     stand.fail_next("observation_events", 1);
     let (sender, source) = channel(1 << 20);
-    let typed = Arc::new(TypedWriter {
-        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 2, 16 << 20)
-            .unwrap()
-            .combining(waiting(Duration::from_millis(20))),
-        catalogs: CatalogCache::default(),
-    });
-    let consumer = consume_combined(&endpoint, source, typed.clone());
-    let batch = seeded(11, &[211, 212]);
-    let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let written = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
     assert_eq!(within(written).await, Ok(()));
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
-    assert_eq!(native_rows(&stand.refused.lock().unwrap()[0]), 2);
-    let inserts = stand.inserts_into("observation_events");
-    assert_eq!(inserts.len(), 1);
-    let events = checked_with(&batch, &[ONE_INT]);
-    let saved = [0].into_iter().collect();
-    let expected = events.missing_event_rows(&saved).unwrap();
-    assert_eq!(inserts[0].body, expected);
-    drop(within(typed.clickhouse.reserve(16 << 20)).await.unwrap());
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -2258,7 +2251,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .unwrap();
     assert_eq!(native.trim(), "1", "one combined Native insert");
     writeln!(
-        std::io::stdout(),
+        std::io::stdout().lock(),
         "resend/restart count/unique={} Native={}",
         actual.trim(),
         native.trim()
@@ -2291,7 +2284,8 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .await
         .unwrap();
     assert_eq!(actual.trim(), "6\t6");
-    writeln!(std::io::stdout(), "eviction count/unique={}", actual.trim()).unwrap();
+    let counts = actual.trim();
+    writeln!(std::io::stdout().lock(), "eviction={counts}").unwrap();
     // A dense recent interval overflows the bounded startup aggregate. An
     // absent seed must still progress via an indexed position lookup.
     writer
@@ -2331,7 +2325,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .unwrap();
     assert_eq!(actual.trim(), "100009\t100009\t[0,1]");
     writeln!(
-        std::io::stdout(),
+        std::io::stdout().lock(),
         "overflow count/unique/positions={}",
         actual.trim()
     )
@@ -2499,7 +2493,7 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
     assert_eq!(inserts.trim(), "5");
     assert_eq!(ordered.trim(), format!("5\t{total}\t0"));
     writeln!(
-        std::io::stdout(),
+        std::io::stdout().lock(),
         "services={counts:?} (last mixed) columns={} count/unique={} \
          EXCEPT ALL={} Native={} incoming groups/rows/unsorted={}",
         EVENT_COLUMNS.len(),
@@ -2539,6 +2533,40 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
         .select(&format!("DROP DATABASE {db} SYNC"))
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_partial_commit_repairs_only_the_gap_and_returns_the_budget() {
+    let (stand, endpoint) = stand().await;
+    *stand.refusal.lock().unwrap() = "gateway timeout".into();
+    *stand.positions.lock().unwrap() = vec!["0\n2\n".into()];
+    stand.fail_next("observation_events", 1);
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 2, 16 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_combined(&endpoint, source, typed.clone());
+    let batch = seeded(31, &[231, 232, 233]);
+    let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
+    assert_eq!(native_rows(&stand.refused.lock().unwrap()[0]), 3);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    assert!(inserts[0]
+        .target
+        .contains("FORMAT RowBinaryWithNamesAndTypes"));
+    let events = checked_with(&batch, &[ONE_INT]);
+    let saved = [0, 2].into_iter().collect();
+    let expected = events.missing_event_rows(&saved).unwrap();
+    assert_eq!(inserts[0].body, expected);
+    drop(within(typed.clickhouse.reserve(16 << 20)).await.unwrap());
+    drop(sender);
+    within(consumer).await.unwrap();
 }
 
 // Probe the real semaphore without adding a production metrics API. The caller
@@ -2631,7 +2659,7 @@ async fn cancel_during_native_build(wide: usize) {
     let free = free_kib(&writer, KIB);
     assert_eq!(free, KIB);
     writeln!(
-        std::io::stdout(),
+        std::io::stdout().lock(),
         "Native wide={wide} input_KiB={input_kib} build_free_KiB={building} \
          pending_free_KiB={pending} body_capacity={body} recovered_KiB={free}"
     )

@@ -741,13 +741,13 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         .saturating_sub(60);
     let count: usize = group.iter().map(|job| job.rows.count).sum();
     let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
-    let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
+    let (payload, clickhouse, seeds) = (&body, &clickhouse, &seeds);
     let jobs = &group;
     let outcome = crate::run::until_ok_since(
         started,
         "insert into observation_events (combined)",
         || async move {
-            let attempt = body.clone().into();
+            let attempt = payload.clone().into();
             let send = clickhouse.insert_direct(typed::EVENTS, columns, native, attempt);
             match send_events(clickhouse, send).await {
                 Err(error) => {
@@ -783,6 +783,9 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         },
     )
     .await;
+    // A producer can start rebuilding rows on another worker as soon as
+    // hand_back wakes it. Free the old body before reusing its reservation.
+    drop(body);
     let Some(recent) = outcome else {
         let held = budget.map(Arc::new);
         for job in group {
