@@ -315,7 +315,17 @@ Export every 60 seconds or on flush with a 30-second timeout. Counters and histo
 temporality. Gauges and up-down counters use cumulative values. An invalid or empty allowlist sends
 nothing and never filters sibling readers.
 
-See the test `send counters and histograms as delta, up-down counters as cumulative`.
+The published SDK bundles the metric protobuf serializer and exporter base in
+`otel-bindings.cjs` for both module formats. The metric reader loads the installed
+OpenTelemetry metrics SDK on demand. The register preload creates its reader during
+startup without loading the full exporter and transformer packages.
+
+See the tests `send counters and histograms as delta, up-down counters as cumulative`
+and `defers the %s SDK metric dependencies until the metric reader is called`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+Verified by: [load-hook.test.ts](../../sdks/node/test/observations/load-hook.test.ts)
 
 Verified by: [otel-factories.test.ts](../../sdks/node/test/otel-factories.test.ts)
 
