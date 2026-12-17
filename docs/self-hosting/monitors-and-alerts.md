@@ -140,6 +140,34 @@ then gives up, and the card stays as it last read, also after the firing ends.
 
 Slack works only through notification groups. A monitor's own `deliveryConfigs` take webhooks only.
 
+#### Muting an alert card from Slack
+
+A Slack destination that holds its Slack app's signing secret offers the alert card's `⋯` menu, as
+Struct's hosted service does: mute the card for 1 hour, for 4 hours, until tomorrow 9 AM or until
+it recovers, and unmute it. Tomorrow 9 AM is Pacific time (`America/Los_Angeles`), as in Struct's
+hosted service for a workspace that has set no time zone; this release has no time zone setting.
+A mute is for the card's channel only. The monitor keeps checking, so the card is still edited and
+still closes on its all-clear; the mute holds back its reminder and "worse" replies in that
+channel. The muted card shows `🔕 until …` and an **Unmute** button. When a timed mute ends while
+the alert still fires, the card's next change replies in its thread:
+`🔔 Mute ended, still firing: …`.
+
+To offer the menu:
+
+1. In the Slack app's settings, under **Basic Information**, copy the app's **Signing Secret** and
+   put it in the destination's `signingSecret`, beside its `botToken`, in the group's JSON. Reads
+   show it as `********`, as they show the token, and an update that sends `********` back keeps
+   the stored value.
+2. Under **Interactivity & Shortcuts**, turn interactivity on and set the Request URL to
+   `https://<your server>/webhook/slack/interactivity`. Slack must be able to reach it. The
+   route is on `STRUCT_PORT` of the server that runs the evaluator (the `all` role, the default, or
+   `evaluator`).
+
+Struct takes a click only when it is signed with the signing secret of a Slack destination, within
+five minutes, and only on the card stored for that destination's channel. Until a Slack destination
+holds a signing secret, the route answers `404`. A destination without one gets the card without
+the menu, and a card posted before its destination had one shows the menu from its next change.
+
 ### PagerDuty destinations
 
 Struct sends PagerDuty alerts using Events API v2 (`https://events.pagerduty.com/v2/enqueue` for
@@ -346,7 +374,9 @@ A firing of a condition monitor whose `detect` is one threshold, like the monito
 **alert card**, and so does a firing of a monitor made from a template, whose card names its
 template (`*LLM latency is 5.8*`). The card is one message at the top of the channel, which Struct
 edits when the firing's reminders come round and closes in place on its all-clear. It is the card
-Struct's hosted service posts, without its chart and its menu:
+Struct's hosted service posts, without its chart, and without its `⋯` menu unless the channel's
+destination holds its Slack app's signing secret (see
+[Muting an alert card from Slack](#muting-an-alert-card-from-slack)):
 
 - A first line with the severity and the monitor's name: `Critical · *Checkout errors*`.
 - A bar in the severity's colour (red for `critical`, yellow for `warning`, blue for `info`). In
@@ -381,8 +411,7 @@ Struct's hosted service:
   because its monitor was deleted or disabled is the exception: its card stays as it last read,
   still firing.
 
-This release has no chart and no way to mute an alert from Slack: Struct's hosted service adds
-both to its card.
+This release has no chart: Struct's hosted service adds one to its card.
 
 A monitor with a `groupBy` gets one card in each channel for all its groups, as in Struct's hosted
 service. The first group to fire posts it, and it reads as above. A group that fires while the card

@@ -28,6 +28,7 @@ pub mod observations;
 pub mod readiness;
 pub mod scrape;
 pub mod server;
+pub mod slack;
 pub mod stores;
 pub mod synthetic;
 pub mod web;

@@ -72,8 +72,13 @@ replied with, as when its edit failed, only edits the card when it is tried agai
 statements, so a restart in the middle of a life goes on with the same card. A firing whose row the
 card can't read sends its Slack receivers nothing: their sends fail and are tried again. Each card
 send, and each failed edit between reminders, is logged as a plain send is (`alert delivered`,
-`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no chart and no mute
-menu, and without `STRUCT_WEB_URL` no **Open in Struct** button. Every other Slack
+`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no chart, and no mute
+menu unless its destination holds its Slack app's signing secret (`config.signing_secret`). Then
+`src/delivery/clicks.rs` (`CardClicks`, which `struct-server` serves at
+`POST /webhook/slack/interactivity`) takes the menu's clicks: each signed with that secret within
+five minutes, as Slack signs them, and acting only on the card stored on the firing for that
+destination's channel, through the card's change under its lease. Without `STRUCT_WEB_URL` the card
+has no **Open in Struct** button. Every other Slack
 alert is the plain message, and so are the reminders and the all-clear of a firing whose plain
 message began a thread before (`evaluation_details.slack_threads`).
 
