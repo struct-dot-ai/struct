@@ -256,7 +256,11 @@ asks once per group, before its insert, about all the group's seeds:
   the same way.
 
 A seed answered `New` or `MaybeStored` belongs to the writer until its insert or repair ends, when
-the writer calls `done`. How the writers agree is the implementation's choice.
+the writer calls `done`. An answer for a different number of seeds is not used: the writer calls
+`done` for each seed it was given in it, and asks again later, as for `Writing`. A repair dropped
+before it ends, for example when its caller is cancelled, may have an insert on its way, so the
+writer gives its seed back only once ClickHouse holds no insert into the events table. How the
+writers agree is the implementation's choice.
 
 See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
@@ -269,8 +273,11 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
 `a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
 For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
-`a_batch_another_writer_is_writing_waits_for_it_unacknowledged` and
-`writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`.
+`a_batch_another_writer_is_writing_waits_for_it_unacknowledged`,
+`writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`,
+`an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave`,
+`a_dropped_repair_gives_its_seed_back_once_event_inserts_drain` and, against ClickHouse,
+`writers_sharing_seeds_store_every_position_once_in_clickhouse`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
@@ -286,7 +293,10 @@ The migrations set `non_replicated_deduplication_window` for block deduplication
 
 Send the group in ClickHouse's `Native` column format, sorted by the table's key
 `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
-keep their arrival order, so the same rows always produce the same block. ClickHouse then neither
+keep their arrival order, so the same rows always produce the same block. A writer whose rows start
+with one `LowCardinality(String)` column of its own, before the table's columns, writes to a table
+whose key starts with that column: its rows sort by that column first, then by the four above, and
+keep their arrival order where the whole key ties. ClickHouse then neither
 parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
 Keep the output charged through retries. When space is unavailable, a column type is unsupported
 or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
@@ -295,12 +305,14 @@ straight to RowBinary without waiting for more batches.
 A group waits up to 1 s for more batches. This can delay visibility at low rates. At high rates
 a group can reach its size limit first.
 
-See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
-`rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+See `rows_come_out_by_column_in_the_tables_order`,
+`a_leading_column_before_the_tables_own_leads_the_order`,
+`pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
 
 Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 
-See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once` and
-`combined_rows_are_built_only_within_the_writers_byte_bound`.
+See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
+`combined_rows_are_built_only_within_the_writers_byte_bound` and, against ClickHouse,
+`a_leading_column_orders_a_combined_native_block_in_clickhouse`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

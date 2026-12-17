@@ -138,7 +138,9 @@ pub struct Recovery {
     pub(crate) positions: Vec<u16>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The seed, as the writers sharing the table gave it to this one, until the repair ends.
-    _taken: Option<Taken>,
+    taken: Option<Taken>,
+    /// Where a repair dropped before it ends drains its inserts before giving the seed back.
+    drain_on: Option<Arc<ClickHouse>>,
 }
 
 impl Recovery {
@@ -178,6 +180,18 @@ impl std::fmt::Debug for Recovery {
 impl Drop for Recovery {
     fn drop(&mut self) {
         if self.claim.is_some() {
+            // A repair's insert may already be on its way. The other writers get the seed back
+            // only once this database holds no event insert, so none of them reads its stored
+            // positions while that insert can still commit.
+            if let (Some(taken), Some(clickhouse)) = (self.taken.take(), self.drain_on.take()) {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    runtime.spawn(async move {
+                        let _draining = clickhouse.event_writes.write().await;
+                        drain(&clickhouse).await;
+                        drop(taken);
+                    });
+                }
+            }
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(previous) = self.previous.take() {
                 seen.remember(self.seed, previous);
@@ -295,6 +309,7 @@ impl Seen {
 
 /// The process's combined writer. Its task starts with it, on the caller's runtime.
 pub struct Combiner {
+    clickhouse: Arc<ClickHouse>,
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
@@ -302,9 +317,22 @@ pub struct Combiner {
 }
 
 impl Combiner {
-    /// Start the writer on `clickhouse`, which must not combine itself. With `shared`, other
-    /// writers combine into the same table, and each group's seeds are asked about first.
-    pub fn start(
+    /// Start the writer on `clickhouse`, which must not combine itself.
+    pub fn start(clickhouse: ClickHouse, combine: Combine) -> Self {
+        Self::launch(clickhouse, combine, None)
+    }
+
+    /// Start the writer on `clickhouse`, which must not combine itself, for one of several
+    /// writers combining into the same table: each group's seeds are asked about first.
+    pub fn start_sharing(
+        clickhouse: ClickHouse,
+        combine: Combine,
+        shared: Arc<dyn SharedSeeds>,
+    ) -> Self {
+        Self::launch(clickhouse, combine, Some(shared))
+    }
+
+    fn launch(
         clickhouse: ClickHouse,
         combine: Combine,
         shared: Option<Arc<dyn SharedSeeds>>,
@@ -313,7 +341,7 @@ impl Combiner {
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
         tokio::spawn(serve(
-            clickhouse,
+            clickhouse.clone(),
             receiver,
             seen.clone(),
             loaded_tx,
@@ -321,6 +349,7 @@ impl Combiner {
             shared.clone().map(|shared| (shared, jobs.downgrade())),
         ));
         Self {
+            clickhouse: Arc::new(clickhouse),
             jobs,
             seen,
             loaded,
@@ -412,7 +441,8 @@ impl Combiner {
                             claim: Some(claim),
                             positions: rows.positions,
                             _held: rows.held.map(Arc::new),
-                            _taken: None,
+                            taken: None,
+                            drain_on: None,
                         })
                     }
                 }
@@ -422,14 +452,18 @@ impl Combiner {
                 Err(mut recovery) => {
                     // The repair checks stored positions, so only another writer's write waits.
                     if let Some(shared) = &self.shared {
-                        recovery._taken = Some(take(shared, seed).await);
+                        recovery.taken = Some(take(shared, seed).await);
+                        recovery.drain_on = Some(self.clickhouse.clone());
                     }
                     return Written::Separately(recovery);
                 }
             };
             if let Some(rx) = repair {
                 let result = rx.await;
-                if let Ok(recovery) = result {
+                if let Ok(mut recovery) = result {
+                    if recovery.taken.is_some() {
+                        recovery.drain_on = Some(self.clickhouse.clone());
+                    }
                     return Written::Separately(recovery);
                 }
             }
@@ -515,7 +549,8 @@ fn hand_back(
         claim: Some(job.claim),
         positions: job.rows.positions,
         _held: held.or_else(|| job.rows.held.map(Arc::new)),
-        _taken: job.taken,
+        taken: job.taken,
+        drain_on: None,
     };
     let _ = job.repair.send(recovery);
 }
@@ -546,6 +581,7 @@ async fn ask_shared(
                 answers = answers.len(),
                 "the writers sharing the table answered for a different number of batch seeds; asking again"
             );
+            give_back(shared, &seeds, &answers);
             vec![Elsewhere::Writing; seeds.len()]
         }
         Err(error) => {
@@ -580,6 +616,16 @@ async fn ask_shared(
     *jobs = kept;
 }
 
+/// After an answer this writer can't use: give back each seed it was given (answered `New` or
+/// `MaybeStored` in its place), so none stays held. A seed another writer is writing stays theirs.
+fn give_back(shared: &Arc<dyn SharedSeeds>, seeds: &[[u8; 16]], answers: &[Elsewhere]) {
+    for (seed, answer) in seeds.iter().zip(answers) {
+        if matches!(answer, Elsewhere::New | Elsewhere::MaybeStored) {
+            shared.done(*seed);
+        }
+    }
+}
+
 /// Take `seed` from the writers sharing the table for a repair, once no other is writing it.
 async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
     let mut asked = 0;
@@ -587,6 +633,13 @@ async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
         match shared.before_write(&[seed]).await {
             Ok(answer) if matches!(answer[..], [Elsewhere::New | Elsewhere::MaybeStored]) => {
                 return Taken::new(seed, shared.clone());
+            }
+            Ok(answer) if answer.len() != 1 => {
+                tracing::warn!(
+                    answers = answer.len(),
+                    "the writers sharing the table answered for a different number of batch seeds; asking again"
+                );
+                give_back(shared, &[seed], &answer);
             }
             Ok(_) => {}
             Err(error) => {
@@ -830,18 +883,23 @@ pub(crate) async fn send_events(
     };
     if result.is_err() {
         let _draining = clickhouse.event_writes.write().await;
-        let sql = busy_query(clickhouse.database());
-        crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
-            let busy = clickhouse.select(&sql).await?;
-            if busy.trim() == "0" {
-                Ok(())
-            } else {
-                Err(format!("pending event inserts: {}", busy.trim()))
-            }
-        })
-        .await;
+        drain(clickhouse).await;
     }
     result
+}
+
+/// Wait until ClickHouse holds no insert into this database's events table, queued or running.
+async fn drain(clickhouse: &ClickHouse) {
+    let sql = busy_query(clickhouse.database());
+    crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
+        let busy = clickhouse.select(&sql).await?;
+        if busy.trim() == "0" {
+            Ok(())
+        } else {
+            Err(format!("pending event inserts: {}", busy.trim()))
+        }
+    })
+    .await;
 }
 
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
