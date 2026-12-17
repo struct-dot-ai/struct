@@ -41,7 +41,8 @@ class AttemptTimeoutTransport implements ExporterTransport {
 
   constructor(
     private readonly _transport: ExporterTransport,
-    private readonly _debug?: (message: string) => void
+    private readonly _debug?: (message: string) => void,
+    private readonly _preload = false
   ) {}
 
   /**
@@ -74,6 +75,7 @@ class AttemptTimeoutTransport implements ExporterTransport {
         this._retries.delete(timer);
         this.send(data, timeoutMillis).then(resolve, reject);
       }, inMillis);
+      if (this._preload) timer.unref();
       this._retries.set(timer, resolve);
     });
   }
@@ -114,14 +116,14 @@ class AttemptTimeoutTransport implements ExporterTransport {
  * `_transport` (the retrying transport) → `_transport` (the HTTP transport). Without them the
  * exporter keeps OpenTelemetry's own timing.
  */
-export function limitExportAttempts(exporter: object, debug?: (message: string) => void): boolean {
+export function limitExportAttempts(exporter: object, debug?: (message: string) => void, preload = false): boolean {
   const retrying = (exporter as { _delegate?: { _transport?: { _transport?: unknown } } })._delegate
     ?._transport;
   const http = retrying?._transport as Partial<ExporterTransport> | undefined;
   if (!retrying || typeof http?.send !== "function" || typeof http.shutdown !== "function") {
     return false;
   }
-  const attempts = new AttemptTimeoutTransport(http as ExporterTransport, debug);
+  const attempts = new AttemptTimeoutTransport(http as ExporterTransport, debug, preload);
   retrying._transport = attempts;
   // Its backoff waits go through `attempts`, so closing them cancels a scheduled retry.
   if (typeof (retrying as { retry?: unknown }).retry === "function") {

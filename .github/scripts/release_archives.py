@@ -358,6 +358,15 @@ def check_npm(files, name, version):
         )
         require(serializer.startswith(banner), "missing serializer attribution")
         runtime = b"/*! esbuild runtime\n" + esbuild_license + b"*/\n"
+        startup = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to unref timeouts in automatic startup processors.\n */\n"
+        )
+        require(
+            files[base + "preload-batches.js"].startswith(startup + runtime),
+            "missing startup processor attribution or esbuild runtime license",
+        )
         metric_banner = (
             b"/*! Copyright The OpenTelemetry Authors\n"
             b" * SPDX-License-Identifier: Apache-2.0\n"

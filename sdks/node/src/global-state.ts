@@ -54,12 +54,18 @@ export interface StructGlobalState {
   requestFlush?: boolean;
   requestFlushScheduled?: WeakSet<object>;
   contentCaptureNoticeLogged?: boolean;
+  consoleLogs?: {
+    internal: import("node:async_hooks").AsyncLocalStorage<boolean>;
+    claims: Set<{ provider: object }>;
+    binding?: { provider: object; application: boolean; restore(): void };
+  };
   contextStorage?: unknown;
   register?: { active: boolean; esmHook: boolean };
   nodeStart?: {
     sdk: unknown;
     version: string;
     exporters: object[];
+    batches?: Pick<typeof import("./preload-batches.js"), "BatchSpanProcessor" | "BatchLogRecordProcessor">;
     closeExportAttempts: (exporter: object) => boolean;
     shutdown: (timeoutMs: number) => Promise<void>;
   };
@@ -84,7 +90,7 @@ export function peekNodeStart(): StructGlobalState["nodeStart"] {
       !Array.isArray(exporters) || typeof closeExportAttempts !== "function" ||
       typeof shutdown !== "function"
     ) return undefined;
-    return { sdk, version, exporters, closeExportAttempts, shutdown };
+    return { sdk, version, exporters, closeExportAttempts, shutdown, batches: owner.batches };
   } catch {
     return undefined;
   }

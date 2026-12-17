@@ -36,7 +36,7 @@ async function until(condition, label, timeout = 120_000) {
 
 async function verify(stage, edits) {
   const bundled = () => formats.every((format) =>
-    ["otlp-serializers.js", "otel-bindings.cjs"].every((name) => {
+    ["otlp-serializers.js", "otel-bindings.cjs", "preload-batches.js"].every((name) => {
       const code = read("dist/" + format + "/" + name);
       return code.startsWith("/*! Copyright The OpenTelemetry Authors") && code.includes(edits[name] ?? "");
     }));
@@ -134,6 +134,9 @@ async function watch(fail) {
     if (!fail) {
       const edits = {};
       await verify("clean", edits);
+      edits["preload-batches.js"] = "startup-edit";
+      appendFileSync(file("src/preload-batches.ts"), "\n/*! startup-edit */\n");
+      await verify("startup edit", edits);
       edits["otlp-serializers.js"] = "serializer-edit";
       appendFileSync(file("src/otlp-serializers.ts"), "\n/*! serializer-edit */\n");
       await verify("serializer edit", edits);
@@ -177,7 +180,7 @@ async function watch(fail) {
 }
 
 try {
-  for (const path of ["src", "package.json", "tsconfig.json", "scripts/dev.mjs", "scripts/bundle-otlp-serializers.mjs"]) {
+  for (const path of ["src", "package.json", "tsconfig.json", "scripts/dev.mjs", "scripts/bundle-otlp-serializers.mjs", "scripts/startup-timeouts.mjs"]) {
     cpSync(join(sdk, path), file(path), { recursive: true });
   }
   symlinkSync(join(sdk, "node_modules"), file("node_modules"), "dir");

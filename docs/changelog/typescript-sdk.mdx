@@ -3,6 +3,11 @@ title: 'TypeScript SDK releases'
 description: 'Published @struct-ai/sdk releases for Node.js and TypeScript and what each one changed.'
 ---
 
+## Unreleased
+
+- [Opt in to plain console logs](/observability/instrumentation/typescript#capture-plain-console-calls) with `STRUCT_CONSOLE_CAPTURE=true` on a Node preload or `consoleCapture: true` in `struct.init()`. Console calls still print locally. Choose an app logger to apply your own filters.
+- Preload export sockets, timers and retries no longer keep an idle service running by themselves. The two-second drain starts at `beforeExit`; address lookup, connecting and unfinished writes can still delay it.
+
 ## 0.5.4 — not yet published
 
 - **Observations poll `https://obs-api.struct.ai`.** With Struct's default ingest endpoint and no `apiUrl` or `STRUCT_API_URL`, the Observations runtime now fetches its configuration and definitions from Struct's observability API, `https://obs-api.struct.ai`, instead of `https://api.struct.ai`. An `apiUrl` or `STRUCT_API_URL` you set is used as before. If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.

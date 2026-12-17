@@ -51,6 +51,12 @@ def node_files():
             + Path("licenses/esbuild-LICENSE.md").read_bytes()
             + b"*/\n"
         )
+        files[base + "preload-batches.js"] = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to unref timeouts in automatic startup processors.\n */\n"
+            + runtime
+        )
         files[base + "otel-bindings.cjs"] = (
             b"/*! Copyright The OpenTelemetry Authors\n"
             b" * SPDX-License-Identifier: Apache-2.0\n"
@@ -396,6 +402,18 @@ class ArchiveTests(unittest.TestCase):
                 changed["package/" + key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 archives.check_npm(changed, manifest["name"], manifest["version"])
+
+    def test_preload_bundles_retain_both_licenses(self):
+        files = node_files()
+        manifest = json.loads(files["package/package.json"])
+        for folder in ("esm", "commonjs"):
+            path = f"package/dist/{folder}/preload-batches.js"
+            for mark in (b"Apache-2.0", b"Modified by Struct", b"Permission is hereby granted"):
+                with self.subTest(folder=folder, mark=mark), self.assertRaisesRegex(
+                    ValueError, "startup processor attribution"
+                ):
+                    altered = {**files, path: files[path].replace(mark, b"")}
+                    archives.check_npm(altered, manifest["name"], manifest["version"])
 
     def test_node_serializer_banners_require_complete_notices(self):
         files = node_files()

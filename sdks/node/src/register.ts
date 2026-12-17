@@ -18,15 +18,11 @@ import { RedisInstrumentation } from '@opentelemetry/instrumentation-redis';
 import { RuntimeNodeInstrumentation } from '@opentelemetry/instrumentation-runtime-node';
 import { UndiciInstrumentation } from '@opentelemetry/instrumentation-undici';
 import { defaultResource, detectResources, envDetector } from '@opentelemetry/resources';
-import { BatchLogRecordProcessor, LoggerProvider } from '@opentelemetry/sdk-logs';
-import {
-  createAllowListAttributesProcessor,
-  MeterProvider,
-  PeriodicExportingMetricReader,
-} from '@opentelemetry/sdk-metrics';
+import { LoggerProvider } from '@opentelemetry/sdk-logs';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
-import { BatchSpanProcessor, NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 
+import { captureConsole, guardBatch, guardReader } from './console-logs.js';
 import { DEFAULT_ENDPOINT, defaultInternalLogger, safe } from './core.js';
 import { closeExportAttempts } from './export-attempts.js';
 import {
@@ -40,6 +36,13 @@ import {
   type ExportQueue,
 } from './exporters.js';
 import { getGlobalState, peekNodeStart } from './global-state.js';
+import {
+  BatchLogRecordProcessor,
+  BatchSpanProcessor,
+  createAllowListAttributesProcessor,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from './preload-batches.js';
 import { registerImportHook, supportsSyncHooks } from './register-hooks.js';
 import { insideDdTraceNoop } from './untraced.js';
 
@@ -166,7 +169,7 @@ function start(): void {
     return;
   }
 
-  const target = { endpoint, ingestKey };
+  const target = { endpoint, ingestKey, preload: true };
   const spanExporter = buildSpanExporter(target, logger);
   const logExporter = buildLogExporter(target, logger);
   const metricExporter = buildMetricExporter(target, logger);
@@ -180,11 +183,12 @@ function start(): void {
   const resource = defaultResource().merge(detectResources({ detectors: [envDetector] }));
   const tracerProvider = new NodeTracerProvider({
     resource,
-    spanProcessors: [new StartupSpanProcessor(spanExporter, BATCH_SETTINGS)],
+    spanProcessors: [guardBatch(new StartupSpanProcessor(spanExporter, BATCH_SETTINGS))],
   });
+  const StartupReader = guardReader(PeriodicExportingMetricReader);
   const meterProvider = new MeterProvider({
     resource,
-    readers: [new PeriodicExportingMetricReader({ exporter: metricExporter })],
+    readers: [new StartupReader({ exporter: metricExporter })],
     views: [
       {
         meterName: PG_SCOPE,
@@ -195,7 +199,7 @@ function start(): void {
   });
   const loggerProvider = new LoggerProvider({
     resource,
-    processors: [new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS })],
+    processors: [guardBatch(new BatchLogRecordProcessor({ exporter: logExporter, ...BATCH_SETTINGS }))],
   });
   const close = () => {
     const closeOne = (exporter: (typeof exporters)[number], stop: typeof closeExportAttempts) => {
@@ -232,6 +236,7 @@ function start(): void {
     return accepted;
   };
   let instrumentations: Instrumentation[] = [];
+  let releaseConsole: (() => void) | undefined;
   try {
     if (
       !install(
@@ -264,7 +269,9 @@ function start(): void {
     ];
     registerInstrumentations({ instrumentations, tracerProvider, meterProvider, loggerProvider });
     enableEsmHook(registration);
+    if (process.env.STRUCT_CONSOLE_CAPTURE === 'true') releaseConsole = captureConsole(loggerProvider, false);
     process.once('beforeExit', () => {
+      releaseConsole?.();
       const timer = setTimeout(close, DRAIN_TIMEOUT_MS);
       // Only the explicit combined entry owns an SDK. Drain it alongside
       // conventional telemetry, including the last compact capture. Both
@@ -280,6 +287,7 @@ function start(): void {
     registration.active = true;
   } finally {
     if (!registration.active) {
+      releaseConsole?.();
       for (const instrumentation of instrumentations) {
         safe(() => instrumentation.disable(), 'Node startup instrumentation cleanup', logger);
       }

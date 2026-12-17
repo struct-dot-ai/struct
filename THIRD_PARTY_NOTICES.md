@@ -4,6 +4,9 @@ Third-party components retain their original licenses.
 
 ## Source and packages
 
+- Node's automatic startup bundles OpenTelemetry batch processors and metric collection
+  with a local timer binding. Keep the [startup notices](sdks/node/THIRD_PARTY_NOTICES.txt)
+  and license banners in both formats.
 - The Node SDK bundles OpenTelemetry trace, log and metric serializers and the
   metric exporter base. Retain the
   copyright banners and [serializer and build runtime notices](sdks/node/THIRD_PARTY_NOTICES.txt).
