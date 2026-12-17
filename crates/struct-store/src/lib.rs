@@ -13,6 +13,8 @@
 #[cfg(feature = "band-training")]
 pub mod band_training;
 #[cfg(feature = "api")]
+pub mod dashboards;
+#[cfg(feature = "api")]
 pub mod evaluations;
 #[cfg(feature = "api")]
 pub mod keys;
