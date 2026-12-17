@@ -163,22 +163,35 @@ rollups' source read both parts, so a value or state after the eighth is never l
 before the tail columns existed read empty arrays, which is correct because their encodings have at
 most eight fields. An encoding of more than 121 fields is left out of the catalog with a warning,
 as before. That is the codec's 128 attributes less the 7 that every native record also carries.
-As in the codec's OTLP output, a record's `struct.capture.field_states` text over 16 KiB is left
-out, and `struct.capture.field_states EXISTS` does not match that record. On a span of several
-contributions the limit applies to the merged map, as the span's metadata writes it. The read
-checks it in one pass over the contributions, keeping each field's last capture or truncation. It
+As in the codec's OTLP output, `struct.capture.field_states` has a limit of 16 KiB. An event's
+map, or the map of a span of one contribution, over that limit is left out, and
+`struct.capture.field_states EXISTS` does not match that record. A span of several contributions
+merges them in order, as the span's metadata writes it: it keeps the last merged map that fit
+within 16 KiB and 128 entries, and `EXISTS` follows that kept map. Only a span none of whose merged maps
+fit has no map. The read checks it in one pass over the contributions, keeping each field's last
+capture or truncation. It
 groups each contribution's encoding and states only, with field names numbered for the read, so a
 count over 100 spans of 256 contributions of 121 fields stays within the query route's time and
 memory limits.
 
-A span read whose encodings set more than 256 attributes would outgrow ClickHouse's 256 KiB
-statement limit with an expression for each field. It reads them from lists of numbers instead:
-for each encoding, where each attribute's value sits, its position for its state and its rank in
-the map's order, with the names in a bound parameter. A span's contributions merge in order, the
-last value set winning, and the field-state checks read the same lists. The statement then grows
-with the encodings, not their fields: one of 17 encodings and 1,936 names is about 16 KB.
+A span or event read whose encodings set more than 256 attributes would outgrow ClickHouse's
+256 KiB statement limit with an expression for each field. It reads them from lists of numbers
+instead: for each encoding, where each attribute's value sits, its position for its state and its
+rank in the map's order, with the names in a bound parameter. A captured value wins over a static
+one. A span's contributions merge in order, the last value set winning, and the field-state checks
+read the same lists. The statement then grows with the encodings, not their fields: one of 17
+encodings and 1,936 names is about 16 KB. Raw event reads and each-new-row checks read the same
+way. An event read filtered to some events names only those events' attributes. Nine event
+encodings of 121 distinct 256-byte names, 278,784 bytes of names, read in statements of at most
+about 21 KB, and 17 of 2,057 names in statements of at most about 23 KB. Floats and bools read
+from the lists as from their own columns: zero, false, NaN and both infinities as the reader
+writes them, and a null or missing value left out.
 
 See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
+`nine_encodings_of_121_long_names_read_and_check_within_the_statement_limit`,
+`seventeen_encodings_of_121_names_read_and_check_within_the_statement_limit`,
+`tail_ints_floats_and_bools_read_exactly_past_256_attributes`,
+`span_floats_and_bools_read_exactly_from_lists_past_256_attributes`,
 `a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`,
 `field_states_exists_matches_records_with_a_tail_attribute_state_and_not_the_span_name`,
 `a_span_update_keeps_the_earlier_value_unless_it_captured_or_truncated_its_own`,
