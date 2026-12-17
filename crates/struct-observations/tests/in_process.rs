@@ -3101,6 +3101,39 @@ async fn events_table(admin: &ClickHouse, leading: &[(&str, &str)]) {
         .unwrap();
 }
 
+/// A fresh database with the five Observation tables, the events table as the migrations make it.
+async fn observation_tables(admin: &ClickHouse) {
+    use struct_observations::typed::{
+        BINDINGS, BINDING_COLUMNS, ENCODINGS, ENCODING_COLUMNS, RESOURCES, RESOURCE_COLUMNS, SPANS,
+        SPAN_COLUMNS,
+    };
+
+    let db = admin.database();
+    admin
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    for (table, columns) in [
+        (SPANS, &SPAN_COLUMNS[..]),
+        (ENCODINGS, &ENCODING_COLUMNS[..]),
+        (BINDINGS, &BINDING_COLUMNS[..]),
+        (RESOURCES, &RESOURCE_COLUMNS[..]),
+    ] {
+        let columns = columns
+            .iter()
+            .map(|(name, ty)| format!("`{name}` {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        admin
+            .select(&format!(
+                "CREATE TABLE {db}.{table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
+            ))
+            .await
+            .unwrap();
+    }
+    events_table(admin, &[]).await;
+}
+
 /// Each position of `seed` in the events table, with how many rows hold it.
 async fn stored_rows(admin: &ClickHouse, seed: u8) -> String {
     let db = admin.database();
@@ -3125,37 +3158,12 @@ fn once_each(count: usize) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn writers_sharing_seeds_store_every_position_once_in_clickhouse() {
-    use struct_observations::typed::{
-        BINDINGS, BINDING_COLUMNS, ENCODINGS, ENCODING_COLUMNS, EVENT_COLUMNS, RESOURCES,
-        RESOURCE_COLUMNS, SPANS, SPAN_COLUMNS,
-    };
+    use struct_observations::typed::EVENT_COLUMNS;
 
     let settings = store_settings("shared_seeds");
     let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
     let db = settings.database.clone();
-    admin
-        .select(&format!("CREATE DATABASE {db}"))
-        .await
-        .unwrap();
-    for (table, columns) in [
-        (SPANS, &SPAN_COLUMNS[..]),
-        (ENCODINGS, &ENCODING_COLUMNS[..]),
-        (BINDINGS, &BINDING_COLUMNS[..]),
-        (RESOURCES, &RESOURCE_COLUMNS[..]),
-    ] {
-        let columns = columns
-            .iter()
-            .map(|(name, ty)| format!("`{name}` {ty}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        admin
-            .select(&format!(
-                "CREATE TABLE {db}.{table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
-            ))
-            .await
-            .unwrap();
-    }
-    events_table(&admin, &[]).await;
+    observation_tables(&admin).await;
 
     const BYTES: usize = 64 << 20;
     let shared = Arc::new(MemorySeeds::default());
@@ -3402,4 +3410,368 @@ async fn a_leading_column_orders_a_combined_native_block_in_clickhouse() {
         .select(&format!("DROP DATABASE {db} SYNC"))
         .await
         .unwrap();
+}
+
+/// A relay in front of the store suite's ClickHouse, one request per connection. While armed, an
+/// `INSERT` into `observation_events` is sent on to ClickHouse, which stores it and answers, and the
+/// answer is held until [`Relay::release`]: then given to the writer, or dropped with the
+/// connection, so the writer cannot tell whether the rows were stored.
+#[derive(Clone, Default)]
+struct Relay {
+    armed: Arc<AtomicUsize>,
+    held: Arc<Mutex<Vec<oneshot::Sender<bool>>>>,
+}
+
+impl Relay {
+    async fn start(upstream: &str) -> (Relay, String) {
+        let relay = Relay::default();
+        let upstream = upstream.trim_start_matches("http://").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let serving = relay.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(serving.clone().pass(client, upstream.clone()));
+            }
+        });
+        (relay, endpoint)
+    }
+
+    /// Hold the answers to the next `count` event inserts.
+    fn arm(&self, count: usize) {
+        self.armed.store(count, Ordering::SeqCst);
+    }
+
+    fn holding(&self) -> usize {
+        self.held.lock().unwrap().len()
+    }
+
+    /// Give the held answers to the writers (`answer`), or drop them with their connections.
+    fn release(&self, answer: bool) {
+        for held in self.held.lock().unwrap().drain(..) {
+            let _ = held.send(answer);
+        }
+    }
+
+    async fn pass(self, client: tokio::net::TcpStream, upstream: String) {
+        let mut client = BufReader::new(client);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            if client.read_until(b'\n', &mut head).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_string();
+        let length: usize = text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        if client.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let mut lines: Vec<&str> = text
+            .split("\r\n")
+            .filter(|line| {
+                !line.is_empty()
+                    && !line
+                        .split_once(':')
+                        .is_some_and(|(name, _)| name.eq_ignore_ascii_case("connection"))
+            })
+            .collect();
+        lines.push("Connection: close");
+        let request = format!("{}\r\n\r\n", lines.join("\r\n"));
+        let target = percent_decoded(text.split(' ').nth(1).unwrap_or_default());
+        let insert = target.contains("query=INSERT") && target.contains("observation_events");
+        let hold = insert
+            && self
+                .armed
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+        let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+            return;
+        };
+        if server.write_all(request.as_bytes()).await.is_err()
+            || server.write_all(&body).await.is_err()
+        {
+            return;
+        }
+        let mut answer = Vec::new();
+        if server.read_to_end(&mut answer).await.is_err() {
+            return;
+        }
+        if hold {
+            let (tx, rx) = oneshot::channel();
+            self.held.lock().unwrap().push(tx);
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+        }
+        let _ = client.get_mut().write_all(&answer).await;
+        let _ = client.get_mut().shutdown().await;
+    }
+}
+
+/// A batch over 101 record days, one more than an insert may touch, so it is written as two inserts
+/// rather than through a combined group: position 1 has a definition published later than the
+/// others', and positions 0 and 1 share the first day.
+fn with_a_later_definition(seed: u8) -> Vec<u8> {
+    const DAY: u64 = 86_400_000_000_000;
+    let header = BatchHeader {
+        seed: [seed; 16],
+        ..header()
+    };
+    let mut encoder = BatchEncoder::new(&header).unwrap();
+    let one = EncodingDefinition::from_json(ONE_INT.as_bytes()).unwrap();
+    let later = EncodingDefinition::from_json(UNPUBLISHED.as_bytes()).unwrap();
+    let first = encoder
+        .add_event_definition(&one, &binding("obs_one"))
+        .unwrap();
+    let last = encoder
+        .add_event_definition(&later, &binding("obs_later"))
+        .unwrap();
+    let events = [(first, 0), (last, 0)]
+        .into_iter()
+        .chain((1..=100).map(|day| (first, day)));
+    for (index, (slot, day)) in events.enumerate() {
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: BASE + day * DAY,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &[FieldValue::Value(Value::Int(index as i64))],
+            })
+            .unwrap();
+    }
+    encoder.finish(&Trailer::default()).unwrap()
+}
+
+async fn store_typed(writer: Arc<TypedWriter>, batch: Vec<u8>, known: &'static [&'static str]) {
+    let processed = checked_with(&batch, known);
+    run::write_typed(&writer, &processed, Instant::now()).await;
+}
+
+/// Writer A's repair is cancelled after ClickHouse stored its rows but before A heard so; its
+/// answer is then lost. Writer B, sharing seeds with it, waits for A's attempt to end, though another
+/// client's insert stays queued in ClickHouse all along, then finds every position stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse() {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let direct = store_settings("cancelled_shared");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    const BYTES: usize = 64 << 20;
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let (a, b) = (writer(), writer());
+    const ONE: &[&str] = &[ONE_INT];
+    within(store_typed(a.clone(), seeded(96, &[1]), ONE)).await;
+    within(store_typed(b.clone(), seeded(97, &[2]), ONE)).await;
+
+    // Another client's insert stays queued in ClickHouse for a minute.
+    admin
+        .select(&format!(
+            "INSERT INTO {db}.observation_events (BatchSeed) SETTINGS async_insert = 1, \
+             wait_for_async_insert = 0, async_insert_use_adaptive_busy_timeout = 0, \
+             async_insert_busy_timeout_max_ms = 60000, async_insert_busy_timeout_min_ms = 60000 \
+             VALUES (unhex(repeat('ee', 16)))"
+        ))
+        .await
+        .unwrap();
+    let queued = || async {
+        admin
+            .select(&format!(
+                "SELECT count() FROM system.asynchronous_inserts WHERE database = '{db}'"
+            ))
+            .await
+            .unwrap()
+    };
+    assert_eq!(queued().await.trim(), "1");
+
+    // Position 2 of a three-row batch is stored; another writer was done with it, so A repairs it.
+    let partial = seeded(95, &[10, 11, 12]);
+    let last_row = checked_with(&partial, ONE)
+        .missing_event_rows(&[0, 1].into_iter().collect())
+        .unwrap();
+    admin
+        .insert_held("observation_events", &EVENT_COLUMNS, last_row.into())
+        .await
+        .unwrap();
+    shared.done.lock().unwrap().insert([95; 16]);
+    relay.arm(1);
+    let repair = tokio::spawn(store_typed(a.clone(), partial.clone(), ONE));
+    until(|| relay.holding() == 1).await;
+    assert_eq!(
+        stored_rows(&admin, 95).await,
+        once_each(3),
+        "ClickHouse stored A's rows"
+    );
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+
+    let resend = tokio::spawn(store_typed(b.clone(), partial, ONE));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        shared.writing.lock().unwrap().contains(&[95; 16]),
+        "A holds the seed while its accepted insert has no answer"
+    );
+    assert!(!resend.is_finished(), "B is not acknowledged meanwhile");
+    relay.release(false);
+    within(resend).await.unwrap();
+    assert_eq!(stored_rows(&admin, 95).await, once_each(3));
+    assert_eq!(
+        queued().await.trim(),
+        "1",
+        "the other client's insert is still queued"
+    );
+    assert!(shared.writing.lock().unwrap().is_empty());
+    for writer in [&a, &b] {
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "cancelled shared repair: positions once each, other insert still queued"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// A writer without shared seeds and with one insert permit, taken by an insert whose answer is
+/// held. Its repair of a batch too wide for one insert is cancelled while the first insert waits for
+/// the permit, and the batch comes again once a later definition makes another of its rows
+/// acceptable: positions {0, 2..=100} wait to be sent, and the resend would build {0, 1, 2..=100}.
+/// The resend waits for the cancelled attempt, so no position is stored twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse() {
+    let direct = store_settings("cancelled_local");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const BYTES: usize = 64 << 20;
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                endpoint,
+                ..direct.clone()
+            },
+            1,
+            BYTES,
+        )
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    // The catalogs hold both definitions, so the repair's only wait is for the insert permit.
+    within(store_typed(
+        writer.clone(),
+        with_a_later_definition(99),
+        &[ONE_INT, UNPUBLISHED],
+    ))
+    .await;
+
+    relay.arm(1);
+    let occupying = tokio::spawn(store_typed(writer.clone(), seeded(100, &[2]), &[ONE_INT]));
+    until(|| relay.holding() == 1).await;
+    let batch = with_a_later_definition(98);
+    let repair = tokio::spawn(store_typed(writer.clone(), batch.clone(), &[ONE_INT]));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    let resend = tokio::spawn(store_typed(writer.clone(), batch, &[ONE_INT, UNPUBLISHED]));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    relay.release(true);
+    within(occupying).await.unwrap();
+    within(resend).await.unwrap();
+    assert_eq!(stored_rows(&admin, 98).await, once_each(102));
+    drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    writeln!(
+        std::io::stdout().lock(),
+        "cancelled local repair: positions once each"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// `sharing` on a client while a clone starts the combined writer: either the writer asks the
+/// shared seeds, or `sharing` is refused; never a writer that silently ignores them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_and_a_clones_first_use_never_leave_the_seeds_unasked() {
+    let (_stand, endpoint) = stand().await;
+    let mut accepted = 0;
+    for round in 0..200u8 {
+        let shared = Arc::new(MemorySeeds::default());
+        let client = ClickHouse::with_inserts(settings(&endpoint), 8)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(5)));
+        let clone = client.clone();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let start = tokio::spawn({
+            let (barrier, clone) = (barrier.clone(), clone.clone());
+            async move {
+                barrier.wait().await;
+                clone.combiner().unwrap();
+            }
+        });
+        let configure = tokio::spawn({
+            let (barrier, shared) = (barrier.clone(), shared.clone());
+            async move {
+                barrier.wait().await;
+                drop(client.sharing(shared));
+            }
+        });
+        start.await.unwrap();
+        if configure.await.is_err() {
+            continue;
+        }
+        accepted += 1;
+        let typed = TypedWriter {
+            clickhouse: clone,
+            catalogs: CatalogCache::default(),
+        };
+        let batch = seeded(round, &[1]);
+        within(run::write_typed(
+            &typed,
+            &checked_with(&batch, &[ONE_INT]),
+            Instant::now(),
+        ))
+        .await;
+        assert!(
+            shared.asked.load(Ordering::SeqCst) >= 1,
+            "round {round}: sharing was accepted, so the writer asks"
+        );
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "sharing accepted in {accepted} of 200 rounds"
+    )
+    .unwrap();
 }

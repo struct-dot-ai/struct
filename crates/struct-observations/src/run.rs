@@ -692,7 +692,19 @@ async fn write_missing(
                             .iter()
                             .map(|(name, kind)| (name.as_str(), kind.as_str()))
                             .collect();
-                        let send = writer.insert_held(typed::EVENTS, &columns, attempt);
+                        let send = |query_id: String| {
+                            let (writer, columns) = (&writer, &columns);
+                            async move {
+                                writer
+                                    .insert_held_as(
+                                        Some(&query_id),
+                                        typed::EVENTS,
+                                        columns,
+                                        attempt,
+                                    )
+                                    .await
+                            }
+                        };
                         let result = combine::send_events(&writer, send).await;
                         drop(keep);
                         result
