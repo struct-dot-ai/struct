@@ -58,6 +58,7 @@ class GitReview(unittest.TestCase):
                     (docs / name).unlink()
                     name, prefix = "moved.md", ""
                 (docs / name).write_text(prefix + "context\n" * 8 + "new\n" * 1000)
+            (docs / "mode.txt").chmod(0o755)
             git("add", "-A")
             git("update-index", "--chmod=+x", "docs/mode.txt")
             git("commit", "-qm", "change pages")

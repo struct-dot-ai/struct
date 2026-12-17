@@ -698,7 +698,13 @@ class Flow(unittest.TestCase):
             self.event["comment"]["id"] += 1
             rev, metadata = self.collect()
             packet = context.delivery_files(self.api, rev, metadata)
-            _, approved, adverse = run.payload(rev, PR, packet, sample_result(), "4", policy=self.fail)
+            appendix = []
+            with patch.dict(os.environ, GITHUB_RUN_ID="3"):
+                fields, approved, adverse = run.payload(
+                    rev, PR, packet, sample_result(), "4", policy=self.fail, appendix=appendix,
+                )
+            self.assertFalse(appendix)
+            self.assertEqual(context.history(fields["body"])["state"]["findings"], state["findings"])
             self.assertFalse(approved)
             self.assertTrue(adverse)
 

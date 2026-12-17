@@ -1045,7 +1045,9 @@ def evaluate(result, context, *, run_id=0):
         )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
         # Preserve the full report even when INFO text cannot fit in the marker.
-        compact = len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
+        compact = any(f["severity"] == "INFO" for f in state["findings"]) and (
+            len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
+        )
         if compact:
             notes, inline = [], []
         # GitHub owns the review state. A policy hold must not masquerade
