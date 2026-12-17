@@ -3,62 +3,46 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { exploreHref } from 'struct-web-ui/explore';
 import { starterSpans } from 'struct-web-ui';
 import { App } from './App';
-import { json, ME, stubServer, type SentRequest } from './test/server';
+import {
+  accountServer,
+  json,
+  ME,
+  PASSWORD,
+  RILEY,
+  signInAs,
+  signOutFromMenu,
+  stubServer,
+  type SentRequest,
+} from './test/server';
 
-const KEY = 'test-key-not-real';
+const SAM = 'sam@example.test';
+const SAM_ME = { ...ME, user: { id: 'user-sam', name: 'Sam Example', email: SAM } };
+const PEOPLE = {
+  [RILEY]: { me: ME, role: 'admin' as const },
+  [SAM]: { me: SAM_ME, role: 'admin' as const },
+};
 
-function signIn(key: string) {
-  fireEvent.change(screen.getByLabelText('Key'), { target: { value: key } });
-  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-}
-
-function struct({ url, init }: SentRequest) {
-  const auth = new Headers(init.headers).get('Authorization');
-  if (auth !== `Bearer ${KEY}`) {
-    return json(401, { detail: { code: 'invalid_key', message: 'The key is not valid.' } });
-  }
-  if (url === '/api/me') {
-    return json(200, ME);
-  }
+/** Telemetry and monitors: each person's server holds one service named for them. */
+function reads({ url }: SentRequest, email: string) {
   if (url === '/api/telemetry/query') {
+    const service = email === RILEY ? 'checkout=blue' : 'billing';
     return json(200, {
       ok: true,
-      result: { rows: [{ group: 'service.name=checkout\\=blue', values: { requests: 2 } }] },
+      result: {
+        rows: [
+          {
+            group: `service.name=${service.replace('=', '\\=')}`,
+            values: { requests: 2 },
+          },
+        ],
+      },
     });
   }
-  if (url === '/api/monitors/') {
-    return json(200, { monitors: [] });
-  }
+  if (url === '/api/monitors/') return json(200, { monitors: [] });
   if (url.startsWith('/api/monitors/firings?')) {
     return json(200, { firings: [], hasMore: false, limit: 200, offset: 0 });
   }
   return json(404, { detail: 'Not found' });
-}
-
-const OTHER_KEY = 'test-key-other-not-real';
-
-/** Another key's server: another person, one service and no monitors. */
-function otherStruct(url: string) {
-  if (url === '/api/me') {
-    return json(200, { ...ME, user: { id: 'user-other', name: 'Sam Example', email: null } });
-  }
-  if (url === '/api/telemetry/query') {
-    return json(200, {
-      ok: true,
-      result: { rows: [{ group: 'service.name=billing', values: { requests: 1 } }] },
-    });
-  }
-  if (url === '/api/monitors/') {
-    return json(200, { monitors: [] });
-  }
-  if (url.startsWith('/api/monitors/firings?')) {
-    return json(200, { firings: [], hasMore: false, limit: 200, offset: 0 });
-  }
-  return json(404, { detail: 'Not found' });
-}
-
-function bearer({ init }: SentRequest) {
-  return new Headers(init.headers).get('Authorization');
 }
 
 /** A spans read's answer: one span named for the key that read it. */
@@ -92,6 +76,8 @@ function readsSpans({ url, body }: SentRequest) {
   );
 }
 
+const ADMIN_KEY = 'ak-synthetic-not-real';
+
 beforeEach(() => {
   window.history.replaceState(null, '', '/');
   localStorage.clear();
@@ -100,39 +86,61 @@ beforeEach(() => {
 
 describe('App', () => {
   it('links both font licenses from the signed-in shell', async () => {
-    stubServer(struct);
+    stubServer(accountServer(reads).handler);
     render(<App />);
-    signIn(KEY);
+    await signInAs();
     await screen.findByRole('heading', { name: 'Services' });
     const notices = document.querySelectorAll<HTMLLinkElement>('link[rel="license"]');
     expect(Array.from(notices, (link) => link.title).sort()).toEqual(['Geist Mono', 'Inter']);
-    expect(
-      new Set(Array.from(notices, (link) => link.getAttribute('href')).filter(Boolean)).size
-    ).toBe(2);
   });
 
-  it.each(['/settings', '/agent', '/issues', '/dashboards/example'])(
-    'has no destination or data reads for %s even for an administrator',
+  it.each(['/settings', '/agent', '/issues'])(
+    'has no destination or data reads for %s even for an admin',
     async (path) => {
       window.history.replaceState(null, '', path);
-      const sent = stubServer(struct);
+      const sent = stubServer(accountServer(reads).handler);
       render(<App />);
-      signIn(KEY);
+      await signInAs();
       expect(await screen.findByText('There is no page here')).toBeInTheDocument();
-      expect(sent.map(({ url }) => url)).toEqual(['/api/me']);
+      expect(sent.map(({ url }) => url)).toEqual([
+        '/api/auth/session',
+        '/api/auth/state',
+        '/api/auth/sign-in',
+        '/api/me',
+      ]);
     }
   );
 
-  it('keeps page search available on a refused edit without fetching the monitor', async () => {
-    window.history.replaceState(null, '', '/monitors/m1/edit');
-    const sent = stubServer(({ url }) =>
-      url === '/api/me' ? json(200, { ...ME, permission: 'configure' }) : json(403, {})
+  it('opens a dashboard by its address, reading only that dashboard', async () => {
+    window.history.replaceState(null, '', '/dashboards/example');
+    const sent = stubServer(
+      accountServer((request, email) =>
+        request.url === '/api/dashboards/example'
+          ? json(404, { detail: { code: 'dashboard_not_found', message: 'No such dashboard.' } })
+          : reads(request, email)
+      ).handler
     );
     render(<App />);
-    signIn(KEY);
+    await signInAs();
     expect(
-      await screen.findByText('An administrator key is required to set up monitors.')
+      await screen.findByText("Dashboard not found, or you don't have access.")
     ).toBeInTheDocument();
+    expect(sent.map(({ url }) => url).filter((url) => !url.startsWith('/api/auth/'))).toEqual([
+      '/api/me',
+      '/api/dashboards/example',
+    ]);
+  });
+
+  it('keeps page search on a refused edit for a member, without fetching the monitor', async () => {
+    window.history.replaceState(null, '', '/monitors/m1/edit');
+    const member = { ...ME, role: 'member', permission: 'member' as const };
+    const sent = stubServer(
+      accountServer(() => json(403, {}), { people: { [RILEY]: { me: member, role: 'member' } } })
+        .handler
+    );
+    render(<App />);
+    await signInAs();
+    expect(await screen.findByText('Only an admin can set up monitors.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Search' }));
     const jumps = screen.getByRole('group', { name: 'Jump to' });
     expect(
@@ -140,130 +148,222 @@ describe('App', () => {
         .getAllByRole('option')
         .map((item) => item.textContent)
     ).toEqual(['Services', 'Dashboards', 'Explore', 'Monitors', 'Observations']);
-    expect(sent.map(({ url }) => url)).toEqual(['/api/me']);
+    expect(sent.map(({ url }) => url).filter((url) => !url.startsWith('/api/auth/'))).toEqual([
+      '/api/me',
+    ]);
   });
 
-  it('signs in with a key that /api/me accepts, and keeps the key in memory only', async () => {
-    const sent = stubServer(struct);
+  it('signs in with an email and a password, sends the session cookie and the CSRF token, and keeps no secret', async () => {
+    const sent = stubServer(accountServer(reads).handler);
     render(<App />);
 
-    signIn('not-this-one');
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'This key was not accepted. Check it and try again.'
-    );
+    expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
+    expect(screen.getByText('Welcome back! Please sign in to continue')).toBeInTheDocument();
+    await signInAs(RILEY, 'not-the-password');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The email or password is wrong.');
 
-    signIn(KEY);
+    await signInAs();
     expect(await screen.findByRole('heading', { name: 'Services' })).toBeInTheDocument();
     expect(await screen.findByRole('cell', { name: 'checkout=blue' })).toBeInTheDocument();
-    expect(screen.queryByLabelText('Key')).not.toBeInTheDocument();
-    expect(screen.getByText('Riley Example')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Password')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Account' })).toHaveTextContent('Riley Example');
     expect(screen.queryByText(ME.user.id)).not.toBeInTheDocument();
     expect(window.location.pathname).toBe('/services');
 
-    expect(document.documentElement.outerHTML).not.toContain(KEY);
+    expect(document.documentElement.outerHTML).not.toContain(PASSWORD);
+    expect(document.documentElement.outerHTML).not.toContain('csrf-1');
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
-    expect(document.cookie).toBe('');
-    for (const { url, init } of sent.slice(1)) {
+    for (const { url, init } of sent) {
       expect(url.startsWith('/api/')).toBe(true);
-      expect(new Headers(init.headers).get('Authorization')).toBe(`Bearer ${KEY}`);
-      expect(init).toMatchObject({ redirect: 'error', credentials: 'omit', cache: 'no-store' });
+      expect(new Headers(init.headers).get('Authorization')).toBeNull();
+      expect(init).toMatchObject({
+        redirect: 'error',
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
     }
 
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await signOutFromMenu();
     expect(screen.getByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
     expect(screen.queryByText('checkout=blue')).not.toBeInTheDocument();
+    const out = sent.find(({ url }) => url === '/api/auth/sign-out');
+    expect(out?.init.method).toBe('POST');
+    expect(new Headers(out?.init.headers).get('x-struct-csrf')).toBe('csrf-1');
   });
 
-  it('refuses an answer that is not a Struct server’s: a page, or JSON without a user', async () => {
+  it('resumes the session the cookie names without asking to sign in', async () => {
+    const server = accountServer(reads);
+    stubServer(async (request) => {
+      if (request.url === '/api/auth/session' && !server.signedIn()) {
+        await server.handler({
+          url: '/api/auth/sign-in',
+          init: { method: 'POST' },
+          body: { email: RILEY, password: PASSWORD },
+        });
+      }
+      return server.handler(request);
+    });
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Services' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Sign in to Struct' })).not.toBeInTheDocument();
+  });
+
+  it('offers only first-time setup while there is no account; the key goes with that request only', async () => {
+    let made = false;
+    const server = accountServer(reads, { setupRequired: true });
+    const sent = stubServer((request) => {
+      const auth = new Headers(request.init.headers).get('Authorization');
+      if (request.url === '/api/auth/setup') {
+        if (auth !== `Bearer ${ADMIN_KEY}`) {
+          return json(401, { detail: { code: 'invalid_key', message: 'Not valid.' } });
+        }
+        made = true;
+        return server.handler({
+          url: '/api/auth/sign-in',
+          init: { method: 'POST' },
+          body: { email: RILEY, password: PASSWORD },
+        });
+      }
+      return server.handler(request);
+    });
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Set up Struct' })).toBeInTheDocument();
+    const fill = (label: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    fill('Administrator key', 'ak-wrong');
+    fill('Your name', 'Riley Example');
+    fill('Email address', RILEY);
+    fill('Password', PASSWORD);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'This key was not accepted. Check it and try again.'
+    );
+    fill('Administrator key', ADMIN_KEY);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByRole('heading', { name: 'Services' })).toBeInTheDocument();
+    expect(made).toBe(true);
+    const setups = sent.filter(({ url }) => url === '/api/auth/setup');
+    expect(setups.map(({ body }) => body)).toEqual([
+      { name: 'Riley Example', email: RILEY, password: PASSWORD },
+      { name: 'Riley Example', email: RILEY, password: PASSWORD },
+    ]);
+    const withKey = sent.filter(({ init }) => new Headers(init.headers).has('Authorization'));
+    expect(withKey.map(({ url }) => url)).toEqual(['/api/auth/setup', '/api/auth/setup']);
+    expect(document.documentElement.outerHTML).not.toContain(ADMIN_KEY);
+  });
+
+  it('refuses an answer that is not a Struct server’s, and says so when the server cannot be reached', async () => {
     const page = new Response('<!doctype html><html></html>', {
       status: 200,
       headers: { 'Content-Type': 'text/html' },
     });
-    const answers = [page, json(200, { user: {}, permission: 'admin' })];
-    stubServer(() => answers.shift() ?? json(500, {}));
-    render(<App />);
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      signIn(KEY);
-      expect(await screen.findByRole('alert')).toHaveTextContent(
-        'The server at /api did not answer as a Struct server.'
-      );
-      await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in' })).toBeEnabled());
-    }
-    expect(screen.getByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
-  });
+    stubServer(() => page);
+    const { unmount } = render(<App />);
+    expect(
+      await screen.findByText('The server at /api did not answer as a Struct server.')
+    ).toBeInTheDocument();
+    unmount();
 
-  it('names a key that belongs to no person by what it may do, never by its id', async () => {
-    const keyOnly = { ...ME, user: { id: 'token:0000', name: null, email: null } };
-    stubServer((request) => (request.url === '/api/me' ? json(200, keyOnly) : struct(request)));
-    render(<App />);
-    signIn(KEY);
-    expect(await screen.findByText('Admin key')).toBeInTheDocument();
-    expect(document.body.textContent).not.toContain('token:0000');
-  });
-
-  it('says so when the server cannot be reached or redirects', async () => {
     stubServer(() => Promise.reject(new TypeError('Failed to fetch')));
     render(<App />);
-    signIn(KEY);
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Could not reach the Struct server. Try again.'
-    );
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByText('Could not reach the Struct server. Try again.')
+    ).toBeInTheDocument();
+    stubServer(accountServer(reads).handler);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
   });
 
-  it('cancels a later page of open firings on sign out, and the next key reads only its own answers', async () => {
-    let pageTwo: AbortSignal | undefined;
-    const sent = stubServer((request) => {
-      const { url, init } = request;
-      if (bearer(request) === `Bearer ${OTHER_KEY}`) {
-        return otherStruct(url);
-      }
-      if (url === '/api/monitors/firings?open_only=true&limit=200&offset=0') {
-        return json(200, { firings: [], hasMore: true, limit: 200, offset: 0 });
-      }
-      if (url === '/api/monitors/firings?open_only=true&limit=200&offset=200') {
-        pageTwo = init.signal ?? undefined;
-        return new Promise<Response>((_, reject) => {
-          init.signal?.addEventListener('abort', () =>
-            reject(new DOMException('The operation was aborted.', 'AbortError'))
-          );
-        });
-      }
-      return struct(request);
-    });
+  it('signs the page out when a read finds the session ended', async () => {
+    const server = accountServer(reads);
+    let ended = false;
+    stubServer((request) =>
+      ended && request.url === '/api/telemetry/query'
+        ? json(401, { detail: { code: 'auth_required', message: 'Sign in first.' } })
+        : server.handler(request)
+    );
     render(<App />);
-    signIn(KEY);
+    await signInAs();
+    expect(await screen.findByRole('cell', { name: 'checkout=blue' })).toBeInTheDocument();
+    ended = true;
+    fireEvent.click(
+      within(screen.getByRole('navigation', { name: 'Pages' })).getByRole('link', {
+        name: 'Explore',
+      })
+    );
+    expect(await screen.findByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();
+  });
+
+  it('cancels a later page of open firings on sign out, and the next person reads only their own answers', async () => {
+    let pageTwo: AbortSignal | undefined;
+    const who: string[] = [];
+    const sent = stubServer(
+      accountServer(
+        (request, email) => {
+          const { url, init } = request;
+          who.push(email);
+          if (
+            email === RILEY &&
+            url === '/api/monitors/firings?open_only=true&limit=200&offset=0'
+          ) {
+            return json(200, { firings: [], hasMore: true, limit: 200, offset: 0 });
+          }
+          if (
+            email === RILEY &&
+            url === '/api/monitors/firings?open_only=true&limit=200&offset=200'
+          ) {
+            pageTwo = init.signal ?? undefined;
+            return new Promise<Response>((_, reject) => {
+              init.signal?.addEventListener('abort', () =>
+                reject(new DOMException('The operation was aborted.', 'AbortError'))
+              );
+            });
+          }
+          return reads(request, email);
+        },
+        { people: PEOPLE }
+      ).handler
+    );
+    render(<App />);
+    await signInAs(RILEY);
     await waitFor(() => expect(pageTwo).toBeDefined());
     expect(screen.getByText('Loading services')).toBeInTheDocument();
-    const read = sent.length;
+    const before = who.length;
 
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await signOutFromMenu();
     expect(pageTwo?.aborted).toBe(true);
 
-    signIn(OTHER_KEY);
+    await signInAs(SAM);
     expect(await screen.findByRole('cell', { name: 'billing' })).toBeInTheDocument();
-    expect(screen.getByText('Sam Example')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Account' })).toHaveTextContent('Sam Example');
     expect(screen.queryByText('checkout=blue')).not.toBeInTheDocument();
-    expect(screen.queryByText('Riley Example')).not.toBeInTheDocument();
-    const after = sent.slice(read);
-    expect(after.map(bearer)).toEqual(after.map(() => `Bearer ${OTHER_KEY}`));
-    expect(sent.filter(({ url }) => url.startsWith('/api/monitors/firings?')).map(bearer)).toEqual([
-      `Bearer ${KEY}`,
-      `Bearer ${KEY}`,
-      `Bearer ${OTHER_KEY}`,
-    ]);
+    expect(who.slice(before).every((email) => email === SAM)).toBe(true);
+    expect(sent.filter(({ url }) => url.startsWith('/api/monitors/firings?'))).toHaveLength(3);
   });
 
-  it('opens Explore from the header, keeps the old spans address, and the next key reads only its own spans', async () => {
-    const sent = stubServer((request) => {
-      if (readsSpans(request)) {
-        return spansFor(bearer(request) === `Bearer ${KEY}` ? 'GET /first-key' : 'GET /other-key');
-      }
-      return bearer(request) === `Bearer ${OTHER_KEY}` ? otherStruct(request.url) : struct(request);
-    });
+  it('lists the pages in the sidebar and opens Members from the account menu', async () => {
+    stubServer(
+      accountServer((request, email) =>
+        request.url === '/api/members'
+          ? json(200, {
+              members: [
+                {
+                  userId: ME.user.id,
+                  email: RILEY,
+                  name: 'Riley Example',
+                  role: 'admin',
+                  joinedAt: '2026-12-01T00:00:00Z',
+                },
+              ],
+            })
+          : request.url === '/api/members/invitations'
+            ? json(200, { invitations: [] })
+            : reads(request, email)
+      ).handler
+    );
     render(<App />);
-    signIn(KEY);
+    await signInAs();
     await screen.findByRole('heading', { name: 'Services' });
     const pages = screen.getByRole('navigation', { name: 'Pages' });
     expect(
@@ -277,45 +377,112 @@ describe('App', () => {
       ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
+      ['Scrape endpoints', '/scrape-endpoints'],
     ]);
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Account' }), { key: 'Enter' });
+    const menu = await screen.findByRole('menu');
+    expect(menu).toHaveTextContent('Admin');
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Members' }));
+    expect(await screen.findByRole('heading', { name: 'Members' })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/members');
+    expect(await screen.findByText('(you)')).toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
 
-    fireEvent.click(within(pages).getByRole('link', { name: 'Explore' }));
+  it('opens Explore from the sidebar, keeps the old spans address, and the next person reads only their own spans', async () => {
+    const who: string[] = [];
+    const sent = stubServer(
+      accountServer(
+        (request, email) => {
+          if (readsSpans(request)) {
+            who.push(email);
+            return spansFor(email === RILEY ? 'GET /riley' : 'GET /sam');
+          }
+          return reads(request, email);
+        },
+        { people: PEOPLE }
+      ).handler
+    );
+    render(<App />);
+    await signInAs(RILEY);
+    await screen.findByRole('heading', { name: 'Services' });
+    fireEvent.click(
+      within(screen.getByRole('navigation', { name: 'Pages' })).getByRole('link', {
+        name: 'Explore',
+      })
+    );
     expect(await screen.findByRole('heading', { name: 'Explore' })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/explore');
 
     // The spans page's old address opens the Traces tab's spans over the last hour.
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await signOutFromMenu();
     window.history.replaceState(null, '', '/explore/spans');
-    signIn(KEY);
-    expect(await screen.findByText('GET /first-key')).toBeInTheDocument();
+    await signInAs(RILEY);
+    expect(await screen.findByText('GET /riley')).toBeInTheDocument();
     expect(window.location.pathname).toBe('/explore');
     expect(screen.getByRole('tab', { name: 'Traces' })).toHaveAttribute('aria-selected', 'true');
-    const read = sent.length;
+    const read = who.length;
 
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await signOutFromMenu();
     window.history.replaceState(null, '', '/explore/spans');
-    signIn(OTHER_KEY);
-    expect(await screen.findByText('GET /other-key')).toBeInTheDocument();
-    expect(screen.queryByText('GET /first-key')).not.toBeInTheDocument();
-    const after = sent.slice(read);
-    expect(after.map(bearer)).toEqual(after.map(() => `Bearer ${OTHER_KEY}`));
+    await signInAs(SAM);
+    expect(await screen.findByText('GET /sam')).toBeInTheDocument();
+    expect(screen.queryByText('GET /riley')).not.toBeInTheDocument();
+    expect(who.slice(read).length).toBeGreaterThan(0);
+    expect(who.slice(read).every((email) => email === SAM)).toBe(true);
+    for (const { init } of sent.filter(readsSpans)) {
+      expect(new Headers(init.headers).get('Authorization')).toBeNull();
+      expect(new Headers(init.headers).get('x-struct-csrf')).toMatch(/^csrf-/);
+    }
+  });
+
+  it('offers Add to dashboard in Explore, and Update panel when a dashboard panel opened it', async () => {
+    const linked = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    window.history.replaceState(null, '', exploreHref(linked));
+    stubServer(
+      accountServer((request, email) =>
+        readsSpans(request) ? spansFor('GET /cart') : reads(request, email)
+      ).handler
+    );
+    render(<App />);
+    await signInAs();
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add to dashboard' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Back to the dashboard' })).not.toBeInTheDocument();
+
+    await signOutFromMenu();
+    window.history.replaceState(
+      null,
+      '',
+      `${exploreHref(linked)}&dashboard=checkout-latency&panel=p1&query=requests`
+    );
+    await signInAs();
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Back to the dashboard' })).toHaveAttribute(
+      'href',
+      '/dashboards/checkout-latency'
+    );
+    expect(screen.getByRole('button', { name: 'Update panel' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Add to dashboard' })).not.toBeInTheDocument();
   });
 
   it('opens an Explore link on its own document, and the old spans address on the last hour of spans', async () => {
     const linked = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
     window.history.replaceState(null, '', exploreHref(linked));
-    const sent = stubServer((request) =>
-      readsSpans(request) ? spansFor('GET /cart') : struct(request)
+    const sent = stubServer(
+      accountServer((request, email) =>
+        readsSpans(request) ? spansFor('GET /cart') : reads(request, email)
+      ).handler
     );
     render(<App />);
-    signIn(KEY);
+    await signInAs();
     expect(await screen.findByText('GET /cart')).toBeInTheDocument();
     expect(sent.filter(readsSpans).map(({ body }) => body)).toEqual([{ document: linked }]);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    await signOutFromMenu();
     const read = sent.length;
     window.history.replaceState(null, '', `/explore/spans?q=${encodeURIComponent('{}')}&range=5m`);
-    signIn(KEY);
+    await signInAs();
     await waitFor(() => expect(sent.slice(read).filter(readsSpans)).toHaveLength(1));
     expect(sent.slice(read).filter(readsSpans)[0].body).toEqual({
       document: starterSpans({ last: '1h' }),

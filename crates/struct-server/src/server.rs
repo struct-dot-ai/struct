@@ -8,7 +8,7 @@
 //! 3. First start: the administrator key, where the API runs, and the secret ingest keys are
 //!    signed with, where the API or ingest runs. Copies starting together store one of each.
 //! 4. The roles: the API, ingest with the Observation consumer on its batches (ingest's queue, or
-//!    the batch topic in Kafka), and the evaluator.
+//!    the batch topic in Kafka), and the evaluator with the synthetic monitors' schedule.
 //! 5. The listeners: `STRUCT_PORT`, and `STRUCT_INGEST_PORT` when ingest has a port of its own.
 //!    Each serves `/readyz` and `/healthz` for the whole process.
 //!
@@ -22,7 +22,8 @@
 //! 3. Ingest stops its own tasks and lets go of its queue; the Observation consumer writes what
 //!    is queued. With Kafka, ingest gives its records up to a second to reach the brokers, and the
 //!    consumer finishes its batch in flight and leaves its group; Kafka keeps the rest.
-//! 4. The evaluator's loops have stopped, or the deadline has come.
+//! 4. The evaluator's loops and the synthetic monitors' round under way have stopped, or the
+//!    deadline has come.
 //! 5. PostgreSQL's connections close.
 
 use std::future::{poll_fn, Future};
@@ -62,7 +63,7 @@ use crate::observations::PgEncodings;
 use crate::readiness::{Readiness, RoleState};
 use crate::stores::{StartError, Stopping, Stores};
 use crate::web::{self, WebApp};
-use crate::{api, evaluator, scrape};
+use crate::{api, evaluator, scrape, synthetic};
 
 /// What the stop keeps for the last steps, after the drain.
 const AFTER_DRAIN: Duration = Duration::from_secs(2);
@@ -103,6 +104,8 @@ pub struct Running {
     evaluator: Option<evaluator::Evaluator>,
     /// The metric scrapes, beside the evaluator.
     scrapes: Option<scrape::ScrapeLoop>,
+    /// The synthetic monitors' schedule, beside the evaluator.
+    schedule: Option<synthetic::Schedule>,
     /// The API's builds of published Observation configurations, retried on a timer.
     sweep: Option<JoinHandle<()>>,
     pool: Option<PgPool>,
@@ -207,6 +210,8 @@ pub async fn start(
         }
         _ => None,
     };
+    // The synthetic monitors' schedule writes through ingest's producer when there is one.
+    let schedule_producer = producer.clone();
     let ingest = match (&signing_secret, role.runs_ingest()) {
         (Some(secret), true) => {
             readiness.set("ingest", RoleState::Starting);
@@ -237,6 +242,12 @@ pub async fn start(
         _ => None,
     };
     // The evaluator runs on the stores' PostgreSQL; fake stores have none to give it.
+    let schedule = match (&evaluator_settings, &postgres.pool) {
+        (Some(_), Some(pool)) => {
+            Some(synthetic::start(config, pool, schedule_producer).map_err(StartError::Other)?)
+        }
+        _ => None,
+    };
     let evaluator = match (evaluator_settings, &postgres.pool) {
         (Some(settings), Some(_)) => {
             // Serving once its first round of checks has run; the evaluator says so itself.
@@ -321,6 +332,7 @@ pub async fn start(
         ingest,
         evaluator,
         scrapes,
+        schedule,
         sweep,
         pool: postgres.pool,
     })
@@ -341,6 +353,7 @@ impl Running {
         let servers = &mut self.servers;
         let mut reader = self.ingest.as_mut().map(|ingest| &mut ingest.consumer.task);
         let mut evaluator = self.evaluator.as_mut().map(|evaluator| &mut evaluator.task);
+        let mut schedule = self.schedule.as_mut().map(|schedule| &mut schedule.task);
         poll_fn(|cx| {
             for server in servers.iter_mut() {
                 if let Some(handle) = server.handle.as_mut() {
@@ -373,6 +386,14 @@ impl Running {
                     }
                 }
             }
+            if let Some(slot) = schedule.as_mut() {
+                if let Some(handle) = slot.as_mut() {
+                    if let Poll::Ready(result) = Pin::new(handle).poll(cx) {
+                        **slot = None;
+                        return Poll::Ready(ended("the synthetic monitors' schedule", result));
+                    }
+                }
+            }
             Poll::Pending
         })
         .await
@@ -393,6 +414,9 @@ impl Running {
         // The evaluator drains beside the listeners.
         if let Some(evaluator) = &self.evaluator {
             evaluator.begin_stop();
+        }
+        if let Some(schedule) = &self.schedule {
+            schedule.begin_stop();
         }
         tracing::info!(
             budget_ms = budget.as_millis() as u64,
@@ -436,6 +460,12 @@ impl Running {
         }
         if let Some(evaluator) = self.evaluator.take() {
             evaluator
+                .stop(deadline)
+                .instrument(LogRole::Evaluator.span())
+                .await;
+        }
+        if let Some(schedule) = self.schedule.take() {
+            schedule
                 .stop(deadline)
                 .instrument(LogRole::Evaluator.span())
                 .await;

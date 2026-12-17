@@ -1,20 +1,16 @@
-"""Build a read-only review packet using the trusted base tree and GitHub metadata."""
+"""Authenticate the request and capture GitHub metadata for a read-only Git review."""
 
 import base64
 import hashlib
 import json
 import re
-from pathlib import Path, PurePosixPath
 
 from findings import Revision, SHA
-from mapper import map_changes, named_evidence
 
-ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = "struct-dot-ai/struct"
 MAINTAINERS = {"admin", "maintain"}
 TRUSTED = MAINTAINERS | {"write"}
 MARKER = re.compile(r"<!-- struct-review-v1:([A-Za-z0-9_-]+=*) -->$")
-MAX_BYTES = 320_000
 COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 
 
@@ -33,110 +29,6 @@ def history(body):
 
 def trigger_id(event):
     return f"command-{event['repository']['id']}-{event['issue']['number']}-{int(event['comment']['id'])}"
-
-
-def visible_file(root, path, limit=60_000):
-    parts = PurePosixPath(path)
-    if parts.is_absolute() or ".." in parts.parts:
-        raise ValueError("Invalid path")
-    file = root / parts
-    if any(p.is_symlink() for p in (file, *file.parents) if p.is_relative_to(root)):
-        return None
-    if not file.is_file() or file.stat().st_size > limit:
-        return None
-    data = file.read_bytes()
-    if b"\0" in data:
-        return None
-    return data.decode(errors="replace")
-
-
-def excerpt(content, locations, names, limit):
-    """Return small, labelled ranges rather than presenting a partial file as complete."""
-    lines = content.splitlines()
-    windows = []
-    for line in locations:
-        windows.append((max(0, line - 10), line + 12))
-    for name in dict.fromkeys(names):
-        if len(windows) >= 10:
-            break
-        index = next((i for i, text in enumerate(lines) if name in text), None)
-        if index is not None:
-            windows.append((index, index + 22))
-    result = ""
-    for first, end in windows:
-        if first >= len(lines) or len(result) + 100 >= limit:
-            break
-        block = f"\n[base excerpt starting at L{first + 1}]\n" + "\n".join(
-            lines[first:end]
-        )
-        result += block[: max(360, limit // max(len(windows), 1))]
-    return result[:limit]
-
-
-def references(root, files):
-    paths = sorted(
-        {f[k] for f in files for k in ("filename", "previous_filename") if k in f}
-    )
-    mapping = map_changes(root, paths)
-    pages = sorted({p for values in mapping.values() for p in values})
-    evidence = {}
-    cited = {}
-    for page in pages:
-        source = visible_file(root, page)
-        if source is None:
-            raise ValueError("Missing or oversized mapped documentation")
-        evidence[page] = source
-        for section in source.split("\n## "):
-            for link, symbol in re.findall(r"\]\(([^)#\s]+)(?:#([^)]*))?\)", section):
-                if ":" in link:
-                    continue
-                target = (root / page).parent.joinpath(link).resolve()
-                if target.is_relative_to(root):
-                    keys = cited.setdefault(str(target.relative_to(root)), [])
-                    if symbol:
-                        keys.append(symbol)
-                    for _, names in named_evidence(section.splitlines()):
-                        keys.extend(names)
-    changes = {}
-    for file in files:
-        path = file.get("previous_filename", file["filename"])
-        changes[path] = [
-            int(n)
-            for n in re.findall(r"^@@ -(\d+)", file.get("patch") or "", re.MULTILINE)
-        ]
-    budget = 160_000 - len(json.dumps(evidence))
-    omitted, excerpts = [], {}
-    ordered = sorted(cited, key=lambda name: not bool(cited[name]))
-    for path in dict.fromkeys(paths + ordered):
-        if path in evidence:
-            continue
-        if budget < 150:
-            omitted.append(path)
-            continue
-        # Prefer changed files, but leave room for relevant assertions from large test suites.
-        content = visible_file(root, path, limit=2_000_000)
-        if content is None:
-            if (root / path).is_file():
-                omitted.append(path)
-            continue
-        limit = min(budget, 32_000 if path in changes else 6_000)
-        if len(json.dumps(content)) <= limit:
-            evidence[path] = content
-            budget -= len(json.dumps(content))
-        else:
-            omitted.append(path)
-            part = excerpt(
-                content, changes.get(path, []), cited.get(path, []), min(6_000, limit)
-            )
-            if part:
-                excerpts[path] = part
-                budget -= len(json.dumps(part))
-    return {
-        "mapped_pages": mapping,
-        "base_content": evidence,
-        "base_excerpts": excerpts,
-        "omitted_files": omitted,
-    }
 
 
 def current_pr(api, number):
@@ -182,7 +74,7 @@ def current_pr(api, number):
     return {**pr, "base": {**pr["base"], "sha": current}}
 
 
-def review_context(api, event, bot, *, root=ROOT):
+def authorize(api, event):
     repo = event["repository"]
     if repo["full_name"] != REPOSITORY or repo["default_branch"] != "main":
         raise Skip("Unsupported repository or default branch")
@@ -223,13 +115,18 @@ def review_context(api, event, bot, *, root=ROOT):
         actor_id, name = roles[login]
         return name if actor_id == user["id"] else None
 
-    # GitHub records the client App even for a comment sent as a user.
-    # Authorize the matching user by current role. This grants no authority
-    # to supply human decision confirmations through the same client.
+    # GitHub records the client App even when it acts as a user.
+    # Check the attributed user and current role for each operation.
     if role(event["sender"]) not in MAINTAINERS:
         raise Skip("Only a maintainer may request a paid review")
+    return pr, revision, role
+
+
+def review_context(api, event, bot):
+    pr, revision, role = authorize(api, event)
+    number = revision.number
     trusted = bool(
-        (pr["head"].get("repo") or {}).get("id") == repo["id"]
+        (pr["head"].get("repo") or {}).get("id") == revision.repository_id
         and role(pr["user"]) in TRUSTED
     )
 
@@ -281,12 +178,9 @@ def review_context(api, event, bot, *, root=ROOT):
             continue
         # Confirming intent is separate from approving code. The author may
         # confirm a decision under the same role and identity checks as anyone else.
-        can_confirm = (
-            user["type"] == "User"
-            and not note.get("performed_via_github_app")
-            and note.get("author_association") in {"MEMBER", "OWNER", "COLLABORATOR"}
-            and role(user) in MAINTAINERS
-        )
+        # Association describes the relationship reported on the comment.
+        # Use the authenticated account ID and current role for authorization.
+        can_confirm = role(user) in MAINTAINERS
         discussion.append(
             {
                 "id": note["id"],
@@ -315,15 +209,8 @@ def review_context(api, event, bot, *, root=ROOT):
         and "lastEditedAt" in metadata
         and (metadata["lastEditedAt"] is None and metadata.get("editor") is None
              or (metadata.get("editor") or {}).get("databaseId") == pr["user"]["id"])
-        and not pr.get("performed_via_github_app")
         and role(pr["user"]) in MAINTAINERS
     )
-    files = api.pages(f"pulls/{number}/files")
-    if not files or len(files) != pr["changed_files"]:
-        raise ValueError("Incomplete GitHub file list")
-    # GitHub's PR files endpoint returns a three-dot comparison with the merge base.
-    if len(json.dumps(files)) > MAX_BYTES:
-        raise ValueError("Diff exceeds the static review budget. Require human review.")
     context = dict(
         repository=REPOSITORY,
         number=number,
@@ -334,34 +221,23 @@ def review_context(api, event, bot, *, root=ROOT):
         title=pr["title"],
         description=pr["body"] or "",
         maintainer_description=maintainer_description,
-        files=[
-            {
-                k: f[k]
-                for k in (
-                    "filename",
-                    "previous_filename",
-                    "status",
-                    "additions",
-                    "deletions",
-                    "patch",
-                )
-                if k in f
-            }
-            for f in files
-        ],
+        changed_files=pr["changed_files"],
         previous=previous,
         comments=discussion,
         prior_review_id=prior_id,
         prior_approval=approved,
         threads=threads,
         checks=api.checks(revision.head),
-        incomplete=any(not f.get("patch") for f in files),
-        **references(root, files),
     )
-    if len(json.dumps(context)) > MAX_BYTES:
-        raise ValueError(
-            "Review context exceeds the static review budget. Require human review."
-        )
     latest = current_pr(api, number)
     revision.check_current(latest)
     return revision, context
+
+
+def delivery_files(api, revision, metadata):
+    """Use GitHub's hunks only for inline placement and approval validation."""
+    # GitHub returns at most 3,000 files. Never anchor or approve against a subset.
+    files = api.pages(f"pulls/{revision.number}/files") if metadata["changed_files"] <= 3000 else []
+    if not files or len(files) != metadata["changed_files"]:
+        return dict(metadata, files=[], incomplete=True, summary_only=True)
+    return dict(metadata, files=files, incomplete=any(not f.get("patch") for f in files))

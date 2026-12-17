@@ -45,13 +45,13 @@ export function useServiceRead(
   enabled = true,
   optional: readonly string[] = []
 ) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['services-read', document],
     enabled: enabled && document !== null,
     queryFn: async ({ signal }) =>
       serviceAnswer(
-        await apiRequest<TelemetryQueryResponse>(key, '/telemetry/query', {
+        await apiRequest<TelemetryQueryResponse>(csrf, '/telemetry/query', {
           method: 'POST',
           body: { document },
           signal,
@@ -80,9 +80,9 @@ export function useInventory(enabled = true) {
 
 type OpenFiring = OpenFiringSource & { id: string };
 
-function fetchOpenFirings(key: string, signal: AbortSignal) {
+function fetchOpenFirings(csrf: string, signal: AbortSignal) {
   return readOpenFirings<OpenFiring>((params) =>
-    apiRequest(key, withParams('/monitors/firings', params), { signal })
+    apiRequest(csrf, withParams('/monitors/firings', params), { signal })
   );
 }
 
@@ -91,17 +91,17 @@ function fetchOpenFirings(key: string, signal: AbortSignal) {
  * and Try again cover both the monitors and their open firings.
  */
 export function useServiceMonitors() {
-  const { key } = useSession();
+  const { csrf } = useSession();
   const monitors = useQuery({
     queryKey: ['services-monitors'],
     staleTime: 30_000,
     queryFn: ({ signal }) =>
-      apiRequest<{ monitors: ServiceMonitorSource[] }>(key, '/monitors/', { signal }),
+      apiRequest<{ monitors: ServiceMonitorSource[] }>(csrf, '/monitors/', { signal }),
   });
   const firings = useQuery({
     queryKey: ['services-open-firings'],
     staleTime: 30_000,
-    queryFn: ({ signal }) => fetchOpenFirings(key, signal),
+    queryFn: ({ signal }) => fetchOpenFirings(csrf, signal),
   });
   const byService = useMemo(
     () =>
@@ -122,7 +122,7 @@ export function useServiceMonitors() {
 }
 
 export function useSentMetrics(service: string) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['services-describe', service],
     queryFn: ({ signal }) =>
@@ -135,7 +135,7 @@ export function useSentMetrics(service: string) {
             page: String(page),
             pageSize: String(pageSize),
           });
-          return apiRequest(key, `/telemetry/describe?${params}`, { signal });
+          return apiRequest(csrf, `/telemetry/describe?${params}`, { signal });
         },
         (message) => new Error(message)
       ),

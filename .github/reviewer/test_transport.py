@@ -14,11 +14,13 @@ from test_verdict import sample_result
 
 class ResponseTests(unittest.TestCase):
     def test_codex_inputs(self):
-        packet = {"title": "Sample change"}
+        packet = dict.fromkeys(transport.RECORDS, [])
+        packet["title"] = "Sample change"
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             transport.write_inputs(packet, root)
-            self.assertEqual(json.loads((root / "packet.json").read_text()), packet)
+            self.assertEqual(transport.read_metadata(root), packet)
+            self.assertEqual(json.loads((root / "pr.json").read_text()), {"title": "Sample change"})
             self.assertIn("Struct Review", (root / "review-prompt.md").read_text())
             schema = json.loads((root / "review-schema.json").read_text())
             self.check_schema(schema)
