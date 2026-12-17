@@ -58,7 +58,10 @@ def scope(paths):
         elif path in {"sdks/python/README.md", "sdks/python/PYPI.md"}:
             # Package metadata and license links; the native wheels never contain them.
             selected.update(("licenses", "sdk"))
-        elif path.startswith(("sdks/python/", "sdks/native/")):
+        elif path.startswith("sdks/python/"):
+            # The native suite rebuilds only sdks/native; parity tests this SDK with a compiled module.
+            selected.update(("licenses", "sdk", "parity"))
+        elif path.startswith("sdks/native/"):
             selected.update(("licenses", "sdk", "parity", "native"))
         elif path.startswith("sdks/node/"):
             selected.update(("licenses", "sdk", "parity"))
@@ -81,8 +84,6 @@ def scope(paths):
 def native_families(paths, event):
     """Narrow only single-family PRs. Keep full coverage on main and merge groups."""
     if event == "pull_request" and paths:
-        if all(path.startswith("sdks/python/") for path in paths):
-            return {"python"}
         if all(path.startswith("sdks/native/ruby/") for path in paths):
             return {"ruby"}
     return {"python", "ruby"}

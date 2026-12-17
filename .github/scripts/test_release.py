@@ -112,12 +112,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"rust", "stores", "licenses", "cli"})
         self.assertIn("cli", ci_scope.scope(["crates/struct-api/contract/openapi.json"]))
         self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "parity", "licenses"})
-        self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "parity", "native", "licenses"})
+        self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "parity", "licenses"})
+        self.assertEqual(ci_scope.scope(["sdks/native/native/Cargo.lock"]), {"sdk", "parity", "native", "licenses"})
+        self.assertEqual(ci_scope.scope(["sdks/python/src/struct_sdk/core.py", "sdks/native/pyproject.toml"]),
+                         {"sdk", "parity", "native", "licenses"})
         for path in ("sdks/python/README.md", "sdks/python/PYPI.md"):
             self.assertEqual(ci_scope.scope([path, "docs/observability/instrumentation/python.mdx"]),
                              {"docs", "cli", "sdk", "licenses"})
-        for path in ("sdks/python/docs/guide.md", "sdks/native/README.md"):
-            self.assertIn("native", ci_scope.scope([path]))
+        self.assertIn("native", ci_scope.scope(["sdks/native/README.md"]))
         self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
         self.assertEqual(ci_scope.scope(["web/app/src/App.tsx", "web/pnpm-lock.yaml"]), {"web"})
         for path in (
@@ -156,7 +158,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope([".github/scripts/release_environments.sh",
                                          ".github/scripts/test_release_environments.py"]), set())
         self.assertEqual(ci_scope.scope([release, "sdks/python/pyproject.toml"]),
-                         {"sdk", "parity", "native", "licenses"})
+                         {"sdk", "parity", "licenses"})
         for helper in (".github/scripts/release.py", ".github/scripts/release_archives.py",
                        ".github/scripts/test_struct_sdk_native_wheels.py"):
             self.assertEqual(ci_scope.scope([release, helper]), ci_scope.ALL)
@@ -169,9 +171,8 @@ class ReleaseTests(unittest.TestCase):
         ruby = "sdks/native/ruby/test/installed_check.rb"
         shared = "sdks/native/native/Cargo.lock"
         families = ci_scope.native_families
-        self.assertEqual(families([python], "pull_request"), {"python"})
         self.assertEqual(families([ruby], "pull_request"), {"ruby"})
-        for paths in (None, [], [python, ruby], [shared], [python, shared], [ruby, ".github/workflows/ci.yml"]):
+        for paths in (None, [], [python], [python, ruby], [shared], [python, shared], [ruby, ".github/workflows/ci.yml"]):
             self.assertEqual(families(paths, "pull_request"), {"python", "ruby"})
         for event in ("merge_group", "push"):
             self.assertEqual(families([python], event), {"python", "ruby"})
