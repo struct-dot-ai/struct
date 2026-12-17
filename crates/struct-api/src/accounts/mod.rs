@@ -25,15 +25,18 @@
 //!
 //! The store is [`AccountStore`]: [`MemoryAccounts`] here, PostgreSQL in struct-store. A server
 //! signs people in with [`AccountSignIn`], which hands every request that names a key to the
-//! installation's keys and every other to the session it carries.
+//! installation's keys and every other to the session it carries. [`AccountNames`] shows people
+//! by the names they gave, wherever a view names who made something.
 
 pub mod device;
 pub mod memory;
+mod names;
 pub mod password;
 pub mod routes;
 pub mod sign_in;
 
 pub use memory::MemoryAccounts;
+pub use names::AccountNames;
 pub use sign_in::AccountSignIn;
 
 use std::sync::Arc;
