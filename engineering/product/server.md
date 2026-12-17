@@ -112,3 +112,18 @@ See `a_request_over_the_in_flight_limit_is_refused_at_once_without_a_store_call`
 `a_request_over_the_time_limit_is_stopped_and_gives_its_place_back`.
 
 Verified by: [limits.rs](../../crates/struct-api/tests/limits.rs)
+
+## SERVER-9 — The API port serves the web app
+
+With role `api` or `all` and `STRUCT_WEB_DIR` set, a `GET` or `HEAD` for a path outside `/api/`,
+`/mcp`, `/healthz`, `/readyz` and the ingest routes is answered from that directory. A matching file
+is returned as is. Anything else gets `index.html` with `Cache-Control: no-cache`, so deep links
+load. Hashed `/assets/*` files are cached as immutable, and a missing one is 404, never the page.
+Unknown `/api/` paths keep the API's JSON 404. With `STRUCT_WEB_DIR` unset no web app is served and
+those paths 404 as before. Role `ingest` and a separate ingest port never serve it. A directory that
+can't be read or has no `index.html` stops the start.
+
+See `the_api_port_serves_the_web_app_beside_the_api` and
+`the_api_and_mcp_paths_and_other_methods_are_not_the_apps` in [web.rs](../../crates/struct-server/src/web.rs).
+
+Verified by: [server.rs](../../crates/struct-server/tests/server.rs)

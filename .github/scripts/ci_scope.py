@@ -3,7 +3,7 @@
 import os
 import subprocess
 
-ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native"})
+ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native", "web"})
 
 # Only workflows with a known, isolated consumer belong here. The scope job
 # validates the workflows and runs the review and release helper tests.
@@ -61,6 +61,8 @@ def scope(paths):
             selected.update(("rust", "stores", "licenses"))
         elif path.startswith("image/"):
             selected.update(("stores", "licenses"))
+        elif path.startswith("web/"):
+            selected.add("web")
         else:
             # Includes shared contracts, toolchains, locks, CI selection and unknown workflows.
             return ALL
