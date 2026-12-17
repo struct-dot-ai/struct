@@ -376,8 +376,24 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, True, True, False],
+            [True, True, True, True],
         )
+
+    def test_confirmations_use_current_user_role_across_channels(self):
+        self.api.roles["alex"] = "admin"
+        for i, path in enumerate(("issues/3/comments", "pulls/3/comments", "pulls/3/reviews"), 1):
+            self.api.rows[path].append(dict(
+                id=i, user=AUTHOR, body="I confirm P1.", performed_via_github_app={"id": 4},
+                html_url=f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r{i}",
+            ))
+        self.assertTrue(self.collect()[1]["maintainer_description"])
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [True] * 3)
+        self.api.roles["alex"] = "write"
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [False] * 3)
+        self.api.roles["alex"] = "maintain"
+        for path in ("issues/3/comments", "pulls/3/comments", "pulls/3/reviews"):
+            self.api.rows[path][-1].update(user=dict(AUTHOR, id=123), author_association="OWNER")
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [False] * 3)
 
     def test_author_confirmation_requires_current_identity_and_role_with_any_client(self):
         note = {
@@ -472,7 +488,7 @@ class Flow(unittest.TestCase):
         for issues in ([], [finding("ERROR")]):
             result = dict(sample_result(), findings=issues)
             fields, approved, adverse = run.payload(
-                revision, self.api.pr, data, result, "1", policy=self.fail
+                revision, self.api.pr, data, result, "1", approvals=True
             )
             self.assertFalse(approved or fields["comments"])
             self.assertEqual(adverse, bool(issues))
@@ -574,7 +590,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(again["verdict"], "REQUEST_CHANGES")
         self.assertEqual(again["state"]["findings"], [hold])
         resolved = dict(sample_result(), resolved=[dict(
-            key=hold["key"], evidence="All proposed changes were withdrawn and verified.",
+            key=hold["key"], verified=True, evidence="All proposed changes were withdrawn and verified.",
         )])
         self.assertEqual(run.evaluate(resolved, prior)["verdict"], "APPROVE")
 
@@ -639,7 +655,6 @@ class Flow(unittest.TestCase):
                     self.assertIn("Configurable deadline", report)
 
     def test_inline_overflow_before_and_after_summary_limit(self):
-        from test_approval import RULES
         from test_verdict import PATH, file, finding, sample_result, snapshot
 
         self.api.pr["body"] = snapshot()["description"]
@@ -657,9 +672,9 @@ class Flow(unittest.TestCase):
                 ]
                 appendix = []
                 fields, approved, adverse = run.payload(
-                    rev, PR, packet, result, "1", policy=lambda: RULES, appendix=appendix,
+                    rev, PR, packet, result, "1", approvals=True, appendix=appendix,
                 )
-                self.assertEqual(approved, count == 40)
+                self.assertEqual(approved, count < 50)
                 self.assertFalse(adverse)
                 self.assertEqual(len(fields["comments"]), 40)
                 self.assertLess(len(fields["body"].encode()), 64_000)
@@ -759,7 +774,7 @@ class Flow(unittest.TestCase):
             appendix = []
             with patch.dict(os.environ, GITHUB_RUN_ID="3"):
                 fields, approved, adverse = run.payload(
-                    rev, PR, packet, sample_result(), "4", policy=self.fail, appendix=appendix,
+                    rev, PR, packet, sample_result(), "4", approvals=True, appendix=appendix,
                 )
             self.assertFalse(appendix)
             self.assertEqual(context.history(fields["body"])["state"]["findings"], state["findings"])
@@ -862,7 +877,7 @@ class Flow(unittest.TestCase):
         ]
         revision, packet = self.collect()
         packet = context.delivery_files(self.api, revision, packet)
-        fields, approved, adverse = run.payload(revision, PR, packet, result, "1", policy=self.fail)
+        fields, approved, adverse = run.payload(revision, PR, packet, result, "1", approvals=True)
         self.assertTrue(adverse)
         self.assertFalse(approved)
         self.assertEqual(len(fields["comments"]), 1)
@@ -887,32 +902,23 @@ class Flow(unittest.TestCase):
         result["summary"] = "Checked routing assertions and installed command coverage."
         row = result["requirements"][0]
         row["live"] = cell("na", "Only tests and examples changed. Routing is unchanged.")
-        fields, approved, adverse = run.payload(revision, self.api.pr, packet, result, "1", policy=self.fail)
-        self.assertFalse(approved or adverse)
+        fields, approved, adverse = run.payload(revision, self.api.pr, packet, result, "1", approvals=True)
+        self.assertTrue(approved)
+        self.assertFalse(adverse)
         self.assertFalse(fields["comments"])
         self.assertEqual(fields["body"].split("<details>")[0].strip(), result["summary"])
-        self.assertIn("Human review required", fields["body"])
+        self.assertNotIn("Human review required", fields["body"])
         self.assertIn("N/A", fields["body"])
         self.assertNotIn("⚠️", fields["body"])
         self.assertNotIn("Changes requested", fields["body"])
-        # Unverifiable positive claims also hold approval. Keep the reason
-        # in the evidence table even when the affected paths are tests.
-        row["live"] = cell("pass", "Observed a locally packed CLI but the revision is missing.")
-        check, approved, adverse = run.payload(revision, self.api.pr, packet, result, "2", policy=self.fail)
+        # The reviewer reports a substantive gap as a finding, regardless of path.
+        from test_verdict import finding
+        row["live"] = cell("missing", "The installed CLI was not verified on this revision.")
+        result["findings"] = [finding("WARNING", "")]
+        check, approved, adverse = run.payload(revision, self.api.pr, packet, result, "2", approvals=True)
         self.assertTrue(adverse)
         self.assertFalse(approved)
-        summary, verification = check["body"].split("<details>")
-        self.assertEqual(summary.strip(), result["summary"])
-        self.assertIn("Unverified", verification)
-        row["live"] = cell("na", "Only tests and examples changed. Routing is unchanged.")
-        for change in ({"filename": "cli/src/router.mjs"},
-                       {"status": "renamed", "previous_filename": "cli/src/router.mjs"}):
-            with self.subTest(change=change):
-                updated = copy.deepcopy(packet)
-                updated["files"][0].update(change)
-                _, approved, adverse = run.payload(revision, self.api.pr, updated, result, "2", policy=self.fail)
-                self.assertFalse(approved)
-                self.assertTrue(adverse)
+        self.assertIn("Missing", check["body"])
 
     def test_confirmed_decision_gets_one_review_thread(self):
         from test_verdict import sample_result
@@ -933,12 +939,12 @@ class Flow(unittest.TestCase):
         result["decisions"] = [choice]
         revision, packet = self.collect()
         packet = context.delivery_files(self.api, revision, packet)
-        first = run.payload(revision, PR, packet, result, "1")
+        first, _, _ = run.payload(revision, PR, packet, result, "1")
         self.assertEqual(len(first["comments"]), 1, first["body"][:260])
         self.assertIn("I confirm P1.", first["comments"][0]["body"])
         self.assertNotIn("I confirm P1.", first["body"])
         packet["previous"] = context.history(first["body"])["state"]
-        again = run.payload(revision, PR, packet, result, "2")
+        again, _, _ = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
         self.api.rows["pulls/3/comments"] = [
             dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
@@ -952,12 +958,12 @@ class Flow(unittest.TestCase):
         packet = context.delivery_files(self.api, revision, packet)
         packet["previous"] = context.history(first["body"])["state"]
         choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
-        done = run.payload(revision, PR, packet, result, "3")
+        done, _, _ = run.payload(revision, PR, packet, result, "3")
         self.assertIn("Confirmed by owner", done["body"])
         self.assertFalse(done["comments"])
         packet["previous"] = context.history(done["body"])["state"]
         choice["after"] = "Configurable timeout, default 10 seconds"
-        changed = run.payload(revision, PR, packet, result, "4")
+        changed, _, _ = run.payload(revision, PR, packet, result, "4")
         self.assertNotIn("Confirmed by owner", changed["body"])
         self.assertEqual(len(changed["comments"]), 1)
 
@@ -965,7 +971,7 @@ class Flow(unittest.TestCase):
         event = command()
         rev, data = self.collect(event)
         data = context.delivery_files(self.api, rev, data)
-        fields = run.payload(rev, PR, data, {}, context.trigger_id(event))
+        fields, _, _ = run.payload(rev, PR, data, {}, context.trigger_id(event))
         self.api.rows["pulls/3/reviews"].append(
             {
                 **fields,

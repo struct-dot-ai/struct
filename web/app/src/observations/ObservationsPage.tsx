@@ -15,7 +15,7 @@ import { useSession } from '../session';
 import { failure, observationApi, observationChanges } from './api';
 
 function Observations({ children }: { children: ReactNode }) {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const client = useQueryClient();
   const canConfigure = me.permission === 'admin';
   const { pathname } = useLocation();
@@ -24,9 +24,9 @@ function Observations({ children }: { children: ReactNode }) {
       key={pathname}
       value={{
         cacheId: 'local',
-        api: observationApi(key),
+        api: observationApi(csrf),
         useAddSetup: () => (canConfigure ? { server: loginServer() } : null),
-        useChanges: () => (canConfigure ? observationChanges(key, signal) : undefined),
+        useChanges: () => (canConfigure ? observationChanges(csrf, signal) : undefined),
         onAction: () => {
           void client.invalidateQueries({ queryKey: ['/observations/history'] });
         },

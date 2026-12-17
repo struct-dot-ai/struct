@@ -29,8 +29,8 @@ function reason(error: unknown) {
   return error instanceof DOMException && error.name === 'TimeoutError' ? 'timeout' : 'error';
 }
 
-async function monitors(key: string, q: string, signal: AbortSignal) {
-  const data = await apiRequest<{ monitors: Monitor[] }>(key, withParams('/monitors/', { q }), {
+async function monitors(csrf: string, q: string, signal: AbortSignal) {
+  const data = await apiRequest<{ monitors: Monitor[] }>(csrf, withParams('/monitors/', { q }), {
     signal,
   });
   return data.monitors.map(({ id, name, description, currentState }): SearchItem<'monitor'> => {
@@ -48,8 +48,8 @@ async function monitors(key: string, q: string, signal: AbortSignal) {
   });
 }
 
-async function observations(key: string, { query, page }: Request, signal: AbortSignal) {
-  const { rows, nextCursor } = await observationApi(key).list(
+async function observations(csrf: string, { query, page }: Request, signal: AbortSignal) {
+  const { rows, nextCursor } = await observationApi(csrf).list(
     { q: query, previews: 'exclude', limit: page ? 20 : GROUP_LIMIT, cursor: page?.cursor ?? null },
     signal
   );
@@ -71,7 +71,7 @@ async function observations(key: string, { query, page }: Request, signal: Abort
 }
 
 export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   const { read, names } = useInventory(false);
   const time = useTimeRange({ defaultRange: SERVICES_DEFAULT_RANGE });
   const { query, page } = input;
@@ -92,8 +92,8 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
 
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(READER_TIMEOUT_MS)]);
       const [monitor, observation] = await Promise.allSettled([
-        wants('monitor', '/monitors') ? monitors(key, query, deadline) : null,
-        wants('observation', '/observations') ? observations(key, input, deadline) : null,
+        wants('monitor', '/monitors') ? monitors(csrf, query, deadline) : null,
+        wants('observation', '/observations') ? observations(csrf, input, deadline) : null,
       ]);
       signal.throwIfAborted();
       if (monitor.status === 'rejected') {

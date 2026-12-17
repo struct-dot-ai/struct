@@ -614,6 +614,193 @@ async fn an_all_native_batch_lands_in_clickhouse_as_typed_rows() {
     fresh.finish().await;
 }
 
+// Exercise the server's own writer construction and observe the bridge's queue charge.
+// A repeated four-byte character expands once per RowBinary row but stays small on ingress.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn server_groups_whole_batches_within_the_writer_budget() {
+    use std::io::Write;
+    use std::time::Duration;
+    use struct_ingest::in_process;
+    use struct_ingest::queue::RecordQueue;
+    use struct_observation_codec::Definition;
+    use struct_observations::process::{process, Origin};
+    use struct_observations::store::MemoryEncodings;
+    use struct_observations::typed::Prefix;
+    use struct_server::observations::Consumer;
+    use tokio::time::{sleep, timeout, Instant};
+
+    let service = "\u{10000}".repeat(4_000);
+    for (budget, rows, fit) in [(1 << 30, 1024, 8), (16 << 20, 128, 2)] {
+        let fresh = Fresh::new("struct_server_groups").await;
+        let (url, _received) = collector().await;
+        let mut config = fresh.config("one", &url);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 1 << 30);
+        config.clickhouse.insert_bytes_in_flight = budget;
+        RealStores::new(&config)
+            .clickhouse(&Stopping::never())
+            .await
+            .unwrap();
+        let (sample, text) = support::native_batch_for(rows, &service, 1);
+        let lookup = MemoryEncodings::new();
+        let id = lookup.insert(&text).unwrap();
+        let definition = Definition::from_json(text.as_bytes()).unwrap();
+        let definitions = HashMap::from([(id, Arc::new(definition))]);
+        let input = process(
+            &sample,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        )
+        .event_rows()
+        .unwrap();
+        assert_eq!(input.count, rows);
+        let bytes = input.rows.len();
+        let header = input.header.len();
+        drop(input);
+        let limit = (128 << 20).min(budget / 4);
+        assert!(header + bytes * fit <= limit);
+        assert!(header + bytes * (fit + 1) > limit);
+
+        let wait = Duration::from_secs(5);
+        let (queue, records) = in_process::channel(config.ingest.queue_bytes, wait);
+        let consumer = Consumer::start(records, &config, lookup).unwrap();
+        let db = &fresh.name;
+        let totals = format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {db}.observation_events FORMAT TSV"
+        );
+        // Fill the last few bytes with a one-row batch. Verify its encoded
+        // length independently so a change in framing cannot move the boundary.
+        let width = bytes / rows;
+        let whole = (limit - header) / width;
+        let tail = whole - rows * fit;
+        let extra = (limit - header) % width - (width - service.len());
+        let mut padding = "\u{10000}".repeat(extra / 4);
+        padding.push_str(&"x".repeat(extra % 4));
+        let pad = support::native_batch_for(1, &padding, 2).0;
+        let last = process(
+            &pad,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        )
+        .event_insert_bytes(0);
+        assert_eq!(whole * width + last, limit);
+
+        let mut total = 0;
+        let mut seed = 10;
+        // Warm the catalogs, time an isolated batch, then exceed the cap by one batch.
+        let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows), (fit, rows)];
+        if budget == 16 << 20 {
+            phases.push((1, 3 * rows));
+        }
+        for (count, size) in phases {
+            let mut batches = Vec::new();
+            for _ in 0..count {
+                seed += 1;
+                batches.push(support::native_batch_for(size, &service, seed).0);
+            }
+            let isolated = count == 1 && size == rows;
+            if isolated {
+                // The materialized view delays the insert acknowledgement even
+                // after the grouping timer has expired.
+                fresh
+                    .clickhouse(&format!(
+                        "CREATE MATERIALIZED VIEW {db}.delay ENGINE = Null AS \
+                         SELECT Position FROM {db}.observation_events WHERE sleep(0.6) = 1"
+                    ))
+                    .await;
+            }
+            let mut group = header + width * size * count.min(fit);
+            let mut added = count * size;
+            if count == fit {
+                seed += 1;
+                batches.push(support::native_batch_for(tail, &service, seed).0);
+                batches.push(pad.clone());
+                group = limit;
+                added += tail + 1;
+            }
+            let sent_count = batches.len();
+            let started = Instant::now();
+            for batch in batches {
+                let sent = queue.send("observation-batches", &[], &batch);
+                sent.await.unwrap();
+            }
+            let queued = queue.queued_bytes();
+            if isolated {
+                sleep(Duration::from_millis(250)).await;
+                assert_eq!(queue.queued_bytes(), queued);
+                assert!(queued > 0);
+                assert_eq!(fresh.clickhouse(&totals).await.trim(), "1\t1");
+                let active = format!(
+                    "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+                     AND elapsed > 0.1 AND position(replaceAll(query, '`', ''), \
+                     '{db}.observation_events') > 0"
+                );
+                timeout(wait, async {
+                    while fresh.clickhouse(&active).await.trim() == "0" {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let held = queue.queued_bytes();
+                assert_eq!(held, queued);
+                let ms = started.elapsed().as_millis();
+                writeln!(
+                    std::io::stdout().lock(),
+                    "budget={budget} insert_active_after_ms={ms} held_queue_bytes={held}"
+                )
+                .unwrap();
+            }
+            timeout(Duration::from_secs(30), async {
+                while queue.queued_bytes() != 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let elapsed = started.elapsed().as_millis();
+            total += added;
+            let stored = fresh.clickhouse(&totals).await;
+            assert_eq!(stored.trim(), format!("{total}\t{total}"));
+            writeln!(
+                std::io::stdout().lock(),
+                "budget={budget} batches={sent_count} rows={added} queued={queued} \
+                 largest_input_group={group} drain_ms={elapsed} count/unique={}",
+                stored.trim()
+            )
+            .unwrap();
+            if isolated {
+                assert!(elapsed >= 1_500);
+                fresh.clickhouse(&format!("DROP TABLE {db}.delay")).await;
+            }
+        }
+        drop(queue);
+        consumer.stop(Instant::now() + Duration::from_secs(5)).await;
+        fresh.clickhouse("SYSTEM FLUSH LOGS").await;
+        let inserts = fresh
+            .clickhouse(&format!(
+                "SELECT written_rows, if(position(query, 'FORMAT Native') > 0, 'Native', \
+                 if(position(query, 'FORMAT RowBinaryWithNamesAndTypes') > 0, 'RowBinary', '?')) \
+                 FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+                 AND position(query, '`{db}`.`observation_events`') > 0 ORDER BY written_rows FORMAT TSV"
+            ))
+            .await;
+        writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
+        let mut expected = [1, rows, rows, rows * fit, whole + 1]
+            .map(|n| format!("{n}\tNative\n"))
+            .concat();
+        if budget == 16 << 20 {
+            expected.push_str("384\tRowBinary\n");
+        }
+        assert_eq!(inserts, expected);
+        fresh.finish().await;
+    }
+}
+
 /// One Observation definition, as an author writes it: an event and a counter when a job returns.
 const DOCUMENT: &str = r#"{"version": "0.1.0", "runtime": "python", "observations": [
   {"id": "job.done", "description": "When a job finishes", "versions": [{"definition": {
