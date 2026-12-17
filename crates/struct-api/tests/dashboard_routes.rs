@@ -10,20 +10,26 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::Router;
 use chrono::{DateTime, Utc};
+use http::request::Parts;
 use http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use struct_api::auth::bootstrap::{ensure_admin_key, ensure_signing_secret, AdminKeySource};
+use struct_api::auth::{Caller, Vouched};
 use struct_api::dashboards::service::Names;
 use struct_api::dashboards::{Dashboards, DashboardsConfig};
+use struct_api::error::ApiError;
+use struct_api::observations::model::ObservationActor;
 use struct_api::store::dashboards::MemoryDashboards;
 use struct_api::store::telemetry::{MemoryTelemetry, Telemetry};
 use struct_api::store::MemoryStore;
 use struct_api::store::StoreError;
 use struct_api::time::FixedClock;
-use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
+use struct_api::{
+    router, ApiConfig, App, AppParts, InstallationKeys, Limits, RouteRef, SignIn, SignedIn,
+};
 
 fn now() -> DateTime<Utc> {
     "2026-12-03T00:00:00Z".parse().unwrap()
@@ -74,6 +80,15 @@ async fn server(web_url: Option<&str>) -> (Router, String) {
 
 /// [`server`], its views naming people and keys with `names` when given.
 async fn server_named(web_url: Option<&str>, names: Option<Arc<dyn Names>>) -> (Router, String) {
+    let (app, admin_key) = app(web_url, names).await;
+    (
+        router(InstallationKeys::new(app), Limits::default()),
+        admin_key,
+    )
+}
+
+/// The app behind [`server_named`], and its administrator key.
+async fn app(web_url: Option<&str>, names: Option<Arc<dyn Names>>) -> (App, String) {
     let store = Arc::new(MemoryStore::new());
     let clock = Arc::new(FixedClock::new(now()));
     let admin_key = struct_api::auth::keys::new_admin_key();
@@ -110,10 +125,7 @@ async fn server_named(web_url: Option<&str>, names: Option<Arc<dyn Names>>) -> (
             None => dashboards,
         }
     });
-    (
-        router(InstallationKeys::new(app), Limits::default()),
-        admin_key,
-    )
+    (app, admin_key)
 }
 
 fn board(title: &str) -> String {
@@ -301,4 +313,77 @@ async fn the_names_the_dashboards_are_given_name_their_people() {
     );
     let listed = send(&router, "GET", "/api/dashboards", &admin, None).await;
     assert_eq!(listed.json["dashboards"][0]["updatedBy"]["name"], "ADMIN");
+}
+
+/// A sign-in other than the installation's keys: the bearer names a person, and `ada` is an
+/// administrator of the workspace.
+struct People {
+    app: App,
+}
+
+#[async_trait]
+impl SignIn for People {
+    async fn sign_in(&self, _route: RouteRef, request: &Parts) -> Result<SignedIn, ApiError> {
+        let name = request
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or_default()
+            .to_owned();
+        let caller = Caller::Vouched(Arc::new(Vouched {
+            actor: format!("person:{name}"),
+            credential_id: format!("session-{name}"),
+            key_rules: false,
+            admin: name == "ada",
+            observation_actor: ObservationActor {
+                kind: "person".into(),
+                channel: "web".into(),
+                user_id: Some(name),
+                ..ObservationActor::default()
+            },
+        }));
+        Ok(SignedIn {
+            app: self.app.clone(),
+            caller: Some(caller),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_vouched_administrator_chooses_the_home_and_a_member_does_not() {
+    let (app, _) = app(None, None).await;
+    let router = router(People { app }, Limits::default());
+    let team = |title: &str| Some(json!({"document": board(title), "visibility": "team"}));
+    let ada = send(&router, "POST", "/api/dashboards", "ada", team("Queue")).await;
+    assert_eq!(ada.status, StatusCode::CREATED, "{}", ada.json);
+    let ada_id = ada.json["dashboard"]["dashboard"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bo = send(&router, "POST", "/api/dashboards", "bo", team("Payments")).await;
+    assert_eq!(bo.status, StatusCode::CREATED, "{}", bo.json);
+    let bo_id = bo.json["dashboard"]["dashboard"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let home = Some(json!({"dashboardId": ada_id}));
+    let refused = send(&router, "PUT", "/api/dashboard-home", "bo", home.clone()).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.json);
+    assert_eq!(refused.json["detail"]["code"], "dashboard_forbidden");
+    let chosen = send(&router, "PUT", "/api/dashboard-home", "ada", home).await;
+    assert_eq!(chosen.status, StatusCode::OK, "{}", chosen.json);
+    let read = send(&router, "GET", "/api/dashboard-home", "bo", None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.json);
+    assert_eq!(read.json["dashboard"]["id"], ada_id.as_str());
+
+    let path = |id: &str| format!("/api/dashboards/{id}?expectedVersion=1");
+    let not_hers = send(&router, "DELETE", &path(&ada_id), "bo", None).await;
+    assert_eq!(not_hers.status, StatusCode::FORBIDDEN, "{}", not_hers.json);
+    let deleted = send(&router, "DELETE", &path(&bo_id), "ada", None).await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.json);
+    let restore = format!("/api/dashboards/{bo_id}/restore");
+    let restored = send(&router, "POST", &restore, "ada", None).await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.json);
 }

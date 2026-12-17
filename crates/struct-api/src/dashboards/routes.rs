@@ -44,7 +44,7 @@ pub fn dashboard_caller(caller: &Caller) -> DashboardCaller {
         },
         Caller::Vouched(vouched) => DashboardCaller {
             actor: vouched.observation_actor.clone(),
-            is_admin: false,
+            is_admin: vouched.admin,
         },
         other => DashboardCaller {
             actor: other.observation_actor(),
