@@ -137,3 +137,21 @@ This catches unnecessary scans that a correct result alone cannot reveal.
 See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`.
 
 Verified by: [raw_walk_clickhouse.rs](../../crates/struct-api/tests/raw_walk_clickhouse.rs)
+
+## STORE-READ-5 — Read every field of a typed record, up to 121
+
+A typed row holds an encoding's first eight fields in the numbered slots, with their states in
+`StatePack`. The fields after them sit in the tail arrays `TailInts`, `TailFloats`, `TailBools` and
+`TailStrs`, one element per tail field of the type in field order, with each state in `TailStates`.
+In an encoding whose fields alternate string, int, float and bool, field 9 is the first string
+after the head, so its value is `TailStrs[1]` and its state `TailStates[1]`. Field 13 is the next
+string: `TailStrs[2]`, with its state in `TailStates[5]`. Readers and the span
+rollups' source read both parts, so a value or state after the eighth is never lost. Rows written
+before the tail columns existed read empty arrays, which is correct because their encodings have at
+most eight fields. An encoding of more than 121 fields is left out of the catalog with a warning,
+as before. That is the codec's 128 attributes less the 7 that every native record also carries.
+
+See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out` and
+`a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`.
+
+Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
