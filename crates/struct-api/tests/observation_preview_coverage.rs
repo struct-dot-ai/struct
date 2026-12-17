@@ -1202,22 +1202,8 @@ async fn a_held_failed_or_abandoned_receipt_read_leaves_no_connection_or_query_b
         &database,
     ));
     let running = |client: &ClickHouse| {
-        let client = client.clone();
-        async move {
-            #[derive(serde::Deserialize)]
-            struct Count {
-                n: u64,
-            }
-            let rows: Vec<Count> = client
-                .rows(
-                    "SELECT count() AS n FROM system.processes \
-                     WHERE query LIKE '%observation_preview%' AND query NOT LIKE '%system.processes%'",
-                    &[],
-                )
-                .await
-                .unwrap();
-            rows[0].n
-        }
+        let (client, database) = (client.clone(), database.clone());
+        async move { reads_running(&client, &database).await.iter().sum::<u64>() }
     };
     // (fault, how long the request may run before it is abandoned, held connections it leaves)
     for (fault, abandon, held) in [
@@ -1294,12 +1280,116 @@ async fn a_held_failed_or_abandoned_receipt_read_leaves_no_connection_or_query_b
         assert_eq!(open, 0, "{fault:?}: {open} connections open");
     }
     *proxy.fault.lock().unwrap() = Fault::Pass;
-    let (code, answer) = status(at(60), reader).await;
+    let (code, answer) = status(at(60), reader.clone()).await;
     assert_eq!(code, 200, "{answer}");
     assert_eq!(answer["coverage"]["counted"], 1);
     println!(
         "Pass: 200, {} proxy connections open",
         proxy.open.load(Ordering::SeqCst)
     );
+
+    // A receipt read that is still running in ClickHouse when the status is abandoned stops
+    // there too: 3,000,000 receipts of one more stream keep it busy for several seconds.
+    let template = stored(&receipt("i-slow", "slow", at(50), 1), PREVIEW, "production");
+    let attributes: Vec<String> = template["LogAttributes"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| !key.ends_with("receipt_sequence"))
+        .map(|(key, value)| format!("'{key}', '{}'", value.as_str().unwrap()))
+        .collect();
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, ScopeName, EventName, \
+                 SeverityText, SeverityNumber, ResourceAttributes, LogAttributes) \
+                 SELECT toDateTime64('{}', 9) + toIntervalNanosecond(number), 'checkout', \
+                 'struct-sdk.observations', 'struct.observations.preview.receipt', 'INFO', 9, \
+                 map('deployment.environment.name', 'production', 'service.instance.id', 'i-slow'), \
+                 mapUpdate(map({}), map('struct.observations.receipt_sequence', toString(number + 1))) \
+                 FROM numbers(3000000) SETTINGS max_block_size = 65536, max_insert_threads = 1",
+                at(50).format("%Y-%m-%d %H:%M:%S"),
+                attributes.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let closed_before = proxy.closed.load(Ordering::SeqCst);
+        let abandoned =
+            tokio::time::timeout(Duration::from_secs(2), status(at(60), reader.clone()));
+        let probe = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            reads_running(&client, &database).await
+        };
+        let (outcome, during) = tokio::join!(abandoned, probe);
+        assert!(
+            outcome.is_err(),
+            "the status answered within 2 s: {outcome:?}"
+        );
+        let stopped = tokio::time::Instant::now();
+        while reads_running(&client, &database).await[2] > 0
+            && stopped.elapsed() < Duration::from_secs(21)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let gone = stopped.elapsed();
+        let after = reads_running(&client, &database).await;
+        let idle = tokio::time::Instant::now();
+        while proxy.open.load(Ordering::SeqCst) > 0 && idle.elapsed() < Duration::from_secs(12) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let open = proxy.open.load(Ordering::SeqCst);
+        println!(
+            "Slow receipt read, abandoned after 2 s: running 1 s in [counts, health, receipts] {during:?}; \
+             the receipt read gone {gone:?} after; then {after:?}; {open} proxy connections open after {:?}",
+            idle.elapsed()
+        );
+        assert_eq!(during[2], 1, "the receipt read was not running: {during:?}");
+        assert!(
+            gone < Duration::from_secs(2),
+            "the receipt read ran on for {gone:?}"
+        );
+        assert_eq!(after, [0, 0, 0]);
+        assert_eq!(open, 0);
+        assert_eq!(proxy.closed.load(Ordering::SeqCst), closed_before);
+    }
+    let started = tokio::time::Instant::now();
+    let (code, answer) = status(at(60), reader).await;
+    let took = started.elapsed();
+    println!(
+        "Slow receipt read, waited for: {code} after {took:?}, coverage {}, i-slow missingReceipts {}",
+        answer["coverage"],
+        process(&answer, "i-slow")["missingReceipts"]
+    );
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer["coverage"]["counted"], 2);
+    // The abandoned reads stopped well before a read left to run would have ended.
+    assert!(took > Duration::from_secs(4), "{took:?}");
     done(&client, &database).await;
+}
+
+/// The preview reads on `database` that ClickHouse is running now: `[counts, health, receipts]`.
+async fn reads_running(client: &ClickHouse, database: &str) -> [u64; 3] {
+    #[derive(serde::Deserialize)]
+    struct Running {
+        counts: u64,
+        health: u64,
+        receipts: u64,
+    }
+    let rows: Vec<Running> = client
+        .rows(
+            &format!(
+                "SELECT countIf(query LIKE '%{database}.metrics_sum%') AS counts, \
+                 countIf(query LIKE '%{database}.logs%' AND query NOT LIKE '%preview.receipt%') AS health, \
+                 countIf(query LIKE '%preview.receipt%') AS receipts \
+                 FROM system.processes \
+                 WHERE query LIKE '%{database}.%' AND query NOT LIKE '%system.processes%'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    [rows[0].counts, rows[0].health, rows[0].receipts]
 }
