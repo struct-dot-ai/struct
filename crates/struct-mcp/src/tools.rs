@@ -1,8 +1,10 @@
-//! The tools: each one a call to one route of the API, named as the hosted MCP server names it
-//! where that costs nothing. A tool's arguments fill the route's path parameters, its query and its
-//! JSON body as the route reads them; nothing else happens on the way, so a tool can do exactly
-//! what its route does, with the same checks, refusals and masking. Which key may call a tool is
-//! the route's own rule ([`struct_api::route_for`]).
+//! The tools: each call is one request to one route of the API, and each tool is named as the
+//! hosted MCP server names it where that costs nothing. A tool's arguments fill the route's path
+//! parameters, its query and its JSON body as the route reads them; nothing else happens on the
+//! way, so a tool can do exactly what its route does, with the same checks, refusals and masking.
+//! Which key may call a tool is the route's own rule ([`struct_api::route_for`]). A tool that
+//! serves several routes, as the hosted tool of the same name does, picks one from its arguments
+//! ([`Alternates`]).
 //!
 //! The input schemas describe what the routes read. Objects whose shape a route checks itself (a
 //! monitor's condition, a destination's config, a telemetry query) stay open, so a field the route
@@ -18,6 +20,29 @@ pub enum Body {
     None,
     /// Every argument that fills neither the path nor the query, as the JSON body.
     Rest,
+    /// The value of this one argument, an object, as the JSON body.
+    Argument(&'static str),
+}
+
+/// Another route a tool may call instead of its own: `method`, `path`, `query` and `body` as
+/// [`ToolDef`] has them.
+#[derive(Debug, Clone)]
+pub struct Alternate {
+    pub method: Method,
+    pub path: &'static str,
+    pub query: &'static [(&'static str, &'static str)],
+    pub body: Body,
+}
+
+/// Which route a call goes to: `Ok(None)` for the tool's own, `Ok(Some(i))` for `routes[i]`, or
+/// `Err` with what to correct when the arguments do not go together.
+pub type Pick = fn(&Map<String, Value>) -> Result<Option<usize>, String>;
+
+/// The other routes of a tool that serves several, and how a call picks one.
+#[derive(Debug, Clone)]
+pub struct Alternates {
+    pub routes: Vec<Alternate>,
+    pub pick: Pick,
 }
 
 /// One tool and the route it calls.
@@ -35,6 +60,19 @@ pub struct ToolDef {
     pub schema: Value,
     /// What `tools/list` tells a client about the tool, as the hosted service tells it.
     pub hints: &'static [Hint],
+    /// The other routes the tool may call, for a tool that serves several.
+    pub alternates: Option<Alternates>,
+}
+
+impl ToolDef {
+    /// Every route the tool may call, its own first: `(method, path)`.
+    pub fn routes(&self) -> Vec<(&Method, &'static str)> {
+        let mut routes = vec![(&self.method, self.path)];
+        if let Some(alternates) = &self.alternates {
+            routes.extend(alternates.routes.iter().map(|r| (&r.method, r.path)));
+        }
+        routes
+    }
 }
 
 /// A hint about a tool, as MCP's tool annotations carry it.
@@ -65,6 +103,44 @@ fn object(properties: Value, required: &[&str]) -> Value {
 
 fn id(what: &str) -> Value {
     json!({"type": "string", "description": what})
+}
+
+/// Whether a call gave `argument`: present and not null.
+fn given(arguments: &Map<String, Value>, argument: &str) -> bool {
+    arguments
+        .get(argument)
+        .is_some_and(|value| !value.is_null())
+}
+
+/// `diff_observations`: the field-level route when observation_ids is given.
+fn pick_diff(arguments: &Map<String, Value>) -> Result<Option<usize>, String> {
+    Ok(given(arguments, "observation_ids").then_some(0))
+}
+
+/// `observations_status`: a publication with revision, a page of Observations with
+/// observations=true, the scope otherwise. revision and observations are exclusive, and cursor and
+/// limit go only with observations.
+fn pick_status(arguments: &Map<String, Value>) -> Result<Option<usize>, String> {
+    let observations = arguments.get("observations").and_then(Value::as_bool) == Some(true);
+    let revision = given(arguments, "revision");
+    let paging = given(arguments, "cursor")
+        || arguments
+            .get("limit")
+            .is_some_and(|limit| !limit.is_null() && limit != &json!(100));
+    if (revision && observations) || (!observations && paging) {
+        return Err(
+            "observations_status takes revision or observations, not both; cursor and \
+            limit go only with observations."
+                .into(),
+        );
+    }
+    Ok(if revision {
+        Some(0)
+    } else if observations {
+        Some(1)
+    } else {
+        None
+    })
 }
 
 /// A notification group's destinations, as the group routes take them. A destination's `config`
@@ -159,6 +235,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &[],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "get_notification_group",
@@ -170,6 +247,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"group_id": id("The group's id")}), &["group_id"]),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "create_notification_group",
@@ -191,6 +269,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["name", "destinations"],
             ),
             hints: &[Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "update_notification_group",
@@ -215,6 +294,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["group_id"],
             ),
             hints: &[Hint::Destructive, Hint::Idempotent, Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "delete_notification_group",
@@ -225,6 +305,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"group_id": id("The group's id")}), &["group_id"]),
             hints: &[Hint::Destructive, Hint::Idempotent],
+            alternates: None,
         },
         ToolDef {
             name: "test_notification_group",
@@ -237,6 +318,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"group_id": id("The group's id")}), &["group_id"]),
             hints: &[Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "list_notification_group_monitors",
@@ -247,6 +329,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"group_id": id("The group's id")}), &["group_id"]),
             hints: READ,
+            alternates: None,
         },
         // ── Monitors ──
         ToolDef {
@@ -262,6 +345,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &[],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "get_monitor",
@@ -272,6 +356,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"monitor_id": id("The monitor's id")}), &["monitor_id"]),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "create_monitor",
@@ -288,6 +373,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "required": ["name", "source_type", "source_config"]
             }),
             hints: &[Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "update_monitor",
@@ -303,6 +389,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 "required": ["monitor_id"]
             }),
             hints: &[Hint::Destructive, Hint::Idempotent, Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "delete_monitor",
@@ -313,6 +400,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"monitor_id": id("The monitor's id")}), &["monitor_id"]),
             hints: &[Hint::Destructive, Hint::Idempotent, Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "preview_monitor",
@@ -338,6 +426,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["source_type", "source_config"],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "silence_monitor",
@@ -356,6 +445,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["monitor_id", "silenced_until"],
             ),
             hints: &[Hint::Destructive],
+            alternates: None,
         },
         ToolDef {
             name: "unsilence_monitor",
@@ -366,6 +456,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({"monitor_id": id("The monitor's id")}), &["monitor_id"]),
             hints: &[Hint::Destructive, Hint::Idempotent],
+            alternates: None,
         },
         ToolDef {
             name: "list_monitor_firings",
@@ -392,6 +483,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &[],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "get_monitor_firing",
@@ -406,6 +498,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["monitor_id", "firing_id"],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "resolve_monitor_firing",
@@ -423,6 +516,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["monitor_id", "firing_id"],
             ),
             hints: &[Hint::Destructive, Hint::Idempotent, Hint::OpenWorld],
+            alternates: None,
         },
         ToolDef {
             name: "get_monitor_timeseries",
@@ -443,6 +537,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["monitor_id"],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "list_monitor_templates",
@@ -453,6 +548,7 @@ pub fn catalog() -> Vec<ToolDef> {
             body: Body::None,
             schema: object(json!({}), &[]),
             hints: READ,
+            alternates: None,
         },
         // ── Telemetry ──
         ToolDef {
@@ -487,6 +583,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["signal"],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "query_telemetry",
@@ -501,6 +598,7 @@ pub fn catalog() -> Vec<ToolDef> {
                 &["document"],
             ),
             hints: READ,
+            alternates: None,
         },
         ToolDef {
             name: "condition_guide",
@@ -515,6 +613,362 @@ pub fn catalog() -> Vec<ToolDef> {
                 &[],
             ),
             hints: READ,
+            alternates: None,
+        },
+        // ── Observations (an API key with observations:publish, or the administrator key) ──
+        ToolDef {
+            name: "list_observation_scopes",
+            description: "Find the Observation scope ID for a service and environment: every scope, \
+                by service then environment, with its head, baseline and ready revisions.",
+            method: Method::GET,
+            path: "/api/observations/scopes",
+            query: &[],
+            body: Body::None,
+            schema: object(json!({}), &[]),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "validate_observations",
+            description: "Validate exact SIL text with Struct's compiler; nothing is stored. Inspect \
+                valid and diagnostics: an invalid document is an answer, not an error. Send the \
+                document as a string, without parsing or re-encoding it; at most 8 MiB of UTF-8. \
+                runtime is python or node and must match the service. A Node target's module is the \
+                package name and the file's path in it (@acme/agent/src/planner.ts), its symbol the \
+                function's lexical path (Worker.prototype.run). Node supports enter, return and \
+                unwind with a compatible SDK and a transformed target. Locals reads are Python only. \
+                On Node, parent: \"current\" reads the active app span at start; see \
+                https://docs.struct.ai/observability/instrumentation/typescript#node-observation-span-parenting. \
+                Verify SDK health and captured rows in the intended process after publication.",
+            method: Method::POST,
+            path: "/api/observations/validate",
+            query: &[],
+            body: Body::Rest,
+            schema: object(
+                json!({"document": {"type": "string", "description": "The exact SIL text"}}),
+                &["document"],
+            ),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "draft_observations",
+            description: "Create an immutable draft; nothing is published. request holds \
+                serviceName, environment, target, expectedTargetRevision and operations. target is \
+                {\"kind\": \"baseline\"} for permanent capture or {\"kind\": \"overlay\", \"id\": ...} for \
+                temporary capture; a new overlay needs completion {\"expiresAfterSeconds\": ...} or \
+                {\"expiresAt\": ...}, and the operation {\"kind\": \"endOverlay\"} ends one early. \
+                expectedTargetRevision is that target's revision (0 when new). The optional document \
+                is exact SIL text, at most 8 MiB. One operation per Observation (addObservation, \
+                setVersions, prependVersions, setDescription, stopObservation, restoreObservation, \
+                removeObservation, setOverlayExpiry). An API key may only add Observations or end an \
+                overlay. The answer has advisory findings; review the draft with diff_observations \
+                before publish_observations. If adding a baseline for future code, put \
+                [awaiting-code] alone on the first line of the Observation's description. An \
+                Observation produces telemetry; a monitor evaluates a condition over telemetry. \
+                Reuse signals that answer the question. For a gap prefer a useful baseline; use \
+                overlays for one-off capture. A lost answer may leave an unpublished draft; making \
+                another never publishes it.",
+            method: Method::POST,
+            path: "/api/observations/drafts",
+            query: &[],
+            body: Body::Argument("request"),
+            schema: object(
+                json!({"request": {
+                    "type": "object",
+                    "description": "The draft, as POST /api/observations/drafts takes it",
+                    "properties": {
+                        "serviceName": {"type": "string"},
+                        "environment": {"type": "string"},
+                        "target": {"type": "object", "description": "{\"kind\": \"baseline\"} or \
+                            {\"kind\": \"overlay\", \"id\": ...}"},
+                        "expectedTargetRevision": {"type": "integer", "minimum": 0},
+                        "operations": {"type": "array", "items": {"type": "object"},
+                            "description": "{\"kind\": \"addObservation\", \"observationId\": ...} \
+                                and the other kinds; one per Observation"},
+                        "document": {"type": "string", "description": "Exact SIL text"},
+                        "completion": {"type": "object",
+                            "description": "A new overlay's {\"expiresAfterSeconds\": ...} or \
+                                {\"expiresAt\": ...}"},
+                        "dependencies": {"type": "array", "items": {"type": "object"},
+                            "description": "An overlay's [{\"observationId\": ..., \
+                                \"baselineRevision\": ...}]"}
+                    },
+                    "required": ["serviceName", "environment", "target", "expectedTargetRevision",
+                        "operations"]
+                }}),
+                &["request"],
+            ),
+            hints: &[],
+            alternates: None,
+        },
+        ToolDef {
+            name: "diff_observations",
+            description: "Review a draft before publishing. Without observation_ids, read one page \
+                of before/after per Observation with summary counts (added, changed, removed) for \
+                the whole draft; pass nextCursor as cursor to continue. Cursors pin the scope head. \
+                On cursor_stale, restart without a cursor and review again. With observation_ids \
+                (at most 50 distinct IDs; more is too_many_observations), read what each one's \
+                versions do, field by field, in contentChanges: path ([\"when\"], [\"capture\", name], \
+                [\"emit\", kind], [\"start\", \"at\"], [\"on\", 0, \"when\"]...) with before and after as \
+                exact JSON text of the normalized value. Versions with the same definitionId are \
+                unchanged and not listed; the others are compared in order, an added version lists \
+                every field, and a removed one lists none. IDs the draft doesn't touch come back in \
+                missing; cursor and limit don't apply. Findings are advisory; publish repeats all \
+                state-dependent checks.",
+            method: Method::GET,
+            path: "/api/observations/drafts/{draft_id}/diff",
+            query: &[("cursor", "cursor"), ("limit", "limit")],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "draft_id": id("The draft's id"),
+                    "cursor": {"type": "string", "description": "nextCursor of the page before"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "observation_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                        "description": "Read these Observations' field-level changes instead"}
+                }),
+                &["draft_id"],
+            ),
+            hints: READ,
+            alternates: Some(Alternates {
+                routes: vec![Alternate {
+                    method: Method::GET,
+                    path: "/api/observations/drafts/{draft_id}/diff/observations",
+                    query: &[("observation_ids", "observationId")],
+                    body: Body::None,
+                }],
+                pick: pick_diff,
+            }),
+        },
+        ToolDef {
+            name: "publish_observations",
+            description: "Publish an existing baseline or overlay draft once. Retry the SAME \
+                draft_id after a timeout or transient failure to recover its original receipt. \
+                Stale or conflicting drafts need a new reviewed draft. An API key publishes only its \
+                own drafts. Publication does not mean SDK installation: after SDK polling and fresh \
+                traffic, call verify_observations with the receipt's scopeId and since_seconds 300, \
+                compare the scope's headRevision with publicationRevision, add observation_id for a \
+                changed ID from the diff, and check the expected output fields and metric samples \
+                after publishedAt. A stopped configuration does not confirm fleet withdrawal.",
+            method: Method::POST,
+            path: "/api/observations/drafts/{draft_id}/publish",
+            query: &[],
+            body: Body::None,
+            schema: object(json!({"draft_id": id("The draft's id")}), &["draft_id"]),
+            hints: &[Hint::Destructive, Hint::Idempotent],
+            alternates: None,
+        },
+        ToolDef {
+            name: "preview_observations",
+            description: "Optionally estimate volume when requested or when uncertain about a hot \
+                path. Use preview_monitor to test an alert condition on recorded data. This tool \
+                publishes a temporary overlay with the draft's targets and conditions where every \
+                output is a counter and no values are sent; it needs publishing authority. Each call \
+                starts a new preview; one runs per draft at a time. Read counts with \
+                get_observation_preview after the first 60-second collection. End it early with \
+                stop_observation_preview; list running previews with list_observation_previews.",
+            method: Method::POST,
+            path: "/api/observations/drafts/{draft_id}/preview",
+            query: &[],
+            body: Body::Rest,
+            schema: object(
+                json!({
+                    "draft_id": id("The draft's id"),
+                    "duration_seconds": {"type": "integer", "minimum": 60, "maximum": 900,
+                        "description": "How long the preview runs; 300 when left out"}
+                }),
+                &["draft_id"],
+            ),
+            hints: &[],
+            alternates: None,
+        },
+        ToolDef {
+            name: "get_observation_preview",
+            description: "Read a preview's counts: matches and matches per second per output and \
+                per process, and processes that could not install it. status is no_data_yet until \
+                the first collection; final is false until 5 minutes after the preview expires or \
+                ends. Counts are an upper bound on what the draft would emit.",
+            method: Method::GET,
+            path: "/api/observations/previews/{preview_id}",
+            query: &[],
+            body: Body::None,
+            schema: object(json!({"preview_id": id("The preview's id")}), &["preview_id"]),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "stop_observation_preview",
+            description: "End a preview early: publishes endOverlay on its overlay, and SDKs \
+                remove it on a poll after the configuration is ready. A preview that already ended \
+                or expired is returned with publication null and nothing published, so retrying is \
+                safe. An API key stops only previews it started. Counts stay readable with \
+                get_observation_preview and can be final from 5 minutes after the end; its final \
+                field says when they are.",
+            method: Method::POST,
+            path: "/api/observations/previews/{preview_id}/stop",
+            query: &[],
+            body: Body::None,
+            schema: object(json!({"preview_id": id("The preview's id")}), &["preview_id"]),
+            hints: &[Hint::Destructive, Hint::Idempotent],
+            alternates: None,
+        },
+        ToolDef {
+            name: "list_observation_previews",
+            description: "List the running previews, latest deadline first, with who started \
+                each, its source draft and its deadline. include_ended adds previews that ended or \
+                expired in the last 5 minutes; scope_id narrows it to one scope. truncated means \
+                more matched than limit. Read counts with get_observation_preview; stop one with \
+                stop_observation_preview.",
+            method: Method::GET,
+            path: "/api/observations/previews",
+            query: &[
+                ("scope_id", "scopeId"),
+                ("include_ended", "includeEnded"),
+                ("limit", "limit"),
+            ],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "scope_id": id("Only this scope's previews"),
+                    "include_ended": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }),
+                &[],
+            ),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "observations_status",
+            description: "Read a scope's head, baseline and ready revisions (scope_id comes from \
+                a draft or list_observation_scopes). Supply revision for its immutable publication \
+                receipt and artifact deliveryStatus, or observations=true for one page of \
+                Observations with their baseline and overlay owners (nextCursor continues). These \
+                modes are exclusive, and cursor and limit go only with observations. ready means an \
+                artifact exists, not that any SDK installed it or stopped.",
+            method: Method::GET,
+            path: "/api/observations/scopes/{scope_id}",
+            query: &[],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "scope_id": id("The scope's id"),
+                    "revision": {"type": "integer", "minimum": 1},
+                    "observations": {"type": "boolean"},
+                    "cursor": {"type": "string", "description": "nextCursor of the page before"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }),
+                &["scope_id"],
+            ),
+            hints: READ,
+            alternates: Some(Alternates {
+                routes: vec![
+                    Alternate {
+                        method: Method::GET,
+                        path: "/api/observations/scopes/{scope_id}/publications/{revision}",
+                        query: &[],
+                        body: Body::None,
+                    },
+                    Alternate {
+                        method: Method::GET,
+                        path: "/api/observations/scopes/{scope_id}/observations",
+                        query: &[("cursor", "cursor"), ("limit", "limit")],
+                        body: Body::None,
+                    },
+                ],
+                pick: pick_status,
+            }),
+        },
+        ToolDef {
+            name: "verify_observations",
+            description: "Read live evidence for the current scope. Use the receipt's scopeId and \
+                optionally a changed observation_id. Check artifactReady, process and target health, \
+                trace and log counts and metricsSeen. For truncated results narrow to one ID; check \
+                healthTruncated and metricsTruncated separately. Delivering means at least one \
+                signal in the window, which can include older data. lastSeenAt covers traces and \
+                logs only. Get expected output names with get_observation, and inspect fresh fields \
+                and metric dimensions with query_telemetry. This does not identify installed \
+                versions or confirm fleet withdrawal.",
+            method: Method::GET,
+            path: "/api/observations/scopes/{scope_id}/verify",
+            query: &[
+                ("since_seconds", "since_seconds"),
+                ("observation_id", "observation_id"),
+            ],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "scope_id": id("The scope's id"),
+                    "since_seconds": {"type": "integer", "minimum": 60, "maximum": 2592000,
+                        "description": "How far back to look; 3600 when left out"},
+                    "observation_id": {"type": "string", "description": "Only this Observation"}
+                }),
+                &["scope_id"],
+            ),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "observations_history",
+            description: "Read who changed Observations and when, newest first: publications, \
+                plus unpublished drafts with include_drafts. scope_id narrows it to one scope's \
+                publications and drafts. Each entry names its actor; clientName is self-declared, \
+                never proof of identity. No SIL is returned. Pass nextCursor as cursor to continue.",
+            method: Method::GET,
+            path: "/api/observations/history",
+            query: &[
+                ("scope_id", "scopeId"),
+                ("include_drafts", "includeDrafts"),
+                ("cursor", "cursor"),
+                ("limit", "limit"),
+            ],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "scope_id": id("Only this scope"),
+                    "include_drafts": {"type": "boolean"},
+                    "cursor": {"type": "string", "description": "nextCursor of the page before"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500}
+                }),
+                &[],
+            ),
+            hints: READ,
+            alternates: None,
+        },
+        ToolDef {
+            name: "get_observation",
+            description: "Read one Observation with each version's definition, to edit and redraft \
+                it. A baseline whose description's first line is [awaiting-code] was published for \
+                code that is not running yet; it never overrides health. Verify after rollout and \
+                clear that line with setDescription once the target works. versions is the \
+                effective configured list (overlay versions first); enabled says whether it runs, \
+                and a stopped Observation keeps its versions. memberships says which owner \
+                contributes each. To edit, pick one owner and take its memberships in order, each \
+                with the content.source of the version with the same definitionId. source is exact \
+                JSON text: SIL tells 1 from 1.0, so insert each source text unchanged and edit it as \
+                text, never re-serialized from a parsed copy. Build the document text {version: \
+                content.languageVersion, runtime: content.runtime, observations: [{id, description, \
+                versions: [{description (leave out when null), definition: <source text>}]}]}. \
+                Draft setVersions for that owner: a baseline at scope.baselineRevision; an overlay \
+                at its overlays[].revision, with dependencies [{observationId, baselineRevision: \
+                observation.baselineRevision}] when that is above 0. Never copy another owner's \
+                versions. content.definition is the stored normalized form, for reading only. Then \
+                diff_observations and publish_observations. To stop a baseline Observation, draft \
+                the operation stopObservation at scope.baselineRevision and publish it.",
+            method: Method::GET,
+            path: "/api/observations/scopes/{scope_id}/observations/{observation_id}",
+            query: &[],
+            body: Body::None,
+            schema: object(
+                json!({
+                    "scope_id": id("The scope's id"),
+                    "observation_id": id("The Observation's id")
+                }),
+                &["scope_id", "observation_id"],
+            ),
+            hints: READ,
+            alternates: None,
         },
     ]
 }

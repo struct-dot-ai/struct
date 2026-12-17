@@ -79,9 +79,11 @@ Verified by: [runtime.rs](../../crates/struct-supervisor/src/runtime.rs)
 
 ## PROCESS-5 — Route MCP requests through the API
 
-Keep tool dispatch tied to each tool's API operation. This keeps authorization and validation in one
-place. Record that a change came through MCP inside the server. A caller supplying its own HTTP header
-cannot claim that origin.
+Keep tool dispatch tied to API operations: each tool call makes one request, through the API's router
+with the caller's key, to a route the tool lists. A tool that serves several routes picks one from its
+arguments, as `diff_observations` and `observations_status` do. This keeps authorization and
+validation in one place. Record that a change came through MCP inside the server. A caller supplying
+its own HTTP header cannot claim that origin.
 
 See `every_tool_reaches_its_own_route` in [tool routing](../../crates/struct-mcp/tests/mcp.rs) and
 `a_change_through_mcp_is_marked_and_a_header_cannot_mark_one`.

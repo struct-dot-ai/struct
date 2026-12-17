@@ -21,7 +21,8 @@ use struct_api::error::ApiError;
 use struct_api::{InstallationKeys, RouteRef, SignIn, SignedIn};
 use struct_mcp::{origin, McpConfig};
 use support::{
-    answer, condition, group_with_secrets, modern_body, Server, AGENT_ORIGIN, LEGACY, MODERN,
+    answer, baseline_draft, condition, group_with_secrets, modern_body, Server, AGENT_ORIGIN,
+    DOCUMENT, LEGACY, MODERN,
 };
 
 #[tokio::test]
@@ -281,6 +282,358 @@ async fn a_key_sees_and_calls_only_what_its_routes_let_it() {
     assert!(server.monitors.monitors().is_empty());
 }
 
+/// The Observation tools, as the hosted MCP server names them; `stop_observation` is not here.
+const OBSERVATION_TOOLS: [&str; 13] = [
+    "diff_observations",
+    "draft_observations",
+    "get_observation",
+    "get_observation_preview",
+    "list_observation_previews",
+    "list_observation_scopes",
+    "observations_history",
+    "observations_status",
+    "preview_observations",
+    "publish_observations",
+    "stop_observation_preview",
+    "validate_observations",
+    "verify_observations",
+];
+
+#[tokio::test]
+async fn an_observations_key_sees_only_the_observation_tools() {
+    let server = Server::start().await;
+    let publisher = server
+        .key(
+            "api-keys",
+            json!({"name": "observer", "scopes": ["observations:publish"]}),
+        )
+        .await;
+    let mut tools = server.tool_names(&publisher).await;
+    tools.sort();
+    assert_eq!(tools, OBSERVATION_TOOLS);
+    for scopes in [json!(["monitors:read"]), json!(["telemetry:read"])] {
+        let key = server
+            .key("api-keys", json!({"name": "other", "scopes": scopes}))
+            .await;
+        let tools = server.tool_names(&key).await;
+        assert!(
+            tools
+                .iter()
+                .all(|tool| !OBSERVATION_TOOLS.contains(&tool.as_str())),
+            "{scopes}: {tools:?}"
+        );
+        let refused = server
+            .call(&key, "list_observation_scopes", json!({}))
+            .await;
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["structuredContent"]["status"], 403, "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_instruments_through_the_observation_tools() {
+    let server = Server::with_telemetry().await;
+    let agent = server
+        .key(
+            "api-keys",
+            json!({"name": "agent", "scopes": ["observations:publish"]}),
+        )
+        .await;
+
+    // Validation stores nothing, and an invalid document is an answer with its diagnostics.
+    let valid = server
+        .call(
+            &agent,
+            "validate_observations",
+            json!({"document": DOCUMENT}),
+        )
+        .await;
+    assert_eq!(valid["isError"], false, "{valid}");
+    assert_eq!(valid["structuredContent"]["valid"], true, "{valid}");
+    let invalid = server
+        .call(
+            &agent,
+            "validate_observations",
+            json!({"document": r#"{"version": "0.1.0", "runtime": "python"}"#}),
+        )
+        .await;
+    assert_eq!(invalid["isError"], false, "{invalid}");
+    assert_eq!(invalid["structuredContent"]["valid"], false, "{invalid}");
+    assert!(!invalid["structuredContent"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // The draft is the request argument, sent as the route's body.
+    let flat = server
+        .call(&agent, "draft_observations", baseline_draft())
+        .await;
+    assert_eq!(flat["isError"], true, "{flat}");
+    assert_eq!(
+        flat["content"][0]["text"],
+        "draft_observations needs request, an object."
+    );
+    let draft = server
+        .call(
+            &agent,
+            "draft_observations",
+            json!({"request": baseline_draft()}),
+        )
+        .await;
+    assert_eq!(draft["isError"], false, "{draft}");
+    let draft = &draft["structuredContent"];
+    assert_eq!(draft["createdBy"]["kind"], "api_key", "{draft}");
+    let draft_id = draft["id"].as_str().unwrap().to_owned();
+
+    // A page of the diff, then field-level changes of two IDs, sent as repeated query values.
+    let page = server
+        .call(
+            &agent,
+            "diff_observations",
+            json!({"draft_id": draft_id, "limit": 10}),
+        )
+        .await;
+    assert_eq!(page["isError"], false, "{page}");
+    assert!(
+        page["structuredContent"].to_string().contains("job.done"),
+        "{page}"
+    );
+    let detail = server
+        .call(
+            &agent,
+            "diff_observations",
+            json!({"draft_id": draft_id, "observation_ids": ["job.done", "not.drafted"]}),
+        )
+        .await;
+    assert_eq!(detail["isError"], false, "{detail}");
+    assert_eq!(
+        detail["structuredContent"]["missing"],
+        json!(["not.drafted"]),
+        "{detail}"
+    );
+
+    // Publication, and its retry, which returns the same receipt.
+    let receipt = server
+        .call(
+            &agent,
+            "publish_observations",
+            json!({"draft_id": draft_id}),
+        )
+        .await;
+    assert_eq!(receipt["isError"], false, "{receipt}");
+    let receipt = receipt["structuredContent"].clone();
+    assert_eq!(receipt["publicationRevision"], 1, "{receipt}");
+    let again = server
+        .call(
+            &agent,
+            "publish_observations",
+            json!({"draft_id": draft_id}),
+        )
+        .await;
+    assert_eq!(again["structuredContent"], receipt);
+    let scope_id = receipt["scopeId"].as_str().unwrap().to_owned();
+
+    // The scope, by its service and environment.
+    let scopes = server
+        .call(&agent, "list_observation_scopes", json!({}))
+        .await;
+    assert_eq!(scopes["isError"], false, "{scopes}");
+    assert!(scopes["structuredContent"].to_string().contains(&scope_id));
+
+    // Status reads the scope, a publication, or a page of Observations; never two of them.
+    let scope = server
+        .call(&agent, "observations_status", json!({"scope_id": scope_id}))
+        .await;
+    assert_eq!(scope["isError"], false, "{scope}");
+    assert_eq!(scope["structuredContent"]["headRevision"], 1, "{scope}");
+    let publication = server
+        .call(
+            &agent,
+            "observations_status",
+            json!({"scope_id": scope_id, "revision": 1}),
+        )
+        .await;
+    assert_eq!(publication["isError"], false, "{publication}");
+    assert_eq!(
+        publication["structuredContent"]["publication"]["publicationRevision"], 1,
+        "{publication}"
+    );
+    let listed = server
+        .call(
+            &agent,
+            "observations_status",
+            json!({"scope_id": scope_id, "observations": true, "limit": 10}),
+        )
+        .await;
+    assert_eq!(listed["isError"], false, "{listed}");
+    assert!(listed["structuredContent"].to_string().contains("job.done"));
+    for arguments in [
+        json!({"scope_id": scope_id, "revision": 1, "observations": true}),
+        json!({"scope_id": scope_id, "cursor": "abc"}),
+        json!({"scope_id": scope_id, "revision": 1, "limit": 10}),
+    ] {
+        let refused = server
+            .call(&agent, "observations_status", arguments.clone())
+            .await;
+        assert_eq!(refused["isError"], true, "{arguments}: {refused}");
+        assert!(refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("revision or observations, not both"));
+    }
+
+    // One Observation with its authoring source, and who changed what.
+    let observation = server
+        .call(
+            &agent,
+            "get_observation",
+            json!({"scope_id": scope_id, "observation_id": "job.done"}),
+        )
+        .await;
+    assert_eq!(observation["isError"], false, "{observation}");
+    assert!(
+        observation["structuredContent"]["observation"]["versions"][0]["content"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("\"read\":\"result\"")
+    );
+    let history = server
+        .call(
+            &agent,
+            "observations_history",
+            json!({"scope_id": scope_id, "include_drafts": true}),
+        )
+        .await;
+    assert_eq!(history["isError"], false, "{history}");
+    assert!(history["structuredContent"].to_string().contains(&draft_id));
+    let previews = server
+        .call(
+            &agent,
+            "list_observation_previews",
+            json!({"scope_id": scope_id, "include_ended": true}),
+        )
+        .await;
+    assert_eq!(previews["isError"], false, "{previews}");
+
+    // Verification reads its window and Observation from the query: one out of range is refused
+    // by the route, and a good one reaches the telemetry, which this store in memory cannot
+    // answer, with the route's own error.
+    let refused = server
+        .call(
+            &agent,
+            "verify_observations",
+            json!({"scope_id": scope_id, "since_seconds": 30}),
+        )
+        .await;
+    assert_eq!(refused["structuredContent"]["status"], 422, "{refused}");
+    assert!(refused.to_string().contains("since_seconds"), "{refused}");
+    let verified = server
+        .call(
+            &agent,
+            "verify_observations",
+            json!({"scope_id": scope_id, "since_seconds": 300, "observation_id": "job.done"}),
+        )
+        .await;
+    assert_eq!(
+        verified["structuredContent"]["error"]["detail"]["code"], "telemetry_query_failed",
+        "{verified}"
+    );
+
+    // A preview of a new overlay: started, listed and stopped. Its counts are telemetry, which this
+    // store in memory cannot read: the route says so.
+    let overlay = server
+        .call(
+            &agent,
+            "draft_observations",
+            json!({"request": {"serviceName": "checkout", "environment": "production",
+                   "target": {"kind": "overlay", "id": "triage-1"},
+                   "completion": {"expiresAfterSeconds": 900}, "expectedTargetRevision": 0,
+                   "document": DOCUMENT.replace("job.done", "job.retry"),
+                   "operations": [{"kind": "addObservation", "observationId": "job.retry"}]}}),
+        )
+        .await;
+    assert_eq!(overlay["isError"], false, "{overlay}");
+    let overlay_id = overlay["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let preview = server
+        .call(
+            &agent,
+            "preview_observations",
+            json!({"draft_id": overlay_id, "duration_seconds": 60}),
+        )
+        .await;
+    assert_eq!(preview["isError"], false, "{preview}");
+    let preview_id = preview["structuredContent"]["previewId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let counts = server
+        .call(
+            &agent,
+            "get_observation_preview",
+            json!({"preview_id": preview_id}),
+        )
+        .await;
+    assert_eq!(
+        counts["structuredContent"]["error"]["detail"]["code"], "telemetry_unavailable",
+        "{counts}"
+    );
+    let running = server
+        .call(
+            &agent,
+            "list_observation_previews",
+            json!({"scope_id": scope_id}),
+        )
+        .await;
+    assert!(
+        running["structuredContent"]
+            .to_string()
+            .contains(&preview_id),
+        "{running}"
+    );
+    let stopped = server
+        .call(
+            &agent,
+            "stop_observation_preview",
+            json!({"preview_id": preview_id}),
+        )
+        .await;
+    assert_eq!(stopped["isError"], false, "{stopped}");
+    assert_eq!(
+        stopped["structuredContent"]["previewId"],
+        preview_id.as_str()
+    );
+
+    // An API key may only add Observations or end an overlay: a stop is refused by the route.
+    let stop = server
+        .call(
+            &agent,
+            "draft_observations",
+            json!({"request": {"serviceName": "checkout", "environment": "production",
+                   "target": {"kind": "baseline"}, "expectedTargetRevision": 1,
+                   "operations": [{"kind": "stopObservation", "observationId": "job.done"}]}}),
+        )
+        .await;
+    assert_eq!(stop["isError"], true, "{stop}");
+    assert_eq!(stop["structuredContent"]["status"], 403, "{stop}");
+
+    // An ID that would reach another route is refused before any request.
+    let refused = server
+        .call(
+            &agent,
+            "observations_status",
+            json!({"scope_id": format!("{scope_id}/observations")}),
+        )
+        .await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(refused["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("takes IDs as the API gives them"));
+}
+
 #[tokio::test]
 async fn secrets_go_in_as_arguments_and_never_come_back() {
     let server = Server::start().await;
@@ -461,15 +814,16 @@ async fn a_monitor_is_made_and_read_through_its_routes() {
 #[test]
 fn every_tool_reaches_its_own_route() {
     for tool in struct_mcp::tools::catalog() {
-        let sample = tool
-            .path
-            .split('/')
-            .map(|part| if part.starts_with('{') { "x" } else { part })
-            .collect::<Vec<_>>()
-            .join("/");
-        let route = struct_api::route_for(&tool.method, &sample)
-            .unwrap_or_else(|| panic!("{} reaches no route", tool.name));
-        assert_eq!(route.template, tool.path, "{}", tool.name);
+        for (method, path) in tool.routes() {
+            let sample = path
+                .split('/')
+                .map(|part| if part.starts_with('{') { "x" } else { part })
+                .collect::<Vec<_>>()
+                .join("/");
+            let route = struct_api::route_for(method, &sample)
+                .unwrap_or_else(|| panic!("{} reaches no route at {path}", tool.name));
+            assert_eq!(route.template, path, "{}", tool.name);
+        }
     }
 }
 
@@ -602,6 +956,24 @@ async fn each_tool_carries_the_hosted_services_hints() {
         hints("update_notification_group"),
         [json!(false), json!(true), json!(true), json!(true)]
     );
+    assert_eq!(
+        hints("validate_observations"),
+        [json!(true), json!(false), json!(true), json!(false)]
+    );
+    for tool in ["draft_observations", "preview_observations"] {
+        assert_eq!(
+            hints(tool),
+            [json!(false), json!(false), json!(false), json!(false)],
+            "{tool}"
+        );
+    }
+    for tool in ["publish_observations", "stop_observation_preview"] {
+        assert_eq!(
+            hints(tool),
+            [json!(false), json!(true), json!(true), json!(false)],
+            "{tool}"
+        );
+    }
 }
 
 /// A sign-in that waits for its gate before it checks the key, as a key store that does not answer.
