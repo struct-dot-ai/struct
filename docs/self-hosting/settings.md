@@ -94,12 +94,14 @@ No log line shows a password or a key.
 | `STRUCT_CLICKHOUSE_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for an outside ClickHouse whose certificate your own authority signed. Mount the file into the container. Only with an `https://` `STRUCT_CLICKHOUSE_URL`: refused without one, and with `http://`. A file that is missing, can't be read or holds no certificate stops the start with exit code 2, naming the file. Struct, its monitor checks and the collector inside the image all trust it |
 | `STRUCT_CLICKHOUSE_DATABASE` | `default` | The database that holds Struct's tables, made if it is missing: letters, digits and underscores, not starting with a digit |
 | `STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS` | `20` | How long an API read is sent again while ClickHouse refuses it at the login's query cap (`max_concurrent_queries_for_user` in the login's settings profile), 0 to 600. A read still refused then is answered busy (`503`, `telemetry_query_busy`). 0 answers it busy at once. A login without a query cap is never refused this way, so it changes nothing there. The wait is an upper bound: each call cuts it so its own time still leaves the read room to run, and a read still refused then is answered busy. Describe's reads wait at most 5 seconds, the services list's 20, and a query document's or a monitor check's or preview's at most 30, less as the call's time runs out |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | The longest ClickHouse's buffer timer may hold Struct's Observation inserts before it writes them to disk as one part, 1 to 10000 milliseconds. ClickHouse writes sooner when inserts are sparse (its adaptive timer). A longer wait makes fewer, larger parts, so ClickHouse spends less CPU merging them at high rates, and rows become readable later. Writing the part and any retry add to when rows can be read. Sent as `async_insert_busy_timeout_max_ms` with every insert, so it also applies to an outside ClickHouse |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once, from 16777216 (16 MiB, Struct's largest insert) to 1073741824 (1 GiB). It is when a buffer is written, not a limit on ClickHouse's memory: ClickHouse keeps one buffer per kind of insert and still holds a buffer it is writing while the next one fills. Sent as `async_insert_max_data_size` with every insert |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | The longest ClickHouse's buffer timer may hold Struct's Observation inserts before it writes them to disk as one part, 1 to 10000 milliseconds. ClickHouse writes sooner when inserts are sparse (its adaptive timer). A longer wait makes fewer, larger parts, so ClickHouse spends less CPU merging them at high rates, and rows become readable later. Writing the part and any retry add to when rows can be read. Sent as `async_insert_busy_timeout_max_ms` with each buffered insert, so it also applies to an outside ClickHouse |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once, from 16777216 (16 MiB, maximum individual insert) to 1073741824 (1 GiB). It is when a buffer is written, not a limit on ClickHouse's memory: ClickHouse keeps one buffer per kind of insert and still holds a buffer it is writing while the next one fills. Sent as `async_insert_max_data_size` with each buffered insert |
 | `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` | `2048` | Without Kafka: how many Observation inserts Struct sends ClickHouse at once, 1 to 65536. Each insert stays open until ClickHouse writes it, and ClickHouse holds memory for each one, so this bounds what a backlog of small batches can ask of ClickHouse after an outage. Keep it below ClickHouse's `max_concurrent_queries` (4000 in the image). With Kafka, Struct holds 64 |
-| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka: how many bytes of Observation insert bodies Struct holds at once, from 16 MiB to 64 GiB. Ingest's queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not Struct's total memory: the queue's batches, request bodies and working memory come on top, so a Struct set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka, Struct holds 64 MiB |
+| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka, this bounds Observation insert bodies and reserved workspace for Native conversion and sorting. Choose a value from 16 MiB to 64 GiB. Queued batches, request bodies and other process allocations use additional memory. Allow for these when sizing the server. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka, Struct holds 64 MiB |
 | `STRUCT_CLICKHOUSE_HTTP_PORT` | `8123` | The HTTP port of the ClickHouse inside the image. Refused with `STRUCT_CLICKHOUSE_URL` |
 | `STRUCT_CLICKHOUSE_TCP_PORT` | `9000` | The native port of the ClickHouse inside the image, which `clickhouse client` uses. Refused with `STRUCT_CLICKHOUSE_URL` |
+
+The two flush settings apply to buffered inserts. Without Kafka, Struct sends combined event groups directly to ClickHouse. A group collects batches for up to one second and closes at 128 MiB or one quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever is smaller. A batch larger than that threshold goes alone.
 
 ## The collector inside the image
 
@@ -137,7 +139,7 @@ These settings put your own Kafka or Redpanda between ingest and the writers. Se
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for webhook and Slack receivers whose certificate your own authority signed. Mount the file into the container |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API: an `https://` address that ends in `/`. Change it only if your Slack's API has another address |
 | `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`, which the image installs | The TrueType font the Slack alert card's chart is drawn in. Read at the start; if it can't be read, cards have no chart and Struct logs that once |
-| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. Unset, the card has no **Open in Struct** button |
+| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. It is also the start of every [invitation and password reset link](accounts.md#invite-people). Unset, the card has no **Open in Struct** button, and an invitation or reset link starts with the address its request was sent to |
 
 There is no setting for a Slack bot token, and Struct does not read `STRUCT_SLACK_BOT_TOKEN`: each
 Slack destination holds the token that its alerts and its test are posted with. The command-line
@@ -147,9 +149,8 @@ destinations; the server never reads that variable either. See
 
 ## Synthetic monitors and metric scrapes
 
-Synthetic monitors and metric scrape endpoints are not built yet (see
-[Routes not built yet](limits.md#routes-not-built-yet)): Struct reads and checks these settings at
-every start, and nothing sends with them yet. Each kind of request has settings of its own. Neither
+Synthetic monitors and metric scrape endpoints send their requests with these settings, which
+Struct reads and checks at every start. Each kind of request has settings of its own. Neither
 takes the other's or the webhooks' (`STRUCT_WEBHOOK_*`), and webhooks take neither's.
 
 | Variable | Default | What it does |
@@ -208,7 +209,13 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api` and `/mcp`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+
+## Accounts
+
+| Variable | Default | What it does |
+|---|---|---|
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the [sign-in](accounts.md) cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost`. Only for testing: anyone on the network can then read the cookie |
 
 ## Logs
 

@@ -103,6 +103,24 @@ impl ApiError {
         )
     }
 
+    /// 403: a signed-in member on a route only an admin may call.
+    pub fn admin_required() -> Self {
+        Self::typed(
+            StatusCode::FORBIDDEN,
+            "admin_required",
+            "Only an admin can do this. Ask an admin of this Struct.",
+        )
+    }
+
+    /// 403: a change signed in by a session cookie without that session's CSRF token.
+    pub fn csrf_token_invalid() -> Self {
+        Self::typed(
+            StatusCode::FORBIDDEN,
+            "csrf_token_invalid",
+            "This change needs the session's CSRF token in the x-struct-csrf header. Read it from GET /api/auth/session.",
+        )
+    }
+
     /// 404 for a path no route has, as the hosted API answers it.
     pub fn not_found() -> Self {
         Self::text(StatusCode::NOT_FOUND, "Not Found")

@@ -1,4 +1,11 @@
-use sil_core::{check_document, compile_document, parse, validate_schema, Code, Stage};
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+
+use sil_core::{
+    canonical_bytes, check_document, compile_definition, compile_document, parse, validate_schema,
+    Code, Object, Runtime, Severity, Stage, Value,
+};
 
 #[test]
 fn checking_and_compiling_agree_on_parse_and_schema_failures() {
@@ -43,4 +50,135 @@ fn schema_validation_stops_before_the_compilers_name_checks() {
         errors[0].path.as_deref(),
         Some("/observations/0/versions/0/definition/emit/event/name")
     );
+}
+
+fn contracts() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/sil"))
+}
+
+fn rows(path: &str) -> Vec<Value> {
+    let bytes = fs::read(contracts().join(path)).unwrap();
+    let Value::Array(rows) = parse(&bytes).unwrap() else {
+        panic!("expected an array in {path}");
+    };
+    assert!(!rows.is_empty(), "{path}");
+    rows
+}
+
+fn object(row: &Value) -> &Object {
+    let Value::Object(fields) = row else {
+        panic!("expected an object");
+    };
+    fields
+}
+
+fn string<'a>(row: &'a Value, key: &str) -> &'a str {
+    let Value::String(text) = object(row).get(key).unwrap() else {
+        panic!("expected a string for {key}");
+    };
+    text
+}
+
+#[test]
+fn only_compilation_refuses_semantically_invalid_examples() {
+    for case in rows("examples/invalid/cases.json") {
+        let file = string(&case, "file");
+        let stage = string(&case, "stage");
+        let input = fs::read(contracts().join("examples/invalid").join(file)).unwrap();
+        // Parse failures precede runtime selection.
+        if stage != "parse" {
+            let document = parse(&input).unwrap();
+            if !matches!(string(&document, "runtime"), "python" | "node") {
+                continue;
+            }
+        }
+
+        let checked = check_document(&input, |_, _| {});
+        let errors = compile_document(&input, |_| {}).expect_err(file);
+        assert!(!errors.is_empty(), "{file}");
+        for error in &errors {
+            assert_eq!(error.severity(), Severity::Error, "{file}");
+            assert_eq!(error.stage().as_str(), stage, "{file}");
+            assert_eq!(error.code.as_str(), string(&case, "code"), "{file}");
+        }
+        if stage == "semantic" {
+            checked.expect(file);
+        } else {
+            assert_eq!(checked.expect_err(file), errors, "{file}");
+        }
+    }
+}
+
+#[test]
+fn compiled_examples_match_the_warning_manifest() {
+    let warnings = rows("examples/warnings.json");
+    let mut seen = 0;
+    for entry in fs::read_dir(contracts().join("examples/valid")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let file = path.file_name().unwrap().to_str().unwrap();
+        let input = fs::read(&path).unwrap();
+        let document = parse(&input).unwrap();
+        if !matches!(string(&document, "runtime"), "python" | "node") {
+            continue;
+        }
+
+        let mut expected = Vec::new();
+        for row in &warnings {
+            if string(row, "file") == file {
+                expected.push((string(row, "code"), string(row, "path").to_owned()));
+            }
+        }
+        let mut actual = Vec::new();
+        let count = compile_document(&input, |observation| {
+            let index = observation.index;
+            for (i, version) in observation.versions.into_iter().enumerate() {
+                let prefix = format!("/observations/{index}/versions/{i}/definition");
+                for warning in version.definition.warnings {
+                    assert_eq!(warning.severity(), Severity::Warning, "{file}");
+                    let path = format!("{prefix}{}", warning.path.expect(file));
+                    actual.push((warning.code.as_str(), path));
+                }
+            }
+        })
+        .expect(file);
+        let checked = check_document(&input, |_, _| {}).expect(file);
+        assert_eq!(checked, count, "{file}");
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{file}");
+        seen += actual.len();
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn compiled_identities_match_the_published_bytes() {
+    let mut seen = 0;
+    for row in rows("identity/identity-vectors.json") {
+        let runtime = match string(&row, "runtime") {
+            "python" => Runtime::Python,
+            "node" => Runtime::Node,
+            _ => continue,
+        };
+        let name = string(&row, "name");
+        let fields = object(&row);
+        let definition = fields.get("definition").unwrap();
+        let compiled = compile_definition(definition, runtime).expect(name);
+        let digest = string(&row, "content_digest");
+        assert_eq!(compiled.content_digest, digest, "{name}");
+        let normalized = fields.get("normalized").unwrap();
+        assert_eq!(&compiled.normalized, normalized, "{name}");
+        if let Some(Value::String(hex)) = fields.get("canonical_hex") {
+            let mut encoded = String::new();
+            for byte in canonical_bytes(&compiled.normalized) {
+                write!(encoded, "{byte:02x}").unwrap();
+            }
+            assert_eq!(&encoded, hex, "{name}");
+            seen += 1;
+        }
+    }
+    assert!(seen > 0);
 }

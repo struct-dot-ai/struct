@@ -11,33 +11,46 @@ The author cannot mark a change as standard. All of these conditions must hold.
 
 - The contributor has Write, Maintain or Admin access and proposes a branch in this
   repository. Only a maintainer or administrator can request the paid review.
-- Count at most 1,000 additions plus deletions outside documentation prose. Exclude
-  Markdown, MDX, reStructuredText and text in a docs directory, external-docs or
-  engineering product and architecture pages. A rename must qualify on both sides.
-  Review the entire diff, including documentation. A missing patch prevents approval.
+- Allow at most 1,000 additions plus deletions. Exclude only verified prose under
+  the repository's top-level `docs/` directory in Markdown, MDX, reStructuredText
+  or plain text. For renames and copies both paths and both versions must qualify.
+  Count scripts, executable documentation and code moved into or out of docs.
+  Review the entire diff. A missing patch prevents approval.
 - For each changed product or architecture rule check current maintainer confirmation
   in the description or discussion. An author with Maintain or Admin access may
-  confirm intent. Ask once per missing choice, inline where possible.
+  confirm intent. Require explicit human confirmation. An authorized App may relay
+  it as that maintainer's GitHub user. Ask once per missing choice, inline where possible.
   A product or architecture page alone does not require another owner review.
   The guide to writing rules and the review machinery still do.
-- [Review](REVIEW.md) and [verification](VERIFYING.md) must find a routine change
-  with clear intent, adequate evidence and no warnings or errors. Assess open
-  discussions on their merits. Informational notes are allowed. A sensitive path
-  outside the owner rules or executable documentation scripts can require human
-  review. Trusted code selects the review event.
+- [Review](REVIEW.md) and [verification](VERIFYING.md) must establish
+  clear intent, adequate evidence and no warnings or errors. Assess open
+  discussions on their merits. Informational notes are allowed. A filename or
+  ownership rule alone never withholds a bot approval. GitHub enforces human
+  code-owner approval separately. Trusted code selects the review event.
 
 ## Enforcement and evidence
 
 The [workflow](workflows/struct-review.yml) checks the requester's identity and
 permissions, collects the base and head, and rechecks them before posting.
 [Eligibility](reviewer/verdict.py) and [delivery](reviewer/run.py) are separate from
-the model. Approval mode requires [effective main protections](reviewer/rollout.py)
-for a review, code owners, stale approval dismissal, resolved conversations and the
-required GitHub Actions CI Status. The bot may approve before CI finishes. GitHub enforces
-CI, thread resolution and human owner approval separately at merge. A later adverse review supersedes an earlier approval of the same
-commit by requesting changes. GitHub enforces those rules at merge. Missing
+the model. For a complete eligible review, delivery checks current WARNING and
+ERROR findings, including those outside the diff, and outstanding decision
+confirmations. The reviewer evaluates evidence and reports substantive gaps as
+findings. If a report marks evidence missing or failed, or marks intent unclear,
+without a blocking finding, delivery surfaces the contradiction as a warning.
+Wording in the verification table and CI job names do not select the
+review event. A complete re-review reassesses the current code.
+
+[Audit main protections](reviewer/rollout.py) separately. GitHub enforces configured
+CI, conversation and owner requirements at merge. Check that the approved commit
+is still current, especially when stale review dismissal is disabled. A later
+adverse review supersedes an earlier approval of the same commit by requesting
+changes. Missing
 permissions, incomplete review or an outage cannot grant approval.
 
+Search for `label:ai-approved` to find previously approved PRs. A successful PR Review
+check or a thumbs-up reaction indicates delivery. Only a verified APPROVED review
+receipt establishes approval.
 For each change use the PR's review history to verify the App account, approved
 commit, review verdict, verification table and any human approvals. Check the current
 head and required checks before merging. A workflow success or an older approval

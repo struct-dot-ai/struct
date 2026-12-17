@@ -191,7 +191,6 @@ answers them with `501` and the code `not_built_yet`, after it has checked the k
 
 | Area | Routes |
 |---|---|
-| Synthetic monitors | `/api/synthetic-monitors` and the routes under it |
 | Deployments | `GET` and `POST /api/deployments/` |
 | Archiving Observation scopes | `PUT /api/observations/scopes/{scope_id}/archive` |
 

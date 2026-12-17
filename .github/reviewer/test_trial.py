@@ -14,7 +14,7 @@ def trial():
     event["comment"]["id"] = 79
     results = []
     row = sample_result()
-    row.update(routine=False, summary="Shutdown now accepts a timeout override.")
+    row["summary"] = "Shutdown now accepts a timeout override."
     choice = {
         "key": "timeout",
         "kind": "product",
@@ -101,8 +101,8 @@ class Trial(unittest.TestCase):
         self.assertNotIn("I confirm P1.", first["body"])
         self.assertFalse(second["comments"])
         self.assertIn("Confirmed by owner", second["body"])
-        self.assertIn("live evidence addressed", second["body"])
-        self.assertIn("Human review required", second["body"])
+        self.assertIn("live evidence reassessed", second["body"])
+        self.assertNotIn("Human review required", second["body"])
         for review in first, second:
             self.assertEqual(set(review), {"commit_id", "body", "comments"})
             summary, details = review["body"].split("<details>")

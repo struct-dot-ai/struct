@@ -53,13 +53,13 @@ codex plugin add struct@struct-marketplace
 
 ## Cursor and skill-only installs
 
-Copy the [skill directory](https://github.com/struct-dot-ai/agent-skills/tree/main/plugins/struct/skills/struct-observability) into the project's `.cursor/skills/struct-observability/` directory for Cursor. Check that `SKILL.md` sits directly inside that directory. For other clients, use the client's documented skills directory. Preserve any local edits to an existing skill.
+Copy the [skill directory](https://github.com/struct-dot-ai/agent-skills/tree/main/plugins/struct/skills/struct-observability) into the project's `.cursor/skills/struct-observability/` directory for Cursor. Check that `SKILL.md` sits directly inside that directory. For other clients, use the client's documented skills directory. Preserve any local edits to an existing skill. Copy the [plugin license](https://github.com/struct-dot-ai/agent-skills/blob/main/plugins/struct/LICENSE) into the skill directory as `LICENSE`. For a client that accepts only one file, append the notice to `SKILL.md` and keep the YAML frontmatter at the top.
 
 If you need to add a connection, follow [Connect to Struct MCP](/mcp/connect) for the intended endpoint.
 
 ## Verify the installation
 
-1. Open a fresh session. Confirm the client lists `struct-observability` and the intended Struct MCP server.
+1. Open a fresh session. Confirm the client lists `struct-observability` and the intended Struct MCP server. Codex can display the bundled skill as `struct:struct-observability`.
 2. Sign in through the MCP client when prompted. A Struct CLI login is separate. Have the person confirm the workspace and approve read access. Stop if the workspace or endpoint differs from the intended one.
 3. Refresh tool discovery. If the server offers `list_monitors`, use it to look for a known monitor. Here’s a sample request for a workspace with a checkout latency monitor.
 

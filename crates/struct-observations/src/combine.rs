@@ -2,6 +2,14 @@
 //! go into one `observation_events` insert per group, whatever arrived within [`Combine::wait`]
 //! up to [`Combine::max_bytes`], instead of one insert per batch.
 //!
+//! Each group is inserted directly ([`ClickHouse::insert_direct`]): ClickHouse writes it as parts
+//! before it answers, with no asynchronous insert queue, so the group is the part. With
+//! [`Combine::native`] its rows go as one `Native` block sorted by the table's key
+//! ([`crate::native`]), which ClickHouse writes without parsing rows or sorting them. Building
+//! the block reserves the output and scratch space from the writer's byte bound
+//! only if they are free; otherwise the group goes as RowBinary rows. A batch is acknowledged only
+//! once its group's insert is answered, so a wait of about a second keeps answers prompt.
+//!
 //! ClickHouse drops a re-sent insert by its body's hash, so a batch sent again inside another
 //! group would be stored twice. Instead the writer drops it by the batch's seed: 16 random bytes
 //! the SDK draws once per batch and resends unchanged, stored in every row as `BatchSeed`.
@@ -42,11 +50,13 @@ use crate::typed;
 /// How the combined writer groups and remembers batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Combine {
-    /// How long a group waits for more batches after its first. Under ClickHouse's 50 ms minimum
-    /// adaptive flush wait, so groups arriving apart still share a part.
+    /// How long a group waits for more batches after its first. Each group is one part per
+    /// partition, and its batches are answered only after its insert.
     pub wait: Duration,
     /// A group's most bytes, its header included.
     pub max_bytes: usize,
+    /// Whether a group goes as a sorted `Native` block rather than RowBinary rows.
+    pub native: bool,
     /// How long a stored seed is remembered, and how far back the seeds are read on first use.
     pub retain: Duration,
     /// How many of the most recently stored seeds are remembered whatever their age.
@@ -54,16 +64,27 @@ pub struct Combine {
 }
 
 impl Combine {
-    /// The open-source server's: 20 ms, 16 MiB, 300 s and the newest 10,000 seeds. 10,000 is
-    /// the inserts a table's own deduplication remembers (`non_replicated_deduplication_window`,
-    /// set by the migrations), which drops a batch resent as its own insert: one insert per batch
-    /// without combining. Combined, a batch is still recognised among as many batches.
+    /// The open-source server's: 1 s, 128 MiB, sorted `Native` blocks, 300 s and the newest
+    /// 10,000 seeds. At high rates a group closes on its size before its wait. 10,000 is the
+    /// inserts a table's own deduplication remembers (`non_replicated_deduplication_window`, set by
+    /// the migrations), which drops a batch resent as its own insert: one insert per batch without
+    /// combining. Combined, a batch is still recognised among as many batches.
     pub const OPEN_SOURCE: Combine = Combine {
-        wait: Duration::from_millis(20),
-        max_bytes: typed::MAX_INSERT_BYTES,
+        wait: Duration::from_secs(1),
+        max_bytes: 128 << 20,
+        native: true,
         retain: Duration::from_secs(300),
         keep: 10_000,
     };
+
+    /// Limit grouping to one quarter of the writer's byte budget. A larger individual batch
+    /// goes directly as RowBinary, with no wait for other batches or Native workspace.
+    pub fn within(self, bytes: usize) -> Combine {
+        Combine {
+            max_bytes: self.max_bytes.min(bytes / 4),
+            ..self
+        }
+    }
 }
 
 /// One batch's event rows, as [`crate::process::Processed::event_rows`] builds them.
@@ -177,6 +198,7 @@ struct Job {
 struct Group {
     jobs: Vec<Job>,
     body: bytes::Bytes,
+    native: bool,
     _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
@@ -541,7 +563,7 @@ async fn serve(
         let scratch = if group.len() > 1 {
             let Some(room) = clickhouse.try_reserve(bytes) else {
                 for job in group {
-                    let single = assemble(vec![job]);
+                    let single = assemble(&clickhouse, None, None, vec![job]).await;
                     tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
                 }
                 continue;
@@ -550,8 +572,8 @@ async fn serve(
         } else {
             None
         };
-        let group = assemble(group);
-        drop(scratch);
+        let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
+        let group = assemble(&clickhouse, native, scratch, group).await;
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
 }
@@ -577,10 +599,17 @@ fn row_binary(jobs: &mut [Job]) -> Vec<u8> {
     body
 }
 
-/// The group's body, built here, one group at a time: each batch's rows are freed once copied,
-/// and their held bytes become the body's, so the body is within the bound its rows were.
-fn assemble(mut jobs: Vec<Job>) -> Group {
-    let body = row_binary(&mut jobs);
+/// The group's body, built here, one group at a time, and their held bytes become the body's.
+/// With `native`, a sorted `Native` block when the room to build it is free in the writer's
+/// bound. Keep the output charged through retries. Fall back to RowBinary without waiting.
+/// Either way the body is within the bound its rows were.
+async fn assemble(
+    clickhouse: &ClickHouse,
+    native: Option<usize>,
+    mut scratch: Option<tokio::sync::OwnedSemaphorePermit>,
+    mut jobs: Vec<Job>,
+) -> Group {
+    let rows: usize = jobs.iter().map(|job| job.rows.rows.len()).sum();
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     for job in &mut jobs {
         if let Some(permit) = job.rows.held.take() {
@@ -590,9 +619,79 @@ fn assemble(mut jobs: Vec<Job>) -> Group {
             }
         }
     }
+    // The input permits will cover the column data once the input is freed. Never wait for
+    // workspace here: other batches in the queue can already own all remaining permits.
+    let covered = held.as_ref().map_or(0, |p| p.num_permits()) >= rows.div_ceil(1024);
+    let room = if native.is_some() && covered {
+        crate::native::reservation(&jobs[0].columns, rows, jobs.len()).and_then(|bytes| {
+            // Joining RowBinary is the alternative to conversion. Share the
+            // scratch reservation and acquire only the extra Native space.
+            let reserved = scratch.as_ref().map_or(0, |p| p.num_permits()) * 1024;
+            if bytes <= reserved {
+                return scratch.take();
+            }
+            let mut extra = clickhouse.try_reserve(bytes - reserved)?;
+            if let Some(room) = scratch.take() {
+                extra.merge(room);
+            }
+            Some(extra)
+        })
+    } else {
+        None
+    };
+    if let (Some(room), Some(limit)) = (room, native) {
+        let columns = jobs[0].columns.clone();
+        for job in jobs.iter_mut().skip(1) {
+            job.rows.header = Vec::new();
+            job.columns = Vec::new();
+        }
+        let pieces: Vec<Vec<u8>> = jobs
+            .iter_mut()
+            .map(|job| std::mem::take(&mut job.rows.rows))
+            .collect();
+        // A blocking task can outlive its caller. Keep both reservations with the allocations.
+        let (built, permits, fallback) = tokio::task::spawn_blocking(move || {
+            let result = crate::native::bounded_block(&columns, pieces, limit);
+            drop(columns);
+            match result {
+                Ok(block) => {
+                    let body = crate::native::retain_body(room, block.capacity());
+                    // Reserve enough to rebuild the original rows on partial success.
+                    let budget = held
+                        .filter(|input| input.num_permits() > body.num_permits())
+                        .unwrap_or(body);
+                    (Ok(block), Some(budget), None)
+                }
+                Err(pieces) => (Err(pieces), held, Some(room)),
+            }
+        })
+        .await
+        .expect("the Native block builder does not panic");
+        match built {
+            Ok(block) => {
+                jobs[0].rows.header = Vec::new();
+                return Group {
+                    jobs,
+                    body: block.into(),
+                    native: true,
+                    _held: permits,
+                };
+            }
+            Err(pieces) => {
+                scratch = fallback;
+                held = permits;
+                for (job, rows) in jobs.iter_mut().zip(pieces) {
+                    job.rows.rows = rows;
+                }
+            }
+        }
+    }
+    let body = row_binary(&mut jobs);
+    drop(scratch);
     Group {
         jobs,
         body: body.into(),
+        native: false,
         _held: held,
     }
 }
@@ -630,6 +729,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let Group {
         jobs: group,
         body,
+        native,
         _held: budget,
     } = group;
     let columns = &group[0].columns;
@@ -641,14 +741,14 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         .saturating_sub(60);
     let count: usize = group.iter().map(|job| job.rows.count).sum();
     let seeds: Vec<[u8; 16]> = group.iter().map(|job| job.rows.seed).collect();
-    let (body, clickhouse, seeds) = (&body, &clickhouse, &seeds);
+    let (payload, clickhouse, seeds) = (&body, &clickhouse, &seeds);
     let jobs = &group;
     let outcome = crate::run::until_ok_since(
         started,
         "insert into observation_events (combined)",
         || async move {
-            let attempt = body.clone().into();
-            let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
+            let attempt = payload.clone().into();
+            let send = clickhouse.insert_direct(typed::EVENTS, columns, native, attempt);
             match send_events(clickhouse, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
@@ -683,6 +783,9 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         },
     )
     .await;
+    // A producer can start rebuilding rows on another worker as soon as
+    // hand_back wakes it. Free the old body before reusing its reservation.
+    drop(body);
     let Some(recent) = outcome else {
         let held = budget.map(Arc::new);
         for job in group {

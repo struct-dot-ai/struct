@@ -11,6 +11,12 @@ import {
   type ExploreSource,
 } from 'struct-web-ui/explore';
 import { starterSpans } from 'struct-web-ui';
+import {
+  ExploreDashboardActions,
+  exploreDashboards,
+  readDashboardTarget,
+} from 'struct-web-ui/dashboards';
+import { ServerDashboards } from '../dashboards/DashboardsPage';
 import { Plot } from '../services/RangeChart';
 import { useSession } from '../session';
 import { exploreApi, exploreTransport } from './api';
@@ -25,26 +31,39 @@ function ExplorePlot(props: ExplorePlotProps) {
 
 /**
  * `/explore`: the Logs, Traces and Metrics tabs over the server's telemetry, on the document in
- * the link (`?q=`), or a tab's new query. A new link opens a new Explore.
+ * the link (`?q=`), or a tab's new query, with Add to dashboard, and Update panel when a
+ * dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const { search } = useLocation();
   const source = useMemo<ExploreSource>(
     () => ({
       read: exploreTransport(signal),
-      api: exploreApi(key),
+      api: exploreApi(csrf),
       Plot: ExplorePlot,
       canConfigure: me.permission === 'admin',
       newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
     }),
-    [key, me.permission, signal]
+    [csrf, me.permission, signal]
   );
-  const initial = useMemo(() => readExploreLink(new URLSearchParams(search)), [search]);
+  const params = useMemo(() => new URLSearchParams(search), [search]);
+  const initial = useMemo(() => readExploreLink(params), [params]);
+  const target = useMemo(() => readDashboardTarget(params), [params]);
+  const dashboards = useMemo(() => exploreDashboards(target), [target]);
   return (
-    <ExploreProvider source={source}>
-      <Page key={search} initial={initial} />
-    </ExploreProvider>
+    <ServerDashboards>
+      <ExploreProvider source={source}>
+        <Page
+          key={search}
+          initial={initial}
+          actions={(ran, tab) => (
+            <ExploreDashboardActions ran={ran} target={target} chart={tab === 'metrics'} />
+          )}
+          dashboards={dashboards}
+        />
+      </ExploreProvider>
+    </ServerDashboards>
   );
 }
 

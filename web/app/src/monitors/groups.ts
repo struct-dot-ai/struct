@@ -5,14 +5,18 @@ import { useSession } from '../session';
 import { readGroup } from './notifications/reads';
 
 export function useNotificationGroups() {
-  const { key, me } = useSession();
+  const { csrf, me } = useSession();
   return useQuery({
     queryKey: ['notification-groups'],
     enabled: me.permission === 'admin',
     queryFn: async ({ signal }) => {
-      const data = await apiRequest<{ groups: NotificationGroup[] }>(key, '/notification-groups/', {
-        signal,
-      });
+      const data = await apiRequest<{ groups: NotificationGroup[] }>(
+        csrf,
+        '/notification-groups/',
+        {
+          signal,
+        }
+      );
       return data.groups.map(readGroup);
     },
   });
