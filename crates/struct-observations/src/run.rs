@@ -531,7 +531,10 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                     started,
                     &what,
                     context,
-                    || otlp.sink.write_once(context, request.signal, &request.bytes),
+                    || {
+                        otlp.sink
+                            .write_once(context, request.signal, &request.bytes)
+                    },
                     None,
                 )
                 .await;
