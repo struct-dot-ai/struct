@@ -81,6 +81,7 @@ pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
 pub const API_MAX_BODY_BYTES: &str = "STRUCT_API_MAX_BODY_BYTES";
 pub const API_REQUEST_TIMEOUT_SECONDS: &str = "STRUCT_API_REQUEST_TIMEOUT_SECONDS";
 pub const MCP_ALLOWED_ORIGINS: &str = "STRUCT_MCP_ALLOWED_ORIGINS";
+pub const SESSION_COOKIE_SECURE: &str = "STRUCT_SESSION_COOKIE_SECURE";
 pub const LOG_FORMAT: &str = "STRUCT_LOG_FORMAT";
 pub const LOG_FILTER: &str = "RUST_LOG";
 
@@ -244,12 +245,12 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
         default: "Unset: public addresses only",
-        meaning: "Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists. Synthetic monitors are not built yet, so nothing sends with it",
+        meaning: "Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists",
     },
     Setting {
         name: SYNTHETIC_CA_FILE,
         default: "Unset: public certificate authorities only",
-        meaning: "PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start. Synthetic monitors are not built yet, so nothing sends with it",
+        meaning: "PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start",
     },
     Setting {
         name: SCRAPE_ALLOWED_NETWORKS,
@@ -330,6 +331,11 @@ pub const SETTINGS: &[Setting] = &[
         name: MCP_ALLOWED_ORIGINS,
         default: "Unset: none",
         meaning: "Browser origins that may call the MCP server at `/mcp`, such as `https://agent.example.com`, separated by commas. A request whose `Origin` header names another is refused with `403`; agents and command-line clients send none",
+    },
+    Setting {
+        name: SESSION_COOKIE_SECURE,
+        default: "`on`",
+        meaning: "`off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie",
     },
     Setting {
         name: LOG_FORMAT,
@@ -489,6 +495,8 @@ pub struct Config {
     pub api: Limits,
     /// The origins that may call `/mcp`, each as [`struct_mcp::origin`] writes it.
     pub mcp_allowed_origins: Vec<String>,
+    /// Whether the sign-in cookie is marked `Secure`.
+    pub session_cookie_secure: bool,
     pub log_format: LogFormat,
 }
 
@@ -683,6 +691,7 @@ impl Config {
             )),
         };
         let mcp_allowed_origins = read.origins(MCP_ALLOWED_ORIGINS);
+        let session_cookie_secure = read.switch(SESSION_COOKIE_SECURE, true);
         let log_format = match read.text(LOG_FORMAT).map(|f| f.trim().to_ascii_lowercase()) {
             None => LogFormat::Json,
             Some(format) if format == "json" => LogFormat::Json,
@@ -719,6 +728,7 @@ impl Config {
             ingest,
             api,
             mcp_allowed_origins,
+            session_cookie_secure,
             log_format,
         })
     }

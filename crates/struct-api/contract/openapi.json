@@ -233,8 +233,8 @@
             }
           }
         },
-        "x-struct-status": "later",
-        "x-struct-credential": "admin"
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
       },
       "post": {
         "operationId": "add_synthetic_monitor_synthetic_monitors_post",
@@ -276,7 +276,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -321,7 +321,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -363,8 +363,8 @@
             }
           }
         },
-        "x-struct-status": "later",
-        "x-struct-credential": "admin"
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
       },
       "patch": {
         "operationId": "update_synthetic_monitor_synthetic_monitors__monitor_id__patch",
@@ -419,7 +419,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       },
       "delete": {
@@ -452,7 +452,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -497,7 +497,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -9024,6 +9024,458 @@
         },
         "x-struct-status": "first_release",
         "x-struct-credential": "key:telemetry:read"
+      }
+    },
+    "/auth/state": {
+      "get": {
+        "operationId": "get_auth_state_auth_state_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthState"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "none"
+      }
+    },
+    "/auth/setup": {
+      "post": {
+        "operationId": "setup_first_admin_auth_setup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      }
+    },
+    "/auth/sign-in": {
+      "post": {
+        "operationId": "sign_in_auth_sign_in_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "none"
+      }
+    },
+    "/auth/sign-out": {
+      "post": {
+        "operationId": "sign_out_auth_sign_out_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignOutResponse"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
+    "/auth/session": {
+      "get": {
+        "operationId": "get_session_auth_session_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
+    "/auth/password": {
+      "post": {
+        "operationId": "change_password_auth_password_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePasswordResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person"
+      }
+    },
+    "/auth/links/accept": {
+      "post": {
+        "operationId": "accept_link_auth_links_accept_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptLinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "none"
+      }
+    },
+    "/members": {
+      "get": {
+        "operationId": "list_members_members_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceMemberList"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "person_or_admin"
+      }
+    },
+    "/members/invitations": {
+      "post": {
+        "operationId": "invite_member_members_invitations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteMemberRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberInvitation"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      },
+      "get": {
+        "operationId": "list_invitations_members_invitations_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberInvitationList"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      }
+    },
+    "/members/invitations/{invitation_id}": {
+      "delete": {
+        "operationId": "revoke_invitation_members_invitations__invitation_id__delete",
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberInvitation"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      }
+    },
+    "/members/{user_id}": {
+      "patch": {
+        "operationId": "set_member_role_members__user_id__patch",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemberRoleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceMember"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      },
+      "delete": {
+        "operationId": "remove_member_members__user_id__delete",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovedMember"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      }
+    },
+    "/members/{user_id}/password-reset": {
+      "post": {
+        "operationId": "create_password_reset_members__user_id__password_reset_post",
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberInvitation"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
       }
     }
   },
@@ -20837,6 +21289,344 @@
           "afterDefinitionId",
           "fields"
         ]
+      },
+      "AuthState": {
+        "properties": {
+          "setupRequired": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "setupRequired"
+        ],
+        "description": "Whether the first account is still to be made with the administrator key."
+      },
+      "MemberRole": {
+        "type": "string",
+        "enum": [
+          "admin",
+          "member"
+        ]
+      },
+      "SetupRequest": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 254,
+            "format": "email"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "password": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 128,
+            "format": "password",
+            "writeOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "description": "The first admin, made with the administrator key."
+      },
+      "SignInRequest": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          },
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "format": "password",
+            "writeOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "description": "An email and a password."
+      },
+      "WorkspaceMember": {
+        "properties": {
+          "userId": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/MemberRole"
+          },
+          "joinedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "type": "object",
+        "required": [
+          "userId",
+          "email",
+          "name",
+          "role",
+          "joinedAt"
+        ],
+        "description": "One person and their role."
+      },
+      "WorkspaceMemberList": {
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceMember"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "members"
+        ],
+        "description": "Every person, admins first, then by email."
+      },
+      "SessionResponse": {
+        "properties": {
+          "user": {
+            "$ref": "#/components/schemas/WorkspaceMember"
+          },
+          "csrfToken": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user",
+          "csrfToken",
+          "expiresAt"
+        ],
+        "description": "A signed-in session. Its token is in the struct_session cookie; changes made with it send csrfToken in x-struct-csrf."
+      },
+      "SignOutResponse": {
+        "properties": {
+          "signedOut": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "signedOut"
+        ],
+        "description": "The session ended."
+      },
+      "ChangePasswordRequest": {
+        "properties": {
+          "currentPassword": {
+            "type": "string",
+            "minLength": 1,
+            "format": "password",
+            "writeOnly": true
+          },
+          "newPassword": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 128,
+            "format": "password",
+            "writeOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "currentPassword",
+          "newPassword"
+        ],
+        "description": "Your password, and the new one."
+      },
+      "ChangePasswordResponse": {
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "changed"
+        ],
+        "description": "The password changed; your other sessions ended."
+      },
+      "AcceptLinkRequest": {
+        "properties": {
+          "token": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "password": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 128,
+            "format": "password",
+            "writeOnly": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "token",
+          "password"
+        ],
+        "description": "The token of an invitation or a password reset link, and a password."
+      },
+      "InviteMemberRequest": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 254,
+            "format": "email"
+          },
+          "role": {
+            "$ref": "#/components/schemas/MemberRole"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "role"
+        ],
+        "description": "Invite one person by email."
+      },
+      "MemberInvitation": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/MemberRole"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "accepted",
+              "revoked",
+              "expired"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string",
+            "description": "Only when the link is made: the one-time link to pass on."
+          },
+          "token": {
+            "type": "string",
+            "description": "Only when the link is made: the link's token."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "email",
+          "role",
+          "status",
+          "createdAt",
+          "expiresAt"
+        ],
+        "description": "An invitation or a password reset link."
+      },
+      "MemberInvitationList": {
+        "properties": {
+          "invitations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemberInvitation"
+            }
+          }
+        },
+        "type": "object",
+        "required": [
+          "invitations"
+        ],
+        "description": "Pending invitations, newest first."
+      },
+      "UpdateMemberRoleRequest": {
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/MemberRole"
+          }
+        },
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "description": "A person's new role."
+      },
+      "RemovedMember": {
+        "properties": {
+          "userId": {
+            "type": "string"
+          },
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "userId",
+          "removed"
+        ],
+        "description": "The person removed."
       }
     }
   }
