@@ -10,7 +10,8 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 ([SERVER-9](server.md)); `pnpm dev` and `pnpm preview` in `web/app` serve it on `127.0.0.1` and
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
 `/services/:serviceName`, `/dashboards`, `/explore`, `/monitors`, `/monitors/new`,
-`/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/observations`, `/observations/history`,
+`/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/synthetics/new`,
+`/monitors/synthetics/:checkId/edit`, `/observations`, `/observations/history`,
 `/observations/:scopeId/:observationId`, `/scrape-endpoints` and `/scrape-endpoints/new`;
 `/explore/spans` opens Explore. It has no dashboard viewer and sends no telemetry.
 
@@ -121,3 +122,20 @@ only for what the chosen preset needs, and sends `POST /api/metric-scrape-endpoi
 or token goes only in those two requests and is never shown again.
 
 Verified by: [ScrapeEndpointsPage.test.tsx](../../web/app/src/scrape/ScrapeEndpointsPage.test.tsx)
+
+## WEB-14 — Synthetic checks: the Monitors page's Synthetics tab and one form per check
+
+`/monitors?tab=synthetics` lists `GET /api/synthetic-monitors`, read again every minute, with each
+check's request, interval, last run, state and alert groups. Its last 24 hours are 48 half-hours
+from one `POST /api/telemetry/query` of the least `synthetic.monitor.success` by
+`resource.struct.synthetic.monitor_id`. Only the admin role may change checks; anyone else sees the
+list and no changes. For a signed-in person with the admin role, **New check** opens
+`/monitors/synthetics/new` and Edit opens `/monitors/synthetics/:checkId/edit`. Test sends
+`POST /api/synthetic-monitors/test`, and Run and Run now send
+`POST /api/synthetic-monitors/{monitor_id}/run`; neither stores a run. Save sends only the fields
+that changed. A stored header's value is never shown, and sent back as `********` it keeps the
+stored value. The form checks the URL's form and leaves where it points to the server, which may
+allow networks of its own (`STRUCT_SYNTHETIC_ALLOWED_NETWORKS`). Turn off and Delete ask first and
+name the alert they turn off or delete.
+
+Verified by: [Synthetics.test.tsx](../../web/app/src/monitors/Synthetics.test.tsx)
