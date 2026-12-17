@@ -11,7 +11,7 @@ bytes = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 futures = "0.3"
 # Random jitter on the retry backoff.
-rand = "0.9"
+rand = "0.10"
 tracing = "0.1"
 # Definition and catalog caches.
 moka = { version = "0.12", features = ["sync"] }
