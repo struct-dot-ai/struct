@@ -60,6 +60,7 @@
     "./redesign/copyText": "./src/redesign/copyText.ts",
     "./monitors/form": "./src/monitors/form/index.ts",
     "./monitors/notifications": "./src/monitors/notifications/index.ts",
+    "./monitors/synthetics": "./src/monitors/synthetics/index.ts",
     "./search": "./src/search/index.ts",
     "./redesign/useClipboardFeedback": "./src/redesign/useClipboardFeedback.ts",
     "./redesign/chartProfile": "./src/redesign/chartProfile.ts",

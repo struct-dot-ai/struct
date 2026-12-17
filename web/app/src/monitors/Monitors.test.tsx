@@ -104,6 +104,7 @@ describe('Monitors', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Clear filters' }));
     expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
       'Monitors',
+      'Synthetics',
       'Firings',
     ]);
     expect(screen.queryByText('New monitor')).not.toBeInTheDocument();

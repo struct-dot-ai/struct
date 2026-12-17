@@ -12,7 +12,9 @@ export class ApiError extends Error {
     readonly code: string | undefined,
     message: string,
     /** Whole seconds the server asked to wait before asking again (`Retry-After`), else 0. */
-    readonly retryAfter = 0
+    readonly retryAfter = 0,
+    /** The entries of a 422 whose `detail` lists them, each with its `loc` and `msg`. */
+    readonly issues?: readonly unknown[]
   ) {
     super(message);
   }
@@ -104,7 +106,8 @@ export async function apiRequest<T>(
       response.status,
       code,
       message ?? `The server answered ${response.status}.`,
-      retryAfterOf(response.headers.get('Retry-After'))
+      retryAfterOf(response.headers.get('Retry-After')),
+      isRecord(data) && Array.isArray(data.detail) ? data.detail : undefined
     );
   }
   if (response.status === 204) {
