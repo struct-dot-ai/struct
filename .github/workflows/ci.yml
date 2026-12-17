@@ -24,6 +24,7 @@ jobs:
       cli: ${{ steps.paths.outputs.cli }}
       licenses: ${{ steps.paths.outputs.licenses }}
       sdk: ${{ steps.paths.outputs.sdk }}
+      parity: ${{ steps.paths.outputs.parity }}
       native_python: ${{ steps.paths.outputs.native_python }}
       native_ruby: ${{ steps.paths.outputs.native_ruby }}
       native: ${{ steps.paths.outputs.native }}
@@ -38,6 +39,17 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: python3 .github/scripts/ci_scope.py >> "$GITHUB_OUTPUT"
+      - name: Validate workflow changes
+        if: steps.paths.outputs.workflows == 'true'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -shellcheck="" -pyflakes=""
       - run: python3 -m unittest discover -s .github/scripts -p 'test_release*.py'
       - run: python3 docs-tests/check_guides.py
       - name: Validate engineering pages and review helpers
@@ -62,7 +74,7 @@ jobs:
 
   parity:
     needs: scope
-    if: needs.scope.outputs.sdk == 'true'
+    if: needs.scope.outputs.parity == 'true'
     uses: ./.github/workflows/sdk-integration.yml
 
   native:
@@ -202,7 +214,7 @@ jobs:
             .scope.outputs as $scope |
             .scope.result == "success" and
             all(["docs", "rust", "licenses", "cli", "stores", "sdk", "parity", "native"][];
-                $scope[if . == "parity" then "sdk" else . end] as $required |
+                $scope[.] as $required |
                 ($required == "true" and $jobs[.].result == "success") or
                 ($required == "false" and $jobs[.].result == "skipped"))
           ' <<< "$NEEDS"
