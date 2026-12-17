@@ -103,16 +103,13 @@ impl IngestRole {
             config.installation_id.clone(),
             Arc::new(SystemClock),
         )));
-        let state = Arc::new(
-            Ingest::new(
-                admission,
-                sink,
-                Definitions::new(definitions, None),
-                config.ingest.max_in_flight,
-                config.ingest.native_batches,
-            )
-            .with_gzip_bodies(config.ingest.gzip_bodies),
-        );
+        let state = Arc::new(Ingest::new(
+            admission,
+            sink,
+            Definitions::new(definitions, None),
+            config.ingest.max_in_flight,
+            config.ingest.native_batches,
+        ));
         let mut background = vec![tokio::spawn(
             telemetry::log_totals_every(state.clone(), dropped_lines)
                 .instrument(LogRole::Ingest.span()),
@@ -148,9 +145,6 @@ impl IngestRole {
             writes_to,
             max_in_flight = config.ingest.max_in_flight,
             queue_bytes = queue.as_ref().map(|_| config.ingest.queue_bytes),
-            gzip_bodies = config.ingest.gzip_bodies,
-            cores = config.ingest.machine.cores,
-            memory_bytes = config.ingest.machine.memory_bytes,
             native_batches = config.ingest.native_batches,
             "ingest is ready to serve"
         );
