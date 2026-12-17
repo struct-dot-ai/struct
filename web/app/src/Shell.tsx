@@ -1,4 +1,4 @@
-import { LogOut } from 'lucide-react';
+import { LogOut, Radar } from 'lucide-react';
 import { Outlet } from 'react-router-dom';
 import { cn } from 'struct-web-ui';
 import {
@@ -20,22 +20,28 @@ import { useSession } from './session';
 /** Who is signed in when the key's user has no name or address: what the key may do. */
 const PERMISSION_WORDS = { member: 'Member key', configure: 'Configure key', admin: 'Admin key' };
 
-const groups = [
-  {
-    label: 'Observability',
-    hideLabel: true,
-    items: observabilityItems({
-      services: { to: '/services' },
-      dashboards: { to: '/dashboards' },
-      explore: { to: '/explore/spans' },
-      monitors: { to: '/monitors' },
-      observations: { to: '/observations' },
-    }),
-  },
-];
+const observability = {
+  label: 'Observability',
+  hideLabel: true,
+  items: observabilityItems({
+    services: { to: '/services' },
+    dashboards: { to: '/dashboards' },
+    explore: { to: '/explore/spans' },
+    monitors: { to: '/monitors' },
+    observations: { to: '/observations' },
+  }),
+};
+/** What only the administrator key may change: the endpoints Struct scrapes. */
+const setup = {
+  label: 'Setup',
+  items: [{ to: '/scrape-endpoints', icon: Radar, label: 'Scrape endpoints' }],
+};
+const memberGroups = [observability];
+const adminGroups = [observability, setup];
 function SignedInShell() {
   const state = useSidebar();
   const { me, signOut } = useSession();
+  const groups = me.permission === 'admin' ? adminGroups : memberGroups;
   const name = me.user.name || me.user.email || PERMISSION_WORDS[me.permission];
   return (
     <Frame
