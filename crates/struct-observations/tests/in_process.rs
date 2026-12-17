@@ -2800,7 +2800,7 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
 /// Seeds shared in memory by writers in one test: which another writer is writing, and which one
 /// was done with.
 /// It can also fail the next calls, or answer them for one seed fewer (giving out only the seeds it
-/// answers for) or one more.
+/// answers for) or one more, and record what `probe` reads at each call.
 #[derive(Default)]
 struct MemorySeeds {
     writing: Mutex<std::collections::HashSet<[u8; 16]>>,
@@ -2808,6 +2808,16 @@ struct MemorySeeds {
     asked: AtomicUsize,
     failing: AtomicUsize,
     miscounting: Mutex<Vec<isize>>,
+    probe: Mutex<Option<Box<dyn Fn() -> usize + Send>>>,
+    probed: Mutex<Vec<usize>>,
+}
+
+impl MemorySeeds {
+    /// Record how many requests `stand` has received at each call.
+    fn counting(&self, stand: &Stand) {
+        let received = stand.received.clone();
+        *self.probe.lock().unwrap() = Some(Box::new(move || received.lock().unwrap().len()));
+    }
 }
 
 impl SharedSeeds for MemorySeeds {
@@ -2817,6 +2827,9 @@ impl SharedSeeds for MemorySeeds {
     ) -> BoxFuture<'a, Result<Vec<Elsewhere>, String>> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
+            if let Some(probe) = &*self.probe.lock().unwrap() {
+                self.probed.lock().unwrap().push(probe());
+            }
             if self
                 .failing
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -3056,12 +3069,23 @@ async fn a_seed_taken_alone_gives_back_what_failed_or_miscounted_answers_gave() 
     // answers for none. Only the fourth is usable.
     shared.failing.store(1, Ordering::SeqCst);
     *shared.miscounting.lock().unwrap() = vec![1, -1];
+    shared.counting(&stand);
     let typed = repairing(&endpoint, shared.clone());
     let batch = hundred_and_one_days();
     let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
     assert_eq!(both.event_insert_count(), 2);
     within(run::write_typed(&typed, &both, Instant::now())).await;
     assert_eq!(shared.asked.load(Ordering::SeqCst), 4);
+    let probed = shared.probed.lock().unwrap().clone();
+    assert!(
+        probed.iter().all(|count| *count == probed[0]),
+        "no read and no insert between the asks before the usable grant: {probed:?}"
+    );
+    let after: Vec<Request> = stand.received().split_off(probed[0]);
+    assert!(
+        after[0].body.starts_with(b"SELECT DISTINCT Position"),
+        "the usable grant is followed first by the read of stored positions"
+    );
     assert!(
         shared.writing.lock().unwrap().is_empty(),
         "the seed the miscounted answer gave is given back, and so is the one taken last"
@@ -3084,6 +3108,7 @@ async fn a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold(
     let shared = Arc::new(MemorySeeds::default());
     // Another writer is writing the batch.
     shared.writing.lock().unwrap().insert([6; 16]);
+    shared.counting(&stand);
     let typed = repairing(&endpoint, shared.clone());
     let batch = hundred_and_one_days();
     let repair = tokio::spawn({
@@ -3093,10 +3118,17 @@ async fn a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold(
             run::write_typed(&typed, &both, Instant::now()).await;
         }
     });
-    until(|| shared.asked.load(Ordering::SeqCst) >= 2).await;
+    until(|| shared.asked.load(Ordering::SeqCst) >= 3).await;
     repair.abort();
     assert!(repair.await.unwrap_err().is_cancelled());
+    let before = stand.received().len();
     tokio::time::sleep(Duration::from_millis(200)).await;
+    let probed = shared.probed.lock().unwrap().clone();
+    assert!(
+        probed.iter().all(|count| *count == before),
+        "no read and no insert while the seed is another writer's, nor after the cancel: {probed:?}, {before}"
+    );
+    assert_eq!(stand.received().len(), before);
     assert!(
         shared.writing.lock().unwrap().contains(&[6; 16]),
         "the cancelled repair gives back nothing it was not given"
@@ -3114,6 +3146,42 @@ async fn a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold(
     assert_eq!(stand.inserts_into("observation_events").len(), 2);
     within(run::write_typed(&typed, &both, Instant::now())).await;
     assert_eq!(stand.inserts_into("observation_events").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_shared_writer_starts_while_other_inserts_keep_the_table_busy() {
+    let (stand, endpoint) = stand().await;
+    // Other writers' inserts never stop: ClickHouse always holds some.
+    *stand.busy.lock().unwrap() = vec!["3\n".into(); 10_000];
+    let shared = Arc::new(MemorySeeds::default());
+    let (a, a_consumer) = writer(&endpoint, Some(shared.clone()));
+    let written = a.send(seeded(80, &[280]), 1_800_000_000_000).await.unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), written)
+            .await
+            .expect("a cold writer sharing seeds is not held by other inserts"),
+        Ok(())
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        stand.queries(b"SELECT (SELECT count()").is_empty(),
+        "it never asks whether the table is idle"
+    );
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    assert!(shared.writing.lock().unwrap().is_empty());
+    // Alone, a writer still waits for the table to go idle before its first write.
+    let (b, b_consumer) = writer(&endpoint, None);
+    let waiting = tokio::spawn(b.send(seeded(81, &[281]), 1_800_000_000_000).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished());
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    stand.busy.lock().unwrap().clear();
+    assert_eq!(within(waiting).await.unwrap(), Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    drop((a, b));
+    within(a_consumer).await.unwrap();
+    within(b_consumer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

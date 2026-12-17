@@ -219,7 +219,9 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
-- On first use, the writer waits until ClickHouse holds no insert into this database's events table.
+- On first use, a writer without `SharedSeeds` waits until ClickHouse holds no insert into this
+  database's events table. A writer with one does not wait, because other writers' inserts may never
+  stop; the hook holds any seed whose insert may still be in ClickHouse, an earlier run's included.
   It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
@@ -265,7 +267,10 @@ attempt of a repair runs to its end in a task of its own, holding the seed and i
 repair whose caller is cancelled gives its seed back only once that attempt has ended. Set
 `ClickHouse::sharing` after `combining` and before the writer's first use; it applies to every
 clone. Setting it and starting the writer take one lock, so a clone's first use either starts a
-writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice.
+writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice,
+with two duties: a seed it took for a call that failed or was cancelled is its own to release, and
+a hold given to a writer that stopped without calling `done` lasts until that writer's inserts can
+no longer be in ClickHouse.
 
 Without `SharedSeeds`, the same holds within one process: a repair's insert attempt keeps the
 writer's own claim on the seed until the attempt ends, even when the repair is cancelled. A resend
@@ -289,6 +294,7 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends`,
 `a_seed_taken_alone_gives_back_what_failed_or_miscounted_answers_gave`,
 `a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold`,
+`a_cold_shared_writer_starts_while_other_inserts_keep_the_table_busy`,
 `sharing_set_on_a_client_applies_to_its_clones`,
 `sharing_and_a_clones_first_use_never_leave_the_seeds_unasked` and, against ClickHouse,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,

@@ -46,6 +46,10 @@ pub trait SharedSeeds: Send + Sync + 'static {
     /// to release: undo the hold before returning the error, release it when the future is
     /// dropped, or let it expire. This includes an uncertain error, such as a timeout after the
     /// store may already have recorded the hold.
+    ///
+    /// A writer that shares seeds does not wait at startup for the events table to go idle, so a
+    /// hold given to a writer that stopped without calling `done` must last until that writer's
+    /// inserts can no longer be in ClickHouse. Release or expire it no sooner.
     fn before_write<'a>(
         &'a self,
         seeds: &'a [[u8; 16]],

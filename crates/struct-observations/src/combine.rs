@@ -727,7 +727,7 @@ async fn serve(
     combine: Combine,
     shared: Option<(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
 ) {
-    load(&clickhouse, &seen, combine).await;
+    load(&clickhouse, &seen, combine, shared.is_some()).await;
     let _ = loaded.send(true);
     let mut carry: Option<Job> = None;
     loop {
@@ -1029,11 +1029,16 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         return;
     };
     let now = Instant::now();
+    let mut taken = Vec::with_capacity(group.len());
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
         seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
         let _ = job.claim.send(Some(job.signature));
+        taken.extend(job.taken);
     }
+    drop(seen);
+    // Each seed goes back to the writers sharing the table with the seed cache unlocked.
+    drop(taken);
 }
 
 /// ClickHouse's answer to an asynchronous insert whose every row it dropped as already stored
@@ -1119,7 +1124,13 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
-async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
+///
+/// Alone, the writer first waits until ClickHouse holds no insert into the events table, so the
+/// read sees every row an earlier run of this process sent. With writers sharing the table it
+/// does not: their inserts never stop, and any seed whose insert may still be in ClickHouse, an
+/// earlier run's included, is held by the [`SharedSeeds`] until that insert ends, so the writer
+/// is told to wait for it or to check its stored positions.
+async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sharing: bool) {
     let database = clickhouse.database().to_string();
     let busy = busy_query(&database);
     let limit = RECENT_LIMIT.max(combine.keep);
@@ -1128,12 +1139,14 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
     let started = Instant::now();
     let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
-            let busy = clickhouse.select(&busy).await?;
-            if busy.trim() != "0" {
-                return Err(format!(
-                    "{} inserts into the events table still in ClickHouse",
-                    busy.trim()
-                ));
+            if !sharing {
+                let busy = clickhouse.select(&busy).await?;
+                if busy.trim() != "0" {
+                    return Err(format!(
+                        "{} inserts into the events table still in ClickHouse",
+                        busy.trim()
+                    ));
+                }
             }
             // A dense table may exceed the bounded aggregation. Keep
             // malformed responses retryable, but fall back to exact lookups
