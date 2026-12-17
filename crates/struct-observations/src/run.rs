@@ -468,7 +468,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
 ) {
     let mut items: Vec<Item> = (0..processed.request_count()).map(Item::Request).collect();
     items.extend((0..processed.point_request_count()).map(Item::PointRequest));
-    if processed.metrics.is_some() {
+    if processed.deferred_metrics || processed.metrics.is_some() {
         items.push(Item::Metrics);
     }
     let mut pending = Pending::since(started);
@@ -649,7 +649,7 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
     futures::future::join(events, futures::future::join_all(spans)).await;
 }
 
-/// Read stored positions once for the seed, then retry each nonempty repair unchanged.
+/// After a partial commit, rebuild only the missing positions under the same reservation.
 /// An empty flush can confirm only the current insert. Later inserts may still be missing.
 async fn write_missing(
     writer: &TypedWriter,
@@ -661,7 +661,7 @@ async fn write_missing(
 ) -> bool {
     let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
-    let stored = until_ok_since(started, "read stored positions", || {
+    let mut stored = until_ok_since(started, "read stored positions", || {
         combiner.stored_positions(clickhouse, seed)
     })
     .await;
@@ -670,36 +670,42 @@ async fn write_missing(
     for index in 0..processed.event_insert_count() {
         let (positions, rest) = remaining.split_at(processed.event_insert_rows(index));
         remaining = rest;
-        let Some(body) = processed.missing_event_insert(index, &stored) else {
-            continue;
-        };
-        let body = bytes::Bytes::from(body);
-        let body = &body;
-        until_ok_since(
-            started,
-            "insert into observation_events (missing rows)",
-            || async move {
-                match clickhouse
-                    .insert_held(typed::EVENTS, columns, body.clone().into())
-                    .await
-                {
-                    Err(error) => {
-                        let stored = until_ok_since(started, "verify repaired positions", || {
-                            combiner.stored_positions(clickhouse, seed)
-                        })
+        while let Some(body) = processed.missing_event_insert(index, &stored) {
+            let body = bytes::Bytes::from(body);
+            let body = &body;
+            let previous = &stored;
+            let progress = until_ok_since(
+                started,
+                "insert into observation_events (missing rows)",
+                || async move {
+                    let result = clickhouse
+                        .insert_held(typed::EVENTS, columns, body.clone().into())
                         .await;
-                        if positions.iter().all(|p| stored.contains(p)) {
-                            Ok(())
-                        } else {
-                            Err(error)
+                    let Err(error) = result else {
+                        return Ok(None);
+                    };
+                    let saved = until_ok_since(started, "verify repaired positions", || {
+                        combiner.stored_positions(clickhouse, seed)
+                    })
+                    .await;
+                    if positions.iter().all(|p| saved.contains(p)) {
+                        return Ok(None);
+                    }
+                    for position in positions {
+                        if saved.contains(position) && !previous.contains(position) {
+                            return Ok(Some(saved));
                         }
                     }
-                    Ok(()) => Ok(()),
-                }
-            },
-        )
-        .await;
-        inserted = true;
+                    Err(error)
+                },
+            )
+            .await;
+            inserted = true;
+            let Some(saved) = progress else {
+                break;
+            };
+            stored.extend(saved);
+        }
     }
     debug_assert!(remaining.is_empty());
     inserted
@@ -789,6 +795,9 @@ impl<O> Otlp<'_, O> {
                 .map(|bytes| (Signal::Logs, Cow::Owned(bytes))),
             Item::PointRequest(index) => processed
                 .point_request(index)
+                .map(|bytes| (Signal::Metrics, Cow::Owned(bytes))),
+            Item::Metrics if processed.deferred_metrics => processed
+                .build_header_metrics()
                 .map(|bytes| (Signal::Metrics, Cow::Owned(bytes))),
             Item::Metrics => processed
                 .metrics
@@ -1188,12 +1197,13 @@ async fn handle<B, D, O, L, N>(
     })
     .await;
     let processed = match verdict {
-        Verdict::Check(definitions) => process::process(
+        Verdict::Check(definitions) => process::process_for_delivery(
             payload,
             batch.origin(),
             deployment.prefix(context),
             &definitions,
             settings::MAX_REQUEST_BYTES,
+            otlp.builds.is_some(),
         ),
         Verdict::Refuse(why) => process::refuse_whole(payload, batch.origin(), why),
     };

@@ -259,6 +259,8 @@ async fn serve(listener: TcpListener, stand: Stand) {
                         seeds.extend_from_slice(&stand.older_seeds.lock().unwrap());
                         seeds.join("\n")
                     }
+                } else if request.body.starts_with(b"SELECT DISTINCT hex(BatchSeed)") {
+                    stand.older_seeds.lock().unwrap().join("\n")
                 } else if request.body.starts_with(b"SELECT DISTINCT Position") {
                     let mut positions = stand.positions.lock().unwrap();
                     if positions.len() > 1 {
@@ -1202,6 +1204,14 @@ async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
     assert!(stand.inserts_into("observation_events").is_empty());
+    // Re-submit before any eviction. The original group had no receipt.
+    *stand.older_seeds.lock().unwrap() = vec![hex::encode_upper([11u8; 16])];
+    let resent = sender
+        .send(seeded(11, &[211, 212]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(resent).await, Ok(()));
+    assert!(stand.inserts_into("observation_events").is_empty());
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -1662,6 +1672,24 @@ async fn a_resend_that_adds_a_101st_day_writes_only_the_new_day() {
     assert_eq!(inserts.len(), 2);
     assert_eq!(inserts[0].body, first.event_insert(0));
     assert_eq!(inserts[1].body, last.event_insert(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_repair_rebuilds_the_next_insert_without_committed_positions() {
+    let (stand, endpoint) = stand().await;
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let batch = hundred_and_one_days();
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    *stand.positions.lock().unwrap() = vec![stored_positions(1), stored_positions(99)];
+    stand.fail_next("observation_events", 1);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 2);
+    let first = checked_with(&batch, &[ONE_INT]);
+    let saved = (0..99).collect();
+    let expected = first.missing_event_rows(&saved).unwrap();
+    assert_eq!(inserts[0].body, expected);
+    assert_eq!(inserts[1].body, both.event_insert(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
