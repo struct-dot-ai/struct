@@ -870,7 +870,9 @@ header, nothing in SNS message attributes or Lambda payloads), so Datadog's
 propagation is unchanged. An AWS instrumentor your own setup turns on keeps its
 propagator, and because both clients share botocore's request hook, its HTTP
 headers reach the other client's requests too. Logs, process metrics, thread context, AI spans and libraries
-ddtrace doesn't patch still go to Struct. ddtrace records none of Struct's own requests
+ddtrace doesn't patch still go to Struct. A log line written in a request
+ddtrace traces, with no OpenTelemetry span open, carries ddtrace's trace and
+span IDs, so it links to the Datadog request. ddtrace records none of Struct's own requests
 and adds no trace headers to them; with ddtrace's opt-in `urllib3` integration, that holds
 from ddtrace 4.17.0. With `DD_TRACE_OTEL_ENABLED=true`,
 ddtrace's OpenTelemetry provider isn't the OpenTelemetry SDK, so Struct attaches no

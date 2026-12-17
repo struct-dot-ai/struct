@@ -122,9 +122,27 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Export each application log once with serializable attributes and the current trace context when
 available. Avoid duplicating delivery through a second bridge.
 
-See the test `test_app_logs_exported_with_trace_context`.
+When no OpenTelemetry span is current, a record Struct's logging handler (the root bridge or
+`get_logging_handler()`) translates carries the trace and span IDs of ddtrace's current span, or of
+the context ddtrace continued from another service before starting a local span, with flags 1.
+Struct detects ddtrace with its tracer enabled when the handler is created: at `init()` for the
+root bridge, at each call for `get_logging_handler()`. So a log line in a request Struct left to
+ddtrace (SDK-PY-36) links to Datadog's span, whether the app starts with `opentelemetry-instrument
+ddtrace-run` or calls `init()` under `ddtrace-run`. A current OpenTelemetry span wins. A failed
+read of ddtrace leaves the record without IDs and is logged at DEBUG only. A translation that fails
+leaves the caller's OpenTelemetry context as it was.
+
+See the tests `test_app_logs_exported_with_trace_context`,
+`test_app_logs_in_a_request_ddtrace_owns_carry_ddtraces_ids`,
+`test_app_logs_without_a_ddtrace_request_carry_no_ids`,
+`test_app_logs_in_a_context_ddtrace_continued_carry_its_ids`,
+`test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context` and, with real
+ddtrace 3.19.9, 4.15.0 and 4.17.2 and a Flask app in both start modes,
+`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [test_ddtrace_zero_code_start.py](../../sdks/python/tests/test_ddtrace_zero_code_start.py)
 
 ## SDK-PY-30 — The log bridge never changes the app's own logging
 
@@ -201,7 +219,7 @@ See the tests `test_libraries_ddtrace_instruments_are_left_to_it`,
 `test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init`,
 `test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace` and, with real ddtrace 3.19.9,
 4.15.0 and 4.17.2 and a Flask app,
-`test_zero_code_start_leaves_datadogs_flask_and_requests_traces_as_without_struct`.
+`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
 
