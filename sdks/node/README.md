@@ -199,8 +199,10 @@ two inference spans and its token usage counts twice. Don't list
 
 ### One pipeline: pass your providers to `struct.init()`
 
-By default `struct.init()` sends agent spans through its own private providers. To send them
-through your pipeline instead, pass any combination of your providers:
+By default `struct.init()` sends agent spans only to Struct, even if another tracer
+replaces OpenTelemetry's provider when modules load. Struct still uses the active
+OpenTelemetry context for parent spans. To send spans through your pipeline instead,
+pass your tracer provider:
 
 ```ts
 struct.init({
@@ -762,9 +764,9 @@ response excludes). Matches the Python SDK.
 - `npm run test:vendors` — opt-in: installs the Sentry 10 and `dd-trace` fixture (about
   87 MB) and runs the OpenTelemetry factory tests inside those hosts.
 - `npm run typecheck` — `tsc --noEmit`.
-- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers
-  and the metric exporter base. The Observations capture core is plain JavaScript in `dist/`.
-- `npm run dev` — watch the SDK on POSIX and rebundle serializers and metric bindings
+- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers,
+  metric exporter base and private trace provider. The Observations capture core is plain JavaScript in `dist/`.
+- `npm run dev` — watch the SDK on POSIX and rebundle serializers, metric bindings and the private provider
   after compiler rebuilds. Run `node --experimental-transform-types scripts/dev-smoke.mjs`
   on Node 24 to check rebuilds, metric delivery and shutdown in a temporary copy.
 - `npm run test:live` — the live real-model suite: real provider SDKs

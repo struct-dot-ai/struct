@@ -29,11 +29,9 @@ import {
   type LogRecordProcessor,
 } from "@opentelemetry/sdk-logs";
 import type { SpanProcessor } from "@opentelemetry/sdk-trace-base";
-import {
-  BatchSpanProcessor,
-  NodeTracerProvider,
-} from "@opentelemetry/sdk-trace-node";
+import type { NodeTracerProvider } from "@opentelemetry/sdk-trace-node";
 
+import privateTrace from "./private-trace.cjs";
 import {
   ContentCaptureMode,
   captureContentFor,
@@ -796,6 +794,7 @@ export class StructSDK {
       if (hasAppTracer) {
         this._appTracerProvider = tracerProvider;
       } else {
+        const { NodeTracerProvider, BatchSpanProcessor } = privateTrace.loadPrivateTrace();
         const spanExporter = buildSpanExporter(target, this._internalLogger);
         if (startup?.sdk === this) startup.exporters.push(spanExporter);
         const SpanBatch = (target.preload && startup?.batches?.BatchSpanProcessor) || BatchSpanProcessor;

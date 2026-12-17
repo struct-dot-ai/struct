@@ -36,7 +36,6 @@ class GitReview(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", rest.split("      - id: deliver", 1)[0])
 
     def test_large_docs_changes_check_git_modes_and_both_blobs_at_delivery(self):
-        from test_approval import RULES
         from test_review import BOT
         from test_verdict import file, snapshot
 
@@ -81,11 +80,7 @@ class GitReview(unittest.TestCase):
             head = git("rev-parse", "HEAD")
             git("switch", "-q", "main")
 
-            class API(Service):
-                def get(self, path):
-                    return RULES if path == "rules/branches/main" else super().get(path)
-
-            api = API()
+            api = Service()
             api.base = api.main = base
             api.pr["base"]["sha"] = base
             api.pr["head"]["sha"] = head

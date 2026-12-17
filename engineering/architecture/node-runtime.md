@@ -14,6 +14,7 @@ covers:
   - sdks/node/src/observations/transform-thread*.ts
   - sdks/node/src/otel-factories.ts
   - sdks/node/src/otel-bindings.cjs
+  - sdks/node/src/private-trace.cjs
   - sdks/node/scripts/bundle-otlp-serializers.mjs
   - sdks/node/scripts/dev.mjs
   - sdks/node/scripts/startup-timeouts.mjs
@@ -37,9 +38,13 @@ Bind their timeouts to unreferenced Node timers at build time, without replacing
 global timer or changing the deadline. A callback supplied by the app still uses its
 own timers. The ordinary SDK entry and app-managed factories do not load this bundle.
 
-On POSIX, the development wrapper watches serializer, binding and startup outputs in
-each module format. When the compiler replaces an output, run the bundler
-synchronously to restore all bundles. A bundling failure must stop the compiler
+Bundle the private trace provider separately from the metric bindings. A tracer can
+replace a provider constructor at module load without registering a global provider.
+Keep the OpenTelemetry API external so the private provider sees the app's context.
+
+On POSIX, the development wrapper watches the serializers, metric bindings, startup
+processors and private provider in each module format. When the compiler replaces an
+output, run the bundler synchronously to restore all eight files. A bundling failure must stop the compiler
 and exit with an error. Stopping the wrapper must also stop the compiler.
 
 Verified by: [development rebuild and shutdown probe](../../sdks/node/scripts/dev-smoke.mjs)

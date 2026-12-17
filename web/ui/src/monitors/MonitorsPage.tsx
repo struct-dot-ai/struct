@@ -11,6 +11,7 @@ export type MonitorsTabProps = { tabs: ReactNode };
 type MonitorTab = { id: string; label: string; Content: ComponentType<MonitorsTabProps> };
 export const monitorTabs = {
   monitors: { id: 'monitors', label: 'Monitors' },
+  synthetics: { id: 'synthetics', label: 'Synthetics' },
   firings: { id: 'firings', label: 'Firings' },
   notifications: { id: 'notifications', label: 'Notifications' },
 } as const;

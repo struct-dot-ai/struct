@@ -54,7 +54,7 @@ function visit(id = group.id, permission: 'admin' | 'member' | 'configure' = 'ad
   const view = render(
     <SessionContext
       value={{
-        key: 'sample',
+        csrf: 'sample',
         me: { ...ME, permission },
         signal: controller.signal,
         signOut: vi.fn(),
@@ -91,7 +91,7 @@ describe('Notifications', () => {
     let attempts = 0;
     stubServer(() => (++attempts === 1 ? json(403, {}) : json(200, { groups: [] })));
     visit();
-    expect(await screen.findByText('This key does not have access.')).toBeInTheDocument();
+    expect(await screen.findByText('Your role does not allow this.')).toBeInTheDocument();
     expect(screen.queryByText('New group')).not.toBeInTheDocument();
     fireEvent.click(button('Try again'));
     expect(await screen.findByText('No notification groups')).toBeInTheDocument();

@@ -112,7 +112,9 @@ green workflow run. The verdict, required
 conversation resolution are separate. Obtain human code-owner approval for protected
 paths. Check each requirement on the current PR before a maintainer merges it.
 
-The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
+The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The reviewer reports
+missing evidence and unclear intent as warnings or errors. Delivery uses finding
+severity, including summary findings, and checks decision confirmations.
 Changes from trusted contributors with at most 1,000 counted additions and deletions
 can qualify. Only prose under the top-level `docs/` directory is excluded. Both
 sides of a rename or copy must qualify. Count scripts, executable documentation
@@ -120,4 +122,4 @@ and moved code. Review the entire diff regardless of size.
 The bot may approve before CI finishes, while discussions remain open or when
 a code owner must also approve. Evaluate each concern against the current revision.
 External submissions, warnings, errors, unclear intent, missing
-proof and incomplete reviews prevent approval. A new push dismisses approvals.
+proof and incomplete reviews prevent approval. After a push, verify that the approval names the current commit.

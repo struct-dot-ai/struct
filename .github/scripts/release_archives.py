@@ -272,7 +272,13 @@ def check_wheel(path, stem, approved):
 def node_outputs():
     # tshy emits the two module formats from the same source tree. Its -cjs
     # overrides replace the matching .ts outputs in the CommonJS build.
-    outputs = {"package.json", "otel-bindings.cjs", "otel-bindings.d.cts"}
+    outputs = {
+        "package.json",
+        "otel-bindings.cjs",
+        "otel-bindings.d.cts",
+        "private-trace.cjs",
+        "private-trace.d.cts",
+    }
     for source in (NODE / "src").rglob("*.ts"):
         module = source.relative_to(NODE / "src")
         outputs.update(module.with_suffix(s).as_posix() for s in (".js", ".d.ts"))
@@ -375,6 +381,15 @@ def check_npm(files, name, version):
         require(
             files[base + "otel-bindings.cjs"].startswith(metric_banner + runtime),
             "missing metric serializer attribution or esbuild runtime license",
+        )
+        trace_banner = (
+            b"/*! Copyright The OpenTelemetry Authors\n"
+            b" * SPDX-License-Identifier: Apache-2.0\n"
+            b" * Modified by Struct to isolate the private trace provider from module load hooks.\n */\n"
+        )
+        require(
+            files[base + "private-trace.cjs"].startswith(trace_banner + runtime),
+            "missing private trace attribution or esbuild runtime license",
         )
         if folder == "commonjs":
             require(
