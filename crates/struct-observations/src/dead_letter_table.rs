@@ -8,8 +8,8 @@
 //! with the consumer's backoff: the wait doubles from one second to thirty, each sleep a random
 //! half to all of it, and each failure is logged at WARN, or at ERROR once its oldest letter has
 //! waited [`settings::ALERT_AFTER`]. A dead letter is never dropped once admitted, and a retry
-//! takes none of the next minute's allowance: it writes rows already counted, and ClickHouse drops
-//! the same bytes sent again. Dead letters are written at least once, as on the cloud's topic: a
+//! consumes no additional allowance: it writes rows already counted, and ClickHouse drops the same
+//! bytes sent again. Dead letters are written at least once, as on the cloud's topic: a
 //! batch sent again after the consumer died carries its new arrival time and place in the channel,
 //! so its dead letters are stored again. Telling them apart needs an identity for the batch that
 //! survives a resend, which the sender would supply.

@@ -132,10 +132,11 @@ insert of up to 16 MiB of rows, or one larger row alone, with at most 32 inserts
 owns each group's retries: a failed insert is sent again with the same bytes, so ClickHouse drops it
 if an earlier attempt was stored, and each sleep is a random half to all of a wait that doubles from
 one second to thirty. Failures are logged at WARN, and at ERROR once the group's oldest letter has
-waited five minutes. A batch waiting on any write past five minutes is logged at ERROR too. The
-per-minute dead-letter allowance counts each letter once, when it is admitted: a retry resends rows
-already counted and takes none of a later minute's allowance. Stopping the table stops its inserts,
-and their letters resolve as not acknowledged.
+waited five minutes. A batch waiting on any write past five minutes is logged at ERROR too.
+Retries consume no additional per-minute dead-letter allowance: they resend rows already counted. A
+refused letter submitted after its admission minute, because it waited for queue space, also counts
+against the minute it is submitted in. Stopping the table stops its inserts, and their letters
+resolve as not acknowledged.
 
 See `native_batches_reach_clickhouse_with_no_queue` and
 `dead_letters_wait_their_turn_and_the_batch_waits_for_them`.
