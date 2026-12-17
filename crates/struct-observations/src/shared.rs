@@ -36,7 +36,8 @@ pub enum Elsewhere {
 pub trait SharedSeeds: Send + Sync + 'static {
     /// Before this writer writes `seeds`: what the others have done with each, in order. A seed
     /// answered `New` or `MaybeStored` is this writer's until it calls [`SharedSeeds::done`].
-    /// An error is asked again later, as `Writing` is.
+    /// An error is asked again later, as `Writing` is. So is an answer for a different number of
+    /// seeds, after the writer calls `done` for each seed it answered `New` or `MaybeStored`.
     fn before_write<'a>(
         &'a self,
         seeds: &'a [[u8; 16]],

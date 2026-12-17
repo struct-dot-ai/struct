@@ -246,7 +246,10 @@ impl ClickHouse {
             let mut plain = self.clone();
             plain.combine = None;
             plain.shared = None;
-            Combiner::start(plain, *combine, self.shared.clone())
+            match self.shared.clone() {
+                Some(shared) => Combiner::start_sharing(plain, *combine, shared),
+                None => Combiner::start(plain, *combine),
+            }
         }))
     }
 
