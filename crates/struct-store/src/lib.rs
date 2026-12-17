@@ -20,6 +20,8 @@ pub mod dashboards;
 pub mod evaluations;
 #[cfg(feature = "api")]
 pub mod keys;
+#[cfg(feature = "api")]
+pub mod metric_scrape;
 mod migrate;
 #[cfg(feature = "api")]
 pub mod monitoring;
@@ -43,6 +45,8 @@ pub use band_training::{
 pub use evaluations::PgEvaluationStore;
 #[cfg(feature = "api")]
 pub use keys::PgKeyStore;
+#[cfg(feature = "api")]
+pub use metric_scrape::PgScrapeStore;
 pub use migrate::{migrate, migrate_with, MigrateError, MigrateOptions, MigrationReport, MIGRATOR};
 #[cfg(feature = "api")]
 pub use monitoring::PgMonitorStore;

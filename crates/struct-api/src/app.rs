@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use struct_scrape::Scrapes;
+
 use crate::accounts::Accounts;
 use crate::auth::signing::{SigningSecret, Verifier};
 use crate::dashboards::Dashboards;
@@ -92,6 +94,7 @@ struct Inner {
     slos: OnceLock<Slos>,
     dashboards: OnceLock<Dashboards>,
     accounts: OnceLock<Accounts>,
+    scrapes: OnceLock<Scrapes>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -122,6 +125,7 @@ impl App {
             slos: OnceLock::new(),
             dashboards: OnceLock::new(),
             accounts: OnceLock::new(),
+            scrapes: OnceLock::new(),
         }))
     }
 
@@ -190,6 +194,9 @@ impl App {
         }
         if self.dashboards().is_none() {
             missing.push("the saved dashboards");
+        }
+        if self.scrapes().is_none() {
+            missing.push("the metric scrape endpoints");
         }
         missing
     }
@@ -321,5 +328,17 @@ impl App {
     /// The SLOs, if the server was given them.
     pub fn slos(&self) -> Option<&Slos> {
         self.0.slos.get()
+    }
+
+    /// Serve the metric scrape endpoints' routes from these. Given once, when the server is put
+    /// together; a second call changes nothing.
+    pub fn with_scrapes(self, scrapes: Scrapes) -> Self {
+        let _ = self.0.scrapes.set(scrapes);
+        self
+    }
+
+    /// The metric scrape endpoints, if the server was given them.
+    pub fn scrapes(&self) -> Option<&Scrapes> {
+        self.0.scrapes.get()
     }
 }
