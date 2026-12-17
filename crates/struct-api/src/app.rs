@@ -16,6 +16,7 @@ use crate::store::monitoring::{Monitoring, Network};
 use crate::store::slos::Slos;
 use crate::store::telemetry::Telemetry;
 use crate::store::KeyStore;
+use crate::synthetic::Synthetics;
 use crate::time::Clock;
 
 /// Controls creation only. Keep all verification secrets when pausing issuance.
@@ -93,6 +94,8 @@ struct Inner {
     slos: OnceLock<Slos>,
     dashboards: OnceLock<Dashboards>,
     scrapes: OnceLock<Scrapes>,
+    /// The synthetic monitors, given with [`App::with_synthetics`].
+    synthetics: OnceLock<Synthetics>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -123,6 +126,7 @@ impl App {
             slos: OnceLock::new(),
             dashboards: OnceLock::new(),
             scrapes: OnceLock::new(),
+            synthetics: OnceLock::new(),
         }))
     }
 
@@ -139,6 +143,18 @@ impl App {
             .monitor_catalog
             .get()
             .unwrap_or_else(|| MonitorCatalog::own())
+    }
+
+    /// Serve the synthetic monitor routes from these. Given once, when the server is put together;
+    /// a second call changes nothing.
+    pub fn with_synthetics(self, synthetics: Synthetics) -> Self {
+        let _ = self.0.synthetics.set(synthetics);
+        self
+    }
+
+    /// The synthetic monitors, once given.
+    pub fn synthetics(&self) -> Option<&Synthetics> {
+        self.0.synthetics.get()
     }
 
     /// Serve the Observation routes from these services. Given once, when the server is put
@@ -194,6 +210,9 @@ impl App {
         }
         if self.scrapes().is_none() {
             missing.push("the metric scrape endpoints");
+        }
+        if self.0.synthetics.get().is_none() {
+            missing.push("the synthetic monitors");
         }
         missing
     }
