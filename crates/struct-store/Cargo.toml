@@ -83,5 +83,9 @@ name = "dashboards_postgres"
 required-features = ["api"]
 
 [[test]]
+name = "slos_postgres"
+required-features = ["api"]
+
+[[test]]
 name = "band_training_postgres"
 required-features = ["band-training"]

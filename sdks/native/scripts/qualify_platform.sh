@@ -43,7 +43,7 @@ fetch uv run --locked --no-sync --with maturin==1.16.0 maturin --version
 
 # Real reads through the real adapter, required, so no test can quietly skip.
 $maturin --features adapter-test-surface
-STRUCT_SDK_NATIVE_REQUIRE_ADAPTER=1 STRUCT_SDK_NATIVE_REQUIRE_COMPILED=1 uv run --no-sync pytest tests -q
+STRUCT_SDK_NATIVE_REQUIRE_ADAPTER=1 STRUCT_SDK_NATIVE_REQUIRE_COMPILED=1 uv run --no-sync pytest tests -q --durations=30
 
 # The module as published, without the test surface, under the SDK's public init. Only the
 # SDK's base dependencies are installed, so the fastapi and ddtrace cases skip, as do the
@@ -53,7 +53,7 @@ cd ../..
 STRUCT_OBSERVATIONS_REQUIRE_NATIVE=1 uv run --no-project \
   --with-editable ./sdks/python \
   --with-editable ./sdks/native --with pytest \
-  python -m pytest -q -rs \
+  python -m pytest -q -rs --durations=30 \
   sdks/python/tests/test_observation_init.py \
   sdks/python/tests/test_observation_init_native.py \
   sdks/python/tests/test_observation_outputs_native.py \

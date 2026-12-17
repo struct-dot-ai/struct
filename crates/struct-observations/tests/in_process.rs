@@ -14,7 +14,7 @@ use struct_observation_codec::format2::{
 use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
 use struct_observations::channel::{channel, ChannelSource, NotAcknowledged, SendError};
 use struct_observations::clickhouse::{
-    CatalogCache, ClickHouse, Settings, INSERTS_IN_FLIGHT, INSERT_BYTES_IN_FLIGHT,
+    CatalogCache, ClickHouse, Flush, Settings, INSERTS_IN_FLIGHT, INSERT_BYTES_IN_FLIGHT,
 };
 use struct_observations::collector::CollectorSink;
 use struct_observations::dead_letter_table::{self, ClickHouseDeadLetters};
@@ -697,6 +697,53 @@ async fn batches_in_flight_share_one_query_and_the_fixed_window() {
     );
     assert!(
         target.contains("async_insert_use_adaptive_busy_timeout=0"),
+        "{target}"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adaptive_flush_replaces_the_fixed_window_in_every_insert() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_permits(settings(&endpoint), INSERTS_IN_FLIGHT)
+            .unwrap()
+            .flushing(Flush::Adaptive {
+                max_ms: 1_000,
+                max_bytes: 64 << 20,
+            }),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_typed(
+        &endpoint,
+        source,
+        run::Window::default(),
+        typed,
+        std::future::pending(),
+    );
+    let written = sender
+        .send(batch(ONE_INT, &[300]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    let target = &inserts[0].target;
+    for setting in [
+        "async_insert=1",
+        "wait_for_async_insert=1",
+        "async_insert_deduplicate=1",
+        "async_insert_busy_timeout_max_ms=1000",
+        "async_insert_use_adaptive_busy_timeout=1",
+        "async_insert_max_data_size=67108864",
+    ] {
+        assert!(target.contains(setting), "{setting} in {target}");
+    }
+    assert!(!target.contains("=3000"), "{target}");
+    assert!(
+        !target.contains("async_insert_use_adaptive_busy_timeout=0"),
         "{target}"
     );
     drop(sender);

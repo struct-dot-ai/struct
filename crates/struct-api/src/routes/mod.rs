@@ -24,6 +24,12 @@ pub(crate) mod observations;
 mod observations_previews;
 mod observations_reads;
 mod observations_runtime;
+mod slos;
+mod slos_alerts;
+mod slos_budget;
+mod slos_burn;
+mod slos_ownership;
+mod slos_reads;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
@@ -80,7 +86,7 @@ pub fn built() -> &'static [Built] {
         let read_dashboards = |responses| scoped(Scope::DashboardsRead, None, responses);
         let write_dashboards = |body, responses| scoped(Scope::DashboardsWrite, body, responses);
         let saved: &[(u16, &str)] = &[(200, "DashboardSaveResult")];
-        vec![
+        let mut built = vec![
             Built {
                 method: Method::POST,
                 path: "/ingest-keys/",
@@ -663,7 +669,9 @@ pub fn built() -> &'static [Built] {
                 handler: dashboards::list_folders,
                 declares: admin(None, &[(200, "DashboardFolderList")]),
             },
-        ]
+        ];
+        built.extend(slos::routes());
+        built
     })
 }
 

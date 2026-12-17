@@ -71,7 +71,7 @@ try {
   console.log(pack.filename, pack.files.length, 'files,', pack.size, 'bytes');
   execFileSync(
     process.execPath,
-    ['--test', 'tests/profiles.test.mjs', 'tests/generated-clients.test.mjs'],
+    ['--test', 'tests/profiles.test.mjs', 'tests/generated-clients.test.mjs', 'tests/skill-sources.test.mjs'],
     {
       stdio: 'inherit',
       env: { ...process.env, STRUCT_TEST_BIN: join(temp, 'node_modules', '.bin', 'struct') },

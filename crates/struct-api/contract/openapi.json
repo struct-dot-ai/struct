@@ -7406,6 +7406,809 @@
         "x-struct-credential": "key:monitors:read"
       }
     },
+    "/slos": {
+      "get": {
+        "operationId": "list_slos_slos_get",
+        "description": "List SLOs, optionally filtering by exact service.",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloValidation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
+      },
+      "post": {
+        "operationId": "create_slo_slos_post",
+        "description": "Create an SLO and its two burn alerts.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SloCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Slo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid definition, selector or alert settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInvalidWrite"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting name or concurrent change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloConflict"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloTooLarge"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloValidation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Unsupported filter or check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotImplemented"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloSaveUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    60
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:write"
+      }
+    },
+    "/slos/preview": {
+      "post": {
+        "operationId": "preview_slo_slos_preview_post",
+        "description": "Evaluate a draft over seven days without storing an SLO or writing alerts.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SloPreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid definition, selector or alert settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInvalid"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloTooLarge"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloValidation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Unsupported filter or check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotImplemented"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
+      }
+    },
+    "/slos/panel": {
+      "get": {
+        "operationId": "get_slo_panel_slos_panel_get",
+        "description": "Supply exactly one nonempty selector: sloId or service. Empty values are absent. No match returns an empty list.",
+        "parameters": [
+          {
+            "name": "sloId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 36
+            }
+          },
+          {
+            "name": "service",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloPanel"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid definition, selector or alert settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInvalid"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloValidation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
+      }
+    },
+    "/slos/{slo_id}": {
+      "get": {
+        "operationId": "get_slo_slos__slo_id__get",
+        "description": "Read one SLO, its budget and alert history.",
+        "parameters": [
+          {
+            "name": "slo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/]+$",
+              "description": "Opaque identifier in one decoded path segment."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloDetail"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SLO not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotFound"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
+      },
+      "patch": {
+        "operationId": "update_slo_slos__slo_id__patch",
+        "description": "Apply changes to an SLO and reconcile its burn alerts.",
+        "parameters": [
+          {
+            "name": "slo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/]+$",
+              "description": "Opaque identifier in one decoded path segment."
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SloUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Slo"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid definition, selector or alert settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInvalidWrite"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Insufficient scope",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloScopeRequired"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SLO not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotFound"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting name or concurrent change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUpdateConflict"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloTooLarge"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloValidation"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "Unsupported filter or check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotImplemented"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloSaveUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1,
+                    60
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:write"
+      },
+      "delete": {
+        "operationId": "delete_slo_slos__slo_id__delete",
+        "description": "Delete the owned burn alerts before removing the SLO. A repeated delete returns 404.",
+        "parameters": [
+          {
+            "name": "slo_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/]+$",
+              "description": "Opaque identifier in one decoded path segment."
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "deleted": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "deleted"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing, invalid or unsupported credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnauthorized"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SLO not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloNotFound"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting name or concurrent change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloDeleteConflict"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal Server Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloInternal"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or timed out. A timeout does not establish whether a change was saved.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SloUnavailable"
+                }
+              }
+            },
+            "headers": {
+              "Retry-After": {
+                "description": "When supplied, seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer",
+                  "enum": [
+                    1
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-struct-status": "first_release",
+        "x-struct-credential": "admin"
+      }
+    },
     "/notification-groups/": {
       "get": {
         "operationId": "list_notification_groups_notification_groups__get",
@@ -16028,6 +16831,2183 @@
         "type": "object",
         "required": [
           "silencedUntil"
+        ]
+      },
+      "Slo": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "Trimmed before saving. Must not be blank."
+          },
+          "service": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S",
+            "description": "Service whose server spans are counted. Trimmed and nonblank."
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "type": "string",
+            "enum": [
+              "availability",
+              "latency"
+            ]
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 99.999,
+            "multipleOf": 0.001
+          },
+          "windowDays": {
+            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 7
+              },
+              {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 30
+              },
+              {
+                "type": "integer",
+                "minimum": 90,
+                "maximum": 90
+              }
+            ],
+            "description": "Rolling window: 7, 30 or 90 days. Latency supports at most 30."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "notificationGroupIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "noDataBehavior": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ignore",
+                  "resolve",
+                  "alert"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noDataThresholdSeconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 86400
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloAlert"
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Fast then slow. Each entry is present even if its monitor is missing.",
+            "prefixItems": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "fast"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "slow"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              }
+            ]
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "service",
+          "filter",
+          "indicator",
+          "latencyThresholdMs",
+          "targetPercent",
+          "windowDays",
+          "enabled",
+          "notificationGroupIds",
+          "noDataBehavior",
+          "noDataThresholdSeconds",
+          "alerts",
+          "createdBy",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "SloAlert": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fast",
+              "slow"
+            ]
+          },
+          "monitorId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning",
+              "critical"
+            ]
+          },
+          "burnRate": {
+            "type": "number"
+          },
+          "budgetPercent": {
+            "type": "number"
+          },
+          "longWindowSeconds": {
+            "type": "integer"
+          },
+          "shortWindowSeconds": {
+            "type": "integer"
+          },
+          "cadenceSeconds": {
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "silencedUntil": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "monitorId",
+          "name",
+          "severity",
+          "burnRate",
+          "budgetPercent",
+          "longWindowSeconds",
+          "shortWindowSeconds",
+          "cadenceSeconds",
+          "enabled",
+          "state",
+          "silencedUntil"
+        ],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "const": "fast"
+              },
+              "burnRate": {
+                "type": "number",
+                "minimum": 14.4,
+                "maximum": 14.4
+              },
+              "longWindowSeconds": {
+                "const": 3600
+              },
+              "shortWindowSeconds": {
+                "const": 300
+              },
+              "cadenceSeconds": {
+                "enum": [
+                  300
+                ]
+              }
+            },
+            "additionalProperties": true
+          },
+          {
+            "properties": {
+              "kind": {
+                "const": "slow"
+              },
+              "burnRate": {
+                "type": "number",
+                "minimum": 6,
+                "maximum": 6
+              },
+              "longWindowSeconds": {
+                "const": 21600
+              },
+              "shortWindowSeconds": {
+                "const": 1800
+              },
+              "cadenceSeconds": {
+                "enum": [
+                  300,
+                  3600
+                ]
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      },
+      "SloBudget": {
+        "type": "object",
+        "properties": {
+          "asOf": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "windowStart": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bad": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allowedBad": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attainedPercent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budgetLeftPercent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "burn1h": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "burn6h": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "exhaustedInSeconds": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "asOf",
+          "windowStart",
+          "total",
+          "bad",
+          "allowedBad",
+          "attainedPercent",
+          "budgetLeftPercent",
+          "burn1h",
+          "burn6h",
+          "exhaustedInSeconds",
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "Read failures set error and leave measurements null. Zero requests and an unread window are distinct. Remaining budget can be negative."
+      },
+      "SloBudgetPoint": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "budgetLeftPercent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "at",
+          "budgetLeftPercent"
+        ],
+        "additionalProperties": false
+      },
+      "SloBurnPoint": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "burn1h": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "burn6h": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "at",
+          "burn1h",
+          "burn6h"
+        ],
+        "additionalProperties": false
+      },
+      "SloConflict": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "slo_busy",
+                      "slo_name_taken"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloCreate": {
+        "type": "object",
+        "properties": {
+          "service": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S",
+            "description": "Service whose server spans are counted. Trimmed and nonblank."
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "type": "string",
+            "enum": [
+              "availability",
+              "latency"
+            ],
+            "default": "availability"
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 99.999,
+            "multipleOf": 0.001
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "Trimmed before saving. Must not be blank."
+          },
+          "windowDays": {
+            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 7
+              },
+              {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 30
+              },
+              {
+                "type": "integer",
+                "minimum": 90,
+                "maximum": 90
+              }
+            ],
+            "description": "Rolling window: 7, 30 or 90 days. Latency supports at most 30.",
+            "default": 30
+          },
+          "fastBurnSeverity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning",
+              "critical"
+            ],
+            "default": "critical"
+          },
+          "slowBurnSeverity": {
+            "type": "string",
+            "enum": [
+              "info",
+              "warning",
+              "critical"
+            ],
+            "default": "warning"
+          },
+          "noDataBehavior": {
+            "type": "string",
+            "enum": [
+              "ignore",
+              "resolve",
+              "alert"
+            ],
+            "default": "alert"
+          },
+          "noDataThresholdSeconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 86400,
+            "default": 600
+          },
+          "notificationGroupIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "maxItems": 10,
+            "contains": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "description": "Existing notification group IDs. Trimmed, empty entries discarded and duplicates removed; at least one must remain."
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          }
+        },
+        "required": [
+          "service",
+          "targetPercent",
+          "name",
+          "notificationGroupIds"
+        ],
+        "additionalProperties": false,
+        "description": "Canonical JSON fields. Latency requires latencyThresholdMs. Availability ignores it after validation.",
+        "anyOf": [
+          {
+            "properties": {
+              "indicator": {
+                "const": "availability"
+              }
+            },
+            "additionalProperties": true
+          },
+          {
+            "required": [
+              "indicator",
+              "latencyThresholdMs"
+            ],
+            "properties": {
+              "indicator": {
+                "const": "latency"
+              },
+              "latencyThresholdMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              "windowDays": {
+                "maximum": 30
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      },
+      "SloDeleteConflict": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "slo_busy"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloDetail": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "Trimmed before saving. Must not be blank."
+          },
+          "service": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S",
+            "description": "Service whose server spans are counted. Trimmed and nonblank."
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "type": "string",
+            "enum": [
+              "availability",
+              "latency"
+            ]
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 99.999,
+            "multipleOf": 0.001
+          },
+          "windowDays": {
+            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 7
+              },
+              {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 30
+              },
+              {
+                "type": "integer",
+                "minimum": 90,
+                "maximum": 90
+              }
+            ],
+            "description": "Rolling window: 7, 30 or 90 days. Latency supports at most 30."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "notificationGroupIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "noDataBehavior": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ignore",
+                  "resolve",
+                  "alert"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noDataThresholdSeconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 86400
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloAlert"
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Fast then slow. Each entry is present even if its monitor is missing.",
+            "prefixItems": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "fast"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "slow"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              }
+            ]
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budget": {
+            "$ref": "#/components/schemas/SloBudget"
+          },
+          "firstCountedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budgetSeries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloBudgetPoint"
+            }
+          },
+          "burnSeries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloBurnPoint"
+            },
+            "maxItems": 72
+          },
+          "usedBy": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloUsedBy"
+            },
+            "maxItems": 5
+          },
+          "firings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloFiring"
+            },
+            "maxItems": 100,
+            "description": "Both alerts over the last 30 days, newest first."
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "service",
+          "filter",
+          "indicator",
+          "latencyThresholdMs",
+          "targetPercent",
+          "windowDays",
+          "enabled",
+          "notificationGroupIds",
+          "noDataBehavior",
+          "noDataThresholdSeconds",
+          "alerts",
+          "createdBy",
+          "createdAt",
+          "updatedAt",
+          "budget",
+          "firstCountedAt",
+          "budgetSeries",
+          "burnSeries",
+          "usedBy",
+          "firings"
+        ],
+        "additionalProperties": false
+      },
+      "SloFiring": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MonitorFiringListItem"
+          },
+          {
+            "required": [
+              "endedAt",
+              "queryValue",
+              "evaluationDetails",
+              "groupDimensions",
+              "recoveringSince",
+              "recoveryClearSeconds",
+              "missingSince",
+              "monitorDeleted",
+              "severity",
+              "syntheticMonitorId"
+            ],
+            "properties": {
+              "severity": {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ]
+              },
+              "syntheticMonitorId": {
+                "type": "null"
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      },
+      "SloInternal": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "const": "Internal Server Error"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloInvalid": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "invalid_slo"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloInvalidWrite": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "invalid_slo"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "invalid_condition"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "errors": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "errors"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "presentation_required"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "errors": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "suggestedPresentation": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "errors",
+                  "suggestedPresentation"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "monitor_check_too_heavy",
+                      "monitor_check_failed"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "retryable": {
+                    "const": false
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "retryable"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloList": {
+        "type": "object",
+        "properties": {
+          "slos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloSummary"
+            }
+          }
+        },
+        "required": [
+          "slos"
+        ],
+        "additionalProperties": false
+      },
+      "SloNotFound": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "const": "SLO not found"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloNotImplemented": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "not_built_yet"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloPanel": {
+        "type": "object",
+        "properties": {
+          "slos": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloPanelItem"
+            }
+          }
+        },
+        "required": [
+          "slos"
+        ],
+        "additionalProperties": false
+      },
+      "SloPanelItem": {
+        "type": "object",
+        "properties": {
+          "slo": {
+            "$ref": "#/components/schemas/SloSummary"
+          },
+          "budgetSeries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloBudgetPoint"
+            }
+          }
+        },
+        "required": [
+          "slo",
+          "budgetSeries"
+        ],
+        "additionalProperties": false
+      },
+      "SloPreview": {
+        "type": "object",
+        "properties": {
+          "since": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "bad": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "attainedPercent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "points": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloBurnPoint"
+            },
+            "maxItems": 84
+          },
+          "fastFirings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloPreviewFiring"
+            }
+          },
+          "slowFirings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloPreviewFiring"
+            }
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "since",
+          "until",
+          "total",
+          "bad",
+          "attainedPercent",
+          "points",
+          "fastFirings",
+          "slowFirings",
+          "error"
+        ],
+        "additionalProperties": false,
+        "description": "A failed read still returns 200 with error, null totals and attainment, and empty arrays."
+      },
+      "SloPreviewFiring": {
+        "type": "object",
+        "properties": {
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "peakBurn": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "startedAt",
+          "endedAt",
+          "peakBurn"
+        ],
+        "additionalProperties": false
+      },
+      "SloPreviewRequest": {
+        "type": "object",
+        "properties": {
+          "service": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S",
+            "description": "Service whose server spans are counted. Trimmed and nonblank."
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "type": "string",
+            "enum": [
+              "availability",
+              "latency"
+            ],
+            "default": "availability"
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 99.999,
+            "multipleOf": 0.001
+          }
+        },
+        "required": [
+          "service",
+          "targetPercent"
+        ],
+        "additionalProperties": false,
+        "description": "Canonical JSON fields. Latency requires latencyThresholdMs. Availability ignores it after validation.",
+        "anyOf": [
+          {
+            "properties": {
+              "indicator": {
+                "const": "availability"
+              }
+            },
+            "additionalProperties": true
+          },
+          {
+            "required": [
+              "indicator",
+              "latencyThresholdMs"
+            ],
+            "properties": {
+              "indicator": {
+                "const": "latency"
+              },
+              "latencyThresholdMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              }
+            },
+            "additionalProperties": true
+          }
+        ]
+      },
+      "SloSaveUnavailable": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "server_busy",
+                      "credential_store_unavailable"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "const": "Request timed out"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "monitor_check_unavailable"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "retryable": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "code",
+                  "message",
+                  "retryable"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloScopeRequired": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "api_key_scope_required"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 100,
+            "pattern": "\\S",
+            "description": "Trimmed before saving. Must not be blank."
+          },
+          "service": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S",
+            "description": "Service whose server spans are counted. Trimmed and nonblank."
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "type": "string",
+            "enum": [
+              "availability",
+              "latency"
+            ]
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 99.999,
+            "multipleOf": 0.001
+          },
+          "windowDays": {
+            "type": "integer",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 7,
+                "maximum": 7
+              },
+              {
+                "type": "integer",
+                "minimum": 30,
+                "maximum": 30
+              },
+              {
+                "type": "integer",
+                "minimum": 90,
+                "maximum": 90
+              }
+            ],
+            "description": "Rolling window: 7, 30 or 90 days. Latency supports at most 30."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "notificationGroupIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          },
+          "noDataBehavior": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ignore",
+                  "resolve",
+                  "alert"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noDataThresholdSeconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 86400
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "alerts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SloAlert"
+            },
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "Fast then slow. Each entry is present even if its monitor is missing.",
+            "prefixItems": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "fast"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              },
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/SloAlert"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "slow"
+                      }
+                    },
+                    "additionalProperties": true
+                  }
+                ]
+              }
+            ]
+          },
+          "createdBy": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "budget": {
+            "$ref": "#/components/schemas/SloBudget"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "service",
+          "filter",
+          "indicator",
+          "latencyThresholdMs",
+          "targetPercent",
+          "windowDays",
+          "enabled",
+          "notificationGroupIds",
+          "noDataBehavior",
+          "noDataThresholdSeconds",
+          "alerts",
+          "createdBy",
+          "createdAt",
+          "updatedAt",
+          "budget"
+        ],
+        "additionalProperties": false
+      },
+      "SloTooLarge": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "request_too_large"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code",
+              "message"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloUnauthorized": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "const": "Unauthorized"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloUnavailable": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "server_busy",
+                      "credential_store_unavailable"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "const": "Request timed out"
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloUpdate": {
+        "type": "object",
+        "properties": {
+          "service": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "pattern": "\\S",
+                "description": "Service whose server spans are counted. Trimmed and nonblank."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000,
+                "description": "Comparisons on fields retained in span rollups. Service, span kind, status and duration are set by the SLO. Empty or blank clears the filter."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "indicator": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "availability",
+                  "latency"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latencyThresholdMs": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60000
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "targetPercent": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0.001,
+                "maximum": 99.999,
+                "multipleOf": 0.001
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "pattern": "\\S",
+                "description": "Trimmed before saving. Must not be blank."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windowDays": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 7,
+                    "maximum": 7
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 30
+                  },
+                  {
+                    "type": "integer",
+                    "minimum": 90,
+                    "maximum": 90
+                  }
+                ],
+                "description": "Rolling window: 7, 30 or 90 days. Latency supports at most 30."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fastBurnSeverity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "slowBurnSeverity": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "info",
+                  "warning",
+                  "critical"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noDataBehavior": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "ignore",
+                  "resolve",
+                  "alert"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noDataThresholdSeconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 60,
+                "maximum": 86400
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "notificationGroupIds": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "maxItems": 10,
+                "contains": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "description": "Existing notification group IDs. Trimmed, empty entries discarded and duplicates removed; at least one must remain."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "additionalProperties": false,
+        "description": "Omission preserves a field. Null clears filter and latencyThresholdMs; otherwise null preserves the stored value. Validate the resulting definition, not just the patch. Latency requires a threshold and at most 30 days; availability drops the threshold."
+      },
+      "SloUpdateConflict": {
+        "type": "object",
+        "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "enum": [
+                      "slo_busy",
+                      "slo_name_taken",
+                      "monitor_changed_during_check"
+                    ]
+                  },
+                  "message": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "SloUsedBy": {
+        "type": "object",
+        "properties": {
+          "route": {
+            "type": "string"
+          },
+          "bad": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "budgetPercent": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "route",
+          "bad",
+          "budgetPercent"
+        ],
+        "additionalProperties": false
+      },
+      "SloValidation": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/HTTPValidationError"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "detail": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ValidationError"
+                },
+                "minItems": 1,
+                "maxItems": 100
+              }
+            },
+            "required": [
+              "detail"
+            ],
+            "additionalProperties": false
+          }
         ]
       },
       "StartObservationPreviewRequest": {

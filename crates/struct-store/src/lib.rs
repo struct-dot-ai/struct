@@ -26,6 +26,8 @@ mod observation_catalog;
 #[cfg(feature = "api")]
 pub mod observations;
 mod schema;
+#[cfg(feature = "api")]
+pub mod slos;
 
 use sqlx::postgres::PgConnectOptions;
 
@@ -43,6 +45,8 @@ pub use monitoring::PgMonitorStore;
 #[cfg(feature = "api")]
 pub use observations::{InstallationTables, PgObservations, Surroundings};
 pub use schema::{InvalidSchemaName, Schema};
+#[cfg(feature = "api")]
+pub use slos::{PgSloStore, SloTurns};
 
 /// Connection options for `url`, directly or through PgBouncer in transaction mode.
 ///

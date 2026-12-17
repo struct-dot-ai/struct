@@ -55,6 +55,11 @@ names one, and null when some queries name one and others read every service. Bo
 condition can be read from the monitor. `kind` is never `synthetic` here: that is a synthetic check's
 alert rule, which one installation does not have.
 
+An SLO's two burn alerts carry its id under the `struct_slo_id` label. The monitor routes refuse
+(409) to create a monitor with that label, or to change or delete one that has it: change, turn off
+or delete the SLO instead (`/api/slos`). Changing only which notification groups a burn alert sends
+to, silencing it, and resolving or re-sending its firings stay open.
+
 | Route | Key | What it does | Reads, writes | Limits and exceptions |
 |---|---|---|---|---|
 | `POST /monitors/` | `monitors:write` | Creates a monitor: validates the body, admits a condition (decodes it, refuses what the evaluator cannot run, derives its window, cadence, group keys and threshold copy, and stores its canonical document), refuses one Struct can't check (this server's own refusal, below), holds it to the policy limits on what one check may read and, when it is enabled, runs one real check of it (below), checks the webhook addresses and the notification groups it attaches, and saves it with its first check jittered within a minute | reads `monitors`, `notification_groups`, ClickHouse; writes `monitors` | Returns 422 if `noDataThresholdSeconds` exceeds 2147483647. |

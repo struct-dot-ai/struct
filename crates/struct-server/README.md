@@ -35,15 +35,17 @@ holds a password.
 | `STRUCT_LISTEN_ADDRESS` | `0.0.0.0` | The IP address the server listens on |
 | `STRUCT_PORT` | `8080` | The HTTP port: the API, ingest (unless `STRUCT_INGEST_PORT` is set), `/readyz` and `/healthz`. `0` takes a free port, which the log names |
 | `STRUCT_INGEST_PORT` | Unset: ingest shares `STRUCT_PORT` | A port of ingest's own, with its own `/readyz` and `/healthz` |
-| `STRUCT_POSTGRES_URL` | Required | The PostgreSQL that holds the keys, monitors and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket |
+| `STRUCT_POSTGRES_URL` | Required | The PostgreSQL that holds the keys, monitors, SLOs and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket |
 | `STRUCT_POSTGRES_SCHEMA` | `struct` | The schema the tables live in, made if it is missing: lowercase letters, digits and underscores |
-| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below) |
+| `STRUCT_POSTGRES_CONNECTIONS` | `10` | The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below). A change of an SLO holds one while it writes on another, so with `1` every SLO change is refused as busy (409) |
 | `STRUCT_CLICKHOUSE_URL` | `http://127.0.0.1:8123` | ClickHouse's HTTP interface: `http://` or `https://`, a host and an optional port, and nothing else |
 | `STRUCT_CLICKHOUSE_USER` | `default` | The login the server uses on ClickHouse |
 | `STRUCT_CLICKHOUSE_PASSWORD` | Empty | That login's password |
 | `STRUCT_CLICKHOUSE_CA_FILE` | Unset: public certificate authorities only | With an `https://` `STRUCT_CLICKHOUSE_URL` only: a PEM file of certificate authorities that ClickHouse's certificate is also checked against, for a ClickHouse whose certificate a private authority signed. It is read before anything starts, and a file that is missing, can't be read or holds no usable certificate stops the start. The migrations, the API's reads, the Observation consumer's writes and the evaluator's checks all trust it |
 | `STRUCT_CLICKHOUSE_DATABASE` | `default` | The one database every role uses, made if it is missing: letters, digits and underscores. The migrations create the tables there, the Observation consumer writes there, and queries and monitors read it. Give the collector the same one |
 | `STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS` | `20` | How long a read someone waits on is sent again when ClickHouse refuses it at its login's query cap (`max_concurrent_queries_for_user`), 0 to 600; then it is answered busy (`503`). 0 answers busy at once. An upper bound: a call's own time cuts it to leave the read room to run (describe 5 s, the services list 20 s, a query or a monitor's check at most 30 s) |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | How long ClickHouse may hold Observation event and span inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory |
 | `STRUCT_COLLECTOR_URL` | `http://127.0.0.1:4318` | The OpenTelemetry collector's OTLP over HTTP endpoint, where ingest hands telemetry on |
 | `STRUCT_KAFKA_BROKERS` | Unset: ingest hands telemetry straight to the collector, and Observation batches to its in-process queue | A Kafka or Redpanda, as `host:port` pairs separated by commas. Ingest then writes OTLP telemetry and all-native Observation batches to its topics and answers once the brokers have them; the collector reads the telemetry into ClickHouse, and the Observation consumer the batches (Kafka, below) |
 | `STRUCT_KAFKA_TOPIC_PREFIX` | `struct-` | Put before the name of every topic and consumer group Struct uses there, so installations can share one Kafka: letters, digits, `.`, `_` and `-` |
@@ -96,8 +98,8 @@ Ingest and the API share one port by default: ingest's paths are `/v1/traces`, `
 `/v1/metrics` and `/v1/observations/batches`, and the API's are under `/api/`. An SDK and the
 command-line client can both be pointed at the same address.
 
-The API keeps the installation's keys, Observations, monitors, notification groups and the monitors'
-latest checks in PostgreSQL, and its telemetry routes read ClickHouse's database. A start that
+The API keeps the installation's keys, Observations, monitors, notification groups, the monitors'
+latest checks and the SLOs in PostgreSQL, and its telemetry routes read ClickHouse's database. A start that
 cannot give the API every one of these stores fails, naming the missing ones, rather than serve
 routes that would answer 500. Publishing Observations (`/api/observations/drafts/{id}/publish`)
 builds the configuration SDKs download in the background, retried every 5 seconds until it is

@@ -50,7 +50,7 @@ use struct_ql::results::{
     Measured, QueryAnswer, QueryAsk, QueryEnd, QueryOptions, QueryReply, QueryRun, QueryStep,
     WidenedStep,
 };
-use struct_ql::rollups::Routing;
+use struct_ql::rollups::{RollupSpec, Routing};
 use struct_ql::scope::ReadScope;
 use struct_ql::validate::{catalog_lookups, validate_condition, Catalog, Document, Validation};
 use struct_ql::{
@@ -255,9 +255,9 @@ fn sanitized(message: &str) -> String {
 /// read indices count too), whether its last failed read was refused for capacity, and what a log
 /// line says of that failure ([`super::QueryReadError::logged`]): never ClickHouse's words, which the
 /// answer carries.
-struct Ran {
-    end: QueryEnd,
-    planned: Vec<PlannedRead>,
+pub(crate) struct Ran {
+    pub(crate) end: QueryEnd,
+    pub(crate) planned: Vec<PlannedRead>,
     asked: Vec<Option<ReadRequest>>,
     busy: bool,
     logged: Option<String>,
@@ -267,6 +267,43 @@ struct Ran {
     summary: Option<ReadSummary>,
     /// Which limit of the read budget stopped the run, if one did.
     stop: Option<BudgetLimit>,
+}
+
+/// `run_query_document(doc, eval_time=now, catalog=catalog, budget_seconds=budget_seconds)`, for a
+/// caller that reads a document's result its own way: the document run read by read under its own
+/// budget, over the rollups in `catalog` (none: raw rows only), with the members of the named sets
+/// it reads and the installation's Observation encodings when the telemetry has a source of them.
+/// Refused as the query route refuses what the engine can't run.
+pub(crate) async fn run_document(
+    telemetry: &Telemetry,
+    installation: &str,
+    doc: QueryDoc,
+    now: DateTime<Utc>,
+    catalog: Vec<RollupSpec>,
+    budget_seconds: f64,
+) -> Result<Ran, ApiError> {
+    let named_sets = named_sets::of_queries(telemetry.named_sets(), &doc.queries, now, &*parser())
+        .map_err(|reason| not_built(format_args!("{reason}.")))?;
+    let now = Timestamp::from_unix_micros(now.timestamp_micros()).ok_or_else(ApiError::internal)?;
+    let routing = Routing { catalog, now };
+    let scope = telemetry.scope().clone();
+    let ran = run(
+        telemetry,
+        installation,
+        scope,
+        doc,
+        now,
+        QueryOptions {
+            named_sets,
+            rollups: Some(routing),
+            ..QueryOptions::default()
+        },
+        budget_seconds,
+        None,
+    )
+    .await?;
+    super::rollup_log::plans(&ran.planned);
+    Ok(ran)
 }
 
 /// The document's run, read by read, with `options` (the members of the named sets it reads, the
@@ -395,7 +432,7 @@ async fn run(
                     telemetry.reader.as_ref(),
                     statements,
                     deadline,
-                    CONDITION_TIME_BUDGET_SECONDS,
+                    budget_seconds,
                 )
                 .await;
                 query.resume_measured(

@@ -19,13 +19,16 @@ use struct_api::routes::monitor_evaluations::Evaluations;
 use struct_api::store::dashboards::{DashboardStore, MemoryDashboards};
 use struct_api::store::evaluations::MemoryEvaluationStore;
 use struct_api::store::monitoring::{Monitoring, SaveChecks, SystemResolver};
+use struct_api::store::slos::{MemorySloStore, Slos};
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_api::store::KeyStore;
 use struct_api::time::SystemClock;
 use struct_api::{ApiConfig, App, AppParts, InstallationKeys};
 use struct_mcp::McpConfig;
 use struct_store::dashboards::PgDashboardStore;
-use struct_store::{PgEvaluationStore, PgMonitorStore, PgObservations, Schema};
+use struct_store::{
+    PgEvaluationStore, PgMonitorStore, PgObservations, PgSloStore, Schema, SloTurns,
+};
 
 use crate::config::Config;
 use crate::logging::LogRole;
@@ -61,8 +64,9 @@ pub fn observations(pool: PgPool, schema: &Schema) -> Observations {
 }
 
 /// `app` with every store its routes read and write: the Observations, the monitors and
-/// notification groups, the monitors' latest checks and the saved dashboards in `pool`'s
-/// PostgreSQL, and telemetry in ClickHouse's database. Stores without PostgreSQL (the tests' fakes) keep those in memory.
+/// notification groups, the monitors' latest checks, the SLOs and the saved dashboards in `pool`'s
+/// PostgreSQL, and telemetry in ClickHouse's database. Stores without PostgreSQL (the tests' fakes)
+/// keep those in memory.
 ///
 /// With the Observations in PostgreSQL, returns their builder too, for the server to sweep. Fails,
 /// naming them, when a store the routes need is still missing, rather than serve routes that would
@@ -89,6 +93,11 @@ pub fn with_stores(
                 .with_evaluations(Evaluations::new(Arc::new(PgEvaluationStore::new(
                     pool.clone(),
                     schema.clone(),
+                ))))
+                .with_slos(Slos::new(Arc::new(PgSloStore::new(
+                    pool.clone(),
+                    schema.clone(),
+                    SloTurns::for_pool(pool),
                 ))));
             (app, Some(builder))
         }
@@ -99,7 +108,8 @@ pub fn with_stores(
                     webhook_networks: networks,
                     ..Monitoring::in_memory()
                 })
-                .with_evaluations(Evaluations::new(Arc::new(MemoryEvaluationStore::new())));
+                .with_evaluations(Evaluations::new(Arc::new(MemoryEvaluationStore::new())))
+                .with_slos(Slos::new(Arc::new(MemorySloStore::new())));
             (app, None)
         }
     };
@@ -242,6 +252,7 @@ mod tests {
                 "the monitors' latest checks",
                 "telemetry",
                 "the notification group test's senders",
+                "the SLOs",
                 "the saved dashboards"
             ]
         );

@@ -17,6 +17,7 @@ pub mod dashboards;
 pub mod evaluations;
 mod memory;
 pub mod monitoring;
+pub mod slos;
 pub mod telemetry;
 
 pub use memory::MemoryStore;

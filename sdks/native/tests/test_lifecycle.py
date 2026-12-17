@@ -173,6 +173,66 @@ def test_real_paired_return_unwind_and_recursion(app):
         assert runtime.close()
 
 
+def test_pydantic_method_live_return_and_validation_unwind(app):
+    exec(  # noqa: S102 — real Pydantic declaration for native discovery
+        """
+from pydantic import BaseModel, Field, ValidationError
+
+raised = []
+
+class Stock(BaseModel):
+    units: int = Field(ge=0)
+
+    def adjust(self, delta):
+        try:
+            return Stock(units=self.units + delta).units
+        except ValidationError as exc:
+            raised.append(exc)
+            raise
+""",
+        vars(app),
+    )
+    stock = app.Stock(units=7)
+    records = []
+    runtime = Lifecycle(records.append)
+    try:
+        source = paired(app, symbol="Stock.adjust", argument="delta", span=True)
+        activate(runtime, [observation(source)])
+
+        assert stock.adjust(3) == 10
+        with pytest.raises(app.ValidationError) as caught:
+            stock.adjust(-8)
+        assert caught.value is app.raised[0]
+        error = caught.value.errors()[0]
+        assert error["loc"] == ("units",)
+        assert error["type"] == "greater_than_equal"
+        assert error["input"] == -1
+
+        assert [r.completion for r in records] == [
+            "started", "complete", "started", "complete"
+        ]
+        first, returned, second, unwound = records
+        assert all(r.invocation_id is not None for r in records)
+        assert first.invocation_id == returned.invocation_id
+        assert second.invocation_id == unwound.invocation_id
+        assert first.invocation_id != second.invocation_id
+
+        assert fields(returned)["/on/0/capture/saved"] == 3
+        assert fields(returned)["/on/0/capture/terminal"] == 10
+        assert fields(unwound)["/on/1/capture/saved"] == -8
+        error_type = type(caught.value)
+        assert fields(unwound)["/on/1/capture/terminal"] == (
+            f"{error_type.__module__}.{error_type.__qualname__}"
+        )
+        drained = runtime.drain()
+        assert drained["entries"] == drained["bytes"] == 0
+    finally:
+        assert runtime.close()
+
+    assert stock.adjust(1) == 8
+    assert len(records) == 4
+
+
 def test_edit_drains_original_definition_and_stop_wins_before_terminal(app):
     records = []
     runtime = Lifecycle(records.append)

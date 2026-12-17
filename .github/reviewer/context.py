@@ -15,7 +15,7 @@ MAINTAINERS = {"admin", "maintain"}
 TRUSTED = MAINTAINERS | {"write"}
 MARKER = re.compile(r"<!-- struct-review-v1:([A-Za-z0-9_-]+=*) -->$")
 MAX_BYTES = 320_000
-COMMAND = re.compile(rf"/review ({SHA.pattern})")
+COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 
 
 class Skip(Exception):
@@ -188,8 +188,8 @@ def review_context(api, event, bot, *, root=ROOT):
         raise Skip("Unsupported repository or default branch")
     if "issue" not in event or "comment" not in event:
         raise Skip("A maintainer request is required")
-    # issue_comment has no head snapshot. A later PR read or a commit timestamp
-    # cannot establish which revision the maintainer intended to review.
+    # A bare request reviews the current head at collection. A pinned
+    # request additionally rejects pushes queued before collection.
     request = COMMAND.fullmatch(event["comment"]["body"].strip())
     if (
         "pull_request" not in event["issue"]
@@ -197,7 +197,7 @@ def review_context(api, event, bot, *, root=ROOT):
         or not request
         or event["comment"]["user"]["id"] != event["sender"]["id"]
     ):
-        raise Skip("Expected /review followed by the full PR head SHA")
+        raise Skip("Expected /review with an optional full PR head SHA")
     number = event["issue"]["number"]
     requested_head = request[1]
     if type(number) is not int or number <= 0:
@@ -206,7 +206,7 @@ def review_context(api, event, bot, *, root=ROOT):
     revision = Revision.from_pr(pr)
     if revision.repository_id != repo["id"]:
         raise Skip("Unexpected repository")
-    if requested_head != revision.head:
+    if requested_head is not None and requested_head != revision.head:
         raise Skip("The event is stale")
 
     roles = {}
@@ -223,10 +223,10 @@ def review_context(api, event, bot, *, root=ROOT):
         actor_id, name = roles[login]
         return name if actor_id == user["id"] else None
 
-    if (
-        event["comment"].get("performed_via_github_app")
-        or role(event["sender"]) not in MAINTAINERS
-    ):
+    # GitHub records the client App even for a comment sent as a user.
+    # Authorize the matching user by current role. This grants no authority
+    # to supply human decision confirmations through the same client.
+    if role(event["sender"]) not in MAINTAINERS:
         raise Skip("Only a maintainer may request a paid review")
     trusted = bool(
         (pr["head"].get("repo") or {}).get("id") == repo["id"]
@@ -236,14 +236,17 @@ def review_context(api, event, bot, *, root=ROOT):
     reviews = api.pages(f"pulls/{number}/reviews")
     previous = {}
     prior_id = 0
+    approved = False
     for review in sorted(reviews, key=lambda x: x["id"]):
         if (
             not review["user"]
             or review["user"]["type"] != "Bot"
             or review["user"]["login"] != bot
-            or review["state"] != "COMMENTED"
+            or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED", "CHANGES_REQUESTED"}
         ):
             continue
+        if review.get("commit_id") == revision.head and review["state"] != "COMMENTED":
+            approved = review["state"] == "APPROVED"
         saved = history(review["body"] or "")
         if saved:
             previous = saved["state"]
@@ -276,9 +279,10 @@ def review_context(api, event, bot, *, root=ROOT):
             or COMMAND.fullmatch(note["body"].strip())
         ):
             continue
-        independent = (
-            user["id"] != pr["user"]["id"]
-            and user["type"] == "User"
+        # Confirming intent is separate from approving code. The author may
+        # confirm a decision under the same role and identity checks as anyone else.
+        can_confirm = (
+            user["type"] == "User"
             and not note.get("performed_via_github_app")
             and note.get("author_association") in {"MEMBER", "OWNER", "COLLABORATOR"}
             and role(user) in MAINTAINERS
@@ -289,7 +293,7 @@ def review_context(api, event, bot, *, root=ROOT):
                 "author": user["login"],
                 "body": note["body"],
                 "url": note["html_url"],
-                "maintainer": independent,
+                "maintainer": can_confirm,
                 "kind": kind,
                 "in_reply_to_id": note.get("in_reply_to_id"),
                 "decision_hash": questions.get(note.get("in_reply_to_id"), ""),
@@ -302,7 +306,18 @@ def review_context(api, event, bot, *, root=ROOT):
     # IDs for issue comments, review replies and reviews are separate sequences.
     if len({n["id"] for n in discussion}) != len(discussion):
         raise ValueError("Ambiguous discussion IDs")
-    threads = api.threads(number)
+    threads, metadata = api.discussion(number)
+    # A PR can be edited by someone other than its author. Cross-check
+    # the body and editor against GitHub, never a name quoted in the text.
+    maintainer_description = (
+        bool(pr["body"])
+        and metadata.get("body") == pr["body"]
+        and "lastEditedAt" in metadata
+        and (metadata["lastEditedAt"] is None and metadata.get("editor") is None
+             or (metadata.get("editor") or {}).get("databaseId") == pr["user"]["id"])
+        and not pr.get("performed_via_github_app")
+        and role(pr["user"]) in MAINTAINERS
+    )
     files = api.pages(f"pulls/{number}/files")
     if not files or len(files) != pr["changed_files"]:
         raise ValueError("Incomplete GitHub file list")
@@ -318,6 +333,7 @@ def review_context(api, event, bot, *, root=ROOT):
         trusted=trusted,
         title=pr["title"],
         description=pr["body"] or "",
+        maintainer_description=maintainer_description,
         files=[
             {
                 k: f[k]
@@ -336,6 +352,7 @@ def review_context(api, event, bot, *, root=ROOT):
         previous=previous,
         comments=discussion,
         prior_review_id=prior_id,
+        prior_approval=approved,
         threads=threads,
         checks=api.checks(revision.head),
         incomplete=any(not f.get("patch") for f in files),

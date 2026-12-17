@@ -74,6 +74,13 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `slack_channel_id_required`.
 - **Webhooks need HTTPS**, and reach only public addresses unless you allow a network with
   `STRUCT_WEBHOOK_ALLOWED_NETWORKS`.
+- **SLOs.** An installation can have 100 SLOs; the next is refused with `400` and `invalid_slo`.
+  One change of an SLO is saved at a time: another change of the same SLO meanwhile is refused
+  with `409` and `slo_busy`. Send it again.
+- **SLOs on a new installation.** An SLO's burn alerts read hours of spans, which only the hourly
+  span rollup holds. Until it has run once, at the first quarter past the hour after the telemetry
+  database is made (up to an hour later), making an SLO is refused with `400` and `invalid_condition` ("raw because no rollup holds
+  traces"). Try again after that.
 
 ## The MCP server
 

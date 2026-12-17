@@ -61,6 +61,14 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
   `STRUCT_CLICKHOUSE_DATABASE`. It creates that database too if it is missing. The login must be
   allowed to do this, and to read and write the tables.
 - The image is tested with ClickHouse 26.6.8.7, the version it carries inside.
+- The ClickHouse inside the image allows 4000 queries at once (`max_concurrent_queries`), not
+  ClickHouse's default of 1000. Each Observation insert stays open through its flush, up to
+  `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part's write, so several copies of Struct and other
+  clients sharing ClickHouse can together have more than 1000 queries open. ClickHouse refuses the
+  rest, and Struct sends its refused inserts again. For an outside ClickHouse that takes
+  high rates, set the same in its server configuration, such as a file in
+  `/etc/clickhouse-server/config.d/` holding
+  `<clickhouse><max_concurrent_queries>4000</max_concurrent_queries></clickhouse>`.
 
 To try this shape on one computer, you can run ClickHouse in a container next to Struct, on a
 Docker network of their own:
