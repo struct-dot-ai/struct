@@ -113,6 +113,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("cli", ci_scope.scope(["crates/struct-api/contract/openapi.json"]))
         self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "parity", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "parity", "licenses"})
+        for event in ("push", "merge_group"):
+            self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"], event), {"sdk", "parity", "native", "licenses"})
+            self.assertEqual(ci_scope.scope(["sdks/python/README.md"], event), {"sdk", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/native/native/Cargo.lock"]), {"sdk", "parity", "native", "licenses"})
         self.assertEqual(ci_scope.scope(["sdks/python/src/struct_sdk/core.py", "sdks/native/pyproject.toml"]),
                          {"sdk", "parity", "native", "licenses"})
@@ -157,6 +160,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope([release, release_test, ".github/RELEASING.md"]), set())
         self.assertEqual(ci_scope.scope([".github/scripts/release_environments.sh",
                                          ".github/scripts/test_release_environments.py"]), set())
+        for unknown in (".github/scripts/test_release_helpers/helper.py", ".github/scripts/test_release.sh"):
+            self.assertEqual(ci_scope.scope([unknown]), ci_scope.ALL)
         self.assertEqual(ci_scope.scope([release, "sdks/python/pyproject.toml"]),
                          {"sdk", "parity", "licenses"})
         for helper in (".github/scripts/release.py", ".github/scripts/release_archives.py",

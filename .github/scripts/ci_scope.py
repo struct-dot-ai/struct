@@ -1,6 +1,7 @@
 """Select CI jobs from the actual merge diff. Unclassified inputs run everything."""
 
 import os
+import re
 import subprocess
 
 ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native", "web"})
@@ -20,14 +21,14 @@ WORKFLOW_JOBS = {
 }
 
 
-def scope(paths):
+def scope(paths, event="pull_request"):
     selected = set()
     for path in paths:
         if path in WORKFLOW_JOBS:
             selected.update(WORKFLOW_JOBS[path])
             continue
-        # The scope job runs every release test module. People run the environment helper.
-        if (path.startswith(".github/scripts/test_release") and path.endswith(".py")) or (
+        # The scope job discovers these release test modules. People run the environment helper.
+        if re.fullmatch(r"\.github/scripts/test_release[^/]*\.py", path) or (
             path == ".github/scripts/release_environments.sh"
         ):
             continue
@@ -59,8 +60,11 @@ def scope(paths):
             # Package metadata and license links; the native wheels never contain them.
             selected.update(("licenses", "sdk"))
         elif path.startswith("sdks/python/"):
-            # The native suite rebuilds only sdks/native; parity tests this SDK with a compiled module.
+            # Parity tests this SDK with a compiled module on Linux. Main and merge groups
+            # also run its native platform checks, which a release requires.
             selected.update(("licenses", "sdk", "parity"))
+            if event != "pull_request":
+                selected.add("native")
         elif path.startswith("sdks/native/"):
             selected.update(("licenses", "sdk", "parity", "native"))
         elif path.startswith("sdks/node/"):
@@ -116,7 +120,7 @@ if __name__ == "__main__":
     paths = changes(os.environ.get("BASE"), head)
     workflows = paths is None or any(path.startswith(".github/workflows/") for path in paths)
     print(f"workflows={str(workflows).lower()}")
-    jobs = ALL if paths is None else scope(paths)
+    jobs = ALL if paths is None else scope(paths, event)
     for job in sorted(ALL):
         print(f"{job}={str(job in jobs).lower()}")
     families = native_families(paths, event)

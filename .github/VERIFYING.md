@@ -41,8 +41,10 @@ Every change runs the scope checks, including the offline reviewer and release
 tests, and requires `CI Status`. Editing a workflow also runs actionlint.
 A Struct Review workflow change alone needs no product builds. Changes to the
 store, license, native, SDK rehearsal or SDK integration workflow run the
-corresponding suite. Release workflow changes exercise SDK packaging, native
-builds, CLI packaging and license checks without publishing.
+corresponding suite. No suite runs the release workflow, so a change to it, to a
+`.github/scripts/test_release*.py` module or to `release_environments.sh` runs only
+the scope checks. Rehearse a release workflow change with a manual **Release**
+dispatch, which builds and verifies a candidate without publishing.
 
 Mixed changes combine their checks. Changes to the CI dispatcher, its selection
 logic or an unknown workflow run all suites. If the merge diff cannot be
@@ -104,10 +106,14 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   tests and package installation. Engineering pages run the mapping checks.
 - CLI and API contract changes compile and test both contracts in the CLI job before
   testing the packaged CLI.
-- SDK changes run packaging, parity and license checks. Python and native changes also
-  run native qualification. For single-family PRs the selector requests only wheels
-  for `sdks/python/` or only gems for `sdks/native/ruby/`. The native workflow runs
-  both suites for shared or mixed native changes and on main and merge groups.
+- SDK changes run packaging, parity and license checks. Parity includes the compiled
+  Python SDK on Linux. The Python package's `README.md` and `PYPI.md` run only packaging
+  and license checks.
+- Native changes also run native qualification, including macOS and musl wheels. On a PR,
+  a change only under `sdks/python/` skips it; on main and merge groups it runs native
+  qualification too, so a release commit has passed it. For a PR only under
+  `sdks/native/ruby/` the selector requests only gems. The native workflow runs both
+  wheels and gems otherwise.
 - Server crates run Rust, database and license checks. Shared codec, language, toolchain
   and CI inputs run the full suite.
 
