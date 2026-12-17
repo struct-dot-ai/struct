@@ -77,13 +77,17 @@ Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 ## INTAKE-3 — Refuse batches at admission while the in-process queue is nearly full
 
 When the server runs the in-process queue, an Observation batch request is refused with a retryable 503
-before its body is read once the queue holds 90% of its bytes. A batch admitted into a full queue would
-hold its in-flight permit, its body and its decoded batch for up to the one-second enqueue timeout and
-then get the same 503. OTLP requests do not wait on this queue and are admitted as before. For example,
+before its body is read once the queue holds 90% of its bytes. A native (`SOC2`) batch admitted into a
+full queue would hold its in-flight permit, its body and its decoded batch for up to the one-second
+enqueue timeout and then get the same 503. The rule also refuses compact (`SOC1`) batches, although they
+are rebuilt into OTLP and forwarded without waiting on this queue: admission is decided before the body
+is read, when the format is not yet known, so one rule covers every batch request. OTLP requests do
+not wait on this queue and are admitted as before. For example,
 with room for one record, holding it refuses the next batch request, even one whose body is not a batch,
 while OTLP traces are still forwarded.
 
-See `a_nearly_full_queue_refuses_batches_before_their_bodies_are_read`.
+See `a_nearly_full_queue_refuses_batches_before_their_bodies_are_read` and
+`batches_are_admitted_below_the_admission_share_and_refused_at_it`.
 
 Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 
