@@ -12,7 +12,8 @@
 //! - [rounds]: the schedule: which are due, and one run of each, claimed, recorded and written.
 //!
 //! The same behaviour as Struct Cloud's synthetic monitors, for one installation: no workspace,
-//! and runs made from one location, [LOCATION].
+//! and runs made from one location, [LOCATION]. A host that keeps synthetic monitors for others
+//! gives [Synthetics] its own [HeaderSealer], location and [Wording].
 
 pub mod alert;
 pub mod attempt;
@@ -350,28 +351,109 @@ pub(crate) async fn run_with_pause(
     }
 }
 
-/// Everything synthetic monitors need: where they are kept, how their requests go out, the key
-/// their headers are sealed with and where their runs' points are written.
+/// Seals a synthetic monitor's headers where they are stored and opens them to send a request.
+/// Errors never hold a header's value or the stored text.
+pub trait HeaderSealer: Send + Sync + 'static {
+    /// `headers`, never empty, sealed for the synthetic monitor `id`; a refusal says why in words
+    /// for the caller.
+    fn seal(&self, id: &str, headers: &[(String, String)]) -> Result<String, Refusal>;
+    /// The headers sealed for `id`, in the order they were sent; words for the log otherwise.
+    fn open(&self, id: &str, sealed: &str) -> Result<Vec<(String, String)>, String>;
+}
+
+/// The installation's key (`STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE`): the headers as JSON pairs,
+/// sealed for [HEADERS_PURPOSE] and the synthetic monitor's id.
+impl HeaderSealer for Credentials {
+    fn seal(&self, id: &str, headers: &[(String, String)]) -> Result<String, Refusal> {
+        let text = Value::Array(
+            headers
+                .iter()
+                .map(|(name, value)| json!([name, value]))
+                .collect(),
+        )
+        .to_string();
+        Credentials::seal(self, HEADERS_PURPOSE, id, &text).map_err(|error| match error {
+            struct_credentials::SecretError::Unconfigured => Refusal::Invalid(
+                "Headers are stored sealed, and this server has no key to seal them with: \
+                 set STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE, or leave the headers out."
+                    .to_owned(),
+            ),
+            _ => Refusal::Invalid(
+                "The headers can't be stored: together they are too long.".to_owned(),
+            ),
+        })
+    }
+
+    fn open(&self, id: &str, sealed: &str) -> Result<Vec<(String, String)>, String> {
+        let secret = Credentials::open(self, HEADERS_PURPOSE, id, sealed)
+            .map_err(|error| format!("the stored headers can't be opened: {}", error.kind()))?;
+        serde_json::from_str(secret.expose())
+            .map_err(|_| "the stored headers can't be read".to_owned())
+    }
+}
+
+/// The words the routes answer with where the owner of the synthetic monitors is named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wording {
+    /// The refusal of a create when [MAX_MONITORS] are kept.
+    pub limit_reached: String,
+}
+
+impl Default for Wording {
+    fn default() -> Self {
+        Wording {
+            limit_reached: format!("An installation can have {MAX_MONITORS} synthetic monitors."),
+        }
+    }
+}
+
+/// Everything synthetic monitors need: where they are kept, how their requests go out, how their
+/// headers are sealed, where runs are made from and the words naming their owner.
 #[derive(Clone)]
 pub struct Synthetics {
     pub store: Arc<dyn SyntheticStore>,
     pub http: JobHttp,
     pub resolver: Arc<dyn Resolve>,
-    pub credentials: Credentials,
+    pub headers: Arc<dyn HeaderSealer>,
+    /// Where runs are made from: a new synthetic monitor's location, and a run's when its row
+    /// names none. [LOCATION] unless given.
+    pub location: String,
+    pub wording: Wording,
     /// How long after a failed attempt the second one is made: [RETRY_PAUSE] but in tests.
     pub retry_pause: Duration,
 }
 
 impl Synthetics {
-    /// Synthetic monitors kept in `store`, sent with `http` and the system's resolver.
+    /// Synthetic monitors kept in `store`, sent with `http` and the system's resolver, their
+    /// headers sealed with `credentials`, run from [LOCATION] and worded for an installation.
     pub fn new(store: Arc<dyn SyntheticStore>, http: JobHttp, credentials: Credentials) -> Self {
         Synthetics {
             store,
             http,
             resolver: Arc::new(struct_notify::SystemResolver),
-            credentials,
+            headers: Arc::new(credentials),
+            location: LOCATION.to_owned(),
+            wording: Wording::default(),
             retry_pause: RETRY_PAUSE,
         }
+    }
+
+    /// These, with headers sealed and opened by `sealer`.
+    pub fn with_header_sealer(mut self, sealer: Arc<dyn HeaderSealer>) -> Self {
+        self.headers = sealer;
+        self
+    }
+
+    /// These, with runs made from `location`.
+    pub fn with_location(mut self, location: impl Into<String>) -> Self {
+        self.location = location.into();
+        self
+    }
+
+    /// These, answering with `wording`.
+    pub fn with_wording(mut self, wording: Wording) -> Self {
+        self.wording = wording;
+        self
     }
 
     /// Kept in memory, sent to public addresses only, with no key to seal headers with.
@@ -417,40 +499,15 @@ impl Synthetics {
         if headers.is_empty() {
             return Ok(None);
         }
-        let text = Value::Array(
-            headers
-                .iter()
-                .map(|(name, value)| json!([name, value]))
-                .collect(),
-        )
-        .to_string();
-        self.credentials
-            .seal(HEADERS_PURPOSE, id, &text)
-            .map(Some)
-            .map_err(|error| match error {
-                struct_credentials::SecretError::Unconfigured => Refusal::Invalid(
-                    "Headers are stored sealed, and this server has no key to seal them with: \
-                     set STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE, or leave the headers out."
-                        .to_owned(),
-                ),
-                _ => Refusal::Invalid(
-                    "The headers can't be stored: together they are too long.".to_owned(),
-                ),
-            })
+        self.headers.seal(id, headers).map(Some)
     }
 
     /// The headers sealed for `id`, in the order they were sent.
     pub fn open(&self, id: &str, sealed: Option<&str>) -> Result<Vec<(String, String)>, String> {
-        let Some(sealed) = sealed else {
-            return Ok(Vec::new());
-        };
-        let secret = self
-            .credentials
-            .open(HEADERS_PURPOSE, id, sealed)
-            .map_err(|error| format!("the stored headers can't be opened: {}", error.kind()))?;
-        let pairs: Vec<(String, String)> = serde_json::from_str(secret.expose())
-            .map_err(|_| "the stored headers can't be read".to_owned())?;
-        Ok(pairs)
+        match sealed {
+            None => Ok(Vec::new()),
+            Some(sealed) => self.headers.open(id, sealed),
+        }
     }
 }
 

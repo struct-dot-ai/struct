@@ -32,7 +32,7 @@ use crate::synthetic::rounds::request_of;
 use crate::synthetic::store::{Expected, SyntheticChange, SyntheticRecord, SyntheticStoreError};
 use crate::synthetic::{
     check_definition, Assertions, Checked, Refusal, Request, RunResult, Synthetics,
-    DEFAULT_TIMEOUT_SECONDS, INTERVALS, LOCATION, MASK, MAX_MONITORS, MAX_TIMEOUT_SECONDS, METHODS,
+    DEFAULT_TIMEOUT_SECONDS, INTERVALS, MASK, MAX_MONITORS, MAX_TIMEOUT_SECONDS, METHODS,
     REQUESTED_RUN,
 };
 use crate::time::format_datetime;
@@ -1086,7 +1086,7 @@ fn create(ctx: Ctx) -> HandlerFuture {
             interval_seconds: body.interval_seconds,
             timeout_seconds: body.timeout_seconds,
             assertions: assertions.stored(),
-            locations: vec![LOCATION.to_owned()],
+            locations: vec![synthetics.location.clone()],
             enabled: body.enabled,
             alert_monitor_id: None,
             created_by: Some(actor.clone()),
@@ -1104,9 +1104,9 @@ fn create(ctx: Ctx) -> HandlerFuture {
             Ok(stored) => stored,
             Err(SyntheticStoreError::NameTaken) => return Err(name_taken(&body.name)),
             Err(SyntheticStoreError::LimitReached) => {
-                return Err(refused(Refusal::Invalid(format!(
-                    "An installation can have {MAX_MONITORS} synthetic monitors."
-                ))))
+                return Err(refused(Refusal::Invalid(
+                    synthetics.wording.limit_reached.clone(),
+                )))
             }
             Err(error) => return Err(store_failed(error)),
         };
