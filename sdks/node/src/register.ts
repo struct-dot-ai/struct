@@ -77,6 +77,10 @@ function enableEsmHook(registration: Registration): void {
 
 class StartupSpanProcessor extends BatchSpanProcessor {
   override onEnd(span: ReadableSpan): void {
+    safe(() => this.processSpan(span), 'Node startup span end', logger);
+  }
+
+  private processSpan(span: ReadableSpan): void {
     const scope = span.instrumentationScope.name;
     if (scope !== PG_SCOPE && scope !== REDIS_SCOPE) {
       super.onEnd(span);
