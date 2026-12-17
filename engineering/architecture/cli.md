@@ -54,6 +54,18 @@ The [command guarantees](../product/cli.md) apply to the installed `struct` exec
 The selected target determines which command tree to register, which API operations to call
 and which credentials can accompany them.
 
+## CLI-DIAGNOSTICS-1 — Read service diagnostics through the selected installation
+
+Register `doctor` in both command trees. Resolve the credential once. Use the selected
+client for two scalar telemetry queries, the scope list and verification of the matching
+active scope, if any. Keep traces separate from logs because an environment attribute
+may exist on only one signal. Never retry a query without the environment filter.
+Verify the returned scope still matches before using delivery or process health evidence.
+
+Verified by: [doctor implementation](../../cli/src/commands/doctor.ts)
+
+Verified by: [installed command checks](../../cli/tests/doctor.test.mjs)
+
 ## CLI-DISPATCH-1 — Resolve the target before registering commands
 
 The [entry point](../../cli/src/index.ts) reads JSON mode and consumes target selectors before
@@ -268,7 +280,7 @@ the package sources.
 Check the package identity, version, license and single `struct` entry pointing to `dist/index.js`.
 
 Install the tarball offline with lifecycle scripts disabled in a temporary directory. Run the
-profile, generated client and skill source suites through the installed executable using
+doctor, profile, generated client and skill source suites through the installed executable using
 `STRUCT_TEST_BIN`, temporary homes and loopback servers. Check offline help, both modes at
 one origin, separate Cloud routing, credential isolation and logout. Verify generation
 conflicts and incomplete Markdown exports. The larger command suite runs against the local build.
