@@ -149,6 +149,26 @@
         }
       },
       "when": "A request signed in by its session cookie, other than GET or HEAD, without the session's CSRF token in x-struct-csrf."
+    },
+    {
+      "status": 400,
+      "body": {
+        "detail": {
+          "code": "invalid_user_code",
+          "message": "This code is wrong, has expired or was already used. Run `struct login --device` again for a new one."
+        }
+      },
+      "when": "Verifying or approving a user code that no device code waiting for approval has."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "browser_session_required",
+          "message": "Approve a device code in the web app, signed in there."
+        }
+      },
+      "when": "Verifying or approving a device code with a CLI session's token instead of a browser session."
     }
   ],
   "endpoints": [
@@ -209,6 +229,10 @@
     {"method": "PATCH", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
     {"method": "DELETE", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
     {"method": "POST", "path": "/members/{user_id}/password-reset", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/oauth/device/authorize", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/oauth/token", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/oauth/device/verify", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/oauth/device/approve", "group": "auth", "status": "first_release", "credential": "person"},
     {"method": "GET", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/observations/validate", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},

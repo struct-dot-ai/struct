@@ -23,6 +23,8 @@ They need PostgreSQL 13 or newer and no extensions; the tests run on PostgreSQL 
 | `0043_synthetic_monitors.sql` | `synthetic_monitors`, the scheduled checks and their last results |
 | `0044_metric_scrape_endpoints.sql` | `metric_scrape_endpoints`, the endpoints to scrape and their last results |
 | `0045_signed_api_keys.sql` | Signing ids, explicit all-pairs Observation reads and ingest-route provenance on scoped API keys. Existing rows keep their previous permissions. |
+| `0046_accounts.sql` | `accounts`, `account_sessions`, `account_links` and `account_audit`: the people who sign in, their sessions, their invitation and password reset links, and the audit log of sign-ins and account changes |
+| `0047_device_login.sql` | `account_device_codes`, the CLI's device codes, and the kind of each session in `account_sessions` (`browser` or `cli`). Existing sessions are browser sessions. |
 | `0048_explore_saved_queries.sql` | `explore_saved_queries`, Explore's saved queries: each one's owner, tab, name, visibility and query document without its range |
 
 `_sqlx_migrations` records which migrations the schema has, in the layout `sqlx migrate` uses.

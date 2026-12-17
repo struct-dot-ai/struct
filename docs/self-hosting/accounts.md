@@ -113,6 +113,39 @@ After 5 wrong passwords in a row, an account refuses every password for 15 minut
 password, a locked account and an unknown email get the same answer: `401` with the code
 `invalid_credentials`.
 
+## Sign in to the CLI
+
+People with an account can sign the CLI in as themselves, without a key:
+
+```bash
+struct login --profile local --mode self-hosted --server https://struct.example.com --device
+```
+
+The CLI prints a link and a code such as `BCDF-GHJK`. Open the link on any device, sign in to
+Struct, check that the code matches and approve it. The CLI then works with your role: an admin's
+CLI can do what an admin can, and a member's what a member can. The code works for 10 minutes.
+
+The CLI keeps a token of its own, which ends:
+
+- after 30 days without use, or 90 days after sign-in;
+- at `struct logout`, which signs it out on the server;
+- when you are removed, or your password changes or is reset.
+
+Only a person signed in to the web app can approve a code, and only for themselves. Agents and
+other programs use [keys](keys.md); the [MCP server](mcp.md) takes keys only.
+
+The device login follows RFC 8628, with the same paths as Struct Cloud:
+
+| Route | What it does |
+|---|---|
+| `GET /.well-known/oauth-authorization-server` | Where the CLI asks for a code and polls |
+| `POST /api/oauth/device/authorize` | A form with `client_id=struct-cli`. Answers the device code, the code to show and the link |
+| `POST /api/oauth/token` | The CLI polls with its device code. Until approval: `400` with `authorization_pending`, `slow_down`, `access_denied` or `expired_token` |
+| `POST /api/oauth/device/verify` | `{"userCode"}`: what asked for this code. Signed-in people only |
+| `POST /api/oauth/device/approve` | `{"userCode", "approved"}`: approve or deny it for yourself. Signed-in people only |
+
+At most 100 codes wait for approval at once; another request gets `429` with `Retry-After`.
+
 ## Saved queries
 
 A person signed in can save an Explore query under a name, for one tab: Logs, Traces or Metrics.
@@ -134,10 +167,11 @@ most 1,000 saved queries; a save past that answers `409` with the code `saved_qu
 
 ## What Struct keeps
 
-Struct stores an Argon2id hash of each password, and a hash of each session's and each link's
-token, never the secrets themselves. It keeps a record of every sign-in, sign-out, setup,
-invitation, role change, removal and password change, with who did it and the outcome, in the
-`account_audit` table and in its log. That record never holds a password or a token.
+Struct stores an Argon2id hash of each password, and a hash of each session's, each link's and
+each device code's token, never the secrets themselves. It keeps a record of every sign-in,
+sign-out, setup, invitation, role change, removal, password change and device login, with who did
+it and the outcome, in the `account_audit` table and in its log. That record never holds a
+password or a token.
 
 The [MCP server](mcp.md) takes keys only. Agents get a key from an admin, made with the CLI or the
 API ([Keys](keys.md)).

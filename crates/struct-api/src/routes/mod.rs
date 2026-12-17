@@ -719,6 +719,7 @@ fn saved_query_routes() -> Vec<Built> {
 
 /// The routes of accounts ([`crate::accounts`]). Their validation errors never repeat the input.
 fn account_routes() -> Vec<Built> {
+    use crate::accounts::device;
     use crate::accounts::routes as accounts;
     let declares = |credential, body, responses| Declares {
         credential,
@@ -838,6 +839,38 @@ fn account_routes() -> Vec<Built> {
             handler: accounts::password_reset,
             declares: declares(Credential::Admin, None, &[(201, "MemberInvitation")]),
         },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/authorize",
+            handler: device::authorize,
+            declares: declares(Credential::None, None, &[(200, "DeviceAuthorization")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/token",
+            handler: device::token,
+            declares: declares(Credential::None, None, &[(200, "DeviceTokenResponse")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/verify",
+            handler: |ctx| accounts::input_free(device::verify(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("DeviceVerificationRequest"),
+                &[(200, "DeviceVerification")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/approve",
+            handler: |ctx| accounts::input_free(device::approve(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("DeviceApprovalRequest"),
+                &[(200, "DeviceApprovalResult")],
+            ),
+        },
     ]
 }
 
@@ -849,6 +882,11 @@ pub(crate) fn own() -> Vec<(Method, &'static str, Handler)> {
         (Method::GET, "/healthz", health::live),
         (Method::GET, "/readyz", health::ready),
         (Method::GET, "/api/openapi.json", health::openapi),
+        (
+            Method::GET,
+            "/.well-known/oauth-authorization-server",
+            crate::accounts::device::metadata,
+        ),
     ]
 }
 
