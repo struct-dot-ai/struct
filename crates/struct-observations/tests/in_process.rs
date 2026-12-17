@@ -3420,6 +3420,8 @@ async fn a_leading_column_orders_a_combined_native_block_in_clickhouse() {
 struct Relay {
     armed: Arc<AtomicUsize>,
     held: Arc<Mutex<Vec<oneshot::Sender<bool>>>>,
+    /// Event inserts to pass before holding requests, and requests to hold.
+    requests: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Relay {
@@ -3435,6 +3437,12 @@ impl Relay {
             }
         });
         (relay, endpoint)
+    }
+
+    /// Pass the next `skip` event inserts, then hold the requests of `count` more before they
+    /// reach ClickHouse: [`Relay::release`] sends them on (`true`) or drops them (`false`).
+    fn hold_requests(&self, skip: usize, count: usize) {
+        *self.requests.lock().unwrap() = (skip, count);
     }
 
     /// Hold the answers to the next `count` event inserts.
@@ -3487,6 +3495,25 @@ impl Relay {
         let request = format!("{}\r\n\r\n", lines.join("\r\n"));
         let target = percent_decoded(text.split(' ').nth(1).unwrap_or_default());
         let insert = target.contains("query=INSERT") && target.contains("observation_events");
+        let hold_request = insert && {
+            let mut requests = self.requests.lock().unwrap();
+            if requests.0 > 0 {
+                requests.0 -= 1;
+                false
+            } else if requests.1 > 0 {
+                requests.1 -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if hold_request {
+            let (tx, rx) = oneshot::channel();
+            self.held.lock().unwrap().push(tx);
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+        }
         let hold = insert
             && self
                 .armed
@@ -3893,6 +3920,125 @@ async fn an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes
             .map(|&(seed, start, end)| (seed, (end - start) / 1_000))
             .collect::<Vec<_>>(),
         took.as_secs_f64()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Writer A's repair of a batch over 101 record days takes two inserts. The first commits, so
+/// positions 0 to 100 are visible, and the second (position 101) is held before it reaches
+/// ClickHouse when A is cancelled. Writer B, sharing seeds with A, gets the same batch: it stays
+/// unacknowledged while A's attempt can still commit. Then A's held insert either reaches ClickHouse
+/// and commits, and B finds every position stored, or is dropped, and B writes only position 101.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_shared_repair_cancelled_between_its_inserts_hands_over_only_once_its_attempt_ends() {
+    let direct = store_settings("partial_repair");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    const BYTES: usize = 64 << 20;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let (a, b) = (writer(), writer());
+    within(store_typed(a.clone(), with_a_later_definition(90), BOTH)).await;
+    within(store_typed(b.clone(), with_a_later_definition(91), BOTH)).await;
+    let positions = |seed: u8| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT count(), uniqExact(Position) FROM {db}.observation_events \
+                     WHERE BatchSeed = unhex(repeat('{seed:02x}', 16)) FORMAT TSV",
+                    db = admin.database()
+                ))
+                .await
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+    };
+
+    for (seed, commits) in [(92u8, true), (93, false)] {
+        // Another writer was done with the seed, so A repairs it.
+        shared.done.lock().unwrap().insert([seed; 16]);
+        relay.hold_requests(1, 1);
+        let batch = with_a_later_definition(seed);
+        let repair = tokio::spawn(store_typed(a.clone(), batch.clone(), BOTH));
+        until(|| relay.holding() == 1).await;
+        assert_eq!(
+            positions(seed).await,
+            "101\t101",
+            "positions 0 to 100 are visible"
+        );
+        repair.abort();
+        assert!(repair.await.unwrap_err().is_cancelled());
+
+        let resend = tokio::spawn(store_typed(b.clone(), batch, BOTH));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            shared.writing.lock().unwrap().contains(&[seed; 16]),
+            "A holds the seed while its second insert can still commit"
+        );
+        assert!(!resend.is_finished(), "B is not acknowledged meanwhile");
+        assert_eq!(
+            positions(seed).await,
+            "101\t101",
+            "B wrote nothing meanwhile"
+        );
+        relay.release(commits);
+        within(resend).await.unwrap();
+        assert_eq!(
+            positions(seed).await,
+            "102\t102",
+            "every position once ({})",
+            if commits {
+                "A's late insert"
+            } else {
+                "B's repair"
+            }
+        );
+        assert!(shared.writing.lock().unwrap().is_empty());
+    }
+    for writer in [&a, &b] {
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    }
+
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let log = admin
+        .select(&format!(
+            "SELECT query_id, toUnixTimestamp64Micro(event_time_microseconds), \
+             lower(extract(query, 'unhex\\\\(.([0-9A-Fa-f]{{4}})')), \
+             replaceRegexpAll(substring(query, 1, 50), '\\\\s+', ' ') \
+             FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query NOT LIKE '%query_log%' AND event_time_microseconds >= now64(6) - 120 \
+             AND (query_id LIKE 'struct-observations-%' OR query LIKE '%Position%') \
+             AND query LIKE '%{db}%observation_events%' ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    writeln!(
+        std::io::stdout().lock(),
+        "a repair cancelled between its inserts: B unacknowledged while A's insert was held; \
+         a late commit left B nothing to write, a dropped insert left B position 101 alone; \
+         102 rows = 102 positions for each seed, no seed held, both byte bounds free\n{log}"
     )
     .unwrap();
     admin

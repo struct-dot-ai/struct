@@ -291,7 +291,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `sharing_and_a_clones_first_use_never_leave_the_seeds_unasked` and, against ClickHouse,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
 `a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse`,
-`a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse` and
+`a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`,
+`a_shared_repair_cancelled_between_its_inserts_hands_over_only_once_its_attempt_ends` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
