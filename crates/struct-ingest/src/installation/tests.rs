@@ -1172,3 +1172,71 @@ async fn queue_refusals_are_logged_apart_once_per_interval_and_not_while_idle() 
     assert_eq!(queue_full, 5);
     assert_eq!(capacity, 0);
 }
+
+#[tokio::test]
+async fn with_one_gzip_body_a_held_forward_turns_the_next_gzip_or_compact_batch_away() {
+    // The first forward is held for a while; every later one is answered at once.
+    let collector = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(1500)))
+        .up_to_n_times(1)
+        .mount(&collector)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&collector)
+        .await;
+    let (queue, _records) = in_process::channel(4 * 1024 * 1024, Duration::from_millis(200));
+    let sink = Sink::CollectorAndBatches {
+        http_client: http_client(),
+        collector_url: collector.uri(),
+        batches: Arc::new(queue),
+    };
+    let state = Arc::new(
+        Ingest::new(
+            Installation::new(Arc::new(InMemoryKeys::new([KEY]))),
+            sink,
+            Definitions::new(definitions(), None),
+            64,
+            true,
+        )
+        .with_gzip_bodies(1),
+    );
+    let app = router(state);
+    let gzipped = || {
+        post(
+            "/v1/traces",
+            "application/x-protobuf",
+            &[("x-struct-ingest-key", KEY), ("content-encoding", "gzip")],
+            gzip(&proto_traces()),
+        )
+    };
+    let compact = || {
+        post(
+            BATCHES_PATH,
+            "application/octet-stream",
+            &[("x-struct-ingest-key", KEY)],
+            compact_batch(ONE_INT, &[200]),
+        )
+    };
+    let held = tokio::spawn(app.clone().oneshot(gzipped()));
+    for _ in 0..100 {
+        if !collector.received_requests().await.unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The held forward keeps the one gzip permit, which a compact batch's rebuild also needs.
+    for request in [gzipped(), compact()] {
+        let refused = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.headers()["retry-after"], "1");
+    }
+    assert_eq!(held.await.unwrap().unwrap().status(), StatusCode::OK);
+    for request in [gzipped(), compact()] {
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+}

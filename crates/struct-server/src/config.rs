@@ -2076,6 +2076,16 @@ mod tests {
             problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "0")]),
             vec!["STRUCT_INGEST_GZIP_BODIES is \"0\", not a whole number from 1 to 4096"]
         );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "4096")]);
+        assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 4096));
+        for value in ["4097", "eight"] {
+            assert_eq!(
+                problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, value)]),
+                vec![format!(
+                    "STRUCT_INGEST_GZIP_BODIES is \"{value}\", not a whole number from 1 to 4096"
+                )]
+            );
+        }
     }
 
     #[test]

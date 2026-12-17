@@ -36,7 +36,8 @@ Treating this as a bad credential would prompt needless key replacement during a
 One exception comes before the key is checked: while the in-process queue of Observation batches is
 at least 90% full, an Observation batch request gets 503 with `Retry-After: 2` whatever key it
 carries, so a full queue costs no key lookup. Once the queue has room, the same request with a
-missing or invalid key gets 401. OTLP routes always check the key.
+missing or invalid key gets 401. OTLP requests bypass the queue gate and keep their existing admission
+and authentication order.
 
 See `a_wrong_or_missing_key_is_refused_before_anything_is_decoded`,
 `a_key_store_that_cannot_answer_gets_the_retryable_503_never_401` and

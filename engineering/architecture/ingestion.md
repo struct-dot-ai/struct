@@ -86,8 +86,14 @@ not wait on this queue and are admitted as before. For example,
 with room for one record, holding it refuses the next batch request, even one whose body is not a batch,
 while OTLP traces are still forwarded.
 
-See `a_nearly_full_queue_refuses_batches_before_their_bodies_are_read` and
-`batches_are_admitted_below_the_admission_share_and_refused_at_it`.
+These refusals have their own counter (`refused_queue_full`), apart from requests refused at the
+in-flight limit. Every 10 s totals interval in which any were refused, the server logs one warning,
+`Observation batches refused: the queue is full`, with that interval's count (`refused`) and the
+running total (`refused_total`). An interval without one logs nothing.
+
+See `a_nearly_full_queue_refuses_batches_before_their_bodies_are_read`,
+`batches_are_admitted_below_the_admission_share_and_refused_at_it` and
+`queue_refusals_are_logged_apart_once_per_interval_and_not_while_idle`.
 
 Verified by: [tests.rs](../../crates/struct-ingest/src/installation/tests.rs)
 
