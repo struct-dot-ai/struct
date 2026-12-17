@@ -11,7 +11,7 @@
 import http from 'http';
 import os from 'os';
 import axios from 'axios';
-import open from 'open';
+import type open from 'open';
 import { generateCodeChallenge, generateCodeVerifier } from './pkce.js';
 import { CliError, PLAIN_ARGUMENT } from '../cli/runtime.js';
 import { serverBaseUrl, serverOrigin, serverUrl } from '../config/server.js';
@@ -291,7 +291,10 @@ export async function startLoopbackLogin(
 export async function openBrowser(url: string): Promise<boolean> {
   let child: Awaited<ReturnType<typeof open>>;
   try {
-    child = await open(url, { wait: false });
+    // Loaded only here: the opener needs Node 18.4 or later (it imports `constants` from
+    // `node:fs/promises`), and a static import would stop every command on Node 18.0 to 18.3.
+    const { default: openUrl } = await import('open');
+    child = await openUrl(url, { wait: false });
   } catch {
     return false;
   }

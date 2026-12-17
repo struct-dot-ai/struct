@@ -1,4 +1,4 @@
-import { ArrowRight, Boxes } from 'lucide-react';
+import { ArrowRight, Boxes, LayoutDashboard } from 'lucide-react';
 import {
   SearchPalette,
   searchCategories,
@@ -10,18 +10,19 @@ import { sidebarSearchClass, useSidebar, type SidebarNavGroup } from 'struct-web
 import { useSearch, type ResultType } from './useSearch';
 
 const categories = {
+  dashboard: { label: 'Dashboard', plural: 'Dashboards', icon: LayoutDashboard },
   ...searchCategories,
   service: { label: 'Service', plural: 'Loaded services', icon: Boxes },
   page: { label: 'Page', plural: 'Jump to', icon: ArrowRight },
 } satisfies Record<ResultType, SearchCategory>;
 
 const labels = {
-  search: 'Search',
-  title: 'Search',
-  description: 'Find pages, monitors, observations and loaded services.',
-  placeholder: 'Search…',
-  progress: 'Searching',
-  options: 'Search options',
+  search: 'Search workspace',
+  title: 'Workspace search',
+  description: 'Find pages, dashboards, monitors, observations and loaded services.',
+  placeholder: 'Search this workspace…',
+  progress: 'Searching workspace',
+  options: 'Workspace search options',
 };
 
 function Results({
