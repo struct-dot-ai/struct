@@ -480,6 +480,42 @@ class Flow(unittest.TestCase):
             if issues:
                 self.assertIn("Flush may outlast", fields["body"])
 
+    def test_large_verification_table_is_delivered_without_approval(self):
+        from test_verdict import file, sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/files"] = [file()]
+        result = sample_result()
+        row = result["requirements"].pop()
+        for i in range(16):
+            item = dict(copy.deepcopy(row), key=f"check-{i}", title=f"Verify timeout {i}")
+            for field in ("product", "architecture", "code", "tests"):
+                item[field]["detail"] = f"Passed check {i} in {field}. " + "x" * 520
+            result["requirements"].append(item)
+        sent = []
+
+        def send(number, fields, *, approve=False):
+            self.assertFalse(approve)
+            sent.append(fields)
+            return dict(id=21, state="COMMENTED", commit_id=HEAD)
+
+        _, packet = self.collect()
+        expected = run.fingerprint(packet, result)
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, dict(result=result, fingerprint=expected),
+                            send, approvals=True)
+            self.assertIn("actions/runs/123", sent[0]["body"])
+            self.assertIn("Human review required", sent[0]["body"])
+            self.assertLess(len(sent[0]["body"].encode()), 64000)
+            saved = context.history(sent[0]["body"])["state"]
+            self.assertEqual(len(saved["requirements"]), 16)
+            report = summary.read_text()
+            self.assertGreater(len(report.encode()), 32000)
+            for i in range(16):
+                self.assertIn(f"Passed check {i} in tests.", report)
+
     def test_overflow_publishes_recoverable_details_and_keeps_hold(self):
         from test_verdict import finding, sample_result
 

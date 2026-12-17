@@ -1078,7 +1078,19 @@ def evaluate(result, context, *, run_id=0):
         lines += ["", "</details>"]
         summary = "\n".join(lines)
         history({**context, "previous": state})
-        require(len(summary.encode()) <= 32000)
+        if len(summary.encode()) > 32000:
+            # Keep the complete rendered evidence, findings and resolution history.
+            # Never upgrade an oversized result to an approval.
+            preview = [md(result["summary"]), "", "Human review required. "
+                       "The full verification table is linked below."]
+            for question in questions:
+                entry = f"- {LEVELS['WARNING']} {question}"
+                if len("\n".join([*preview, entry]).encode()) > 30000:
+                    break
+                preview.append(entry)
+            return {"summary": "\n".join(preview), "details": summary,
+                    "verdict": "REQUEST_CHANGES" if blocked else "COMMENT",
+                    "findings": inline, "state": state}
         return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         if validated and any(f["severity"] != "INFO" for f in result["findings"]):

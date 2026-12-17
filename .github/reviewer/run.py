@@ -98,7 +98,7 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
         if run_id <= 0 or appendix is None:
             raise ValueError("Missing destination for review overflow")
         url = f"https://github.com/{metadata['repository']}/actions/runs/{run_id}"
-        body += f"\n\n[Full blocker details in the review run summary]({url})"
+        body += f"\n\n[Full review details in the Actions run summary]({url})"
         appendix.append(f"## Review findings for PR #{revision.number} at `{revision.head}`\n\n"
                         + recommendation["details"] + "\n")
     # No workflow output or model text can supply arbitrary GitHub request fields.
