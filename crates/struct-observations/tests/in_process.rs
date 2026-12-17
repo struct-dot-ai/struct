@@ -235,7 +235,10 @@ async fn serve(listener: TcpListener, stand: Stand) {
                 stream.read_exact(&mut body).await.unwrap();
                 let request = Request { target, body };
                 let key = request.key();
-                if stand.holds(&key) {
+                let repair = key == "observation_events"
+                    && request.target.contains("FORMAT RowBinaryWithNamesAndTypes")
+                    && stand.holds("repair");
+                if repair || stand.holds(&key) {
                     let now = stand.holding.fetch_add(1, Ordering::SeqCst) + 1;
                     stand.most_held.fetch_max(now, Ordering::SeqCst);
                     // The gate has no permits: the wait ends when it is closed.
@@ -2549,8 +2552,13 @@ async fn native_partial_commit_repairs_only_the_gap_and_returns_the_budget() {
         catalogs: CatalogCache::default(),
     });
     let consumer = consume_combined(&endpoint, source, typed.clone());
+    stand.hold("repair");
     let batch = seeded(31, &[231, 232, 233]);
     let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    until(|| stand.holding() == 1).await;
+    let pending = free_kib(&typed.clickhouse, 16 << 10);
+    let capacity = stand.refused.lock().unwrap()[0].body.len();
+    stand.release();
     assert_eq!(within(written).await, Ok(()));
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 2);
@@ -2561,10 +2569,20 @@ async fn native_partial_commit_repairs_only_the_gap_and_returns_the_budget() {
         .target
         .contains("FORMAT RowBinaryWithNamesAndTypes"));
     let events = checked_with(&batch, &[ONE_INT]);
+    let input = events.event_insert_bytes(0);
+    let retained = input.max(capacity).div_ceil(1024);
+    assert_eq!(pending + retained, 16 << 10);
     let saved = [0, 2].into_iter().collect();
     let expected = events.missing_event_rows(&saved).unwrap();
     assert_eq!(inserts[0].body, expected);
     drop(within(typed.clickhouse.reserve(16 << 20)).await.unwrap());
+    let free = free_kib(&typed.clickhouse, 16 << 10);
+    writeln!(
+        std::io::stdout().lock(),
+        "repair position=1 input={input} Native={capacity} retained_KiB={retained} \
+         pending_free_KiB={pending} recovered_KiB={free}"
+    )
+    .unwrap();
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -2596,12 +2614,14 @@ fn native_holds_bytes_past_cancellation_and_releases_them_after_retry() {
         .unwrap();
     runtime.block_on(async {
         for wide in [0, 128 << 10, 0, 512 << 10] {
-            within(cancel_during_native_build(wide)).await;
+            within(cancel_during_native_build(wide, false)).await;
         }
+        within(cancel_during_native_build(0, true)).await;
     });
 }
 
-async fn cancel_during_native_build(wide: usize) {
+async fn cancel_during_native_build(wide: usize, saturate: bool) {
+    use struct_observations::combine::Written;
     use struct_observations::typed::EVENT_COLUMNS;
 
     const BUDGET: usize = 16 << 20;
@@ -2610,7 +2630,7 @@ async fn cancel_during_native_build(wide: usize) {
     assert_eq!(options.max_bytes, 4 << 20);
     assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 128 << 20);
     let (stand, endpoint) = stand().await;
-    let writer = ClickHouse::with_bounds(settings(&endpoint), 2, BUDGET)
+    let writer = ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
         .unwrap()
         .combining(options);
     let (release, blocked) = oneshot::channel::<()>();
@@ -2621,9 +2641,16 @@ async fn cancel_during_native_build(wide: usize) {
     } else {
         "positions"
     });
-    stand.fail_next("observation_events", 1);
-    let mut input = mixed_events(61, 512, wide);
-    let bytes = input.rows.capacity() + input.header.capacity();
+    if !saturate {
+        stand.fail_next("observation_events", 1);
+    }
+    // Distinct names need two-byte indexes. Match event_rows' allocation
+    // so excess Vec capacity cannot hide a larger output charge.
+    let rows = if wide == 0 { 4096 } else { 512 };
+    let mut input = mixed_events(61, rows, wide);
+    input.rows.shrink_to_fit();
+    input.rows.reserve_exact(input.header.len());
+    let bytes = input.rows.capacity();
     input.held = Some(writer.reserve(bytes).await.unwrap());
     let input_kib = bytes.div_ceil(1024);
     let worker = writer.clone();
@@ -2637,31 +2664,74 @@ async fn cancel_during_native_build(wide: usize) {
     until(|| writer.try_reserve(BUDGET - input_kib * 1024).is_none()).await;
     let building = free_kib(&writer, KIB);
     assert!(building + input_kib < KIB);
+    let mut queued = Vec::new();
+    let combiner = writer.combiner().unwrap();
+    if saturate {
+        // Four wide batches occupy every remaining permit. Each exceeds
+        // the workspace returned when the first Native build finishes.
+        let sample = mixed_events(62, 512, 1 << 20);
+        let overhead = sample.rows.len() + sample.header.len() - (1 << 20);
+        drop(sample);
+        let mut remaining = building;
+        for seed in 62u8..66 {
+            let kib = remaining / usize::from(66 - seed);
+            let mut batch = mixed_events(seed, 512, kib * 1024 - overhead);
+            batch.rows.shrink_to_fit();
+            batch.rows.reserve_exact(batch.header.len());
+            assert_eq!(batch.rows.capacity(), kib * 1024);
+            batch.held = Some(writer.reserve(kib * 1024).await.unwrap());
+            let mut write = Box::pin(combiner.write(&EVENT_COLUMNS, batch));
+            assert!(futures::poll!(&mut write).is_pending());
+            queued.push(write);
+            remaining -= kib;
+        }
+    }
+    let queued_kib = if saturate { building } else { 0 };
     producer.abort();
     assert!(matches!(producer.await, Err(error) if error.is_cancelled()));
-    assert_eq!(free_kib(&writer, KIB), building);
+    assert_eq!(free_kib(&writer, KIB), building - queued_kib);
     release.send(()).unwrap();
     blocker.await.unwrap().unwrap();
 
-    until(|| stand.holding() == 1).await;
+    until(|| stand.holding() == 1 + queued.len()).await;
     let pending = free_kib(&writer, KIB);
     stand.release();
+    for write in queued {
+        assert!(matches!(write.await, Written::Stored));
+    }
     drop(within(writer.reserve(BUDGET)).await.unwrap());
     let attempts = stand.inserts_into("observation_events");
     assert_eq!(stand.failures_left("observation_events"), 0);
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(native_rows(&attempts[0]), 512);
-    let refused = stand.refused.lock().unwrap();
-    assert_eq!(refused.len(), 1);
-    assert_eq!(refused[0].body, attempts[0].body);
-    let body = attempts[0].body.len();
-    assert_eq!(pending + input_kib.max(body.div_ceil(1024)), KIB);
+    let native = attempts
+        .iter()
+        .find(|r| r.target.contains("FORMAT Native"))
+        .unwrap();
+    assert_eq!(native_rows(native), rows);
+    if saturate {
+        let fallback = attempts
+            .iter()
+            .filter(|r| r.target.contains("FORMAT RowBinaryWithNamesAndTypes"))
+            .count();
+        assert_eq!((attempts.len(), fallback), (5, 4));
+    } else {
+        assert_eq!(attempts.len(), 1);
+        let refused = stand.refused.lock().unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].body, native.body);
+    }
+    let body = native.body.len();
+    if wide == 0 {
+        assert!(body.div_ceil(1024) > input_kib);
+    }
+    let retained = input_kib.max(body.div_ceil(1024));
+    assert_eq!(pending + retained + queued_kib, KIB);
     let free = free_kib(&writer, KIB);
     assert_eq!(free, KIB);
     writeln!(
         std::io::stdout().lock(),
         "Native wide={wide} input_KiB={input_kib} build_free_KiB={building} \
-         pending_free_KiB={pending} body_capacity={body} recovered_KiB={free}"
+         queued_KiB={queued_kib} pending_free_KiB={pending} retained_KiB={retained} \
+         body_capacity={body} recovered_KiB={free}"
     )
     .unwrap();
 }

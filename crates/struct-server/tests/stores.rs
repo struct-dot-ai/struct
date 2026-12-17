@@ -670,10 +670,29 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         let totals = format!(
             "SELECT count(), uniqExact(BatchSeed, Position) FROM {db}.observation_events FORMAT TSV"
         );
+        // Fill the last few bytes with a one-row batch. Verify its encoded
+        // length independently so a change in framing cannot move the boundary.
+        let width = bytes / rows;
+        let whole = (limit - header) / width;
+        let tail = whole - rows * fit;
+        let extra = (limit - header) % width - (width - service.len());
+        let mut padding = "\u{10000}".repeat(extra / 4);
+        padding.push_str(&"x".repeat(extra % 4));
+        let pad = support::native_batch_for(1, &padding, 2).0;
+        let last = process(
+            &pad,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        )
+        .event_insert_bytes(0);
+        assert_eq!(whole * width + last, limit);
+
         let mut total = 0;
         let mut seed = 10;
         // Warm the catalogs, time an isolated batch, then exceed the cap by one batch.
-        let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows)];
+        let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows), (fit, rows)];
         if budget == 16 << 20 {
             phases.push((1, 3 * rows));
         }
@@ -683,17 +702,58 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
                 seed += 1;
                 batches.push(support::native_batch_for(size, &service, seed).0);
             }
+            let isolated = count == 1 && size == rows;
+            if isolated {
+                // The materialized view delays the insert acknowledgement even
+                // after the grouping timer has expired.
+                fresh
+                    .clickhouse(&format!(
+                        "CREATE MATERIALIZED VIEW {db}.delay ENGINE = Null AS \
+                         SELECT Position FROM {db}.observation_events WHERE sleep(0.6) = 1"
+                    ))
+                    .await;
+            }
+            let mut group = header + width * size * count.min(fit);
+            let mut added = count * size;
+            if count == fit {
+                seed += 1;
+                batches.push(support::native_batch_for(tail, &service, seed).0);
+                batches.push(pad.clone());
+                group = limit;
+                added += tail + 1;
+            }
+            let sent_count = batches.len();
             let started = Instant::now();
             for batch in batches {
                 let sent = queue.send("observation-batches", &[], &batch);
                 sent.await.unwrap();
             }
             let queued = queue.queued_bytes();
-            if count == 1 && size == rows {
+            if isolated {
                 sleep(Duration::from_millis(250)).await;
                 assert_eq!(queue.queued_bytes(), queued);
                 assert!(queued > 0);
                 assert_eq!(fresh.clickhouse(&totals).await.trim(), "1\t1");
+                let active = format!(
+                    "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+                     AND elapsed > 0.1 AND position(replaceAll(query, '`', ''), \
+                     '{db}.observation_events') > 0"
+                );
+                timeout(wait, async {
+                    while fresh.clickhouse(&active).await.trim() == "0" {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let held = queue.queued_bytes();
+                assert_eq!(held, queued);
+                let ms = started.elapsed().as_millis();
+                writeln!(
+                    std::io::stdout().lock(),
+                    "budget={budget} insert_active_after_ms={ms} held_queue_bytes={held}"
+                )
+                .unwrap();
             }
             timeout(Duration::from_secs(30), async {
                 while queue.queued_bytes() != 0 {
@@ -703,19 +763,19 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             .await
             .unwrap();
             let elapsed = started.elapsed().as_millis();
-            total += count * size;
+            total += added;
             let stored = fresh.clickhouse(&totals).await;
             assert_eq!(stored.trim(), format!("{total}\t{total}"));
-            let group = header + bytes * size / rows * count.min(fit);
             writeln!(
                 std::io::stdout().lock(),
-                "budget={budget} batches={count} rows_each={size} queued={queued} \
+                "budget={budget} batches={sent_count} rows={added} queued={queued} \
                  largest_input_group={group} drain_ms={elapsed} count/unique={}",
                 stored.trim()
             )
             .unwrap();
-            if count == 1 && size == rows {
-                assert!(elapsed >= 950);
+            if isolated {
+                assert!(elapsed >= 1_500);
+                fresh.clickhouse(&format!("DROP TABLE {db}.delay")).await;
             }
         }
         drop(queue);
@@ -730,8 +790,9 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             ))
             .await;
         writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
-        let full = rows * fit;
-        let mut expected = format!("1\tNative\n{rows}\tNative\n{rows}\tNative\n{full}\tNative\n");
+        let mut expected = [1, rows, rows, rows * fit, whole + 1]
+            .map(|n| format!("{n}\tNative\n"))
+            .concat();
         if budget == 16 << 20 {
             expected.push_str("384\tRowBinary\n");
         }
