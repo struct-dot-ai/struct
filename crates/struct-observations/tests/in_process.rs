@@ -373,9 +373,23 @@ fn consume_typed(
     typed: Arc<TypedWriter>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
+    consume_knowing(endpoint, source, window, typed, stop, &[ONE_INT])
+}
+
+/// [`consume_typed`], its store holding `known`.
+fn consume_knowing(
+    endpoint: &str,
+    source: ChannelSource,
+    window: run::Window,
+    typed: Arc<TypedWriter>,
+    stop: impl Future<Output = ()> + Send + 'static,
+    known: &[&str],
+) -> JoinHandle<()> {
     let settings = settings(endpoint);
     let store = MemoryEncodings::new();
-    store.insert(ONE_INT).unwrap();
+    for text in known {
+        store.insert(text).unwrap();
+    }
     let installation = Installation::new(store);
     let collector = CollectorSink::new(endpoint).unwrap();
     let dead_letters = ClickHouseDeadLetters::new(settings).unwrap();
@@ -3270,4 +3284,54 @@ async fn a_wide_batch_stored_in_part_is_repaired_with_its_tail_columns() {
         .unwrap();
     assert_eq!(narrow.trim(), "-3\t0\t0");
     writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}
+
+/// The real consumer writes a wide batch whose insert failed after ClickHouse stored part of it:
+/// the repair sends exactly the rows still missing, narrow ones included, under the batch's tail
+/// header; when every position turns out stored, nothing is sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_wide_insert_is_repaired_with_its_tail_header_or_not_resent() {
+    use struct_observations::typed::EVENT_TAIL_COLUMNS;
+
+    for (stored, repaired) in [("0\n", true), ("0\n1\n", false)] {
+        let (stand, endpoint) = stand().await;
+        *stand.refusal.lock().unwrap() = "gateway timeout".into();
+        *stand.positions.lock().unwrap() = vec![stored.into()];
+        stand.fail_next("observation_events", 1);
+        // Position 0 is wide, 1 narrow.
+        let (batch, definitions) = wide_events(61, &[121, 1]);
+        let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+        let (sender, source) = channel(1 << 20);
+        let consumer = consume_knowing(
+            &endpoint,
+            source,
+            run::Window::UNBOUNDED,
+            combining(&endpoint, waiting(Duration::from_millis(20))),
+            std::future::pending(),
+            &known,
+        );
+        let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+        assert_eq!(within(written).await, Ok(()));
+        let inserts = stand.inserts_into("observation_events");
+        if repaired {
+            assert_eq!(inserts.len(), 1, "one repair");
+            let processed = checked_with(&batch, &known);
+            let expected = processed
+                .missing_event_rows(&[0].into_iter().collect())
+                .unwrap();
+            assert_eq!(inserts[0].body, expected, "position 1 alone, exactly");
+            let named = column_names(&inserts[0].body);
+            assert_eq!(named.len(), EVENT_TAIL_COLUMNS.len());
+            assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
+            assert!(
+                inserts[0].target.contains("RowBinaryWithNamesAndTypes"),
+                "{}",
+                inserts[0].target
+            );
+        } else {
+            assert!(inserts.is_empty(), "every position was stored");
+        }
+        drop(sender);
+        within(consumer).await.unwrap();
+    }
 }
