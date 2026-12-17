@@ -3949,3 +3949,15 @@ async fn sharing_and_a_clones_first_use_never_leave_the_seeds_unasked() {
     )
     .unwrap();
 }
+
+/// The store suite supplies a fresh loopback ClickHouse with a random password.
+fn store_settings(prefix: &str) -> Settings {
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("{prefix}_{}", std::process::id()),
+        ..settings(&endpoint)
+    }
+}
