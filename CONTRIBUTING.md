@@ -43,7 +43,8 @@ special wording or verification table is required.
 
 Reply in the relevant thread with the fix, evidence or reason you disagree. For a change
 in product intent or significant architecture, a person with Maintain or Admin access
-can confirm the specific choice directly in the discussion, even on their own PR.
+must explicitly confirm the specific choice, even on their own PR. They can authorize
+an App to relay that decision as their GitHub user in the PR description or discussion.
 Independent code review is still required. A fix that restores a documented guarantee
 needs no new decision.
 

@@ -244,12 +244,12 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
         default: "Unset: public addresses only",
-        meaning: "Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists. Synthetic monitors are not built yet, so nothing sends with it",
+        meaning: "Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists",
     },
     Setting {
         name: SYNTHETIC_CA_FILE,
         default: "Unset: public certificate authorities only",
-        meaning: "PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start. Synthetic monitors are not built yet, so nothing sends with it",
+        meaning: "PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start",
     },
     Setting {
         name: SCRAPE_ALLOWED_NETWORKS,

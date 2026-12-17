@@ -23,6 +23,8 @@ use struct_api::store::monitoring::{Monitoring, SaveChecks, SystemResolver};
 use struct_api::store::slos::{MemorySloStore, Slos};
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_api::store::KeyStore;
+use struct_api::synthetic::store::MemorySyntheticStore;
+use struct_api::synthetic::Synthetics;
 use struct_api::time::SystemClock;
 use struct_api::{ApiConfig, App, AppParts, InstallationKeys};
 use struct_mcp::McpConfig;
@@ -99,7 +101,8 @@ pub fn with_stores(
                     pool.clone(),
                     schema.clone(),
                     SloTurns::for_pool(pool),
-                ))));
+                ))))
+                .with_synthetics(crate::synthetic::synthetics(config, pool));
             (app, Some(builder))
         }
         None => {
@@ -110,7 +113,12 @@ pub fn with_stores(
                     ..Monitoring::in_memory()
                 })
                 .with_evaluations(Evaluations::new(Arc::new(MemoryEvaluationStore::new())))
-                .with_slos(Slos::new(Arc::new(MemorySloStore::new())));
+                .with_slos(Slos::new(Arc::new(MemorySloStore::new())))
+                .with_synthetics(Synthetics::new(
+                    Arc::new(MemorySyntheticStore::new()),
+                    config.synthetic_http.clone(),
+                    config.credentials.clone(),
+                ));
             (app, None)
         }
     };
@@ -256,7 +264,8 @@ mod tests {
                 "the notification group test's senders",
                 "the SLOs",
                 "the saved dashboards",
-                "the metric scrape endpoints"
+                "the metric scrape endpoints",
+                "the synthetic monitors"
             ]
         );
         let (given, builder) = with_stores(bare, &config, None).unwrap();

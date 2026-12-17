@@ -148,9 +148,8 @@ destinations; the server never reads that variable either. See
 
 ## Synthetic monitors and metric scrapes
 
-Synthetic monitors and metric scrape endpoints are not built yet (see
-[Routes not built yet](limits.md#routes-not-built-yet)): Struct reads and checks these settings at
-every start, and nothing sends with them yet. Each kind of request has settings of its own. Neither
+Synthetic monitors and metric scrape endpoints send their requests with these settings, which
+Struct reads and checks at every start. Each kind of request has settings of its own. Neither
 takes the other's or the webhooks' (`STRUCT_WEBHOOK_*`), and webhooks take neither's.
 
 | Variable | Default | What it does |
