@@ -801,7 +801,8 @@ call `django.conf.settings.configure()` before `init()`. Django's generated
 `manage.py` and `wsgi.py` set the variable only once they run, after an `init()`
 placed above that line or a zero-code start. With neither, Struct leaves Django
 untraced so the app keeps its own settings, and logs one warning on the
-`struct_sdk.auto` logger.
+`struct_sdk.auto` logger. Setting the variable after `init()` does not turn
+Django tracing on; restart the process with it set.
 
 | Signal | Coverage |
 |---|---|
