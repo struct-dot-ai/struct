@@ -3,12 +3,28 @@
 import os
 import subprocess
 
-ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "native"})
+ALL = frozenset({"docs", "cli", "rust", "licenses", "stores", "sdk", "parity", "native"})
+
+# Only workflows with a known, isolated consumer belong here. The scope job
+# validates the workflows and runs the review and release helper tests.
+WORKFLOW_JOBS = {
+    ".github/workflows/struct-review.yml": set(),
+    ".github/workflows/integration.yml": {"stores"},
+    ".github/workflows/licenses.yml": {"licenses"},
+    ".github/workflows/native-wheels.yml": {"native"},
+    ".github/workflows/sdk-rehearsal.yml": {"sdk"},
+    ".github/workflows/sdk-integration.yml": {"parity"},
+    # Exercise package builds and notices without triggering a release.
+    ".github/workflows/release.yml": {"sdk", "native", "cli", "licenses"},
+}
 
 
 def scope(paths):
     selected = set()
     for path in paths:
+        if path in WORKFLOW_JOBS:
+            selected.update(WORKFLOW_JOBS[path])
+            continue
         # The scope job always checks engineering mappings, reviewer behavior,
         # repository links and the self-hosting navigation.
         if path.startswith(("engineering/", ".github/reviewer/")) or path in {
@@ -34,9 +50,9 @@ def scope(paths):
         elif path.startswith("cli/"):
             selected.add("cli")
         elif path.startswith(("sdks/python/", "sdks/native/")):
-            selected.update(("licenses", "sdk", "native"))
+            selected.update(("licenses", "sdk", "parity", "native"))
         elif path.startswith("sdks/node/"):
-            selected.update(("licenses", "sdk"))
+            selected.update(("licenses", "sdk", "parity"))
         elif path.startswith(("crates/sil-core/", "crates/struct-observation-codec/")):
             return ALL
         elif path.startswith("crates/struct-api/"):
@@ -46,7 +62,7 @@ def scope(paths):
         elif path.startswith("image/"):
             selected.update(("stores", "licenses"))
         else:
-            # Includes shared contracts, toolchains, locks, workflow and policy changes.
+            # Includes shared contracts, toolchains, locks, CI selection and unknown workflows.
             return ALL
     return selected
 
@@ -86,6 +102,8 @@ if __name__ == "__main__":
     event = os.environ["GITHUB_EVENT_NAME"]
     head = os.environ.get("PR_HEAD", "") if event == "pull_request" else None
     paths = changes(os.environ.get("BASE"), head)
+    workflows = paths is None or any(path.startswith(".github/workflows/") for path in paths)
+    print(f"workflows={str(workflows).lower()}")
     jobs = ALL if paths is None else scope(paths)
     for job in sorted(ALL):
         print(f"{job}={str(job in jobs).lower()}")

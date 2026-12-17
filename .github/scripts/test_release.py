@@ -111,14 +111,39 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope([".github/reviewer/run.py"]), set())
         self.assertEqual(ci_scope.scope(["crates/struct-api/Cargo.toml"]), {"rust", "stores", "licenses", "cli"})
         self.assertIn("cli", ci_scope.scope(["crates/struct-api/contract/openapi.json"]))
-        self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "licenses"})
-        self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "native", "licenses"})
+        self.assertEqual(ci_scope.scope(["sdks/node/test.ts"]), {"sdk", "parity", "licenses"})
+        self.assertEqual(ci_scope.scope(["sdks/python/uv.lock"]), {"sdk", "parity", "native", "licenses"})
         self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
         for path in (
             "contracts/sil/schema", "crates/sil-core/src/lib.rs", "Cargo.lock",
             ".github/workflows/ci.yml", "new-directory/input",
         ):
             self.assertEqual(ci_scope.scope([path]), ci_scope.ALL)
+
+    def test_workflow_scope(self):
+        cases = {
+            "struct-review.yml": set(),
+            "licenses.yml": {"licenses"},
+            "integration.yml": {"stores"},
+            "sdk-integration.yml": {"parity"},
+            "sdk-rehearsal.yml": {"sdk"},
+            "native-wheels.yml": {"native"},
+            "release.yml": {"sdk", "native", "cli", "licenses"},
+            "ci.yml": ci_scope.ALL,
+            "unknown.yml": ci_scope.ALL,
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(ci_scope.scope([f".github/workflows/{name}"]), expected)
+
+        review = ".github/workflows/struct-review.yml"
+        self.assertEqual(ci_scope.scope([review, ".github/reviewer/README.md"]), set())
+        self.assertEqual(ci_scope.scope([review, "cli/src/index.ts"]), {"cli"})
+        self.assertEqual(ci_scope.scope([".github/workflows/integration.yml", review,
+                                         ".github/workflows/licenses.yml"]), {"stores", "licenses"})
+        for shared in ("Cargo.lock", ".github/scripts/ci_scope.py", ".github/workflows/new.yml"):
+            self.assertEqual(ci_scope.scope([review, shared]), ci_scope.ALL)
+            self.assertEqual(ci_scope.scope([shared, review]), ci_scope.ALL)
 
     def test_native_families(self):
         python = "sdks/python/tests/test_capture.py"
@@ -170,6 +195,32 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(ci_scope.changes(base, base))
         self.assertIsNone(ci_scope.changes("0" * 40))
 
+        # Replay a review-only merge through the exact Actions entry point.
+        git("switch", "-qc", "review")
+        for name in (".github/workflows/struct-review.yml", ".github/reviewer/README.md"):
+            path = Path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
+        git("add", ".")
+        git("commit", "-qm", "review workflow")
+        head = git("rev-parse", "HEAD")
+        git("switch", "-q", "main")
+        git("merge", "-q", "--no-ff", "review", "-m", "merge review")
+
+        def outputs(pr_head):
+            result = subprocess.check_output(
+                ["python3", ci_scope.__file__],
+                env={**os.environ, "GITHUB_EVENT_NAME": "pull_request", "PR_HEAD": pr_head},
+                text=True,
+            )
+            return dict(line.split("=") for line in result.splitlines())
+
+        selected = outputs(head)
+        self.assertEqual(selected["workflows"], "true")
+        self.assertEqual({selected[job] for job in ci_scope.ALL}, {"false"})
+        stale = outputs(base)
+        self.assertEqual({stale[job] for job in ci_scope.ALL}, {"true"})
+
     def test_required_check(self):
         # Exercise the real aggregate script on Linux runners.
         script = (
@@ -183,7 +234,7 @@ class ReleaseTests(unittest.TestCase):
             for k in ["docs", "rust", "licenses", "cli", "scope", "sdk", "parity"]
         }
         jobs["scope"]["outputs"] = {
-            "native": "false", "sdk": "true", "stores": "false",
+            "native": "false", "sdk": "true", "parity": "true", "stores": "false",
             "docs": "true", "cli": "true", "rust": "true", "licenses": "true",
         }
         jobs.update(native={"result": "skipped"}, stores={"result": "skipped"})
@@ -215,8 +266,15 @@ class ReleaseTests(unittest.TestCase):
         for key in jobs["scope"]["outputs"]:
             jobs["scope"]["outputs"][key] = "false"
             jobs[key]["result"] = "skipped"
-        jobs["parity"]["result"] = "skipped"
         self.assertTrue(passes())
+        for key in ("sdk", "parity"):
+            jobs["scope"]["outputs"][key] = "true"
+            self.assertFalse(passes())
+            jobs[key]["result"] = "success"
+            self.assertTrue(passes())
+            jobs["scope"]["outputs"][key] = "false"
+            self.assertFalse(passes())
+            jobs[key]["result"] = "skipped"
         jobs["scope"]["result"] = "failure"
         self.assertFalse(passes())
         jobs["scope"]["result"] = "success"

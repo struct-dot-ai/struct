@@ -35,6 +35,19 @@ The reviewer leaves ambiguous comparisons open for a maintainer.
 | Docs site | Check the affected links and build the site. Include before and after screenshots for a visual change. |
 | CI workflow | Link a run that exercised the changed step and show its outcome. |
 
+## Which checks run for workflow changes
+
+Every change runs the scope checks, including the offline reviewer and release
+tests, and requires `CI Status`. Editing a workflow also runs actionlint.
+A Struct Review workflow change alone needs no product builds. Changes to the
+store, license, native, SDK rehearsal or SDK integration workflow run the
+corresponding suite. Release workflow changes exercise SDK packaging, native
+builds, CLI packaging and license checks without publishing.
+
+Mixed changes combine their checks. Changes to the CI dispatcher, its selection
+logic or an unknown workflow run all suites. If the merge diff cannot be
+verified, CI also runs all suites. A selected suite must pass.
+
 ## When you push another commit
 
 A new push cancels older automatic CI runs on the same PR, including CLI contract checks.
