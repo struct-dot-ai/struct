@@ -1575,6 +1575,45 @@ function jsonLiteral(value: unknown): string {
   return JSON.stringify(value).replace(LINE_SEPARATORS, (c) => (c === LS ? '\\u2028' : '\\u2029'));
 }
 
+/**
+ * Large modules otherwise ask the bundler to parse and minify the same object
+ * keys thousands of times. Emit only varying fields, packed into a single
+ * array. Expand it in place before either registration path sees the data.
+ * Each row includes at least the unique symbol, so writing site i never
+ * overwrites unread fields. A shared parameter list is still a fresh array
+ * literal on each loop iteration.
+ */
+function siteTable(sites: GuardSite[]): { literal: string; expand: string } {
+  // For small modules the loop itself costs more than the keys it saves.
+  if (sites.length < 16) return { literal: jsonLiteral(sites), expand: '' };
+
+  const first = sites[0]!;
+  const keys = Object.keys(first) as (keyof GuardSite)[];
+  const varying = keys.filter((key) => {
+    if (key !== 'params') return sites.some((site) => site[key] !== first[key]);
+    return sites.some(
+      ({ params }) =>
+        params.length !== first.params.length || params.some((p, i) => p !== first.params[i])
+    );
+  });
+  const fields = keys.map((key) => {
+    const offset = varying.indexOf(key);
+    const value =
+      offset < 0 ? jsonLiteral(first[key]) : `${Q}[${I} * ${varying.length} + ${offset}]`;
+    return `${jsonLiteral(key)}:${value}`;
+  });
+  const values = [];
+  for (const site of sites) {
+    for (const key of varying) values.push(site[key]);
+  }
+  return {
+    literal: jsonLiteral(values),
+    expand:
+      `var ${Q} = ${D}.sites; for (var ${I} = 0; ${I} < ${sites.length}; ${I}++) { ` +
+      `${Q}[${I}] = {${fields.join(',')}}; } ${Q}.length = ${sites.length}; ${Q} = void 0; `,
+  };
+}
+
 /** Globals the header reads by name; a module binding one of them is refused. */
 const HEADER_GLOBALS: ReadonlySet<string> = new Set(['globalThis', 'Symbol', 'WeakRef']);
 
@@ -1612,6 +1651,7 @@ function header(
   sites: GuardSite[],
   skipped: SkippedFunction[]
 ): string {
+  const table = siteTable(sites);
   const zeros = sites.map(() => '0').join(', ');
   // A newer copy of a module ID replaces the older copy's reasons, or clears them
   // when it has none.
@@ -1632,8 +1672,9 @@ function header(
     `${GUARD_MARKER}var ${M}, ${S}; try { ` +
     `var ${Y} = Symbol.for(${jsonLiteral(RUNTIME_SYMBOL_KEY)}), ${G} = globalThis[${Y}]; ` +
     `if (${G} === void 0) { ${G} = { v: 2, modules: [], skipped: { __proto__: null } }; globalThis[${Y}] = ${G}; } ` +
-    `var ${D} = { id: ${jsonLiteral(moduleId)}, file: ${jsonLiteral(filename)}, sites: ${jsonLiteral(sites)}, ` +
+    `var ${D} = { id: ${jsonLiteral(moduleId)}, file: ${jsonLiteral(filename)}, sites: ${table.literal}, ` +
     `skipped: ${jsonLiteral(skipped)}, slots: [${zeros}] }; ` +
+    table.expand +
     `if (typeof ${G} === "object" && ${G} !== null) { ` +
     `if (typeof ${G}.module === "function") ${M} = ${G}.module(${D}.id, ${D}.file, ${D}.sites, ${D}.skipped); ` +
     `else if (${G}.v === 2 && typeof ${G}.modules === "object" && ${G}.modules !== null) { ` +

@@ -94,7 +94,11 @@ fn writers(
                 config.clickhouse.inserts_in_flight,
                 config.clickhouse.insert_bytes_in_flight,
             )
-            .map(|clickhouse| clickhouse.combining(Combine::OPEN_SOURCE))
+            .map(|clickhouse| {
+                clickhouse.combining(
+                    Combine::OPEN_SOURCE.within(config.clickhouse.insert_bytes_in_flight),
+                )
+            })
         }
         .and_then(|clickhouse| clickhouse.trusting(roots))
         .map(|clickhouse| clickhouse.flushing(config.clickhouse.flush))

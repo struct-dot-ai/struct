@@ -1,18 +1,29 @@
 /**
  * `struct login` and `struct logout`: save, or remove, one Struct server's address and a key for
- * it. A key is the only way in: there is no browser or device sign-in and nothing to choose
- * between.
+ * it. The key is one an admin made, or, with `--device`, the token of a CLI session that the
+ * person signed in to the server's web app approves (RFC 8628): it acts with that person's role.
  *
  * `login` checks the key with the server before saving it, with a read every Struct server
  * answers (`GET /api/monitors/templates`): 401 means the key was rejected; a 2xx answer, or 403
  * for a key that may not read monitors, means the server knows it. Otherwise nothing is saved.
  * The key comes from stdin (`--with-token`) or a hidden prompt in a terminal, never from an
  * argument, and is never printed.
+ *
+ * `--device` asks the server for a device code only when its metadata advertises a device
+ * endpoint; a server without one is told apart from a refusal. `logout` of a CLI session's token
+ * also ends that session on the server.
  */
 
 import { bindLogin, selectedCommand } from '../config/target.js';
 import axios from 'axios';
 import type { Command } from 'commander';
+import {
+  discoverDeviceAuthorizationEndpoint,
+  pollDeviceToken,
+  startDeviceAuthorization,
+} from '../auth/oauth-flow.js';
+import { parseTimeoutSeconds } from '../cli/validation.js';
+import { TIMEOUTS, USER_AGENT } from '../constants.js';
 import { listMonitorTemplatesMonitorsTemplatesGet } from '../generated/core.js';
 import { toCliError } from '../api/errors.js';
 import { readTextInput } from '../cli/input.js';
@@ -21,15 +32,22 @@ import {
   canPrompt,
   CliError,
   info,
+  isJsonOutput,
   result,
   usageError,
+  waitingEvent,
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
 import { keyRequest, removeSavedKey, saveKey, serverOrigin } from './session.js';
 
 export interface LoginOptions {
   withToken?: boolean;
+  device?: boolean;
+  timeout?: string;
 }
+
+/** How a CLI session's token starts; any other key is one an admin made. */
+const CLI_TOKEN_PREFIX = 'ut-';
 
 /** Longer than any key a Struct server makes; a longer input is not one. */
 const MAX_KEY_BYTES = 4096;
@@ -103,16 +121,73 @@ async function checkKey(server: string, key: string): Promise<void> {
   }
 }
 
+/** A CLI session's token from a device code the person approves in the server's web app. */
+async function deviceKey(server: string, timeout: string | undefined): Promise<string> {
+  const timeoutMs = parseTimeoutSeconds(timeout, TIMEOUTS.LOGIN_DEFAULT_SECONDS);
+  if (timeoutMs === null) {
+    throw usageError('--timeout must be a whole number of seconds between 1 and 3600.');
+  }
+  const endpoint = await discoverDeviceAuthorizationEndpoint();
+  if (!endpoint) {
+    throw new CliError(
+      'device_login_unsupported',
+      `${server} does not offer device login. Ask an admin for a key and run \`${selectedCommand()} login --with-token\`.`
+    );
+  }
+  const authorization = await startDeviceAuthorization(endpoint, timeoutMs);
+  const waiting = authorization.waiting;
+  waitingEvent({ ...waiting });
+  if (isJsonOutput()) {
+    info('The link and code are on the waiting_for_human line on stdout.');
+  } else {
+    info('Open this link, sign in to Struct and confirm the code:');
+    info(`  ${waiting.url}`);
+    info(`  Code: ${waiting.userCode}`);
+  }
+  info('\nWaiting for approval...');
+  return (await pollDeviceToken(authorization)).access_token;
+}
+
 export async function loginCommand(options: LoginOptions): Promise<void> {
   const server = serverOrigin();
-  const key = await readKey(options, server);
+  if (options.device && options.withToken) {
+    throw usageError('Use --device or --with-token, not both.');
+  }
+  if (!options.device && options.timeout !== undefined) {
+    throw usageError('--timeout applies only to --device.');
+  }
+  const key = options.device
+    ? await deviceKey(server, options.timeout)
+    : await readKey(options, server);
   await checkKey(server, key);
   bindLogin();
   await saveKey(server, key);
   if (process.env.STRUCT_TOKEN?.trim()) {
     info('STRUCT_TOKEN is set and wins over the saved key until it is unset.');
   }
+  if (options.device) {
+    result(
+      { server, saved: true, method: 'device' },
+      `Signed in to ${server} with a device code. The CLI acts with your role there.`
+    );
+    return;
+  }
   result({ server, saved: true }, `Saved the key for ${server}.`);
+}
+
+/** End a CLI session on its server; whether the server confirmed it. */
+async function signOut(server: string, key: string): Promise<boolean> {
+  try {
+    await axios.post(`${server}/api/auth/sign-out`, undefined, {
+      headers: { Authorization: `Bearer ${key}`, 'User-Agent': USER_AGENT },
+      timeout: TIMEOUTS.DEFAULT_REQUEST_MS,
+      maxRedirects: 0,
+    });
+    return true;
+  } catch {
+    // Already ended (401) or unreachable: the local copy is removed either way.
+    return false;
+  }
 }
 
 export async function logoutCommand(): Promise<void> {
@@ -120,6 +195,16 @@ export async function logoutCommand(): Promise<void> {
   const server = saved?.server;
   if (!saved) {
     result({ removed: false }, 'No key is saved.');
+    return;
+  }
+  if (server && saved.key.startsWith(CLI_TOKEN_PREFIX)) {
+    const ended = await signOut(server, saved.key);
+    result(
+      { removed: true, server, signedOut: ended },
+      ended
+        ? `Signed out of ${server} and removed the saved login from this computer.`
+        : `Removed the saved login from this computer. ${server} did not confirm the sign-out; the session ends on its own after 30 days unused.`
+    );
     return;
   }
   result(
@@ -135,12 +220,17 @@ export function registerLoginCommands(program: Command): void {
     .command('login')
     .description('Save the address of your Struct server and a key for it')
     .option('--with-token', 'read the key from stdin instead of asking for it')
+    .option('--device', 'sign in with a code you confirm in the Struct web app, as yourself')
+    .option('--timeout <seconds>', 'with --device: how long to wait for approval (default 900)')
     .addHelpText(
       'after',
       `
 The server checks the key before it is saved (exit 4 when it is rejected). It is saved in
 ~/.struct/servers/<profile>/key.json and sent only to that server.
-  struct login --profile local --mode self-hosted --server <url> --with-token < key.txt`
+  struct login --profile local --mode self-hosted --server <url> --with-token < key.txt
+With --device, open the link it prints, sign in to Struct and confirm the code. The CLI then acts
+with your role (admin or member) until you log out or the session ends.
+  struct login --profile local --mode self-hosted --server <url> --device`
     )
     .action(async (options: LoginOptions) => {
       await loginCommand(options);

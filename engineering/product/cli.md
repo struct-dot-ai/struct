@@ -83,13 +83,14 @@ Verified by: [Python binding tests](../../cli/tests/check-python.test.mjs)
 
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
-Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and local
-profile controls. Self-hosted login uses a key. Its command tree excludes Cloud workspaces, Agent
-jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable path
-even when the user asks for nested help. Never switch modes to satisfy a command.
+Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
+local profile controls. Self-hosted login uses a key, or a device code the signed-in person
+approves. Its command tree includes `members` and `setup admin` and excludes Cloud workspaces,
+Agent jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable
+path even when the user asks for nested help. Never switch modes to satisfy a command.
 
 See `one executable, explicit selection and offline guides for each mode` and
-`the self-hosted command tree has only the observability commands, with no organisations or browser sign-in`.
+`the self-hosted command tree has only the observability commands, with no organisations`.
 
 Verified by: [mode selection](../../cli/tests/profiles.test.mjs)
 
@@ -179,7 +180,7 @@ Verified by: [key login and logout](../../cli/src/core/login.ts)
 
 Verified by: [self-hosted key checks](../../cli/tests/core.test.mjs)
 
-## CLI-8 — Use a device code only when the Cloud server offers it
+## CLI-8 — Use a device code only when the server offers it
 
 Browser login uses a local callback. Explicit `login --device` requires an advertised device
 endpoint. If a browser is unavailable, automatic selection can use a supported device flow.
