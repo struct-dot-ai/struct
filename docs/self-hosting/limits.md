@@ -12,9 +12,10 @@ by trying. Where something is planned to change, the page says what happens toda
   [quick start](quick-start.md#1-build-the-image)).
 - **No web app.** You use Struct through its API, with `curl` or your own tools. `STRUCT_WEB_URL`
   sets where links in alerts point, but this release has no web app for them to open.
-- **The command-line client is in [`cli/`](../../cli/README.md).** Sign in with
-  `struct login --mode self-hosted --server <url>`; commands such as `struct observations` and
-  `struct notification-groups` then work against your server.
+- **The command-line client works with your server** through a self-hosted profile: see
+  [Optional CLI access](quick-start.md#optional-cli-access). Commands such as `struct observations`
+  and `struct notification-groups` then work against it. Its source is in
+  [`cli/`](https://github.com/struct-dot-ai/struct/tree/main/cli).
 - **No user accounts.** Everything is done with keys: one administrator key, and API keys and
   ingest keys that it makes. See [Keys](keys.md).
 - **No TLS.** Struct speaks plain HTTP. Put a proxy or load balancer that handles TLS in front of
