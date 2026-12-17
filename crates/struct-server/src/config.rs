@@ -22,6 +22,8 @@ use struct_notify::outbound::JobHttp;
 use struct_store::Schema;
 use struct_telemetry::Authorities;
 
+use crate::machine::Machine;
+
 /// One setting: its variable, its default and what it does.
 #[derive(Clone, Copy, Debug)]
 pub struct Setting {
@@ -75,6 +77,7 @@ pub const MIGRATION_LOCK_WAIT_SECONDS: &str = "STRUCT_MIGRATION_LOCK_WAIT_SECOND
 pub const SHUTDOWN_TIMEOUT_SECONDS: &str = "STRUCT_SHUTDOWN_TIMEOUT_SECONDS";
 pub const INGEST_MAX_IN_FLIGHT: &str = "STRUCT_INGEST_MAX_IN_FLIGHT";
 pub const INGEST_QUEUE_BYTES: &str = "STRUCT_INGEST_QUEUE_BYTES";
+pub const INGEST_GZIP_BODIES: &str = "STRUCT_INGEST_GZIP_BODIES";
 pub const INGEST_NATIVE_BATCHES: &str = "STRUCT_INGEST_NATIVE_BATCHES";
 pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
 pub const API_MAX_BODY_BYTES: &str = "STRUCT_API_MAX_BODY_BYTES";
@@ -292,13 +295,18 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: INGEST_MAX_IN_FLIGHT,
-        default: "`64`",
+        default: "32 per core, at most what 1/32 of memory holds at 2 MiB each, at least `64`",
         meaning: "OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read",
     },
     Setting {
         name: INGEST_QUEUE_BYTES,
-        default: "`67108864` (64 MiB)",
+        default: "32 MiB per core, at most 1/32 of memory, at least `67108864` (64 MiB)",
         meaning: "Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503",
+    },
+    Setting {
+        name: INGEST_GZIP_BODIES,
+        default: "4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8`",
+        meaning: "Gzip request bodies ingest decodes at once, 1 to 4096; one more gets a retryable 503",
     },
     Setting {
         name: INGEST_NATIVE_BATCHES,
@@ -439,7 +447,10 @@ pub const SASL_MECHANISMS: [&str; 3] = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512
 pub struct Ingest {
     pub max_in_flight: usize,
     pub queue_bytes: usize,
+    pub gzip_bodies: usize,
     pub native_batches: bool,
+    /// The machine the defaults were sized for ([`crate::machine`]).
+    pub machine: Machine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,12 +559,24 @@ impl Config {
             .into_iter()
             .filter(|name| std::env::var_os(name).is_some_and(|value| value.to_str().is_none()))
             .collect();
-        Config::read(|name| std::env::var(name).ok(), &not_text)
+        Config::read(
+            |name| std::env::var(name).ok(),
+            &not_text,
+            Machine::detect(),
+        )
     }
 
     /// The settings that `get` gives, by variable name.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigErrors> {
-        Config::read(get, &[])
+        Config::read(get, &[], Machine::detect())
+    }
+
+    /// The settings that `get` gives, with the defaults sized for `machine`.
+    pub fn from_vars_on(
+        get: impl Fn(&str) -> Option<String>,
+        machine: Machine,
+    ) -> Result<Config, ConfigErrors> {
+        Config::read(get, &[], machine)
     }
 
     /// The settings that `get` gives, where the variables `not_text` name are set to values that
@@ -561,6 +584,7 @@ impl Config {
     fn read(
         get: impl Fn(&str) -> Option<String>,
         not_text: &[&str],
+        machine: Machine,
     ) -> Result<Config, ConfigErrors> {
         let mut read = Reader {
             get: &get,
@@ -654,14 +678,22 @@ impl Config {
         let shutdown_timeout =
             Duration::from_secs(read.whole(SHUTDOWN_TIMEOUT_SECONDS, 7, 1, 3600));
         let ingest = Ingest {
-            max_in_flight: read.whole(INGEST_MAX_IN_FLIGHT, 64, 1, 1_000_000) as usize,
+            max_in_flight: read.whole(
+                INGEST_MAX_IN_FLIGHT,
+                machine.ingest_max_in_flight(),
+                1,
+                1_000_000,
+            ) as usize,
             queue_bytes: read.whole(
                 INGEST_QUEUE_BYTES,
-                64 * 1024 * 1024,
+                machine.ingest_queue_bytes(),
                 MIN_QUEUE_BYTES,
                 u64::from(u32::MAX),
             ) as usize,
+            gzip_bodies: read.whole(INGEST_GZIP_BODIES, machine.ingest_gzip_bodies(), 1, 4096)
+                as usize,
             native_batches: read.switch(INGEST_NATIVE_BATCHES, true),
+            machine,
         };
         let api = Limits {
             max_in_flight: read.whole(API_MAX_IN_FLIGHT, 512, 1, 1_000_000) as usize,
@@ -1256,8 +1288,14 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        Config::from_vars(|name| vars.get(name).cloned())
+        Config::from_vars_on(|name| vars.get(name).cloned(), SMALL)
     }
+
+    /// The machine the tests size defaults for: the earlier fixed limits.
+    const SMALL: Machine = Machine {
+        cores: 2,
+        memory_bytes: 8 << 30,
+    };
 
     fn problems(vars: &[(&str, &str)]) -> Vec<String> {
         with(vars).unwrap_err().0
@@ -1308,7 +1346,9 @@ mod tests {
             Ingest {
                 max_in_flight: 64,
                 queue_bytes: 64 * 1024 * 1024,
-                native_batches: true
+                gzip_bodies: 8,
+                native_batches: true,
+                machine: SMALL,
             }
         );
         assert_eq!(config.api.max_in_flight, 512);
@@ -1375,6 +1415,7 @@ mod tests {
             (SHUTDOWN_TIMEOUT_SECONDS, "25"),
             (INGEST_MAX_IN_FLIGHT, "128"),
             (INGEST_QUEUE_BYTES, "33554432"),
+            (INGEST_GZIP_BODIES, "12"),
             (INGEST_NATIVE_BATCHES, "Off"),
             (API_MAX_IN_FLIGHT, "16"),
             (API_MAX_BODY_BYTES, "2048"),
@@ -1450,7 +1491,9 @@ mod tests {
             Ingest {
                 max_in_flight: 128,
                 queue_bytes: 32 * 1024 * 1024,
-                native_batches: false
+                gzip_bodies: 12,
+                native_batches: false,
+                machine: SMALL,
             }
         );
         assert_eq!(config.api.max_in_flight, 16);
@@ -1882,6 +1925,7 @@ mod tests {
         let found = Config::read(
             |name| (name == POSTGRES_URL).then(|| URL.to_string()),
             &[CREDENTIAL_ENCRYPTION_KEY_FILE, SCRAPE_CA_FILE],
+            SMALL,
         )
         .unwrap_err()
         .0;
@@ -1989,6 +2033,39 @@ mod tests {
         );
         // A link to a regular file is read through.
         assert_eq!(linked, Some(1));
+    }
+
+    #[test]
+    fn ingest_limits_default_to_the_machine_and_each_setting_overrides_its_own() {
+        let big = Machine {
+            cores: 8,
+            memory_bytes: 32 << 30,
+        };
+        let on_big = |vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            Config::from_vars_on(|name| vars.get(name).cloned(), big)
+                .unwrap()
+                .ingest
+        };
+        let sized = on_big(&[(POSTGRES_URL, URL)]);
+        assert_eq!(
+            (sized.queue_bytes, sized.max_in_flight, sized.gzip_bodies),
+            (256 << 20, 256, 32)
+        );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_MAX_IN_FLIGHT, "64")]);
+        assert_eq!(
+            (set.queue_bytes, set.max_in_flight, set.gzip_bodies),
+            (256 << 20, 64, 32)
+        );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "8")]);
+        assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 8));
+        assert_eq!(
+            problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "0")]),
+            vec!["STRUCT_INGEST_GZIP_BODIES is \"0\", not a whole number from 1 to 4096"]
+        );
     }
 
     #[test]

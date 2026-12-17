@@ -21,6 +21,7 @@ pub mod ingest;
 pub mod kafka;
 pub mod keys;
 pub mod logging;
+pub mod machine;
 pub mod observations;
 pub mod readiness;
 pub mod server;
