@@ -48,3 +48,53 @@ for (const [dialect, format] of [["esm", "esm"], ["commonjs", "cjs"]]) {
   }
   await writeFile(outputFiles[0].path, outputFiles[0].contents);
 }
+
+// Keep the synchronous, lazy require() boundary in otel-bindings.cjs. A named
+// re-export lets esbuild drop the other signals and HTTP exporter, which would
+// otherwise load their own copies of the metrics SDK during Node startup.
+const metricExports = new Map([
+  [transformer, "ProtobufMetricsSerializer"],
+  ["@opentelemetry/exporter-metrics-otlp-http", "OTLPMetricExporterBase, AggregationTemporalityPreference"],
+]);
+const metricsBanner = `/*! Copyright The OpenTelemetry Authors
+ * SPDX-License-Identifier: Apache-2.0
+ * Modified by Struct to bundle the OTLP metric serializer and exporter base.
+ */`;
+const metrics = await build({
+  absWorkingDir: pkg,
+  entryPoints: ["src/otel-bindings.cjs"],
+  bundle: true,
+  mainFields: ["module", "main"],
+  platform: "node",
+  target: "node18.19",
+  format: "cjs",
+  legalComments: "inline",
+  banner: { js: `${metricsBanner}\n${runtimeBanner}` },
+  metafile: true,
+  write: false,
+  plugins: [{
+    name: "bundle-otlp-metrics",
+    setup(bundle) {
+      bundle.onResolve({ filter: /^[^./]/ }, ({ path, kind }) => {
+        if (kind === "entry-point") return;
+        if (!metricExports.has(path)) return { path, external: true };
+        if (kind === "require-call") return { path, namespace: "metric-exports" };
+      });
+      bundle.onLoad({ filter: /.*/, namespace: "metric-exports" }, ({ path }) => ({
+        resolveDir: pkg,
+        contents: `export { ${metricExports.get(path)} } from "${path}";`,
+      }));
+    },
+  }],
+});
+const [bindings] = Object.values(metrics.metafile.outputs);
+const shared = new Set(["api", "core", "sdk-metrics", "otlp-exporter-base", "otlp-exporter-base/node-http"]
+  .map((name) => "@opentelemetry/" + name));
+if (bindings.imports.some(({ path }) => !shared.has(path)) ||
+    Object.entries(bindings.inputs).some(([path, { bytesInOutput }]) =>
+      bytesInOutput > 0 && /\/(logs|trace|json)\//.test(path))) {
+  throw new Error("Unexpected dependency in OTLP metric bindings");
+}
+for (const dialect of ["esm", "commonjs"]) {
+  await writeFile(new URL(`../dist/${dialect}/otel-bindings.cjs`, import.meta.url), metrics.outputFiles[0].contents);
+}

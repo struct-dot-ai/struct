@@ -13,10 +13,10 @@ struct-server migrate --unlock HOLDER   # clear a ClickHouse migration lock a de
 
 | Role | Runs |
 |---|---|
-| `all` | Ingest, the Observation consumer on the batches it queues, the API and the evaluator |
+| `all` | Ingest, the Observation consumer on the batches it queues, the API, and the evaluator with the synthetic monitors' schedule |
 | `ingest` | Ingest, and the Observation consumer on the batches it queues in this process, or in Kafka |
 | `api` | The HTTP API, and the MCP server at `/mcp` |
-| `evaluator` | The monitor evaluator |
+| `evaluator` | The monitor evaluator, and the synthetic monitors' schedule, which writes each run's points where ingest hands telemetry on (`STRUCT_COLLECTOR_URL`, or Kafka) |
 
 Exit codes: 0 when it stopped as asked or had nothing to run, 1 when it could not start or a role
 failed, 2 when the command line or a setting is wrong.
@@ -61,8 +61,8 @@ holds a password.
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API, an `https://` address ending in `/`, when the installation's Slack is elsewhere. The evaluator and the notification group test post there |
 | `STRUCT_WEB_URL` | Unset: messages link nowhere | The web app's address, an `http://` or `https://` URL, that links in alerts and in a notification group's test message start with |
 | `STRUCT_WEB_DIR` | Unset: no web app | A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web` |
-| `STRUCT_SYNTHETIC_ALLOWED_NETWORKS` | Unset: public addresses only | Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists. Synthetic monitors are not built yet, so nothing sends with it |
-| `STRUCT_SYNTHETIC_CA_FILE` | Unset: public certificate authorities only | PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start. Synthetic monitors are not built yet, so nothing sends with it |
+| `STRUCT_SYNTHETIC_ALLOWED_NETWORKS` | Unset: public addresses only | Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists |
+| `STRUCT_SYNTHETIC_CA_FILE` | Unset: public certificate authorities only | PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start |
 | `STRUCT_SCRAPE_ALLOWED_NETWORKS` | Unset: public addresses only | Networks metric scrapes may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and synthetic monitors have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists |
 | `STRUCT_SCRAPE_CA_FILE` | Unset: public certificate authorities only | PEM certificates that metric scrapes also trust, for endpoints a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start |
 | `STRUCT_ADMIN_KEY_FILE` | Unset: a key is made at first start | A file that holds the administrator key to use (`ak-` and 43 base64url characters). It replaces a stored one, which is how to rotate it |

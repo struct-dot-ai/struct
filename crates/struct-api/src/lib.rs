@@ -49,6 +49,7 @@ pub mod schema;
 pub mod server;
 pub mod sign_in;
 pub mod store;
+pub mod synthetic;
 pub mod time;
 pub mod validation;
 

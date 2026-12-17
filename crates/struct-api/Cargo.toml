@@ -54,6 +54,12 @@ struct-alerts = { path = "../struct-alerts" }
 # Metric scrapes: the endpoints' routes read and change them, and test one, with the scrape the
 # server runs every minute.
 struct-scrape = { path = "../struct-scrape" }
+# Synthetic monitors: their sealed headers, their requests' answers and certificates, and their
+# runs written as OTLP metric points.
+struct-credentials = { path = "../struct-credentials" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+prost = "0.14"
 
 [dev-dependencies]
 # A configured key, for the scrape routes' sealed sign-ins.

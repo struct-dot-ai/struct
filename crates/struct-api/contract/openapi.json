@@ -233,8 +233,8 @@
             }
           }
         },
-        "x-struct-status": "later",
-        "x-struct-credential": "admin"
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
       },
       "post": {
         "operationId": "add_synthetic_monitor_synthetic_monitors_post",
@@ -276,7 +276,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -321,7 +321,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -363,8 +363,8 @@
             }
           }
         },
-        "x-struct-status": "later",
-        "x-struct-credential": "admin"
+        "x-struct-status": "first_release",
+        "x-struct-credential": "key:monitors:read"
       },
       "patch": {
         "operationId": "update_synthetic_monitor_synthetic_monitors__monitor_id__patch",
@@ -419,7 +419,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       },
       "delete": {
@@ -452,7 +452,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
@@ -497,7 +497,7 @@
             }
           }
         },
-        "x-struct-status": "later",
+        "x-struct-status": "first_release",
         "x-struct-credential": "admin"
       }
     },
