@@ -3023,46 +3023,18 @@ fn wide_span_row(fields: &[(String, &str)], texts: &[String]) -> String {
     )
 }
 
-/// Spans whose creators and updates have up to 121 fields go through the writer with their fields
-/// after the eighth in the tail columns, beside narrow contributions in the same insert; links stay
-/// on contribution 0, and a 122-field contribution is refused alone. The planned insert length is
-/// the length sent, and the encoding catalog names the tail slots.
-#[tokio::test]
-#[ignore = "scripts/store-tests.sh --quick"]
-async fn spans_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused() {
-    use struct_observation_codec::format2::{Completion, Contribution, Link, Span, StatusCode};
-    use struct_observations::typed::SPAN_TAIL_COLUMNS;
+/// Field shapes of [`wide_spans`]' contributions: id, fields, and whether it is an update.
+type SpanShape = (&'static str, Vec<(String, &'static str)>, bool);
 
-    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
-    assert!(endpoint.starts_with("http://127.0.0.1:"));
-    let settings = Settings {
-        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
-        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
-        database: format!("wide_spans_{}", std::process::id()),
-        ..settings(&endpoint)
-    };
-    let writer = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
-    let db = &settings.database;
-    writer
-        .select(&format!("CREATE DATABASE {db}"))
-        .await
-        .unwrap();
-    let columns = SPAN_TAIL_COLUMNS
-        .iter()
-        .map(|(name, ty)| format!("`{name}` {ty}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let table = format!("{db}.observation_spans");
-    writer
-        .select(&format!(
-            "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY (SpanId, Contribution)"
-        ))
-        .await
-        .unwrap();
+/// One batch of four spans: span 1 has a 9-field creator, a 121-field update renaming it and a
+/// link; span 2 a 2-field creator; span 3 a 121-field creator; span 4 a 122-field creator. Also
+/// the contributions' shapes and definitions.
+fn wide_spans() -> (Vec<u8>, Vec<SpanShape>, Vec<String>) {
+    use struct_observation_codec::format2::{Completion, Contribution, Link, Span, StatusCode};
 
     // (id, fields, update): a 9-field creator, a 121-field update, a narrow creator, a 121-field
     // creator and a 122-field creator.
-    let shapes = [
+    let shapes = vec![
         ("c9", wide_span_fields("a", 9, false), false),
         ("u121", wide_span_fields("b", 121, true), true),
         ("n2", wide_span_fields("c", 2, false), false),
@@ -3144,7 +3116,51 @@ async fn spans_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused() 
             })
             .unwrap();
     }
-    let batch = encoder.finish(&Trailer::default()).unwrap();
+    (
+        encoder.finish(&Trailer::default()).unwrap(),
+        shapes,
+        definitions,
+    )
+}
+
+/// Spans whose creators and updates have up to 121 fields go through the writer with their fields
+/// after the eighth in the tail columns, beside narrow contributions in the same insert; links stay
+/// on contribution 0, and a 122-field contribution is refused alone. The planned insert length is
+/// the length sent, and the encoding catalog names the tail slots.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn spans_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused() {
+    use struct_observations::typed::SPAN_TAIL_COLUMNS;
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("wide_spans_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let writer = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = SPAN_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("`{name}` {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_spans");
+    writer
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY (SpanId, Contribution)"
+        ))
+        .await
+        .unwrap();
+
+    let (batch, shapes, definitions) = wide_spans();
+    let texts: Vec<String> = (0..128).map(|i| format!("v{i}")).collect();
     let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
     let processed = checked_with(&batch, &known);
     let refused: Vec<_> = processed.refused.iter().map(|r| r.reason).collect();
@@ -3334,4 +3350,51 @@ async fn a_failed_wide_insert_is_repaired_with_its_tail_header_or_not_resent() {
         drop(sender);
         within(consumer).await.unwrap();
     }
+}
+
+/// The real consumer writes a batch of wide spans whose span insert is refused: it sends the same
+/// bytes again, which deduplicated inserts store once, and acknowledges the batch only after that
+/// insert succeeds. The body names the tail columns and holds the three storable spans' rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_wide_span_insert_is_sent_again_unchanged_before_the_batch_is_acknowledged() {
+    use struct_observations::typed::SPAN_TAIL_COLUMNS;
+
+    let (stand, endpoint) = stand().await;
+    stand.fail_next("observation_spans", 1);
+    let (batch, _, definitions) = wide_spans();
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+        std::future::pending(),
+        &known,
+    );
+    let written = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    assert_eq!(stand.failures_left("observation_spans"), 0, "refused once");
+    let processed = checked_with(&batch, &known);
+    let expected = processed.span_insert(0);
+    let refused: Vec<Request> = stand
+        .refused
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.table() == Some("observation_spans"))
+        .cloned()
+        .collect();
+    let stored = stand.inserts_into("observation_spans");
+    assert_eq!((refused.len(), stored.len()), (1, 1));
+    assert_eq!(refused[0].body, expected);
+    assert_eq!(stored[0].body, expected, "the same bytes again");
+    assert_eq!(column_names(&stored[0].body).len(), SPAN_TAIL_COLUMNS.len());
+    assert!(
+        stored[0].target.contains("insert_deduplicate=1"),
+        "{}",
+        stored[0].target
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
 }
