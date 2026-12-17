@@ -151,7 +151,13 @@ before the tail columns existed read empty arrays, which is correct because thei
 most eight fields. An encoding of more than 121 fields is left out of the catalog with a warning,
 as before. That is the codec's 128 attributes less the 7 that every native record also carries.
 
-See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out` and
-`a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`.
+See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
+`a_span_with_tail_fields_reads_its_name_route_and_states_from_the_tail`,
+`field_states_exists_matches_records_with_a_tail_attribute_state_and_not_the_span_name`,
+`a_span_update_keeps_the_earlier_value_unless_it_captured_or_truncated_its_own`,
+`span_rollups_read_names_routes_and_status_codes_from_the_tail` and
+`typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
 
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
+Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
+Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
