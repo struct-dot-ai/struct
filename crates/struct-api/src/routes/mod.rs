@@ -24,6 +24,17 @@ pub(crate) mod observations;
 mod observations_previews;
 mod observations_reads;
 mod observations_runtime;
+#[cfg_attr(not(test), allow(dead_code))]
+mod slos;
+#[cfg_attr(not(test), allow(dead_code))]
+mod slos_alerts;
+#[cfg_attr(not(test), allow(dead_code))]
+mod slos_budget;
+#[cfg_attr(not(test), allow(dead_code))]
+mod slos_burn;
+mod slos_ownership;
+#[cfg_attr(not(test), allow(dead_code))]
+mod slos_reads;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
