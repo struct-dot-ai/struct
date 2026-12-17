@@ -62,6 +62,7 @@ pub const WEBHOOK_ALLOWED_NETWORKS: &str = "STRUCT_WEBHOOK_ALLOWED_NETWORKS";
 pub const WEBHOOK_CA_FILE: &str = "STRUCT_WEBHOOK_CA_FILE";
 pub const SLACK_API_URL: &str = "STRUCT_SLACK_API_URL";
 pub const WEB_URL: &str = "STRUCT_WEB_URL";
+pub const WEB_DIR: &str = "STRUCT_WEB_DIR";
 pub const ADMIN_KEY_FILE: &str = "STRUCT_ADMIN_KEY_FILE";
 pub const CREDENTIAL_ENCRYPTION_KEY_FILE: &str = "STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE";
 pub const SYNTHETIC_ALLOWED_NETWORKS: &str = "STRUCT_SYNTHETIC_ALLOWED_NETWORKS";
@@ -234,6 +235,11 @@ pub const SETTINGS: &[Setting] = &[
         name: WEB_URL,
         default: "Unset: messages link nowhere",
         meaning: "The web app's address, an `http://` or `https://` URL, that links in alerts and in a notification group's test message start with",
+    },
+    Setting {
+        name: WEB_DIR,
+        default: "Unset: no web app",
+        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
     },
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
@@ -472,6 +478,8 @@ pub struct Config {
     /// How metric scrapes go out: their own networks and certificate authorities.
     pub scrape_http: JobHttp,
     pub admin_key_file: Option<PathBuf>,
+    /// The web app's build, served beside the API.
+    pub web_dir: Option<PathBuf>,
     pub installation_id: String,
     pub api_key_issuance: ApiKeyIssuance,
     pub store_wait: Duration,
@@ -633,6 +641,7 @@ impl Config {
         let synthetic_http = read.job_http(SYNTHETIC_ALLOWED_NETWORKS, SYNTHETIC_CA_FILE);
         let scrape_http = read.job_http(SCRAPE_ALLOWED_NETWORKS, SCRAPE_CA_FILE);
         let admin_key_file = read.text(ADMIN_KEY_FILE).map(PathBuf::from);
+        let web_dir = read.text(WEB_DIR).map(|t| PathBuf::from(t.trim()));
         let installation_id = read
             .text(INSTALLATION_ID)
             .map(|id| id.trim().to_string())
@@ -701,6 +710,7 @@ impl Config {
             synthetic_http,
             scrape_http,
             admin_key_file,
+            web_dir,
             installation_id,
             api_key_issuance,
             store_wait,

@@ -414,6 +414,20 @@ if [[ "$ADMIN" =~ ^ak-[A-Za-z0-9_-]{43}$ ]] && [ "$mode" = "600 struct" ]; then
 else
   fail "the administrator key file: mode $mode, a key of ${#ADMIN} characters"
 fi
+# The web app, on the same port: its page at the root and at a deep link, its script, and the API's
+# own answers beside it.
+page=$(call "$AIO" GET /)
+deep=$(call "$AIO" GET /monitors/smoke-deep-link)
+script=$(sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p' <<< "$page" | head -1)
+if [ "$(tail -n 1 <<< "$page")" = 200 ] && grep -q '<div id="root">' <<< "$page" \
+  && [ "$(head -n -1 <<< "$deep")" = "$(head -n -1 <<< "$page")" ] && [ -n "$script" ] \
+  && [ "$(call "$AIO" GET "$script" -o /dev/null | tail -n 1)" = 200 ] \
+  && [ "$(call "$AIO" GET /assets/missing.js -o /dev/null | tail -n 1)" = 404 ] \
+  && [ "$(call "$AIO" GET /api/me -o /dev/null | tail -n 1)" = 401 ]; then
+  pass "the web app answers / and a deep link with its page and $script; /api stays the API's"
+else
+  fail "the web app: / answered $(tail -n 1 <<< "$page"), script ${script:-none}"
+fi
 
 step "1a. struct-server's end-to-end proof, against this container"
 PORT=$(docker port "$RECEIVER" 8080/tcp | head -1 | sed 's/.*://')

@@ -27,8 +27,8 @@ docker run -d --name struct -p 127.0.0.1:8080:8080 --stop-timeout 30 \
   -v struct-data:/var/lib/struct struct
 ```
 
-- `-p 127.0.0.1:8080:8080` opens port 8080 to this computer only. Struct serves the API and
-  telemetry on this one port.
+- `-p 127.0.0.1:8080:8080` opens port 8080 to this computer only. Struct serves the web app, the
+  API and telemetry on this one port.
 - `-v struct-data:/var/lib/struct` keeps the data in a Docker volume named `struct-data`, so it
   survives a restart.
 - `--stop-timeout 30` gives Struct enough time to stop cleanly.
@@ -182,6 +182,12 @@ curl -s -X POST $STRUCT_URL/api/telemetry/query \
 
 The duration is in milliseconds. A query that Struct cannot run answers `"ok": false`, and its
 `errors` say why, for example a field name that does not exist.
+
+## Open the web app
+
+Open http://localhost:8080 in a browser and sign in with the administrator key from step 3. The
+key stays in the page's memory, so signing in again is needed after a reload. **Services** lists
+`checkout`; **Monitors**, **Observations**, **Dashboards** and **Explore** read the same API.
 
 ## Optional CLI access
 

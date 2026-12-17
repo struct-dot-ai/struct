@@ -76,6 +76,8 @@ test('the offline plugin guide resolves both names and includes the marketplace 
   const { topic, sourceUrl, markdown } = JSON.parse(guide.stdout);
   assert.equal(topic, 'plugin');
   assert.equal(sourceUrl, 'https://docs.struct.ai/mcp/plugin');
+  assert.match(markdown, /\bStruct plugin\b/);
+  assert.doesNotMatch(markdown, /\bStruct (?:Observability|Agent)\b/);
   const lines = markdown.split('\n');
   for (const command of [
     '/plugin marketplace add struct-dot-ai/agent-skills',
