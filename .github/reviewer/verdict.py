@@ -834,6 +834,9 @@ def matrix(result, old, state, context, warnings, updates, docs_only):
             ):
                 # The omission needs human judgment even when well explained.
                 scope_hold = True
+                # Keep the obligation open across reviews. N/A is not proof.
+                if not gap:
+                    gaps.append(field)
             if gap:
                 gaps.append(field)
                 warnings.append(f"{title} · {fix}.")

@@ -452,6 +452,21 @@ class PolicyTests(unittest.TestCase):
             "REQUEST_CHANGES",
         )
 
+    def test_scope_hold_does_not_report_missing_proof_as_resolved(self):
+        packet = snapshot(files=[file("cli/tests/routing.test.mjs")])
+        self.row["live"] = cell("missing", "Run the delayed receiver scenario.")
+        previous = evaluate(self.result, packet)
+        self.row["live"] = cell("na", "Only the routing test changed.")
+        for _ in range(2):
+            packet["previous"] = previous["state"]
+            previous = evaluate(self.result, packet)
+            self.assertEqual(previous["verdict"], "COMMENT")
+            self.assertIn("live", previous["state"]["requirements"][0]["gaps"])
+            self.assertNotIn("live evidence addressed", previous["summary"])
+        packet["previous"] = previous["state"]
+        self.row["live"] = cell("pass", live_detail())
+        self.assertIn("live evidence addressed", evaluate(self.result, packet)["summary"])
+
     def test_docs_only_explains_runtime_exemption(self):
         self.row.update(
             change="non_behavioral",
