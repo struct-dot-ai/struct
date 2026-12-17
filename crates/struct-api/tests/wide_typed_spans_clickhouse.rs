@@ -29,7 +29,7 @@
 //!   `EXISTS` follows the merged map: entries the creator captured drop out, a truncated one is
 //!   renamed, and an earlier map within the limit stands. 100 spans of 256 contributions, each
 //!   sending the same 121 long fields null, read within the query route's time and memory limits,
-//!   and a count stopped at its caller's deadline leaves ClickHouse. A raw read of them over an
+//!   and a count its caller stops waiting for leaves ClickHouse. A raw read of them over an
 //!   hour takes a few windows: each window's planning time is not counted per row. Spans of 256
 //!   contributions of 17 encodings with disjoint names and mixed states read the codec's merged
 //!   map and the last value set of every name, in statements far under ClickHouse's 256 KiB.
@@ -2283,36 +2283,62 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
     assert!(windows <= 8, "{logged:#?}");
     assert!(duration < 30_000, "{logged:#?}");
 
-    // A caller whose deadline passes while the count runs: the read leaves ClickHouse, and an
-    // ordinary read runs next.
+    // A caller that stops waiting while the count runs: the read leaves ClickHouse, and an
+    // ordinary read runs next. The caller gives up as soon as it sees its count in
+    // `system.processes`. Copies of the spans under other trace IDs make the count take long
+    // enough that it is still running when ClickHouse notices the closed connection; the same
+    // count, waited for, shows how long it takes.
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_spans SELECT s.* REPLACE \
+                 (toFixedString(unhex(leftPad(hex(n.number), 32, '0')), 16) AS TraceId) \
+                 FROM {database}.observation_spans AS s CROSS JOIN numbers(1, {}) AS n",
+                CANCELLED_COPIES - 1
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
     let exists = format!("{filter} AND struct.capture.field_states EXISTS");
+    let since = server_now(&admin).await;
+    assert_eq!(count(&telemetry, at, "traces", &exists).await, 0.0);
+    let waited = reads_since(&admin, &database, &since).await;
+    assert_eq!(waited.len(), 1, "{waited:?}");
+    assert_within_limits(&waited);
+    eprintln!(
+        "the count of {} spans, waited for: {} ms, {} bytes",
+        SPANS * CANCELLED_COPIES,
+        waited[0].duration_ms,
+        waited[0].memory
+    );
     let running = format!(
         "SELECT query_id AS id FROM system.processes WHERE current_database = '{database}' \
          AND startsWith(query, 'SELECT count() AS value')"
     );
-    // The count's future lives only in this block, so the caller drops it at the deadline.
+    // The count's future lives only in this block, so the caller drops it when the block ends.
     let seen = {
         let read = count(&telemetry, at, "traces", &exists);
         let deadline = tokio::time::sleep(DEADLINE);
         tokio::pin!(read, deadline);
-        let mut seen: Option<Running> = None;
-        loop {
+        let seen = loop {
             tokio::select! {
-                _ = &mut read => panic!("the count finished before its deadline"),
-                _ = &mut deadline => break,
-                rows = admin.rows::<Running>(&running, &[]), if seen.is_none() => {
-                    seen = rows.unwrap().into_iter().next();
+                _ = &mut read => panic!("the count finished before it was seen running"),
+                _ = &mut deadline => panic!("the count was never seen running"),
+                rows = admin.rows::<Running>(&running, &[]) => {
+                    if let Some(seen) = rows.unwrap().into_iter().next() {
+                        break seen;
+                    }
                 }
             }
-        }
-        let seen = seen.expect("the count was running at its deadline");
+        };
         let still = format!(
             "SELECT query_id AS id FROM system.processes WHERE query_id = '{}'",
             seen.id
         );
         assert!(
             !admin.rows::<Running>(&still, &[]).await.unwrap().is_empty(),
-            "{} was no longer running at its deadline",
+            "{} was no longer running when its caller stopped",
             seen.id
         );
         seen
@@ -2349,8 +2375,12 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
     assert_eq!(ended.len(), 1, "{ended:?}");
     assert_eq!(ended[0].kind, "ExceptionWhileProcessing", "{ended:?}");
     assert_eq!(ended[0].code, QUERY_WAS_CANCELLED, "{ended:?}");
+    assert!(
+        ended[0].duration_ms < waited[0].duration_ms,
+        "{ended:?} {waited:?}"
+    );
     eprintln!(
-        "{} left system.processes {left:?} after its deadline, cancelled after {} ms",
+        "{} left system.processes {left:?} after its caller stopped, cancelled after {} ms",
         seen.id, ended[0].duration_ms
     );
     let plain_filter = "log.event_name = 'plain.event'";
@@ -2362,8 +2392,11 @@ async fn field_states_exists_reads_the_most_contributions_of_the_most_long_null_
         .unwrap();
 }
 
-/// How long a caller waits for a count of the 100 largest spans before it stops.
-const DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How many copies of the 100 largest spans the cancelled count reads.
+const CANCELLED_COPIES: u64 = 8;
+
+/// How long the caller waits to see its count of the largest spans running.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// ClickHouse's code for a query stopped because its HTTP client closed the connection.
 const QUERY_WAS_CANCELLED: u32 = 394;
