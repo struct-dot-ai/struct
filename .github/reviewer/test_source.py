@@ -32,7 +32,7 @@ class GitReview(unittest.TestCase):
         self.assertIn("if: steps.collect.outputs.eligible == 'true'", fetch)
         self.assertIn("GH_TOKEN: ${{ github.token }}", fetch)
         self.assertIn("git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential'", fetch)
-        self.assertIn('fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"', fetch)
+        self.assertIn('-c http.proactiveAuth=basic fetch --no-tags origin "+refs/pull/$PR_NUMBER/head:refs/remotes/pr/head"', fetch)
         self.assertNotIn("GH_TOKEN", rest.split("      - id: deliver", 1)[0])
 
     def test_large_docs_changes_check_git_modes_and_both_blobs_at_delivery(self):
