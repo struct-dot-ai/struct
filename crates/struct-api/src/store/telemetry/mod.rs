@@ -33,6 +33,7 @@ mod rollup_cache;
 pub(crate) mod rollup_log;
 pub mod room;
 mod rows;
+pub mod writer;
 
 pub use arrivals::{
     coverage_read, event_arrivals_read, metric_arrivals_read, typed_event_arrivals_read, Read,
@@ -44,6 +45,7 @@ pub use memory::{AskedRead, MemoryTelemetry};
 pub(crate) use query::run_document;
 pub use query::{answer_document, bind_variables, QueryResponse};
 pub use rows::{typed_rows, OUTPUT_SETTINGS};
+pub use writer::{MemoryMetricWriter, MetricWriter, WriteFuture};
 
 use std::sync::Arc;
 
