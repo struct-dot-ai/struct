@@ -1,0 +1,138 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Sparkline } from 'struct-web-ui';
+import { chartProfile, withPlotTooltips } from 'struct-web-ui/redesign/chartProfile';
+import {
+  drawnSvgSize,
+  drewZeroSize,
+  followColumn,
+  hasPlotMarks,
+  reservedHeight,
+  useChartMode,
+  usePlotFrame,
+  usePlotLegend,
+  usePlotState,
+  withFallbackSize,
+} from 'struct-web-ui/redesign/plot';
+import {
+  RangeChart as Chart,
+  type PlotProps,
+  type RangeChartProps,
+} from 'struct-web-ui/redesign/RangeChart';
+import { DEFAULT_RANGE_HEIGHT } from 'struct-web-ui/redesign/rangeChartSpec';
+
+export function Plot({ spec, emptyFallback, plotOverlay }: PlotProps) {
+  const node = useRef<HTMLDivElement>(null);
+  const {
+    mode,
+    column,
+    setColumn,
+    content,
+    specKey,
+    problem,
+    setDrawn,
+    renderError,
+    setRenderError,
+  } = usePlotState(spec);
+  const { sizing, fitLegend } = usePlotLegend(content, specKey, column);
+  const config = useMemo(() => {
+    const theme = withPlotTooltips(chartProfile(mode));
+    return { ...theme, legend: { ...theme.legend, ...sizing } };
+  }, [mode, sizing]);
+  const fallback = problem === 'zeroSize';
+  const sized = useMemo(
+    () => (fallback ? withFallbackSize(content) : content),
+    [content, fallback]
+  );
+  const visible = renderError === null && problem !== 'empty';
+  const { wrapper, ready, key, currentView, onDraw, plot } = usePlotFrame({
+    spec: sized,
+    config,
+    visible,
+    interactive: !!plotOverlay,
+    setColumn,
+    placeholderHeight: reservedHeight(sized),
+  });
+
+  useEffect(() => {
+    if (!currentView) return;
+    if (!hasPlotMarks(currentView)) {
+      setDrawn({ specKey, problem: 'empty' });
+    } else if (!fallback && drewZeroSize(currentView)) {
+      setDrawn({ specKey, problem: 'zeroSize' });
+    } else {
+      fitLegend(currentView, drawnSvgSize(currentView).width);
+    }
+  }, [currentView, fallback, fitLegend, setDrawn, specKey]);
+
+  useLayoutEffect(() => {
+    const box = node.current;
+    if (!box || !visible || !ready) return;
+    let active = true;
+    let dispose: (() => void) | undefined;
+    const target = document.createElement('div');
+    target.style.width = '100%';
+    box.replaceChildren(target);
+    async function draw() {
+      const { drawPlot } = await import('./plot');
+      if (!active) return;
+      const result = await drawPlot(target, sized, config);
+      if (!active) {
+        result.finalize();
+        return;
+      }
+      dispose = () => result.finalize();
+      onDraw(result);
+    }
+    void draw().catch(() => {
+      if (active) setRenderError('Could not draw chart');
+    });
+    return () => {
+      active = false;
+      dispose?.();
+      target.remove();
+    };
+  }, [column, config, key, onDraw, ready, setRenderError, sized, visible]);
+  if (renderError !== null) {
+    return (
+      <span role="alert" className="text-ink-mid text-small">
+        {renderError}
+      </span>
+    );
+  }
+  if (problem === 'empty') return emptyFallback;
+  return (
+    <div {...wrapper}>
+      <div ref={node} />
+      {plot ? plotOverlay?.(plot) : null}
+    </div>
+  );
+}
+
+export function RangeChart(props: RangeChartProps) {
+  const mode = useChartMode();
+  const ref = useRef<HTMLDivElement>(null);
+  const [measured, setMeasured] = useState(false);
+  useLayoutEffect(() => {
+    const box = ref.current;
+    if (!box || measured) return;
+    return followColumn(box, () => setMeasured(true));
+  }, [measured]);
+  const { series, window, label, status, height = DEFAULT_RANGE_HEIGHT } = props;
+  if (measured) return <Chart {...props} mode={mode} Plot={Plot} />;
+  return (
+    <div ref={ref} className="min-w-0">
+      {series.length === 1 ? (
+        <Sparkline
+          points={series[0].points}
+          label={label.replace(/\. Drag across to zoom to that time range\.$/, '')}
+          from={window.from}
+          to={window.to}
+          status={status}
+          className="h-16"
+        />
+      ) : (
+        <div role="img" aria-label={label} className="border-hair border-b" style={{ height }} />
+      )}
+    </div>
+  );
+}

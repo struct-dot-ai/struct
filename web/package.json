@@ -1,0 +1,18 @@
+{
+  "name": "struct-web",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.34.7",
+  "scripts": {
+    "lint": "pnpm -r run lint",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r run test",
+    "build": "pnpm --filter struct-web-app run build",
+    "format:check": "prettier --check \"ui/src/**/*.{ts,tsx,css}\" \"app/src/**/*.{ts,tsx,css}\" \"app/*.{ts,html}\" \"ui/*.ts\""
+  },
+  "devDependencies": {
+    "prettier": "3.8.1",
+    "prettier-plugin-tailwindcss": "0.6.14"
+  }
+}
