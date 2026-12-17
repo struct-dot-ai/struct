@@ -1471,6 +1471,24 @@ def test_a_health_batch_without_the_batch_route_ends_event_capture_while_data_is
     assert receiver.otlp_log_posts == 0 and not receiver.log_records
 
 
+def test_a_health_batch_refused_after_accepted_data_is_the_latest_delivery_answer(live, app):
+    """The configuration request's delivery status counts the health sender's answers with the
+    data sender's: a health batch refused after data was accepted reports `latest=failure`."""
+    begin, receiver = live
+    session = begin()
+    session.install([one_int(app)])
+    assert app.run(1) == 1
+    session.flush()
+    assert session.outcomes() == {"accepted": 1}
+    receiver.health_answer = (400,)
+    session.owner.health.report("binding:held", code="parameter_not_found", observation_id="held")
+    session.owner.tick()
+    session.flush()
+    assert health_outcomes(session.native).get("rejected", 0) >= 1
+    header = session.owner._native_events.delivery_header()
+    assert "failure=http_400" in header and "latest=failure" in header, header
+
+
 def test_a_refused_batch_is_only_that_batch(live, app):
     """A 400 or 413 from the route is about one batch's content. The next batch is still compact."""
     begin, receiver = live
