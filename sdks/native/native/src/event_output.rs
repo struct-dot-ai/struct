@@ -97,8 +97,10 @@ fn schedule_delay(value: f64) -> Option<Duration> {
 /// The user agent of every request Rust delivery sends for the Python SDK (the SDK's Rust
 /// delivery tests tell Rust's batches from Python's by it).
 const USER_AGENT: &str = "struct-sdk-python-native";
-/// The health lane's bounds: room for the largest pass the SDK's reporter makes (256 changes and
-/// 128 conditions, each with up to 32 representative IDs).
+/// The health lane's bounds, chosen for the reporter's passes: 16,384 records holds a pass of 256
+/// changes and 128 conditions, each with up to 32 representative IDs. 4 MiB is a chosen byte
+/// bound, not that pass's worst case: a pass of long condition keys repeats each key in every
+/// representative record, and the lane refuses what does not fit, counted.
 const HEALTH_RECORDS: usize = 16_384;
 const HEALTH_BYTES: usize = 4 * 1024 * 1024;
 /// How long a health record waits for the rest of its reporter pass, which offers its records

@@ -1884,16 +1884,20 @@ impl EventQueue {
         self.wait(target, timeout)
     }
 
+    /// A token for `wait`: the ring's position now and, with the health lane on, the health
+    /// records offered so far.
     pub fn mark(&self) -> Option<usize> {
         if self.armed != crate::fork::generation() {
             return None;
         }
-        self.mark_health();
         let mut leases = self.leases.lock().ok()?;
         let (_, published, _) = self.ring.published();
         leases.flush_through = leases.flush_through.max(published);
+        // Under `leases`, so concurrent marks take their two snapshots in one order.
+        let token = self.mark_health(published);
         self.wake.notify_all();
-        usize::try_from(published).ok()
+        drop(leases);
+        usize::try_from(token).ok()
     }
 
     pub fn wait(&self, target: usize, timeout: Duration) -> bool {
@@ -1903,6 +1907,7 @@ impl EventQueue {
         let Ok(target) = u64::try_from(target) else {
             return false;
         };
+        let (target, health) = self.mark_targets(target);
         let Some(until) = Instant::now().checked_add(timeout) else {
             return false;
         };
@@ -1916,7 +1921,7 @@ impl EventQueue {
                     .in_flight
                     .first_key_value()
                     .is_none_or(|(position, _)| *position >= target)
-                && self.health_flushed()
+                && self.health_flushed(health)
             {
                 return true;
             }

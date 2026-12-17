@@ -75,6 +75,9 @@ struct Queued {
     body: Vec<u8>,
 }
 
+/// How many `mark` tokens the lane remembers for `wait`.
+const MARKS: usize = 1024;
+
 /// A batch built and not yet settled.
 struct Lease {
     count: usize,
@@ -85,6 +88,12 @@ struct Lease {
 struct State {
     queued: VecDeque<Queued>,
     queued_bytes: usize,
+    /// Records taken for a batch that is not framed yet, and their bytes. They still count
+    /// against the lane's bounds, since those the codec leaves out go back to the queue.
+    leased_records: usize,
+    leased_bytes: usize,
+    /// Recent `mark` tokens, oldest first, each with the health records it covers.
+    marks: VecDeque<(u64, u64)>,
     /// The next record's number.
     next: u64,
     /// Batches in flight, by their first record's number.
@@ -286,11 +295,16 @@ impl EventQueue {
             drop(state);
             return refuse("after_shutdown");
         }
-        if state.queued.len() >= lane.limits.records {
+        if state.queued.len().saturating_add(state.leased_records) >= lane.limits.records {
             drop(state);
             return refuse("queue_full");
         }
-        if state.queued_bytes.saturating_add(size) > lane.limits.bytes {
+        if state
+            .queued_bytes
+            .saturating_add(state.leased_bytes)
+            .saturating_add(size)
+            > lane.limits.bytes
+        {
             drop(state);
             return refuse("queue_bytes_full");
         }
@@ -397,6 +411,10 @@ impl EventQueue {
             charge = charge.saturating_add(next_charge);
             taken.push(record);
         }
+        state.leased_records = state.leased_records.saturating_add(taken.len());
+        state.leased_bytes = taken.iter().fold(state.leased_bytes, |total, record| {
+            total.saturating_add(record.body.len())
+        });
         if let Some(first) = taken.first() {
             state.in_flight.insert(
                 first.number,
@@ -417,6 +435,10 @@ impl EventQueue {
         records: Vec<Queued>,
     ) -> Option<HealthBatch> {
         let first = records.first()?.number;
+        let leased = records.len();
+        let leased_bytes = records.iter().fold(0_usize, |total, record| {
+            total.saturating_add(record.body.len())
+        });
         let (taken, framed) = {
             let taker = self.taker.lock();
             let gathered: Vec<(u64, usize, &[u8])> = records
@@ -452,6 +474,8 @@ impl EventQueue {
         let mut rest = records;
         let kept: Vec<Queued> = rest.drain(..count.min(rest.len())).collect();
         let mut state = lane.state.lock().ok()?;
+        state.leased_records = state.leased_records.saturating_sub(leased);
+        state.leased_bytes = state.leased_bytes.saturating_sub(leased_bytes);
         // Gone when shutdown's deadline ended the lease while it was built, and counted every
         // record.
         state.in_flight.remove(&first)?;
@@ -547,6 +571,8 @@ impl EventQueue {
         let queued = state.queued.len();
         state.queued.clear();
         state.queued_bytes = 0;
+        state.leased_records = 0;
+        state.leased_bytes = 0;
         let mut unclaimed = 0_usize;
         state.in_flight.retain(|_, lease| {
             if lease.claimed {
@@ -581,21 +607,59 @@ impl EventQueue {
         records
     }
 
-    /// A flush covers every health record offered so far too.
-    pub(super) fn mark_health(&self) {
-        if let Some(lane) = self.health.get() {
-            if let Ok(mut state) = lane.state.lock() {
-                state.flush_through = state.flush_through.max(state.next);
-                lane.wake.notify_all();
+    /// `mark`'s token for the ring position `published`: with the lane on, a flush also covers
+    /// every health record offered so far, and the token adds their count. Both parts only
+    /// grow, so a token names one snapshot of both, which the lane remembers for `wait`.
+    /// Without the lane, the ring position itself.
+    pub(super) fn mark_health(&self, published: u64) -> u64 {
+        let Some(lane) = self.health.get() else {
+            return published;
+        };
+        let Ok(mut state) = lane.state.lock() else {
+            return published;
+        };
+        let health = state.next;
+        state.flush_through = state.flush_through.max(health);
+        let token = published.saturating_add(health);
+        if state.marks.back().is_none_or(|(last, _)| *last != token) {
+            if state.marks.len() >= MARKS {
+                state.marks.pop_front();
             }
+            state.marks.push_back((token, health));
+        }
+        lane.wake.notify_all();
+        token
+    }
+
+    /// What `wait(token)` waits for: the ring position, and the health records numbered below
+    /// the second part. A token the lane does not remember (older than its last marks, or never
+    /// made) is taken as a ring position, with every health record offered so far.
+    pub(super) fn mark_targets(&self, token: u64) -> (u64, Option<u64>) {
+        let Some(lane) = self.health.get() else {
+            return (token, None);
+        };
+        let Ok(state) = lane.state.lock() else {
+            return (token, None);
+        };
+        let found = state
+            .marks
+            .binary_search_by_key(&token, |(token, _)| *token)
+            .ok()
+            .and_then(|found| state.marks.get(found));
+        match found {
+            Some((token, health)) => (token.saturating_sub(*health), Some(*health)),
+            None => (token, Some(state.next)),
         }
     }
 
-    /// Whether every health record a flush marked has had its outcome.
-    pub(super) fn health_flushed(&self) -> bool {
+    /// Whether every health record numbered below `target` has had its outcome.
+    pub(super) fn health_flushed(&self, target: Option<u64>) -> bool {
+        let Some(target) = target else {
+            return true;
+        };
         self.health.get().is_none_or(|lane| {
             lane.state.lock().map_or(true, |state| {
-                state.abandoned || state.pending_from() >= state.flush_through
+                state.abandoned || state.pending_from() >= target
             })
         })
     }
@@ -868,6 +932,92 @@ mod tests {
         assert!(!queue.wait(target, Duration::from_millis(20)));
         EventQueue::finish_health(&batch);
         assert!(queue.wait(target, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn each_mark_waits_for_its_own_snapshot_of_ring_and_health() {
+        let (queue, slot, event) = lane(16, 512, LANE);
+        // Two marks at the same ring position, a health record each.
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        let first = queue.mark().unwrap();
+        EventQueue::finish_health(&take(&queue));
+        assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+        let second = queue.mark().unwrap();
+        assert!(queue.wait(first, Duration::from_secs(1)));
+        assert!(!queue.wait(second, Duration::from_millis(20)));
+        let held = take(&queue);
+        // A captured record after it: a third mark covers both lanes.
+        assert!(capture(&queue, &event, 1));
+        let third = queue.mark().unwrap();
+        EventQueue::finish_health(&held);
+        assert!(queue.wait(second, Duration::from_secs(1)));
+        assert!(queue.wait(first, Duration::from_secs(1)));
+        assert!(!queue.wait(third, Duration::from_millis(20)));
+        queue
+            .take(Duration::from_secs(5))
+            .expect("the ring's batch")
+            .finish();
+        assert!(queue.wait(third, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn records_the_codec_leaves_out_go_back_within_the_lanes_bounds() {
+        const BOUND: usize = 3 << 19;
+        let (queue, slot, _) = lane(
+            16,
+            512,
+            HealthLimits {
+                records: 512,
+                bytes: BOUND,
+                delay: Duration::ZERO,
+            },
+        );
+        let long = "k".repeat(4096);
+        let large = |sequence| {
+            slot.plan()
+                .builtin_record(&[
+                    V::Str(&long),
+                    V::Str(&long),
+                    V::Str("recovered"),
+                    V::Str(&long),
+                    V::Int(sequence),
+                    V::Int(0),
+                ])
+                .unwrap()
+        };
+        let mut offered = 0;
+        while queue.offer_health(&slot, &large(offered)) {
+            offered += 1;
+        }
+        let health = queue.health.get().unwrap();
+        // A batch's worth leased, then the lane refilled while it is framed.
+        let leased = queue.lease_health(&mut health.state.lock().unwrap());
+        let taken = leased.len();
+        let mut refilled = 0;
+        while queue.offer_health(&slot, &large(offered + refilled)) {
+            refilled += 1;
+        }
+        let batch = queue.build_health(health, leased).unwrap();
+        assert!(
+            batch.count() < taken,
+            "the codec framed {} of {taken}",
+            batch.count()
+        );
+        let stats = queue.stats();
+        assert!(stats["health_queued_bytes"] <= BOUND, "{stats:?}");
+        assert!(stats["health_queued_records"] <= 512, "{stats:?}");
+        // Every admitted record leaves once.
+        let mut sent = batch.count();
+        EventQueue::finish_health(&batch);
+        while let Some(batch) = queue.take_health(Duration::from_millis(100)) {
+            sent += batch.count();
+            EventQueue::finish_health(&batch);
+        }
+        let admitted = usize::try_from(offered + refilled).unwrap();
+        assert_eq!(
+            (sent, queue.stats()["health_admitted"]),
+            (admitted, admitted)
+        );
     }
 
     #[test]

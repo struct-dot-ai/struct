@@ -1177,6 +1177,8 @@ class Receiver:
         self.otlp_log_posts = 0
         self.log_records = []
         self.batch_route_answer = None
+        # The answer to a batch that holds health records only, when set.
+        self.health_answer = None
         self.unknown_once = False
         self.fail_after_store_once = False
         self.unavailable = False
@@ -1216,6 +1218,7 @@ class Receiver:
         with self.lock:
             self.requests.append((path, headers.get("Content-Type"), headers.get("Content-Encoding")))
             unavailable, stall, answer = self.unavailable, self.stall, self.batch_route_answer
+            health_answer = self.health_answer
         if headers.get("x-struct-ingest-key") != INGEST_KEY:
             return (401,)
         if unavailable:
@@ -1229,6 +1232,11 @@ class Receiver:
             return (200,)
         if answer is not None:
             return answer
+        if health_answer is not None:
+            otlp, *_ = self.decode(gzip.decompress(body), list(self.known.values()))
+            names = [r["name"] for r in flat(ExportLogsServiceRequest.FromString(otlp))]
+            if names and all(name.startswith("struct.observations.health") for name in names):
+                return health_answer
         if headers.get("Content-Type") != "application/octet-stream" or headers.get("Content-Encoding") != "gzip":
             return (415,)
         if stall:
@@ -1426,6 +1434,41 @@ def test_a_receiver_without_the_batch_route_ends_event_capture_for_the_process(l
     # has taken a pass, so with that queue off it can't be sent: it is retained.
     entry = session.owner.health._entries["process:events_delivery"]
     assert entry.condition.code == "batch_route_missing"
+
+
+@pytest.mark.parametrize("status", [404, 405, 415])
+def test_a_health_batch_without_the_batch_route_ends_event_capture_while_data_is_held(live, app, status):
+    """The health sender meets the missing route first, while the data sender holds a batch the
+    receiver has not answered. Compact delivery stops for the process just as when a data batch
+    meets it: later events are refused and counted `compact_off`, and health is not sent another
+    way. The held batch still gets its own outcome, and shutdown leaves nothing queued."""
+    begin, receiver = live
+    session = begin()
+    session.install([one_int(app)])
+    receiver.stall = True
+    receiver.health_answer = (status,)
+    assert app.run(1) == 1
+    assert receiver.stalled.wait(10)
+    session.owner.health.report("binding:held", code="parameter_not_found", observation_id="held")
+    session.owner.tick()
+    until = time.monotonic() + 10
+    while session.native.compact_off_reason() != "route_missing":
+        assert time.monotonic() < until, "the health batch's answer did not stop compact delivery"
+        time.sleep(0.02)
+    for value in range(2, 6):
+        assert app.run(value) == value
+    session.owner.tick()
+    receiver.release.set()
+    assert receiver.late.wait(10)
+    session.flush()
+    session.instance.shutdown()
+    native = session.settled()
+    assert (native["admitted"], native["compact_off"]) == (1, 4)
+    assert session.outcomes() == {"accepted": 1, "compact_off": 4}
+    assert receiver.values() == [1]
+    lane = health_outcomes(session.native)
+    assert set(lane) == {"rejected"} and lane["rejected"] == native["health_admitted"]
+    assert receiver.otlp_log_posts == 0 and not receiver.log_records
 
 
 def test_a_refused_batch_is_only_that_batch(live, app):
