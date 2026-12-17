@@ -4078,15 +4078,6 @@
           "counted": {
             "type": "integer"
           },
-          "countsIncomplete": {
-            "type": "integer"
-          },
-          "notReported": {
-            "type": "integer"
-          },
-          "note": {
-            "type": "string"
-          },
           "reportedZero": {
             "type": "integer"
           },
@@ -4100,11 +4091,8 @@
         "required": [
           "counted",
           "reportedZero",
-          "unavailable",
-          "notReported",
           "unknown",
-          "countsIncomplete",
-          "note"
+          "unavailable"
         ],
         "type": "object"
       },
@@ -4150,62 +4138,16 @@
       },
       "ObservationPreviewProcess": {
         "properties": {
-          "code": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "countsIncomplete": {
-            "default": false,
-            "type": "boolean"
+          "calls": {
+            "type": "integer"
           },
           "coverage": {
-            "default": "unknown",
             "enum": [
               "counted",
               "reported_zero",
-              "unavailable",
-              "not_reported",
               "unknown"
             ],
             "type": "string"
-          },
-          "coveredFrom": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "coveredTo": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "hookCalls": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "instanceId": {
             "type": "string"
@@ -4220,48 +4162,8 @@
           "matchesPerSecond": {
             "type": "number"
           },
-          "matchesReported": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "missingReceipts": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "serviceName": {
             "type": "string"
-          },
-          "unavailableObservations": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "windowSeconds": {
             "type": "number"
@@ -4273,7 +4175,9 @@
           "matches",
           "matchesPerSecond",
           "windowSeconds",
-          "lastCollectionAt"
+          "lastCollectionAt",
+          "calls",
+          "coverage"
         ],
         "type": "object"
       },

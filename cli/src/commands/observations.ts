@@ -724,35 +724,28 @@ function showText(detail: ObservationDetail): string {
   return lines.join('\n');
 }
 
-/**
- * Keeps the server's JSON text beside the parsed answer, since parsing would turn numbers such as
- * 9007199254740993, 1.0 and -0.0 into other numbers.
- */
-function keepingBody(): { transformResponse: ((data: unknown) => unknown)[]; body: () => string } {
-  let body = '';
-  return {
-    transformResponse: [
-      (data: unknown) => {
-        if (typeof data !== 'string') return data;
-        body = data;
-        try {
-          return JSON.parse(data) as unknown;
-        } catch {
-          return data;
-        }
-      },
-    ],
-    body: () => body,
-  };
-}
-
 export async function showObservation(observationId: string, options: ShowOptions): Promise<void> {
   checkId(options.scope);
   const pathId = observationPathId(observationId);
   const credential = await resolveCredential();
-  const { transformResponse, body } = keepingBody();
+  let body = '';
   const detail = await call(
-    (request) => getObservation(options.scope, pathId, { ...request, transformResponse }),
+    (request) =>
+      getObservation(options.scope, pathId, {
+        ...request,
+        // Parsing would turn 9007199254740993, 1.0 and -0.0 in each `definition` into other numbers.
+        transformResponse: [
+          (data: unknown) => {
+            if (typeof data !== 'string') return data;
+            body = data;
+            try {
+              return JSON.parse(data) as unknown;
+            } catch {
+              return data;
+            }
+          },
+        ],
+      }),
     credential
   );
   if (options.expectation) {
@@ -768,7 +761,7 @@ export async function showObservation(observationId: string, options: ShowOption
     );
     return;
   }
-  resultJson(body() || JSON.stringify(detail), showText(detail));
+  resultJson(body || JSON.stringify(detail), showText(detail));
 }
 
 export async function stopObservation(observationId: string, options: StopOptions): Promise<void> {
@@ -1067,7 +1060,7 @@ export async function previewObservations(id: string, options: PreviewOptions): 
 
 function previewStatusText(status: ObservationPreviewStatus): string {
   const finality = !status.complete
-    ? 'incomplete: a read reached its row limit, so counts, health or coverage may be partial'
+    ? 'incomplete: a read reached its row limit, so counts or health may be partial'
     : status.final
       ? 'final'
       : `not final until ${status.finalizesAt}`;
@@ -1098,18 +1091,12 @@ function previewStatusText(status: ObservationPreviewStatus): string {
 
 export async function observationPreviewStatus(id: string): Promise<void> {
   checkId(id);
-  // Receipt totals can pass 2^53, where a JavaScript number would change their digits.
-  const { transformResponse, body } = keepingBody();
   const status = await call(
     (request) =>
-      getObservationPreview(id, {
-        ...request,
-        timeout: TIMEOUTS.OBSERVATION_PREVIEW_STATUS_MS,
-        transformResponse,
-      }),
+      getObservationPreview(id, { ...request, timeout: TIMEOUTS.OBSERVATION_PREVIEW_STATUS_MS }),
     await resolveCredential()
   );
-  resultJson(body() || JSON.stringify(status), previewStatusText(status));
+  result(status, previewStatusText(status));
 }
 
 function previewLine(item: ObservationPreviewSummary): string {

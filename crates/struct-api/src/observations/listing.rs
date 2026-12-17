@@ -27,6 +27,7 @@ use super::delivery::{
     bind_tuples, delivery_status, read_attributed_delivery, AttributedDelivery, Target,
     DELIVERY_BUDGET,
 };
+use super::drafts::PREVIEW_OBSERVATION_PREFIX;
 use super::error::{Failure, ObservationError};
 use super::preview::{
     OBSERVATION_ATTRIBUTE, OUTPUT_ATTRIBUTE, PREVIEW_ID_ATTRIBUTE, PREVIEW_METRIC,
@@ -354,6 +355,7 @@ FROM (
     INNER JOIN (SELECT arrayJoin({{windows:Array(Tuple(String,String,Int64,Int64))}}) AS window) AS w
       ON Attributes['{PREVIEW_ID_ATTRIBUTE}'] = w.window.1 AND ServiceName = w.window.2
     WHERE MetricName = '{PREVIEW_METRIC}'
+      AND NOT startsWith(Attributes['{OBSERVATION_ATTRIBUTE}'], '{PREVIEW_OBSERVATION_PREFIX}')
       AND ServiceName IN {{services:Array(String)}}
       AND TimeUnix >= fromUnixTimestamp64Milli({{start_ms:Int64}})
       AND TimeUnix <= fromUnixTimestamp64Milli({{cutoff_ms:Int64}})

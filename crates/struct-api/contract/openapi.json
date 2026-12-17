@@ -15872,31 +15872,19 @@
           "reportedZero": {
             "type": "integer"
           },
-          "unavailable": {
-            "type": "integer"
-          },
-          "notReported": {
-            "type": "integer"
-          },
           "unknown": {
             "type": "integer"
           },
-          "countsIncomplete": {
+          "unavailable": {
             "type": "integer"
-          },
-          "note": {
-            "type": "string"
           }
         },
         "type": "object",
         "required": [
           "counted",
           "reportedZero",
-          "unavailable",
-          "notReported",
           "unknown",
-          "countsIncomplete",
-          "note"
+          "unavailable"
         ]
       },
       "ObservationPreviewList": {
@@ -15960,102 +15948,16 @@
             "type": "string",
             "format": "date-time"
           },
+          "calls": {
+            "type": "integer"
+          },
           "coverage": {
             "type": "string",
             "enum": [
               "counted",
               "reported_zero",
-              "unavailable",
-              "not_reported",
               "unknown"
-            ],
-            "default": "unknown"
-          },
-          "matchesReported": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
             ]
-          },
-          "hookCalls": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "coveredFrom": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "coveredTo": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "unavailableObservations": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "code": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "missingReceipts": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "countsIncomplete": {
-            "type": "boolean",
-            "default": false
           }
         },
         "type": "object",
@@ -16065,7 +15967,9 @@
           "matches",
           "matchesPerSecond",
           "windowSeconds",
-          "lastCollectionAt"
+          "lastCollectionAt",
+          "calls",
+          "coverage"
         ]
       },
       "ObservationPreviewRate": {

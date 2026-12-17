@@ -41,6 +41,8 @@ pub const PREVIEW_UNIT: &str = "{match}";
 pub const PREVIEW_ID_ATTRIBUTE: &str = "observation_preview.id";
 pub const OBSERVATION_ATTRIBUTE: &str = "observation_preview.observation_id";
 pub const OUTPUT_ATTRIBUTE: &str = "observation_preview.output";
+/// A call counter's output attribute: the one a Go preview counter must have.
+pub const CALLS_OUTPUT: &str = "/emit/event";
 
 /// How long a preview counts unless asked otherwise, and the shortest and longest it may.
 pub const DEFAULT_SECONDS: i64 = 300;
@@ -164,6 +166,12 @@ pub fn parse_preview_id(preview_id: &str) -> Option<(String, u64)> {
 /// A reserved ID, so a preview never reserves or overrides a real Observation's identity.
 pub fn preview_observation_id(draft_id: &str, attempt: u64, source_id: &str) -> String {
     format!("{PREVIEW_OBSERVATION_PREFIX}{draft_id}.{attempt}.{source_id}")
+}
+
+/// The reserved ID of the Observation that counts calls of a source Observation's hook. A draft ID
+/// is never `calls`, so it is never a counting copy's ID, and no source Observation's.
+pub fn preview_calls_id(draft_id: &str, attempt: u64, source_id: &str) -> String {
+    format!("{PREVIEW_OBSERVATION_PREFIX}calls.{draft_id}.{attempt}.{source_id}")
 }
 
 /// The definitions an overlay's first draft adds: every version of its `addObservation`
@@ -396,6 +404,73 @@ pub fn counter_definition(
     Ok(copy)
 }
 
+/// The SIL source of one version's call counter: the version's target, point and captures, so it
+/// binds as the counting copy does, without its conditions or rules, emitting one counter in the
+/// counting copy's own format whose Observation attribute is `calls_id`. A paired definition counts
+/// each operation it starts.
+pub fn calls_definition(
+    definition: &Json,
+    preview_id: &str,
+    calls_id: &str,
+) -> Result<Json, &'static str> {
+    let mut copy = source_read(definition)?;
+    let Json::Object(pairs) = &mut copy else {
+        return Err("the definition is not an object");
+    };
+    pairs.retain(|(key, _)| key != "when" && key != "on");
+    if let Some((_, Json::Object(start))) = pairs.iter_mut().find(|(key, _)| key == "start") {
+        start.retain(|(key, _)| key != "when");
+    }
+    let counter = Json::Object(vec![
+        ("type".to_owned(), text("counter")),
+        ("name".to_owned(), text(PREVIEW_METRIC)),
+        ("value".to_owned(), Json::Int(1)),
+        ("unit".to_owned(), text(PREVIEW_UNIT)),
+        (
+            "attributes".to_owned(),
+            Json::Object(vec![
+                (PREVIEW_ID_ATTRIBUTE.to_owned(), text(preview_id)),
+                (OBSERVATION_ATTRIBUTE.to_owned(), text(calls_id)),
+                (OUTPUT_ATTRIBUTE.to_owned(), text(CALLS_OUTPUT)),
+            ]),
+        ),
+    ]);
+    set_member(
+        &mut copy,
+        "emit",
+        Json::Object(vec![("metrics".to_owned(), Json::Array(vec![counter]))]),
+    )?;
+    Ok(copy)
+}
+
+/// One Observation item of a counting copy's document.
+fn copy_item(id: &str, description: String, versions: Vec<Json>) -> Json {
+    Json::Object(vec![
+        ("id".to_owned(), text(id)),
+        ("description".to_owned(), text(&description)),
+        ("versions".to_owned(), Json::Array(versions)),
+    ])
+}
+
+/// Whether the compiler accepts these call counter versions, each in its runtime's document.
+fn calls_compile(calls_id: &str, description: &str, versions: &[(String, Vec<Json>)]) -> bool {
+    versions.iter().all(|(runtime, listed)| {
+        let document = Json::Object(vec![
+            ("version".to_owned(), text("0.1.0")),
+            ("runtime".to_owned(), text(runtime)),
+            (
+                "observations".to_owned(),
+                Json::Array(vec![copy_item(
+                    calls_id,
+                    description.to_owned(),
+                    listed.clone(),
+                )]),
+            ),
+        ]);
+        super::compiler::validate(python_dumps(&document).as_bytes()).is_ok()
+    })
+}
+
 /// JSON text as Python's `json.dumps` writes it by default: `", "` and `": "` between items,
 /// everything outside printable ASCII escaped. The copy's size is counted in it, as the hosted
 /// service counts it.
@@ -524,8 +599,12 @@ impl CopyBuilder {
                     ),
                 )));
             }
+            let calls_id = preview_calls_id(&self.draft_id, self.attempt, source);
             let mut versions: Vec<(String, Vec<Json>)> = Vec::new();
             let mut order: Vec<String> = Vec::new();
+            let mut calls: Vec<(String, Vec<Json>)> = Vec::new();
+            let mut calls_order: Vec<String> = Vec::new();
+            let mut calls_seen: HashSet<String> = HashSet::new();
             let mut outputs: Vec<String> = Vec::new();
             let mut counted: Vec<usize> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
@@ -566,6 +645,17 @@ impl CopyBuilder {
                 }
                 let definition =
                     member(&artifact, "definition").ok_or_else(|| bad("no definition"))?;
+                let call =
+                    calls_definition(definition, &self.preview_id, &calls_id).map_err(bad)?;
+                let key = python_dumps(&Json::Array(vec![text(&runtime), call.clone()]).sorted());
+                if calls_seen.insert(key) {
+                    let item = Json::Object(vec![("definition".to_owned(), call)]);
+                    match calls.iter_mut().find(|(known, _)| *known == runtime) {
+                        Some((_, listed)) => listed.push(item),
+                        None => calls.push((runtime.clone(), vec![item])),
+                    }
+                    calls_order.push(runtime.clone());
+                }
                 let definition = counter_definition(definition, &paths, &self.preview_id, source)
                     .map_err(bad)?;
                 // Versions that differ only in what they emit count the same matches: keep the first.
@@ -607,6 +697,29 @@ impl CopyBuilder {
                 }
             }
             self.runtimes.push((derived.clone(), order));
+            // The call counter, an Observation of its own beside the counting copy, so a Go preview
+            // can carry it too. Left out, the copy counts as before and its processes' coverage
+            // stays unknown.
+            let description = format!("Calls of {source}");
+            if counted.iter().any(|outputs| *outputs > 0)
+                && calls_id.chars().count() <= MAX_OBSERVATION_ID
+                && calls_compile(&calls_id, &description, &calls)
+            {
+                self.slots += 1;
+                for (runtime, listed) in calls {
+                    let item = copy_item(&calls_id, description.clone(), listed);
+                    self.size += python_dumps(&item).len();
+                    match self
+                        .documents
+                        .iter_mut()
+                        .find(|(known, _)| *known == runtime)
+                    {
+                        Some((_, items)) => items.push(item),
+                        None => self.documents.push((runtime, vec![item])),
+                    }
+                }
+                self.runtimes.push((calls_id, calls_order));
+            }
             // Checked per Observation: many changes can share one stored definition, and so one
             // batch.
             if self.slots > MAX_INSTRUMENTS - SLOT_HEADROOM {
@@ -1474,6 +1587,189 @@ mod tests {
         assert!(
             counter_definition(&definition, &["/on/1/emit/event".to_owned()], "p", "o").is_err()
         );
+    }
+
+    fn one_change(id: &str, definitions: &[&str]) -> DraftChange {
+        DraftChange {
+            observation_id: id.to_owned(),
+            operation: "addObservation".to_owned(),
+            before: None,
+            after: Some(super::super::model::ObservationState {
+                enabled: true,
+                description: String::new(),
+                versions: definitions
+                    .iter()
+                    .map(|id| super::super::model::DraftVersion {
+                        definition_id: (*id).to_owned(),
+                        description: None,
+                    })
+                    .collect(),
+            }),
+            findings: Vec::new(),
+        }
+    }
+
+    fn built(
+        changes: &[DraftChange],
+        artifacts: &HashMap<String, String>,
+    ) -> (CountingCopy, Vec<ObservationPreviewObservation>, usize) {
+        let mut builder = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        builder
+            .add(changes, artifacts)
+            .unwrap_or_else(|_| panic!("a copy"));
+        builder.finish()
+    }
+
+    #[test]
+    fn a_call_counter_keeps_the_hook_and_its_captures_without_conditions_or_rules() {
+        let point = parse(
+            r#"{"target": {"module": "m", "symbol": "f"}, "at": {"event": "return"},
+                "capture": {"s": {"read": {"root": "result", "steps": []}, "type": "int"}},
+                "when": {"gt": [{"field": "s"}, 0]},
+                "emit": {"event": {"name": "e"}}}"#,
+        );
+        let copy = calls_definition(
+            &point,
+            "preview-d-1",
+            "observation_preview.calls.d.1.job.done",
+        )
+        .unwrap();
+        // Keys sorted.
+        assert_eq!(
+            copy.sorted().text(),
+            "{\"at\":{\"event\":\"return\"},\"capture\":{\"s\":{\"read\":\"result\",\"type\":\"int\"}},\
+             \"emit\":{\"metrics\":[{\"attributes\":{\"observation_preview.id\":\"preview-d-1\",\
+             \"observation_preview.observation_id\":\"observation_preview.calls.d.1.job.done\",\
+             \"observation_preview.output\":\"/emit/event\"},\"name\":\"observation_preview\",\
+             \"type\":\"counter\",\"unit\":\"{match}\",\"value\":1}]},\
+             \"target\":{\"module\":\"m\",\"symbol\":\"f\"}}"
+        );
+        let paired = parse(
+            r#"{"target": {"module": "m", "symbol": "f"},
+                "start": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}},
+                          "when": {"gt": [{"field": "n"}, 0]}},
+                "end": {"events": ["return", "unwind"]}, "emit": {"span": {"name": "s"}},
+                "on": [{"at": {"event": "return"}, "emit": {"event": {"name": "done"}}}]}"#,
+        );
+        let copy = calls_definition(&paired, "p", "observation_preview.calls.d.1.o").unwrap();
+        assert!(copy.get("on").is_none());
+        assert!(copy.get("start").unwrap().get("when").is_none());
+        assert!(copy.get("start").unwrap().get("capture").is_some());
+        assert!(copy.get("end").is_some());
+    }
+
+    #[test]
+    fn each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document() {
+        let point = r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "RUNTIME"},
+            "outputs": [{"action_path": "/emit/event"}],
+            "definition": {"target": TARGET, "at": {"event": "enter"},
+                "capture": {"n": {"read": "args['n']", "type": "int"}},
+                "when": {"eq": [{"field": "n"}, 1]}, "emit": {"event": {"name": "e"}}}}"#;
+        let artifact = |runtime: &str, target: &str| {
+            point.replace("RUNTIME", runtime).replace("TARGET", target)
+        };
+        let artifacts: HashMap<String, String> = [
+            (
+                "def_go".to_owned(),
+                artifact("go", r#"{"module": "example.com/app", "symbol": "run"}"#),
+            ),
+            (
+                "def_py".to_owned(),
+                artifact("python", r#"{"module": "m", "symbol": "f"}"#),
+            ),
+        ]
+        .into();
+        let (copy, summary, slots) = built(
+            &[
+                one_change("job.go", &["def_go"]),
+                one_change("job.py", &["def_py"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(slots, 4, "a counter and a call counter each");
+        assert_eq!(
+            copy.runtimes,
+            [
+                ("observation_preview.d.1.job.go", "go"),
+                ("observation_preview.calls.d.1.job.go", "go"),
+                ("observation_preview.d.1.job.py", "python"),
+                ("observation_preview.calls.d.1.job.py", "python"),
+            ]
+            .map(|(id, runtime)| (id.to_owned(), vec![runtime.to_owned()]))
+        );
+        assert_eq!(
+            summary
+                .iter()
+                .map(|item| item.preview_observation_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.job.go",
+                "observation_preview.d.1.job.py"
+            ]
+        );
+        let (_, go) = &copy.documents[0];
+        // The Go document the server publishes: its counting copy, then its call counter.
+        assert_eq!(
+            go,
+            r#"{"version": "0.1.0", "runtime": "go", "observations": [{"id": "observation_preview.d.1.job.go", "description": "Preview of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}, "when": {"eq": [{"field": "n"}, 1]}}}]}, {"id": "observation_preview.calls.d.1.job.go", "description": "Calls of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "observation_preview.calls.d.1.job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}}}]}]}"#
+        );
+        for (_, document) in &copy.documents {
+            assert!(super::super::compiler::validate(document.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn every_valid_example_gets_a_call_counter_and_its_copy_compiles() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/sil/examples/valid");
+        let mut paths: Vec<_> = std::fs::read_dir(&examples)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty());
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let compiled = super::super::compiler::compile(&std::fs::read(&path).unwrap())
+                .unwrap_or_else(|_| panic!("{name} compiles"));
+            let mut artifacts = HashMap::new();
+            let mut changes = Vec::new();
+            // A draft previews only Observations that offer versions.
+            for observation in compiled
+                .observations
+                .iter()
+                .filter(|o| !o.versions.is_empty())
+            {
+                let ids: Vec<&str> = observation
+                    .versions
+                    .iter()
+                    .map(|version| version.definition_id.as_str())
+                    .collect();
+                for version in &observation.versions {
+                    artifacts.insert(version.definition_id.clone(), version.artifact_json.clone());
+                }
+                changes.push(one_change(&observation.id, &ids));
+            }
+            let (copy, _, _) = built(&changes, &artifacts);
+            let calls = copy
+                .runtimes
+                .iter()
+                .filter(|(id, _)| id.starts_with("observation_preview.calls."))
+                .count();
+            assert_eq!(calls, changes.len(), "{name}");
+            for (_, document) in &copy.documents {
+                assert!(
+                    super::super::compiler::validate(document.as_bytes()).is_ok(),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

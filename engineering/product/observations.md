@@ -100,56 +100,42 @@ See `runtime_descriptors_emit_the_configured_installation_scope_id`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 
-## OBS-9 — Say whether each process counted a preview
+## OBS-9 — Say whether each process ran a preview's hooks
 
-A preview's status lists each process with a `coverage` state, read from the coverage receipts SDKs
-send for the preview (`struct.observations.preview.receipt` records in `logs`). Coverage becomes
-available when both the SDK and the consumer support receipts. Until then, processes with counter
-points show `unknown`. Each receipt stream's latest receipt is classified first:
+A preview publishes two Observations for each previewed Observation. The counting copy counts
+matches. Beside it, a call counter counts every call of the same hook. The call counter keeps the
+version's target, point and captures, so it binds as the copy does. It drops the version's
+conditions and rules. In a paired definition, it counts each operation the definition starts. The
+call counter uses the counting copy's own counter format, which a Go preview also accepts. Its
+`observation_preview.observation_id` is its own reserved Observation ID,
+`observation_preview.calls.<draft>.<attempt>.<source>`. No source Observation can have that ID.
+Each call counter takes one more metric slot. If the compiler refuses a call counter, the preview
+leaves it out and counts as before.
 
-- A zero-match `unavailable` receipt makes the stream unavailable; `reason` and `code` say why.
-- A nonfinal stream becomes not reported when its cut is more than 150 seconds old or the preview
-  ends. Its cut at exactly 150 seconds still counts as current. Final receipts never become stale.
-- Otherwise the stream counted if it reports matches, and reported zero if it doesn't.
+The status reads both counters in its one counts read and lists each process with `calls` and a
+`coverage` state:
 
-A process (a service and `service.instance.id`) then takes its state from its streams:
+- `counted` when its match points arrived.
+- `reported_zero` when its call points arrived and its match points did not. The process ran a
+  previewed hook and matched nothing.
+- `unknown` otherwise.
 
-- `not_reported` when any stream is not reported. This takes precedence, so a process with matches
-  can be `not_reported`; `coveredTo` is then the lagging stream's last cut.
-- Otherwise `counted` when counter points or receipts report matches.
-- Otherwise `reported_zero` when a stream reported zero, even beside unavailable streams.
-- Otherwise `unavailable`, when all its streams are unavailable.
-- `unknown` when counts arrived with no receipt, as from an SDK that sends none. Such processes keep
-  today's answer. Without receipts, a process that saw no match sends nothing and is not listed.
+The status's `coverage` summary counts listed processes in each state. Its `unavailable` field counts the
+SDK streams whose health records say a preview Observation could not install. Call points are never
+matches: per-output totals, rates and the previews list's match totals leave them out.
 
-`matchesReported`, `hookCalls` and `missingReceipts` add up the streams' values without overflow, even
-for totals near the 64-bit limit.
+A `reported_zero` can be false. Match points can be lost while call points arrive, and a counting
+copy can fail to install while its call counter installs. The health records list such a copy as
+unavailable. A process that never ran a previewed hook sends nothing and is not listed. A process
+whose call counter was left out and that saw no match is not listed either.
 
-Each receipt carries the stream's running totals and a sequence, so the status reads one latest receipt
-per stream: a receipt stored twice changes nothing, and `missingReceipts` counts the sequences that never
-arrived. Only positive whole-number sequences count as arrived, each once by value, so `01` is `1` and
-a sequence of `0` or text counts for nothing. A stream whose latest receipt is invalid is left out: a needed field is missing or not a
-number, its state is unknown, its sequence is below 1, or a total (`matches`, hook calls or unavailable
-Observations) is negative. An earlier receipt of that stream is not used in its place, and a process
-with no valid receipt is listed only if counter points arrived, as `unknown`. Once the status is final,
-`countsIncomplete` marks a process whose receipts report more matches than the counter points that
-arrived. The status's `coverage` summary counts processes in each state.
-A process that sent nothing at all cannot be listed.
+The copy's builder and its tests are in
+[preview.rs](../../crates/struct-api/src/observations/preview.rs).
 
-Receipts change which processes the status lists, not what it counts. `processesReporting` counts
-processes with counter points or a valid receipt. `status` is `no_data_yet` only when neither exists;
-otherwise it is `counting` before the end and `ended` after it. A process's `matches`, its rate and
-the per-output totals stay based on counter points: a receipt-only process shows `matches` 0, and its
-receipt totals appear only in `matchesReported` and `hookCalls`. The receipt read has the same
-10,000-row limit as the counts and health reads; past it the status is not `complete` and never
-`final`.
+See `each_process_takes_its_coverage_from_its_call_and_match_points`,
+`call_points_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
+`stored_call_and_match_points_give_each_process_its_coverage`,
+`each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document` and
+`every_valid_example_gets_a_call_counter_and_its_copy_compiles`.
 
-See `each_process_is_listed_with_its_coverage_and_the_summary_counts_them`,
-`receipts_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
-`a_final_status_flags_a_process_whose_receipts_report_more_than_arrived`,
-`a_stale_stream_outranks_a_final_one_and_staleness_starts_after_150_seconds`,
-`totals_near_the_64_bit_limit_add_up_without_wrapping`,
-`a_receipt_with_a_negative_total_is_left_out_and_hides_no_missing_count` and
-`ten_thousand_receipt_streams_are_complete_and_one_more_is_not`.
-
-Verified by: [observation_preview_coverage.rs](../../crates/struct-api/tests/observation_preview_coverage.rs)
+Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observation_preview_calls.rs)
