@@ -15,7 +15,7 @@ import { ApiError, readMe } from './api';
 import { DashboardPage, DashboardsPage, HomePage } from './dashboards/DashboardsPage';
 import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { MonitorFormPage } from './monitors/form';
-import { MonitorPage, MonitorsPage } from './monitors';
+import { MonitorPage, MonitorsPage, SyntheticPage } from './monitors';
 import {
   ObservationHistory,
   ObservationPage,
@@ -181,6 +181,8 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
               <Route path="monitors/new" element={<MonitorFormPage />} />
+              <Route path="monitors/synthetics/new" element={<SyntheticPage />} />
+              <Route path="monitors/synthetics/:checkId/edit" element={<SyntheticPage />} />
               <Route path="monitors/:monitorId/edit" element={<MonitorFormPage />} />
               <Route path="monitors/:monitorId" element={<MonitorPage />} />
               <Route path="observations" element={<ObservationsListPage />} />

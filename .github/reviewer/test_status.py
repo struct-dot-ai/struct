@@ -13,6 +13,15 @@ from test_review import AUTHOR, BASE, HEAD, Service, command
 
 
 class Progress(unittest.TestCase):
+    @patch("status.subprocess.run")
+    def test_failed_write_reports_only_status(self, command):
+        for error, suffix in (("gh: private detail (HTTP 403)", " (HTTP 403)"),
+                              ("private detail", "")):
+            command.return_value = subprocess.CompletedProcess([], 1, "", error)
+            with self.assertRaises(RuntimeError) as exc:
+                status.change("POST", "issues/3/comments", body="example")
+            self.assertEqual(str(exc.exception), "GitHub could not update issues/3/comments" + suffix)
+
     @patch("status.change")
     def test_only_authorized_requests_create_checks(self, change):
         api = Service()
