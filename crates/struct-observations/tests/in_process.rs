@@ -2736,3 +2736,188 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     )
     .unwrap();
 }
+
+/// An event definition of `width` fields `f1`, `f2`, ..., their types repeating int, float, bool,
+/// string.
+fn wide_definition(width: usize) -> String {
+    let fields: Vec<String> = (0..width)
+        .map(|i| {
+            let kind = ["int", "float", "bool", "string"][i % 4];
+            format!(r#"{{"name":"f{}","type":"{kind}"}}"#, i + 1)
+        })
+        .collect();
+    format!(
+        r#"{{"version":1,"kind":"event","definition_id":"def_w{width}","output_id":"out_w{width}","event_name":"wide{width}","severity":"INFO","fields":[{}],"static":[]}}"#,
+        fields.join(",")
+    )
+}
+
+/// Field `i`'s value in [`wide_events`]: none for the 30th field, which is `null`.
+fn wide_value(i: usize, text: &str) -> FieldValue<'_> {
+    match i % 4 {
+        _ if i == 29 => FieldValue::Unusable(struct_observation_codec::FieldState::Null),
+        0 => FieldValue::Value(Value::Int(7 * i as i64 - 3)),
+        1 => FieldValue::Value(Value::Float(i as f64 + 0.25)),
+        2 => FieldValue::Value(Value::Bool(i % 8 == 2)),
+        _ => FieldValue::Value(Value::Str(text)),
+    }
+}
+
+/// A batch of one event under each of `widths`' [`wide_definition`]s, at positions 0, 1, ...
+fn wide_events(seed: u8, widths: &[usize]) -> (Vec<u8>, Vec<String>) {
+    let header = BatchHeader {
+        seed: [seed; 16],
+        ..header()
+    };
+    let texts: Vec<String> = (0..128).map(|i| format!("v{i}")).collect();
+    let definitions: Vec<String> = widths.iter().map(|width| wide_definition(*width)).collect();
+    let mut encoder = BatchEncoder::new(&header).unwrap();
+    for (text, width) in definitions.iter().zip(widths) {
+        let definition = EncodingDefinition::from_json(text.as_bytes()).unwrap();
+        let slot = encoder
+            .add_event_definition(&definition, &binding("obs_wide"))
+            .unwrap();
+        let fields: Vec<FieldValue<'_>> = (0..*width).map(|i| wide_value(i, &texts[i])).collect();
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: BASE,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &fields,
+            })
+            .unwrap();
+    }
+    (encoder.finish(&Trailer::default()).unwrap(), definitions)
+}
+
+/// What ClickHouse returns for an event of `width` [`wide_value`]s: its `StatePack`, first
+/// slots and tail columns, as TSV. The `null` field keeps its element, as its type's zero value.
+fn wide_row(width: usize) -> String {
+    let null = |i: usize| i == 29;
+    let pack: u32 = (0..width.min(8))
+        .map(|i| (u32::from(null(i)) * 2) << (4 * i))
+        .sum();
+    let tail = 8..width.max(8);
+    let list = |kind: usize, value: &dyn Fn(usize) -> String| {
+        let items: Vec<String> = tail.clone().filter(|i| i % 4 == kind).map(value).collect();
+        format!("[{}]", items.join(","))
+    };
+    let states: Vec<String> = tail
+        .clone()
+        .map(|i| (u8::from(null(i)) * 2).to_string())
+        .collect();
+    let ints = list(0, &|i| (7 * i as i64 - 3).to_string());
+    let floats = list(1, &|i| {
+        if null(i) { 0.0 } else { i as f64 + 0.25 }.to_string()
+    });
+    let bools = list(2, &|i| (i % 8 == 2).to_string());
+    let strs = list(3, &|i| format!("'v{i}'"));
+    let states = format!("[{}]", states.join(","));
+    format!("{pack}\t-3\t1.25\t1\tv3\t{states}\t{ints}\t{floats}\t{bools}\t{strs}")
+}
+
+/// Events of up to 121 fields are stored, their first eight fields in the head columns and the
+/// rest in the tail columns, in the same insert and at the same positions as other events. A
+/// definition of 122 is refused. A batch of only narrow events keeps the `Native` insert and the
+/// head columns alone.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
+    assert!(endpoint.starts_with("http://127.0.0.1:"));
+    let settings = Settings {
+        username: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_USER").unwrap(),
+        password: std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD").unwrap(),
+        database: format!("wide_{}", std::process::id()),
+        ..settings(&endpoint)
+    };
+    let writer = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(100)));
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = format!("{db}.observation_events");
+    writer
+        .select(&format!(
+            "CREATE TABLE {table} ({columns}, IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp)"
+        ))
+        .await
+        .unwrap();
+
+    let widths = [8, 9, 25, 64, 121, 122];
+    let (wide, definitions) = wide_events(31, &widths);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let processed = checked_with(&wide, &known);
+    let refused: Vec<_> = processed.refused.iter().map(|r| r.reason).collect();
+    assert_eq!(refused, ["signature_mismatch"], "only the 122-field event");
+    assert_eq!(processed.event_columns(), EVENT_TAIL_COLUMNS);
+    let (narrow, definitions) = wide_events(32, &[1, 8]);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let narrow = checked_with(&narrow, &known);
+    assert!(narrow.refused.is_empty());
+    assert_eq!(narrow.event_columns(), EVENT_COLUMNS);
+
+    let combiner = writer.combiner().unwrap();
+    for processed in [&processed, &narrow] {
+        let held = writer
+            .reserve(processed.event_insert_bytes(0))
+            .await
+            .unwrap();
+        let mut rows = processed.event_rows().unwrap();
+        rows.held = Some(held);
+        let written = within(combiner.write(processed.event_columns(), rows)).await;
+        assert!(matches!(written, Written::Stored));
+    }
+
+    let actual = writer
+        .select(&format!(
+            "SELECT StatePack, Int1, Float1, Bools, Str1, TailStates, TailInts, TailFloats, TailBools, \
+             TailStrs FROM {table} WHERE BatchSeed = unhex(repeat('1F', 16)) \
+             ORDER BY Position FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let expected: Vec<String> = widths[..5].iter().map(|width| wide_row(*width)).collect();
+    assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+    let narrow = writer
+        .select(&format!(
+            "SELECT count(), sum(length(TailStates)) FROM {table} \
+             WHERE BatchSeed = unhex(repeat('20', 16)) FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(narrow.trim(), "2\t0");
+
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let formats = writer
+        .select(&format!(
+            "SELECT position(query, 'FORMAT Native') > 0, written_rows \
+             FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+             AND position(query, '`{db}`.`observation_events`') > 0 \
+             ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        formats.trim(),
+        "0\t5\n1\t2",
+        "RowBinary with the tail, then Native without"
+    );
+    writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}

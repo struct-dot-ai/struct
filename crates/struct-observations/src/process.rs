@@ -392,7 +392,7 @@ impl<'b> Processed<'b> {
         }
         let header = typed::names_and_types(
             &[],
-            &typed::columns(context.prefix.columns, &typed::EVENT_COLUMNS),
+            &typed::columns(context.prefix.columns, typed::event_columns(plan.layout())),
         );
         let inputs = self.typed_inputs();
         let positions = plan.positions(&inputs);
@@ -428,6 +428,25 @@ impl<'b> Processed<'b> {
                 stored.contains(&position)
             });
         (rows > 0).then_some(body)
+    }
+
+    /// The columns of the batch's event inserts: the tail columns too when an event has fields
+    /// after the eighth.
+    pub fn event_columns(&self) -> &'static [(&'static str, &'static str)] {
+        typed::event_columns(
+            self.event_plan
+                .as_ref()
+                .map_or_else(Default::default, InsertPlan::layout),
+        )
+    }
+
+    /// The columns of the batch's span inserts, as [`Self::event_columns`] gives the events'.
+    pub fn span_columns(&self) -> &'static [(&'static str, &'static str)] {
+        typed::span_columns(
+            self.span_plan
+                .as_ref()
+                .map_or_else(Default::default, InsertPlan::layout),
+        )
     }
 
     /// How many `observation_spans` inserts the accepted spans make.

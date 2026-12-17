@@ -287,3 +287,24 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once` 
 `combined_rows_are_built_only_within_the_writers_byte_bound`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+## OBS-READ-9 — Store up to 121 fields, the first eight as before
+
+Write an encoding's first eight fields to the numbered slots and `StatePack`, as before, and each
+later field to the next element of its type's tail array, with its state in `TailStates` (see
+[STORE-READ-5](storage.md#store-read-5--read-every-field-of-a-typed-record-up-to-121)). A field the
+record could not read keeps its element as its type's zero value, so later fields of the type stay
+at their own index. A definition of more than 121 fields is refused as `signature_mismatch`.
+
+Name the tail columns only in a batch where some record has more than eight fields. Every other
+batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
+extra and keep the `Native` insert (OBS-READ-8). A batch with the tail goes as RowBinary, because
+the `Native` block has no array columns, and it is grouped only with batches of the same columns.
+
+See `fields_after_the_eighth_go_to_the_tail_up_to_121`.
+
+Verified by: [typed.rs](../../crates/struct-observations/src/typed.rs)
+
+See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
