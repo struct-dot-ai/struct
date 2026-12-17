@@ -368,6 +368,112 @@ async fn each_role_runs_only_its_own_part() {
 }
 
 #[tokio::test]
+async fn the_api_port_serves_the_web_app_beside_the_api() {
+    let collector = collector().await;
+    let dir = Scratch::new("web");
+    let web = dir.0.join("web");
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(
+        web.join("index.html"),
+        "<!doctype html><title>Struct</title>",
+    )
+    .unwrap();
+    std::fs::write(web.join("assets/index-1a2b.js"), "export {}").unwrap();
+    let web_dir = web.to_str().unwrap();
+    let config = settings(&dir.0, &collector.url, &[(config::WEB_DIR, web_dir)]);
+    let mut stores = FakeStores::new(&dir.0, None);
+    let running = start(
+        Role::All,
+        &config,
+        &mut stores,
+        dropped_lines(),
+        &Stopping::never(),
+    )
+    .await
+    .unwrap();
+    let main = running.addresses().main;
+    for path in ["/", "/monitors/m1/edit", "/services/checkout.v2"] {
+        let page = client()
+            .get(format!("http://{main}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status().as_u16(), 200, "{path}");
+        assert_eq!(page.headers()["cache-control"], "no-cache");
+        assert_eq!(
+            page.text().await.unwrap(),
+            "<!doctype html><title>Struct</title>"
+        );
+    }
+    let script = client()
+        .get(format!("http://{main}/assets/index-1a2b.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        script.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(script.text().await.unwrap(), "export {}");
+    let gone = client()
+        .get(format!("http://{main}/assets/index-old.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status().as_u16(), 404);
+    // The API, readiness and ingest answer as they do without the app.
+    let (status, body) = get_json(main, "/api/not-a-route").await;
+    assert_eq!(status, 404);
+    assert!(body.is_object(), "the API's own 404: {body}");
+    assert_eq!(get_json(main, "/api/me").await.0, 401);
+    assert_eq!(get_json(main, "/readyz").await.0, 200);
+    let key = ingest_key(&running, &dir.0).await;
+    assert_eq!(send(main, "traces", &key).await, 200);
+    running.stop().await;
+
+    // Ingest alone never serves the app, and a build without its page stops the start.
+    let dir = Scratch::new("web-ingest");
+    let config = settings(&dir.0, &collector.url, &[(config::WEB_DIR, web_dir)]);
+    let mut stores = FakeStores::new(&dir.0, None);
+    let running = start(
+        Role::Ingest,
+        &config,
+        &mut stores,
+        dropped_lines(),
+        &Stopping::never(),
+    )
+    .await
+    .unwrap();
+    let root = client()
+        .get(format!("http://{}/", running.addresses().main))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(root.status().as_u16(), 404);
+    running.stop().await;
+    std::fs::remove_file(web.join("index.html")).unwrap();
+    let config = settings(&dir.0, &collector.url, &[(config::WEB_DIR, web_dir)]);
+    let mut stores = FakeStores::new(&dir.0, None);
+    match start(
+        Role::All,
+        &config,
+        &mut stores,
+        dropped_lines(),
+        &Stopping::never(),
+    )
+    .await
+    {
+        Err(StartError::Other(message)) => {
+            assert!(message.starts_with("STRUCT_WEB_DIR "), "{message}");
+            assert!(message.ends_with("no index.html"), "{message}");
+        }
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("started without the web app's page"),
+    }
+    assert!(stores.calls().is_empty(), "refused before the stores");
+}
+
+#[tokio::test]
 async fn a_stop_finishes_the_requests_in_flight_within_its_budget() {
     let collector = collector().await;
     let dir = Scratch::new("stop");

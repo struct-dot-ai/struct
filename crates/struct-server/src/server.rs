@@ -61,6 +61,7 @@ use crate::metrics::OtlpMetricWriter;
 use crate::observations::PgEncodings;
 use crate::readiness::{Readiness, RoleState};
 use crate::stores::{StartError, Stopping, Stores};
+use crate::web::{self, WebApp};
 use crate::{api, evaluator, scrape};
 
 /// What the stop keeps for the last steps, after the drain.
@@ -122,6 +123,15 @@ pub async fn start(
         Some(evaluator::settings(config)?)
     } else {
         None
+    };
+    // So is the web app's build, which the API's port serves.
+    let web_app = match (&config.web_dir, role.runs_api()) {
+        (Some(dir), true) => {
+            Some(Arc::new(WebApp::load(dir).map_err(|error| {
+                StartError::Other(format!("{} {error}", config::WEB_DIR))
+            })?))
+        }
+        _ => None,
     };
 
     // 1 and 2: both databases at head, and the topics ingest writes to.
@@ -187,7 +197,11 @@ pub async fn start(
             )
             .map_err(StartError::Other)?;
             builder = sweeps;
-            Some(api::router(config, app))
+            let router = api::router(config, app);
+            Some(match web_app {
+                Some(web_app) => web::serve(router, web_app),
+                None => router,
+            })
         }
         _ => None,
     };
