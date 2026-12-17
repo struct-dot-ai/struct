@@ -568,7 +568,7 @@ async fn a_stale_stream_outranks_a_final_one_and_staleness_starts_after_150_seco
     assert_freshness(&answer, now);
 }
 
-/// Two final streams of one process, each with totals at `i64::MAX` and three in four of a huge
+/// Two final streams of one process, each with totals at `i64::MAX` and all but one of a huge
 /// sequence missing.
 fn huge_receipts() -> Vec<Receipt> {
     ["a", "b"]
@@ -602,6 +602,66 @@ async fn totals_near_the_64_bit_limit_add_up_without_wrapping() {
     assert_eq!(code, 200, "{answer}");
     assert_eq!(answer["final"], true);
     assert_huge(&answer);
+}
+
+/// The totals a receipt may not give as negative.
+const TOTALS: [&str; 3] = ["matches", "hooks", "unavailable"];
+
+/// For each total: a process with a valid final stream of 7 matches beside a final stream giving
+/// that total as -7, and a process whose only receipt gives it as -7.
+fn negative_receipts() -> Vec<Receipt> {
+    TOTALS
+        .into_iter()
+        .flat_map(|total| {
+            let mut valid = receipt(total, "valid", at(300), 7);
+            let mut beside = receipt(total, "negative", at(300), 7);
+            let mut alone = receipt(&format!("{total}-alone"), "negative", at(300), 7);
+            for stream in [&mut valid, &mut beside, &mut alone] {
+                stream.state = "removed";
+                stream.reason = "ended";
+                stream.last = true;
+            }
+            for stream in [&mut beside, &mut alone] {
+                match total {
+                    "matches" => stream.matches = -7,
+                    "hooks" => stream.hooks = -7,
+                    _ => stream.unavailable = -7,
+                }
+            }
+            [valid, beside, alone]
+        })
+        .collect()
+}
+
+fn assert_negative(answer: &Value) {
+    for total in TOTALS {
+        let kept = process(answer, total);
+        assert_eq!(kept["coverage"], "counted", "{total}: {kept}");
+        assert_eq!(kept["matchesReported"], 7, "{total}");
+        assert_eq!(kept["hookCalls"], 21, "{total}");
+        assert_eq!(kept["unavailableObservations"], 0, "{total}");
+        assert_eq!(kept["countsIncomplete"], true, "{total}");
+        let alone = format!("{total}-alone");
+        let listed = answer["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["instanceId"] == alone.as_str());
+        assert!(!listed, "{alone} is listed: {answer}");
+    }
+    assert_eq!(answer["processesReporting"], TOTALS.len());
+    assert_eq!(answer["coverage"]["counted"], TOTALS.len());
+    assert_eq!(answer["coverage"]["reportedZero"], 0);
+    assert_eq!(answer["coverage"]["countsIncomplete"], TOTALS.len());
+}
+
+#[tokio::test]
+async fn a_receipt_with_a_negative_total_is_left_out_and_hides_no_missing_count() {
+    let receipts = negative_receipts().iter().map(Receipt::row).collect();
+    let (code, answer) = status(at(601), Arc::new(reads(Vec::new(), receipts))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer["final"], true);
+    assert_negative(&answer);
 }
 
 #[tokio::test]
@@ -911,6 +971,21 @@ async fn stored_streams_keep_their_precedence_freshness_finality_and_wide_totals
     println!("wide totals: {code} {}", process(&answer, "i-1"));
     assert_eq!(code, 200, "{answer}");
     assert_huge(&answer);
+    done(&client, &database).await;
+
+    // Negative totals, beside a valid stream and alone.
+    let logs: Vec<Value> = negative_receipts()
+        .iter()
+        .map(|receipt| stored(receipt, PREVIEW, "production"))
+        .collect();
+    let (client, database, reader) = holding("negative", &[], &logs).await;
+    let (code, answer) = status(at(601), reader).await;
+    println!(
+        "negative totals: {code} processes {} coverage {}",
+        answer["processes"], answer["coverage"]
+    );
+    assert_eq!(code, 200, "{answer}");
+    assert_negative(&answer);
     done(&client, &database).await;
 }
 

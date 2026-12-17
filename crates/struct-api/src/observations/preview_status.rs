@@ -569,8 +569,9 @@ struct Receipt {
     is_final: bool,
 }
 
-/// The stream's latest receipt, or `None` when a field it needs is missing or not a number, as
-/// the hosted service skips it.
+/// The stream's latest receipt, or `None`, as the hosted service skips it, when a field it needs
+/// is missing or not a number, or a total is negative. A skipped latest receipt leaves its stream
+/// out: an earlier receipt of the stream is not used in its place.
 fn receipt(row: &Row) -> Option<Receipt> {
     let latest: HashMap<&str, &str> = match row.get("latest") {
         Some(RowValue::Map(pairs)) => pairs
@@ -607,7 +608,12 @@ fn receipt(row: &Row) -> Option<Receipt> {
         receipt.state.as_str(),
         "counting" | "unavailable" | "removed"
     );
-    (known && receipt.sequence >= 1).then_some(receipt)
+    let counts = [
+        receipt.matches,
+        receipt.hook_calls,
+        receipt.unavailable_observations,
+    ];
+    (known && receipt.sequence >= 1 && counts.iter().all(|count| *count >= 0)).then_some(receipt)
 }
 
 /// `unavailable`, `not_reported`, `counted` or `reported_zero` for one stream's latest receipt.

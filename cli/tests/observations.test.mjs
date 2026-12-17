@@ -711,6 +711,36 @@ test('preview starts a counting copy for --for and preview-status reads its coun
     /No counts received yet \(SDKs report every 60 seconds\); not final until 2026-11-24T10:10:00Z/);
 });
 
+test('preview-status --json prints the server text, so receipt totals past 2^53 keep their digits', async () => {
+  const wide = { serviceName: 'checkout', instanceId: 'pod-a', matches: 0, matchesPerSecond: 0, windowSeconds: 300,
+    lastCollectionAt: '2026-11-24T10:05:00Z', coverage: 'counted', matchesReported: '__wide__', hookCalls: '__wide__',
+    coveredFrom: '2026-11-24T10:00:00Z', coveredTo: '2026-11-24T10:05:00Z', unavailableObservations: 0, reason: null,
+    code: null, missingReceipts: '__missing__', countsIncomplete: true };
+  const legacy = { serviceName: 'checkout', instanceId: 'pod-b', matches: 900, matchesPerSecond: 10, windowSeconds: 90,
+    lastCollectionAt: '2026-11-24T10:01:30Z', coverage: 'unknown', matchesReported: null, hookCalls: null, coveredFrom: null,
+    coveredTo: null, unavailableObservations: null, reason: null, code: null, missingReceipts: null, countsIncomplete: false };
+  const status = { previewId: 'preview-draft-1-1', draftId: 'draft-1', scopeId: 'scope-1', status: 'ended', final: true,
+    publishedAt: '2026-11-24T10:00:00Z', expiresAt: '2026-11-24T10:05:00Z', endedAt: '2026-11-24T10:05:00Z',
+    finalizesAt: '2026-11-24T10:10:00Z', processesReporting: 2, outputs: [], complete: true, notes: [],
+    processes: [wide, legacy], unavailable: [],
+    coverage: { counted: 1, reportedZero: 0, unavailable: 0, notReported: 0, unknown: 1, countsIncomplete: 1,
+      note: "Processes that sent no report at all can't be listed." } };
+  const raw = JSON.stringify(status)
+    .replaceAll('"__wide__"', '18446744073709551614')
+    .replace('"__missing__"', '18446744073709551612');
+  routes({ [`GET ${prefix}/previews/preview-draft-1-1`]: () => ({ raw }) });
+  const output = await run(['preview-status', 'preview-draft-1-1']);
+  assert.equal(output.code, 0, output.stderr);
+  assert.equal(output.lines[0], raw);
+  assert.ok(output.lines[0].includes('"matchesReported":18446744073709551614,"hookCalls":18446744073709551614'));
+  assert.ok(output.lines[0].includes('"missingReceipts":18446744073709551612'));
+  assert.deepEqual(output.data.processes[1], legacy);
+  const text = await run(['preview-status', 'preview-draft-1-1'], { json: false });
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /Ended: 2 process\(es\) reporting; final\./);
+  assert.match(text.stdout, /Process checkout pod-b: 10\.00\/s, 900 matches over 90s/);
+});
+
 test('previews lists running previews and preview-stop ends one, idempotently', async () => {
   const startedBy = { kind: 'person', channel: 'cli', userId: 'user_1' };
   const summary = { previewId: 'preview-draft-1-1', draftId: 'draft-1', scopeId: 'scope-1', serviceName: 'checkout',

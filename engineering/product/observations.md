@@ -126,8 +126,12 @@ for totals near the 64-bit limit.
 
 Each receipt carries the stream's running totals and a sequence, so the status reads one latest receipt
 per stream: a receipt stored twice changes nothing, and `missingReceipts` counts the sequences that never
-arrived. Once the status is final, `countsIncomplete` marks a process whose receipts report more matches
-than the counter points that arrived. The status's `coverage` summary counts processes in each state.
+arrived. A stream whose latest receipt is invalid is left out: a needed field is missing or not a
+number, its state is unknown, its sequence is below 1, or a total (`matches`, hook calls or unavailable
+Observations) is negative. An earlier receipt of that stream is not used in its place, and a process
+with no valid receipt is listed only if counter points arrived, as `unknown`. Once the status is final,
+`countsIncomplete` marks a process whose receipts report more matches than the counter points that
+arrived. The status's `coverage` summary counts processes in each state.
 A process that sent nothing at all cannot be listed.
 
 Receipts change which processes the status lists, not what it counts. `processesReporting` counts
@@ -142,7 +146,8 @@ See `each_process_is_listed_with_its_coverage_and_the_summary_counts_them`,
 `receipts_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
 `a_final_status_flags_a_process_whose_receipts_report_more_than_arrived`,
 `a_stale_stream_outranks_a_final_one_and_staleness_starts_after_150_seconds`,
-`totals_near_the_64_bit_limit_add_up_without_wrapping` and
+`totals_near_the_64_bit_limit_add_up_without_wrapping`,
+`a_receipt_with_a_negative_total_is_left_out_and_hides_no_missing_count` and
 `ten_thousand_receipt_streams_are_complete_and_one_more_is_not`.
 
 Verified by: [observation_preview_coverage.rs](../../crates/struct-api/tests/observation_preview_coverage.rs)
