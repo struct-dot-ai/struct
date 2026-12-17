@@ -3036,6 +3036,86 @@ async fn a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends() {
     assert_eq!(stand.inserts_into("observation_events").len(), 1);
 }
 
+/// A writer sharing `shared` whose inserts take one slot, so a batch over 101 days, which takes
+/// two inserts, is repaired on its own and takes its seed alone.
+fn repairing(endpoint: &str, shared: Arc<MemorySeeds>) -> Arc<TypedWriter> {
+    Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(endpoint), 1, 1 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared),
+        catalogs: CatalogCache::default(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seed_taken_alone_gives_back_what_failed_or_miscounted_answers_gave() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    // The first ask fails. The second gives the seed out and answers for two seeds; the third
+    // answers for none. Only the fourth is usable.
+    shared.failing.store(1, Ordering::SeqCst);
+    *shared.miscounting.lock().unwrap() = vec![1, -1];
+    let typed = repairing(&endpoint, shared.clone());
+    let batch = hundred_and_one_days();
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    assert_eq!(both.event_insert_count(), 2);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert_eq!(shared.asked.load(Ordering::SeqCst), 4);
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "the seed the miscounted answer gave is given back, and so is the one taken last"
+    );
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    // Sent again, the batch is known stored: no ask and no insert.
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert_eq!(shared.asked.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        2,
+        "each position is written once"
+    );
+    drop(within(typed.clickhouse.reserve(1 << 20)).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    // Another writer is writing the batch.
+    shared.writing.lock().unwrap().insert([6; 16]);
+    let typed = repairing(&endpoint, shared.clone());
+    let batch = hundred_and_one_days();
+    let repair = tokio::spawn({
+        let typed = typed.clone();
+        async move {
+            let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+            run::write_typed(&typed, &both, Instant::now()).await;
+        }
+    });
+    until(|| shared.asked.load(Ordering::SeqCst) >= 2).await;
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        shared.writing.lock().unwrap().contains(&[6; 16]),
+        "the cancelled repair gives back nothing it was not given"
+    );
+    assert!(shared.done.lock().unwrap().is_empty());
+    assert!(stand.inserts_into("observation_events").is_empty());
+    drop(within(typed.clickhouse.reserve(1 << 20)).await.unwrap());
+    // The other writer finishes without storing anything. The batch sent again is told it may be
+    // stored, finds no position, and writes each once.
+    shared.done([6; 16]);
+    let batch = hundred_and_one_days();
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert!(shared.writing.lock().unwrap().is_empty());
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sharing_set_on_a_client_applies_to_its_clones() {
     let (_stand, endpoint) = stand().await;
