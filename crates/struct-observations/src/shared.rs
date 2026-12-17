@@ -38,6 +38,14 @@ pub trait SharedSeeds: Send + Sync + 'static {
     /// answered `New` or `MaybeStored` is this writer's until it calls [`SharedSeeds::done`].
     /// An error is asked again later, as `Writing` is. So is an answer for a different number of
     /// seeds, after the writer calls `done` for each seed it answered `New` or `MaybeStored`.
+    ///
+    /// The writer calls `done` only for seeds it received a `New` or `MaybeStored` answer for.
+    /// When `before_write` returns an error, or its future is dropped before it finishes (the
+    /// writer stopping, or the caller of a repair being cancelled while it asks), the writer calls
+    /// `done` for none of `seeds`. Any seed the implementation took for that call is then its own
+    /// to release: undo the hold before returning the error, release it when the future is
+    /// dropped, or let it expire. This includes an uncertain error, such as a timeout after the
+    /// store may already have recorded the hold.
     fn before_write<'a>(
         &'a self,
         seeds: &'a [[u8; 16]],
