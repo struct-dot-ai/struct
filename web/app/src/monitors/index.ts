@@ -1,1 +1,1 @@
-export { MonitorPage, MonitorsPage } from './Monitors';
+export { MonitorPage, MonitorsPage, SyntheticPage } from './Monitors';
