@@ -115,6 +115,28 @@ fn count(instance: &str, observation_id: &str, total: i128, last: DateTime<Utc>)
     ])
 }
 
+/// An SDK health record `event` of stream `stream`'s condition `key` at process sequence
+/// `sequence`, naming the Observation `named`, or none when it is empty; with no `reason` it is a
+/// representative record.
+fn record(event: &str, stream: &str, key: &str, reason: &str, sequence: u32, named: &str) -> Row {
+    let field = |name: &str, value: &str| (format!("struct.observations.{name}"), text(value));
+    let mut fields = vec![
+        field("stream_id", stream),
+        field("condition_key", key),
+        field("process_sequence", &sequence.to_string()),
+        field("observation_id", named),
+    ];
+    if !reason.is_empty() {
+        fields.push(field("reason", reason));
+        fields.push(field("code", "capacity"));
+    }
+    Row::new(vec![
+        ("timestamp".into(), text("2030-06-01 12:00:30.000000000")),
+        ("event".into(), text(event)),
+        ("attributes".into(), RowValue::Map(fields)),
+    ])
+}
+
 /// An SDK health record saying stream `stream` could not install the preview's `job.done`.
 fn not_installed(stream: &str) -> Row {
     not_installed_member(stream, "job.done")
@@ -315,6 +337,86 @@ async fn a_call_counter_s_health_is_listed_as_its_source_observation() {
 }
 
 #[tokio::test]
+async fn a_whole_slice_condition_whose_representative_is_a_call_counter_names_its_source() {
+    let copy = format!("observation_preview.{DRAFT}.1.job.done");
+    let calls = format!("observation_preview.{DRAFT}.1.{CALLS}");
+    let condition = "struct.observations.health";
+    let representative = "struct.observations.health.representative_id";
+    let unavailable = |health: Vec<Row>| async move {
+        let reads = Arc::new(Reads {
+            counts: Vec::new(),
+            health,
+            asked: Mutex::new(Vec::new()),
+        });
+        let (code, answer) = status(at(120), reads).await;
+        assert_eq!(code, 200, "{answer}");
+        let listed: Vec<Value> = answer["unavailable"].as_array().unwrap().clone();
+        (listed, answer["coverage"]["unavailable"].clone())
+    };
+    let active = vec![
+        // A whole-slice condition, and its representative at the same sequence: the call counter.
+        record(condition, "s1", "slice", "refused", 3, ""),
+        record(representative, "s1", "slice", "", 3, &calls),
+        // Another preview's representative of the same condition is not this preview's.
+        record(
+            representative,
+            "s1",
+            "slice",
+            "",
+            3,
+            "observation_preview.other.1.job.done",
+        ),
+        // The same reason and code, named directly by the counting copy.
+        record(condition, "s1", "direct", "refused", 3, &copy),
+    ];
+    let (listed, streams) = unavailable(active.clone()).await;
+    assert_eq!(
+        listed,
+        [
+            json!({"streamId": "s1", "observationId": "job.done", "reason": "refused",
+                "code": "capacity"})
+        ]
+    );
+    assert_eq!(streams, 1);
+    // Both conditions recover at a later sequence.
+    let mut recovered = active;
+    recovered.push(record(condition, "s1", "slice", "recovered", 4, ""));
+    recovered.push(record(condition, "s1", "direct", "recovered", 4, &copy));
+    let (listed, streams) = unavailable(recovered).await;
+    assert_eq!(listed, Vec::<Value>::new());
+    assert_eq!(streams, 0);
+}
+
+#[tokio::test]
+async fn later_call_points_extend_the_match_rate_window() {
+    // 3 matches collected at 60 s, then only call points at 120 s: the process kept running the
+    // hook and matched nothing more, which a delta counter does not send.
+    let reads = Arc::new(Reads {
+        counts: vec![
+            count("i-1", "job.done", 3, at(60)),
+            count("i-1", CALLS, 5, at(120)),
+        ],
+        health: Vec::new(),
+        asked: Mutex::new(Vec::new()),
+    });
+    let (code, answer) = status(at(150), reads).await;
+    assert_eq!(code, 200, "{answer}");
+    let view = process(&answer, "i-1");
+    assert_eq!(
+        (view["matches"].as_i64(), view["calls"].as_i64()),
+        (Some(3), Some(5))
+    );
+    assert_eq!(view["windowSeconds"], 120.0);
+    assert_eq!(view["matchesPerSecond"], 0.025);
+    assert!(view["lastCollectionAt"]
+        .as_str()
+        .unwrap()
+        .starts_with("2030-06-01T12:02:00"));
+    assert_eq!(answer["outputs"][0]["matches"], 3);
+    assert_eq!(answer["outputs"][0]["matchesPerSecond"], 0.025);
+}
+
+#[tokio::test]
 async fn each_process_takes_its_coverage_from_its_call_and_match_points() {
     let reads = Arc::new(Reads {
         counts: vec![
@@ -449,6 +551,9 @@ async fn stored_call_and_match_points_give_each_process_its_coverage() {
         ours("i-2", calls, 3.0, 60),
         ours("i-2", calls, 6.0, 120),
         ours("i-3", matches, 1.0, 60),
+        // Matches, then only calls a collection later: the match-rate window reaches the calls.
+        ours("i-7", matches, 3.0, 60),
+        ours("i-7", calls, 5.0, 120),
         // Another preview's and another service's calls, and a point after the cutoff.
         point(
             "i-4",
@@ -470,6 +575,59 @@ async fn stored_call_and_match_points_give_each_process_its_coverage() {
                 "INSERT INTO {database}.otel_metrics_sum SETTINGS insert_deduplicate = 0 FORMAT JSONEachRow\n{}",
                 lines.join("\n")
             ),
+            &[],
+        )
+        .await
+        .unwrap();
+    // A whole-slice condition whose representative is the call counter, the same issue named by the
+    // counting copy, and another preview's representative.
+    let copy = format!("observation_preview.{DRAFT}.1.job.done");
+    let counter = format!("observation_preview.{DRAFT}.1.{CALLS}");
+    let record = |event: &str,
+                  key: &str,
+                  reason: &str,
+                  sequence: u32,
+                  named: &str,
+                  seconds: i64| {
+        let mut attributes = json!({"struct.observations.stream_id": "s1",
+            "struct.observations.condition_key": key,
+            "struct.observations.process_sequence": sequence.to_string(),
+            "struct.observations.observation_id": named});
+        if !reason.is_empty() {
+            attributes["struct.observations.reason"] = json!(reason);
+            attributes["struct.observations.code"] = json!("capacity");
+        }
+        json!({"Timestamp": at(seconds).format("%Y-%m-%d %H:%M:%S%.9f").to_string(),
+               "ServiceName": "checkout", "ScopeName": "struct-sdk.observations", "EventName": event,
+               "ResourceAttributes": {"deployment.environment.name": "production"},
+               "LogAttributes": attributes})
+    };
+    let (condition, representative) = (
+        "struct.observations.health",
+        "struct.observations.health.representative_id",
+    );
+    let logs = |records: Vec<Value>| {
+        let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+        format!(
+            "INSERT INTO {database}.otel_logs SETTINGS insert_deduplicate = 0 FORMAT JSONEachRow\n{}",
+            lines.join("\n")
+        )
+    };
+    client
+        .execute(
+            &logs(vec![
+                record(condition, "slice", "refused", 3, "", 30),
+                record(representative, "slice", "", 3, &counter, 30),
+                record(
+                    representative,
+                    "slice",
+                    "",
+                    3,
+                    "observation_preview.other.1.job.done",
+                    30,
+                ),
+                record(condition, "direct", "refused", 3, &copy, 30),
+            ]),
             &[],
         )
         .await
@@ -496,15 +654,29 @@ async fn stored_call_and_match_points_give_each_process_its_coverage() {
     let read = match_totals_read(reader.scope(), &[&row]).unwrap();
     let totals = reader.query_bound(&read).await.unwrap();
     assert_eq!(totals.len(), 1);
-    assert_eq!(totals[0].get("matches"), Some(&RowValue::Int(4)));
-    let (code, answer) = status(at(200), reader).await;
-    println!("{code} {} {}", answer["coverage"], answer["processes"]);
+    assert_eq!(totals[0].get("matches"), Some(&RowValue::Int(7)));
+    let (code, answer) = status(at(200), reader.clone()).await;
+    println!(
+        "{code} {} {} {}",
+        answer["coverage"], answer["processes"], answer["unavailable"]
+    );
     assert_eq!(code, 200, "{answer}");
-    assert_eq!(answer["processesReporting"], 3);
+    assert_eq!(answer["processesReporting"], 4);
     assert_eq!(
         answer["coverage"],
-        json!({"counted": 2, "reportedZero": 1, "unknown": 0, "unavailable": 0})
+        json!({"counted": 3, "reportedZero": 1, "unknown": 0, "unavailable": 1})
     );
+    assert_eq!(
+        answer["unavailable"],
+        json!([{"streamId": "s1", "observationId": "job.done", "reason": "refused",
+                "code": "capacity"}])
+    );
+    let seven = process(&answer, "i-7");
+    assert_eq!(
+        (&seven["matches"], &seven["calls"], &seven["windowSeconds"]),
+        (&json!(3), &json!(5), &json!(120.0))
+    );
+    assert_eq!(seven["matchesPerSecond"], 0.025);
     let one = process(&answer, "i-1");
     assert_eq!((&one["matches"], &one["calls"]), (&json!(3), &json!(9)));
     let two = process(&answer, "i-2");
@@ -513,7 +685,22 @@ async fn stored_call_and_match_points_give_each_process_its_coverage() {
         (&json!("reported_zero"), &json!(0), &json!(9))
     );
     assert_eq!(process(&answer, "i-3")["calls"], 0);
-    assert_eq!(answer["outputs"][0]["matches"], 4);
+    assert_eq!(answer["outputs"][0]["matches"], 7);
+    // Both conditions recover at a later sequence.
+    client
+        .execute(
+            &logs(vec![
+                record(condition, "slice", "recovered", 4, "", 40),
+                record(condition, "direct", "recovered", 4, &copy, 40),
+            ]),
+            &[],
+        )
+        .await
+        .unwrap();
+    let (code, answer) = status(at(200), reader).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(answer["unavailable"], json!([]));
+    assert_eq!(answer["coverage"]["unavailable"], 0);
     if std::env::var("STRUCT_API_TEST_KEEP").is_err() {
         client
             .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])

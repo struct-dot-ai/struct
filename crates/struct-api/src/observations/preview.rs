@@ -629,6 +629,7 @@ impl CopyBuilder {
             let mut outputs: Vec<String> = Vec::new();
             let mut counted: Vec<usize> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
+            let mut ruled = false;
             for version in &after.versions {
                 let id = &version.definition_id;
                 let raw = artifacts
@@ -666,6 +667,7 @@ impl CopyBuilder {
                 }
                 let definition =
                     member(&artifact, "definition").ok_or_else(|| bad("no definition"))?;
+                ruled |= matches!(member(definition, "on"), Some(Json::Array(rules)) if !rules.is_empty());
                 let call =
                     calls_definition(definition, &self.preview_id, &calls_label).map_err(bad)?;
                 let key = python_dumps(&Json::Array(vec![text(&runtime), call.clone()]).sorted());
@@ -720,9 +722,12 @@ impl CopyBuilder {
             self.runtimes.push((derived.clone(), order));
             // The call counter, an Observation of its own beside the counting copy, so a Go preview
             // can carry it too. Left out, the copy counts as before and its processes' coverage
-            // stays unknown.
+            // stays unknown. A version's `on` rules can read arguments that decide which version
+            // an SDK selects; without them the call counter could select another version's hook
+            // than the copy, so an Observation with rules gets none.
             let description = format!("Calls of {source}");
-            if counted.iter().any(|outputs| *outputs > 0)
+            if !ruled
+                && counted.iter().any(|outputs| *outputs > 0)
                 && calls_id.chars().count() <= MAX_OBSERVATION_ID
                 && calls_compile(&calls_id, &description, &calls)
             {
@@ -1747,6 +1752,137 @@ mod tests {
     }
 
     #[test]
+    fn an_observation_with_rules_gets_no_call_counter_so_no_counter_can_select_another_hook() {
+        // Version 1 reads `old` only in a rule: where `f` has no `old`, an SDK selects version 2,
+        // on `g`. A call counter without the rule would select version 1, on `f`.
+        let artifacts: HashMap<String, String> = [
+            (
+                "def_f".to_owned(),
+                r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                    "outputs": [{"action_path": "/on/0/emit/event"}],
+                    "definition": {"target": {"module": "m", "symbol": "f"},
+                        "start": {"at": {"event": "call"}}, "end": {"events": ["return"]}, "emit": {},
+                        "on": [{"at": {"event": "return"},
+                                "capture": {"old": {"read": "args['old']", "type": "int"}},
+                                "emit": {"event": {"name": "done"}}}]}}"#
+                    .to_owned(),
+            ),
+            (
+                "def_g".to_owned(),
+                r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                    "outputs": [{"action_path": "/emit/event"}],
+                    "definition": {"target": {"module": "m", "symbol": "g"},
+                        "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                    .to_owned(),
+            ),
+        ]
+        .into();
+        let (copy, _, slots) = built(
+            &[
+                one_change("ruled", &["def_f", "def_g"]),
+                one_change("plain", &["def_g"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.ruled",
+                "observation_preview.d.1.plain",
+                "observation_preview.d.1.observation_preview.calls.plain"
+            ]
+        );
+        assert_eq!(slots, 3, "two counters and one call counter");
+    }
+
+    #[test]
+    fn a_call_counter_past_the_id_limit_is_left_out_and_the_copy_still_counts() {
+        let artifacts: HashMap<String, String> = [(
+            "def_g".to_owned(),
+            r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                "outputs": [{"action_path": "/emit/event"}],
+                "definition": {"target": {"module": "m", "symbol": "g"},
+                    "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                .to_owned(),
+        )]
+        .into();
+        // The call counter's ID is 50 characters longer than the source's for draft `d`, attempt 1.
+        for (length, counted) in [(205, true), (206, false)] {
+            let source = "a".repeat(length);
+            let (copy, summary, slots) = built(&[one_change(&source, &["def_g"])], &artifacts);
+            let calls = preview_calls_id("d", 1, &source);
+            assert_eq!(calls.chars().count(), 50 + length);
+            assert_eq!(
+                copy.runtimes.iter().any(|(id, _)| *id == calls),
+                counted,
+                "{length}"
+            );
+            assert_eq!(slots, if counted { 2 } else { 1 }, "{length}");
+            assert_eq!(
+                summary[0].preview_observation_id,
+                preview_observation_id("d", 1, &source)
+            );
+        }
+    }
+
+    #[test]
+    fn call_counters_count_toward_the_document_limit() {
+        // One stored definition with a 30 KB capture, shared by many Observations: the copy and its
+        // call counter each keep it.
+        let compiled = super::super::compiler::compile(
+            format!(
+                r#"{{"version": "0.1.0", "runtime": "python", "observations": [{{"id": "big",
+                    "description": "Big", "versions": [{{"definition": {{
+                    "target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "capture": {{"weight": {{"read": {{"literal": "{}"}}, "type": "string"}}}},
+                    "emit": {{"event": {{"name": "e"}}}}}}}}]}}]}}"#,
+                "x".repeat(30_000)
+            )
+            .as_bytes(),
+        )
+        .unwrap_or_else(|_| panic!("the definition compiles"));
+        let version = &compiled.observations[0].versions[0];
+        let artifacts: HashMap<String, String> =
+            [(version.definition_id.clone(), version.artifact_json.clone())].into();
+        let changes = |count: usize| -> Vec<DraftChange> {
+            (0..count)
+                .map(|index| one_change(&format!("job{index:03}"), &[&version.definition_id]))
+                .collect()
+        };
+        // 100 fit with their call counters, at about 6 MB.
+        let mut admitted = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        assert!(admitted.add(&changes(100), &artifacts).is_ok());
+        assert!(admitted.size > 100 * 60_000 && admitted.size < MAX_DOCUMENT_BYTES);
+        // 200 copies alone would take about 6 MB, under the limit; with their call counters the
+        // copy passes 8 MiB at about the 140th Observation.
+        let mut refused = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        match refused.add(&changes(200), &artifacts) {
+            Err(CopyError::Refused(error)) => {
+                assert_eq!(
+                    (error.status.as_u16(), error.code.as_str()),
+                    (413, "document_too_large")
+                )
+            }
+            other => panic!("{:?}", other.is_ok()),
+        }
+        let made = refused.summary.len();
+        assert!((125..MAX_DOCUMENT_BYTES / 60_000).contains(&made), "{made}");
+    }
+
+    #[test]
     fn every_valid_example_gets_a_call_counter_and_its_copy_compiles() {
         let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/sil/examples/valid");
@@ -1763,6 +1899,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("{name} compiles"));
             let mut artifacts = HashMap::new();
             let mut changes = Vec::new();
+            let mut ruled = 0;
             // A draft previews only Observations that offer versions.
             for observation in compiled
                 .observations
@@ -1777,6 +1914,13 @@ mod tests {
                 for version in &observation.versions {
                     artifacts.insert(version.definition_id.clone(), version.artifact_json.clone());
                 }
+                if observation.versions.iter().any(|version| {
+                    let artifact = Json::parse(&version.artifact_json).unwrap();
+                    matches!(member(member(&artifact, "definition").unwrap(), "on"),
+                             Some(Json::Array(rules)) if !rules.is_empty())
+                }) {
+                    ruled += 1;
+                }
                 changes.push(one_change(&observation.id, &ids));
             }
             let (copy, _, _) = built(&changes, &artifacts);
@@ -1785,7 +1929,8 @@ mod tests {
                 .iter()
                 .filter(|(id, _)| id.starts_with(&preview_calls_id("d", 1, "")))
                 .count();
-            assert_eq!(calls, changes.len(), "{name}");
+            // Observations with rules get none.
+            assert_eq!(calls, changes.len() - ruled, "{name}");
             for (_, document) in &copy.documents {
                 assert!(
                     super::super::compiler::validate(document.as_bytes()).is_ok(),

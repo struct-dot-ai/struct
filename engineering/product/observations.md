@@ -105,27 +105,44 @@ Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 A preview publishes two Observations for each previewed Observation. The counting copy counts
 matches. Beside it, a call counter counts every call of the same hook. The call counter keeps the
 version's target, point and captures, so it binds as the copy does. It drops the version's
-conditions and rules. In a paired definition, it counts each operation the definition starts. The
+conditions; an Observation whose versions have rules gets no call counter (below). In a paired definition, it counts each operation the definition starts. The
 call counter uses the counting copy's own counter format, which a Go preview also accepts. Its
 `observation_preview.observation_id` is the label `observation_preview.calls.<source>`, and its ID is
 the usual preview ID for that label, `observation_preview.<draft>.<attempt>.observation_preview.calls.<source>`,
 as a Go preview requires. No source Observation ID starts with `observation_preview.`, so neither
 collides with a source's or a copy's. A health record naming a call counter is listed under its
 source Observation.
-Each call counter takes one more metric slot. If the compiler refuses a call counter, the preview
-leaves it out and counts as before.
+Each call counter takes one more metric slot, and its captures count toward the copy's 8 MiB
+document limit. A preview of single-output Observations therefore fits about half as many as
+before; a multi-output one loses less.
+
+The preview leaves the call counter out, and the copy counts as before, when:
+
+- the copy has no outputs;
+- its ID would pass 255 characters. For draft `d` and attempt `1` it is 50 characters longer than
+  the source's ID: a 205-character source gets a call counter, a 206-character one does not;
+- a version has `on` rules. A rule can read an argument that decides which version an SDK
+  selects, and a call counter without the rule could select another version's hook than the copy;
+- the compiler refuses it.
+
+A process whose call counter was left out shows `unknown` coverage, or is not listed at all when it
+matched nothing.
 
 The status reads both counters in its one counts read and lists each process with `calls` and a
 `coverage` state:
 
-- `counted` when its match points arrived.
-- `reported_zero` when its call points arrived and its match points did not. The process ran a
+- `counted` when its match total is positive.
+- `reported_zero` when its match total is zero and its call total positive. The process ran a
   previewed hook and matched nothing.
-- `unknown` otherwise.
+- `unknown` otherwise, such as match points that total zero with no calls.
 
 The status's `coverage` summary counts listed processes in each state. Its `unavailable` field counts the
 SDK streams whose health records say a preview Observation could not install. Call points are never
-matches: per-output totals, rates and the previews list's match totals leave them out.
+matches: per-output totals and the previews list's match totals leave them out. A process's last
+collection is its latest point of either kind, so call points collected after its last match points
+extend the window its match rates are averaged over: a delta counter sends no point for an interval
+with no match. A health record that names a call counter, directly or as a whole-slice condition's
+representative, is listed under the source Observation, once per stream, reason and code.
 
 A `reported_zero` can be false. Match points can be lost while call points arrive, and a counting
 copy can fail to install while its call counter installs. The health records list such a copy as
@@ -137,8 +154,13 @@ The copy's builder and its tests are in
 
 See `each_process_takes_its_coverage_from_its_call_and_match_points`,
 `call_points_alone_make_a_status_counting_and_none_leave_it_no_data_yet`,
+`later_call_points_extend_the_match_rate_window`,
+`a_whole_slice_condition_whose_representative_is_a_call_counter_names_its_source`,
 `stored_call_and_match_points_give_each_process_its_coverage`,
-`each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document` and
+`each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document`,
+`an_observation_with_rules_gets_no_call_counter_so_no_counter_can_select_another_hook`,
+`a_call_counter_past_the_id_limit_is_left_out_and_the_copy_still_counts`,
+`call_counters_count_toward_the_document_limit` and
 `every_valid_example_gets_a_call_counter_and_its_copy_compiles`.
 
 Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observation_preview_calls.rs)
