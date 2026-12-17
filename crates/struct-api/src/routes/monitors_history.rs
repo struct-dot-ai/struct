@@ -13,6 +13,14 @@
 //! Each point is one live check of the condition at a past time (`_condition_history`): at most four
 //! at a time, all under one 60-second budget, and the first point that fails, in time order, fails
 //! the whole history, which the answer reports in its error field with HTTP 200.
+//!
+//! A preview of a condition that was admitted (a template's form that expanded) also answers the
+//! alert card the monitor would post (`cardPreview`, `MonitorService._build_card_preview`), drawn by
+//! the alert templates (`struct_alerts::preview`) for the group the history picks
+//! (`_pick_preview_sample`), or with illustrative values when the history measured nothing or
+//! failed, with what the installation's metric catalog says of the metrics it reads
+//! (`resolve_metric_display`, [`card_labels`]). A template that can't expand answers
+//! `cardPreview: null`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -21,14 +29,21 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
+use serde::Serialize;
 use serde_json::{json, Value};
+use struct_alerts::preview::{self as alerts_preview, CardPreview, PreviewInput, PreviewSample};
+use struct_alerts::seams::{no_metric_display, MetricDisplay, MetricLabel};
 use struct_monitors::monitor_evaluation_service::condition_query_error;
 use struct_monitors::monitor_results::{finite_value, MAX_RESULT_GROUPS};
 use struct_ql::compile::runner::LookedUpType;
 use struct_ql::errors::Fail;
 use struct_ql::estimate::MonitorStatementOptions;
+use struct_ql::interfaces::GroupResult;
+use struct_ql::json::Json;
 use struct_ql::monitor_conditions::{condition_value_unit, decode_condition_source};
+use struct_ql::pyfmt::strip;
 use struct_ql::rollups::{route_monitor_in, Routing};
+use struct_ql::units::standard_unit;
 use struct_ql::{ConditionResult, Monitor, Timestamp};
 
 use super::monitors_body as body;
@@ -39,10 +54,11 @@ use super::monitors_condition::{self as condition, AdmittedCondition};
 use crate::error::{json_response, ApiError};
 use crate::server::{Ctx, HandlerFuture};
 use crate::store::monitoring::{FiringRecord, Monitoring, STATE_PENDING};
+use crate::store::telemetry::catalog::{self, CatalogError, CatalogMetric};
 use crate::store::telemetry::check::{self, Budget, Inputs, NotBuilt, Ran};
 use crate::store::telemetry::estimate::{estimate_monitor, plan_report, with_estimates, Deadline};
 use crate::store::telemetry::replay::{self, ReplayConfig};
-use crate::store::telemetry::{named_sets, Telemetry};
+use crate::store::telemetry::{named_sets, room, Telemetry};
 use crate::time::format_datetime;
 use crate::validation::{self as v, Issues};
 
@@ -56,6 +72,9 @@ const HISTORY_CONCURRENCY: usize = 4;
 const PREVIEW_ANSWER_SECONDS: f64 = 2.0;
 /// How long the plans' row estimates may take at most.
 const ESTIMATE_BUDGET_SECONDS: f64 = 10.0;
+/// How long the card's metric catalog may take at most (`resolve_metric_display`'s
+/// `budget_seconds`).
+const CARD_CATALOG_SECONDS: f64 = 2.0;
 /// The most groups an answer lists; the quietest are left out.
 const GROUP_CAP: usize = 100;
 /// The firings a chart reads, newest first.
@@ -782,16 +801,332 @@ fn summary(
     })
 }
 
-/// A preview that answers with its error, as the hosted backtest answers one that couldn't run.
-fn preview_failed(message: String, bucket_seconds: i64, window_seconds: i64) -> Response {
+// ── The card ──
+
+/// `MonitorCardPreview` as the hosted route writes it: every field, in its order, with `note` and
+/// `suggestedPresentation` `null` and `links` empty when the card has none, and the suggested
+/// block's keys in the order the alert templates keep them, Python's. Written by its own type, so
+/// it keeps that order in this server's build too, where a `Value` sorts keys.
+#[derive(Debug, Serialize)]
+struct CardPreviewBody {
+    heading: String,
+    headline: String,
+    byline: String,
+    note: Option<String>,
+    links: Vec<CardLinkBody>,
+    warnings: Vec<String>,
+    #[serde(rename = "suggestedPresentation")]
+    suggested_presentation: Option<Json>,
+}
+
+#[derive(Debug, Serialize)]
+struct CardLinkBody {
+    label: String,
+    url: String,
+}
+
+impl From<CardPreview> for CardPreviewBody {
+    fn from(card: CardPreview) -> Self {
+        Self {
+            heading: card.heading,
+            headline: card.headline,
+            byline: card.byline,
+            note: card.note,
+            links: card
+                .links
+                .into_iter()
+                .map(|link| CardLinkBody {
+                    label: link.label,
+                    url: link.url,
+                })
+                .collect(),
+            warnings: card.warnings,
+            suggested_presentation: card.suggested_presentation,
+        }
+    }
+}
+
+/// What a preview's card is drawn from besides what its history measured, as the hosted
+/// `_build_card_preview` has it: the admitted document (a template's form as its preset's
+/// condition), the window its fields give, and the request's name and severity; and, read just
+/// before the card is drawn, what the installation's metric catalog says of the document's metrics
+/// ([`card_labels`]). No group nouns but the alert templates' own are given.
+struct CardSource {
+    /// `None` only when the admitted source does not decode again, which admission lets none do.
+    doc: Option<Monitor>,
+    window_seconds: i64,
+    /// `req.name or ""`.
+    name: String,
+    /// `req.severity or "warning"`.
+    severity: String,
+}
+
+impl CardSource {
+    fn new(admitted: &AdmittedCondition, input: &body::PreviewMonitor) -> Self {
+        let doc = decode_condition_source(&to_ql(&admitted.source_config))
+            .ok()
+            .map(|source| source.document);
+        Self {
+            doc,
+            window_seconds: admitted.evaluation_window_seconds,
+            name: input.name.clone().unwrap_or_default(),
+            severity: input
+                .severity
+                .clone()
+                .unwrap_or_else(|| "warning".to_owned()),
+        }
+    }
+
+    /// `render_card_preview` for `sample`, with `labels` as what the metric catalog says of the
+    /// document's metrics, or `None` where the hosted rendering raises: the hosted route then logs
+    /// a warning and answers `cardPreview: null`, as the card is advisory and never fails a
+    /// preview.
+    fn card(&self, sample: &PreviewSample, labels: &MetricDisplay) -> Option<CardPreviewBody> {
+        let Some(doc) = &self.doc else {
+            tracing::warn!(
+                "monitor preview card_preview failed: the admitted source did not decode"
+            );
+            return None;
+        };
+        let nouns = BTreeMap::new();
+        let input = PreviewInput {
+            name: &self.name,
+            severity: &self.severity,
+            sample,
+            window_seconds: Some(self.window_seconds),
+            metric_display: labels,
+            extra_nouns: &nouns,
+        };
+        match alerts_preview::render_card_preview(doc, &input, &*check::parser()) {
+            Some(card) => Some(CardPreviewBody::from(card)),
+            None => {
+                tracing::warn!("monitor preview card_preview failed: the card has no answer");
+                None
+            }
+        }
+    }
+
+    /// [`CardSource::card`] for `sample`, with what the metric catalog says of the document's
+    /// metrics, read now, within what is left of the request's time ([`card_labels`]), as the
+    /// hosted route reads it after its history.
+    async fn drawn(
+        &self,
+        telemetry: Option<&Telemetry>,
+        request_deadline: tokio::time::Instant,
+        sample: &PreviewSample,
+    ) -> Option<CardPreviewBody> {
+        let labels = match &self.doc {
+            Some(doc) => card_labels(telemetry, doc, request_deadline).await,
+            None => no_metric_display(),
+        };
+        self.card(sample, &labels)
+    }
+}
+
+/// The time the card's metric catalog has: the hosted 2 seconds, but never the answer's own
+/// 2 seconds at the end of this request's time; none once only those are left.
+fn card_catalog_budget(request_deadline: tokio::time::Instant) -> std::time::Duration {
+    let left = request_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .as_secs_f64()
+        - PREVIEW_ANSWER_SECONDS;
+    std::time::Duration::from_secs_f64(CARD_CATALOG_SECONDS.min(left.max(0.0)))
+}
+
+/// What the installation's metric catalog says of the metrics `doc`'s queries read, for its card,
+/// as the hosted `resolve_metric_display` reads it with its catalog's lookup (`catalog_loader`):
+/// the metrics of the last 24 hours that the document names ([`catalog::listed_metrics`]), each
+/// with the unit its instrument declared ([`catalog_labels`]). The hosted catalog's own definitions of
+/// the platform metrics it bridges from a cloud provider (their display names and units) are not
+/// here, and a metric the listing doesn't hold gets no label. A document without a metric query
+/// reads nothing. The read is tried once at the login's query cap ([`room::advisory`]) and has at
+/// most [`card_catalog_budget`]; one that fails or runs out, or a request with no time left for
+/// it, gives no labels, so each metric keeps its own name and its value no unit, as the hosted card
+/// is drawn when its lookup fails.
+async fn card_labels(
+    telemetry: Option<&Telemetry>,
+    doc: &Monitor,
+    request_deadline: tokio::time::Instant,
+) -> MetricDisplay {
+    let mut metrics: Vec<String> = Vec::new();
+    for metric in doc.queries.iter().filter_map(|query| query.metric.as_ref()) {
+        if !metric.metric.is_empty() && !metrics.contains(&metric.metric) {
+            metrics.push(metric.metric.clone());
+        }
+    }
+    let budget = card_catalog_budget(request_deadline);
+    let Some(telemetry) = telemetry.filter(|_| !metrics.is_empty() && !budget.is_zero()) else {
+        return no_metric_display();
+    };
+    let read = room::advisory(catalog::listed_metrics(telemetry, &metrics));
+    match tokio::time::timeout(budget, read).await {
+        Ok(Ok(listed)) => catalog_labels(listed),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                reason = %catalog_failure(&error),
+                "monitor preview card: the metric catalog could not be read, so its metrics keep \
+                 their own names"
+            );
+            no_metric_display()
+        }
+        Err(_) => {
+            tracing::warn!(
+                seconds = budget.as_secs_f64(),
+                "monitor preview card: the metric catalog took too long, so its metrics keep \
+                 their own names"
+            );
+            no_metric_display()
+        }
+    }
+}
+
+/// The labels the hosted lookup makes of the metrics its listing holds (`metric_display` and the
+/// card's `_label`): each metric's instrument unit in the condition language's spelling
+/// ([`standard_unit`], which reads an unspecified unit from a conventional suffix of the metric's
+/// name, such as `_seconds`), with its description, without its surrounding whitespace, beside it.
+/// A metric left without a unit gets no label: an instrument's description is a sentence, not
+/// words for one.
+fn catalog_labels(listed: Vec<CatalogMetric>) -> MetricDisplay {
+    let mut display = no_metric_display();
+    for metric in listed {
+        let unit = standard_unit(Some(&metric.unit), Some(&metric.name));
+        let description = Some(strip(&metric.description)).filter(|text| !text.is_empty());
+        if let Some(label) = MetricLabel::from_catalog(None, unit.as_deref(), description) {
+            display.labels.insert(metric.name, label);
+        }
+    }
+    display
+}
+
+/// What a log line says of a catalog read that failed: never ClickHouse's own message, which can
+/// quote the statement and its values.
+fn catalog_failure(error: &CatalogError) -> String {
+    match error {
+        CatalogError::Read(failure) => failure.logged.clone(),
+        CatalogError::Condition(_) => "a condition the listing could not read".to_owned(),
+        CatalogError::NotBuilt(what) => format!("not built: {what}"),
+        CatalogError::Encodings(text) => text.clone(),
+    }
+}
+
+/// `MonitorEvaluationService._pick_preview_sample`: from the history's latest point back, the first
+/// group that breached and has a value or evidence; else the latest group with a value or evidence;
+/// else none. At each point the groups looked at are those whose labels are `preferred` (a grouped
+/// preview's top-ranked group), when any are, and else all of them, in the check's order.
+fn pick_sample<'a>(
+    history: &'a [(DateTime<Utc>, ConditionResult)],
+    preferred: Option<&BTreeMap<&str, &str>>,
+) -> Option<(DateTime<Utc>, &'a GroupResult)> {
+    let mut fallback = None;
+    for (at, result) in history.iter().rev() {
+        let mut candidates: Vec<&GroupResult> = result.groups.iter().collect();
+        if let Some(preferred) = preferred {
+            let matched: Vec<&GroupResult> = candidates
+                .iter()
+                .copied()
+                .filter(|group| labels_of(group) == *preferred)
+                .collect();
+            if !matched.is_empty() {
+                candidates = matched;
+            }
+        }
+        for group in candidates {
+            let measured = group.value.is_some() || group.evidence.is_some();
+            if group.breach && measured {
+                return Some((*at, group));
+            }
+            if fallback.is_none() && measured {
+                fallback = Some((*at, group));
+            }
+        }
+    }
+    fallback
+}
+
+/// `dict(group.labels)`: a later label of the same name wins.
+fn labels_of(group: &GroupResult) -> BTreeMap<&str, &str> {
+    group
+        .labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
+}
+
+/// The series `_build_card_preview` reads a card's value from when the history picked no group: the
+/// top-ranked group's, with its labels, or an ungrouped condition's, without.
+struct Unpicked<'a> {
+    group: Option<Vec<(String, String)>>,
+    points: &'a [SeriesPoint],
+}
+
+/// The sample `_build_card_preview` draws a card for after a history that ran: what the picked
+/// group measured (`preview_inputs_from_group_result`), at its point's time. With none picked, the
+/// value of `first`'s points and its group, without a time, as the hosted route reads them from the
+/// answer's buckets then: the latest point that breached with a value, else the latest with one.
+fn card_sample(
+    picked: Option<(DateTime<Utc>, &GroupResult)>,
+    first: Option<Unpicked<'_>>,
+) -> PreviewSample {
+    if let Some((at, group)) = picked {
+        // Every point of a history has a time a check reads (`Point::check` refuses one without).
+        if let Some(at) = timestamp(at) {
+            return alerts_preview::preview_inputs_from_group_result(at, group);
+        }
+    }
+    let Some(Unpicked { group, points }) = first else {
+        return PreviewSample::default();
+    };
+    let latest = |breaching: bool| {
+        points
+            .iter()
+            .rev()
+            .find(|(_, value, breached, _)| value.is_some() && (*breached || !breaching))
+            .and_then(|(_, value, _, _)| *value)
+    };
+    PreviewSample {
+        value: latest(true).or_else(|| latest(false)),
+        group,
+        ..PreviewSample::default()
+    }
+}
+
+/// A preview's answer as `MonitorPreviewResult` writes it: what the history gave, then the card,
+/// last (`null` when there is none).
+#[derive(Serialize)]
+struct Previewed<'a> {
+    #[serde(flatten)]
+    answer: &'a Value,
+    #[serde(rename = "cardPreview")]
+    card_preview: Option<&'a CardPreviewBody>,
+}
+
+fn previewed(answer: &Value, card_preview: Option<&CardPreviewBody>) -> Response {
     json_response(
         StatusCode::OK,
+        &Previewed {
+            answer,
+            card_preview,
+        },
+    )
+}
+
+/// A preview that answers with its error, as the hosted backtest answers one that couldn't run, with
+/// the card the hosted route still draws then: with illustrative values, for a condition admitted
+/// before its history failed.
+fn preview_failed(
+    message: String,
+    bucket_seconds: i64,
+    window_seconds: i64,
+    card_preview: Option<CardPreviewBody>,
+) -> Response {
+    previewed(
         &json!({
             "buckets": [], "summary": summary(0, 0, None, (0, 0, 0)),
             "query": {"sql": "", "error": message}, "unitLabel": null, "groups": [], "plans": [],
             "notes": [], "planReport": null, "replay": null,
             "bucketSeconds": bucket_seconds, "windowSeconds": window_seconds,
         }),
+        card_preview.as_ref(),
     )
 }
 
@@ -831,8 +1166,9 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
     let request_deadline = tokio::time::Instant::now() + ctx.request_timeout;
     let input = body::preview_body(ctx.body.as_ref()).map_err(refused)?;
     let monitoring = monitoring(&ctx)?;
-    // What the preview checks, as a save admits it, then what the backtest runs.
-    let (source_config, cadence, keys) = if input.source_type == "template" {
+    // What the preview checks, as a save admits it, then what the backtest runs and what its card
+    // is drawn from.
+    let (source_config, cadence, keys, card) = if input.source_type == "template" {
         let threshold = input.threshold.clone().unwrap_or(Value::Null);
         let window = input.evaluation_window_seconds.unwrap_or_default();
         // A template the catalog doesn't list is refused before its form is expanded, as the
@@ -840,7 +1176,7 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
         if let Some(why) =
             condition::unoffered_template(ctx.app.monitor_catalog(), &input.source_config)
         {
-            return Ok(preview_failed(why, 0, 0));
+            return Ok(preview_failed(why, 0, 0, None));
         }
         if let Some(raised) = template_raises(&input, &threshold, window) {
             return Err(internal(raised));
@@ -858,10 +1194,12 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
                     expanded.source_config.clone(),
                     expanded.cadence_seconds,
                     expanded.group_by_keys.clone(),
+                    CardSource::new(&expanded, &input),
                 )
             }
-            // The backtest answers the refusal in `query.error`.
-            Err(why) => return Ok(preview_failed(why, 0, 0)),
+            // The backtest answers the refusal in `query.error`, and no condition was admitted to
+            // draw a card from.
+            Err(why) => return Ok(preview_failed(why, 0, 0, None)),
         }
     } else {
         let admitted = condition::admit_condition(&input.source_config).map_err(|lines| {
@@ -890,11 +1228,19 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             input.source_config.clone(),
             admitted.cadence_seconds,
             admitted.group_by_keys.clone(),
+            CardSource::new(&admitted, &input),
         )
     };
+    // A history that fails still answers the card, with illustrative values.
+    let illustrative = PreviewSample::default();
     let doc = match history_source(&source_config).map_err(not_built_history)? {
         Ok(doc) => doc,
-        Err(error) => return Ok(preview_failed(error, 0, 0)),
+        Err(error) => {
+            let drawn = card
+                .drawn(ctx.app.telemetry(), request_deadline, &illustrative)
+                .await;
+            return Ok(preview_failed(error, 0, 0, drawn));
+        }
     };
     let telemetry = telemetry(&ctx)?;
     let bucket = cadence;
@@ -906,11 +1252,21 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
     let history = match condition_history(&ctx, &telemetry, &doc, end, bucket, points, None).await?
     {
         Ok(history) => history,
-        Err(error) => return Ok(preview_failed(error, bucket, window)),
+        Err(error) => {
+            let drawn = card
+                .drawn(Some(&telemetry), request_deadline, &illustrative)
+                .await;
+            return Ok(preview_failed(error, bucket, window, drawn));
+        }
     };
     let series = match condition_series(&history, &keys) {
         Ok(series) => series,
-        Err(error) => return Ok(preview_failed(error, bucket, window)),
+        Err(error) => {
+            let drawn = card
+                .drawn(Some(&telemetry), request_deadline, &illustrative)
+                .await;
+            return Ok(preview_failed(error, bucket, window, drawn));
+        }
     };
     let Some((_, latest)) = history.last() else {
         return Err(internal("a history without points"));
@@ -1006,11 +1362,8 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
         "windowSeconds": window,
     });
     if keys.is_empty() {
-        let walked = walk(
-            &ungrouped_series(&series, &history),
-            input.for_seconds,
-            bucket,
-        );
+        let only = ungrouped_series(&series, &history);
+        let walked = walk(&only, input.for_seconds, bucket);
         answer["summary"] = summary(
             walked.runs,
             walked.longest_seconds,
@@ -1018,7 +1371,15 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             (0, 0, 0),
         );
         answer["buckets"] = Value::Array(walked.buckets);
-        return Ok(json_response(StatusCode::OK, &answer));
+        let only_series = Unpicked {
+            group: None,
+            points: &only,
+        };
+        let sample = card_sample(pick_sample(&history, None), Some(only_series));
+        let drawn = card
+            .drawn(Some(&telemetry), request_deadline, &sample)
+            .await;
+        return Ok(previewed(&answer, drawn.as_ref()));
     }
     let mut groups: Vec<(Vec<String>, Walked)> = series
         .iter()
@@ -1030,6 +1391,27 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             .then(b.longest_seconds.cmp(&a.longest_seconds))
             .then(a_id.cmp(b_id))
     });
+    // The card is drawn for the top-ranked group when the history measured it, as the hosted
+    // backtest prefers it (`preferred_dims`).
+    let top = groups.first().map(|(identity, _)| identity.clone());
+    let preferred: Option<BTreeMap<&str, &str>> = top.as_ref().map(|identity| {
+        keys.iter()
+            .map(String::as_str)
+            .zip(identity.iter().map(String::as_str))
+            .collect()
+    });
+    let first = top.as_ref().and_then(|identity| {
+        let points = series.iter().find(|(each, _)| each == identity)?;
+        let group = keys.iter().cloned().zip(identity.iter().cloned()).collect();
+        Some(Unpicked {
+            group: Some(group),
+            points: points.1.as_slice(),
+        })
+    });
+    let sample = card_sample(pick_sample(&history, preferred.as_ref()), first);
+    let card_preview = card
+        .drawn(Some(&telemetry), request_deadline, &sample)
+        .await;
     let total = groups.len() as i64;
     answer["summary"] = summary(
         groups.iter().map(|(_, g)| g.runs).sum(),
@@ -1058,7 +1440,7 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             })
             .collect(),
     );
-    Ok(json_response(StatusCode::OK, &answer))
+    Ok(previewed(&answer, card_preview.as_ref()))
 }
 
 /// What `template_condition` raises instead of refusing a template's form (its class and text),
@@ -1245,5 +1627,490 @@ mod tests {
         let query = doc.queries[0].clone();
         doc.queries = (0..6).map(|_| query.clone()).collect();
         assert_eq!(history_points(&doc), 20);
+    }
+
+    // ── The card ──
+
+    fn group(labels: &[(&str, &str)], value: Option<f64>, breach: bool) -> GroupResult {
+        GroupResult {
+            key: labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("|"),
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            value,
+            breach,
+            missing: value.is_none(),
+            leaves: None,
+            evidence: None,
+        }
+    }
+
+    fn checked(minute: i64, groups: Vec<GroupResult>) -> (DateTime<Utc>, ConditionResult) {
+        (
+            at(minute),
+            ConditionResult {
+                eval_time: timestamp(at(minute)).unwrap(),
+                groups,
+                notes: Vec::new(),
+                plans: Vec::new(),
+                error: None,
+                ungrouped: Vec::new(),
+                new_rows: None,
+            },
+        )
+    }
+
+    /// When the pick was (minutes after the first point), its value and its labels.
+    type Picked = (i64, Option<f64>, Vec<(String, String)>);
+
+    fn picked(
+        history: &[(DateTime<Utc>, ConditionResult)],
+        preferred: Option<&[(&str, &str)]>,
+    ) -> Option<Picked> {
+        let preferred: Option<BTreeMap<&str, &str>> =
+            preferred.map(|pairs| pairs.iter().copied().collect());
+        pick_sample(history, preferred.as_ref()).map(|(when, group)| {
+            (
+                (when - at(0)).num_minutes(),
+                group.value,
+                group.labels.clone(),
+            )
+        })
+    }
+
+    fn route(value: &str) -> Vec<(String, String)> {
+        vec![("http.route".to_string(), value.to_string())]
+    }
+
+    /// `_pick_preview_sample`, branch by branch: the latest breaching point with a value or
+    /// evidence; else the latest point with either; the preferred group when a point has it.
+    #[test]
+    fn the_card_is_drawn_for_the_latest_breach_else_the_latest_value() {
+        // The latest breach wins over a later value that did not breach.
+        let history = vec![
+            checked(0, vec![group(&[], Some(1.0), false)]),
+            checked(1, vec![group(&[], Some(5.0), true)]),
+            checked(2, vec![group(&[], Some(2.0), false)]),
+        ];
+        assert_eq!(picked(&history, None), Some((1, Some(5.0), vec![])));
+        // No breach: the latest point with a value; a later point without one is passed over.
+        let history = vec![
+            checked(0, vec![group(&[], Some(1.0), false)]),
+            checked(1, vec![group(&[], Some(3.0), false)]),
+            checked(2, vec![group(&[], None, false)]),
+        ];
+        assert_eq!(picked(&history, None), Some((1, Some(3.0), vec![])));
+        // A breach with neither a value nor evidence is not drawn; one with evidence is.
+        let mut evidenced = group(&[], None, true);
+        evidenced.evidence = Some(struct_ql::interfaces::GroupEvidence {
+            leaves: Vec::new(),
+            operands: vec![("A".to_string(), Some(7.0))],
+            breaching: None,
+            considered: None,
+            min_share: None,
+            worst: Vec::new(),
+        });
+        let history = vec![
+            checked(0, vec![group(&[], Some(1.0), false)]),
+            checked(1, vec![evidenced]),
+            checked(2, vec![group(&[], None, true)]),
+        ];
+        assert_eq!(picked(&history, None), Some((1, None, vec![])));
+        // Nothing measured: no sample.
+        let history = vec![checked(0, vec![group(&[], None, true)]), checked(1, vec![])];
+        assert_eq!(picked(&history, None), None);
+    }
+
+    #[test]
+    fn a_grouped_card_prefers_the_top_ranked_group_where_a_point_has_it() {
+        let history = vec![
+            checked(
+                0,
+                vec![
+                    group(&[("http.route", "/cart")], Some(9.0), true),
+                    group(&[("http.route", "/pay")], Some(8.0), true),
+                ],
+            ),
+            checked(
+                1,
+                vec![
+                    group(&[("http.route", "/cart")], Some(9.5), true),
+                    group(&[("http.route", "/pay")], Some(1.0), false),
+                ],
+            ),
+            checked(2, vec![group(&[("http.route", "/cart")], Some(9.9), true)]),
+        ];
+        // `/pay` is preferred: at minute 2 it is absent, so every group counts there and `/cart`'s
+        // breach is drawn.
+        assert_eq!(
+            picked(&history, Some(&[("http.route", "/pay")])),
+            Some((2, Some(9.9), route("/cart")))
+        );
+        let history: Vec<_> = history.into_iter().take(2).collect();
+        // At minute 1 only `/pay` is looked at, and it did not breach: its value is the fallback,
+        // and minute 0's breach of `/pay` is drawn.
+        assert_eq!(
+            picked(&history, Some(&[("http.route", "/pay")])),
+            Some((0, Some(8.0), route("/pay")))
+        );
+        // Without a preference, the first group of the latest breaching point, in the check's
+        // order.
+        assert_eq!(picked(&history, None), Some((1, Some(9.5), route("/cart"))));
+    }
+
+    /// `_build_card_preview` without a picked group: the series' latest breaching value, else its
+    /// latest value, and the group, with no time (the card then says the fixed time).
+    #[test]
+    fn without_a_pick_the_card_reads_the_series_latest_value() {
+        let points: Vec<SeriesPoint> = vec![
+            (at(0), Some(4.0), true, false),
+            (at(1), Some(2.0), false, false),
+            (at(2), None, false, true),
+        ];
+        let sample = card_sample(
+            None,
+            Some(Unpicked {
+                group: Some(route("/cart")),
+                points: &points,
+            }),
+        );
+        assert_eq!(sample.value, Some(4.0));
+        assert_eq!(sample.group, Some(route("/cart")));
+        assert_eq!(sample.now, None);
+        let quiet: Vec<SeriesPoint> = vec![
+            (at(0), Some(4.0), false, false),
+            (at(1), Some(2.0), false, false),
+        ];
+        let unpicked = Unpicked {
+            group: None,
+            points: &quiet,
+        };
+        assert_eq!(card_sample(None, Some(unpicked)).value, Some(2.0));
+        assert_eq!(card_sample(None, None), PreviewSample::default());
+    }
+
+    fn card_source(doc: Value, name: Option<&str>, severity: Option<&str>) -> CardSource {
+        let admitted = condition::admit_condition(&json!({ "condition": doc })).unwrap();
+        CardSource::new(
+            &admitted,
+            &body::PreviewMonitor {
+                source_type: "condition".into(),
+                source_config: admitted.source_config.clone(),
+                name: name.map(str::to_owned),
+                severity: severity.map(str::to_owned),
+                threshold: None,
+                cadence_seconds: None,
+                evaluation_window_seconds: None,
+                for_seconds: 0,
+                group_by_keys: Vec::new(),
+            },
+        )
+    }
+
+    fn burst() -> Value {
+        json!({
+            "version": "struct-condition/1", "kind": "monitor", "window": "5m", "cadence": "1m",
+            "queries": [{"name": "errors", "signal": "logs", "aggregation": "count()",
+                "filter": "service.name = 'checkout' AND severity_text = 'ERROR'"}],
+            "detect": {"kind": "threshold", "on": "errors", "op": ">=", "value": 2},
+        })
+    }
+
+    /// The card is written in `MonitorCardPreview`'s order with every field, and after the rest of
+    /// the answer, in both builds' JSON (a `Value` sorts keys in this server's build). The card's
+    /// words are Python's for the same document, name and severity, without a sample: the alert
+    /// templates' recorded case `render_card_preview/count/severity-critical`.
+    #[test]
+    fn the_card_is_written_in_the_hosted_order_last_in_the_answer() {
+        let mut doc = burst();
+        doc["window"] = json!("15m");
+        doc["detect"] = json!({"kind": "threshold", "on": "errors", "op": ">", "value": 2.0});
+        let card = card_source(doc, Some("checkout-api 5xx rate"), Some("critical"))
+            .card(&PreviewSample::default(), &no_metric_display())
+            .unwrap();
+        let answer = json!({"buckets": [], "windowSeconds": 60});
+        let written = serde_json::to_string(&Previewed {
+            answer: &answer,
+            card_preview: Some(&card),
+        })
+        .unwrap();
+        assert_eq!(
+            written,
+            "{\"buckets\":[],\"windowSeconds\":60,\"cardPreview\":{\
+             \"heading\":\"Critical \u{b7} checkout-api 5xx rate\",\
+             \"headline\":\"checkout logged 2.5 log lines matching `severity_text = 'ERROR'` in \
+             the last 15 min\",\
+             \"byline\":\"since\u{a0}3:15 PM UTC \u{b7} limit 2\",\
+             \"note\":null,\"links\":[],\
+             \"warnings\":[\"Condition has no presentation.headline; a presentation block is \
+             required when saving a new monitor (see suggestedPresentation).\"],\
+             \"suggestedPresentation\":{\"headline\":\"checkout logged {value} log lines\",\
+             \"subject\":\"checkout\"}}}"
+        );
+        let none = serde_json::to_string(&Previewed {
+            answer: &answer,
+            card_preview: None,
+        })
+        .unwrap();
+        assert_eq!(
+            none,
+            r#"{"buckets":[],"windowSeconds":60,"cardPreview":null}"#
+        );
+    }
+
+    /// Where the hosted rendering raises (a new-rows count Python's `int()` refuses), the preview
+    /// has no card: `cardPreview` is `null`, and the preview itself still answers.
+    #[test]
+    fn a_card_python_cannot_draw_is_no_card() {
+        let mut doc = burst();
+        doc["mode"] = json!("each_new_row");
+        doc["window"] = json!("10m");
+        doc["detect"] = json!({"kind": "threshold", "on": "errors", "op": ">", "value": 0});
+        let source = card_source(doc, None, None);
+        let nan = PreviewSample {
+            value: Some(f64::NAN),
+            ..PreviewSample::default()
+        };
+        assert!(source.card(&nan, &no_metric_display()).is_none());
+        assert!(source
+            .card(&PreviewSample::default(), &no_metric_display())
+            .is_some());
+    }
+
+    fn listed(name: &str, unit: &str, description: &str) -> CatalogMetric {
+        CatalogMetric {
+            name: name.into(),
+            kind: "gauge".into(),
+            unit: unit.into(),
+            temporality: None,
+            description: description.into(),
+            services: Vec::new(),
+            labels: Vec::new(),
+            points: 1,
+            exponential: false,
+            last_seen: None,
+        }
+    }
+
+    fn gauge(metric: &str, limit: f64) -> Value {
+        json!({
+            "version": "struct-condition/1", "kind": "monitor", "window": "5m", "cadence": "1m",
+            "queries": [{"name": "A", "signal": "metrics",
+                "metric": {"metric": metric, "time": "latest", "space": "max"}}],
+            "detect": {"kind": "threshold", "on": "A", "op": ">", "value": limit},
+        })
+    }
+
+    /// The hosted lookup's labels (`metric_display`, `_label`): each listed metric's instrument
+    /// unit in the condition language's spelling, an unspecified one read from a conventional
+    /// suffix of its name, a unit outside the list kept as written, and the description without
+    /// its surrounding whitespace; no display name, and no label for a metric left without a unit.
+    #[test]
+    fn a_listed_metric_is_labelled_with_its_instrument_s_unit() {
+        let display = catalog_labels(vec![
+            listed("memory.usage", "By", " Resident memory of the process\n"),
+            listed("disk.used", " Bytes ", ""),
+            listed("queue_age_seconds", "", "Oldest job age"),
+            listed("http.server.requests", "{request}", "Requests served"),
+            listed("bulk.gauge", "", "Points of a bulk load"),
+            listed("cpu.utilization", "unspecified", ""),
+        ]);
+        let unit = |name: &str| display.label(name).and_then(|label| label.unit.as_deref());
+        assert_eq!(unit("memory.usage"), Some("By"));
+        assert_eq!(unit("disk.used"), Some("By"));
+        assert_eq!(unit("queue_age_seconds"), Some("s"));
+        assert_eq!(unit("http.server.requests"), Some("{request}"));
+        assert!(display.label("bulk.gauge").is_none());
+        assert!(display.label("cpu.utilization").is_none());
+        assert_eq!(display.labels.len(), 4);
+        assert!(display
+            .labels
+            .values()
+            .all(|label| label.display_name.is_none()));
+        let described = |name: &str| {
+            display
+                .label(name)
+                .and_then(|label| label.extra.get("description"))
+                .map(String::as_str)
+        };
+        assert_eq!(
+            described("memory.usage"),
+            Some("Resident memory of the process")
+        );
+        assert_eq!(described("disk.used"), None);
+    }
+
+    /// The difference this closes, worded as the hosted card words it for the same document,
+    /// sample and labels: a gauge whose instrument declared bytes shows its value and limit in
+    /// bytes with the catalog's label, and as plain numbers without one; a unit outside the list
+    /// is written as it is; a unit read from the name's suffix scales; and the lint warns of a unit
+    /// the headline writes beside `{value}` once the catalog gives it one.
+    #[test]
+    fn a_metric_s_card_is_worded_in_the_unit_the_catalog_gives_it() {
+        let bytes = card_source(gauge("memory.usage", 6_459_228_160.0), None, None);
+        let sample = PreviewSample {
+            value: Some(8_074_035_200.0),
+            ..PreviewSample::default()
+        };
+        let plain = bytes.card(&sample, &no_metric_display()).unwrap();
+        assert_eq!(plain.headline, "memory.usage is at 8,074,035,200");
+        assert_eq!(
+            plain.byline,
+            "since\u{a0}3:15 PM UTC \u{b7} limit 6,459,228,160 \u{b7} last 5 min"
+        );
+        let labels = catalog_labels(vec![listed("memory.usage", "By", "")]);
+        for sample in [&sample, &PreviewSample::default()] {
+            let card = bytes.card(sample, &labels).unwrap();
+            assert_eq!(card.headline, "memory.usage is at 7.52 GB");
+            assert_eq!(
+                card.byline,
+                "since\u{a0}3:15 PM UTC \u{b7} limit 6.02 GB \u{b7} last 5 min"
+            );
+        }
+        let requests = card_source(gauge("http.server.requests", 100.0), None, None)
+            .card(
+                &PreviewSample::default(),
+                &catalog_labels(vec![listed("http.server.requests", "{request}", "")]),
+            )
+            .unwrap();
+        assert_eq!(requests.headline, "http.server.requests is at 125 request");
+        let age = card_source(gauge("queue_age_seconds", 60.0), None, None)
+            .card(
+                &PreviewSample::default(),
+                &catalog_labels(vec![listed("queue_age_seconds", "", "")]),
+            )
+            .unwrap();
+        assert_eq!(age.headline, "queue_age_seconds is at 1.25 min");
+        let mut fill = gauge("disk.fill", 80.0);
+        fill["presentation"] = json!({"headline": "Disk fill reached {value}%"});
+        let fill = card_source(fill, None, None);
+        let unlabelled = fill
+            .card(&PreviewSample::default(), &no_metric_display())
+            .unwrap();
+        assert!(unlabelled.warnings.is_empty(), "{:?}", unlabelled.warnings);
+        let labelled = fill
+            .card(
+                &PreviewSample::default(),
+                &catalog_labels(vec![listed("disk.fill", "%", "")]),
+            )
+            .unwrap();
+        assert_eq!(labelled.headline, "Disk fill reached 100%");
+        assert_eq!(
+            labelled.warnings,
+            [
+                "presentation.headline writes '%' beside '{value}', which already formats with \
+              its unit \u{2014} remove the extra '%' (rendered cards deduplicate it \
+              automatically)."
+            ]
+        );
+    }
+
+    /// A reader whose every read takes `delay` and then fails, and counts its reads, in the scope
+    /// of an in-memory reader.
+    struct Slow {
+        delay: std::time::Duration,
+        reads: std::sync::atomic::AtomicUsize,
+        memory: crate::store::telemetry::MemoryTelemetry,
+    }
+
+    impl Slow {
+        fn new(delay: std::time::Duration) -> Arc<Slow> {
+            Arc::new(Slow {
+                delay,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                memory: crate::store::telemetry::MemoryTelemetry::default(),
+            })
+        }
+
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::store::telemetry::TelemetryReader for Slow {
+        async fn service_arrivals(
+            &self,
+            _since: DateTime<Utc>,
+            _until: DateTime<Utc>,
+            _limit: usize,
+        ) -> Result<Vec<crate::store::telemetry::Arrival>, crate::store::telemetry::ReadError>
+        {
+            Ok(Vec::new())
+        }
+
+        async fn query_bound(
+            &self,
+            _read: &crate::store::telemetry::Read,
+        ) -> Result<Vec<struct_ql::Row>, crate::store::telemetry::QueryReadError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            Err(crate::store::telemetry::QueryReadError::other(
+                "OperationalError",
+                "timed out",
+            ))
+        }
+
+        fn scope(&self) -> &struct_ql::scope::ReadScope {
+            crate::store::telemetry::TelemetryReader::scope(&self.memory)
+        }
+    }
+
+    fn decoded(doc: Value) -> Monitor {
+        card_source(doc, None, None).doc.unwrap()
+    }
+
+    /// A document without a metric query, or a preview without telemetry, reads no catalog; a
+    /// metric query reads the listing, and a listing that can't be read gives no labels.
+    #[tokio::test]
+    async fn only_a_metric_query_reads_the_catalog_and_a_failed_read_gives_no_labels() {
+        let memory = Arc::new(crate::store::telemetry::MemoryTelemetry::default());
+        let telemetry = Telemetry::new(memory.clone());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let logs = decoded(burst());
+        assert_eq!(
+            card_labels(Some(&telemetry), &logs, deadline).await,
+            no_metric_display()
+        );
+        assert!(memory.asked().is_empty());
+        let bytes = decoded(gauge("memory.usage", 1.0));
+        assert_eq!(
+            card_labels(None, &bytes, deadline).await,
+            no_metric_display()
+        );
+        assert_eq!(
+            card_labels(Some(&telemetry), &bytes, deadline).await,
+            no_metric_display()
+        );
+        assert!(!memory.asked().is_empty());
+    }
+
+    /// The catalog has the hosted 2 seconds at most, and never the answer's own 2 seconds at the
+    /// end of the request: a listing still reading then is given up on, and none is read once only
+    /// the answer's seconds are left.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_catalog_is_given_up_on_and_the_answer_keeps_its_time() {
+        let slow = Slow::new(std::time::Duration::from_secs(30));
+        let telemetry = Telemetry::new(slow.clone());
+        let bytes = decoded(gauge("memory.usage", 1.0));
+        let seconds = std::time::Duration::from_secs;
+        let start = tokio::time::Instant::now();
+        let labels = card_labels(Some(&telemetry), &bytes, start + seconds(60)).await;
+        assert_eq!(labels, no_metric_display());
+        assert_eq!(start.elapsed(), seconds(2));
+        assert_eq!(slow.reads(), 1);
+        let start = tokio::time::Instant::now();
+        card_labels(Some(&telemetry), &bytes, start + seconds(3)).await;
+        assert_eq!(start.elapsed(), seconds(1));
+        assert_eq!(slow.reads(), 2);
+        let start = tokio::time::Instant::now();
+        card_labels(Some(&telemetry), &bytes, start + seconds(2)).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        assert_eq!(slow.reads(), 2);
     }
 }
