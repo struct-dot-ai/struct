@@ -86,7 +86,7 @@ function liveGroup(...groups) {
   const table = execFileSync("ps", ["-A", "-o", "pgid=,stat="], { encoding: "utf8" });
   return table.trim().split("\n").some((line) => {
     const [group, state] = line.trim().split(/\s+/);
-    return groups.includes(Number(group)) && !state.startsWith("Z");
+    return Number(group) > 0 && groups.includes(Number(group)) && !state.startsWith("Z");
   });
 }
 
@@ -95,12 +95,19 @@ function snapshot() {
     [path, statSync(file("dist", path)).mtimeMs]);
 }
 
+let safeToRemove = true;
+
 async function watch(fail) {
-  // Only the fixture wrapper signals itself. Recorded PIDs are for liveness checks only.
+  // The fixture processes signal themselves. Recorded PIDs are for liveness checks only.
   const record = file("record.cjs");
   writeFileSync(record, `
     const main = process.argv[1] ?? "";
     const fs = require("node:fs");
+    // Every Node descendant, including the detached compiler watcher, observes
+    // this fixture-specific abort even if its parent has already exited.
+    setInterval(() => {
+      if (fs.existsSync(__dirname + "/abort")) process.exit(1);
+    }, 100).unref();
     if (main.endsWith("/scripts/dev.mjs")) {
       fs.writeFileSync(__dirname + "/wrapper", String(process.pid));
       const stop = setInterval(() => {
@@ -113,13 +120,15 @@ async function watch(fail) {
     if (process.argv.includes("--watch")) fs.writeFileSync(__dirname + "/watcher", String(process.pid));
     if (main.endsWith("/typescript/bin/tsc")) fs.appendFileSync(__dirname + "/compiler", process.pid + "\\n");
   `);
-  for (const name of ["wrapper", "watcher", "compiler", "stop"]) rmSync(file(name), { force: true });
+  for (const name of ["wrapper", "watcher", "compiler", "stop", "abort"]) rmSync(file(name), { force: true });
   const child = spawn("npm", ["run", "dev"], {
     cwd, stdio: "inherit", detached: true,
     env: { ...process.env, NODE_OPTIONS: "--require=" + JSON.stringify(record) },
   });
   const watcher = () => Number(read("watcher"));
   const wrapper = () => Number(read("wrapper"));
+  const stopped = () => (child.exitCode !== null || child.signalCode !== null)
+    && !liveGroup(child.pid, watcher());
   try {
     await until(() => watcher() && wrapper(), "watcher startup", 15_000);
     if (!fail) {
@@ -151,10 +160,17 @@ async function watch(fail) {
     assert.deepEqual(snapshot(), state);
     console.log(fail ? "bundler failure" : "stop during rebuild", "exit", child.exitCode, "no survivors or writes");
   } catch (error) {
-    if (child.exitCode === null && child.signalCode === null) {
-      writeFileSync(file("stop"), "");
-      await until(() => child.exitCode !== null || child.signalCode !== null, "wrapper cleanup", 5000)
-        .catch(() => child.kill("SIGTERM"));
+    writeFileSync(file("stop"), "");
+    try {
+      await until(stopped, "wrapper cleanup", 5000);
+    } catch {
+      writeFileSync(file("abort"), "");
+      try {
+        await until(stopped, "fixture process cleanup", 15_000);
+      } catch (cleanup) {
+        safeToRemove = false;
+        throw new AggregateError([error, cleanup], "Retained active fixture at " + cwd);
+      }
     }
     throw error;
   }
@@ -173,5 +189,5 @@ try {
   writeFileSync(file("dist/esm/otel-bindings.cjs"), "// unbundled");
   await watch(true);
 } finally {
-  rmSync(cwd, { recursive: true, force: true });
+  if (safeToRemove) rmSync(cwd, { recursive: true, force: true });
 }
