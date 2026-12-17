@@ -22,7 +22,7 @@ use crate::compile::backend::CompileRequest;
 use crate::compile::decode::{as_datetime, surface};
 use crate::compile::observation::{
     check_capture_metadata_of, span_metadata, typed_event_metadata, Contribution,
-    ObservationCatalog, TypedRead, CAPTURE_METADATA, CAPTURE_REFS,
+    ObservationCatalog, States, TypedRead, CAPTURE_METADATA, CAPTURE_REFS,
 };
 use crate::compile::raw::{observation_side, source_where};
 use crate::compile::runner::Runner;
@@ -74,6 +74,7 @@ fn typed_extras(signal: Signal) -> &'static [&'static str] {
         Signal::Logs => &[
             "EncodingId",
             "StatePack",
+            "TailStates",
             "BindingObservationId",
             "BindingOwner",
             "BindingRevision",
@@ -555,11 +556,11 @@ fn truncated(value: RowValue) -> RowValue {
 }
 
 fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
-    let malformed = || Refusal::invalid("a typed span contribution must have seven fields");
+    let malformed = || Refusal::invalid("a typed span contribution must have eight fields");
     let RowValue::Array(fields) = value else {
         return Err(malformed().into());
     };
-    let [position, number, pack, id, owner, revision, done] = fields.as_slice() else {
+    let [position, number, pack, id, owner, revision, done, tail] = fields.as_slice() else {
         return Err(malformed().into());
     };
     let int = |v: &RowValue| {
@@ -570,6 +571,7 @@ fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
         creator: int(position)? == 0,
         encoding_id: int(number)?,
         state_pack: int(pack)?,
+        tail_states: tail_states(tail, "__x_Contributed")?,
         observation_id: text_of(id, "BindingObservationId")?,
         owner: if owner.truthy() {
             text_of(owner, "BindingOwner")?
@@ -583,6 +585,21 @@ fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
             "complete".into()
         },
     })
+}
+
+/// The `TailStates` of one typed record: empty when the row has none.
+pub(crate) fn tail_states(value: &RowValue, column: &str) -> Result<Vec<i128>, Fail> {
+    match value {
+        RowValue::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.py_int()
+                    .map_err(|e| Refusal::invalid(format!("column {column}: {}", e.0)).into())
+            })
+            .collect(),
+        v if !v.truthy() => Ok(Vec::new()),
+        _ => Err(Refusal::invalid(format!("column {column} isn't an array")).into()),
+    }
 }
 
 /// `results._typed_metadata`: `struct.capture.refs` and `field_states` of one typed record, in
@@ -628,13 +645,20 @@ fn typed_metadata(
             &text_or_empty("SpanCompletion")?,
         ));
     }
+    let tail = match get("TailStates") {
+        Some(v) => tail_states(v, "__x_TailStates")?,
+        None => Vec::new(),
+    };
     Ok(typed_event_metadata(
         catalog,
         int_or_zero("EncodingId")?,
         &text_or_empty("BindingObservationId")?,
         &text_or_empty("BindingOwner")?,
         int_or_zero("BindingRevision")?,
-        int_or_zero("StatePack")?,
+        States {
+            pack: int_or_zero("StatePack")?,
+            tail: &tail,
+        },
     ))
 }
 

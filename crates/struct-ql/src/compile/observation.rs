@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::compile::spans::{Span, DT64};
 use crate::compile::sql::Params;
@@ -55,8 +56,13 @@ const STATES: [&str; 9] = [
 ];
 const STATE_BITS: u32 = 4;
 const TRUNCATED: usize = 8;
-/// `MAX_TYPED_FIELDS`: `StatePack` is a UInt32 with 4 bits a field.
-const MAX_TYPED_FIELDS: usize = 8;
+/// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
+/// values sit in the numbered slot columns.
+const HEAD_FIELDS: usize = 8;
+/// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
+/// columns. The codec's 128 attributes, less the 3 code location and 4 capture metadata
+/// attributes every native record also carries.
+pub const MAX_TYPED_FIELDS: usize = 121;
 const ZERO_TRACE: &str = "unhex('00000000000000000000000000000000')";
 const ZERO_SPAN: &str = "unhex('0000000000000000')";
 const MAP: &str = "Map(String, String)";
@@ -73,7 +79,7 @@ const SPECIAL: [&str; 4] = [
 /// `TYPED_ROW_ID`: a typed event's row ID, the same expression shape as today's `ROW_HASH`.
 pub const TYPED_ROW_ID: &str =
     "lower(hex(cityHash64(r.o_EncodingId, r.o_Timestamp, r.o_BatchSeed, r.o_Position)))";
-const RAW_EVENT_COLUMNS: [&str; 13] = [
+const RAW_EVENT_COLUMNS: [&str; 14] = [
     "Timestamp",
     "ServiceName",
     "EncodingId",
@@ -86,9 +92,10 @@ const RAW_EVENT_COLUMNS: [&str; 13] = [
     "BatchSeed",
     "Position",
     "StatePack",
+    "TailStates",
     "IngestedAt",
 ];
-const RAW_SPAN_COLUMNS: [&str; 19] = [
+const RAW_SPAN_COLUMNS: [&str; 20] = [
     "Timestamp",
     "ServiceName",
     "EncodingId",
@@ -107,6 +114,7 @@ const RAW_SPAN_COLUMNS: [&str; 19] = [
     "Completion",
     "ContributionCompletion",
     "StatePack",
+    "TailStates",
     "IngestedAt",
 ];
 const LINK_COLUMNS: [&str; 4] = [
@@ -120,6 +128,9 @@ const SLOT_COLUMNS: [&str; 25] = [
     "Float4", "Float5", "Float6", "Float7", "Float8", "Bools", "Str1", "Str2", "Str3", "Str4",
     "Str5", "Str6", "Str7", "Str8",
 ];
+/// The tail's value columns, one array element per tail field of the type, in field order. Each
+/// tail field's state is its element of `TailStates`.
+const TAIL_COLUMNS: [&str; 4] = ["TailInts", "TailFloats", "TailBools", "TailStrs"];
 const RESOURCE_COLUMNS: [&str; 6] = [
     "ResourceAttributes",
     "ScopeName",
@@ -197,9 +208,11 @@ pub struct EncodedField {
     pub name: String,
     /// `int`, `float`, `bool` or `string`.
     pub kind: String,
-    /// 0-based position in the field order (its state's 4 bits in `StatePack`).
+    /// 0-based position in the field order: its state's 4 bits in `StatePack` for the first 8,
+    /// element `position - 7` of `TailStates` after them.
     pub position: usize,
-    /// `Int3`, `Float1`, `Str2`, or `Bools.2` for bit 2.
+    /// `Int3`, `Float1`, `Str2`, or `Bools.2` for bit 2; after the head, the tail column's
+    /// element, from 1: `TailInts.2`, `TailStrs.1`.
     pub slot: String,
 }
 
@@ -274,15 +287,13 @@ impl ObservationEncoding {
             .any(|n| self.captured(n).is_some() || self.static_value(n).is_some())
     }
 
+    /// The value columns the fields use: the slots, and each tail column holding a field.
     fn slots(&self) -> BTreeSet<String> {
         self.fields
             .iter()
-            .map(|f| {
-                if f.slot.starts_with("Bools.") {
-                    "Bools".to_string()
-                } else {
-                    f.slot.clone()
-                }
+            .map(|f| match f.slot.split_once('.') {
+                Some((column, _)) => column.to_string(),
+                None => f.slot.clone(),
             })
             .collect()
     }
@@ -348,8 +359,9 @@ enum Readable {
     Skipped(SkipReason),
 }
 
-/// `observation.assign_slots`: the j-th field of a type goes to slot j of that type (from 1);
-/// booleans use bits 0 to 7 of `Bools`. Err: Python's `ValueError`.
+/// `observation.assign_slots`: among the first 8 fields, the j-th field of a type goes to slot j
+/// of that type (from 1) and booleans use bits 0 to 7 of `Bools`. After them, the j-th of a type
+/// goes to element j of its tail column. Err: Python's `ValueError`.
 pub fn assign_slots(fields: &[(String, String)]) -> Result<Vec<EncodedField>, String> {
     let mut slots = Slots::default();
     fields
@@ -359,18 +371,43 @@ pub fn assign_slots(fields: &[(String, String)]) -> Result<Vec<EncodedField>, St
         .collect()
 }
 
-/// How many fields of each type `assign_slots` has placed.
+/// How many fields of each type `assign_slots` has placed in the head, then in the tail.
 #[derive(Default)]
 struct Slots {
     ints: usize,
     floats: usize,
     bools: usize,
     strings: usize,
+    tail_ints: usize,
+    tail_floats: usize,
+    tail_bools: usize,
+    tail_strings: usize,
 }
 
 impl Slots {
     /// The next field, of type `kind`. Err: Python's `ValueError`.
     fn assign(&mut self, position: usize, name: &str, kind: &str) -> Result<EncodedField, String> {
+        if position >= HEAD_FIELDS {
+            let (count, column) = match kind {
+                "int" => (&mut self.tail_ints, "TailInts"),
+                "float" => (&mut self.tail_floats, "TailFloats"),
+                "bool" => (&mut self.tail_bools, "TailBools"),
+                "string" => (&mut self.tail_strings, "TailStrs"),
+                other => {
+                    return Err(format!(
+                        "unknown field type {}",
+                        crate::pyfmt::str_repr(other)
+                    ))
+                }
+            };
+            *count += 1;
+            return Ok(EncodedField {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                position,
+                slot: format!("{column}.{count}"),
+            });
+        }
         let count = match kind {
             "int" => &mut self.ints,
             "float" => &mut self.floats,
@@ -837,6 +874,15 @@ fn float_text_sql(value: &str) -> String {
 }
 
 fn slot_text_sql(slot: &str, row: &str) -> String {
+    if let Some((column, element)) = slot.split_once('.').filter(|(c, _)| c.starts_with("Tail")) {
+        let value = format!("{row}.o_{column}[{element}]");
+        return match column {
+            "TailInts" => format!("toString({value})"),
+            "TailFloats" => float_text_sql(&value),
+            "TailBools" => format!("if({value}, 'true', 'false')"),
+            _ => value,
+        };
+    }
     if let Some(bit) = slot.strip_prefix("Bools.") {
         return format!("if(bitTest({row}.o_Bools, {bit}), 'true', 'false')");
     }
@@ -851,6 +897,12 @@ fn slot_text_sql(slot: &str, row: &str) -> String {
 }
 
 fn state_sql(position: usize, row: &str) -> String {
+    if position >= HEAD_FIELDS {
+        return format!(
+            "toUInt32({row}.o_TailStates[{}])",
+            position - HEAD_FIELDS + 1
+        );
+    }
     format!(
         "bitAnd(bitShiftRight({row}.o_StatePack, {}), {})",
         STATE_BITS as usize * position,
@@ -1247,7 +1299,7 @@ impl<'c> TypedRead<'c> {
                 if other.slot != field.slot || event.static_value(name).is_some() {
                     return false;
                 }
-                if other.position >= MAX_TYPED_FIELDS {
+                if other.position >= HEAD_FIELDS {
                     return false;
                 }
                 // States 0 and 8 (truncated) alone have the low three bits clear.
@@ -1540,17 +1592,21 @@ impl<'c> TypedRead<'c> {
             }
             let mask: u64 = attributes
                 .iter()
+                .filter(|f| f.position < HEAD_FIELDS)
                 .map(|f| ((1u64 << STATE_BITS) - 1) << (STATE_BITS as usize * f.position))
                 .sum();
-            cases.push((e.number, format!("bitAnd({row}.o_StatePack, {mask}) != 0")));
+            let mut present = format!("bitAnd({row}.o_StatePack, {mask}) != 0");
+            for f in attributes.iter().filter(|f| f.position >= HEAD_FIELDS) {
+                write!(present, " OR {} != 0", state_sql(f.position, row)).ok();
+            }
+            cases.push((e.number, format!("({present})")));
         }
+        let any =
+            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))");
         if cases.is_empty() {
-            return format!("({row}.o_StatePack != 0)");
+            return any;
         }
-        format!(
-            "toUInt8({})",
-            by_encoding(&cases, &format!("{row}.o_StatePack != 0"), row, arrays)
-        )
+        format!("toUInt8({})", by_encoding(&cases, &any, row, arrays))
     }
 
     /// `_const`: a constant per encoding (`transform(EncodingId, [ids], [values], default)`).
@@ -1725,6 +1781,7 @@ impl<'c> TypedRead<'c> {
             .chain(
                 SLOT_COLUMNS
                     .iter()
+                    .chain(&TAIL_COLUMNS)
                     .filter(|s| slots.contains(**s))
                     .map(|s| s.to_string()),
             )
@@ -1866,7 +1923,7 @@ impl<'c> TypedRead<'c> {
             let field = record.captured(name)?;
             (field.slot.starts_with(prefix)
                 && SLOT_COLUMNS.contains(&field.slot.as_str())
-                && field.position < MAX_TYPED_FIELDS
+                && field.position < HEAD_FIELDS
                 && record.static_value(name).is_none())
             .then_some(field)
         };
@@ -1942,7 +1999,7 @@ impl<'c> TypedRead<'c> {
             event.captured(name).filter(|f| {
                 f.slot.starts_with("Float")
                     && SLOT_COLUMNS.contains(&f.slot.as_str())
-                    && f.position < MAX_TYPED_FIELDS
+                    && f.position < HEAD_FIELDS
                     && event.static_value(name).is_none()
             })
         };
@@ -2085,6 +2142,7 @@ impl<'c> TypedRead<'c> {
             "toUInt8(r.o_TraceFlags) AS TraceFlags".into(),
             "r.o_EncodingId AS EncodingId".into(),
             "r.o_StatePack AS StatePack".into(),
+            "r.o_TailStates AS TailStates".into(),
             "r.o_BindingId AS BindingId".into(),
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
@@ -2375,8 +2433,8 @@ impl<'c> TypedRead<'c> {
             );
         }
         if needed.contains("SpanAttributes") {
-            single.push("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion))] AS Contributed".into());
-            grouped.push("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion)))) AS Contributed".into());
+            single.push("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates)] AS Contributed".into());
+            grouped.push("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates))) AS Contributed".into());
             needed.insert("ObservationIds".into());
         }
         single.extend(self.resource_cols(needed, &|x: &str| x.to_string()));
@@ -2928,11 +2986,28 @@ fn event_refs(
     format!(r#"[{{{identity},"publication_revision":{revision}}}]"#)
 }
 
+/// One record's field states: `StatePack` for the head, `TailStates` after it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct States<'a> {
+    pub pack: i128,
+    pub tail: &'a [i128],
+}
+
+impl States<'_> {
+    /// The state of the field at `position`; 0 (captured) for a tail element the row lacks.
+    fn at(&self, position: usize) -> i128 {
+        if position < HEAD_FIELDS {
+            return (self.pack >> (STATE_BITS as usize * position)) & ((1 << STATE_BITS) - 1);
+        }
+        self.tail.get(position - HEAD_FIELDS).copied().unwrap_or(0)
+    }
+}
+
 /// `observation.field_states`: each field not captured whole, and why.
-fn field_states(encoding: &ObservationEncoding, state_pack: i128) -> BTreeMap<String, String> {
+fn field_states(encoding: &ObservationEncoding, states: States<'_>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for f in encoding.attribute_fields() {
-        let state = (state_pack >> (STATE_BITS as usize * f.position)) & ((1 << STATE_BITS) - 1);
+        let state = states.at(f.position);
         if state != 0 {
             let text = STATES
                 .get(state as usize)
@@ -2959,7 +3034,7 @@ pub fn typed_event_metadata(
     observation_id: &str,
     owner: &str,
     revision: i128,
-    state_pack: i128,
+    states: States<'_>,
 ) -> Vec<(String, String)> {
     let Some(encoding) = catalog
         .encodings
@@ -2972,7 +3047,7 @@ pub fn typed_event_metadata(
         CAPTURE_REFS.to_string(),
         event_refs(encoding, observation_id, owner, revision),
     )];
-    let states = field_states(encoding, state_pack);
+    let states = field_states(encoding, states);
     if !states.is_empty() {
         out.push((FIELD_STATES.to_string(), field_states_text(&states)));
     }
@@ -2984,6 +3059,7 @@ pub(crate) struct Contribution {
     pub creator: bool,
     pub encoding_id: i128,
     pub state_pack: i128,
+    pub tail_states: Vec<i128>,
     pub observation_id: String,
     pub owner: String,
     pub revision: i128,
@@ -3011,8 +3087,8 @@ struct SpanStates<'a> {
 }
 
 impl<'a> SpanStates<'a> {
-    fn write(&mut self, encoding: &'a ObservationEncoding, pack: i128) {
-        let own = field_states(encoding, pack);
+    fn write(&mut self, encoding: &'a ObservationEncoding, states: States<'_>) {
+        let own = field_states(encoding, states);
         for f in encoding.attribute_fields() {
             match own.get(&f.name).map(String::as_str) {
                 None => {
@@ -3070,7 +3146,13 @@ pub(crate) fn span_metadata(
         else {
             continue;
         };
-        states.write(encoding, c.state_pack);
+        states.write(
+            encoding,
+            States {
+                pack: c.state_pack,
+                tail: &c.tail_states,
+            },
+        );
         let identity = ref_identity(encoding, &c.observation_id, &c.owner);
         if c.creator {
             creator = Some((identity, c.revision));
@@ -3141,6 +3223,7 @@ mod tests {
                 creator: i == 0,
                 encoding_id: i.into(),
                 state_pack: if i == 16 { 0x110 } else { 0x1111_1111 },
+                tail_states: Vec::new(),
                 observation_id: format!("obs{i}"),
                 owner: String::new(),
                 revision: 1,
