@@ -229,7 +229,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
-- On a lost acknowledgement, verify stored positions before retrying. If some positions
+- On a lost acknowledgement, pause new event writes and drain pending inserts before
+  checking stored positions. A later partition can still be committing. If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
   When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
