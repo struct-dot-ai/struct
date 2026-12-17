@@ -132,6 +132,7 @@ impl Recovery {
         } else {
             // An overflow lookup found old data. A read is not a fresh insert:
             // leave it uncached rather than displacing a newer stored seed.
+            seen.evicted = true;
             seen.states.remove(&self.seed);
         }
         if let Some(claim) = self.claim.take() {
@@ -155,6 +156,8 @@ impl Drop for Recovery {
             if let Some(previous) = self.previous.take() {
                 seen.remember(self.seed, previous);
             } else {
+                // A cancelled repair may have committed a subset.
+                seen.evicted = true;
                 seen.states.remove(&self.seed);
             }
         }
@@ -235,7 +238,9 @@ impl Seen {
         if let Some(at) = inserted {
             self.remember(seed, State::Stored(at, signature));
         } else {
-            // A historical duplicate does not consume a new slot in the floor.
+            // No new slot for a historical duplicate. Future misses must
+            // check storage even if this was our first acknowledged group.
+            self.evicted = true;
             self.states.remove(&seed);
         }
     }
@@ -643,7 +648,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                             return Err(error);
                         }
                         // Missing positions must be repaired individually.
-                        return Ok(all.then_some(false));
+                        return Ok(all.then_some(confirmed >= count));
                     }
                     Ok(Some(true))
                 }

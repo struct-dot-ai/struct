@@ -240,11 +240,29 @@ pub struct Processed<'b> {
     /// The header's refusal counts and ages as an `ExportMetricsServiceRequest` for
     /// `otlp-metrics-proto`, when it carries any.
     pub metrics: Option<Vec<u8>>,
+    pub(crate) deferred_metrics: bool,
     pub letters: Vec<Letter>,
     pub refused: Vec<Refusal>,
 }
 
 impl<'b> Processed<'b> {
+    fn plan_header(&mut self, header: &Header<'_>, defer: bool) {
+        if defer {
+            self.deferred_metrics = header.liveness.tick_age_ns.is_some()
+                || header.liveness.swap_age_ns.is_some()
+                || header.refusal_reasons().next().is_some()
+                || header.refusal_counters().next().is_some();
+        } else {
+            self.metrics = header_metrics(header, self.origin.arrival_time_unix_ms);
+        }
+    }
+
+    /// Serialize only after the collector has room for another request.
+    pub(crate) fn build_header_metrics(&self) -> Option<Vec<u8>> {
+        let header = read_header(self.bytes).ok()?;
+        header_metrics(&header, self.origin.arrival_time_unix_ms)
+    }
+
     fn new(bytes: &'b [u8], origin: Origin) -> Self {
         Self {
             bytes,
@@ -260,6 +278,7 @@ impl<'b> Processed<'b> {
             spans: Vec::new(),
             span_plan: None,
             metrics: None,
+            deferred_metrics: false,
             letters: Vec::new(),
             refused: Vec::new(),
         }
@@ -626,18 +645,29 @@ pub fn process<'b>(
     definitions: &HashMap<[u8; 32], Arc<Definition>>,
     max_request_bytes: usize,
 ) -> Processed<'b> {
+    process_for_delivery(bytes, origin, prefix, definitions, max_request_bytes, false)
+}
+
+pub(crate) fn process_for_delivery<'b>(
+    bytes: &'b [u8],
+    origin: Origin,
+    prefix: Prefix,
+    definitions: &HashMap<[u8; 32], Arc<Definition>>,
+    max_request_bytes: usize,
+    defer_metrics: bool,
+) -> Processed<'b> {
     let mut processed = Processed::new(bytes, origin);
     let batch = match parse(bytes) {
         Ok(batch) => batch,
         Err(_) => {
             if let Ok(header) = read_header(bytes) {
-                processed.metrics = header_metrics(&header, origin.arrival_time_unix_ms);
+                processed.plan_header(&header, defer_metrics);
             }
             processed.park(reason::UNREADABLE_BATCH);
             return processed;
         }
     };
-    processed.metrics = header_metrics(&batch.header, origin.arrival_time_unix_ms);
+    processed.plan_header(&batch.header, defer_metrics);
 
     for frame in &batch.records {
         match check(&batch, frame.kind, frame.body, frame.position, definitions) {
