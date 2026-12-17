@@ -159,14 +159,19 @@ scripts/test-postgres.sh down
 [`scripts/store-tests.sh`](../../scripts/store-tests.sh), run from `struct/`, runs these suites
 through PgBouncer with every other crate's tests that need PostgreSQL or ClickHouse, and
 removes its containers when it ends.
-`tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs` and `tests/slos_postgres.rs` test
-the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
+`tests/evaluations_postgres.rs`, `tests/monitoring_postgres.rs`, `tests/slos_postgres.rs` and
+`tests/dashboards_postgres.rs` test the stores behind the `api` feature, so they run only with `--features api` (or `--all-features`); without it the command
 above runs `tests/postgres.rs` alone.
 
 `tests/evaluations_postgres.rs` runs `PgEvaluationStore` the same way: every recorded case of the
 latest-evaluation read (`struct-api`'s `tests/conformance/recorded-monitor-evaluations.json`) answers
 the same with its rows in PostgreSQL, a read sees one snapshot, and a statement that waits past its
 two seconds ends the read as timed out.
+
+`tests/dashboards_postgres.rs` runs `PgDashboardStore` the same way, through the router: each of
+the 15 dashboard routes reads and writes its rows, a retried create keeps one dashboard, six
+concurrent saves of one version keep exactly one, and an SLO panel is refused until the `slos` table
+holds its SLO.
 
 `tests/monitoring_postgres.rs` runs `PgMonitorStore` the same way: groups created, listed, read,
 changed and deleted with their checks, against monitors that attach them, and eight concurrent
