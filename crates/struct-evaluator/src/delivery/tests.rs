@@ -405,6 +405,68 @@ fn a_reminder_stops_at_the_cap_and_never_reaches_a_receiver_without_an_interval_
 }
 
 #[test]
+fn an_alert_cards_reminder_follows_its_interval_and_is_counted_on_the_card() {
+    let now = at("2026-12-04T12:00:00Z");
+    let slack = |channel: &str| Receiver {
+        id: format!("slack:{channel}"),
+        destination: Destination::Slack(Slack {
+            channel: channel.into(),
+            token: Secret::new("xoxb-not-a-real-token"),
+        }),
+    };
+    let ledger = BTreeMap::from([
+        (
+            "slack:C0CARD:firing".to_string(),
+            at("2026-12-04T11:00:00Z"),
+        ),
+        (
+            "slack:C0SOON:firing".to_string(),
+            at("2026-12-04T11:59:00Z"),
+        ),
+        (
+            "slack:C0PLAIN:firing".to_string(),
+            at("2026-12-04T11:00:00Z"),
+        ),
+    ]);
+    let facts = Facts {
+        reminders_sent: BTreeMap::from([
+            ("slack:C0CARD".to_string(), REMINDER_CAP),
+            ("slack:C0PLAIN".to_string(), REMINDER_CAP),
+        ]),
+        cards: BTreeSet::from(["slack:C0CARD".to_string(), "slack:C0SOON".to_string()]),
+        ..Facts::default()
+    };
+    let (planned, skipped) = plan(
+        Action::Repeat,
+        &facts,
+        vec![
+            (slack("C0CARD"), Some(600)),
+            (slack("C0SOON"), Some(600)),
+            (slack("C0PLAIN"), Some(600)),
+        ],
+        &ledger,
+        now,
+        now,
+    );
+    // The card is due by its interval: no count kept here caps it, and it isn't counted here. A
+    // card reminded a minute ago waits; a plain message at the cap stops.
+    assert_eq!(ids(&planned), vec![("slack:C0CARD".to_string(), false)]);
+    assert_eq!(skipped, 2);
+}
+
+#[test]
+fn a_recovery_hold_is_read_from_the_firings_details() {
+    assert!(facts(&json!({"recovery": {"since": "2026-12-04T11:59:00Z"}})).recovery);
+    for details in [
+        json!({}),
+        json!({"recovery": null}),
+        json!({"recovery": {}}),
+    ] {
+        assert!(!facts(&details).recovery, "{details}");
+    }
+}
+
+#[test]
 fn an_each_new_row_batch_and_a_cant_run_notice_reach_each_receiver_once() {
     let now = at("2026-12-04T12:00:00Z");
     let ledger = BTreeMap::from([("webhook:a:firing".to_string(), at("2026-12-04T11:00:00Z"))]);
@@ -443,6 +505,7 @@ fn a_firings_facts_are_read_from_its_details() {
             each_new_row: true,
             unhealthy: false,
             reminders_sent: BTreeMap::from([("slack:C0123".to_string(), 2)]),
+            ..Facts::default()
         }
     );
     assert_eq!(facts(&json!({})), Facts::default());

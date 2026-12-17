@@ -34,5 +34,5 @@ pub use notifier::{Limits, Notifier, Report, Sent};
 pub use outcome::{Class, Outcome};
 pub use pagerduty::{PagerDuty, PagerDutyRegion, PagerDutySender, PagerDutySettings};
 pub use receivers::{Destination, InMemoryReceivers, Receiver, Receivers, Secret};
-pub use slack::{Slack, SlackSender, SlackSettings};
+pub use slack::{Post, Slack, SlackSender, SlackSettings, Update};
 pub use webhook::{Webhook, WebhookSender, WebhookSettings};
