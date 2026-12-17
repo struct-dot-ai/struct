@@ -5,7 +5,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-} from '../redesign/dropdown-menu';
+} from './dropdown-menu';
 import { cn } from '../cn';
 import { focusRing, menuItem, raisedSurface } from './classes';
 

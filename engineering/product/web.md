@@ -9,10 +9,10 @@ The web app in `web/` is a single-page app for one Struct server: `web/ui` holds
 `web/app` signs in, routes and reads the server's API. The server serves its build on `STRUCT_PORT`
 ([SERVER-9](server.md)); `pnpm dev` and `pnpm preview` in `web/app` serve it on `127.0.0.1` and
 proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `/services`,
-`/services/:serviceName`, `/dashboards`, `/explore/spans`, `/monitors`, `/monitors/new`,
+`/services/:serviceName`, `/dashboards`, `/explore`, `/monitors`, `/monitors/new`,
 `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/scrape-endpoints` and `/scrape-endpoints/new`. It has no
-dashboard viewer, Explore query, trace or span detail, and sends no telemetry.
+`/observations/:scopeId/:observationId`, `/scrape-endpoints` and `/scrape-endpoints/new`;
+`/explore/spans` opens Explore. It has no dashboard viewer and sends no telemetry.
 
 ## WEB-1 — Sign-in checks the key with `/api/me` and keeps it in memory
 
@@ -90,13 +90,23 @@ keeps the rows read and offers Try again for that page. A 501 says
 
 Verified by: [DashboardsPage.test.tsx](../../web/app/src/dashboards/DashboardsPage.test.tsx)
 
-## WEB-9 — Recent spans: up to 100 spans from the last hour
+## WEB-9 — Explore: the shared Logs, Traces and Metrics tabs over the server's telemetry
 
-**Explore** opens `/explore/spans`: one `POST /api/telemetry/query` for the newest 100 spans of the
-last hour, newest first, in UTC. When more matched it says so and reads no further page. A query
-string does not change the query. A failed or malformed answer shows an error, never rows.
+**Explore** opens `/explore`, the Explore pages in `web/ui` that Struct's hosted app also renders:
+the Logs, Traces and Metrics tabs, each with its query field. Logs has facets, patterns, live tail
+and log detail; Traces has trace and span lists, facets, durations, the trace waterfall and span
+detail; Metrics has the metric catalog, charts, breakdowns and each chart's menu. It reads
+`POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/services` and
+`POST /api/telemetry/metric-labels` under the signed-in key, and signing out cancels them. A link's
+`q` opens its document in its tab and runs it; `/explore/spans` opens the Traces tab's spans of the
+last hour. Recent runs stay in the page's memory. Saved queries and Add to dashboard are not
+offered. A chart's Create monitor is offered to an `admin` key and opens the new monitor form with
+the chart's condition. Monitors and Observations link into Explore.
 
-Verified by: [SpansPage.test.tsx](../../web/app/src/explore/SpansPage.test.tsx)
+See [App.test.tsx](../../web/app/src/App.test.tsx) and
+[api.test.ts](../../web/app/src/explore/api.test.ts) for the app's routes and reads.
+
+Verified by: [ExplorePage.test.tsx](../../web/ui/src/explore/ExplorePage.test.tsx)
 
 ## WEB-13 — Scrape endpoints: admin role only, and tested before they are added
 
