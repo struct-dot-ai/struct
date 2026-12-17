@@ -3,9 +3,9 @@
 //! the v1 binding preimage (u64 little-endian lengths, one-byte option tags).
 //! Take the low-address eight digest bytes as little-endian IDs. Pack the
 //! table names/types header and rows in schema order, including unused slots
-//! and null flags, then SHA-256 the whole insert. The reference resource is
-//! 7664887712731057430. The one-int cases in the parent use the same header
-//! and 233-byte rows, with status in Int1 and the other slots zeroed.
+//! and null flags, then SHA-256 the whole insert. The one-int cases in
+//! the parent use the same event header and 233-byte rows, with status in
+//! Int1 and the other slots zeroed.
 
 use struct_observation_codec::format2::{Completion, Contribution, Span, StatusCode};
 use struct_observation_codec::{FieldState, SpanDefinition};
@@ -171,6 +171,10 @@ fn v2_full_repaired_and_catalog_bodies_match_fixed_vectors() {
     // Four encodings, ten bindings and one resource. The refused definition
     // contributes none. The newest time for A precedes its last occurrence.
     assert_eq!(keys.len(), 15);
+    let resource = keys.last().unwrap();
+    assert_eq!(resource.table, typed::RESOURCES);
+    assert_eq!(resource.id, 15_607_155_798_973_444_199);
+    assert_eq!(resource.last_seen, 1_800_230_400);
     assert_body(
         &batch.catalog_insert(typed::ENCODINGS, &keys),
         "3c967b8a5d53742c2abac4b52c043e0ea5e1fdc331e038583ec89e6c5878badb",
