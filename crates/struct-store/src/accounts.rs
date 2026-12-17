@@ -1,5 +1,6 @@
 //! Accounts in PostgreSQL: `struct-api`'s [`AccountStore`] over the `accounts`, `account_sessions`,
-//! `account_links` and `account_audit` tables (`0046_accounts.sql`) in the installation's schema.
+//! `account_links` and `account_audit` tables (`0046_accounts.sql`) and `account_device_codes`
+//! (`0047_device_login.sql`) in the installation's schema.
 //!
 //! - **PgBouncer.** Every statement is unnamed and runs inside an explicit transaction, one per
 //!   method, as in the key store.
@@ -14,8 +15,8 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::{PgPool, PgRow};
 use sqlx::{Postgres, Row, Transaction};
 use struct_api::accounts::{
-    AccountStore, AuditEvent, Guarded, LinkKind, LinkRecord, Redeemed, Role, SessionRecord,
-    UserRecord,
+    AccountStore, AuditEvent, DeviceCodeRecord, DeviceStatus, Guarded, LinkKind, LinkRecord,
+    Polled, Redeemed, Role, SessionKind, SessionRecord, UserRecord,
 };
 use struct_api::store::StoreError;
 
@@ -24,8 +25,11 @@ use crate::Schema;
 const ACCOUNT_COLUMNS: &str = "a.id, a.email, a.name, a.role, a.password_hash, a.failed_attempts, \
      a.locked_until, a.created_by, a.created_at, a.updated_at";
 const SESSION_COLUMNS: &str =
-    "s.id AS s_id, s.account_id, s.token_hash, s.csrf_hash, s.created_at AS s_created_at, \
-     s.last_seen_at, s.expires_at";
+    "s.id AS s_id, s.kind AS s_kind, s.account_id, s.token_hash, s.csrf_hash, \
+     s.created_at AS s_created_at, s.last_seen_at, s.expires_at";
+const DEVICE_COLUMNS: &str =
+    "id, device_code_hash, user_code_hash, client_id, device_name, status, account_id, \
+     interval_seconds, last_polled_at, created_at, expires_at, decided_at";
 const LINK_COLUMNS: &str =
     "id, kind, email, role, account_id, token_hash, created_by, created_at, \
      expires_at, used_at, revoked_at";
@@ -179,14 +183,36 @@ fn account_from_row(row: &PgRow) -> Result<UserRecord, StoreError> {
 }
 
 fn session_from_row(row: &PgRow) -> Result<SessionRecord, StoreError> {
+    let kind: String = row.try_get("s_kind").map_err(failed)?;
     Ok(SessionRecord {
         id: row.try_get("s_id").map_err(failed)?,
+        kind: SessionKind::parse(&kind)
+            .ok_or_else(|| StoreError(format!("unknown session kind {kind}")))?,
         user_id: row.try_get("account_id").map_err(failed)?,
         token_hash: row.try_get("token_hash").map_err(failed)?,
         csrf_hash: row.try_get("csrf_hash").map_err(failed)?,
         created_at: row.try_get("s_created_at").map_err(failed)?,
         last_seen_at: row.try_get("last_seen_at").map_err(failed)?,
         expires_at: row.try_get("expires_at").map_err(failed)?,
+    })
+}
+
+fn device_from_row(row: &PgRow) -> Result<DeviceCodeRecord, StoreError> {
+    let status: String = row.try_get("status").map_err(failed)?;
+    Ok(DeviceCodeRecord {
+        id: row.try_get("id").map_err(failed)?,
+        device_code_hash: row.try_get("device_code_hash").map_err(failed)?,
+        user_code_hash: row.try_get("user_code_hash").map_err(failed)?,
+        client_id: row.try_get("client_id").map_err(failed)?,
+        device_name: row.try_get("device_name").map_err(failed)?,
+        status: DeviceStatus::parse(&status)
+            .ok_or_else(|| StoreError(format!("unknown device code status {status}")))?,
+        user_id: row.try_get("account_id").map_err(failed)?,
+        interval_seconds: row.try_get("interval_seconds").map_err(failed)?,
+        last_polled_at: row.try_get("last_polled_at").map_err(failed)?,
+        created_at: row.try_get("created_at").map_err(failed)?,
+        expires_at: row.try_get("expires_at").map_err(failed)?,
+        decided_at: row.try_get("decided_at").map_err(failed)?,
     })
 }
 
@@ -351,12 +377,13 @@ impl AccountStore for PgAccountStore {
     async fn insert_session(&self, session: SessionRecord) -> Result<(), StoreError> {
         let mut tx = self.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {} (id, account_id, token_hash, csrf_hash, created_at, last_seen_at, \
-             expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO {} (id, kind, account_id, token_hash, csrf_hash, created_at, \
+             last_seen_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             self.table("account_sessions")
         )))
         .persistent(false)
         .bind(&session.id)
+        .bind(session.kind.as_str())
         .bind(&session.user_id)
         .bind(&session.token_hash)
         .bind(&session.csrf_hash)
@@ -636,5 +663,193 @@ impl AccountStore for PgAccountStore {
         .map_err(failed)?;
         tx.commit().await.map_err(failed)?;
         Ok(())
+    }
+
+    async fn insert_device_code(
+        &self,
+        code: DeviceCodeRecord,
+        max_pending: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .persistent(false)
+            .bind(format!("struct-store device codes {}", self.schema.name()))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {} WHERE expires_at <= $1 - interval '1 day'",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) AS n FROM {} WHERE status = 'pending' AND expires_at > $1",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let pending: i64 = row.try_get("n").map_err(failed)?;
+        if pending as u64 >= max_pending {
+            return Ok(false);
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} ({DEVICE_COLUMNS}) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(&code.id)
+        .bind(&code.device_code_hash)
+        .bind(&code.user_code_hash)
+        .bind(&code.client_id)
+        .bind(&code.device_name)
+        .bind(code.status.as_str())
+        .bind(&code.user_id)
+        .bind(code.interval_seconds)
+        .bind(code.last_polled_at)
+        .bind(code.created_at)
+        .bind(code.expires_at)
+        .bind(code.decided_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        Ok(true)
+    }
+
+    async fn pending_device_code(
+        &self,
+        user_code_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceCodeRecord>, StoreError> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEVICE_COLUMNS} FROM {} WHERE user_code_hash = $1 AND status = 'pending' \
+             AND expires_at > $2 ORDER BY created_at DESC LIMIT 1",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(user_code_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        row.map(|row| device_from_row(&row)).transpose()
+    }
+
+    async fn decide_device_code(
+        &self,
+        user_code_hash: &str,
+        user_id: &str,
+        approved: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DeviceCodeRecord>, StoreError> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET status = $3, account_id = $4, decided_at = $2 \
+             WHERE id = (SELECT id FROM {table} WHERE user_code_hash = $1 \
+             AND status = 'pending' AND expires_at > $2 ORDER BY created_at DESC LIMIT 1 \
+             FOR UPDATE) RETURNING {DEVICE_COLUMNS}",
+            table = self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(user_code_hash)
+        .bind(now)
+        .bind(if approved { "approved" } else { "denied" })
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        row.map(|row| device_from_row(&row)).transpose()
+    }
+
+    async fn poll_device_code(
+        &self,
+        device_code_hash: &str,
+        session: SessionRecord,
+        now: DateTime<Utc>,
+    ) -> Result<Polled, StoreError> {
+        let mut tx = self.begin().await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {DEVICE_COLUMNS} FROM {} WHERE device_code_hash = $1 FOR UPDATE",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(device_code_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let Some(device) = row.map(|row| device_from_row(&row)).transpose()? else {
+            return Ok(Polled::Unknown);
+        };
+        if device.status == DeviceStatus::Redeemed {
+            return Ok(Polled::Unknown);
+        }
+        if device.expires_at <= now {
+            return Ok(Polled::Expired);
+        }
+        let early = device.last_polled_at.is_some_and(|at| {
+            now < at + chrono::Duration::seconds(i64::from(device.interval_seconds))
+        });
+        let interval = device.interval_seconds + if early { 5 } else { 0 };
+        let redeem = !early && device.status == DeviceStatus::Approved;
+        let user = match (redeem, &device.user_id) {
+            (true, Some(user_id)) => self.account_where(&mut tx, "id", user_id, true).await?,
+            _ => None,
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET last_polled_at = $2, interval_seconds = $3, status = $4 WHERE id = $1",
+            self.table("account_device_codes")
+        )))
+        .persistent(false)
+        .bind(&device.id)
+        .bind(now)
+        .bind(interval)
+        .bind(if user.is_some() {
+            "redeemed"
+        } else {
+            device.status.as_str()
+        })
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let polled = match (early, device.status, user) {
+            (true, _, _) => Polled::SlowDown,
+            (false, DeviceStatus::Pending, _) => Polled::Pending,
+            (false, DeviceStatus::Denied, _) => Polled::Denied,
+            (false, DeviceStatus::Approved, Some(user)) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {} (id, kind, account_id, token_hash, csrf_hash, created_at, \
+                     last_seen_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    self.table("account_sessions")
+                )))
+                .persistent(false)
+                .bind(&session.id)
+                .bind(session.kind.as_str())
+                .bind(&user.id)
+                .bind(&session.token_hash)
+                .bind(&session.csrf_hash)
+                .bind(session.created_at)
+                .bind(session.last_seen_at)
+                .bind(session.expires_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?;
+                Polled::Redeemed(user)
+            }
+            _ => Polled::Unknown,
+        };
+        tx.commit().await.map_err(failed)?;
+        Ok(polled)
     }
 }

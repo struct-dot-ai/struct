@@ -84,13 +84,13 @@ Verified by: [Python binding tests](../../cli/tests/check-python.test.mjs)
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
-local profile controls. Self-hosted login uses a key. Its command tree includes `members` and
-`setup admin` and excludes Cloud workspaces, Agent jobs, telemetry usage, deploy keys and
-Observation scope archiving. Reject an unavailable path even when the user asks for nested help.
-Never switch modes to satisfy a command.
+local profile controls. Self-hosted login uses a key, or a device code the signed-in person
+approves. Its command tree includes `members` and `setup admin` and excludes Cloud workspaces,
+Agent jobs, telemetry usage, deploy keys and Observation scope archiving. Reject an unavailable
+path even when the user asks for nested help. Never switch modes to satisfy a command.
 
 See `one executable, explicit selection and offline guides for each mode` and
-`the self-hosted command tree has only the observability commands, with no organisations or browser sign-in`.
+`the self-hosted command tree has only the observability commands, with no organisations`.
 
 Verified by: [mode selection](../../cli/tests/profiles.test.mjs)
 
@@ -150,9 +150,9 @@ Verified by: [token overrides](../../cli/tests/profiles.test.mjs)
 
 ## CLI-MODE-2 — Use the right API for the selected mode
 
-The built-in Cloud target sends shared observability operations to `https://obs-api.struct.ai`.
+The built-in Cloud target sends dashboard and other observability operations to `https://obs-api.struct.ai`.
 Account and Agent requests stay on the main API. A custom Cloud server serves both by default.
-To send shared operations and the Cloud credential to a different origin, bind
+To send these operations and the Cloud credential to a different origin, bind
 `STRUCT_OBSERVABILITY_API_URL` when creating a named Cloud profile. Self-hosted commands use
 one server and ignore this override. An unavailable observability API must surface an error.
 
@@ -180,7 +180,7 @@ Verified by: [key login and logout](../../cli/src/core/login.ts)
 
 Verified by: [self-hosted key checks](../../cli/tests/core.test.mjs)
 
-## CLI-8 — Use a device code only when the Cloud server offers it
+## CLI-8 — Use a device code only when the server offers it
 
 Browser login uses a local callback. Explicit `login --device` requires an advertised device
 endpoint. If a browser is unavailable, automatic selection can use a supported device flow.

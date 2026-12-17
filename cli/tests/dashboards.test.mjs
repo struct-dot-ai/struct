@@ -314,6 +314,26 @@ async function documentFile(text = DOCUMENT, name = 'dashboard.json') {
 
 const saves = () => store.seen.filter((r) => r.method !== 'GET');
 
+test('a workspace without dashboards keeps the server refusal', async () => {
+  store.disabled = true;
+  const off = await json(['dashboards', 'list']);
+  assert.equal(off.code, 1);
+  assert.deepEqual(off.data.error, {
+    code: 'dashboards_disabled',
+    message: 'Dashboards are not enabled for this workspace.',
+  });
+  assert.equal(store.seen.length, 1);
+});
+
+test('dashboard help explains validation without a workspace feature gate', async () => {
+  const help = await runCli(['dashboards', '--help'], opts());
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /dashboard_invalid/);
+  assert.match(help.stdout, /During preview, dashboard availability depends on your workspace/);
+  assert.doesNotMatch(help.stdout, /dashboards_disabled|dashboards are in preview/i);
+  assert.deepEqual(store.seen, []);
+});
+
 test('create --dry-run sends the exact text, saves nothing and reports every panel and how it read', async () => {
   const file = await documentFile();
   const dry = await runCli(['dashboards', 'create', '--file', file, '--dry-run'], opts());
@@ -577,17 +597,8 @@ test('delete needs --yes without a terminal, deletes the latest version reviewed
   assert.equal(store.dashboards[0].deletedAt, null);
 });
 
-test('a workspace without dashboards, a read-only login and a lost save answer have stable codes', async () => {
+test('a missing dashboard, a read-only login and a lost save answer have stable codes', async () => {
   const file = await documentFile();
-  store.disabled = true;
-  const off = await json(['dashboards', 'list']);
-  assert.equal(off.code, 1);
-  assert.deepEqual(off.data.error, {
-    code: 'dashboards_disabled',
-    message: 'Dashboards are not enabled for this workspace.',
-  });
-  store.disabled = false;
-
   const missing = await json(['dashboards', 'get', 'sk-live-0123456789SECRET']);
   assert.equal(missing.data.error.code, 'dashboard_not_found');
   assert.doesNotMatch(missing.stdout + missing.stderr, /SECRET/);
