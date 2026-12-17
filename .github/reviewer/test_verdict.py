@@ -137,7 +137,6 @@ class PolicyTests(unittest.TestCase):
             {"incomplete": True},
             {"current_head_sha": "c" * 40},
             {"current_base_sha": "c" * 40},
-            {"omitted_files": [PATH]},
             {"changed_files": 2},
             {"files": []},
             {"files": [file(), file()]},
@@ -168,7 +167,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(missing["state"], old)
         self.assertIn("default-timeout", missing["summary"])
 
-    def test_protected_paths_and_rename_sources(self):
+    def test_owned_paths_allow_bot_review_beside_code_owner_review(self):
         for path in (
             ".github/workflows/check.yml",
             "engineering/product/server.md",
@@ -188,8 +187,15 @@ class PolicyTests(unittest.TestCase):
             "x.pfx",
             "migrations/one.sql",
             "cli/src/auth/login.rs",
-            "src/oauth.ts",
             "crates/struct-credentials/src/lib.rs",
+        ):
+            for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
+                with self.subTest(path=path):
+                    self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "APPROVE")
+
+    def test_sensitive_unowned_paths_and_rename_sources(self):
+        for path in (
+            "src/oauth.ts",
             "scripts/release.sh",
             "scripts/publish.py",
             "src/migrate.rs",
@@ -211,9 +217,9 @@ class PolicyTests(unittest.TestCase):
         ):
             self.assertFalse(observed_result("receiver delivery", expected, observed))
 
-    def test_mixed_paths_are_counted_together(self):
-        for lines, expected in ((998, "APPROVE"), (999, "COMMENT")):
-            files = [file(), file("docs/page.md", lines - 1)]
+    def test_mixed_paths_exclude_prose_on_both_sides_only(self):
+        for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
+            files = [file(lines=lines), file("docs/page.md", 1400)]
             self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
 
     def test_base_ownership_patterns(self):
@@ -222,16 +228,19 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(owned("inner/protected/app.py", owners))
         self.assertTrue(owned("a/b/c.restricted", owners))
         self.assertTrue(owned("doc/file.txt", owners))
-        self.assertTrue(owned("file", "unsupported[abc] @owner"))
+        self.assertFalse(owned("file", "unsupported[abc] @owner"))
 
-    def test_all_changed_lines_count(self):
+    def test_non_documentation_lines_count(self):
         for path, lines, verdict in (
             (PATH, 999, "APPROVE"),
             (PATH, 1000, "COMMENT"),
             ("docs/prose.md", 999, "APPROVE"),
-            ("docs/prose.md", 1000, "COMMENT"),
-            ("docs/generated/list.md", 1000, "COMMENT"),
-            ("docs/prose.mdx", 1000, "COMMENT"),
+            ("docs/prose.md", 1000, "APPROVE"),
+            ("docs/generated/list.md", 1000, "APPROVE"),
+            ("docs/prose.mdx", 1000, "APPROVE"),
+            ("docs/credentials.mdx", 1300, "APPROVE"),
+            ("nested/docs/guide.md", 1300, "APPROVE"),
+            ("engineering/architecture/cli.md", 1300, "APPROVE"),
             ("docs/runner.js", 1000, "COMMENT"),
             ("src/generated.rs", 1000, "COMMENT"),
         ):
@@ -284,13 +293,16 @@ class PolicyTests(unittest.TestCase):
             self.row["change"] = change
             self.assertEqual(evaluate(self.result, snapshot())["verdict"], "REQUEST_CHANGES")
 
-    def test_missing_inputs_and_open_discussion_require_review(self):
+    def test_missing_inputs_block_but_thread_state_alone_does_not(self):
         for key in ("description", "checks", "threads"):
             packet = snapshot()
             del packet[key]
             self.assertEqual(evaluate(self.result, packet)["verdict"], "COMMENT")
         packet = snapshot(threads=[{"isResolved": False, "isOutdated": True}])
-        self.assertEqual(evaluate(self.result, packet)["verdict"], "COMMENT")
+        packet["omitted_files"] = [PATH]
+        self.assertEqual(evaluate(self.result, packet)["verdict"], "APPROVE")
+        with_finding = dict(self.result, findings=[finding()])
+        self.assertEqual(evaluate(with_finding, packet)["verdict"], "REQUEST_CHANGES")
         packet["threads"][0]["isResolved"] = True
         self.assertEqual(evaluate(self.result, packet)["verdict"], "APPROVE")
 
@@ -552,7 +564,7 @@ class ConfirmationTests(unittest.TestCase):
         for text in ("I confirm P1.", NATURAL):
             with self.subTest(text=text):
                 output = self.review(reply(text), pending["state"])
-                self.assertEqual(output["verdict"], "COMMENT")
+                self.assertEqual(output["verdict"], "APPROVE")
                 self.assertIn(f"[Confirmed by maintainer]({reply(text)['url']})", output["summary"])
                 self.assertNotIn(text, json.dumps(output["state"]))
                 self.assertEqual(output["state"]["decisions"][0]["confirmation_comment_id"], 123)
@@ -592,10 +604,31 @@ class ConfirmationTests(unittest.TestCase):
                 note = reply(f"I confirm {label}.", author="contributor")
                 confirmed = self.review(note, pending["state"])
                 self.assertIn("Confirmed by contributor", confirmed["summary"])
-                self.assertIn("Human review required", confirmed["summary"])
-                self.assertEqual(confirmed["verdict"], "COMMENT")
+                self.assertNotIn("Human review required", confirmed["summary"])
+                self.assertEqual(confirmed["verdict"], "APPROVE")
                 revoked = self.review(dict(note, maintainer=False), confirmed["state"])
                 self.assertEqual(revoked["verdict"], "REQUEST_CHANGES")
+
+    def test_description_and_comment_on_first_review_and_rereview(self):
+        quote = "I confirm Configurable timeout, default 5 seconds."
+        self.decision.update(confirmation_quote=quote)
+        body = f"Change summary\n{quote}\n"
+        packet = snapshot(maintainer_description=True)
+        packet["description"] += "\n" + body
+        for _ in range(2):
+            outcome = evaluate(self.result, packet)
+            self.assertEqual(outcome["verdict"], "APPROVE", outcome["summary"])
+            self.assertIn("Confirmed by contributor in description", outcome["summary"])
+            packet["previous"] = outcome["state"]
+        for replacement in ("", "> " + quote, "```\n" + quote + "\n```", quote + "\nI withdraw."):
+            changed = dict(packet, description=packet["description"].replace(body, replacement))
+            self.assertEqual(evaluate(self.result, changed)["verdict"], "REQUEST_CHANGES")
+        for extra in (dict(maintainer_description=False), dict(comments=[reply("I retract P1.")])):
+            self.assertEqual(evaluate(self.result, dict(packet, **extra))["verdict"], "REQUEST_CHANGES")
+        self.decision.update(confirmation_comment_id=123)
+        self.assertEqual(evaluate(self.result, snapshot(comments=[reply(body)]))["verdict"], "APPROVE")
+        self.decision.update(after="Configurable timeout, default 6 seconds", confirmation_comment_id=0)
+        self.assertEqual(evaluate(self.result, packet)["verdict"], "REQUEST_CHANGES")
 
     def test_association_authority_and_comment_integrity(self):
         for changes in (

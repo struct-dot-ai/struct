@@ -91,7 +91,7 @@ class GitHub:
                 return runs
         raise ValueError("Too many check runs for complete review")
 
-    def threads(self, number):
+    def discussion(self, number):
         data = request(
             "api.github.com",
             "/graphql",
@@ -101,6 +101,8 @@ class GitHub:
             query ReviewThreads($number: Int!) {
               repository(owner: "struct-dot-ai", name: "struct") {
                 pullRequest(number: $number) {
+                  body lastEditedAt
+                  editor { ... on User { databaseId } }
                   reviewThreads(first: 100) {
                     pageInfo { hasNextPage }
                     nodes { isResolved isOutdated path line comments(first: 1) { nodes { databaseId } } }
@@ -114,10 +116,11 @@ class GitHub:
         )
         if data.get("errors"):
             raise RuntimeError("Could not check review threads")
-        result = data["data"]["repository"]["pullRequest"]["reviewThreads"]
+        pr = data["data"]["repository"]["pullRequest"]
+        result = pr["reviewThreads"]
         if result["pageInfo"]["hasNextPage"]:
             raise ValueError("Too many review threads for complete review")
-        return result["nodes"]
+        return result["nodes"], pr
 
 
 def provider_schema(schema):

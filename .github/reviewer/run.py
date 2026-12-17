@@ -22,7 +22,7 @@ def fingerprint(packet, result=None):
 
 
 def verified_tests(result, packet):
-    """Require a successful test job for an affected component on this commit."""
+    """Check any cited test jobs against this commit and the affected component."""
     paths = tuple(path for change in packet["files"]
                   for path in (change["filename"], change.get("previous_filename", "")))
 
@@ -59,12 +59,13 @@ def verified_tests(result, packet):
         and row.get("conclusion") == "success"
         and relevant(row.get("name", ""))
     }
+    # Pending CI is a merge constraint. Validate Actions citations when
+    # supplied, without requiring a CI link for local checks or prose.
     for item in result["requirements"]:
         detail = item["tests"]["detail"]
-        if not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I):
-            return False
-        if not any(token.rstrip(".,") in jobs for token in detail.split()):
-            return False
+        for link in re.findall(r"https?://[^\s<>()]+", detail):
+            if "/actions/" in link and link.rstrip(".,").split("#", 1)[0] not in jobs:
+                return False
     return True
 
 
@@ -79,12 +80,8 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     reason = ""
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
-        checks = [row.get("conclusion") for row in packet["checks"]
-                  if row.get("name") == "CI Status" and row.get("app_id") == 15368]
-        if checks != ["success"]:
-            reason = "Waiting for successful CI Status on this commit. Request another review after CI."
-        elif not verified_tests(result, packet):
-            reason = "Human review required. Each test assertion needs a successful job URL for this head."
+        if not verified_tests(result, packet):
+            reason = "Human review required. A cited job did not verify these tests on this head."
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
         else:
@@ -104,12 +101,12 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     # A new decision gets one question in a resolvable inline discussion.
     # When the anchor is unavailable, keep the question in the summary instead.
     for decision in recommendation["state"].get("decisions", []):
-        if decision.get("confirmation_comment_id"):
+        if decision.get("reply_hash"):
             continue
         old = prior.get(decision["key"])
         if (
             old
-            and not old.get("confirmation_comment_id")
+            and not old.get("reply_hash")
             and all(old[k] == decision[k] for k in ("title", "before", "after"))
         ):
             continue

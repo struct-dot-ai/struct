@@ -77,7 +77,7 @@ class Delivery(unittest.TestCase):
         self.assertFalse(run.verified_tests(result, packet))
 
     def test_test_claim_and_administrative_holds(self):
-        self.assertFalse(self.submit(result=sample_result()))
+        self.assertTrue(self.submit(result=sample_result(), checks=[]))
         for name in ("licenses / licenses", "scope", "cli", "rust", "docs", "native / generic",
                      "sdk / node", "sdk / node-tests (vitest.config.ts)", "parity / Node 22 Observations",
                      "native / verify (arm64-darwin, Ruby 3.3)"):
@@ -118,12 +118,27 @@ class Delivery(unittest.TestCase):
             api.get.return_value = RULES
             run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
 
+    def test_clean_review_can_precede_ci_and_thread_resolution(self):
+        from test_verdict import cell
+        result = sample_result()
+        result["requirements"][0].update(
+            change="non_behavioral", live=cell("na", "Only documentation changed."),
+            tests=cell("na", "No runnable change to the page."),
+            code=cell("na", "Only prose in an architecture guide changed."),
+        )
+        for checks in ([], [{"name": "CI Status", "app_id": 15368, "conclusion": None, "url": ""}]):
+            self.assertTrue(self.submit(
+                result=result, checks=checks, threads=[{"isResolved": False}],
+                files=[file("docs/guide.mdx"), file("engineering/architecture/cli.md")],
+                omitted_files=["src/other.py"],
+            ))
+
     def test_ineligible_requests_only_comment(self):
         for change in (
             dict(checks=[]), dict(checks=[{"name": "CI Status", "app_id": 1, "url": "", "conclusion": "success"}]),
             dict(trusted=False), dict(incomplete=True), dict(description=""),
             dict(files=[file(".github/workflows/release.yml")]),
-            dict(files=[file(lines=1000)]), dict(threads=[{"isResolved": False}]),
+            dict(files=[file(lines=1000)]),
             dict(result=dict(sample_result(), findings=[finding()])),
             dict(result=dict(sample_result(), complete=False)),
             dict(result=dict(sample_result(), routine=False)),
