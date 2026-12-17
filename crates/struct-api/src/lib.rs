@@ -29,6 +29,7 @@
 //! # Ok(()) }
 //! ```
 
+pub mod accounts;
 pub mod app;
 pub mod auth;
 pub mod casefold;
@@ -52,6 +53,7 @@ pub mod synthetic;
 pub mod time;
 pub mod validation;
 
+pub use accounts::AccountSignIn;
 pub use app::{ApiConfig, ApiKeyIssuance, App, AppParts};
 pub use monitor_catalog::MonitorCatalog;
 pub use server::{route_for, router, serve, Limits, RouteRef, Via};

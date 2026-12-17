@@ -10,6 +10,7 @@ import {
   registerTelemetryCommands,
 } from '../observability/register.js';
 import { registerLoginCommands } from './login.js';
+import { registerMemberCommands } from './members.js';
 import { callWithKey, resolveKey, serverOrigin } from './session.js';
 import { CORE_GROUPS } from './slack-token.js';
 import { CORE_TEXT } from './text.js';
@@ -50,6 +51,7 @@ registerTelemetryCommands(program);
 registerMonitorCommands(program);
 registerNotificationGroupCommands(program, CORE_GROUPS);
 registerKeyCommands(program);
+registerMemberCommands(program);
 registerObservationCommands(program);
 
 runProgram(program);

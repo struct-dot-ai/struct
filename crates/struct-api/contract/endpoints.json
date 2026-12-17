@@ -129,6 +129,26 @@
         "detail": "Request timed out"
       },
       "when": "The request ran longer than the configured limit and was stopped. A change may have been saved before it stopped."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "admin_required",
+          "message": "Only an admin can do this. Ask an admin of this Struct."
+        }
+      },
+      "when": "A signed-in member on a route only an admin may call: an admin route, or a key:<scope> route outside the six automation scopes."
+    },
+    {
+      "status": 403,
+      "body": {
+        "detail": {
+          "code": "csrf_token_invalid",
+          "message": "This change needs the session's CSRF token in the x-struct-csrf header. Read it from GET /api/auth/session."
+        }
+      },
+      "when": "A request signed in by its session cookie, other than GET or HEAD, without the session's CSRF token in x-struct-csrf."
     }
   ],
   "endpoints": [
@@ -171,6 +191,20 @@
     {"method": "POST", "path": "/api-keys/{key_id}/observation-grants", "group": "api-keys", "status": "first_release", "credential": "admin"},
     {"method": "DELETE", "path": "/api-keys/{key_id}/observation-grants/{grant_id}", "group": "api-keys", "status": "first_release", "credential": "admin"},
     {"method": "GET", "path": "/me", "group": "me", "status": "first_release", "credential": "any_key"},
+    {"method": "GET", "path": "/auth/state", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/auth/setup", "group": "auth", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/auth/sign-in", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "POST", "path": "/auth/sign-out", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "GET", "path": "/auth/session", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/auth/password", "group": "auth", "status": "first_release", "credential": "person"},
+    {"method": "POST", "path": "/auth/links/accept", "group": "auth", "status": "first_release", "credential": "none"},
+    {"method": "GET", "path": "/members", "group": "members", "status": "first_release", "credential": "person_or_admin"},
+    {"method": "POST", "path": "/members/invitations", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "GET", "path": "/members/invitations", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/members/invitations/{invitation_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "PATCH", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "DELETE", "path": "/members/{user_id}", "group": "members", "status": "first_release", "credential": "admin"},
+    {"method": "POST", "path": "/members/{user_id}/password-reset", "group": "members", "status": "first_release", "credential": "admin"},
     {"method": "GET", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/deployments/", "group": "deployments", "status": "later", "reason": "Recording deployments follows the first release. Until then a query whose range is anchored to a deployment answers 501 not_built_yet.", "credential": "admin"},
     {"method": "POST", "path": "/observations/validate", "group": "observations", "status": "first_release", "credential": "key:observations:publish"},

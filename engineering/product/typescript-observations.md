@@ -17,8 +17,11 @@ Guard installation and capture authorization are separate. A file can contain in
 
 Guard eligible first-party declarations, named function or arrow bindings and class methods.
 Identify each by lexical path so similarly named operations can be distinguished.
+Large modules can store guard metadata compactly in the generated code. Both immediate and
+deferred registration must receive the same ordered sites and individual parameter arrays.
 
-See the test `names every eligible function by its lexical path`.
+See the tests `names every eligible function by its lexical path`, `keeps the emitted code small for many eligible functions`
+and `expands mixed sites before lazy CommonJS registration without calling module bindings`.
 
 Verified by: [transform.test.ts](../../sdks/node/test/observations/transform.test.ts)
 

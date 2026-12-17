@@ -79,6 +79,7 @@ holds a password.
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body; a larger one gets 413 |
 | `STRUCT_API_REQUEST_TIMEOUT_SECONDS` | `60` | How long one API request may run before it is stopped with 503, and one request to `/mcp`, its key's check included |
 | `STRUCT_MCP_ALLOWED_ORIGINS` | Unset: none | Browser origins that may call the MCP server at `/mcp`, such as `https://agent.example.com`, separated by commas. A request whose `Origin` header names another is refused with `403`; agents and command-line clients send none |
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie |
 | `STRUCT_LOG_FORMAT` | `json` | `json`, one object per line, or `text` for a person at a terminal |
 | `RUST_LOG` | `info,rmcp=warn` | Which log lines are written, as `tracing`'s filter reads it, such as `info,struct_ingest=debug`. The default leaves out the MCP library's (`rmcp`) own lines below `warn` |
 
