@@ -365,6 +365,7 @@ async fn slow(
                 .unwrap();
             copies += 1;
         }
+        forget_conditions(client).await;
         let started = tokio::time::Instant::now();
         let (code, answer) = status(at(60), direct.clone()).await;
         took = started.elapsed();
@@ -417,6 +418,7 @@ async fn leave(
     reader: &Arc<dyn TelemetryReader>,
     proxy: &Proxy,
 ) {
+    forget_conditions(client).await;
     let probe = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         reads_running(client, database).await
@@ -479,6 +481,15 @@ async fn leave(
     );
     assert_eq!(after, [0, 0]);
     assert_eq!(open, 0, "{open} connections open");
+}
+
+/// Forget the parts ClickHouse found a read's conditions false in. Its query condition cache would
+/// let a repeated health read skip every record it rejected before, and end at once.
+async fn forget_conditions(client: &ClickHouse) {
+    client
+        .execute("SYSTEM DROP QUERY CONDITION CACHE", &[])
+        .await
+        .unwrap();
 }
 
 /// Drop `database` unless `STRUCT_API_TEST_KEEP` is set.
@@ -544,6 +555,7 @@ async fn an_abandoned_status_stops_its_reads_and_leaves_no_connection_behind() {
     for how in [Leave::Dropped, Leave::Dropped, Leave::Closed, Leave::Closed] {
         leave(how, 0, &client, &database, &reader, &proxy).await;
     }
+    forget_conditions(&client).await;
     let started = tokio::time::Instant::now();
     let (code, answer) = status(at(60), reader).await;
     let took = started.elapsed();
@@ -609,6 +621,7 @@ async fn a_status_left_or_failed_stops_its_health_read_too() {
     for how in [Leave::Closed, Leave::Failed, Leave::Dropped] {
         leave(how, 1, &client, &database, &reader, &proxy).await;
     }
+    forget_conditions(&client).await;
     let started = tokio::time::Instant::now();
     let (code, answer) = status(at(60), reader).await;
     let took = started.elapsed();
