@@ -36,7 +36,7 @@ async function until(condition, label, timeout = 120_000) {
 
 async function verify(stage, edits) {
   const bundled = () => formats.every((format) =>
-    ["otlp-serializers.js", "otel-bindings.cjs"].every((name) => {
+    ["otlp-serializers.js", "otel-bindings.cjs", "private-trace.cjs"].every((name) => {
       const code = read("dist/" + format + "/" + name);
       return code.startsWith("/*! Copyright The OpenTelemetry Authors") && code.includes(edits[name] ?? "");
     }));
@@ -44,6 +44,9 @@ async function verify(stage, edits) {
   const sink = await OtlpSink.start();
   try {
     for (const format of formats) {
+      const trace = read("dist/" + format + "/private-trace.cjs");
+      assert.match(trace, /require\("@opentelemetry\/api"\)/);
+      assert.doesNotMatch(trace, /require\("@opentelemetry\/sdk-trace/);
       const before = sink.to("/v1/metrics").length;
       const flags = format === "esm" ? ["--import", "--input-type=module"] : ["--require", "--input-type=commonjs"];
       const source = format === "esm"
@@ -140,6 +143,9 @@ async function watch(fail) {
       edits["otel-bindings.cjs"] = "bindings-edit";
       appendFileSync(file("src/otel-bindings.cjs"), "\n/*! bindings-edit */\n");
       await verify("bindings edit", edits);
+      edits["private-trace.cjs"] = "provider-edit";
+      appendFileSync(file("src/private-trace.cjs"), "\n/*! provider-edit */\n");
+      await verify("private provider edit", edits);
 
       const before = read("compiler");
       appendFileSync(file("src/otlp-serializers.ts"), "\n/*! rebuilding */\n");

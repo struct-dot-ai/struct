@@ -101,7 +101,7 @@ class Trial(unittest.TestCase):
         self.assertNotIn("I confirm P1.", first["body"])
         self.assertFalse(second["comments"])
         self.assertIn("Confirmed by owner", second["body"])
-        self.assertIn("live evidence addressed", second["body"])
+        self.assertIn("live evidence reassessed", second["body"])
         self.assertNotIn("Human review required", second["body"])
         for review in first, second:
             self.assertEqual(set(review), {"commit_id", "body", "comments"})

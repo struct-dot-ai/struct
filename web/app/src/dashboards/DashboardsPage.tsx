@@ -23,14 +23,17 @@ import { useSession } from '../session';
 
 const encode = encodeURIComponent;
 
-/** Each operation the dashboard pages call, sent to `/api` on this page's origin under the key. */
-export function dashboardApi(key: string): DashboardApi {
+/**
+ * Each operation the dashboard pages call, sent to `/api` on this page's origin as the signed-in
+ * person.
+ */
+export function dashboardApi(csrf: string): DashboardApi {
   async function send<T>(
     path: string,
     request: ApiRequest,
     init: { method?: string; body?: unknown } = {}
   ): Promise<{ data: T }> {
-    return { data: await apiRequest<T>(key, path, { ...init, signal: request.signal }) };
+    return { data: await apiRequest<T>(csrf, path, { ...init, signal: request.signal }) };
   }
   return {
     listDashboards: (params, request) => send(withParams('/dashboards', params ?? {}), request),
@@ -75,14 +78,14 @@ function DashboardPlot(props: ChartPlotProps) {
 }
 
 /**
- * The dashboard pages' reads for the signed-in key. A read stops when its own signal aborts or the
- * key signs out, and a late answer after sign-out is dropped.
+ * The dashboard pages' reads for the signed-in person. A read stops when its own signal aborts or
+ * the person signs out, and a late answer after sign-out is dropped.
  */
 export function ServerDashboards({ children }: { children: ReactNode }) {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const [sessionId] = useState(() => crypto.randomUUID());
   const source = useMemo<DashboardSource>(() => {
-    const api = dashboardApi(key);
+    const api = dashboardApi(csrf);
     const read: DashboardRead = async (readSignal, load) => {
       const both = AbortSignal.any([readSignal, signal]);
       const { data } = await load({ signal: both }, api);
@@ -99,7 +102,7 @@ export function ServerDashboards({ children }: { children: ReactNode }) {
       Plot: DashboardPlot,
       marks: { deploys: false, firings: true },
     };
-  }, [key, me, signal, sessionId]);
+  }, [csrf, me, signal, sessionId]);
   return <DashboardProvider source={source}>{children}</DashboardProvider>;
 }
 
@@ -108,7 +111,7 @@ function List() {
   return <DashboardsList scope={scope} userId={userId ?? ''} />;
 }
 
-/** `/dashboards`: the dashboards this key can open. */
+/** `/dashboards`: the dashboards the signed-in person can open. */
 export function DashboardsPage() {
   return (
     <ServerDashboards>
@@ -136,7 +139,7 @@ function Home() {
 }
 
 /**
- * `/`: the workspace's home dashboard when one is set and this key may read it, else Services.
+ * `/`: the workspace's home dashboard when one is set and this person may read it, else Services.
  * It reads the home each time `/` opens, and only once.
  */
 export function HomePage() {
