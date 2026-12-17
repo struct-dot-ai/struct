@@ -134,8 +134,8 @@ Exercise a real operation and follow [signal verification](/observability/instru
 Run Struct's environment checker with the same Python interpreter as the application. It is one file that uses only the Python standard library. It reads installed package metadata, so it works even when `import struct_sdk` fails. It also tries that import and the native capability report in a short-lived child process, and checks that the imported `struct_sdk` is the installed one, not a local file or another checkout with the same name. On Windows, where Observations aren't supported, it skips that child process. It makes no network call and doesn't start the SDK. By default its output shows only the kind of `STRUCT_INGEST_KEY`, never its value, and no payload, file path or error text: it reports an error by its type and a category, such as `missing_name` or `native_load_failed`. It does show installed package names and versions as their metadata records them, local labels included, and the service name and environment, so review the whole output before you share it. Add `--include-error-text` to see the error text on your own machine. It may contain file paths, names or keys.
 
 ```bash
-curl -fsSLo struct-python-check.py https://raw.githubusercontent.com/struct-dot-ai/agent-skills/main/python/v1/struct-python-check.py
-echo "9ed4e736ddbd5bdd2091273439404edb9609dc8579daa7949f49306a112c1a5b  struct-python-check.py" | sha256sum -c - && OTEL_PYTHON_DISTRO=none OTEL_PYTHON_CONFIGURATOR=none uv run python struct-python-check.py
+curl -fsSLo struct-python-check.py https://raw.githubusercontent.com/struct-dot-ai/agent-skills/main/python/v2/struct-python-check.py
+echo "e3a522c57562cc7d41a6639ea39abce4e811e4b9e1dfd5487287fd39ee94aad6  struct-python-check.py" | sha256sum -c - && OTEL_PYTHON_DISTRO=none OTEL_PYTHON_CONFIGURATOR=none uv run python struct-python-check.py
 ```
 
 On macOS, use `shasum -a 256 -c -` in place of `sha256sum -c -`. Instead of `uv run python`, use the interpreter the application runs with: `poetry run python`, `.venv/bin/python`, or `python` inside the container. Because of `&&`, the checker runs only if the checksum matches. The two `OTEL_PYTHON_*=none` settings keep OpenTelemetry's `auto_instrumentation` hook from starting an SDK, whether Python loads it through `PYTHONPATH` (as the OpenTelemetry Operator sets it) or through a startup hook installed in site-packages. Python runs startup hooks before any script.
@@ -148,7 +148,7 @@ When `struct observations verify` reports a code, pass it with `--reported`: `in
 struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "scalar", "queries": [{"name": "spans", "signal": "traces", "filter": "service.name = '\''checkout-api'\'' AND resource.deployment.environment.name = '\''production'\''", "aggregation": "count()"}]}'
 ```
 
-Pass `--service-telemetry seen` if the count is above zero, or `--service-telemetry absent` if it is zero.
+Pass `--service-telemetry seen` if the count is above zero, or `--service-telemetry absent` if it is zero. Zero spans can also mean that a matching process has been idle or sends only logs, because a process fetches the configuration before it sends any span. So with `absent`, the checker first asks for one new request through the observed code, and suggests changing the service name or environment only if spans still don't arrive.
 
 | Verdict | Meaning | Next step |
 | --- | --- | --- |
@@ -157,8 +157,8 @@ Pass `--service-telemetry seen` if the count is above zero, or `--service-teleme
 | `import_incompatible` | `import struct_sdk` fails, the installed packages don't meet the SDK's or OpenTelemetry's own requirements, or a local file shadows the SDK | Reinstall or upgrade `struct-sdk` through your dependency manager, or remove the shadowing file, as the checker says |
 | `native_unavailable` | This interpreter or platform has no native capture, or the fallback wheel was installed | Telemetry still works. For Observations, use a supported interpreter or reinstall this platform's wheel |
 | `plan_incompatible` | Native code refuses the Observation's plan (`invalid_plan`) | Upgrade an old pair; on a current pair, report the Observation ID to Struct |
-| `permission_denied` | The key may not read this service's configuration, the key is telemetry-only, or Struct refused the SDK version | Add the exact service and environment pair to the key, use an SDK key, or upgrade, as the checker says |
-| `no_matching_process` | No process reports the scope's service and environment, or `STRUCT_OBSERVATIONS` switches Observations off | Fix the service name or environment, or remove the switch, then restart |
+| `permission_denied` | Struct refused the key (`http_401` or `key_revoked` next to `configuration_forbidden`), the key may not read this service's configuration (`http_403`), the key is telemetry-only, or Struct refused the SDK version | Create an SDK key, add the exact service and environment pair to the key, or upgrade, as the checker says |
+| `no_matching_process` | No spans arrive from the scope's service and environment, or `STRUCT_OBSERVATIONS` switches Observations off | Send one request through the observed code; if spans still don't arrive, fix the service name or environment. Remove the switch, then restart |
 | `absent_traffic` | A process matches, but the observed code hasn't run since it fetched the configuration, or `observations=False` in `struct.init()` stops the fetch | Send a new request through the observed function; if nothing changes, check `struct.init()` |
 | `undetermined` | The checker can't separate the causes, couldn't read package metadata, or couldn't confirm the import and capture | Follow its next step |
 
@@ -166,7 +166,7 @@ The checker never suggests a key that reads every service. When Struct denies co
 
 To upgrade an old pair, upgrade `struct-sdk` through your dependency manager, for example `uv add "struct-sdk>=0.5.32"` or `poetry add "struct-sdk>=0.5.32"`. Leave `struct-sdk-native` unpinned so the SDK installs its exact match. Then restart every process, run `struct observations verify <scope-id> --since 15m`, check that no `configuration_*` condition is reported, and send one new request through the observed code.
 
-Struct tested these combinations on CPython 3.12 for Linux x86_64. Each `struct-sdk` ran with the `struct-sdk-native` it installs:
+Struct ran the checker in a clean CPython 3.12 Linux x86_64 virtual environment for every combination below: each published `struct-sdk` from 0.5.23 to 0.5.33 with the `struct-sdk-native` it installs, and each OpenTelemetry SDK listed for it:
 
 | struct-sdk | struct-sdk-native | OpenTelemetry SDK | Result |
 | --- | --- | --- | --- |
@@ -174,6 +174,7 @@ Struct tested these combinations on CPython 3.12 for Linux x86_64. Each `struct-
 | 0.5.23 or 0.5.25 | 0.1.15 | 1.45.1 | Imports and sends telemetry. Not supported for Observations: struct-sdk-native 0.1.x refuses current Observation definitions with `invalid_plan` |
 | 0.5.26 to 0.5.31 | 0.2.0 to 0.2.2 | 1.45.1 (0.5.29 and later also 1.46.0 and 1.46.1) | Imports. Older than the newest verified pair, so the checker recommends an upgrade |
 | 0.5.32 | 0.2.3 | 1.45.1, 1.46.0 or 1.46.1 | Verified pair |
+| 0.5.33 | 0.2.4 | 1.46.2 | Imports with capture available; newer than the verified pair, so the checker reports `ready` |
 
 Not supported in any version: a `struct-sdk-native` other than the exact version `struct-sdk` requires (from 0.5.26 on), for example after `--no-deps` or a separate pin. Native capture, and with it Observations, also needs CPython 3.12, 3.13 or 3.14.5+ with the interpreter lock, on Linux (glibc 2.28+ or musl 1.2+) or macOS 11+, x86_64 or arm64. Python 3.10 and 3.11, 3.14.0 to 3.14.4, free-threaded builds and Windows send telemetry without Observations.
 

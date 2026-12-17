@@ -86,7 +86,7 @@ def _interpreter_options() -> List[str]:
 if __name__ == "__main__":
     _skip_startup_hook()
 
-CHECKER_VERSION = "1"
+CHECKER_VERSION = "2"
 # The newest struct-sdk / struct-sdk-native pair this checker was verified against.
 VERIFIED_SDK = "0.5.32"
 VERIFIED_NATIVE = "0.2.3"
@@ -357,20 +357,116 @@ def satisfies(version: str, specifier: str) -> Optional[bool]:
     return None if unknown else True
 
 
-def parse_requirement(text: str) -> Optional[Tuple[str, str]]:
-    """(name, specifier) for an unconditional requirement, ignoring requested extras.
+def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, str]]:
+    """(name, specifier) for a requirement that applies to this interpreter, with no extra requested.
 
-    None for one with a marker or a direct reference (`name @ url`), which is never reported. A
-    specifier with a clause that isn't an operator and a PEP 440 version (or `==`/`!=` wildcard) is
-    "unreadable", which no version satisfies or fails.
+    None when its environment marker is false (an extra's requirement, say) or the text isn't a
+    requirement. A specifier with a clause that isn't an operator and a PEP 440 version (or `==`/`!=`
+    wildcard), a direct reference (`name @ url`, whose URL is never kept) and a marker that can't be
+    evaluated give "unreadable", which no version satisfies or fails.
     """
-    if ";" in text or "@" in text:
+    requirement, has_marker, marker = text.partition(";")
+    active = marker_applies(marker, _marker_environment() if environment is None else environment) if has_marker else True
+    if active is False:
         return None
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^)]*)\)?\s*$", text)
+    name = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    if name is None:
+        return None
+    if "@" in requirement or active is None:
+        return normalize(name.group(1)), UNREADABLE
+    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^)]*)\)?\s*$", requirement)
     if match is None:
-        return None
+        return normalize(name.group(1)), UNREADABLE
     specifier = re.sub(r"\s+", "", match.group(2))
     return normalize(match.group(1)), specifier if all(map(_readable_clause, filter(None, specifier.split(",")))) else UNREADABLE
+
+
+def _marker_environment() -> Dict[str, str]:
+    """PEP 508 marker variables for this interpreter, with no extra requested."""
+    implementation = sys.implementation
+    version = implementation.version
+    return {
+        "python_version": "%d.%d" % sys.version_info[:2],
+        "python_full_version": platform.python_version(),
+        "os_name": os.name,
+        "sys_platform": sys.platform,
+        "platform_system": platform.system(),
+        "platform_machine": platform.machine(),
+        "platform_release": platform.release(),
+        "platform_version": platform.version(),
+        "platform_python_implementation": platform.python_implementation(),
+        "implementation_name": implementation.name,
+        "implementation_version": "%d.%d.%d" % version[:3] + (
+            "" if version.releaselevel == "final" else version.releaselevel[0] + str(version.serial)),
+        "extra": "",
+    }
+
+
+_MARKER_TOKEN = re.compile(r"\s*(?:('[^']*'|\"[^\"]*\")|(===|==|!=|<=|>=|~=|<|>|not\s+in\b|in\b)|([()])|([A-Za-z_][A-Za-z0-9_.]*))")
+
+
+def marker_applies(marker: str, environment: Dict[str, str]) -> Optional[bool]:
+    """Whether a PEP 508 environment marker holds: True, False, or None when it can't be evaluated."""
+    tokens: List[Tuple[str, str]] = []
+    position, marker = 0, marker.strip()
+    while position < len(marker) and len(marker) <= 1000:
+        found = _MARKER_TOKEN.match(marker, position)
+        if found is None or found.end() == position:
+            return None
+        kind = ("string", "op", "paren", "word")[next(i for i, part in enumerate(found.groups()) if part is not None)]
+        tokens.append((kind, re.sub(r"\s+", " ", found.group(found.lastindex or 0))))
+        position = found.end()
+    if not tokens or len(marker) > 1000:
+        return None
+    try:
+        result, rest = _marker_or(tokens, environment)
+    except (IndexError, KeyError, ValueError, RecursionError):
+        return None
+    return result if not rest else None
+
+
+def _marker_or(tokens: List[Tuple[str, str]], environment: Dict[str, str]) -> Tuple[Optional[bool], List[Tuple[str, str]]]:
+    values = []
+    value, tokens = _marker_and(tokens, environment)
+    values.append(value)
+    while tokens and tokens[0] == ("word", "or"):
+        value, tokens = _marker_and(tokens[1:], environment)
+        values.append(value)
+    return (True if True in values else None if None in values else False), tokens
+
+
+def _marker_and(tokens: List[Tuple[str, str]], environment: Dict[str, str]) -> Tuple[Optional[bool], List[Tuple[str, str]]]:
+    values = []
+    value, tokens = _marker_atom(tokens, environment)
+    values.append(value)
+    while tokens and tokens[0] == ("word", "and"):
+        value, tokens = _marker_atom(tokens[1:], environment)
+        values.append(value)
+    return (False if False in values else None if None in values else True), tokens
+
+
+def _marker_atom(tokens: List[Tuple[str, str]], environment: Dict[str, str]) -> Tuple[Optional[bool], List[Tuple[str, str]]]:
+    if tokens[0] == ("paren", "("):
+        value, tokens = _marker_or(tokens[1:], environment)
+        if tokens[0] != ("paren", ")"):
+            raise ValueError("unbalanced")
+        return value, tokens[1:]
+    (left_kind, left), (op_kind, op), (right_kind, right) = tokens[:3]
+    if op_kind != "op" or left_kind not in ("string", "word") or right_kind not in ("string", "word"):
+        raise ValueError("not a comparison")
+    left = left[1:-1] if left_kind == "string" else environment[left]
+    right = right[1:-1] if right_kind == "string" else environment[right]
+    return _marker_compare(left, op, right), tokens[3:]
+
+
+def _marker_compare(left: str, op: str, right: str) -> Optional[bool]:
+    if op in ("in", "not in"):
+        return (left in right) == (op == "in")
+    if op != "===" and parse_version(left) is not None and _command_safe(right):
+        return satisfies(left, op + right)
+    if op in ("==", "!=", "==="):
+        return (left == right) == (op != "!=")
+    return None
 
 
 def _readable_clause(clause: str) -> bool:
@@ -1071,11 +1167,14 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
     if reported == "configuration_forbidden":
         return _result(
             "permission_denied", "confirmed", reported,
-            "Struct answered 403 when this key asked for Observation configuration: it may send telemetry "
-            "but may not read this exact service and environment.",
-            "In Settings → API Keys, add this service and environment as a selected pair on the key the "
-            "service uses (or create one with 'struct keys api create --preset sdk --grant <service>:<environment>'). "
-            "Don't switch to an every-service key. Then restart the service.",
+            "Struct refused this key when it asked for Observation configuration (HTTP 401 or 403). The code "
+            "reported with configuration_forbidden says which: http_401 or key_revoked means the key itself "
+            "isn't accepted, and http_403 means it may not read this exact service and environment.",
+            "Read the code next to configuration_forbidden in 'struct observations verify'. For http_401 or "
+            "key_revoked, create an SDK key ('struct keys api create --preset sdk --grant "
+            "<service>:<environment>') and store it as STRUCT_INGEST_KEY. For http_403, add this service and "
+            "environment as a selected pair on the key the service uses in Settings → API Keys. Don't switch "
+            "to an every-service key. Then restart the service.",
         )
     old_plans = native is not None and older(native, PLAN_NATIVE) is True
     if reported == "invalid_plan" or (old_plans and reported is None):
@@ -1116,11 +1215,14 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             )
         if service_telemetry == "absent":
             return _result(
-                "no_matching_process", "likely", reported,
-                "No telemetry arrived from the scope's exact service and environment, so no running "
-                "process matches it. From this shell's settings the process reports %s." % identity,
-                "Make the service report the scope's exact service name and environment, restart it, "
-                "and check that its telemetry arrives with that environment.",
+                "no_matching_process", "possible", reported,
+                "No spans arrived from the scope's exact service and environment. Either no running process "
+                "matches it, or a matching process has been idle or sends only logs, which fetches the "
+                "configuration without sending spans. From this shell's settings the process reports %s." % identity,
+                "Send one new request that runs the observed function, then re-run 'struct observations "
+                "verify <scope-id> --since 15m'. If it still shows no_data_yet and no spans arrive from that "
+                "service and environment, make the service report the scope's exact service name and "
+                "environment and restart it.",
             )
         if service_telemetry == "seen":
             return _result(

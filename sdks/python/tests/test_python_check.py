@@ -263,6 +263,14 @@ def test_a_genuine_access_denial_asks_for_the_exact_pair_never_a_wider_key():
     assert "Don't switch to an every-service key" in found["recovery"]
 
 
+def test_configuration_forbidden_separates_a_refused_key_from_a_denied_pair():
+    found = check.diagnose(facts(WORKING, key="signed_ingest"), reported="configuration_forbidden")
+    assert "401 or 403" in found["why"] and "answered 403" not in found["why"]
+    for code in ("http_401", "key_revoked", "http_403"):
+        assert code in found["why"] and code in found["recovery"]
+    assert found["recovery"].index("create an SDK key") < found["recovery"].index("selected pair")
+
+
 def test_client_not_approved_is_a_version_check_not_a_grant():
     found = check.diagnose(facts(FIRST_FIXED), reported="client_not_approved")
     assert found["verdict"] == "permission_denied"
@@ -289,6 +297,9 @@ def test_no_data_yet_splits_on_whether_the_service_sends_telemetry(telemetry, ve
     assert (found["verdict"], found["reason"]) == (verdict, "no_data_yet")
     if verdict == "no_matching_process":
         assert "service.name=checkout-api, deployment.environment.name=staging" in found["why"]
+        # An idle or logs-only process fetches the configuration without sending spans.
+        assert found["certainty"] == "possible" and "idle" in found["why"]
+        assert found["recovery"].startswith("Send one new request that runs the observed function")
     if verdict == "absent_traffic":
         assert found["certainty"] == "possible" and "observations=False" in found["why"]
 
@@ -459,9 +470,31 @@ def test_an_unversioned_requirement_on_an_unreadable_version_is_undetermined():
     assert found["verdict"] == "undetermined" and "wrapt (any version)" in found["reason"]
 
 
-def test_direct_references_are_never_parsed_or_reported():
-    assert check.parse_requirement("struct-sdk-native @ file:///home/someone/native.whl") is None
+def test_a_direct_reference_keeps_its_name_never_its_url():
+    parsed = check.parse_requirement("struct-sdk-native @ file:///home/someone/native.whl")
+    assert parsed == ("struct-sdk-native", "unreadable") and "someone" not in check.requirement_text(parsed)
     assert check.parse_requirement("wrapt[extra]>=1.17.3") == ("wrapt", ">=1.17.3")
+
+
+LINUX_312 = {"python_version": "3.12", "python_full_version": "3.12.8", "os_name": "posix", "sys_platform": "linux",
+             "platform_system": "Linux", "platform_machine": "x86_64", "platform_release": "6.8.0",
+             "platform_version": "#1 SMP", "platform_python_implementation": "CPython",
+             "implementation_name": "cpython", "implementation_version": "3.12.8", "extra": ""}
+
+
+@pytest.mark.parametrize(("requirement", "parsed"), [
+    ("wrapt>=99; python_version >= '3.8'", ("wrapt", ">=99")),
+    ("wrapt>=99; python_version < '3.8'", None),
+    ("anthropic>=0.30.0; extra == 'anthropic'", None),
+    ("litellm[mcp]>=1.93.0; (python_version >= '3.14') and extra == 'litellm'", None),
+    ("wrapt>=99; sys_platform == 'win32' or platform_machine in 'x86_64 aarch64'", ("wrapt", ">=99")),
+    ('importlib-metadata>=6; python_version < "3.10" and implementation_name == "cpython"', None),
+    ("wrapt>=99; unknown_variable == '1'", ("wrapt", "unreadable")),
+    ("wrapt>=99; (python_version >= '3.8'", ("wrapt", "unreadable")),
+    ("wrapt @ https://example.invalid/wrapt.whl ; python_version >= '3.8'", ("wrapt", "unreadable")),
+])
+def test_environment_markers_are_evaluated_for_this_interpreter(requirement, parsed):
+    assert check.parse_requirement(requirement, LINUX_312) == parsed
 
 
 # --- The script itself, against fake installed distributions --------------------------------
@@ -720,7 +753,7 @@ def test_the_script_diagnoses_a_legacy_install_that_cannot_import(legacy_site):
     done = _run(site, project, "--json")
     assert done.returncode == 1, done.stderr
     result = json.loads(done.stdout)
-    assert result["checker_version"] == "1"
+    assert result["checker_version"] == "2"
     assert (result["verdict"], result["certainty"]) == ("import_incompatible", "confirmed")
     assert result["reason"] == "ImportError (missing_name: LogExportResult from opentelemetry.sdk._logs.export)"
     assert 'uv add "struct-sdk>=0.5.32"' in result["recovery"]
@@ -923,6 +956,24 @@ def test_an_sdk_version_that_is_not_a_version_never_reaches_a_version_conclusion
     assert (found["verdict"], done.returncode) == ("undetermined", 1)
     assert found["reason"] == "%s; struct-sdk version unreadable" % reported
     assert "should be approved" not in found["recovery"] and "current package pair" not in found["why"]
+
+
+@needs_capture
+@pytest.mark.parametrize(("requirement", "verdict"), [
+    ("wrapt>=99; python_version >= '3.8'", "import_incompatible"),
+    ("wrapt>=99; python_version < '3.8'", "ready"),
+    ("wrapt>=99; extra == 'example'", "ready"),
+    ("wrapt @ https://example.invalid/wrapt.whl", "undetermined"),
+])
+def test_a_requirement_with_a_marker_or_reference_is_checked_by_the_script(healthy_site, requirement, verdict):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: %s\n" % requirement)
+    _dist(site, "wrapt", "2.5.2")
+    done = _check(project, str(site), "--json")
+    found = json.loads(done.stdout)
+    assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
+    assert "example.invalid" not in done.stdout
 
 
 @needs_capture

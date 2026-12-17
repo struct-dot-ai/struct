@@ -365,8 +365,10 @@ On Windows it starts no child. It makes no network call and never calls `init()`
 Return exactly one verdict (`ready`, `sdk_missing`, `import_incompatible`, `native_unavailable`,
 `plan_incompatible`, `permission_denied`, `no_matching_process`, `absent_traffic` or `undetermined`),
 a certainty, a reason and one next step. Exit 0 only for `ready`, 1 for any other verdict and 2 for a
-usage error. `ready` needs a successful import of the installed `struct_sdk` and available capture. A
-version, requirement or metadata read that can't be evaluated gives `undetermined`, never `ready`.
+usage error. `ready` needs a successful import of the installed `struct_sdk` and available capture. Check
+each requirement whose environment marker holds for the running interpreter, with no extra requested. A
+version, requirement, marker, direct reference or metadata read that can't be evaluated gives
+`undetermined`, never `ready`.
 An upgrade goes through the project's dependency manager, and a permission denial never recommends
 a key that reads every service.
 
