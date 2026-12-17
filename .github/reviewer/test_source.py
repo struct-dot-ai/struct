@@ -47,6 +47,8 @@ class GitReview(unittest.TestCase):
             }
             for name, prefix in old.items():
                 (docs / name).write_text(prefix + "context\n" * 8 + "old\n")
+            code = "".join(f"value_{i} = {i}\n" for i in range(1999))
+            (root / "code.py").write_text(code + "old\n")
             git("add", ".")
             git("commit", "-qm", "base")
             base = git("rev-parse", "HEAD")
@@ -58,6 +60,8 @@ class GitReview(unittest.TestCase):
                     (docs / name).unlink()
                     name, prefix = "moved.md", ""
                 (docs / name).write_text(prefix + "context\n" * 8 + "new\n" * 1000)
+            (root / "code.py").unlink()
+            (docs / "code.md").write_text(code + "new\n")
             (docs / "mode.txt").chmod(0o755)
             git("add", "-A")
             git("update-index", "--chmod=+x", "docs/mode.txt")
@@ -75,13 +79,18 @@ class GitReview(unittest.TestCase):
             api.pr["head"]["sha"] = head
             api.pr["body"] = snapshot(head_sha=head)["description"]
             event = command(head=head)
-            for name in old:
+            diff = git("diff", "-M", "-U0", base, head, "--", "code.py", "docs/code.md")
+            self.assertIn("rename from code.py\n", diff)
+            self.assertIn("rename to docs/code.md\n", diff)
+            for name in (*old, "code.py"):
                 with self.subTest(name=name), patch("run.Path.cwd", return_value=root):
-                    # The API fixture supplies identical prose hunks for each path.
                     change = file(f"docs/{name}", 1000)
                     if name == "old.md":
                         change.update(status="renamed", filename="docs/moved.md",
                                       previous_filename="docs/old.md")
+                    if name == "code.py":
+                        change = dict(file("docs/code.md"), status="renamed",
+                                      previous_filename="code.py", patch="@@" + diff.split("\n@@", 1)[1])
                     api.rows["pulls/3/files"] = [change]
                     _, packet = run.review_context(api, event, BOT)
                     result = sample_result(base, head)
@@ -92,7 +101,8 @@ class GitReview(unittest.TestCase):
                     def send(number, fields, *, approve=False):
                         self.assertEqual(approve, expected)
                         if not expected:
-                            self.assertIn("1,001 changed lines", fields["body"])
+                            charged = {"code.py": 2000, "old.md": 1008}.get(name, 1001)
+                            self.assertIn(f"{charged:,} changed lines", fields["body"])
                         return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
 
                     run.deliver(api, event, BOT, bundle, send, approvals=True)

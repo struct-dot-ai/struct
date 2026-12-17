@@ -80,8 +80,11 @@ def clear_reaction(reactions, reaction_id):
 def finish(number, url, env):
     issue = f"issues/{number}"
     state = env["REVIEW_STATE"]
-    failed = "failure" in (env.get("BEGIN_RESULT"), env["JOB_RESULT"])
-    delivered = state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"}
+    results = (env.get("BEGIN_RESULT", "success"), env["JOB_RESULT"])
+    failed = "failure" in results
+    # A receipt may have been exported before GitHub cancelled the job.
+    delivered = (results == ("success", "success")
+                 and state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"})
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:
         check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
@@ -97,7 +100,7 @@ def finish(number, url, env):
         if failed:
             change("POST", f"{issue}/comments",
                    body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
-    if check and delivered and not failed:
+    if check and delivered:
         if state == "APPROVED":
             # Historical audit label. The GitHub review on the current SHA is authoritative.
             try:

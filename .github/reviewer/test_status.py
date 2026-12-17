@@ -36,6 +36,9 @@ class Progress(unittest.TestCase):
             ("success", "CHANGES_REQUESTED", "success"),
             ("success", "", "cancelled"),
             ("cancelled", "", "cancelled"),
+            ("cancelled", "APPROVED", "cancelled"),
+            ("skipped", "COMMENTED", "cancelled"),
+            ("failure", "APPROVED", "failure"),
             ("failure", "", "failure"),
         ):
             with self.subTest(result=result, state=state):
@@ -46,7 +49,7 @@ class Progress(unittest.TestCase):
                 change.assert_any_call("DELETE", "issues/comments/80/reactions/7")
                 calls = change.call_args_list
                 self.assertEqual(call("POST", "issues/3/labels", labels=["ai-approved"]) in calls,
-                                 state == "APPROVED")
+                                 expected == "success" and state == "APPROVED")
                 self.assertEqual(call("POST", "issues/comments/80/reactions", content="+1") in calls,
                                  expected == "success")
                 self.assertEqual(any(c.args[1] == "issues/3/comments" for c in calls),

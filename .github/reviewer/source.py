@@ -78,6 +78,37 @@ def inspect_prose(root, base, head, candidates):
     return verified
 
 
+def moved_lines(root, base, head, moves):
+    """Measure both raw blobs without checking out the proposal."""
+    if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+        raise ValueError("Invalid review revision")
+
+    def count(revision, path):
+        with subprocess.Popen(
+            ["git", "cat-file", "blob", f"{revision}:{path}"], cwd=root,
+            stdout=subprocess.PIPE,
+        ) as process:
+            lines = sum(1 for _ in process.stdout)
+            if process.wait():
+                raise OSError("Cannot read moved blob")
+            return lines
+
+    measured = {}
+    try:
+        before = subprocess.check_output(
+            ["git", "merge-base", base, head], cwd=root
+        ).strip().decode("ascii")
+    except (OSError, subprocess.CalledProcessError):
+        return measured
+    for file in moves:
+        name = file["filename"]
+        try:
+            measured[name] = max(count(before, file["previous_filename"]), count(head, name))
+        except (OSError, ValueError):
+            continue  # Missing measurements hold approval without losing findings.
+    return measured
+
+
 def prepare_source(root, directory):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root)

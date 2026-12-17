@@ -10,7 +10,7 @@ from pathlib import Path
 from context import Skip, current_pr, delivery_files, digest, review_context, trigger_id
 from findings import prepare
 from rollout import missing_requirements
-from source import verified_prose
+from source import moved_lines, verified_prose
 from transport import GitHub, HTTPFailure, publish, read_metadata, read_result, write_inputs
 from verdict import decision_hash, evaluate, md, prose_paths
 
@@ -218,10 +218,14 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
         raise Skip("Review inputs changed before delivery")
     metadata = delivery_files(api, revision, metadata)
     files = metadata["files"]
-    if sum(f["additions"] + f["deletions"] for f in files) > 1000:
+    moves = [f for f in files if "previous_filename" in f]
+    if moves or sum(f["additions"] + f["deletions"] for f in files) > 1000:
         candidates = [f for f in files if prose_paths(f)]
         if candidates:
             metadata["prose_files"] = verified_prose(Path.cwd(), revision.base, revision.head, candidates)
+        moves = [f for f in moves if f["filename"] not in metadata.get("prose_files", ())]
+        if moves:
+            metadata["moved_lines"] = moved_lines(Path.cwd(), revision.base, revision.head, moves)
     current = current_pr(api, revision.number)
     args = (revision, current, metadata, bundle["result"], trigger_id(event))
     appendix = []

@@ -520,6 +520,64 @@ class Flow(unittest.TestCase):
             for i in range(16):
                 self.assertIn(f"Passed check {i} in tests.", report)
 
+    def test_decision_history_overflow_preserves_evidence_and_supersedes(self):
+        from test_verdict import sample_result, snapshot
+
+        self.api.pr["body"] = snapshot()["description"]
+        self.api.rows["pulls/3/reviews"].append(dict(
+            id=1, user=dict(login=BOT, type="Bot"), commit_id=HEAD,
+            state="APPROVED", body="",
+        ))
+        result = sample_result()
+        row = result["requirements"].pop()
+        for i in range(20):
+            result["decisions"].append(dict(
+                key=f"choice-{i}", kind="product",
+                title=f"Choice {i}".ljust(120, "x"),
+                before="a" * 360, after=f"Proposal {i}".ljust(360, "b"),
+                confirmation_comment_id=0, confirmation_quote="",
+            ))
+            result["requirements"].append(dict(
+                row, key=f"rule-{i}", title=f"Rule {i}".ljust(160, "x"),
+                change="changed", decision_key=f"choice-{i}",
+            ))
+        _, metadata = self.collect()
+        bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+        sent = []
+
+        def send(number, fields, *, approve=False, supersede=False):
+            self.assertFalse(approve)
+            self.assertTrue(supersede)
+            sent.append(fields)
+            return dict(id=22, state="CHANGES_REQUESTED", commit_id=HEAD)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, bundle, send, approvals=True)
+            report = summary.read_text()
+            for token in ("Choice 19", "Proposal 19", "Rule 19", "4.99 seconds"):
+                self.assertIn(token, report)
+
+        body = sent[0]["body"]
+        self.assertLess(len(body.encode()), 64000)
+        self.assertIn("actions/runs/123", body)
+        self.assertIn("review-overflow-", body)
+        state = context.history(body)["state"]
+        self.assertLessEqual(len(json.dumps(state)), 21500)
+        hold, = state["findings"]
+        self.assertEqual(hold["severity"], "ERROR")
+        self.assertIn("run 123", hold["body"])
+
+        prior = snapshot(number=3, previous=state)
+        again = run.evaluate(sample_result(), prior)
+        self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(again["state"]["findings"], [hold])
+        resolved = dict(sample_result(), resolved=[dict(
+            key=hold["key"], evidence="All proposed changes were withdrawn and verified.",
+        )])
+        self.assertEqual(run.evaluate(resolved, prior)["verdict"], "APPROVE")
+
     def test_inline_limit_preserves_large_report_and_supersedes_approval(self):
         from test_verdict import PATH, file, finding
 

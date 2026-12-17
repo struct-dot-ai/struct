@@ -165,7 +165,14 @@ def eligibility(c, result):
         # Only verified prose is exempt. Count a rename or copy once if
         # either path or either Git object fails to qualify.
         if not prose_paths(file) or name not in c.get("prose_files", ()):
-            lines += sum(counts)
+            charge = sum(counts)
+            if "previous_filename" in file:
+                footprint = c.get("moved_lines", {}).get(name)
+                if type(footprint) is not int or footprint < 0:
+                    reasons.append("unverified moved file size")
+                else:
+                    charge = max(charge, footprint)
+            lines += charge
     if lines > 1000:
         reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
     return names, list(dict.fromkeys(reasons))
@@ -192,6 +199,10 @@ def watermarks(data):
     for stream, number in data.items():
         require(stream in STREAMS)
         require(type(number) is int and number > 0)
+
+
+class HistoryOverflow(ValueError):
+    """Validated review history exceeds the marker budget."""
 
 
 def history(c):
@@ -253,7 +264,8 @@ def history(c):
             validate(row[field], DEFS["requirement"]["properties"][field])
         require(type(row["gaps"]) is list and set(row["gaps"]) <= set(CELLS))
     index(old["decisions"] + old["requirements"] + old["findings"])
-    require(len(json.dumps(old)) <= (21500 if overflow else 21000))
+    if len(json.dumps(old)) > (21500 if overflow else 21000):
+        raise HistoryOverflow
     return old
 
 
@@ -376,6 +388,28 @@ def matches_proposal(phrase, item):
     )
 
 
+WITHDRAWAL = re.compile(
+    r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
+    r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
+    r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
+    re.I,
+)
+
+
+def confirms_proposal(phrase, item, choices, *, paraphrase=False):
+    statement = phrase.strip().rstrip(".!")
+    exact = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement]
+    if exact:
+        return (
+            exact == [item["key"]]
+            and len(terms(statement)) >= 3
+            and not WITHDRAWAL.search(statement)
+        )
+    return paraphrase and [
+        d["key"] for d in choices if matches_proposal(phrase, d)
+    ] == [item["key"]]
+
+
 def explicit(body, label, item, known, choices):
     phrase = body.strip().removesuffix(".").removesuffix("!").strip()
     if not phrase or any(ch in phrase for ch in "\r\n?"):
@@ -385,12 +419,9 @@ def explicit(body, label, item, known, choices):
     ):
         return True
     match = re.fullmatch(rf"{AFFIRM}[,: ]+(?:that )?(.+)", phrase, re.IGNORECASE)
-    if not match or UNCERTAIN.search(match[1]):
+    if not match:
         return False
-    # Before a question has been shown, require the full proposal verbatim.
-    if not known and match[1] != item["after"].strip().rstrip(".!"):
-        return False
-    return [d["key"] for d in choices if matches_proposal(match[1], d)] == [item["key"]]
+    return confirms_proposal(match[1], item, choices, paraphrase=known)
 
 
 def decision_hash(item):
@@ -477,18 +508,12 @@ def confirmation_line(body, quote, item, choices):
         return False
     if prefix.rfind("<!--") > prefix.rfind("-->"):
         return False
-    if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
-                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
-                                 r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
-                                 prefix + suffix, re.I):
+    if "?" in quote or WITHDRAWAL.search(prefix + suffix):
         return False
     match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
     if not match:
         return False
-    statement = match[1].strip().rstrip(".!")
-    if len(terms(statement)) < 3 or UNCERTAIN.search(statement):
-        return False
-    return [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement] == [item["key"]]
+    return confirms_proposal(match[1], item, choices)
 
 
 def decisions(result, old, state, comments, warnings, context):
@@ -920,8 +945,8 @@ def overflow_review(previous, context, result, run_id):
             "details": finding_details(result, context["repository"]),
             "summary": "## Struct Review · Incomplete\n\nHuman review required. "
                        "Review history could not retain each new blocker. "
-                       f"Resolve {key} with evidence for all prior and current blockers: "
-                       + ", ".join(problems)}
+                       f"Resolve {key} with evidence for all prior and current blockers"
+                       + (": " + ", ".join(problems) if problems else ".")}
 
 
 def partial_review(result, context, previous, run_id, *, omitted=None):
@@ -1089,7 +1114,21 @@ def evaluate(result, context, *, run_id=0):
         if compact:
             summary += "\n\n### Findings\n\n" + finding_details(state, context["repository"])
             state["findings"] = [f for f in state["findings"] if f["severity"] != "INFO"]
-        history({**context, "previous": state})
+        try:
+            history({**context, "previous": state})
+        except HistoryOverflow:
+            # Preserve the existing per-finding recovery when possible.
+            if not questions and any(
+                f["severity"] != "INFO" for f in result["findings"]
+            ):
+                raise
+            if blocked:
+                hold = overflow_review(previous, context, result, run_id)
+                hold["details"] = summary
+                hold["findings"] = inline
+                return hold
+            # Oversized evidence alone cannot grant approval.
+            state, compact = previous, True
         if compact or len(summary.encode()) > 32000:
             # Keep the complete rendered evidence, findings and resolution history.
             # Never upgrade an oversized result to an approval.

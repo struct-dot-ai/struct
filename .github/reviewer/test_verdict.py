@@ -176,7 +176,8 @@ class PolicyTests(unittest.TestCase):
         ):
             for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
                 with self.subTest(path=path):
-                    self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "APPROVE")
+                    data = snapshot(files=[item], moved_lines={item["filename"]: 2})
+                    self.assertEqual(evaluate(self.result, data)["verdict"], "APPROVE")
 
     def test_path_labels_alone_do_not_withhold_approval(self):
         for path in ("cli/package.json", "src/oauth.ts", "scripts/publish.py",
@@ -195,6 +196,19 @@ class PolicyTests(unittest.TestCase):
             ("receiver recorded ten events", "receiver recorded two events"),
         ):
             self.assertFalse(observed_result("receiver delivery", expected, observed))
+
+    def test_moved_lines_floor_and_missing_measurement(self):
+        for status in ("renamed", "copied"):
+            move = dict(file("docs/moved.md"), status=status, previous_filename="src/old.py")
+            for size, expected in ((1000, "APPROVE"), (1001, "COMMENT"), (None, "COMMENT")):
+                with self.subTest(status=status, size=size):
+                    measured = {} if size is None else {move["filename"]: size}
+                    data = snapshot(files=[move], moved_lines=measured)
+                    self.assertEqual(evaluate(self.result, data)["verdict"], expected)
+            move.update(additions=501, deletions=500,
+                        patch="@@ -1,500 +1,501 @@\n" + "-old\n" * 500 + "+new\n" * 501)
+            data = snapshot(files=[move], moved_lines={move["filename"]: 900})
+            self.assertIn("1,001 changed lines", evaluate(self.result, data)["summary"])
 
     def test_mixed_paths_exclude_verified_prose_only(self):
         for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
@@ -659,6 +673,47 @@ class ConfirmationTests(unittest.TestCase):
                 self.assertIn(f"[Confirmed by maintainer]({reply(text)['url']})", output["summary"])
                 self.assertNotIn(text, json.dumps(output["state"]))
                 self.assertEqual(output["state"]["decisions"][0]["confirmation_comment_id"], 123)
+
+    def test_consolidated_verbatim_confirmations(self):
+        first = "Remove routine warnings; unclear intent prevents approval."
+        second = "Only verified receipts count; labels never grant approval."
+        q1, q2 = f"I confirm {first}", f"I confirm {second}"
+        note = reply(f"**P1**\n\n{q1}\n\n**P2**\n\n{q2}")
+        self.decision.update(after=first)
+        self.result["decisions"].append(dict(
+            self.decision, key="receipt", after=second,
+            confirmation_comment_id=123, confirmation_quote=q2,
+        ))
+        output = self.review(note, quote=q1)
+        self.assertEqual(output["verdict"], "APPROVE", output["summary"])
+        self.assertEqual(
+            [d["confirmation_comment_id"] for d in output["state"]["decisions"]],
+            [123, 123],
+        )
+
+    def test_verbatim_confirmation_guards(self):
+        after = "Remove the timeout only for idle clients"
+        self.decision.update(after=after)
+        prior = evaluate(self.result, snapshot())["state"]
+        quote = f"I confirm {after}."
+        for text in (quote, f"Yes, {after}."):
+            self.assertEqual(self.review(reply(text), prior)["verdict"], "APPROVE")
+        for text in (
+            f"I do not confirm {after}.",
+            f"I confirm {after} if tests pass.",
+            f"I confirm {after}?",
+            "I confirm Remove the timeout for idle clients.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(self.review(reply(text), prior)["verdict"], "REQUEST_CHANGES")
+        for body in (f"{quote}\nI withdraw.", f"{quote}\n{quote}", f"```\n{quote}\n```"):
+            self.assertEqual(self.review(reply(body), prior, quote=quote)["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(
+            self.review(reply(quote), prior, others=[reply("I retract P1.", 124)])["verdict"],
+            "REQUEST_CHANGES",
+        )
+        self.result["decisions"].append(dict(self.decision, key="duplicate"))
+        self.assertNotIn("Confirmed by", self.review(reply(quote), prior)["summary"])
 
     def test_unrelated_negated_ambiguous_or_compound(self):
         for body in (
