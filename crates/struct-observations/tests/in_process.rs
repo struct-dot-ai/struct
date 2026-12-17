@@ -2669,8 +2669,9 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     if saturate {
         // Four wide batches occupy every remaining permit. Each exceeds
         // the workspace returned when the first Native build finishes.
-        let sample = mixed_events(62, 512, 1 << 20);
-        let overhead = sample.rows.len() + sample.header.len() - (1 << 20);
+        // Measure with a four-byte length prefix, as in each queued string.
+        let sample = mixed_events(62, 512, 3 << 20);
+        let overhead = sample.rows.len() + sample.header.len() - (3 << 20);
         drop(sample);
         let mut remaining = building;
         for seed in 62u8..66 {
