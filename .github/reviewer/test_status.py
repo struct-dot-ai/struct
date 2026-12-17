@@ -69,6 +69,17 @@ class Progress(unittest.TestCase):
                                  expected != "success")
 
     @patch("status.change")
+    def test_denied_thumbs_up_cannot_undo_delivery(self, change):
+        change.side_effect = [{}, {}, RuntimeError("HTTP 403")]
+        status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
+                                     REVIEW_STATE="COMMENTED", JOB_RESULT="success"))
+        change.assert_has_calls([
+            call("PATCH", "check-runs/6", status="completed", conclusion="success"),
+            call("DELETE", "issues/comments/80/reactions/7"),
+            call("POST", "issues/comments/80/reactions", content="+1"),
+        ])
+
+    @patch("status.change")
     def test_skip_links_request_and_never_echoes_inputs(self, change):
         for code in (*status.REASONS, "untrusted text"):
             with self.subTest(code=code):
@@ -138,9 +149,11 @@ else:
             # Run the real entry point and gh subprocess. Stub reads only.
             driver = """
 from test_review import Service
-import runpy, sys, transport
+import os, runpy, sys, transport
 def service(*args):
     api = Service()
+    if os.environ.get("REVOKED"):
+        api.roles["owner"] = "read"
     if sys.argv[1] == "finish":
         api.pr["head"]["sha"] = "c" * 40
     return api
@@ -170,6 +183,13 @@ runpy.run_module("status", run_name="__main__")
             writes = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE", "POST"])
             self.assertIn("superseded", writes[-1][2]["body"])
+            calls.write_text("")
+            run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                JOB_RESULT="skipped", REVIEW_STATE="", REVOKED="yes")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE"])
+            self.assertTrue(writes[-1][1].endswith("issues/comments/80/reactions/71"))
+            print("Cancelled startup after access loss removed only the owned reaction")
             # The first runner persists the original target before check allocation.
             run("begin")
             recorded = output.read_text().splitlines()

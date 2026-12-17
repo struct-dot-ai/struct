@@ -142,16 +142,20 @@ def finish(number, url, env):
                 # Already present, or unavailable. Attaching the label must succeed.
                 pass
             change("POST", f"{issue}/labels", labels=["ai-approved"])
-        change("POST", reactions, content="+1")
+        try:
+            change("POST", reactions, content="+1")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            # The verified receipt is authoritative even when reactions are unavailable.
+            print("::warning::Could not acknowledge the delivered review")
 
 
-if __name__ == "__main__":
+def main(stage):
     env = os.environ
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     url = f"https://github.com/{REPOSITORY}/actions/runs/{int(env['GITHUB_RUN_ID'])}"
     if event["repository"]["full_name"] != REPOSITORY or env["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("Unexpected repository or replay")
-    if sys.argv[1] == "progress":
+    if stage == "progress":
         target = env["TARGET"]
         if not SHA.fullmatch(target):
             raise ValueError("Invalid target")
@@ -159,14 +163,14 @@ if __name__ == "__main__":
                        status="in_progress", details_url=url)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print(f"check={int(check['id'])}", file=output)
-    elif sys.argv[1] == "begin":
+    elif stage == "begin":
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
         def emit(**values):
             with open(env["GITHUB_OUTPUT"], "a") as output:
                 for key, value in values.items():
                     print(f"{key}={value}", file=output)
         begin(api, event, url, emit)
-    elif sys.argv[1] == "finish":
+    elif stage == "finish":
         if not env.get("TARGET"):
             # No target means progress could not start. Revalidate before
             # clearing the reaction or reporting a startup failure.
@@ -174,5 +178,13 @@ if __name__ == "__main__":
             try:
                 requester(api, event)
             except Skip:
-                sys.exit(0)
+                # The requester may have lost access after we posted eyes.
+                # Only remove our reaction on this exact event. Never allocate
+                # a check or publish anything on this recovery path.
+                clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
+                return
         finish(int(event["issue"]["number"]), url, env)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
