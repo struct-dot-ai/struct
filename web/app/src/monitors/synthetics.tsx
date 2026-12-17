@@ -66,17 +66,17 @@ function failure(error: unknown): RequestFailure {
 
 /**
  * The synthetic checks' reads and writes for the pages inside it, over the server's
- * `/api/synthetic-monitors`. Reading needs any key that reads monitors; changing, testing and
- * running a check need the administrator key. Inside a `MonitorContext`.
+ * `/api/synthetic-monitors`. Reading needs a signed-in person; changing, testing and running a
+ * check need the admin role. Inside a `MonitorContext`.
  */
 export function Synthetics({ children }: { children: ReactNode }) {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const client = useQueryClient();
   const canConfigure = me.permission === 'admin';
 
   const source = useMemo<SyntheticSource>(() => {
     const send = <T,>(path: string, method: string, body?: unknown) =>
-      apiRequest<T>(key, path, { method, body, signal });
+      apiRequest<T>(csrf, path, { method, body, signal });
     return {
       monitors: {
         useMonitorList: () => useMonitors().useMonitorList(),
@@ -87,7 +87,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
         return useQuery({
           queryKey: ['synthetic-monitors', 'list'],
           queryFn: async ({ signal: read }) => {
-            const data = await apiRequest<SyntheticMonitorList>(key, CHECKS, { signal: read });
+            const data = await apiRequest<SyntheticMonitorList>(csrf, CHECKS, { signal: read });
             if (!Array.isArray(data.monitors) || typeof data.maxMonitors !== 'number') {
               throw new Error('Invalid checks');
             }
@@ -103,7 +103,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
           refetchOnMount: 'always',
           queryFn: async ({ signal: read }) =>
             checkRecord(
-              await apiRequest<SyntheticMonitor>(key, checkPath(id), { signal: read }),
+              await apiRequest<SyntheticMonitor>(csrf, checkPath(id), { signal: read }),
               id
             ),
         });
@@ -116,7 +116,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
           retry: (failures, error) =>
             !(error instanceof ApiError && error.status === 404) && failures < 3,
           queryFn: async ({ signal: read }) => {
-            const data = await apiRequest<Monitor>(key, monitorPath(id ?? ''), { signal: read });
+            const data = await apiRequest<Monitor>(csrf, monitorPath(id ?? ''), { signal: read });
             if (data.id !== id) throw new Error('Invalid monitor');
             return data;
           },
@@ -130,7 +130,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
           queryFn: async ({ signal: read }) => {
             const now = Date.now();
             const start = runsStart(now);
-            const answer = await apiRequest<RunsAnswer>(key, '/telemetry/query', {
+            const answer = await apiRequest<RunsAnswer>(csrf, '/telemetry/query', {
               method: 'POST',
               body: { document: runsDocument(start, now) },
               signal: read,
@@ -166,7 +166,7 @@ export function Synthetics({ children }: { children: ReactNode }) {
       failure,
       toast,
     };
-  }, [key, signal, client, canConfigure]);
+  }, [csrf, signal, client, canConfigure]);
 
   return <SyntheticContext value={source}>{children}</SyntheticContext>;
 }

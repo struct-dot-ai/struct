@@ -105,7 +105,12 @@ function Location() {
 function visit(path: string) {
   render(
     <SessionContext
-      value={{ key: 'sample', me: ME, signOut: vi.fn(), signal: new AbortController().signal }}
+      value={{
+        csrf: 'csrf-sample',
+        me: ME,
+        signOut: vi.fn(),
+        signal: new AbortController().signal,
+      }}
     >
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -182,6 +187,9 @@ describe('Scrape endpoints', () => {
     await waitFor(() => expect(screen.getByText('/scrape-endpoints')).toBeInTheDocument());
     const posts = sent.filter(({ init }) => init.method === 'POST').map(({ url }) => url);
     expect(posts).toEqual(['/api/metric-scrape-endpoints/test', '/api/metric-scrape-endpoints']);
+    for (const { init } of sent.filter(({ init }) => init.method === 'POST')) {
+      expect(new Headers(init.headers).get('x-struct-csrf')).toBe('csrf-sample');
+    }
     expect(sent.find(({ url }) => url === '/api/metric-scrape-endpoints/test')?.body).toEqual({
       preset: 'generic',
       name: 'orders-api',

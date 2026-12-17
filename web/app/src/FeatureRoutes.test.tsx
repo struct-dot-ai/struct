@@ -1,33 +1,38 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
 import { App } from './App';
-import { json, ME, stubServer } from './test/server';
+import {
+  accountServer,
+  json,
+  PASSWORD,
+  RILEY,
+  ME,
+  signInAs,
+  signOutFromMenu,
+  stubServer,
+} from './test/server';
 
 afterEach(() => window.history.replaceState(null, '', '/'));
 
-function enter(key: string) {
-  fireEvent.change(screen.getByLabelText('Key'), { target: { value: key } });
-  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-}
-
 it('keeps a History link through sign-in and moves between sections in the same shell', async () => {
-  const sent = stubServer(({ url }) => {
-    if (url === '/api/me') return json(200, ME);
-    if (url === '/api/observations/history') {
-      return json(200, {
-        entries: [{ id: 'p1', kind: 'publication', revision: 3, at: '2026-01-02T03:04:05Z' }],
-      });
-    }
-    if (url.startsWith('/api/monitors/?')) return json(200, { monitors: [] });
-    if (url.startsWith('/api/monitors/firings?')) {
-      return json(200, { firings: [], hasMore: false, limit: 200, offset: 0 });
-    }
-    if (url.startsWith('/api/observations?')) return json(200, { rows: [], nextCursor: null });
-    return json(404, {});
-  });
+  const sent = stubServer(
+    accountServer(({ url }) => {
+      if (url === '/api/observations/history') {
+        return json(200, {
+          entries: [{ id: 'p1', kind: 'publication', revision: 3, at: '2026-01-02T03:04:05Z' }],
+        });
+      }
+      if (url.startsWith('/api/monitors/?')) return json(200, { monitors: [] });
+      if (url.startsWith('/api/monitors/firings?')) {
+        return json(200, { firings: [], hasMore: false, limit: 200, offset: 0 });
+      }
+      if (url.startsWith('/api/observations?')) return json(200, { rows: [], nextCursor: null });
+      return json(404, {});
+    }).handler
+  );
   window.history.replaceState(null, '', '/observations/history');
   render(<App />);
-  enter('example');
+  await signInAs();
   expect(await screen.findByText('Published revision 3')).toBeInTheDocument();
   const pages = within(screen.getByRole('navigation', { name: 'Pages' }));
   const observations = pages.getByRole('link', { name: 'Observations' });
@@ -42,32 +47,43 @@ it('keeps a History link through sign-in and moves between sections in the same 
   expect(sent.filter(({ url }) => url === '/api/me')).toHaveLength(1);
 });
 
-it('cancels History on sign-out and reads it anew for the next key', async () => {
+it('cancels History on sign-out and reads it anew for the next person', async () => {
   let pending: AbortSignal | null | undefined;
-  const sent = stubServer(({ url, init }) => {
-    if (url === '/api/me') return json(200, ME);
-    if (url !== '/api/observations/history') return json(404, {});
-    if (new Headers(init.headers).get('Authorization') === 'Bearer first') {
-      pending = init.signal;
-      return new Promise<Response>((_, reject) =>
-        pending?.addEventListener('abort', () => reject(pending?.reason))
-      );
-    }
-    return json(200, {
-      entries: [{ id: 'p2', kind: 'publication', revision: 8, at: '2026-02-02T03:04:05Z' }],
-    });
-  });
+  const SAM = 'sam@example.test';
+  const people = {
+    [RILEY]: { me: ME, role: 'admin' as const },
+    [SAM]: {
+      me: { ...ME, user: { ...ME.user, id: 'user-sam', name: 'Sam Example' } },
+      role: 'admin' as const,
+    },
+  };
+  const who: string[] = [];
+  const sent = stubServer(
+    accountServer(
+      ({ url, init }, email) => {
+        if (url !== '/api/observations/history') return json(404, {});
+        who.push(email);
+        if (email === RILEY) {
+          pending = init.signal;
+          return new Promise<Response>((_, reject) =>
+            pending?.addEventListener('abort', () => reject(pending?.reason))
+          );
+        }
+        return json(200, {
+          entries: [{ id: 'p2', kind: 'publication', revision: 8, at: '2026-02-02T03:04:05Z' }],
+        });
+      },
+      { people }
+    ).handler
+  );
   window.history.replaceState(null, '', '/observations/history');
   render(<App />);
-  enter('first');
+  await signInAs(RILEY, PASSWORD);
   await waitFor(() => expect(pending?.aborted).toBe(false));
-  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  await signOutFromMenu();
   expect(pending?.aborted).toBe(true);
-  enter('second');
+  await signInAs(SAM, PASSWORD);
   expect(await screen.findByText('Published revision 8')).toBeInTheDocument();
-  const history = sent.filter(({ url }) => url === '/api/observations/history');
-  expect(history.map(({ init }) => new Headers(init.headers).get('Authorization'))).toEqual([
-    'Bearer first',
-    'Bearer second',
-  ]);
+  expect(who).toEqual([RILEY, SAM]);
+  expect(sent.filter(({ url }) => url === '/api/observations/history')).toHaveLength(2);
 });
