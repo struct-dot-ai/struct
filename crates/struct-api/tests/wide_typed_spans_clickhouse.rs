@@ -25,7 +25,9 @@
 //!   both infinities read as the reader writes them, null and missing as empty, and an unusable
 //!   update keeps the earlier value.
 //! - Field states over the codec's 16 KiB limit are left out of raw reads and each-new-row rows,
-//!   and `EXISTS` agrees; at the limit they are written.
+//!   and `EXISTS` agrees; at the limit they are written. On a span of several contributions,
+//!   `EXISTS` follows the merged map: entries the creator captured drop out, a truncated one is
+//!   renamed, and an earlier map within the limit stands.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -1903,6 +1905,165 @@ async fn span_rollups_read_float_and_bool_tail_dimensions() {
         .await
         .unwrap();
     assert_eq!(rolled, minute);
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn field_states_of_a_merged_span_exist_when_the_merged_map_is_within_16_kib() {
+    let database = format!("{DATABASE}_merged_limit");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // Updates of 16 string fields, all null: a map one byte over the limit, and one at it.
+    let mut over = long_names("uo", "span", 1, false);
+    let mut at_limit = long_names("ua", "span", 0, false);
+    over.seed = 241;
+    at_limit.seed = 242;
+    // Creators of two fields, a value and the span's name: the value is the over-limit update's
+    // first field, the at-limit one's, or a field of its own.
+    let creator = |seed: u8, label: &'static str, value: &str| {
+        let mut e = Encoding::new(seed, label, "span", 2, &[(0, value)], Some(1));
+        e.fields[1].1 = "string";
+        e
+    };
+    let shares_over = creator(243, "cso", &over.fields[0].0.clone());
+    let shares_at = creator(244, "csa", &at_limit.fields[0].0.clone());
+    let own = creator(245, "cown", "own.value");
+    // A creator with the at-limit update's 16 fields and the span's name.
+    let mut wide = long_names("ua", "span", 0, true);
+    wide.seed = 246;
+    let map = |states: &[(&str, u8)]| states_text(states);
+    let nulls = |e: &Encoding, from: usize| -> Vec<(String, u8)> {
+        (from..16).map(|i| (e.field(i).to_string(), 2)).collect()
+    };
+    let text_of = |states: &[(String, u8)]| {
+        let pairs: Vec<(&str, u8)> = states.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+        map(&pairs)
+    };
+    assert_eq!(text_of(&nulls(&over, 0)).len(), FIELD_STATES_LIMIT + 1);
+    assert_eq!(text_of(&nulls(&at_limit, 0)).len(), FIELD_STATES_LIMIT);
+    let first_truncated = {
+        let mut states = nulls(&wide, 1);
+        states.push((wide.field(0).to_string(), 8));
+        states
+    };
+    assert_eq!(text_of(&first_truncated).len(), FIELD_STATES_LIMIT + 5);
+    // Each span: its name, its creator and the states the creator sends (its first field holds
+    // "a value" unless null), the update sending all 16 fields null, and the field states the read
+    // returns.
+    let value = |e: &Encoding, code: u8| vec![(e.field(0).to_string(), code)];
+    type Merged<'a> = (
+        &'a str,
+        &'a Encoding,
+        Vec<(String, u8)>,
+        &'a Encoding,
+        Option<String>,
+    );
+    let spans: Vec<Merged> = vec![
+        // The creator captured the value the update sends null: that entry goes, and the other 15
+        // fit.
+        (
+            "kept",
+            &shares_over,
+            value(&shares_over, 0),
+            &over,
+            Some(text_of(&nulls(&over, 1))),
+        ),
+        // Nothing is dropped from the update's map, which stays over the limit.
+        ("over", &own, value(&own, 0), &over, None),
+        // At the limit, nothing dropped or renamed.
+        (
+            "at",
+            &own,
+            value(&own, 0),
+            &at_limit,
+            Some(text_of(&nulls(&at_limit, 0))),
+        ),
+        // The creator's own map, one truncated field, is written; the merged map with the
+        // update's is over the limit, so the creator's stands.
+        (
+            "earlier",
+            &shares_at,
+            value(&shares_at, 8),
+            &at_limit,
+            Some(map(&[(at_limit.field(0), 8)])),
+        ),
+        // The creator's map is over the limit, so nothing is written. The update's map alone is
+        // at the limit, but its first field merges as truncated, five bytes longer: still over.
+        ("renamed", &wide, first_truncated.clone(), &at_limit, None),
+    ];
+    let mut rows = Vec::new();
+    for (index, (name, first, states, update, _)) in spans.iter().enumerate() {
+        let span = 0x1100 + index as u64;
+        let mut set: Vec<(&str, &str, u8)> = vec![(SPAN_NAME, name, 0)];
+        if !states.iter().any(|(n, _)| n == first.field(0)) {
+            set.push((first.field(0), "a value", 0));
+        }
+        for (field, code) in states {
+            set.push((
+                field,
+                if *code == 8 || *code == 0 {
+                    "a value"
+                } else {
+                    ""
+                },
+                *code,
+            ));
+        }
+        let fields = first.values(&set);
+        rows.push(span_row(first, at, span, 0, 2, 1_000, "complete", &fields));
+        let nulls: Vec<(&str, &str, u8)> = (0..16).map(|i| (update.field(i), "", 2)).collect();
+        let fields = update.values(&nulls);
+        rows.push(span_row(update, at, span, 1, 2, 1_000, "complete", &fields));
+    }
+    let telemetry = store(
+        &admin,
+        &database,
+        &[&over, &at_limit, &shares_over, &shares_at, &own, &wide],
+        &[],
+        &rows,
+    )
+    .await;
+
+    for (name, first, _, _, expected) in &spans {
+        let filter = format!("span.name = '{name}'");
+        let read = raw(&telemetry, at, "traces", &filter).await;
+        assert_eq!(read.len(), 1, "{name}");
+        let attributes = &read[0].1;
+        assert_eq!(
+            attributes
+                .get("struct.capture.field_states")
+                .map(String::len),
+            expected.as_ref().map(String::len),
+            "{name}"
+        );
+        assert_eq!(
+            attributes.get("struct.capture.field_states"),
+            expected.as_ref(),
+            "{name}"
+        );
+        // The creator's first value stands, captured or truncated: the update sent it null.
+        assert_eq!(
+            attributes.get(first.field(0)).map(String::as_str),
+            Some("a value"),
+            "{name}"
+        );
+        let present = f64::from(u8::from(expected.is_some()));
+        for (test, want) in [("EXISTS", present), ("NOT EXISTS", 1.0 - present)] {
+            let both = format!("{filter} AND struct.capture.field_states {test}");
+            assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
+        }
+    }
+    // Over every span at once.
+    let all = "span.name IN ('kept', 'over', 'at', 'earlier', 'renamed')";
+    let exists = format!("{all} AND struct.capture.field_states EXISTS");
+    let missing = format!("{all} AND struct.capture.field_states NOT EXISTS");
+    assert_eq!(count(&telemetry, at, "traces", &exists).await, 3.0);
+    assert_eq!(count(&telemetry, at, "traces", &missing).await, 2.0);
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
