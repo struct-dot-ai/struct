@@ -3068,6 +3068,67 @@ def test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_
     ]
 
 
+def test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap_is_patched_after_it(
+    sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    import struct_sdk.openai as struct_openai
+
+    from ._loopback import LoopbackServer
+
+    # ddtrace will patch requests, not openai; the app imported openai before Struct started.
+    finish_bootstrap = _ddtrace_bootstrapping(monkeypatch, {"requests"})
+    caplog.set_level(logging.DEBUG)
+    import openai
+
+    struct_openai.unpatch()  # an earlier test's SDK may have wrapped it
+
+    later: list[str] = []
+    _init(sdk)
+    sys.modules["ddtrace.bootstrap.preload"].register_post_preload(lambda: later.append("ddtrace's next step"))  # type: ignore[attr-defined]
+    create = lambda: openai.resources.chat.completions.Completions.create  # noqa: E731
+    assert "openai" not in _patched_integrations
+    assert not getattr(create(), "__struct_wrapped__", False)
+
+    finish_bootstrap()
+
+    assert "openai" in _patched_integrations
+    assert getattr(create(), "__struct_wrapped__", False)
+    assert not getattr(getattr(create(), "__wrapped__", None), "__struct_wrapped__", False)
+    assert later == ["ddtrace's next step"]
+    assert sdk._tracer_provider is not None
+    exporter = InMemorySpanExporter()
+    sdk._tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    reply = json.dumps(
+        {
+            "id": "chatcmpl-synthetic", "object": "chat.completion", "created": 0, "model": "gpt-4o-mini",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+    ).encode()
+    server = LoopbackServer(answer=reply)
+    try:
+        client = openai.OpenAI(base_url=server.url, api_key="sk-test", max_retries=0)
+        with sdk._tracer_provider.get_tracer("tests.app").start_as_current_span("app.work") as app_span:
+            response = client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role": "user", "content": "synthetic ping"}]
+            )
+    finally:
+        server.close()
+        struct_openai.unpatch()
+
+    assert response.choices[0].message.content == "pong"
+    [chat] = [s for s in exporter.get_finished_spans() if s.name != "app.work"]
+    assert chat.name == "chat gpt-4o-mini"
+    assert chat.parent is not None and chat.parent.span_id == app_span.get_span_context().span_id
+    attributes = dict(chat.attributes or {})
+    assert attributes["gen_ai.provider.name"] == "openai"
+    assert not {"gen_ai.input.messages", "gen_ai.output.messages"} & set(attributes)
+    assert _warnings_or_worse(caplog) == []
+
+
 def test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init(
     sdk: StructSDK, monkeypatch: pytest.MonkeyPatch
 ) -> None:
