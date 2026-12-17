@@ -18,6 +18,9 @@ from test_verdict import file, sample_result
 GUIDE = "docs/self-hosting/backups-and-upgrades.md"
 SMOKE = "image/tests/smoke.sh"
 LOCK = "crates/struct-telemetry/src/lock.rs"
+PYTHON_GUIDE = "docs/observability/instrumentation/python.mdx"
+POLLER = "sdks/python/src/struct_sdk/_observations/poller.py"
+SITE = "docs/help/faq.mdx"
 
 
 class Workflow(unittest.TestCase):
@@ -81,7 +84,12 @@ class Workflow(unittest.TestCase):
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
             # The guide depends on both the smoke test and the lock implementation.
-            for reviewed, changed in ((GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE)):
+            # Check a second pair whose only shared consumer is a trusted
+            # engineering page. A site-only edit must remain independent.
+            for reviewed, changed in (
+                (GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE),
+                (PYTHON_GUIDE, POLLER), (POLLER, PYTHON_GUIDE), (POLLER, SITE), (SITE, POLLER),
+            ):
                 git("switch", "--detach", "-q", event_sha)
                 path = root / reviewed
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,7 +107,8 @@ class Workflow(unittest.TestCase):
                 advance = git("rev-parse", "HEAD")
                 self.assertEqual(git("merge-base", advance, head), git("merge-base", base, head))
                 git("switch", "--detach", "-q", base)
-                for case in ("commands-cached", "commands-refreshed"):
+                pair = "site" if SITE in (reviewed, changed) else "related"
+                for case in (pair + "-cached", pair + "-refreshed"):
                     with self.subTest(case=case, path=reviewed), tempfile.TemporaryDirectory() as tmp:
                         self.rehearse(Path(tmp), root, event_sha, base, head, case, reviewed, changed, advance)
 
@@ -177,7 +186,7 @@ class Workflow(unittest.TestCase):
                   CHECK_ID=check.get("check", ""), REACTION_ID=start["reaction"],
                   BEGIN_RESULT="success", JOB_RESULT="cancelled" if case == "cancel" else "success",
                   REVIEW_STATE=outcome.get("review_state", ""), SKIP_CODE=outcome.get("skip_code", ""))
-            delivered = case in ("fresh", "unrelated-cached", "unrelated-refreshed")
+            delivered = case == "fresh" or case.startswith(("unrelated-", "site-"))
             self.assertIn(("DELETE", "issues/comments/80/reactions/71", {}), calls)
             self.assertEqual([p for m, p, _ in calls if m == "PATCH"], ["check-runs/100"])
             self.assertEqual([v["conclusion"] for m, _, v in calls if m == "PATCH"],

@@ -8,6 +8,7 @@ import re
 import runpy
 
 from findings import Revision, SHA
+from mapper import map_changes
 
 REPOSITORY = "struct-dot-ai/struct"
 MAINTAINERS = {"admin", "maintain"}
@@ -81,7 +82,8 @@ def unchanged_scope(api, pr, current):
         return False
     # Match CI's cross-directory dependencies, including offline CLI topics
     # and the Rust API. Load only the helper from the pinned trusted checkout.
-    scope = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/ci_scope.py"))["scope"]
+    root = Path(__file__).resolve().parents[2]
+    scope = runpy.run_path(str(root / ".github/scripts/ci_scope.py"))["scope"]
 
     def consumers(names):
         jobs = set(scope(names))
@@ -92,7 +94,14 @@ def unchanged_scope(api, pr, current):
             jobs.add("standalone-image")
         return jobs
 
-    return consumers(changed).isdisjoint(consumers(reviewed))
+    if not consumers(changed).isdisjoint(consumers(reviewed)):
+        return False
+    # A guide and its implementation can share a rule without sharing a
+    # build. Only use mappings from the pinned trusted checkout, including
+    # explicit links and both sides of moves. Never read proposed files.
+    pages = map_changes(root, sorted(changed | reviewed))
+    main_rules = {page for name in changed for page in pages[name]}
+    return all(main_rules.isdisjoint(pages[name]) for name in reviewed)
 
 
 def current_pr(api, number):
