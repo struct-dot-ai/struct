@@ -111,9 +111,9 @@ conversation resolution are separate. Obtain human code-owner approval for prote
 paths. Check each requirement on the current PR before a maintainer merges it.
 
 The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
-Only routine changes from trusted contributors with at most 1,000 changed lines
-outside documentation prose qualify. Review executable content in any directory.
+Changes from trusted contributors with at most 1,000 changed lines outside
+directories named `docs` can qualify. Review executable content in any directory.
 The bot may approve before CI finishes, while discussions remain open or when
 a code owner must also approve. Evaluate each concern against the current revision.
-External submissions, significant risks, warnings, errors, unclear intent, missing
+External submissions, warnings, errors, unclear intent, missing
 proof and incomplete reviews prevent approval. A new push dismisses approvals.

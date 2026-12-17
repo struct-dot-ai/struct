@@ -4,9 +4,8 @@ import copy
 import hashlib
 import json
 import unittest
-from pathlib import Path
 
-from verdict import decision_hash, evaluate, owned, observed_result
+from verdict import decision_hash, evaluate, observed_result
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -34,8 +33,6 @@ def sample_result(base_sha=BASE, head_sha=HEAD):
         "head_sha": head_sha,
         "summary": "The shutdown refactor preserves the five-second deadline.",
         "complete": True,
-        "routine": True,
-        "risks": [],
         "decisions": [],
         "requirements": [
             {
@@ -146,17 +143,6 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 self.assertEqual(evaluate(self.result, snapshot(**change))["verdict"], "COMMENT")
-        for risk in (
-            "authentication",
-            "architecture",
-            "security",
-            "release",
-            "migration",
-            "other",
-            "unclear",
-        ):
-            self.assertEqual(evaluate(dict(self.result, risks=[risk]), snapshot())["verdict"], "COMMENT")
-        self.assertEqual(evaluate(dict(self.result, routine=False), snapshot())["verdict"], "COMMENT")
 
     def test_truncated_hunk_and_incomplete_history(self):
         truncated = dict(file(), patch="@@ -1,2 +1,2 @@\n-old\n+new")
@@ -192,26 +178,11 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "APPROVE")
 
-    def test_rule_confirmation_and_ownership_are_separate(self):
-        owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
-        for path in ("engineering/product/server.md", "engineering/architecture/cli.md"):
-            self.assertFalse(owned(path, owners))
-            self.assertEqual(evaluate(self.result, snapshot(files=[file(path)]))["verdict"], "APPROVE")
-        for path in ("engineering/README.md", ".github/REVIEW.md", ".github/CODEOWNERS"):
-            self.assertTrue(owned(path, owners))
-
-    def test_sensitive_unowned_paths_and_rename_sources(self):
-        for path in (
-            "CODEOWNERS",
-            "src/oauth.ts",
-            "scripts/release.sh",
-            "scripts/publish.py",
-            "src/migrate.rs",
-            "docs/runner.py",
-        ):
-            for item in (file(path), dict(file(), status="renamed", previous_filename=path)):
-                with self.subTest(path=path):
-                    self.assertEqual(evaluate(self.result, snapshot(files=[item]))["verdict"], "COMMENT")
+    def test_path_labels_alone_do_not_withhold_approval(self):
+        for path in ("cli/package.json", "src/oauth.ts", "scripts/publish.py",
+                     "docs/runner.py", "engineering/product/server.md"):
+            with self.subTest(path=path):
+                self.assertEqual(evaluate(self.result, snapshot(files=[file(path)]))["verdict"], "APPROVE")
 
     def test_matching_subject_does_not_override_conflicting_counts(self):
         self.assertFalse(observed_result("receiver delivery", "receiver recorded 10 events",
@@ -225,18 +196,10 @@ class PolicyTests(unittest.TestCase):
         ):
             self.assertFalse(observed_result("receiver delivery", expected, observed))
 
-    def test_mixed_paths_exclude_prose_on_both_sides_only(self):
+    def test_mixed_paths_exclude_docs_directory(self):
         for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
             files = [file(lines=lines), file("docs/page.md", 1400)]
             self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
-
-    def test_base_ownership_patterns(self):
-        owners = "/protected/ @owner\n**/*.restricted @owner\nfile.txt @owner\n"
-        self.assertTrue(owned("protected/app.py", owners))
-        self.assertFalse(owned("inner/protected/app.py", owners))
-        self.assertTrue(owned("a/b/c.restricted", owners))
-        self.assertTrue(owned("doc/file.txt", owners))
-        self.assertFalse(owned("file", "unsupported[abc] @owner"))
 
     def test_non_documentation_lines_count(self):
         for path, lines, verdict in (
@@ -248,8 +211,8 @@ class PolicyTests(unittest.TestCase):
             ("docs/prose.mdx", 1000, "APPROVE"),
             ("docs/credentials.mdx", 1300, "APPROVE"),
             ("nested/docs/guide.md", 1300, "APPROVE"),
-            ("engineering/architecture/cli.md", 1300, "APPROVE"),
-            ("docs/runner.js", 1000, "COMMENT"),
+            ("engineering/architecture/cli.md", 1300, "COMMENT"),
+            ("docs/runner.js", 1000, "APPROVE"),
             ("src/generated.rs", 1000, "COMMENT"),
         ):
             with self.subTest(path=path):

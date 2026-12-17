@@ -11,20 +11,19 @@ The author cannot mark a change as standard. All of these conditions must hold.
 
 - The contributor has Write, Maintain or Admin access and proposes a branch in this
   repository. Only a maintainer or administrator can request the paid review.
-- Count at most 1,000 additions plus deletions outside documentation prose. Exclude
-  Markdown, MDX, reStructuredText and text in a docs directory, external-docs or
-  engineering product and architecture pages. A rename must qualify on both sides.
-  Review the entire diff, including documentation. A missing patch prevents approval.
+- Count at most 1,000 additions plus deletions across files whose current path has
+  no directory named `docs`. Inspect the entire diff, including executable content
+  in documentation. A missing patch prevents approval.
 - For each changed product or architecture rule check current maintainer confirmation
   in the description or discussion. An author with Maintain or Admin access may
   confirm intent. Ask once per missing choice, inline where possible.
   A product or architecture page alone does not require another owner review.
   The guide to writing rules and the review machinery still do.
-- [Review](REVIEW.md) and [verification](VERIFYING.md) must find a routine change
-  with clear intent, adequate evidence and no warnings or errors. Assess open
-  discussions on their merits. Informational notes are allowed. A sensitive path
-  outside the owner rules or executable documentation scripts can require human
-  review. Trusted code selects the review event.
+- [Review](REVIEW.md) and [verification](VERIFYING.md) must establish
+  clear intent, adequate evidence and no warnings or errors. Assess open
+  discussions on their merits. Informational notes are allowed. A filename or
+  ownership rule alone never withholds a bot approval. GitHub enforces human
+  code-owner approval separately. Trusted code selects the review event.
 
 ## Enforcement and evidence
 

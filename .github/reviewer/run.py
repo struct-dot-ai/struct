@@ -7,23 +7,23 @@ import re
 import sys
 from pathlib import Path
 
-from context import Skip, current_pr, digest, review_context, trigger_id
+from context import Skip, current_pr, delivery_files, digest, review_context, trigger_id
 from findings import prepare
 from rollout import missing_requirements
-from transport import GitHub, HTTPFailure, publish, read_result, write_inputs
+from transport import GitHub, HTTPFailure, publish, read_metadata, read_result, write_inputs
 from verdict import decision_hash, evaluate, md
 
 
-def fingerprint(packet, result=None):
+def fingerprint(metadata, result=None):
     # Ordinary CI progress can change while the reviewer runs. It never grants approval.
     text = json.dumps(result)
-    cited = [row for row in packet["checks"] if row["url"] and row["url"] in text]
-    return digest({**packet, "checks": cited})
+    cited = [row for row in metadata["checks"] if row["url"] and row["url"] in text]
+    return digest({**metadata, "checks": cited})
 
 
-def verified_tests(result, packet):
+def verified_tests(result, metadata):
     """Check any cited test jobs against this commit and the affected component."""
-    paths = tuple(path for change in packet["files"]
+    paths = tuple(path for change in metadata["files"]
                   for path in (change["filename"], change.get("previous_filename", "")))
 
     def affected(*roots):
@@ -54,7 +54,7 @@ def verified_tests(result, packet):
         return False
 
     jobs = {
-        row["url"] for row in packet["checks"]
+        row["url"] for row in metadata["checks"]
         if row.get("url") and row.get("app_id") == 15368
         and row.get("conclusion") == "success"
         and relevant(row.get("name", ""))
@@ -75,18 +75,18 @@ def verified_tests(result, packet):
     return True
 
 
-def payload(revision, current, packet, result, event_id, *, policy=None):
+def payload(revision, current, metadata, result, event_id, *, policy=None):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
-    recommendation = evaluate(result, packet)
+    recommendation = evaluate(result, metadata)
     approve = False
     adverse = recommendation["verdict"] == "REQUEST_CHANGES"
     reason = ""
     if policy is not None and recommendation["verdict"] == "APPROVE":
         missing = missing_requirements(policy())
-        if not verified_tests(result, packet):
+        if not verified_tests(result, metadata):
             reason = "Human review required. Check the reported test outcome and any cited jobs on this head."
         elif missing:
             reason = "Human review required. Missing branch protections — " + ", ".join(missing)
@@ -97,13 +97,13 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
     fields, unplaced = prepare(
         revision,
         current,
-        packet["files"],
+        metadata["files"],
         {
             "summary": body,
             "findings": recommendation["findings"],
         },
     )
-    prior = {d["key"]: d for d in packet["previous"].get("decisions", [])}
+    prior = {d["key"]: d for d in metadata["previous"].get("decisions", [])}
     # A new decision gets one question in a resolvable inline discussion.
     # When the anchor is unavailable, keep the question in the summary instead.
     for decision in recommendation["state"].get("decisions", []):
@@ -120,7 +120,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
         if (
             type(line) != int
             or line < 1
-            or path not in {f["filename"] for f in packet["files"]}
+            or path not in {f["filename"] for f in metadata["files"]}
         ):
             continue
         label = decision["id"]
@@ -131,7 +131,7 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
             inline, _ = prepare(
                 revision,
                 current,
-                packet["files"],
+                metadata["files"],
                 {
                     "summary": "Decision",
                     "findings": [
@@ -182,11 +182,12 @@ def payload(revision, current, packet, result, event_id, *, policy=None):
 
 
 def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
-    revision, packet = review_context(api, event, bot)
-    if fingerprint(packet, bundle["result"]) != bundle["fingerprint"]:
+    revision, metadata = review_context(api, event, bot)
+    if fingerprint(metadata, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before delivery")
+    metadata = delivery_files(api, revision, metadata)
     current = current_pr(api, revision.number)
-    args = (revision, current, packet, bundle["result"], trigger_id(event))
+    args = (revision, current, metadata, bundle["result"], trigger_id(event))
     if approvals:
         fields, approve, adverse = payload(*args, policy=lambda: api.get("rules/branches/main"))
     else:
@@ -196,7 +197,7 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False):
     if approve:
         expected = "APPROVED"
         response = send(revision.number, fields, approve=True)
-    elif adverse and packet.get("prior_approval"):
+    elif adverse and metadata.get("prior_approval"):
         # A comment alone leaves a previous approval on this commit effective.
         expected = "CHANGES_REQUESTED"
         response = send(revision.number, fields, supersede=True)
@@ -230,18 +231,17 @@ def main(stage):
         raise ValueError("Mismatched event")
     api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
     directory = Path(env["RUNNER_TEMP"])
-    packet_file = directory / "packet.json"
     result_file = directory / "review.json"
     if stage == "collect":
-        _, packet = review_context(api, event, bot)
-        write_inputs(packet, directory)
+        _, metadata = review_context(api, event, bot)
+        write_inputs(metadata, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
     elif stage == "validate":
-        packet = json.loads(packet_file.read_text())
-        result = read_result(directory / "codex-output.json", packet)
+        metadata = read_metadata(directory)
+        result = read_result(directory / "codex-output.json", metadata)
         result_file.write_text(
-            json.dumps({"fingerprint": fingerprint(packet, result), "result": result})
+            json.dumps({"fingerprint": fingerprint(metadata, result), "result": result})
         )
     elif stage == "deliver":
         if env["ISSUED_APP_SLUG"] != env["APP_SLUG"]:

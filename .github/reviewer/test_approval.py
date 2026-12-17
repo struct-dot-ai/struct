@@ -53,7 +53,8 @@ class Delivery(unittest.TestCase):
                     "commit_id": HEAD, "id": 20}
 
         current = dict(PR, changed_files=len(packet["files"]))
-        with patch("run.review_context", return_value=(Revision.from_pr(current), packet)), \
+        with patch("run.delivery_files", return_value=packet), \
+                patch("run.review_context", return_value=(Revision.from_pr(current), packet)), \
                 patch("run.current_pr", return_value=current):
             self.assertEqual(run.deliver(API(), command(), BOT, bundle, send,
                                          approvals=enabled), 20)
@@ -122,7 +123,8 @@ class Delivery(unittest.TestCase):
         result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
         bundle = {"fingerprint": run.fingerprint(packet, result), "result": result}
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
-        with patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
+        with patch("run.delivery_files", return_value=packet), \
+                patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
                 patch("run.current_pr", side_effect=[PR, newer]), \
                 patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
             api.get.return_value = RULES
@@ -140,7 +142,6 @@ class Delivery(unittest.TestCase):
             self.assertTrue(self.submit(
                 result=result, checks=checks, threads=[{"isResolved": False}],
                 files=[file("docs/guide.mdx"), file("engineering/architecture/cli.md")],
-                omitted_files=["src/other.py"],
             ))
 
     def test_ineligible_requests_only_comment(self):
@@ -151,7 +152,6 @@ class Delivery(unittest.TestCase):
             dict(files=[file(lines=1000)]),
             dict(result=dict(sample_result(), findings=[finding()])),
             dict(result=dict(sample_result(), complete=False)),
-            dict(result=dict(sample_result(), routine=False)),
             dict(result=dict(sample_result(), event="APPROVE")),
         ):
             with self.subTest(keys=list(change)):

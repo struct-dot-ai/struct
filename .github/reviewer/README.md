@@ -1,7 +1,7 @@
 # Running Struct Review
 
 The [workflow](../workflows/struct-review.yml) uses a read-only Codex Action with
-the Azure OpenAI Responses API. The trusted Python collector builds the input.
+the Azure OpenAI Responses API. The reviewer reads the three-dot diff and follows source references directly in Git.
 A separate policy validates the output and decides whether the GitHub App may
 approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 
@@ -69,7 +69,7 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
 | Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
-| Provider outage, excessive diff or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |
+| Provider outage, incomplete review or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |
 
 The trusted workflow checks out the base SHA only. It checks the live main ref
 during collection and delivery. GitHub can retain an older base SHA on a PR.
@@ -82,9 +82,13 @@ delivery. Check the delivery step and GitHub receipt rather than relying on the 
 The GitHub job group coalesces duplicate triggers. Superseded inputs are discarded on
 collection and delivery. An in-flight provider call may finish after a push.
 
-Review packets above 320,000 serialized characters require manual inspection. Partial
-base file excerpts are labelled. An omitted reference only blocks review when it leaves
-a material question unanswered. All changed patches must be complete.
+The workflow checks out the trusted base and fetches the proposed commit into
+a separate ref. It verifies both SHAs before review. Codex reads Git directly
+and uses separate files for the PR description, discussion, checks, previous
+decisions and documentation paths. No source or diff is bundled into these files.
+The reviewer must inspect the entire change, even above the approval threshold.
+Delivery checks GitHub's current hunks for placement and completeness. Missing
+patches prevent approval. A large diff can still receive feedback.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.

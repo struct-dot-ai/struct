@@ -111,7 +111,7 @@ class TrialEvents(unittest.TestCase):
                     run, "GitHub", return_value=api
                 ):
                     run.main("collect")
-                packet = json.loads((directory / "packet.json").read_text())
+                packet = transport.read_metadata(directory)
                 self.assertEqual(packet["head_sha"], HEAD)
                 self.assertEqual(packet["trusted"], repo_id == REPO["id"])
                 self.assertEqual((directory / "output").read_text(), "eligible=true\n")
@@ -454,8 +454,9 @@ class Flow(unittest.TestCase):
 
     def test_partial_files(self):
         self.api.pr["changed_files"] = 2
+        revision, metadata = self.collect()
         with self.assertRaisesRegex(ValueError, "Incomplete"):
-            self.collect()
+            context.delivery_files(self.api, revision, metadata)
 
     def test_outage_and_write_scope(self):
         with (
@@ -482,28 +483,20 @@ class Flow(unittest.TestCase):
                     },
                 )
 
-    def test_base_mapping_overrides_proposed_removal(self):
-        with tempfile.TemporaryDirectory() as base:
-            root = Path(base)
-            page = root / "engineering/product/task.md"
-            page.parent.mkdir(parents=True)
-            page.write_text(
-                "---\ncovers:\n  - src/task.py\n---\n# Task\nA prior guarantee."
-            )
-            data = context.references(
-                root,
-                [
-                    FILE,
-                    {"filename": "engineering/product/task.md", "status": "removed"},
-                ],
-            )
-            self.assertEqual(
-                data["mapped_pages"]["src/task.py"], ["engineering/product/task.md"]
-            )
-            self.assertIn(
-                "A prior guarantee.",
-                data["base_content"]["engineering/product/task.md"],
-            )
+    def test_large_changes_need_no_patch_download_before_analysis(self):
+        self.api.rows.pop("pulls/3/files")
+        self.api.pr["body"] = "x" * 60_000
+        self.api.rows["issues/3/comments"] = [
+            dict(id=i, body="y" * 60_000, html_url=f"https://example.org/{i}", user=AUTHOR)
+            for i in range(1, 8)
+        ]
+        revision, metadata = self.collect()
+        self.assertNotIn("files", metadata)
+        self.assertGreater(len(json.dumps(metadata)), 320_000)
+        self.api.rows["pulls/3/files"] = [dict(FILE, patch="@@ -1 +1 @@\n-old\n+" + "z" * 400_000)]
+        ready = context.delivery_files(self.api, revision, metadata)
+        self.assertGreater(len(ready["files"][0]["patch"]), 400_000)
+        self.assertNotIn("files", metadata)
 
     def test_diff_hunks(self):
         data = "@@ -1,2 +1,2 @@\n---literal\n+++literal\n ok\n@@ -10 +10 @@\n-old\n+new\n\\ No newline at end of file"
@@ -539,6 +532,7 @@ class Flow(unittest.TestCase):
             inline, deferred, dict(finding("INFO", ""), key="overall", body="Check the related guide."),
         ]
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         fields, approved, adverse = run.payload(revision, PR, packet, result, "1", policy=self.fail)
         self.assertTrue(adverse)
         self.assertFalse(approved)
@@ -559,6 +553,7 @@ class Flow(unittest.TestCase):
         self.api.rows["pulls/3/files"] = [dict(FILE, filename=path) for path in paths]
         self.api.pr["changed_files"] = len(paths)
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         result = sample_result()
         result["summary"] = "Checked routing assertions and installed command coverage."
         row = result["requirements"][0]
@@ -608,6 +603,7 @@ class Flow(unittest.TestCase):
         }
         result["decisions"] = [choice]
         revision, packet = self.collect()
+        packet = context.delivery_files(self.api, revision, packet)
         first = run.payload(revision, PR, packet, result, "1")
         self.assertEqual(len(first["comments"]), 1, first["body"][:260])
         self.assertIn("I confirm P1.", first["comments"][0]["body"])
@@ -637,6 +633,7 @@ class Flow(unittest.TestCase):
     def test_manual_comment_replay_and_distinct_request(self):
         event = command()
         rev, data = self.collect(event)
+        data = context.delivery_files(self.api, rev, data)
         fields = run.payload(rev, PR, data, {}, context.trigger_id(event))
         self.api.rows["pulls/3/reviews"].append(
             {
@@ -706,39 +703,3 @@ class Flow(unittest.TestCase):
         self.assertEqual(
             [n["decision_hash"] for n in replies], ["1" * 64, "2" * 64, ""]
         )
-
-    def test_base_excerpts_retain_change_and_test_context(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            page = root / "engineering/product/task.md"
-            page.parent.mkdir(parents=True)
-            page.write_text(
-                "---\ncovers:\n  - src/task.py\n---\n# Task\n\nSee the test `test_delay`.\n\nVerified by: [test.py](../../test.py)"
-            )
-            (root / "src").mkdir()
-            (root / "src/task.py").write_text(
-                "\n" * 4 + "timeout = 5\n" + "# padding\n" * 8000
-            )
-            (root / "test.py").write_text(
-                "# padding\n" * 8000 + "def test_delay():\n    assert timeout == 5\n"
-            )
-            result = context.references(root, [FILE])
-            self.assertIn("timeout = 5", result["base_excerpts"]["src/task.py"])
-            self.assertIn("assert timeout == 5", result["base_excerpts"]["test.py"])
-            self.assertEqual(set(result["omitted_files"]), {"src/task.py", "test.py"})
-
-    def test_server_evidence_from_multiline_citation(self):
-        packet = context.references(
-            context.ROOT,
-            [
-                {
-                    "filename": "crates/struct-server/src/main.rs",
-                    "patch": "@@ -30 +30 @@",
-                }
-            ],
-        )
-        path = "crates/struct-server/tests/server.rs"
-        selected = packet["base_content"].get(path) or packet["base_excerpts"].get(
-            path, ""
-        )
-        self.assertIn("each_role_runs_only_its_own_part", selected)

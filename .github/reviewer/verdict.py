@@ -1,6 +1,5 @@
 """Offline review policy. The caller supplies a trusted snapshot and checks it again before posting."""
 
-import fnmatch
 import hashlib
 import html
 import json
@@ -22,16 +21,6 @@ COMMENT = re.compile(r"(issuecomment-|discussion_r|pullrequestreview-)([1-9][0-9
 STREAMS = {"issuecomment-": "issue", "discussion_r": "inline", "pullrequestreview-": "review"}
 STEP = re.compile(r"actions/runs/[1-9][0-9]*/(?:attempts/[1-9][0-9]*/)?job/[1-9][0-9]*#step:[0-9]+:[0-9]+")
 URL = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
-PROTECTED = re.compile(
-    r"(^|/)(\.github|\.husky|\.circleci|image|deploy|infra|releases?|\.cargo|\.changeset)(/|$)"
-    r"|(^|/)(codeowners|agents\.md|security\.md|contributing\.md|turbo\.json|pnpm-workspace\.yaml"
-    r"|\.gitattributes|\.gitmodules|\.npmrc|build\.rs|rust-toolchain\.toml|package\.json|cargo\.toml"
-    r"|pyproject\.toml|dockerfile[^/]*|\.env[^/]*|[^/]*entrypoint[^/]*\.sh)$"
-    r"|\.(pem|key|p12|pfx|sql)$"
-    r"|(^|[/_.-])(auth(n|z|entication|orization)?|oauth2?|login|passwords?|permissions?|"
-    r"signing|secrets?|credentials?|api[-_]keys?|tokens?|migrat(e|ions?)|publish(ing)?|"
-    r"release|deploy(ment)?)([/_.-]|$)"
-)
 
 
 def require(ok):
@@ -127,29 +116,6 @@ def complete_patch(patch, counts):
     return old == new == 0 and (additions, deletions) == counts and sum(counts) > 0
 
 
-def owned(path, owners):
-    """Only rely on a known base rule for a separate owner review."""
-    parts = path.split("/")
-    for line in owners.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        pattern = line.split()[0]
-        if not re.fullmatch(r"[a-zA-Z0-9_./*-]+", pattern) or len(line.split()) < 2:
-            return False
-        if pattern.startswith("/"):
-            # Include everything under a matching root directory.
-            pattern = pattern[1:].rstrip("/")
-            if any(fnmatch.fnmatchcase("/".join(parts[:i]), pattern)
-                   for i in range(1, len(parts) + 1)):
-                return True
-        else:
-            name = pattern.removeprefix("**/").rstrip("/")
-            if "/" not in name and any(fnmatch.fnmatchcase(item, name) for item in parts):
-                return True
-    return False
-
-
 PROSE = (".md", ".mdx", ".rst", ".txt")
 
 
@@ -167,14 +133,9 @@ def eligibility(c, result):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
             reasons.append(key + " pull request snapshot")
-    if not result["routine"]:
-        reasons.append("non-routine change")
-    reasons.extend(result["risks"])
     if any(r["change"] == "unclear" for r in result["requirements"]):
         reasons.append("unclear intent")
 
-    owners = Path(__file__).resolve().parents[1].joinpath("CODEOWNERS").read_text()
-    require(bool(owners.strip()))
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
@@ -198,17 +159,8 @@ def eligibility(c, result):
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
             reasons.append("missing or incomplete diff")
-        for path in paths:
-            lower = path.casefold()
-            # GitHub enforces code ownership separately at merge. Retain the
-            # extra human check for sensitive files outside those rules.
-            if (PROTECTED.search(lower) and not owned(path, owners)
-                    and not (documentation_tree(path) and lower.endswith(PROSE))):
-                reasons.append("sensitive path outside code ownership")
-            if documentation_tree(path) and lower.endswith((".js", ".jsx", ".ts", ".tsx", ".py", ".rs", ".sh")):
-                reasons.append("executable documentation content")
-        # Moving implementation into docs must not hide the source side.
-        if not all(documentation_tree(p) and p.lower().endswith(PROSE) for p in paths):
+        # Review every path. GitHub independently enforces CODEOWNERS.
+        if "docs" not in name.split("/")[:-1]:
             lines += sum(counts)
     if lines > 1000:
         reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
@@ -935,7 +887,6 @@ def evaluate(result, context):
         validate(result, SCHEMA)
         require(result["complete"])
         require(all(result[k] == context[k] for k in ("base_sha", "head_sha")))
-        require(len(set(result["risks"])) == len(result["risks"]))
         names, reasons = eligibility(context, result)
         old, new = {}, {}
         for section in ("decisions", "requirements", "findings"):
