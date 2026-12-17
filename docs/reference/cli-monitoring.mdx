@@ -137,9 +137,9 @@ struct synthetic-monitors update <id> --no-headers
 
 Everything but `list` and `get` needs the configure permission.
 
-## Dashboards
+## Dashboards (preview)
 
-CLI **6.1.0 or newer**. A dashboard is a versioned JSON document (format `struct.dashboard/v1`) of panels over the telemetry your services send to Struct. A new dashboard you create with your own login is private to you; one an API key creates is shared with your team.
+CLI **6.1.0 or newer**. A dashboard is a versioned JSON document (format `struct.dashboard/v1`) of panels over the telemetry your services send to Struct. Dashboards are in preview: in a workspace without them, every command fails with `dashboards_disabled`. A new dashboard you create with your own login is private to you; one an API key creates is shared with your team.
 
 | Command | What it does |
 | ------- | ------------ |

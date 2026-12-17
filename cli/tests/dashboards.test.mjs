@@ -148,13 +148,24 @@ const saveResult = (extra) => ({
 
 /** A fake of the dashboard routes: one store per test, the requests it saw, and switches. */
 function fakeDashboards() {
-  const state = { dashboards: [], seen: [], invalid: false, drop: false };
+  const state = { dashboards: [], seen: [], disabled: false, invalid: false, drop: false };
   const find = (idOrSlug, { slug = true } = {}) =>
     state.dashboards.find((d) => d.id === idOrSlug || (slug && d.slug === idOrSlug));
   struct.state.api = async ({ method, path: requestPath, query, body, grant }) => {
     if (!requestPath.startsWith('/api/dashboards')) return undefined;
     if (!grant) return { status: 401, body: { detail: 'Unauthorized' } };
     state.seen.push({ method, path: requestPath, query: Object.fromEntries(query), body });
+    if (state.disabled) {
+      return {
+        status: 404,
+        body: {
+          detail: {
+            code: 'dashboards_disabled',
+            message: 'Dashboards are not enabled for this workspace.',
+          },
+        },
+      };
+    }
     if (state.drop && method !== 'GET') return { drop: true };
     const notFound = {
       status: 404,
@@ -303,10 +314,22 @@ async function documentFile(text = DOCUMENT, name = 'dashboard.json') {
 
 const saves = () => store.seen.filter((r) => r.method !== 'GET');
 
+test('a workspace without dashboards keeps the server refusal', async () => {
+  store.disabled = true;
+  const off = await json(['dashboards', 'list']);
+  assert.equal(off.code, 1);
+  assert.deepEqual(off.data.error, {
+    code: 'dashboards_disabled',
+    message: 'Dashboards are not enabled for this workspace.',
+  });
+  assert.equal(store.seen.length, 1);
+});
+
 test('dashboard help explains validation without a workspace feature gate', async () => {
   const help = await runCli(['dashboards', '--help'], opts());
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /dashboard_invalid/);
+  assert.match(help.stdout, /During preview, dashboard availability depends on your workspace/);
   assert.doesNotMatch(help.stdout, /dashboards_disabled|dashboards are in preview/i);
   assert.deepEqual(store.seen, []);
 });
