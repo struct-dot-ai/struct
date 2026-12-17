@@ -122,10 +122,11 @@ class PolicyTests(unittest.TestCase):
                 "Product docs",
                 "Architecture docs",
                 "Live evidence",
-                "No new product",
+                "<details><summary>Verification</summary>",
                 "4.99 seconds",
             ):
                 self.assertIn(expected, output["summary"])
+            self.assertNotIn("| Decision |", output["summary"])
             self.assertEqual(self.result, before)
             self.assertEqual(output, evaluate(before, snapshot()))
 
