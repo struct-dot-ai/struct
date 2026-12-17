@@ -452,6 +452,53 @@ class Flow(unittest.TestCase):
             self.collect()
         self.assertEqual(self.collect(command())[1]["prior_review_id"], 55)
 
+    def test_context_budget_preserves_diff_pages_and_discussion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            page = "engineering/product/task.md"
+            source = "---\ncovers:\n  - src/task.py\n---\n# Task\nSee [test](../../test.py)"
+            (root / page).parent.mkdir(parents=True)
+            (root / page).write_text(source)
+            (root / "src").mkdir()
+            (root / FILE["filename"]).write_text("old\n" * 10_000)
+            (root / "test.py").write_text("assert task()\n" * 300)
+            files = self.api.rows["pulls/3/files"]
+            files[0]["patch"] += "x" * 316_000
+            self.api.rows["issues/3/comments"].append(
+                {"id": 7, "user": OWNER, "body": "Keep this.", "html_url": "example"}
+            )
+
+            def collect():
+                return context.review_context(self.api, self.event, BOT, root=root)[1]
+
+            packet = collect()
+            self.assertLessEqual(len(json.dumps(packet)), context.MAX_BYTES)
+            self.assertEqual(packet["files"], files)
+            self.assertFalse(packet["incomplete"])
+            self.assertEqual(packet["comments"][0]["body"], "Keep this.")
+            self.assertEqual(packet["mapped_pages"][FILE["filename"]], [page])
+            self.assertEqual(packet["base_content"], {page: source})
+            self.assertIn(FILE["filename"], packet["base_excerpts"])
+            self.assertEqual(packet["omitted_files"], [FILE["filename"], "test.py"])
+            self.assertEqual(collect(), packet)
+
+            # Leave exactly enough room for the required packet, including omissions.
+            packet["base_excerpts"] = {}
+            self.api.pr["body"] += "x" * (context.MAX_BYTES - len(json.dumps(packet)))
+            required = collect()
+            self.assertEqual(len(json.dumps(required)), context.MAX_BYTES)
+            self.assertEqual(required["base_excerpts"], {})
+            self.assertEqual(required["base_content"], {page: source})
+            self.assertEqual(required["omitted_files"], packet["omitted_files"])
+            self.api.pr["body"] += "x"
+            with self.assertRaisesRegex(ValueError, "Review context exceeds"):
+                collect()
+
+    def test_oversized_diff_still_rejected(self):
+        self.api.rows["pulls/3/files"][0]["patch"] = "x" * context.MAX_BYTES
+        with self.assertRaisesRegex(ValueError, "Diff exceeds"):
+            self.collect()
+
     def test_partial_files(self):
         self.api.pr["changed_files"] = 2
         with self.assertRaisesRegex(ValueError, "Incomplete"):

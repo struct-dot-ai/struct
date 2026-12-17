@@ -139,6 +139,40 @@ def references(root, files):
     }
 
 
+def _trim_optional(context):
+    """Keep the longest fitting prefix of optional references, changed paths first."""
+    content = context["base_content"]
+    excerpts = context["base_excerpts"]
+    mapping = context["mapped_pages"]
+    pages = {page for matches in mapping.values() for page in matches}
+    paths = dict.fromkeys([*mapping, *excerpts, *content])
+    optional = [
+        path for path in paths
+        if path not in pages and (path in content or path in excerpts)
+    ]
+
+    def candidate(keep):
+        drop = set(optional[keep:])
+        # Excerpt paths are already marked as omitted by references().
+        omitted = [path for path in optional[keep:] if path in content]
+        return {
+            **context,
+            "base_content": {p: v for p, v in content.items() if p not in drop},
+            "base_excerpts": {p: v for p, v in excerpts.items() if p not in drop},
+            "omitted_files": context["omitted_files"] + omitted,
+        }
+
+    # Include JSON escaping and omission markers without serializing once per file.
+    low, high = 0, len(optional)
+    while low < high:
+        keep = (low + high + 1) // 2
+        if len(json.dumps(candidate(keep))) <= MAX_BYTES:
+            low = keep
+        else:
+            high = keep - 1
+    return candidate(low)
+
+
 def current_pr(api, number):
     """Bind the PR diff to the workflow checkout even when GitHub caches base.sha."""
     def ready():
@@ -359,9 +393,11 @@ def review_context(api, event, bot, *, root=ROOT):
         **references(root, files),
     )
     if len(json.dumps(context)) > MAX_BYTES:
-        raise ValueError(
-            "Review context exceeds the static review budget. Require human review."
-        )
+        context = _trim_optional(context)
+        if len(json.dumps(context)) > MAX_BYTES:
+            raise ValueError(
+                "Review context exceeds the static review budget. Require human review."
+            )
     latest = current_pr(api, number)
     revision.check_current(latest)
     return revision, context
