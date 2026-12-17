@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { exploreHref } from 'struct-web-ui/explore';
+import { starterSpans } from 'struct-web-ui';
 import { App } from './App';
 import { json, ME, stubServer, type SentRequest } from './test/server';
 
@@ -253,7 +255,7 @@ describe('App', () => {
     ]);
   });
 
-  it('opens Recent spans from the header, and the next key reads only its own spans', async () => {
+  it('opens Explore from the header, keeps the old spans address, and the next key reads only its own spans', async () => {
     const sent = stubServer((request) => {
       if (readsSpans(request)) {
         return spansFor(bearer(request) === `Bearer ${KEY}` ? 'GET /first-key' : 'GET /other-key');
@@ -272,44 +274,51 @@ describe('App', () => {
       ['{struct}', '/'],
       ['Services', '/services'],
       ['Dashboards', '/dashboards'],
-      ['Explore', '/explore/spans'],
+      ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
     ]);
 
     fireEvent.click(within(pages).getByRole('link', { name: 'Explore' }));
-    expect(await screen.findByRole('heading', { name: 'Recent spans' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Explore' })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/explore');
+
+    // The spans page's old address opens the Traces tab's spans over the last hour.
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    window.history.replaceState(null, '', '/explore/spans');
+    signIn(KEY);
     expect(await screen.findByText('GET /first-key')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/explore');
+    expect(screen.getByRole('tab', { name: 'Traces' })).toHaveAttribute('aria-selected', 'true');
     const read = sent.length;
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+    window.history.replaceState(null, '', '/explore/spans');
     signIn(OTHER_KEY);
     expect(await screen.findByText('GET /other-key')).toBeInTheDocument();
-    expect(window.location.pathname).toBe('/explore/spans');
     expect(screen.queryByText('GET /first-key')).not.toBeInTheDocument();
     const after = sent.slice(read);
     expect(after.map(bearer)).toEqual(after.map(() => `Bearer ${OTHER_KEY}`));
   });
 
-  it('opens no page for an Explore link, and reads the spans page’s own document whatever its link says', async () => {
-    const document = encodeURIComponent(JSON.stringify({ kind: 'query', result: 'raw' }));
-    window.history.replaceState(null, '', `/explore?q=${document}`);
+  it('opens an Explore link on its own document, and the old spans address on the last hour of spans', async () => {
+    const linked = { ...starterSpans({ last: '5m' }), kind: 'query' as const };
+    window.history.replaceState(null, '', exploreHref(linked));
     const sent = stubServer((request) =>
       readsSpans(request) ? spansFor('GET /cart') : struct(request)
     );
     render(<App />);
     signIn(KEY);
-    expect(await screen.findByText('There is no page here')).toBeInTheDocument();
-    expect(sent.map(({ url }) => url)).toEqual(['/api/me']);
+    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
+    expect(sent.filter(readsSpans).map(({ body }) => body)).toEqual([{ document: linked }]);
 
     fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
-    window.history.replaceState(null, '', `/explore/spans?q=${document}&range=5m`);
+    const read = sent.length;
+    window.history.replaceState(null, '', `/explore/spans?q=${encodeURIComponent('{}')}&range=5m`);
     signIn(KEY);
-    expect(await screen.findByText('GET /cart')).toBeInTheDocument();
-    const reads = sent.filter(readsSpans);
-    expect(reads).toHaveLength(1);
-    expect(reads[0].body).toEqual({
-      document: expect.objectContaining({ range: { last: '1h' }, result: 'raw' }),
+    await waitFor(() => expect(sent.slice(read).filter(readsSpans)).toHaveLength(1));
+    expect(sent.slice(read).filter(readsSpans)[0].body).toEqual({
+      document: starterSpans({ last: '1h' }),
     });
   });
 });

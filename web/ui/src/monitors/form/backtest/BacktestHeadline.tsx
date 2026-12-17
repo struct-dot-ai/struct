@@ -13,7 +13,7 @@
  *     in the last 7d."
  */
 
-import type { MonitorPreviewResult } from '../backtest/models';
+import type { MonitorPreviewResult } from './models';
 import {
   formatDurationSeconds,
   formatIncidentValue,
