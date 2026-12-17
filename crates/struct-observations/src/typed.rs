@@ -219,6 +219,34 @@ pub fn binding_id(encoding_id: &[u8; 32], binding: &Binding<'_>) -> u64 {
     first_eight(digest)
 }
 
+/// The binding last hashed, kept while a batch's rows are written: its rows almost always name
+/// one binding, so [`binding_id`] runs once for them, not once per row.
+struct LastBinding<'a> {
+    encoding_id: [u8; 32],
+    binding: Binding<'a>,
+    id: u64,
+}
+
+/// [`binding_id`], reusing `last` when the encoding and binding are the ones it was computed for.
+fn binding_id_reusing<'a>(
+    last: &mut Option<LastBinding<'a>>,
+    encoding_id: &[u8; 32],
+    binding: &Binding<'a>,
+) -> u64 {
+    match last {
+        Some(known) if known.encoding_id == *encoding_id && known.binding == *binding => known.id,
+        _ => {
+            let id = binding_id(encoding_id, binding);
+            *last = Some(LastBinding {
+                encoding_id: *encoding_id,
+                binding: *binding,
+                id,
+            });
+            id
+        }
+    }
+}
+
 fn canonical_value(digest: &mut Sha256, value: Value<'_>) {
     match value {
         Value::Int(number) => {
@@ -481,42 +509,62 @@ impl Slot {
     }
 }
 
+/// Each field's slot, in the encoding's field order: at most [`MAX_FIELDS`], held in place so a
+/// row's slots cost no allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slots {
+    slots: [Slot; MAX_FIELDS],
+    len: usize,
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [Slot];
+
+    fn deref(&self) -> &[Slot] {
+        &self.slots[..self.len]
+    }
+}
+
 /// Each field's slot, in the encoding's field order; `None` when the encoding has more than
 /// [`MAX_FIELDS`] fields, which the typed tables cannot store.
 ///
 /// Any definition's fields, in order: a span encoding's name carrier keeps its slot and state
 /// position, as the API's slot assignment gives it one.
 pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Vec<Slot>> {
+    inline_slots(fields).map(|slots| slots.to_vec())
+}
+
+fn inline_slots(fields: &[(String, ValueType)]) -> Option<Slots> {
     if fields.len() > MAX_FIELDS {
         return None;
     }
+    let mut out = Slots {
+        slots: [Slot::Int(0); MAX_FIELDS],
+        len: fields.len(),
+    };
     let mut counts = [0usize; 4];
     let mut tail = [0usize; 4];
-    Some(
-        fields
-            .iter()
-            .enumerate()
-            .map(|(position, (_, kind))| {
-                let count = if position < HEAD_FIELDS {
-                    &mut counts[*kind as usize]
-                } else {
-                    &mut tail[*kind as usize]
-                };
-                let index = *count;
-                *count += 1;
-                match (position < HEAD_FIELDS, kind) {
-                    (true, ValueType::Int) => Slot::Int(index),
-                    (true, ValueType::Float) => Slot::Float(index),
-                    (true, ValueType::Bool) => Slot::Bool(index),
-                    (true, ValueType::String) => Slot::Str(index),
-                    (false, ValueType::Int) => Slot::TailInt(index),
-                    (false, ValueType::Float) => Slot::TailFloat(index),
-                    (false, ValueType::Bool) => Slot::TailBool(index),
-                    (false, ValueType::String) => Slot::TailStr(index),
-                }
-            })
-            .collect(),
-    )
+    for (position, (_, kind)) in fields.iter().enumerate() {
+        let head = position < HEAD_FIELDS;
+        let count = if head {
+            &mut counts[*kind as usize]
+        } else {
+            &mut tail[*kind as usize]
+        };
+        let index = *count;
+        *count += 1;
+        out.slots[position] = match (head, kind) {
+            (true, ValueType::Int) => Slot::Int(index),
+            (true, ValueType::Float) => Slot::Float(index),
+            (true, ValueType::Bool) => Slot::Bool(index),
+            (true, ValueType::String) => Slot::Str(index),
+            (false, ValueType::Int) => Slot::TailInt(index),
+            (false, ValueType::Float) => Slot::TailFloat(index),
+            (false, ValueType::Bool) => Slot::TailBool(index),
+            (false, ValueType::String) => Slot::TailStr(index),
+        };
+    }
+    Some(out)
 }
 
 /// Which columns a batch's inserts of one typed table name. `Head` is every column the tables had
@@ -554,9 +602,10 @@ const fn with_tail<const N: usize, const M: usize>(
     out
 }
 
-/// Whether any of these definitions' fields go past the head.
+/// Whether any of these definitions' fields go past the head. A definition of more than
+/// [`MAX_FIELDS`] fields is refused, so it writes no row and leaves the layout as it is.
 fn needs_tail<'f>(mut fields: impl Iterator<Item = &'f [(String, ValueType)]>) -> Layout {
-    if fields.any(|fields| fields.len() > HEAD_FIELDS) {
+    if fields.any(|fields| (HEAD_FIELDS + 1..=MAX_FIELDS).contains(&fields.len())) {
         Layout::Tail
     } else {
         Layout::Head
@@ -672,7 +721,7 @@ fn slotted_values<'a>(
     fields: &[(String, ValueType)],
     values: &[FieldValue<'a>],
 ) -> Option<Slotted<'a>> {
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     if slots.len() != values.len() {
         return None;
     }
@@ -771,10 +820,11 @@ const ZERO_TRACE: [u8; 16] = [0; 16];
 const ZERO_SPAN: [u8; 8] = [0; 8];
 
 /// Append one event's row; `false`, writing nothing, when it cannot be stored (see [`slotted`]).
-fn write_event_row(
+fn write_event_row<'a>(
     out: &mut Vec<u8>,
     batch: &BatchContext,
-    input: &LogInput<'_, '_>,
+    input: &LogInput<'_, 'a>,
+    last_binding: &mut Option<LastBinding<'a>>,
     layout: Layout,
 ) -> bool {
     let Some(values) = slotted(input) else {
@@ -785,7 +835,8 @@ fn write_event_row(
     string(out, &batch.service_name);
     out.extend_from_slice(&encoding_number(&input.entry.encoding_id).to_le_bytes());
     out.extend_from_slice(
-        &binding_id(&input.entry.encoding_id, &input.entry.binding).to_le_bytes(),
+        &binding_id_reusing(last_binding, &input.entry.encoding_id, &input.entry.binding)
+            .to_le_bytes(),
     );
     out.extend_from_slice(&batch.resource_id.to_le_bytes());
     // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
@@ -1073,9 +1124,18 @@ pub fn write_events_except(
     let mut out = names_and_types(batch.prefix.columns, event_columns(plan.layout));
     out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     let mut rows = 0;
+    let mut last_binding = None;
     for input in plan.insert_inputs(index) {
         let position = u16::try_from(inputs[input].position).unwrap_or(u16::MAX);
-        if !skip(position) && write_event_row(&mut out, batch, &inputs[input], plan.layout) {
+        if !skip(position)
+            && write_event_row(
+                &mut out,
+                batch,
+                &inputs[input],
+                &mut last_binding,
+                plan.layout,
+            )
+        {
             rows += 1;
         }
     }
@@ -1091,8 +1151,15 @@ pub fn write_events(
 ) -> Vec<u8> {
     let mut out = names_and_types(batch.prefix.columns, event_columns(plan.layout));
     out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
+    let mut last_binding = None;
     for input in plan.insert_inputs(index) {
-        write_event_row(&mut out, batch, &inputs[input], plan.layout);
+        write_event_row(
+            &mut out,
+            batch,
+            &inputs[input],
+            &mut last_binding,
+            plan.layout,
+        );
     }
     out
 }
@@ -1527,7 +1594,7 @@ fn span_kind_text(kind: SpanKind) -> &'static str {
 
 fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<Vec<u8>> {
     let fields = encoded.fields();
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     let mut out = prefix.to_vec();
     out.extend_from_slice(&encoding_number(&encoded.encoding_id()).to_le_bytes());
     match encoded {
@@ -1580,7 +1647,7 @@ fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<V
         string(&mut out, name);
     }
     leb128(&mut out, slots.len() as u64);
-    for slot in &slots {
+    for slot in slots.iter() {
         string(&mut out, &slot.name());
     }
     string_map(&mut out, &encoded.statics());
@@ -1668,6 +1735,7 @@ pub fn catalog_sources<'r>(
     let mut encodings: Vec<(u64, Encoded<'r>, u32)> = Vec::new();
     let mut bindings: Vec<(u64, &'r [u8; 32], &'r Binding<'r>, u32)> = Vec::new();
     let mut resource: Option<u32> = None;
+    let mut last_binding = None;
     let mut note =
         |encoded: Encoded<'r>, encoding_id: &'r [u8; 32], binding: &'r Binding<'r>, seen: u32| {
             let number = encoding_number(encoding_id);
@@ -1675,7 +1743,7 @@ pub fn catalog_sources<'r>(
                 Some(entry) => entry.2 = entry.2.max(seen),
                 None => encodings.push((number, encoded, seen)),
             }
-            let id = binding_id(encoding_id, binding);
+            let id = binding_id_reusing(&mut last_binding, encoding_id, binding);
             match bindings.iter_mut().find(|(known, _, _, _)| *known == id) {
                 Some(entry) => entry.3 = entry.3.max(seen),
                 None => bindings.push((id, encoding_id, binding, seen)),
@@ -1707,7 +1775,7 @@ pub fn catalog_sources<'r>(
     let mut sources = Vec::new();
     for (id, encoded, seen) in encodings {
         // An encoding whose fields have no slots has no row (`encoding_row`).
-        if slots_of(encoded.fields()).is_some() {
+        if inline_slots(encoded.fields()).is_some() {
             sources.push((
                 CatalogKey {
                     table: ENCODINGS,
@@ -1970,5 +2038,71 @@ mod tail {
             .map(Slot::name)
             .collect();
         assert_eq!(ints[7..], ["Int8", "TailInts.1"]);
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use struct_observation_codec::{Binding, ValueType};
+
+    use super::{binding_id_reusing, slots_of, Slot};
+
+    // Only the last byte of the encoding changes. Comparing the UInt64 catalog
+    // number alone would incorrectly reuse the first ID. These are fixed v1 hashes.
+    #[test]
+    fn reuse_checks_all_32_encoding_bytes() {
+        let binding = Binding {
+            observation_id: "obs_a",
+            overlay_id: None,
+            publication_revision: 3,
+            code_function_name: Some("charge"),
+            code_file_path: Some("app/pay.py"),
+            code_line_number: Some(10),
+        };
+        let mut last = None;
+        let mut encoding = [1; 32];
+        for (tail, expected) in [
+            (1, 5_694_780_865_990_317_780),
+            (1, 5_694_780_865_990_317_780),
+            (2, 4_886_148_383_612_810_756),
+            (1, 5_694_780_865_990_317_780),
+        ] {
+            encoding[31] = tail;
+            assert_eq!(binding_id_reusing(&mut last, &encoding, &binding), expected);
+        }
+    }
+
+    #[test]
+    fn slots_are_numbered_per_type_in_field_order() {
+        let fields: Vec<(String, ValueType)> = [
+            ValueType::String,
+            ValueType::Int,
+            ValueType::Bool,
+            ValueType::Int,
+            ValueType::Float,
+            ValueType::String,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| (format!("f{i}"), kind))
+        .collect();
+        let slots: Vec<Slot> = slots_of(&fields).unwrap();
+        assert_eq!(
+            slots,
+            [
+                Slot::Str(0),
+                Slot::Int(0),
+                Slot::Bool(0),
+                Slot::Int(1),
+                Slot::Float(0),
+                Slot::Str(1),
+            ]
+        );
+        let nine_ints: Vec<(String, ValueType)> =
+            (0..9).map(|i| (format!("i{i}"), ValueType::Int)).collect();
+        assert_eq!(
+            slots_of(&nine_ints).unwrap()[7..],
+            [Slot::Int(7), Slot::TailInt(0)]
+        );
     }
 }
