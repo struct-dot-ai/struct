@@ -240,7 +240,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: WEB_DIR,
         default: "Unset: no web app",
-        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
+        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
     },
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
