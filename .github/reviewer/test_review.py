@@ -45,6 +45,7 @@ class Service:
     def __init__(self):
         self.main = BASE
         self.bases = {}
+        self.deltas = {}
         self.pr = copy.deepcopy(PR)
         self.rows = {
             "pulls/3/reviews": [],
@@ -60,6 +61,8 @@ class Service:
         if path == "git/ref/heads/main":
             return {"object": {"sha": self.main}}
         if path.startswith("compare/"):
+            if path not in self.bases:
+                return self.deltas.get(path, {})
             return {"merge_base_commit": {"sha": self.bases[path]}}
         login = path.split("/")[1]
         return {
@@ -102,15 +105,17 @@ class TrialEvents(unittest.TestCase):
                     "GITHUB_RUN_ATTEMPT": "1",
                     "APP_SLUG": "example",
                     "GITHUB_EVENT_PATH": str(path),
-                    "GITHUB_SHA": BASE,
+                    "GITHUB_SHA": "e" * 40,
+                    "REVIEW_BASE": BASE,
                     "GITHUB_RUN_ID": "100",
                     "RUNNER_TEMP": temp,
                     "GITHUB_OUTPUT": str(directory / "output"),
                 }
                 with patch.dict(os.environ, env, clear=True), patch.object(
                     run, "GitHub", return_value=api
-                ):
+                ) as client:
                     run.main("collect")
+                self.assertEqual(client.call_args.args[0], BASE)
                 packet = transport.read_metadata(directory)
                 self.assertEqual(packet["head_sha"], HEAD)
                 self.assertEqual(packet["trusted"], repo_id == REPO["id"])
@@ -143,6 +148,51 @@ class Flow(unittest.TestCase):
 
     def collect(self, event=None):
         return context.review_context(self.api, event or self.event, BOT)
+
+    def advance_main(self, *files):
+        self.api.main = "e" * 40
+        for base in (BASE, self.api.main):
+            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = "d" * 40
+        delta = dict(status="ahead", merge_base_commit={"sha": BASE}, files=list(files))
+        self.api.deltas[f"compare/{BASE}...{self.api.main}?per_page=1"] = delta
+        return delta
+
+    def test_unrelated_merge_keeps_review_and_ignores_previous_skip_notice(self):
+        self.api.rows["pulls/3/files"][0]["filename"] = ".github/reviewer/status.py"
+        _, packet = self.collect()
+        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
+        self.advance_main(dict(filename="crates/sil-core/tests/contract_fixtures.rs", status="modified"))
+        self.api.rows["issues/3/comments"].append(dict(
+            user=dict(login="github-actions[bot]", type="Bot"),
+            body="Review skipped.\n\n<!-- struct-review-status -->",
+        ))
+        receipt = {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
+        for base in (BASE, self.api.main):
+            with self.subTest(cached=base == BASE):
+                self.api.pr["base"]["sha"] = base
+                self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, lambda *_: receipt), 9)
+
+    def test_related_incomplete_or_rewritten_base_drops_delivery(self):
+        self.api.rows["pulls/3/files"][0]["filename"] = "docs/guide.md"
+        other = dict(filename="crates/lib.rs", status="modified")
+        for files in ([], [other] * 300, [dict(other, filename="docs/index.md")],
+                      [dict(other, filename="docs-tests/test.py")],
+                      [dict(other, filename=".github/reviewer/run.py")],
+                      [dict(other, filename="engineering/rule.md")],
+                      [dict(other, filename="Cargo.lock")],
+                      [dict(other, status="renamed", previous_filename="docs/old.md")],
+                      [dict(other, status="renamed")]):
+            self.advance_main(*files)
+            with self.assertRaisesRegex(context.Skip, "Main changed"):
+                self.collect()
+        delta = self.advance_main(other)
+        delta["status"] = "diverged"
+        with self.assertRaisesRegex(context.Skip, "Main changed"):
+            self.collect()
+        self.advance_main(other)
+        self.api.bases[f"compare/{self.api.main}...{HEAD}?per_page=1"] = "c" * 40
+        with self.assertRaisesRegex(context.Skip, "diff changed"):
+            self.collect()
 
     def test_cached_base_with_same_diff_uses_current_policy_through_delivery(self):
         old = "d" * 40

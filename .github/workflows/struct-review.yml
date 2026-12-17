@@ -12,7 +12,7 @@ permissions:
   checks: read
 
 jobs:
-  authorize:
+  begin:
     if: >-
       github.repository == 'struct-dot-ai/struct' && contains(fromJSON('["feedback","approve"]'), vars.STRUCT_REVIEW_MODE) &&
       github.run_attempt == 1 &&
@@ -27,31 +27,13 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    outputs:
-      target: ${{ steps.authorize.outputs.target }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-          submodules: false
-      - id: authorize
-        name: Select the authorized revision before allocating a check
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -B .github/reviewer/status.py authorize
-
-  begin:
-    needs: authorize
-    if: needs.authorize.outputs.target != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
       issues: write
       checks: write
     outputs:
+      target: ${{ steps.start.outputs.target }}
       head: ${{ steps.start.outputs.head }}
       check: ${{ steps.start.outputs.check }}
       reaction: ${{ steps.start.outputs.reaction }}
@@ -65,7 +47,6 @@ jobs:
         name: Authorize maintainer and mark the requested head in progress
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ needs.authorize.outputs.target }}
         run: python3 -B .github/reviewer/status.py begin
 
   feedback:
@@ -73,6 +54,7 @@ jobs:
     if: needs.begin.result == 'success' && needs.begin.outputs.head != '' && github.run_attempt == 1
     outputs:
       review_state: ${{ steps.deliver.outputs.review_state }}
+      skip_code: ${{ steps.deliver.outputs.skip_code || steps.source.outputs.skip_code || steps.collect.outputs.skip_code || steps.policy.outputs.skip_code }}
     # Serialize collection through delivery. Each fresh review must see the
     # preceding receipt before it decides whether to supersede an approval.
     concurrency:
@@ -85,16 +67,37 @@ jobs:
       STRUCT_REVIEW_MODE: ${{ vars.STRUCT_REVIEW_MODE }}
       APP_SLUG: ${{ vars.STRUCT_REVIEW_APP_SLUG }}
     steps:
+      - id: base
+        name: Pin trusted main when the analysis runner starts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ steps.base.outputs.sha }}
           persist-credentials: false
           submodules: false
           fetch-depth: 0
+      - id: policy
+        name: Check workflow continuity before loading review inputs
+        run: |
+          set -euo pipefail
+          if git merge-base --is-ancestor "$GITHUB_SHA" HEAD &&
+             git diff --quiet "$GITHUB_SHA" HEAD -- .github/workflows/struct-review.yml; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip_code=workflow" >> "$GITHUB_OUTPUT"
+          fi
       - id: collect
+        if: steps.policy.outputs.current == 'true'
         name: Authorize request and read PR metadata
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_BASE: ${{ steps.base.outputs.sha }}
           REVIEW_HEAD: ${{ needs.begin.outputs.head }}
         run: python3 -B .github/reviewer/run.py collect
       - name: Fetch the proposed commit with read-only access
@@ -150,17 +153,19 @@ jobs:
         if: steps.source.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_BASE: ${{ steps.base.outputs.sha }}
           REVIEW_TOKEN: ${{ steps.app.outputs.token }}
           ISSUED_APP_SLUG: ${{ steps.app.outputs.app-slug }}
         run: python3 -B .github/reviewer/run.py deliver
 
   finish:
-    needs: [authorize, begin, feedback]
-    if: always() && github.run_attempt == 1 && needs.authorize.outputs.target != ''
+    needs: [begin, feedback]
+    if: always() && github.run_attempt == 1 && (needs.begin.outputs.target != '' || needs.begin.result == 'failure' || needs.begin.result == 'cancelled')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
       issues: write
       checks: write
     steps:
@@ -172,7 +177,8 @@ jobs:
       - name: Report the verified outcome on the PR
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ needs.authorize.outputs.target }}
+          TARGET: ${{ needs.begin.outputs.target }}
+          SKIP_CODE: ${{ needs.feedback.outputs.skip_code }}
           COMMENT_ID: ${{ github.event.comment.id }}
           CHECK_ID: ${{ needs.begin.outputs.check }}
           REACTION_ID: ${{ needs.begin.outputs.reaction }}

@@ -25,9 +25,15 @@ class Progress(unittest.TestCase):
     @patch("status.change")
     def test_only_authorized_requests_create_checks(self, change):
         api = Service()
-        for request in (command(AUTHOR), command(head="c" * 40)):
+        for request in (command(AUTHOR), command(AUTHOR, head="c" * 40)):
             self.assertEqual(status.begin(api, request, "url"), {})
         change.assert_not_called()
+        self.assertEqual(status.begin(api, command(head="c" * 40), "url"), {})
+        change.assert_called_once()
+        self.assertEqual(change.call_args.args, ("POST", "issues/3/comments"))
+        self.assertIn("no longer the PR head", change.call_args.kwargs["body"])
+        change.reset_mock()
+        api.main = "d" * 40  # Unrelated pushes before startup require no extra runner.
         change.side_effect = [{"id": 6}, {"id": 7}]
         self.assertEqual(status.begin(api, command(), "url"),
                          {"head": HEAD, "check": 6, "reaction": 7})
@@ -62,7 +68,35 @@ class Progress(unittest.TestCase):
                 self.assertEqual(call("POST", "issues/comments/80/reactions", content="+1") in calls,
                                  expected == "success")
                 self.assertEqual(any(c.args[1] == "issues/3/comments" for c in calls),
-                                 expected == "failure")
+                                 expected != "success")
+
+    @patch("status.change")
+    def test_skip_links_request_and_never_echoes_inputs(self, change):
+        for code in (*status.REASONS, "untrusted text"):
+            with self.subTest(code=code):
+                change.reset_mock()
+                status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
+                                            REVIEW_STATE="", JOB_RESULT="success", SKIP_CODE=code))
+                post = change.call_args
+                self.assertEqual(post.args, ("POST", "issues/3/comments"))
+                body = post.kwargs["body"]
+                self.assertIn("#issuecomment-80", body)
+                self.assertIn(status.REASONS.get(code, "No review receipt"), body)
+                self.assertNotIn("untrusted text", body)
+
+    @patch("status.change")
+    def test_three_requests_finalize_their_own_check_and_reaction(self, change):
+        for comment, result in ((81, "cancelled"), (80, "success"), (82, "success")):
+            change.reset_mock()
+            status.finish(3, "url", dict(CHECK_ID=str(comment), COMMENT_ID=str(comment),
+                                        REACTION_ID="7", JOB_RESULT=result,
+                                        REVIEW_STATE="COMMENTED" if result == "success" else ""))
+            change.assert_any_call("PATCH", f"check-runs/{comment}", status="completed", conclusion=result)
+            change.assert_any_call("DELETE", f"issues/comments/{comment}/reactions/7")
+            if result == "cancelled":
+                self.assertIn("superseded", change.call_args.kwargs["body"])
+            else:
+                change.assert_any_call("POST", f"issues/comments/{comment}/reactions", content="+1")
 
 
 class ProcessTrial(unittest.TestCase):
@@ -116,18 +150,21 @@ runpy.run_module("status", run_name="__main__")
                                env={**env, **values}, cwd=Path(__file__).parent, check=True,
                                stderr=subprocess.PIPE)
 
-            for request in (command(AUTHOR), command(head="c" * 40)):
-                event.write_text(json.dumps(request))
-                run("authorize")
-                self.assertFalse(output.exists() or calls.exists())
+            event.write_text(json.dumps(command(AUTHOR)))
+            run("begin")
+            self.assertFalse(output.exists() or calls.exists())
+            event.write_text(json.dumps(command(head="c" * 40)))
+            run("begin")
+            self.assertFalse(output.exists())
+            notice, = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertIn("Review skipped", notice[2]["body"])
             event.write_text(json.dumps(command()))
-            run("authorize")
-            run("begin", TARGET="c" * 40)
-            self.assertFalse(calls.exists())
-            run("finish", TARGET=HEAD, CHECK_ID="", REACTION_ID="", BEGIN_RESULT="success",
-                JOB_RESULT="skipped", REVIEW_STATE="", RECOVERY="missing")
-            self.assertFalse(any(json.loads(line)[0] in ("POST", "PATCH")
-                                 for line in calls.read_text().splitlines()))
+            calls.write_text("")
+            run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                JOB_RESULT="skipped", REVIEW_STATE="")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([m for m, _, _ in writes], ["GET", "PATCH", "GET", "DELETE", "POST"])
+            self.assertIn("superseded", writes[-1][2]["body"])
             # Failed allocation leaves only the authorization target. A failed
             # lookup must also report the startup failure and propagate its error.
             calls.write_text("")
@@ -154,7 +191,8 @@ runpy.run_module("status", run_name="__main__")
                     self.assertIn("review failed", writes[3][2]["body"])
                     self.assertIn("actions/runs/100", writes[3][2]["body"])
 
-            run("begin", TARGET=HEAD)
+            output.write_text("")
+            run("begin")
             lines = output.read_text().splitlines()
             self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
             self.assertEqual(lines[2:], ["head=" + HEAD, "reaction=71"])
@@ -163,7 +201,7 @@ runpy.run_module("status", run_name="__main__")
                 (4, "success", "APPROVED"), (4, "success", "COMMENTED"),
                 (4, "success", "CHANGES_REQUESTED"),
             ):
-                # Only the prior authorization job survives full runner loss.
+                # Recover the run-specific check when later outputs are lost.
                 # Simulate the output visible when startup dies immediately
                 # after allocation or before receiving the reaction receipt.
                 step = dict(line.split("=", 1) for line in lines[:saved])
@@ -203,8 +241,7 @@ runpy.run_module("status", run_name="__main__")
                         JOB_RESULT="skipped", REVIEW_STATE="")
                     writes = [json.loads(line) for line in calls.read_text().splitlines()]
                     methods = [m for m, _, _ in writes]
-                    self.assertEqual(methods, ["GET", "PATCH", "GET", "DELETE"]
-                                     + (["POST"] if startup == "failure" else []))
+                    self.assertEqual(methods, ["GET", "PATCH", "GET", "DELETE", "POST"])
                     self.assertTrue(writes[1][1].endswith("/check-runs/100"))
                     self.assertEqual(writes[1][2]["conclusion"],
                                      "failure" if startup == "failure" else "cancelled")

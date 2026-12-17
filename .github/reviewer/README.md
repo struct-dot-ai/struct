@@ -8,9 +8,11 @@ approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 The progress jobs use the workflow token on separate runners, with permission to
 update checks, reactions, labels and failure comments. They check out only trusted
 workflow code and have no environment credentials. The analysis job retains read-only
-workflow permissions. A maintainer request opens a **PR Review** check on the head.
-If startup fails before creating the check, the final job still posts a failure
-notice on the PR. A stale request that skips review without failing stays silent.
+workflow permissions. The first runner checks the requester and opens **PR Review**
+on the selected head, then adds 👀 to the command. GitHub can queue this runner.
+An authorized stale request gets a short reason and a run link. Cleanup also
+reports failure, cancellation or skipped delivery. Unrelated comments and requests
+from unauthorized users stay silent.
 If the progress reaction ID is lost, cleanup searches the triggering comment's
 eyes reactions across pages and removes only the workflow bot's reaction.
 A thumbs up records delivery, including feedback-only reviews. Only a verified
@@ -84,12 +86,17 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
 | Provider outage, incomplete review or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |
 
-The trusted workflow checks out the base SHA only. It checks the live main ref
-during collection and delivery. GitHub can retain an older base SHA on a PR.
-A retry can use current policy when both three-dot comparisons share the same
-merge base. If that merge base changed, update the PR branch before retrying. It reads the PR through GitHub APIs
-and uses no PR actions or scripts. Codex can inspect the proposed Git objects read-only. Contributor code must never run in this job. The
-collector checks repository roles using the read-only workflow token. Verify collaborator
+The analysis runner pins current main when it starts. If the workflow itself
+changed in the queue or main was rewritten, request another review. During
+analysis, an advance of main is accepted only for a verified fast-forward in
+separate components with the same PR merge base. Changes to shared policy,
+overlapping paths or incomplete comparisons require a fresh pass. If the PR
+merge base changed, update the branch before retrying. GitHub may cache a PR
+base, so collection and delivery check the live main ref too.
+
+The runner reads the PR through GitHub APIs and inspects Git objects read-only.
+Contributor code must never run in this job. The collector checks repository
+roles using the read-only workflow token. Verify collaborator
 permission lookup and GraphQL thread access during setup. A run can skip before
 delivery. Check the delivery step and GitHub receipt rather than relying on the job color.
 The GitHub job group coalesces duplicate triggers. Superseded inputs are discarded on

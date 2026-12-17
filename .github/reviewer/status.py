@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from context import REPOSITORY, Skip, authorize
+from context import REPOSITORY, Skip, authorize, requester
 from transport import GitHub
 
 
@@ -24,13 +24,40 @@ def change(method, path, **data):
     return json.loads(response.stdout or "{}")
 
 
-def begin(api, event, url, emit=lambda **values: None, target=None):
+REASONS = {
+    "head": "The requested commit is no longer the PR head.",
+    "inactive": "The PR is closed, a draft, or no longer targets main.",
+    "base": "Main changed in a related area or the comparison was incomplete.",
+    "workflow": "The workflow changed or main was rewritten.",
+    "diff": "The comparison changed. Update the PR branch first.",
+    "authority": "The requester no longer has maintainer access.",
+    "inputs": "The PR or its review inputs changed.",
+    "disabled": "Review is disabled.",
+    "cancelled": "The job was cancelled or superseded.",
+    "posted": "Feedback was posted, but the revision changed before the final check.",
+}
+
+
+def skipped(number, comment, url, code):
+    # Only fixed messages from trusted workflow code go into public comments.
+    reason = REASONS.get(code, "No review receipt was recorded.")
+    title = "Review superseded" if code == "posted" else "Review skipped"
+    retry = "" if code in {"disabled", "inactive"} else " Request a fresh pass with `/review` if needed."
+    change("POST", f"issues/{int(number)}/comments",
+           body=f"{title} for [this request](https://github.com/{REPOSITORY}/pull/{int(number)}"
+                f"#issuecomment-{int(comment)}). {reason}{retry} [Run details]({url})."
+                "\n\n<!-- struct-review-status -->")
+
+
+def begin(api, event, url, emit=lambda **values: None):
     try:
-        _, revision, _ = authorize(api, event)
-    except Skip:
+        _, revision, _ = authorize(api, event, progress=True)
+    except Skip as exc:
+        # Only reached after verifying the command and the current maintainer.
+        if exc.code in {"head", "inactive"}:
+            skipped(event["issue"]["number"], event["comment"]["id"], url, exc.code)
         return {}
-    if target is not None and target != revision.head:
-        return {}
+    emit(target=revision.head)
     result = {"head": revision.head}
     check = change("POST", "check-runs", name="PR Review", head_sha=revision.head,
                    status="in_progress", details_url=url)
@@ -104,6 +131,9 @@ def finish(number, url, env):
         if failed:
             change("POST", f"{issue}/comments",
                    body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
+        elif not delivered:
+            reason = "cancelled" if "cancelled" in results else env.get("SKIP_CODE")
+            skipped(number, env["COMMENT_ID"], url, reason)
     if check and delivered:
         if state == "APPROVED":
             # Historical audit label. The GitHub review on the current SHA is authoritative.
@@ -123,19 +153,21 @@ if __name__ == "__main__":
     url = f"https://github.com/{REPOSITORY}/actions/runs/{int(env['GITHUB_RUN_ID'])}"
     if event["repository"]["full_name"] != REPOSITORY or env["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("Unexpected repository or replay")
-    if sys.argv[1] in {"authorize", "begin"}:
+    if sys.argv[1] == "begin":
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
         def emit(**values):
             with open(env["GITHUB_OUTPUT"], "a") as output:
                 for key, value in values.items():
                     print(f"{key}={value}", file=output)
-        if sys.argv[1] == "authorize":
+        begin(api, event, url, emit)
+    elif sys.argv[1] == "finish":
+        if not env.get("TARGET"):
+            # A runner can disappear before exporting any job outputs. Validate
+            # the original request again before looking up this run's check.
+            api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
             try:
-                _, revision, _ = authorize(api, event)
+                number, pinned, _ = requester(api, event)
             except Skip:
                 sys.exit(0)
-            emit(target=revision.head)
-        else:
-            begin(api, event, url, emit, env["TARGET"])
-    elif sys.argv[1] == "finish":
+            env["TARGET"] = pinned or api.get(f"pulls/{number}")["head"]["sha"]
         finish(int(event["issue"]["number"]), url, env)
