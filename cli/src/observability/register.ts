@@ -1,5 +1,5 @@
 /**
- * The observability commands both modes of the `struct` CLI register: `docs`, `telemetry`,
+ * The observability commands both modes of the `struct` CLI register: `docs`, `doctor`, `telemetry`,
  * `monitors`, `notification-groups`, `keys` and `observations`. Wording that differs between the
  * modes comes from the edition (`edition().text`); commands, options and destination kinds only
  * one mode has are added through the extras each function takes, at fixed places, so the shared
@@ -10,6 +10,7 @@ import { Option, type Command } from 'commander';
 import type { DescribeTelemetrySignal } from '../generated/cloud.js';
 import { usageError } from '../cli/runtime.js';
 import { collectValues } from '../cli/validation.js';
+import { doctorCommand } from '../commands/doctor.js';
 import { docsListCommand, docsSearchCommand, docsShowCommand } from '../commands/docs.js';
 import {
   API_KEYS,
@@ -61,6 +62,7 @@ import {
   type SlackChannelSettings,
 } from '../commands/notification-groups.js';
 import {
+  checkObservations,
   diffObservations,
   draftObservations,
   listObservationPreviewsCommand,
@@ -128,8 +130,15 @@ export interface TelemetryExtras {
   afterServices?(telemetry: Command): void;
 }
 
-/** `struct telemetry services|query|describe|guide|span|log`. */
+/** `struct doctor` and `struct telemetry services|query|describe|guide|span|log`. */
 export function registerTelemetryCommands(program: Command, extras: TelemetryExtras = {}): void {
+  program
+    .command('doctor')
+    .description('Diagnose telemetry and live Observation setup without changing the service')
+    .requiredOption('--service <name>', 'exact service.name')
+    .requiredOption('--environment <name>', 'exact deployment.environment.name')
+    .option('--since <when>', 'look back from now (default: 15m, at least 1m and at most 30d)')
+    .action(doctorCommand);
   const telemetry = program
     .command('telemetry')
     .description('Check the telemetry your services send to Struct');
@@ -628,6 +637,7 @@ For Node Observation span parenting: struct docs typescript
 
 Workflow (permanent baseline or short-lived auto-expiring triage overlays):
   struct observations validate --file obs.sil.json --json
+  struct observations check --root . --file obs.sil.json --json
   struct observations draft --file draft.json --document obs.sil.json --json
   struct observations diff <draft-id> --json
   struct observations diff <draft-id> --observation <observation-id> --json
@@ -660,6 +670,23 @@ This counts possible emissions. To test a monitor over actual telemetry:
     .description('Validate exact SIL text on the server; store nothing')
     .requiredOption('--file <path>', 'SIL document as UTF-8 text; - reads stdin')
     .action(async (options: { file: string }) => validateObservations(options.file));
+  group
+    .command('check')
+    .description(
+      'Predict target compatibility against local source. Advisory only, with no publication or source upload'
+    )
+    .requiredOption('--root <path>', 'named Node package root or Python import root')
+    .option('--scope <scope-id>', 'read all enabled baseline Observations from this scope')
+    .option(
+      '--file <path>',
+      'check a validated SIL document or status --snapshot --json offline. Use - for stdin'
+    )
+    .addHelpText(
+      'after',
+      '\nThe Node checker ignores STRUCT_OBSERVATIONS_INCLUDE and STRUCT_OBSERVATIONS_EXCLUDE.\n' +
+        'A compatible file can still be excluded at runtime.'
+    )
+    .action(checkObservations);
   group
     .command('draft')
     .description('Create an immutable draft from the API request JSON; publish separately')

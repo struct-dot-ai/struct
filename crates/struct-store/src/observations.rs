@@ -101,8 +101,8 @@ pub trait Surroundings: Send + Sync + 'static {
     }
 }
 
-/// The installation's own `keys` (`0005_keys.sql`) table, in the store's schema: the surroundings
-/// of [`PgObservations::new`].
+/// The installation's own `keys` (`0005_keys.sql`) and `account_sessions` (`0046_accounts.sql`)
+/// tables, in the store's schema: the surroundings of [`PgObservations::new`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InstallationTables;
 
@@ -120,10 +120,23 @@ impl Surroundings for InstallationTables {
         )
         .persistent(false)
         .bind(key_id)
-        .fetch_optional(tx)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
-            return Ok(false);
+            // A person signed in with a session (`0046_accounts.sql`): both roles may publish,
+            // while the session lasts and its person remains.
+            let session = sqlx::query(
+                "SELECT s.expires_at FROM account_sessions s JOIN accounts a ON a.id = s.account_id \
+                 WHERE s.id = $1 FOR SHARE",
+            )
+            .persistent(false)
+            .bind(key_id)
+            .fetch_optional(tx)
+            .await?;
+            return match session {
+                Some(row) => Ok(row.try_get::<DateTime<Utc>, _>("expires_at")? > now),
+                None => Ok(false),
+            };
         };
         let kind: String = row.try_get("kind")?;
         let scopes: Vec<String> = row.try_get("scopes")?;

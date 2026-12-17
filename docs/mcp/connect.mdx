@@ -5,6 +5,8 @@ description: 'Configure your MCP client, obtain workspace access and verify a to
 
 import { SetupPrompt } from '/snippets/setup-prompt.mdx';
 
+For Claude Code or Codex, the [Struct plugin](/mcp/plugin) installs the MCP connection and a skill that teaches your agent how to use Struct. If the plugin already provides your intended server, skip the server installation below.
+
 <Visibility for="humans">
 <div className="struct-human-content">
 
@@ -41,7 +43,7 @@ For Capy, follow [Set up Capy with Struct](/mcp/capy) to connect the server in C
 
 ## Request workspace access
 
-The configuration contains the server URL, not a copied CLI credential. The MCP client performs its own sign-in. For Codex, run `codex mcp login struct`; in Claude Code, use `/mcp`. Relay the sign-in link to the person and have them approve the intended workspace and scope.
+The configuration contains the server URL, not a copied CLI credential. The MCP client performs its own sign-in. For a plugin connection, follow the client’s sign-in prompts. For a standalone server named `struct`, run `codex mcp login struct` in Codex or use `/mcp` in Claude Code. Relay the sign-in link to the person and have them approve the intended workspace and scope.
 
 ## Verify discovery and access
 

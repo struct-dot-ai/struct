@@ -602,12 +602,17 @@ test('the self-hosted command tree has only the observability commands, with no 
       'login',
       'logout',
       'docs',
+      'doctor',
       'telemetry',
       'monitors',
       'notification-groups',
       'keys',
+      'setup',
+      'members',
       'observations',
     ],
+    setup: ['admin'],
+    members: ['list', 'invite', 'invites', 'set-role', 'remove', 'reset-password'],
     telemetry: ['services', 'query', 'describe', 'guide', 'span', 'log'],
     monitors: [
       'list',
@@ -628,6 +633,7 @@ test('the self-hosted command tree has only the observability commands, with no 
     observations: [
       'guide',
       'validate',
+      'check',
       'draft',
       'diff',
       'publish',
@@ -657,7 +663,6 @@ test('the self-hosted command tree has only the observability commands, with no 
   for (const args of [
     ['whoami'],
     ['orgs', 'list'],
-    ['members', 'list'],
     ['init'],
     ['feedback'],
     ['telemetry', 'usage'],

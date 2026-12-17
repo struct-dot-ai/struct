@@ -1,6 +1,7 @@
 ---
 covers:
   - sdks/node/src/next.ts
+  - sdks/node/src/start.ts
   - sdks/node/src/register*.ts
   - sdks/node/src/register*.cts
   - sdks/node/src/flush.ts
@@ -70,8 +71,8 @@ Verified by: [flush.test.ts](../../sdks/node/test/flush.test.ts)
 
 ## TS-APP-7 — Only explicit plain Node startup can configure global OpenTelemetry
 
-Only an explicit plain Node register preload in a fresh process can install global OpenTelemetry
-components. Respect an existing owner. Ordinary imports, factories, flush and initialization leave
+Only the plain Node register preload, used directly or through the explicit start entry,
+can install global OpenTelemetry components in a fresh process. Respect an existing owner. Ordinary imports, factories, flush and initialization leave
 globals alone.
 
 See the test `registers no global provider, context manager or propagator`.
@@ -86,3 +87,17 @@ stalled export must not keep the request alive indefinitely.
 See the test `waits at most 2 s with withStruct's marker on and ingest never answering; outside a request it waits for the export; the held spans still export once ingest answers`.
 
 Verified by: [otel-factories-flush.test.ts](../../sdks/node/test/otel-factories-flush.test.ts)
+
+## NODE-START-1 — Start a fresh Node service with one explicit preload
+
+For [unbundled Node](../../sdks/node/README.md), `@struct-ai/sdk/start` runs the conventional
+register preload. Only after successful registration with a service and environment does it
+install the load-time Observation hook and call `struct.init()`. Use the same scope for
+telemetry and polling. Keep existing opt-outs. Missing scope settings leave conventional
+telemetry running with a warning. Warn when custom ingest lacks an API URL or an unsigned key
+prevents polling. Skip that warning for an explicit Observation opt-out. Keep individual
+preloads for custom initialization.
+
+See the test `prepares targets and polls the same scope as conventional telemetry with %j`.
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)

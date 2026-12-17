@@ -6,6 +6,7 @@
 mod health;
 mod keys;
 mod me;
+mod metric_scrape;
 mod monitors;
 pub(crate) mod monitors_body;
 mod monitors_checks;
@@ -30,11 +31,14 @@ mod slos_budget;
 mod slos_burn;
 mod slos_ownership;
 mod slos_reads;
+mod synthetic_monitors;
 mod telemetry;
 mod telemetry_catalog;
 mod telemetry_query;
 
 pub mod monitor_evaluations;
+
+use crate::dashboards::routes::handlers as dashboards;
 
 pub(crate) use monitors_condition::goldens as condition_goldens;
 pub(crate) use monitors_condition::{card_summary, resolve_no_data_behavior};
@@ -81,6 +85,9 @@ pub fn built() -> &'static [Built] {
             responses,
         };
         let publish = |body, responses| scoped(Scope::ObservationsPublish, body, responses);
+        let read_dashboards = |responses| scoped(Scope::DashboardsRead, None, responses);
+        let write_dashboards = |body, responses| scoped(Scope::DashboardsWrite, body, responses);
+        let saved: &[(u16, &str)] = &[(200, "DashboardSaveResult")];
         let mut built = vec![
             Built {
                 method: Method::POST,
@@ -568,10 +575,233 @@ pub fn built() -> &'static [Built] {
                     responses: &[(200, "MonitorEvaluationQueryResult")],
                 },
             },
+            Built {
+                method: Method::GET,
+                path: "/dashboards",
+                handler: dashboards::list,
+                declares: read_dashboards(&[(200, "DashboardList")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards",
+                handler: dashboards::create,
+                declares: write_dashboards(
+                    Some("CreateDashboardRequest"),
+                    &[(201, "DashboardSaveResult"), (200, "DashboardSaveResult")],
+                ),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::get,
+                declares: read_dashboards(&[(200, "DashboardDetail")]),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::update,
+                declares: write_dashboards(Some("UpdateDashboardRequest"), saved),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}/panels/{panel_id}",
+                handler: dashboards::update_panel,
+                declares: write_dashboards(Some("UpdateDashboardPanelRequest"), saved),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/versions",
+                handler: dashboards::versions,
+                declares: read_dashboards(&[(200, "DashboardVersionList")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/versions/{version}",
+                handler: dashboards::get_version,
+                declares: read_dashboards(&[(200, "DashboardDetail")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboards/{dashboard_id}/diff",
+                handler: dashboards::diff,
+                declares: read_dashboards(&[(200, "DashboardDiff")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards/{dashboard_id}/versions/{version}/restore",
+                handler: dashboards::restore_version,
+                declares: write_dashboards(Some("RestoreDashboardVersionRequest"), saved),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboards/{dashboard_id}/visibility",
+                handler: dashboards::set_visibility,
+                declares: admin(
+                    Some("UpdateDashboardVisibilityRequest"),
+                    &[(200, "DashboardDetail")],
+                ),
+            },
+            Built {
+                method: Method::DELETE,
+                path: "/dashboards/{dashboard_id}",
+                handler: dashboards::delete,
+                declares: admin(None, &[(200, "DashboardSummary")]),
+            },
+            Built {
+                method: Method::POST,
+                path: "/dashboards/{dashboard_id}/restore",
+                handler: dashboards::restore,
+                declares: admin(None, &[(200, "DashboardSummary")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboard-home",
+                handler: dashboards::get_home,
+                declares: admin(None, &[(200, "DashboardHome")]),
+            },
+            Built {
+                method: Method::PUT,
+                path: "/dashboard-home",
+                handler: dashboards::set_home,
+                declares: admin(Some("SetDashboardHomeRequest"), &[(200, "DashboardHome")]),
+            },
+            Built {
+                method: Method::GET,
+                path: "/dashboard-folders",
+                handler: dashboards::list_folders,
+                declares: admin(None, &[(200, "DashboardFolderList")]),
+            },
         ];
         built.extend(slos::routes());
+        built.extend(account_routes());
+        built.extend(metric_scrape::routes());
+        built.extend(synthetic_monitors::routes());
         built
     })
+}
+
+/// The routes of accounts ([`crate::accounts`]). Their validation errors never repeat the input.
+fn account_routes() -> Vec<Built> {
+    use crate::accounts::routes as accounts;
+    let declares = |credential, body, responses| Declares {
+        credential,
+        body,
+        responses,
+    };
+    vec![
+        Built {
+            method: Method::GET,
+            path: "/auth/state",
+            handler: |ctx| accounts::input_free(accounts::get_state(ctx)),
+            declares: declares(Credential::None, None, &[(200, "AuthState")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/setup",
+            handler: |ctx| accounts::input_free(accounts::setup(ctx)),
+            declares: declares(
+                Credential::Admin,
+                Some("SetupRequest"),
+                &[(201, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/sign-in",
+            handler: |ctx| accounts::input_free(accounts::sign_in(ctx)),
+            declares: declares(
+                Credential::None,
+                Some("SignInRequest"),
+                &[(200, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/sign-out",
+            handler: |ctx| accounts::input_free(accounts::sign_out(ctx)),
+            declares: declares(Credential::Person, None, &[(200, "SignOutResponse")]),
+        },
+        Built {
+            method: Method::GET,
+            path: "/auth/session",
+            handler: |ctx| accounts::input_free(accounts::get_session(ctx)),
+            declares: declares(Credential::Person, None, &[(200, "SessionResponse")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/password",
+            handler: |ctx| accounts::input_free(accounts::change_password(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("ChangePasswordRequest"),
+                &[(200, "ChangePasswordResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/links/accept",
+            handler: |ctx| accounts::input_free(accounts::accept_link(ctx)),
+            declares: declares(
+                Credential::None,
+                Some("AcceptLinkRequest"),
+                &[(200, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::GET,
+            path: "/members",
+            handler: accounts::list_members,
+            declares: declares(
+                Credential::PersonOrAdmin,
+                None,
+                &[(200, "WorkspaceMemberList")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/members/invitations",
+            handler: accounts::invite,
+            declares: declares(
+                Credential::Admin,
+                Some("InviteMemberRequest"),
+                &[(201, "MemberInvitation")],
+            ),
+        },
+        Built {
+            method: Method::GET,
+            path: "/members/invitations",
+            handler: accounts::list_invitations,
+            declares: declares(Credential::Admin, None, &[(200, "MemberInvitationList")]),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/members/invitations/{invitation_id}",
+            handler: accounts::revoke_invitation,
+            declares: declares(Credential::Admin, None, &[(200, "MemberInvitation")]),
+        },
+        Built {
+            method: Method::PATCH,
+            path: "/members/{user_id}",
+            handler: accounts::set_role,
+            declares: declares(
+                Credential::Admin,
+                Some("UpdateMemberRoleRequest"),
+                &[(200, "WorkspaceMember")],
+            ),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/members/{user_id}",
+            handler: accounts::remove_member,
+            declares: declares(Credential::Admin, None, &[(200, "RemovedMember")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/members/{user_id}/password-reset",
+            handler: accounts::password_reset,
+            declares: declares(Credential::Admin, None, &[(201, "MemberInvitation")]),
+        },
+    ]
 }
 
 /// The server's own routes, tried before the contract's: none takes a key.
@@ -611,12 +841,21 @@ pub(crate) fn route_header(
 /// input, as the hosted API answers there.
 pub(crate) fn body_error(path: &str, error: crate::error::ApiError) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // The Observation routes never repeat the input.
-    if observations::input_free_validation(path) {
+    // The Observation routes and the routes that take a password never repeat the input.
+    if observations::input_free_validation(path) || crate::accounts::routes::takes_secrets(path) {
         return crate::observations::request::input_free_error(error);
     }
     if path == LATEST_EVALUATIONS {
         return monitor_evaluations::body_error(error);
+    }
+    // A synthetic monitor's body can hold a header's value.
+    if synthetic_monitors::input_free_validation(path) {
+        if let crate::error::Detail::Validation(issues) = &error.detail {
+            return crate::error::json_response(
+                error.status,
+                &monitors_receivers::input_free(issues, &[], &[]),
+            );
+        }
     }
     let known = notification_groups::takes_secrets(path).or_else(|| monitors::takes_secrets(path));
     match (&error.detail, known) {

@@ -67,6 +67,9 @@ pub struct Vouched {
     /// Observations or end an overlay; it publishes and previews only drafts it created, and
     /// changes, ends and stops only the overlays and previews it published.
     pub key_rules: bool,
+    /// Whether its sign-in found an administrator of the workspace: one may choose the home
+    /// dashboard, and delete or restore a team dashboard someone else owns.
+    pub admin: bool,
     /// How Observations record it, and how what it made is found again: by its kind and the
     /// fields that name it, or, for what a legacy credential made, by its credential id alone
     /// ([`ObservationActor::same_actor`]).
@@ -135,8 +138,8 @@ pub fn bearer(header: Option<&HeaderValue>) -> Option<&str> {
 /// The kinds of key a route can take; any other is refused with 401 before the store is read.
 fn takes(credential: Credential, kind: KeyKind) -> bool {
     match credential {
-        Credential::None => false,
-        Credential::Admin => kind == KeyKind::Admin,
+        Credential::None | Credential::Person => false,
+        Credential::Admin | Credential::PersonOrAdmin => kind == KeyKind::Admin,
         Credential::Scope(_) | Credential::AnyKey => kind != KeyKind::Ingest,
         Credential::ConfigReader => true,
     }
@@ -208,7 +211,7 @@ pub fn authorize(credential: Credential, caller: &Caller) -> Result<(), ApiError
         .any(|scope| caller.has_scope(*scope));
     match (credential, caller) {
         (_, Caller::Vouched(_)) => Ok(()),
-        (Credential::Admin, Caller::Admin { .. }) => Ok(()),
+        (Credential::Admin | Credential::PersonOrAdmin, Caller::Admin { .. }) => Ok(()),
         (Credential::AnyKey, Caller::Admin { .. } | Caller::ApiKey { .. }) => Ok(()),
         (Credential::Scope(_), Caller::Admin { .. }) => Ok(()),
         (Credential::Scope(scope), Caller::ApiKey { .. }) if caller.has_scope(scope) => Ok(()),
@@ -341,6 +344,7 @@ mod tests {
             actor: "person:p-1".into(),
             credential_id: "session-1".into(),
             key_rules: true,
+            admin: false,
             observation_actor: actor.clone(),
         }));
         assert_eq!(person.key_id(), "session-1");

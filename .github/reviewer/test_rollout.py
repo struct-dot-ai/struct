@@ -21,14 +21,16 @@ class Rollout(unittest.TestCase):
             },
         ]
         self.assertEqual(missing_requirements(rules), ["stale review dismissal"])
-        self.assertFalse(current_approval(rules, review, "a" * 40))
+        self.assertTrue(current_approval(review, "a" * 40))
         params["dismiss_stale_reviews_on_push"] = True
-        self.assertTrue(current_approval(rules, review, "a" * 40))
-        self.assertFalse(current_approval(rules, review, "b" * 40))
+        self.assertFalse(missing_requirements(rules))
+        self.assertTrue(current_approval(review, "a" * 40))
+        self.assertFalse(current_approval(review, "b" * 40))
         for state in ("COMMENTED", "DISMISSED", "CHANGES_REQUESTED"):
             self.assertFalse(
-                current_approval(rules, dict(review, state=state), "a" * 40)
+                current_approval(dict(review, state=state), "a" * 40)
             )
         status["integration_id"] = 123
-        self.assertFalse(current_approval(rules, review, "a" * 40))
+        self.assertEqual(missing_requirements(rules), ["GitHub Actions CI Status"])
+        self.assertTrue(current_approval(review, "a" * 40))
         self.assertEqual(len(missing_requirements([])), 5)

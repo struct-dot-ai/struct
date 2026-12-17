@@ -39,39 +39,56 @@ npm install @struct-ai/sdk
 
 Pick the setup that matches the application:
 
-- **Plain Node.js app with no existing OpenTelemetry:** start with `--import @struct-ai/sdk/register` for whole-app traces, logs, and metrics, add `--import @struct-ai/sdk/observations` (or a build-time guard transform) for live Observations, and call `struct.init()` early in your entry point.
+- **Unbundled Node.js app with no existing OpenTelemetry or APM:** use the combined `@struct-ai/sdk/start` preload when available. It installs whole-app instrumentation, prepares eligible functions for Observations and calls `struct.init()`. Use the individual preloads below if you need custom initialization.
 - **App with existing OpenTelemetry (`NodeSDK`, `@vercel/otel`, or another vendor):** add `structSpanProcessor()`, `structLogRecordProcessor()`, and `structMetricReader()` to your existing providers, and optionally pass your `tracerProvider` (and `loggerProvider`) to `struct.init()` to keep everything on one pipeline.
 - **Next.js (15+):** wrap `next.config.ts` with `withStruct()` from `@struct-ai/sdk/next`, register `@vercel/otel` with Struct's processors and metric reader in `instrumentation.ts`, call `enableRequestFlush(process.env.STRUCT_NEXT_FLUSH)`, and call `struct.init()`.
 
 ### Plain Node.js quickstart (whole-app telemetry + Observations + AI)
 
+Use Node 22.22.3 or later on 22.x, 24.13.1 or later on 24.x, or 26.x. Check your installed package first.
+
 ```bash
-OTEL_SERVICE_NAME=checkout-api \
-OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production" \
-STRUCT_INGEST_KEY="$STRUCT_INGEST_KEY" \
-node --import @struct-ai/sdk/register --import @struct-ai/sdk/observations server.js
+node -p "require.resolve('@struct-ai/sdk/start')"
 ```
 
-When adapting an existing deployment, preserve any other `OTEL_RESOURCE_ATTRIBUTES` entries alongside `deployment.environment.name`. Use `--import` if your app or its dependencies use ESM. For a strict-mode CommonJS app with only CommonJS dependencies, use `--require @struct-ai/sdk/register` and `--require @struct-ai/sdk/observations`.
+If the package exports this entry and environment configuration fits your service, set the following values alongside `STRUCT_INGEST_KEY`. Preserve any existing resource attributes.
 
-In your entry point:
+```bash
+export OTEL_SERVICE_NAME=checkout-api
+export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=production"
+node --import @struct-ai/sdk/start server.js
+# For a strict-mode CommonJS service with only CommonJS dependencies, use this instead
+# node --require @struct-ai/sdk/start server.cjs
+```
 
-```ts
+No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards).
+
+At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
+
+### Custom initialization or an SDK without the combined preload
+
+For [Observation redaction](#mask-node-observation-attributes), a custom trace context callback or other programmatic options, keep the individual preloads. A second initialization after `start` is ignored. If you need custom log processors, [keep your own OpenTelemetry providers](#add-struct-to-your-existing-opentelemetry-setup) in place of `register`.
+
+```bash
+node --import @struct-ai/sdk/register --import @struct-ai/sdk/observations \
+  --import ./instrumentation.mjs server.js
+```
+
+```js
+// instrumentation.mjs
 import { struct } from '@struct-ai/sdk';
 
 struct.init({
-  ingestKey: process.env.STRUCT_INGEST_KEY!,
-  serviceName: 'checkout-api',
+  ingestKey: process.env.STRUCT_INGEST_KEY,
+  serviceName: process.env.OTEL_SERVICE_NAME,
   environment: 'production',
+  endpoint: process.env.STRUCT_INGEST_URL,
+  observationRedactAttributes: ['password', '*.password'],
 });
-
-// Optional: wait before the first AI model call so hook installation (or the older-Node fallback) finishes first.
 await struct.ready;
 ```
 
-For a custom ingest URL, pass `endpoint: process.env.STRUCT_INGEST_URL` in the `struct.init()` options. Without `endpoint`, this call sends telemetry to Struct Cloud. The `@struct-ai/sdk/register` preload reads `STRUCT_INGEST_URL` automatically. If you use Observations with a custom ingest URL, also set `STRUCT_API_URL` or pass `apiUrl` for configuration requests.
-
-In ESM apps, run `struct.init()` before static AI library imports (for example from a `--import ./instrumentation.mjs` preload, Next.js `instrumentation.ts`, or before `await import(...)`) so the lazy ESM hooks intercept them. Call `await struct.shutdown()` in your app's shutdown handler before process exit.
+Use the same service and environment for both pipelines. This example masks emitted Observation attributes. Configure your logger's redaction separately. In ESM, loading this module before application imports also lets the SDK intercept supported AI library imports.
 
 ## Verify the result
 
@@ -120,7 +137,7 @@ What `@struct-ai/sdk/register` sets up:
   - Pino 10 — exports existing Pino log records with trace IDs while keeping your configured Pino output intact.
   - Node runtime metrics — event-loop and garbage-collection metrics (exported every 60 seconds with delta temporality for counters and histograms).
 - **Configuration & isolation:** reads `STRUCT_INGEST_KEY`, `STRUCT_INGEST_URL` (defaults to Struct's ingest endpoint), `OTEL_SERVICE_NAME` / `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_PROPAGATORS`, `OTEL_SDK_DISABLED=true`, and OpenTelemetry sampler variables. Sends OTLP/HTTP protobuf and ignores `OTEL_EXPORTER_OTLP_*`.
-- **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), gives providers up to 2 seconds to flush; does not intercept signals, `process.exit()`, or crashes. Does not start AI instrumentation or Observations (call `struct.init()` for those).
+- **Ownership & exit:** refuses to start if another setup already owns OpenTelemetry globals. Do not combine `@struct-ai/sdk/register` with another telemetry setup. On natural event-loop exit (`beforeExit`), gives providers up to 2 seconds to flush; does not intercept signals, `process.exit()`, or crashes. For AI instrumentation, call `struct.init()` early. Live Observations also require a load-time or build-time transform.
 
 ### Add Struct to your existing OpenTelemetry setup
 
@@ -595,7 +612,7 @@ When authoring SIL for Node, set `"runtime": "node"`, name `target.module` as `<
 
 ### Adding Observations guards
 
-Choose the guard transform that matches how you build and run the app:
+The combined `@struct-ai/sdk/start` preload already installs the load-time hook. For other setups, choose the guard transform that matches how you build and run the app.
 
 | Setup | How to enable guards | Notes |
 | --- | --- | --- |

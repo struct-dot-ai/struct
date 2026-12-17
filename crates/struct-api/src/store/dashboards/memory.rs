@@ -27,11 +27,18 @@ struct Tables {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryDashboards {
     tables: Arc<Mutex<Tables>>,
+    slo_ids: Option<BTreeSet<String>>,
 }
 
 impl MemoryDashboards {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The store, with the ids of the SLOs a dashboard's SLO panel can name.
+    pub fn with_slo_ids(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.slo_ids = Some(ids.into_iter().collect());
+        self
     }
 }
 
@@ -43,6 +50,10 @@ impl DashboardStore for MemoryDashboards {
             undo: None,
             committed: false,
         }))
+    }
+
+    async fn slo_ids(&self) -> Result<Option<BTreeSet<String>>, StoreError> {
+        Ok(self.slo_ids.clone())
     }
 }
 

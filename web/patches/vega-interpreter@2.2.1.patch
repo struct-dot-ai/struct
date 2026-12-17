@@ -1,0 +1,67 @@
+diff --git a/build/vega-interpreter.js b/build/vega-interpreter.js
+index 3a558b6df5787110c14ea9ee7c50bd6160f64e3e..4e7b3aaa5e4e8ecb5e3e2852f0590e414691852c 100644
+--- a/build/vega-interpreter.js
++++ b/build/vega-interpreter.js
+@@ -67,7 +67,9 @@ var Ops = {
+   '^': (a, b) => a ^ b,
+   '<<': (a, b) => a << b,
+   '>>': (a, b) => a >> b,
+-  '>>>': (a, b) => a >>> b
++  '>>>': (a, b) => a >>> b,
++  'in': (a, b) => a in b,
++  'instanceof': (a, b) => a instanceof b
+ };
+ 
+ var Unary = {
+@@ -173,10 +175,12 @@ const EventFunctions = ['view', 'item', 'group', 'xy', 'x', 'y'];
+ const DisallowedMethods = new Set([Function, eval, setTimeout, setInterval]);
+ if (typeof setImmediate === 'function') DisallowedMethods.add(setImmediate);
+ const Visitors = {
+-  Literal: ($, n) => n.value,
++  Literal: ($, n) => n.value instanceof RegExp
++    ? new RegExp(n.value.source, n.value.flags)
++    : n.value,
+   Identifier: ($, n) => {
+     const id = n.name;
+-    return $.memberDepth > 0 ? id : id === 'datum' ? $.datum : id === 'event' ? $.event : id === 'item' ? $.item : Constants[id] || $.params['$' + id];
++    return $.memberDepth > 0 ? id : id === 'datum' ? $.datum : id === 'event' ? $.event : id === 'item' ? $.item : Object.prototype.hasOwnProperty.call(Constants, id) ? Constants[id] : $.params['$' + id];
+   },
+   MemberExpression: ($, n) => {
+     const d = !n.computed,
+diff --git a/src/interpret.js b/src/interpret.js
+index 05c69bccc2ac4422288af8948129906f592d7929..caac51a515a244e0ecbba463bcfcc14aaf6459c3 100644
+--- a/src/interpret.js
++++ b/src/interpret.js
+@@ -15,7 +15,9 @@ const DisallowedMethods = new Set([
+ if (typeof setImmediate === 'function') DisallowedMethods.add(setImmediate);
+ 
+ const Visitors = {
+-  Literal: ($, n) => n.value,
++  Literal: ($, n) => n.value instanceof RegExp
++    ? new RegExp(n.value.source, n.value.flags)
++    : n.value,
+ 
+   Identifier: ($, n) => {
+     const id = n.name;
+@@ -23,7 +25,7 @@ const Visitors = {
+       : id === 'datum' ? $.datum
+       : id === 'event' ? $.event
+       : id === 'item' ? $.item
+-      : Constants[id] || $.params['$' + id];
++      : Object.prototype.hasOwnProperty.call(Constants, id) ? Constants[id] : $.params['$' + id];
+   },
+ 
+   MemberExpression: ($, n) => {
+diff --git a/src/ops-binary.js b/src/ops-binary.js
+index 76b20d55e80836b45d77a0c1200fb9de05239ad3..892a2bf7d1e52c5ee0ca652d58960d522cfe0567 100644
+--- a/src/ops-binary.js
++++ b/src/ops-binary.js
+@@ -17,5 +17,7 @@ export default {
+   '^': (a, b) => a ^ b,
+   '<<': (a, b) => a << b,
+   '>>': (a, b) => a >> b,
+-  '>>>': (a, b) => a >>> b
++  '>>>': (a, b) => a >>> b,
++  'in': (a, b) => a in b,
++  'instanceof': (a, b) => a instanceof b
+ };

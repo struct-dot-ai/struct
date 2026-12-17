@@ -112,6 +112,12 @@ pub struct HomeWrite {
 pub trait DashboardStore: Send + Sync {
     /// Start a transaction.
     async fn begin(&self) -> Result<Box<dyn DashboardTx>, StoreError>;
+
+    /// The ids of the SLOs a dashboard's SLO panel can name, or None where there are no SLOs to
+    /// check a panel against.
+    async fn slo_ids(&self) -> Result<Option<BTreeSet<String>>, StoreError> {
+        Ok(None)
+    }
 }
 
 /// One transaction over the dashboards. Dropped before [`DashboardTx::commit`], it changes

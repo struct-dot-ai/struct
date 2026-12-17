@@ -32,7 +32,34 @@ struct --profile local monitors list --json
 struct --profile local logout
 ```
 
-Self-hosted commands cover telemetry, monitors, notification groups, keys and Observations. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+Self-hosted commands cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+
+## Diagnose telemetry and live Observations
+
+Send a request to your running app, then check one service and environment.
+
+```sh
+struct doctor --service checkout-api --environment development --json
+```
+
+In either mode, doctor reads the last 15 minutes by default. Use `--since` to change
+the window from one minute to 30 days. On a self-hosted server, the telemetry read needs
+`telemetry:read` and Observation verification needs `observations:publish`. Doctor never
+changes the app or publishes an Observation.
+
+- Check ordinary spans and logs separately from Observation captures. A count of
+  `null` means Struct couldn't filter that signal by environment. An HTTP
+  instrumentation scope suggests automatic tracing is working.
+- Look for `issue_reported` under target preparation or configuration polling.
+  A transform or target binding failure can coexist with a successful capture.
+  For a published revision, a ready artifact means only that a download is available.
+- A recent Observation event or span shows a capture worked on at least one instance.
+  A matching metric name alone is weaker evidence because app code can emit that name.
+  Even a capture leaves current polling unknown.
+
+Exit 0 means the report completed. Results aggregate across instances. For a fresh
+test, publish a safe Observation in development, exercise its target without restarting,
+run `struct observations verify <scope-id>` and check the new value in telemetry.
 
 ## Save an Observation baseline snapshot
 
@@ -45,6 +72,36 @@ Temporary overlays are excluded. The `skipped` list explains stopped, overlay-on
 entries. Check the exit code before using the result. If a page is stale or incomplete, retry
 the whole command. The snapshot supports up to 10,000 Observations and 32 MiB of unique
 definition records. Use `struct observations verify <scope-id>` to check live delivery.
+
+## Check Observations before merging a refactor
+
+From a Node package directory or a Python import root, choose the scope for your service and environment.
+
+```sh
+struct observations scopes --json
+struct observations check --root . --scope "$SCOPE_ID" --json
+```
+
+The Node checker does not apply the SDK's `STRUCT_OBSERVATIONS_INCLUDE` or
+`STRUCT_OBSERVATIONS_EXCLUDE` environment filters. For example, a function in
+`cart.js` can be `compatible` even if `STRUCT_OBSERVATIONS_EXCLUDE=cart.js`
+keeps the SDK from instrumenting that file at startup. Check the deployed filters
+before relying on the result.
+
+For CI, export one snapshot and check it against both source trees. Your CI system
+chooses the revisions. Keep the snapshot private and stop if the export fails.
+
+```sh
+struct observations status "$SCOPE_ID" --snapshot --json > snapshot.json &&
+  struct observations check --root ./before --file snapshot.json --json > before.json &&
+  struct observations check --root ./after --file snapshot.json --json > after.json
+```
+
+Compare `status` by `observationId`. Renaming a parameter can break a capture or
+cause a different `selectedDefinitionId` to bind. An exit code of zero means the
+report completed. Review `unknown` and `unsupported` separately. The checker runs
+locally without starting the application. Confirm delivery with fresh traffic and
+`struct observations verify` after deployment.
 
 ## Moving to CLI 7
 

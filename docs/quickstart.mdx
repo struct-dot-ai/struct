@@ -7,6 +7,8 @@ import { SetupPrompt } from '/snippets/setup-prompt.mdx';
 
 This guide covers Struct Cloud. For your own server, start with the [self-hosted quick start](/self-hosting/quick-start).
 
+Using Claude Code, Codex or Cursor? [Install the Struct plugin or skill](/mcp/plugin) to give your agent guidance on choosing, publishing and verifying live Observations. If you already have a Struct MCP connection, keep it and add only the skill.
+
 <Visibility for="humans">
 <div className="struct-human-content">
 
@@ -14,7 +16,7 @@ Give your coding or on-call agent the prompt below. Your agent will inspect your
 
 <SetupPrompt
   prompt={
-    'Set up Struct observability end to end for our services. Use https://docs.struct.ai/quickstart.md (or run `struct quickstart` / `struct docs`). Lead the process: inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Set up or reuse the right workspace, ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, clean up noisy signals, create and backtest low-noise monitors, prove alert delivery with a test notification, and suggest ongoing operating cadences for me to approve. If you will keep working in Slack, set up your own stable Slack bot identity for posts and replies. Keep credentials out of chat and source control. Verify each stage independently and report what remains.'
+    'Set up Struct end to end for our services. Use https://docs.struct.ai/quickstart.md (or run `struct quickstart` / `struct docs`). Lead the process: inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Set up or reuse the right workspace, ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, clean up noisy signals, create and backtest low-noise monitors, prove alert delivery with a test notification, and suggest ongoing operating cadences for me to approve. If you will keep working in Slack, set up your own stable Slack bot identity for posts and replies. Keep credentials out of chat and source control. Verify each stage independently and report what remains.'
   }
 />
 
@@ -116,7 +118,7 @@ Follow [Instrument with Struct](/observability/instrumentation) to configure `ST
 **Prepare for live Observations during SDK installation.** This lets you add a missing signal later, even during an incident, without restarting the service. Keep the configuration in the normal startup path.
 
 - **[Python](/observability/instrumentation/python)** — On supported CPython builds, call `struct.init()` early in each process and keep the default Observation settings. Respect an intentional opt-out and report its effect on live capture.
-- **[Node.js](/observability/instrumentation/typescript)** — To use both preloads, use Node.js 22.22.3 or later on 22.x, 24.13.1 or later on 24.x, or 26.x. For an unbundled app that uses ESM, run `node --import @struct-ai/sdk/register --import @struct-ai/sdk/observations server.js`. For a strict-mode CommonJS app with only CommonJS dependencies, run `node --require @struct-ai/sdk/register --require @struct-ai/sdk/observations server.cjs`. In both cases, call `struct.init()` early with the same key, service and environment. The first preload starts whole-app telemetry. The second prepares eligible functions at load time. If the app owns OpenTelemetry, keep its providers and use Struct exporters in place of `register`. Bundled apps use the framework's build-time transform in place of the Observations preload.
+- **[Node.js](/observability/instrumentation/typescript)** — For a fresh, unbundled service on Node 22.22.3+ on 22.x, 24.13.1+ on 24.x or 26.x, check for `@struct-ai/sdk/start` in the installed SDK. Set `STRUCT_INGEST_KEY`, `OTEL_SERVICE_NAME` and `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES`. Run `node --import @struct-ai/sdk/start server.js` for ESM or `node --require @struct-ai/sdk/start server.cjs` for strict CommonJS-only apps. This calls `struct.init()` for you. Follow the Node guide for earlier SDKs, custom redaction, existing OpenTelemetry providers or bundled code.
 
 Check base telemetry and live capture separately. In Phase 3, exercise the target after publication and verify the expected values on a fresh record. If you can only check base telemetry, report live capture as unverified.
 
@@ -262,11 +264,13 @@ Never conflate an earlier stage with a later one in your final report:
 
 When a persistent agent works in Slack, give it [its own stable Slack app identity](/integrations/slack#persistent-agents-in-slack). Verify that its posts and replies use the same app across sessions before turning on delivery.
 
-[Download the Struct observability skill](/downloads/struct-observability-0.3.2.zip) for onboarding a service, investigating alerts with temporary Observations, covering merged pull requests, and reviewing observability health. Give the agent the workspace, service, environment, and permissions for each job.
+Use the [Struct plugin guide](/mcp/plugin) for marketplace and skill-only installs. Give the agent the workspace, service, environment and permissions for each job. The skill covers onboarding, incident investigation, monitoring changes to your code and reviewing telemetry health.
 
-For versions 0.3.0 through 0.3.2, download the [MIT license](/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
+If your client requires the legacy ZIP format, download [skill version 0.3.2](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-0.3.2.zip).
 
-- In an Agent Skills-compatible repository, extract `skills/struct-observability/` into `.agents/skills/`.
+For versions 0.3.0 through 0.3.2, download the [MIT license](https://raw.githubusercontent.com/struct-dot-ai/struct/e2f09246f6bc0d8f11487846b10986fe01362e4d/docs/downloads/struct-observability-LICENSE.txt) separately and keep it with the extracted skill. If your client accepts only one file, append the notice to the end of `SKILL.md` and leave its YAML frontmatter in place.
+
+- In an Agent Skills-compatible repository, extract the legacy `skills/struct-observability/` directory into `.agents/skills/` and save the notice as `.agents/skills/struct-observability/LICENSE`.
 - In Devin, for a legacy ZIP, first extract it, copy the notice into `skills/struct-observability/LICENSE` and repackage `plugin.json` and `skills/` at the archive root. Upload the licensed ZIP under **Customize → Plugins → Add plugin → Upload .zip**. Choose organization scope to share it across sessions and invoke `@skills:struct-observability`. [Devin plugins](https://docs.devin.ai/product-guides/plugins#from-a-repository-a-zip-or-the-editor)
 - In Grok Bot, give the bot the extracted `skills/struct-observability/SKILL.md` and ask it to save the file as a skill named `struct-observability`. Call the skill by name from a chat or routine. [Grok Bot skills](https://docs.x.ai/grok-bot/skills-routines-and-automations#save-a-skill)
 - In Capy, [connect Struct and Slack](/mcp/capy) and save the skill in the project. The guide includes prompts for the connection check, alert investigation, and merged-PR coverage.

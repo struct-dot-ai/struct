@@ -5,11 +5,12 @@ description: "Connect a client and control access to tools on your installation.
 
 Struct answers the [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp`, on the
 API's port (`STRUCT_PORT`). An AI agent that speaks MCP can then read your telemetry, make
-notification groups and monitors, and follow their firings, with a key you give it.
+notification groups and monitors, follow their firings, and add, change and check Observations,
+with a key you give it.
 
-Each tool calls one route of the API with the agent's key, so a tool can do exactly what its route
-does for that key, with the same checks and the same errors. An agent is shown only the tools its
-key may call.
+Each tool call makes one request to a route of the API with the agent's key, so a tool can do
+exactly what its route does for that key, with the same checks and the same errors. An agent is
+shown only the tools its key may call.
 
 ## Connect an agent
 
@@ -28,9 +29,9 @@ Give the agent the address and a key. Most MCP clients take a configuration like
 ```
 
 Use an API key with only the scopes the agent needs (see [Keys](keys.md#api-keys)), such as
-`telemetry:read` and `monitors:read` for an agent that looks into problems. The administrator key
-works too, and is the only key that may manage notification groups. An ingest key is refused with
-`403`.
+`telemetry:read` and `monitors:read` for an agent that looks into problems, and
+`observations:publish` for one that adds Observations. The administrator key works too, and is the
+only key that may manage notification groups. An ingest key is refused with `403`.
 
 ## The protocol
 
@@ -79,10 +80,24 @@ curl -s -X POST $STRUCT_URL/mcp \
 | `create_monitor`, `update_monitor` | Make and change monitors | `monitors:write` |
 | `delete_monitor`, `silence_monitor`, `unsilence_monitor`, `resolve_monitor_firing` | Delete, silence and unsilence monitors, and end a firing by hand | Administrator |
 | `describe_telemetry`, `query_telemetry`, `condition_guide` | Find services, fields and metrics, run queries, and read the guide to conditions | `telemetry:read` |
+| `list_observation_scopes`, `observations_status`, `get_observation`, `observations_history` | Find a service's scope, read its revisions, publications and Observations, and who changed them | `observations:publish` |
+| `validate_observations`, `draft_observations`, `diff_observations` | Check SIL, make a draft and review what it changes | `observations:publish` |
+| `publish_observations`, `verify_observations` | Publish a draft, and check its configuration, SDK health and captured telemetry | `observations:publish` |
+| `preview_observations`, `get_observation_preview`, `list_observation_previews`, `stop_observation_preview` | Count what a draft would capture before publishing it | `observations:publish` |
 
 A tool takes the fields its route takes, by the names the API's JSON uses in `snake_case`
 (`notification_group_ids`, `silenced_until`), plus the IDs in the route's path (`monitor_id`,
 `group_id`, `firing_id`). `get_monitor_firing` needs the monitor's ID as well as the firing's.
+
+The Observation tools have the names and arguments of Struct Cloud's. `draft_observations` takes
+the draft as one argument, `request`, in the JSON the route takes (`serviceName`,
+`expectedTargetRevision`). Two tools serve more than one route, chosen by their arguments:
+`diff_observations` reads field-level changes when given `observation_ids`, and
+`observations_status` reads a publication with `revision` or a page of Observations with
+`observations: true`. An agent adds an Observation with `validate_observations`,
+`draft_observations`, `diff_observations` and `publish_observations`, then checks it with
+`verify_observations` once the SDK has its configuration and the code has run. An API key may only
+add Observations and end overlays it published; the administrator key may make any change.
 
 A tool's result is the route's JSON answer. When the route refuses, the result is an error that
 holds the route's status and answer, such as `{"status": 404, "error": {"detail": "Monitor not
@@ -125,7 +140,9 @@ as through the API.
 
 - **No key tools.** Making a key shows it once, and through an agent it would land in the
   conversation. Make keys with `curl`.
-- **No Observation tools.** Read and publish Observations through the API.
+- **No `stop_observation`.** Stop a baseline Observation with `draft_observations`, a
+  `stopObservation` operation at the scope's `baselineRevision`, then `publish_observations`. Only
+  the administrator key may stop one.
 - **No tools for** re-sending a firing's alerts, moving a group's monitors to another group before
   deleting it, monitor presets, the firing summary, metric labels, the services list and session
   filter options.
