@@ -94,6 +94,12 @@ class Delivery(unittest.TestCase):
         self.assertFalse(self.submit(checks=[{"name": "CI Status", "app_id": 15368,
                                               "url": JOB, "conclusion": "success"}]))
 
+    def test_negative_outcomes_are_not_verified(self):
+        for detail in ("has not passed locally", "hasn’t passed", "passed?"):
+            result = sample_result()
+            result["requirements"][0]["tests"]["detail"] = "test_shutdown_deadline " + detail
+            self.assertFalse(self.submit(result=result, checks=[]))
+
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
             sample_result(), findings=[finding()])), "superseded")

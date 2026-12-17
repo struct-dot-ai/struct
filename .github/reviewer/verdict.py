@@ -518,7 +518,8 @@ def confirmation_line(body, quote, item, choices):
     if prefix.rfind("<!--") > prefix.rfind("-->"):
         return False
     if "?" in quote or re.search(r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
-                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider)\b",
+                                 r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
+                                 r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
                                  prefix + suffix, re.I):
         return False
     match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
@@ -565,14 +566,15 @@ def decisions(result, old, state, comments, warnings, context):
             digest = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
             retained = same and last["confirmation_comment_id"] == number and last["reply_hash"] == digest
             fresh = number > old.get("seen", {}).get(stream, 0)
+            stated = confirmation_line(body, quote, item, result["decisions"])
             if (
                 (number, quote) not in used
-                and (retained or (fresh and (same or not last or confirmation_line(body, quote, item, result["decisions"]))))
+                and (retained or (fresh and (same or not last or stated)))
                 and (retained or STREAMS[stream] != "review" or reply.get("commit_id") == state["head_sha"])
                 and associated(stream, reply, item)
                 and (
                     (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
-                    or confirmation_line(body, quote, item, result["decisions"])
+                    or stated
                 )
                 and not withdrawn(comments, stream, reply, label, item)
             ):

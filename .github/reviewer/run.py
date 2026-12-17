@@ -65,7 +65,8 @@ def verified_tests(result, packet):
         detail = item["tests"]["detail"]
         if item["tests"]["status"] == "pass" and (
             not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I)
-            or re.search(r"\b(failed|did not|not yet|would|should|pending)\b", detail, re.I)
+            or re.search(r"\b(failed|failing|not|never|would|should|pending|unverified|"
+                         r"expected to|might|maybe|planned|skipped|unknown|will|cannot)\b|n['’]t\b|\?", detail, re.I)
         ):
             return False
         for link in re.findall(r"https?://[^\s<>()]+", detail):

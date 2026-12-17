@@ -780,6 +780,11 @@ class ConfirmationTests(unittest.TestCase):
         renewed = self.review(reply("I confirm P1.", 124), changed["state"])
         self.assertIn("Confirmed by", renewed["summary"])
 
+    def test_same_comment_withdrawal(self):
+        quote = "I confirm Configurable timeout, default 5 seconds."
+        for ending in ("Do not proceed.", "Don't proceed.", "Wait.", "Hold off."):
+            self.assertEqual(self.review(reply(quote + "\n" + ending), quote=quote)["verdict"], "REQUEST_CHANGES")
+
     def test_revised_proposal_with_fresh_explicit_confirmation(self):
         self.decision["after"] = "Configurable timeout, default 10 seconds"
         note = reply("I confirm Configurable timeout, default 10 seconds.")
