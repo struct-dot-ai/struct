@@ -597,6 +597,34 @@ fn assemble(mut jobs: Vec<Job>) -> Group {
     }
 }
 
+/// A timeout can leave later partitions of a block committing after the
+/// first are already visible. Do not split it into repairs during that gap.
+/// Normal writes share the lock. An uncertain result takes it exclusively
+/// so a steady stream of new groups cannot prevent the table from draining.
+pub(crate) async fn send_events(
+    clickhouse: &ClickHouse,
+    send: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let result = {
+        let _writing = clickhouse.event_writes.read().await;
+        send.await
+    };
+    if result.is_err() {
+        let _draining = clickhouse.event_writes.write().await;
+        let sql = busy_query(clickhouse.database());
+        crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
+            let busy = clickhouse.select(&sql).await?;
+            if busy.trim() == "0" {
+                Ok(())
+            } else {
+                Err(format!("pending event inserts: {}", busy.trim()))
+            }
+        })
+        .await;
+    }
+    result
+}
+
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let started = Instant::now();
     let Group {
@@ -620,10 +648,8 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         "insert into observation_events (combined)",
         || async move {
             let attempt = body.clone().into();
-            match clickhouse
-                .insert_held(typed::EVENTS, columns, attempt)
-                .await
-            {
+            let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
+            match send_events(clickhouse, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
                     // block cache. Never replay before checking the records.

@@ -1149,6 +1149,8 @@ async fn a_duplicate_older_than_the_recent_count_is_confirmed_by_position() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
     let (stand, endpoint) = stand().await;
+    // Startup is quiet. The timed-out group is still committing a later partition.
+    *stand.busy.lock().unwrap() = vec!["0".into(), "1".into(), "0".into()];
     *stand.refusal.lock().unwrap() = "gateway timeout".into();
     *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
     stand.fail_next("observation_events", 1);
@@ -1166,6 +1168,7 @@ async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
     assert!(stand.inserts_into("observation_events").is_empty());
+    assert_eq!(stand.queries(b"SELECT (SELECT count()").len(), 3);
     // Re-submit before any eviction. The original group had no receipt.
     *stand.older_seeds.lock().unwrap() = vec![hex::encode_upper([11u8; 16])];
     let resent = sender

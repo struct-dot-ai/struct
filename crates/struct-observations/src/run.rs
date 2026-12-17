@@ -678,9 +678,9 @@ async fn write_missing(
                 started,
                 "insert into observation_events (missing rows)",
                 || async move {
-                    let result = clickhouse
-                        .insert_held(typed::EVENTS, columns, body.clone().into())
-                        .await;
+                    let attempt = body.clone().into();
+                    let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
+                    let result = combine::send_events(clickhouse, send).await;
                     let Err(error) = result else {
                         return Ok(None);
                     };

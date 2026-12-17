@@ -152,6 +152,7 @@ pub struct ClickHouse {
     settings: Settings,
     permits: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    pub(crate) event_writes: Arc<tokio::sync::RwLock<()>>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
@@ -187,6 +188,7 @@ impl ClickHouse {
             settings,
             permits: Arc::new(Semaphore::new(permits)),
             reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
+            event_writes: Arc::default(),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
