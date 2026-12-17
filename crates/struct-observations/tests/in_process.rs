@@ -3710,3 +3710,96 @@ async fn an_aborted_wide_write_returns_its_bytes_and_a_redelivery_writes_only_wh
         assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
     }
 }
+
+/// Aborting the consumer while its narrow-only repair of a wide batch is in flight: ClickHouse
+/// commits part of the held repair, and the batch delivered again writes only the rows still
+/// missing, under the tail header, with no deadlock and the whole 16 MiB budget free afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_wide_repair_insert_is_finished_by_the_redelivery_with_only_what_is_missing() {
+    const BUDGET: usize = 16 << 20;
+    const KIB: usize = BUDGET / 1024;
+    let widths: Vec<usize> = (0..40).map(|i| if i % 2 == 0 { 121 } else { 1 }).collect();
+    let (batch, definitions) = wide_events(83, &widths);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let processed = checked_with(&batch, &known);
+    let (stand, endpoint) = stand().await;
+    let wide: std::collections::HashSet<u16> = (0..40).step_by(2).collect();
+    let lines = |positions: &std::collections::HashSet<u16>| {
+        let mut sorted: Vec<_> = positions.iter().collect();
+        sorted.sort();
+        sorted.iter().map(|p| format!("{p}\n")).collect::<String>()
+    };
+    // An earlier attempt stored the wide rows; this one repairs the narrow ones and is held there.
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([83u8; 16])));
+    *stand.positions.lock().unwrap() = vec![lines(&wide)];
+    stand.hold("repair");
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
+            .unwrap()
+            .combining(Combine::OPEN_SOURCE.within(BUDGET)),
+        catalogs: CatalogCache::default(),
+    });
+    let (sender, source) = channel(1 << 22);
+    let first = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed.clone(),
+        std::future::pending(),
+        &known,
+    );
+    let unacknowledged = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    until(|| stand.holding() == 1).await;
+    assert!(free_kib(&typed.clickhouse, KIB) < KIB);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    drop(unacknowledged);
+    drop(sender);
+
+    // ClickHouse answers the held repair having committed only its first ten rows.
+    stand.release();
+    until(|| stand.holding() == 0).await;
+    let mut committed = wide.clone();
+    committed.extend((1..20).step_by(2));
+    let mut everything = committed.clone();
+    everything.extend((21..40).step_by(2));
+    *stand.positions.lock().unwrap() = vec![lines(&committed), lines(&everything)];
+    let (sender, source) = channel(1 << 22);
+    let second = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed.clone(),
+        std::future::pending(),
+        &known,
+    );
+    let again = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    drop(sender);
+    within(second).await.unwrap();
+    until(|| free_kib(&typed.clickhouse, KIB) == KIB).await;
+
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(
+        inserts.len(),
+        2,
+        "the aborted repair and the one finishing it"
+    );
+    assert_eq!(
+        inserts[0].body,
+        processed.missing_event_rows(&wide).unwrap()
+    );
+    assert_eq!(
+        inserts[1].body,
+        processed.missing_event_rows(&committed).unwrap(),
+        "only the ten narrow rows still missing"
+    );
+    for insert in &inserts {
+        let named = column_names(&insert.body);
+        assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
+    }
+}
