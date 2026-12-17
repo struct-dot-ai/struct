@@ -160,9 +160,13 @@ Things to know:
   alone is not enough, because batches already queued are still written again by the new version.
   With Kafka, wait until the `struct-observations` consumer group has no lag on any partition, for
   example with `rpk group describe struct-observations`: that shows the old version committed its
-  acknowledgements, which writing the rows alone does not. Without Kafka, wait until every sender
-  has had an answer for its last batch. If the old version was stopped by force, or a write or an
-  acknowledgement failed before it stopped, the repeat above can still happen.
+  acknowledgements, which writing the rows alone does not. Without Kafka, a sender's `202` answer
+  only says the batch was queued, not that it was written. Stop the old version with its usual
+  stop timeout, and check that its last log lines include
+  `the Observation consumer wrote what was queued and stopped`. If they say instead that it had not
+  written everything queued by the stop deadline, the batches still queued were not written. If the
+  old version was stopped by force, or a write or an acknowledgement failed before it stopped, the
+  repeat above can still happen.
 - **Slack alerts of firings open during an upgrade.** A firing whose Slack alert an older Struct
   posted as the plain message keeps the plain message until it ends: its reminders and its
   all-clear reply in that message's thread. Firings after the upgrade get the

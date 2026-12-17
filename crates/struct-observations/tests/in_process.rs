@@ -3613,3 +3613,100 @@ async fn a_wide_repair_keeps_its_bytes_under_a_saturated_budget_and_returns_them
     drop(sender);
     within(consumer).await.unwrap();
 }
+
+/// Aborting the consumer while its wide insert, or the stored-position read of its repair, is held
+/// deadlocks nothing and leaks no bytes: once ClickHouse answers, a new consumer that receives the
+/// same batch again writes only what is missing, under the tail header, and the whole 16 MiB budget
+/// is free once it drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_wide_write_returns_its_bytes_and_a_redelivery_writes_only_what_is_missing() {
+    const BUDGET: usize = 16 << 20;
+    const KIB: usize = BUDGET / 1024;
+    let widths: Vec<usize> = (0..40).map(|i| if i % 2 == 0 { 121 } else { 1 }).collect();
+    for repair in [false, true] {
+        let seed = if repair { 82 } else { 81 };
+        let (batch, definitions) = wide_events(seed, &widths);
+        let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+        let processed = checked_with(&batch, &known);
+        let (stand, endpoint) = stand().await;
+        let hex_seed = hex::encode_upper([seed; 16]);
+        let wide_positions: String = (0..40).step_by(2).map(|p| format!("{p}\n")).collect();
+        let all: String = (0..40).map(|p| format!("{p}\n")).collect();
+        if repair {
+            // An earlier attempt stored the wide rows; this one reads which, and is held there.
+            stand
+                .stored_seeds
+                .lock()
+                .unwrap()
+                .push(format!("{hex_seed}\t1\t0"));
+            *stand.positions.lock().unwrap() = vec![wide_positions.clone(), all.clone()];
+            stand.hold("positions");
+        } else {
+            stand.hold("observation_events");
+        }
+        let typed = Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
+                .unwrap()
+                .combining(Combine::OPEN_SOURCE.within(BUDGET)),
+            catalogs: CatalogCache::default(),
+        });
+        let (sender, source) = channel(1 << 22);
+        let first = consume_knowing(
+            &endpoint,
+            source,
+            run::Window::UNBOUNDED,
+            typed.clone(),
+            std::future::pending(),
+            &known,
+        );
+        let unacknowledged = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+        until(|| stand.holding() == 1).await;
+        assert!(free_kib(&typed.clickhouse, KIB) < KIB);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        drop(unacknowledged);
+        drop(sender);
+
+        // ClickHouse answers the held request; the batch is delivered again to a new consumer.
+        stand.release();
+        until(|| stand.holding() == 0).await;
+        if repair {
+            // The aborted repair stored nothing: the wide rows are still the only ones there.
+            *stand.positions.lock().unwrap() = vec![wide_positions, all];
+        } else {
+            stand
+                .stored_seeds
+                .lock()
+                .unwrap()
+                .push(format!("{hex_seed}\t1\t0"));
+            *stand.positions.lock().unwrap() = vec![all];
+        }
+        let (sender, source) = channel(1 << 22);
+        let second = consume_knowing(
+            &endpoint,
+            source,
+            run::Window::UNBOUNDED,
+            typed.clone(),
+            std::future::pending(),
+            &known,
+        );
+        let again = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+        assert_eq!(within(again).await, Ok(()));
+        drop(sender);
+        within(second).await.unwrap();
+        until(|| free_kib(&typed.clickhouse, KIB) == KIB).await;
+
+        let inserts = stand.inserts_into("observation_events");
+        let expected = if repair {
+            processed
+                .missing_event_rows(&(0..40).step_by(2).collect())
+                .unwrap()
+        } else {
+            processed.event_insert(0)
+        };
+        assert_eq!(inserts.len(), 1, "repair={repair}");
+        assert_eq!(inserts[0].body, expected, "repair={repair}");
+        let named = column_names(&inserts[0].body);
+        assert!(named.iter().any(|name| name == "TailStates"), "{named:?}");
+    }
+}
