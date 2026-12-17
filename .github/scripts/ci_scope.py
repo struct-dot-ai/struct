@@ -26,8 +26,10 @@ def scope(paths):
         if path in WORKFLOW_JOBS:
             selected.update(WORKFLOW_JOBS[path])
             continue
-        # The scope job runs every release test module.
-        if path.startswith(".github/scripts/test_release") and path.endswith(".py"):
+        # The scope job runs every release test module. People run the environment helper.
+        if (path.startswith(".github/scripts/test_release") and path.endswith(".py")) or (
+            path == ".github/scripts/release_environments.sh"
+        ):
             continue
         # The scope job always checks engineering mappings, reviewer behavior,
         # repository links and the self-hosting navigation.
@@ -53,6 +55,9 @@ def scope(paths):
             selected.update(("rust", "cli"))
         elif path.startswith("cli/"):
             selected.add("cli")
+        elif path in {"sdks/python/README.md", "sdks/python/PYPI.md"}:
+            # Package metadata and license links; the native wheels never contain them.
+            selected.update(("licenses", "sdk"))
         elif path.startswith(("sdks/python/", "sdks/native/")):
             selected.update(("licenses", "sdk", "parity", "native"))
         elif path.startswith("sdks/node/"):
