@@ -218,6 +218,14 @@ def outcomes(native):
     return found
 
 
+def health_outcomes(native):
+    """Each health record's outcome from the health lane, which delivers apart from the event ring."""
+    found = {}
+    for (outcome, _), count in native.delivery_stats().get("health", {}).get("outcomes", {}).items():
+        found[outcome] = found.get(outcome, 0) + count
+    return found
+
+
 def drain(native, timeout):
     """The runtime shutdown's own drain of the native queue: no more records, delivery sends what
     it holds until the deadline, and the rest is abandoned."""
@@ -281,6 +289,8 @@ class Session:
         native = self.stats()
         assert native["outstanding_records"] == 0 and native["outstanding_bytes"] == 0, native
         assert native.get("queued_records", 0) == 0 and native.get("in_flight_batches", 0) == 0, native
+        assert native.get("health_queued_records", 0) == 0, native
+        assert native.get("health_in_flight_records", 0) == 0, native
         return native
 
     def outcomes(self):
@@ -614,12 +624,13 @@ def test_removing_a_native_only_event_unregisters_its_layout_and_stops_capture(s
     assert session.owner._bindings == []
     assert app.run(2) == 2
     session.flush()
-    # Only the first call was captured; the rest the compact queue took are the removal's
-    # health records, which travel there too.
+    # Only the first call was captured. The removal's health records were delivered too, from the
+    # health lane, not the event ring.
     records = [r for _, r in session.records()]
     assert [r["attributes"]["value"][1] for r in records if r["name"] == "compact.point"] == [1]
     health = [r for r in records if r["name"].startswith("struct.observations.health")]
-    assert health and session.settled()["admitted"] == 1 + len(health)
+    native = session.settled()
+    assert health and (native["admitted"], native["health_admitted"]) == (1, len(health))
 
 
 def test_a_failed_slice_withdraws_its_native_only_layouts_and_a_later_pass_installs_them(
@@ -694,13 +705,15 @@ def test_a_replaced_encoding_keeps_its_room_until_its_queued_records_are_deliver
     assert set(held[fit:]) == {size * fit} and size * fit <= limit
     assert plans[fit - 1:] == [fit] * (total - fit + 1)
     native = session.stats()
-    # The queue holds the events that had a plan and the health condition the first refusal
-    # reported, which travels on the same queue.
-    assert (native["admitted"], native["queued_records"]) == (fit + 1, fit + 1)
+    # The ring holds the events that had a plan. The health condition the first refusal reported
+    # waits in the health lane.
+    assert (native["admitted"], native["queued_records"]) == (fit, fit)
+    assert native["health_admitted"] == 1
     assert session.owner.health._entries["events:work"].condition.code == "encoding_unavailable"
     session.flush()
     native = session.settled()
-    assert session.outcomes() == {"accepted": fit + 1} and native["encode_failed"] == 0
+    assert session.outcomes() == {"accepted": fit} and native["encode_failed"] == 0
+    assert health_outcomes(session.native) == {"accepted": 1}
     assert sorted(_points(session)) == list(range(fit))
     assert SIGNAL_LOGS not in session.routes()
     # Delivered: the retired plans are gone. The last binding has none, so nothing is held, and

@@ -1,5 +1,8 @@
-//! Rust delivery of Observation batches: two `struct-obs-dlv` threads take batches from the
-//! ring's one batcher and send them to Struct. No host thread and no host lock (CPython: the
+//! Rust delivery of Observation batches: `struct-obs-dlv` threads (two by default, or as many as
+//! the host asks for) take batches from the ring's one batcher and send them to Struct. A host
+//! that turns on the health lane also gets one `struct-obs-hlth` thread, which sends health
+//! batches only, under a retry policy of its own: a health report never waits behind captured
+//! events or their retries. No host thread and no host lock (CPython: the
 //! interpreter lock) is involved in delivery: these threads never touch a host object.
 //!
 //! - **The batcher is the source's.** A [`Source`] hands out encoded, compressed batches
@@ -32,7 +35,7 @@ use crate::guard;
 use http::{Answer, Client, Reason, Route};
 use retry::Policy;
 
-/// Two senders let delivery continue while one sender waits on a hung receiver.
+/// `Delivery::new`'s data senders: two let delivery continue while one waits on a hung receiver.
 pub const SENDERS: usize = 2;
 /// How often a batch waiting out its backoff asks its send gate.
 const GATE_SLICE: Duration = Duration::from_millis(250);
@@ -603,10 +606,27 @@ impl Shared {
     }
 }
 
-/// The delivery owner: its threads and their shared state.
+/// The delivery owner: its threads and their shared state, for the data senders and, when the
+/// host turned it on, the health lane's one sender.
 pub struct Delivery {
     shared: Arc<Shared>,
     threads: Mutex<Vec<JoinHandle<()>>>,
+    /// How many data senders `start` keeps running.
+    senders: usize,
+    health: Option<Lane>,
+}
+
+/// The health lane's sender: its own shared state (source, retry policy, outcomes) and thread.
+struct Lane {
+    shared: Arc<Shared>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// How many senders run, of each kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Started {
+    pub data: usize,
+    pub health: usize,
 }
 
 /// What `Delivery::stats` reports.
@@ -623,10 +643,12 @@ pub struct Stats {
     pub failure_age: Option<f64>,
     pub probe: Option<Result<(), Reason>>,
     pub counters: [(&'static str, u64); 6],
+    /// The health lane's sender, read the same way, when the lane is on.
+    pub health: Option<Box<Stats>>,
 }
 
-impl Delivery {
-    pub fn new(source: Arc<dyn Source>, route: Route, policy: Policy) -> Self {
+impl Shared {
+    fn new(source: Arc<dyn Source>, route: Route, policy: Policy) -> Self {
         let mut bytes = [0_u8; 8];
         let seed = if getrandom::fill(&mut bytes).is_ok() {
             u64::from_le_bytes(bytes)
@@ -634,126 +656,121 @@ impl Delivery {
             0x9E37_79B9_7F4A_7C15
         } | 1;
         Self {
-            shared: Arc::new(Shared {
-                armed: crate::fork::generation(),
-                source,
-                route,
-                policy,
-                routing: Mutex::new(None),
-                halt: Mutex::new(None),
-                halted: Condvar::new(),
-                tally: Mutex::new(Tally::default()),
-                last_success_ms: AtomicU64::new(0),
-                last_success_at: AtomicU64::new(0),
-                in_hand: AtomicUsize::new(0),
-                holds: Mutex::new(Vec::new()),
-                next_hold: AtomicU64::new(0),
-                attempts: AtomicU64::new(0),
-                batches: AtomicU64::new(0),
-                panics: AtomicU64::new(0),
-                spawn_failures: AtomicU64::new(0),
-                rng: AtomicU64::new(seed),
-            }),
-            threads: Mutex::new(Vec::new()),
+            armed: crate::fork::generation(),
+            source,
+            route,
+            policy,
+            routing: Mutex::new(None),
+            halt: Mutex::new(None),
+            halted: Condvar::new(),
+            tally: Mutex::new(Tally::default()),
+            last_success_ms: AtomicU64::new(0),
+            last_success_at: AtomicU64::new(0),
+            in_hand: AtomicUsize::new(0),
+            holds: Mutex::new(Vec::new()),
+            next_hold: AtomicU64::new(0),
+            attempts: AtomicU64::new(0),
+            batches: AtomicU64::new(0),
+            panics: AtomicU64::new(0),
+            spawn_failures: AtomicU64::new(0),
+            rng: AtomicU64::new(seed),
         }
     }
 
-    fn inherited(&self) -> bool {
-        self.shared.armed != crate::fork::generation()
-    }
-
-    /// Makes `client` the routing set every later attempt uses.
-    pub fn set_routing(&self, version: u64, client: Arc<Client>) {
-        if self.inherited() {
-            return;
-        }
-        if let Ok(mut current) = self.shared.routing.lock() {
-            // Sets can arrive out of order (the poller, and a ring that starts later handing
-            // over the last one it saw): an older set never replaces a newer one.
+    /// Makes `client` the routing set every later attempt uses. Sets can arrive out of order
+    /// (the poller, and a ring that starts later handing over the last one it saw): an older set
+    /// never replaces a newer one.
+    fn set_routing(&self, version: u64, client: Arc<Client>) {
+        if let Ok(mut current) = self.routing.lock() {
             if current.as_ref().is_none_or(|(held, _)| version > *held) {
                 *current = Some((version, client));
             }
         }
     }
 
-    /// Starts the senders not yet running. Returns how many run. A thread that cannot start is
-    /// counted; delivery runs with fewer.
-    pub fn start(&self) -> usize {
-        if self.inherited() {
-            return 0;
+    /// Sets the shutdown deadline, unless an earlier one is set, and wakes every sender.
+    fn close_at(&self, deadline: Instant) {
+        if let Ok(mut halt) = self.halt.lock() {
+            if halt.is_none_or(|current| deadline < current) {
+                *halt = Some(deadline);
+            }
         }
-        if self.deadline().is_some() {
-            // Shutting down: a sender started now would only end again.
-            return 0;
-        }
-        let Ok(mut threads) = self.threads.lock() else {
+        self.halted.notify_all();
+        self.source.wake();
+    }
+
+    /// Starts senders named `name` until `count` run in `threads`; the first to start probes
+    /// the route when `probe`. A thread that cannot start is counted. Returns how many run.
+    fn spawn(
+        self: &Arc<Self>,
+        threads: &Mutex<Vec<JoinHandle<()>>>,
+        count: usize,
+        name: &str,
+        probe: bool,
+    ) -> usize {
+        let Ok(mut threads) = threads.lock() else {
             return 0;
         };
         let mut tries = 0;
-        while threads.len() < SENDERS && tries < SENDERS {
+        while threads.len() < count && tries < count {
             tries = tries.saturating_add(1);
-            let shared = Arc::clone(&self.shared);
-            // The first sender probes the route once, before its first batch.
+            let shared = Arc::clone(self);
             // The first sender that starts probes, even if an earlier spawn failed.
-            let probe = threads.is_empty();
+            let probe = probe && threads.is_empty();
             match std::thread::Builder::new()
-                .name("struct-obs-dlv".into())
+                .name(name.into())
                 .spawn(move || shared.sender(probe))
             {
                 Ok(handle) => threads.push(handle),
                 Err(_) => {
-                    self.shared.spawn_failures.fetch_add(1, Ordering::Relaxed);
+                    self.spawn_failures.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
         threads.len()
     }
 
-    /// Sets the shutdown deadline `timeout` from now and wakes every sender. What is queued is
-    /// still sent until then.
-    pub fn close(&self, timeout: Duration) {
-        if self.inherited() {
-            return;
-        }
-        let now = Instant::now();
-        if let Ok(mut halt) = self.shared.halt.lock() {
-            let deadline = now.checked_add(timeout).unwrap_or(now);
-            if halt.is_none_or(|current| deadline < current) {
-                *halt = Some(deadline);
+    /// Waits until every sender in `threads` has ended, or `until`. True if they all did.
+    fn join(&self, threads: &Mutex<Vec<JoinHandle<()>>>, until: Instant) -> bool {
+        loop {
+            let Ok(mut held) = threads.lock() else {
+                return false;
+            };
+            let (finished, running): (Vec<_>, Vec<_>) =
+                held.drain(..).partition(JoinHandle::is_finished);
+            *held = running;
+            for handle in finished {
+                let _ = handle.join();
             }
+            if held.is_empty() {
+                return true;
+            }
+            drop(held);
+            if Instant::now() >= until {
+                return false;
+            }
+            self.source.wake();
+            // Join has no timeout in std; the senders end within one wake of the deadline.
+            std::thread::sleep(Duration::from_millis(5));
         }
-        self.shared.halted.notify_all();
-        self.shared.source.wake();
     }
 
-    /// Shutdown: sends what is queued until `timeout` from now, then gives up on whatever a sender
-    /// still holds, counted `shutdown_abandoned` (an attempt blocked on a hung receiver can't be
-    /// cut short, so its sender finishes later and counts nothing). True if every sender ended.
-    #[cfg(test)]
-    pub fn shutdown(&self, timeout: Duration) -> bool {
-        self.close(timeout);
-        self.finish()
-    }
-
-    /// Shutdown's second half, after `close`: waits for the senders until the deadline `close`
-    /// set, then abandons what they still hold. True if every sender ended.
-    pub fn finish(&self) -> bool {
-        if self.inherited() {
-            return true;
-        }
+    /// Shutdown's second half for the senders in `threads`: waits until the deadline, then gives
+    /// up on what they still hold, counted `shutdown_abandoned`. True if every one ended.
+    fn finish(&self, threads: &Mutex<Vec<JoinHandle<()>>>) -> bool {
         let until = self.deadline().unwrap_or_else(Instant::now);
-        if self.join(until) {
+        if self.join(threads, until) {
             return true;
         }
         // Counted under `tally`, as a sender counts a settle: a sender that settles its batch
         // first counts it, and then nothing is left here to abandon.
-        let Ok(mut tally) = self.shared.tally.lock() else {
+        let Ok(mut tally) = self.tally.lock() else {
             return false;
         };
         // Each held batch is given up now, so its sender can't write it after shutdown returns;
         // those with some of a request written may have arrived.
-        let maybe = self.shared.abandon_unwritten();
-        let (records, points) = self.shared.source.abandon_in_hand();
+        let maybe = self.abandon_unwritten();
+        let (records, points) = self.source.abandon_in_hand();
         let records = u64::try_from(records).unwrap_or(u64::MAX);
         let points = u64::try_from(points).unwrap_or(u64::MAX);
         if points > 0 {
@@ -776,78 +793,13 @@ impl Delivery {
         false
     }
 
-    fn deadline(&self) -> Option<Instant> {
-        self.shared.deadline()
-    }
-
-    /// After shutdown: lets go of the routing set's client, so its pool and idle connections
-    /// close once no sender still holds it.
-    pub fn release_routing(&self) {
-        // No lock in a forked child: the parent may have held it at the fork.
-        if self.inherited() {
-            return;
-        }
-        if let Ok(mut current) = self.shared.routing.lock() {
+    fn release_routing(&self) {
+        if let Ok(mut current) = self.routing.lock() {
             *current = None;
         }
     }
 
-    /// Waits until every sender has ended, or `until`. True if they all did.
-    pub fn join(&self, until: Instant) -> bool {
-        if self.inherited() {
-            return true;
-        }
-        loop {
-            let Ok(mut threads) = self.threads.lock() else {
-                return false;
-            };
-            let (finished, running): (Vec<_>, Vec<_>) =
-                threads.drain(..).partition(JoinHandle::is_finished);
-            *threads = running;
-            for handle in finished {
-                let _ = handle.join();
-            }
-            if threads.is_empty() {
-                return true;
-            }
-            drop(threads);
-            if Instant::now() >= until {
-                return false;
-            }
-            self.shared.source.wake();
-            // Join has no timeout in std; the senders end within one wake of the deadline.
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[cfg(test)]
-    pub fn in_hand(&self) -> usize {
-        self.shared.in_hand.load(Ordering::Acquire)
-    }
-
-    pub fn stats(&self) -> Stats {
-        let shared = &self.shared;
-        if self.inherited() {
-            return Stats {
-                outcomes: Vec::new(),
-                points: Vec::new(),
-                acceptance_unknown: 0,
-                rejection_unknown: 0,
-                last_failure: None,
-                last_success_ms: 0,
-                success_age: None,
-                failure_age: None,
-                probe: None,
-                counters: [
-                    ("attempts", 0),
-                    ("batches", 0),
-                    ("sender_panics", 0),
-                    ("sender_spawn_failures", 0),
-                    ("in_hand", 0),
-                    ("senders", 0),
-                ],
-            };
-        }
+    fn stats(&self, threads: &Mutex<Vec<JoinHandle<()>>>) -> Stats {
         // Both times are read under `tally`, where outcomes are written, and the clock after
         // them: the two ages come from one reading, so their order is the outcomes' order.
         let age = |now: u64, at: u64| (at > 0).then(|| now.saturating_sub(at) as f64 / 1e9);
@@ -860,9 +812,9 @@ impl Delivery {
             success_age,
             failure_age,
             probe,
-        ) = match shared.tally.lock() {
+        ) = match self.tally.lock() {
             Ok(tally) => {
-                let success_at = shared.last_success_at.load(Ordering::Acquire);
+                let success_at = self.last_success_at.load(Ordering::Acquire);
                 let failure_at = tally.last_failure_at.max(1);
                 let now = crate::event_queue::monotonic_nanos();
                 (
@@ -886,8 +838,7 @@ impl Delivery {
             }
             Err(_) => (Vec::new(), Vec::new(), 0, 0, None, None, None, None),
         };
-        let running = self
-            .threads
+        let running = threads
             .lock()
             .map(|threads| threads.iter().filter(|t| !t.is_finished()).count())
             .unwrap_or(0);
@@ -897,25 +848,218 @@ impl Delivery {
             acceptance_unknown,
             rejection_unknown,
             last_failure,
-            last_success_ms: shared.last_success_ms.load(Ordering::Relaxed),
+            last_success_ms: self.last_success_ms.load(Ordering::Relaxed),
             success_age,
             failure_age,
             probe,
             counters: [
-                ("attempts", shared.attempts.load(Ordering::Relaxed)),
-                ("batches", shared.batches.load(Ordering::Relaxed)),
-                ("sender_panics", shared.panics.load(Ordering::Relaxed)),
+                ("attempts", self.attempts.load(Ordering::Relaxed)),
+                ("batches", self.batches.load(Ordering::Relaxed)),
+                ("sender_panics", self.panics.load(Ordering::Relaxed)),
                 (
                     "sender_spawn_failures",
-                    shared.spawn_failures.load(Ordering::Relaxed),
+                    self.spawn_failures.load(Ordering::Relaxed),
                 ),
                 (
                     "in_hand",
-                    u64::try_from(shared.in_hand.load(Ordering::Acquire)).unwrap_or(u64::MAX),
+                    u64::try_from(self.in_hand.load(Ordering::Acquire)).unwrap_or(u64::MAX),
                 ),
                 ("senders", u64::try_from(running).unwrap_or(u64::MAX)),
             ],
+            health: None,
         }
+    }
+}
+
+/// A forked child's copy of the parent's join handles is leaked, never dropped: dropping one can
+/// free the parent's thread parker on the child's side of the fork, which aborts on macOS (as
+/// `Ring::drop` does for the keeper). No lock is taken: the parent may have held it at the fork.
+fn forget_threads(threads: &mut Mutex<Vec<JoinHandle<()>>>) {
+    if let Ok(threads) = threads.get_mut() {
+        for handle in threads.drain(..) {
+            std::mem::forget(handle);
+        }
+    }
+}
+
+impl Delivery {
+    /// [`SENDERS`] data senders, and no health lane.
+    pub fn new(source: Arc<dyn Source>, route: Route, policy: Policy) -> Self {
+        Self {
+            shared: Arc::new(Shared::new(source, route, policy)),
+            threads: Mutex::new(Vec::new()),
+            senders: SENDERS,
+            health: None,
+        }
+    }
+
+    /// `data_senders` data senders (at least one), and the health lane's one sender, which takes
+    /// `health`'s batches only and retries them under `health_policy`, sharing no backoff or
+    /// outcome with data. Both send on `route` through the same routing set
+    /// ([`Delivery::set_routing`]); each sender holds at most one connection at a time. One
+    /// `close` sets the deadline for both; `finish` is true only when both have ended.
+    pub fn with_health(
+        data: Arc<dyn Source>,
+        route: Route,
+        data_policy: Policy,
+        data_senders: usize,
+        health: Arc<dyn Source>,
+        health_policy: Policy,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared::new(data, route.clone(), data_policy)),
+            threads: Mutex::new(Vec::new()),
+            senders: data_senders.max(1),
+            health: Some(Lane {
+                shared: Arc::new(Shared::new(health, route, health_policy)),
+                threads: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    fn inherited(&self) -> bool {
+        self.shared.armed != crate::fork::generation()
+    }
+
+    /// Makes `client` the routing set every later attempt uses.
+    pub fn set_routing(&self, version: u64, client: Arc<Client>) {
+        if self.inherited() {
+            return;
+        }
+        if let Some(lane) = &self.health {
+            lane.shared.set_routing(version, Arc::clone(&client));
+        }
+        self.shared.set_routing(version, client);
+    }
+
+    /// Starts the data senders not yet running, and the health sender if the lane is on.
+    /// Returns how many data senders run. A thread that cannot start is counted; delivery runs
+    /// with fewer.
+    pub fn start(&self) -> usize {
+        self.start_lanes().data
+    }
+
+    /// `start`, reporting the data senders and the health sender that run apart.
+    pub fn start_lanes(&self) -> Started {
+        if self.inherited() {
+            return Started::default();
+        }
+        if self.deadline().is_some() {
+            // Shutting down: a sender started now would only end again.
+            return Started::default();
+        }
+        // The first data sender probes the route once, before its first batch.
+        let data = self
+            .shared
+            .spawn(&self.threads, self.senders, "struct-obs-dlv", true);
+        let health = self.health.as_ref().map_or(0, |lane| {
+            lane.shared
+                .spawn(&lane.threads, 1, "struct-obs-hlth", false)
+        });
+        Started { data, health }
+    }
+
+    /// Sets the shutdown deadline `timeout` from now and wakes every sender. What is queued is
+    /// still sent until then.
+    pub fn close(&self, timeout: Duration) {
+        if self.inherited() {
+            return;
+        }
+        let now = Instant::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
+        self.shared.close_at(deadline);
+        if let Some(lane) = &self.health {
+            lane.shared.close_at(deadline);
+        }
+    }
+
+    /// Shutdown: sends what is queued until `timeout` from now, then gives up on whatever a sender
+    /// still holds, counted `shutdown_abandoned` (an attempt blocked on a hung receiver can't be
+    /// cut short, so its sender finishes later and counts nothing). True if every sender ended.
+    #[cfg(test)]
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        self.close(timeout);
+        self.finish()
+    }
+
+    /// Shutdown's second half, after `close`: waits for the senders until the deadline `close`
+    /// set, then abandons what they still hold. True if every sender, data and health, ended.
+    pub fn finish(&self) -> bool {
+        if self.inherited() {
+            return true;
+        }
+        let data = self.shared.finish(&self.threads);
+        let health = self
+            .health
+            .as_ref()
+            .is_none_or(|lane| lane.shared.finish(&lane.threads));
+        data && health
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.shared.deadline()
+    }
+
+    /// After shutdown: lets go of the routing set's client, so its pool and idle connections
+    /// close once no sender still holds it.
+    pub fn release_routing(&self) {
+        // No lock in a forked child: the parent may have held it at the fork.
+        if self.inherited() {
+            return;
+        }
+        self.shared.release_routing();
+        if let Some(lane) = &self.health {
+            lane.shared.release_routing();
+        }
+    }
+
+    /// Waits until every sender has ended, or `until`. True if they all did.
+    pub fn join(&self, until: Instant) -> bool {
+        if self.inherited() {
+            return true;
+        }
+        let data = self.shared.join(&self.threads, until);
+        let health = self
+            .health
+            .as_ref()
+            .is_none_or(|lane| lane.shared.join(&lane.threads, until));
+        data && health
+    }
+
+    #[cfg(test)]
+    pub fn in_hand(&self) -> usize {
+        self.shared.in_hand.load(Ordering::Acquire)
+    }
+
+    pub fn stats(&self) -> Stats {
+        if self.inherited() {
+            return Stats {
+                outcomes: Vec::new(),
+                points: Vec::new(),
+                acceptance_unknown: 0,
+                rejection_unknown: 0,
+                last_failure: None,
+                last_success_ms: 0,
+                success_age: None,
+                failure_age: None,
+                probe: None,
+                counters: [
+                    ("attempts", 0),
+                    ("batches", 0),
+                    ("sender_panics", 0),
+                    ("sender_spawn_failures", 0),
+                    ("in_hand", 0),
+                    ("senders", 0),
+                ],
+                health: None,
+            };
+        }
+        let mut stats = self.shared.stats(&self.threads);
+        stats.health = self
+            .health
+            .as_ref()
+            .map(|lane| Box::new(lane.shared.stats(&lane.threads)));
+        stats
     }
 }
 
@@ -928,10 +1072,9 @@ impl Drop for Delivery {
     /// keeper). No lock is taken: the parent may have held it at the fork.
     fn drop(&mut self) {
         if self.inherited() {
-            if let Ok(threads) = self.threads.get_mut() {
-                for handle in threads.drain(..) {
-                    std::mem::forget(handle);
-                }
+            forget_threads(&mut self.threads);
+            if let Some(lane) = &mut self.health {
+                forget_threads(&mut lane.threads);
             }
             return;
         }

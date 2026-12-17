@@ -1,0 +1,928 @@
+//! The health lane: health records queued apart from the event ring and sent by a sender of their
+//! own, so a report never waits behind captured events or their retries, and a full ring never
+//! refuses one.
+//!
+//! The host turns the lane on with [`EventQueue::attach_health`] and offers each record with
+//! [`EventQueue::offer_health`], naming one of the codec's built-in health plans by its slot in
+//! the ring's plan table. Records wait, in the order offered, in a bounded queue of their own (its
+//! own record and byte limits; no charge to the shared budget). [`HealthSource`] is Rust
+//! delivery's source for them: a batch holds health records only, built with the codec under
+//! `taker` like every other batch of the stream, so it takes the stream's next sequence and
+//! carries the same trailer. Offering takes only this lane's own lock, held for a push or a swap
+//! and never across a copy, an encode or an attempt; it never waits on a capture or a sender.
+//!
+//! A refusal (full, too large, after shutdown, unencodable) is counted in the lane's own counts
+//! and against the record's built-in definition in the stream's per-definition counters, so the
+//! trailer reports it; the ring's own admission counts, which the configuration request reports,
+//! stay the event ring's.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use super::{charge_of, gzip, monotonic_nanos, EventQueue, PlanSlot};
+use crate::event_compact::{CompactPlan, CompactRecord};
+use crate::event_ring::MAX_RECORD;
+use crate::guard;
+
+/// The health lane's own limits, set by the host.
+#[derive(Clone, Copy, Debug)]
+pub struct HealthLimits {
+    /// Records waiting, at most.
+    pub records: usize,
+    /// Their encoded bytes, at most.
+    pub bytes: usize,
+    /// How long the oldest record waits for others to share its batch.
+    pub delay: Duration,
+}
+
+/// What the lane counts, by name: `admitted`, then each refusal or loss cause.
+pub const HEALTH_COUNTS: [&str; 8] = [
+    "admitted",
+    "queue_full",
+    "queue_bytes_full",
+    "record_too_large",
+    "after_shutdown",
+    "snapshot_failed",
+    "encode_failed",
+    "shutdown_abandoned",
+];
+
+/// The keys the lane adds to [`EventQueue::stats`] once it is on, so an owner whose ring has not
+/// started reports the same keys with zeros: each of [`HEALTH_COUNTS`] as `health_<name>`, then
+/// what waits and what is in flight.
+pub const HEALTH_STAT_KEYS: [&str; 11] = [
+    "health_admitted",
+    "health_queue_full",
+    "health_queue_bytes_full",
+    "health_record_too_large",
+    "health_after_shutdown",
+    "health_snapshot_failed",
+    "health_encode_failed",
+    "health_shutdown_abandoned",
+    "health_queued_records",
+    "health_queued_bytes",
+    "health_in_flight_records",
+];
+
+/// One record waiting: its number in the order offered, when it was offered and its bytes, as a
+/// ring record holds them (its plan named by slot).
+struct Queued {
+    number: u64,
+    stamp: u64,
+    body: Vec<u8>,
+}
+
+/// A batch built and not yet settled.
+struct Lease {
+    count: usize,
+    claimed: bool,
+}
+
+#[derive(Default)]
+struct State {
+    queued: VecDeque<Queued>,
+    queued_bytes: usize,
+    /// The next record's number.
+    next: u64,
+    /// Batches in flight, by their first record's number.
+    in_flight: BTreeMap<u64, Lease>,
+    /// A flush waits for every record numbered below this.
+    flush_through: u64,
+    /// Shutdown gave up on what is left: nothing more is taken.
+    abandoned: bool,
+}
+
+impl State {
+    /// The lowest number of a record that has not had its outcome yet.
+    fn pending_from(&self) -> u64 {
+        let queued = self
+            .queued
+            .front()
+            .map_or(self.next, |record| record.number);
+        self.in_flight
+            .first_key_value()
+            .map_or(queued, |(first, _)| queued.min(*first))
+    }
+}
+
+pub(super) struct HealthLane {
+    limits: HealthLimits,
+    state: Mutex<State>,
+    wake: Condvar,
+    /// Moved by `wake_health`: a sender waiting in `take_health_until` returns to look at its
+    /// shutdown deadline.
+    interrupts: AtomicU64,
+    closed: AtomicBool,
+    counts: [AtomicUsize; HEALTH_COUNTS.len()],
+}
+
+impl HealthLane {
+    fn count(&self, name: &str, n: usize) {
+        if let Some((_, counter)) = HEALTH_COUNTS
+            .iter()
+            .zip(&self.counts)
+            .find(|(candidate, _)| **candidate == name)
+        {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One batch of health records, leased from the lane until it settles.
+pub struct HealthBatch {
+    queue: Arc<EventQueue>,
+    first: u64,
+    count: usize,
+    body: Vec<u8>,
+    carried: Vec<u64>,
+}
+
+impl HealthBatch {
+    /// The batch's bytes: a gzip-compressed format 2 batch.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// The health records it carries.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Ends the lease. False when shutdown had already ended it. `accounted: false` (dropped
+    /// unsettled, a fault) counts its records `abandoned_leases`.
+    fn settle(&self, accounted: bool) -> bool {
+        if self.queue.armed != crate::fork::generation() {
+            return false;
+        }
+        let Some(lane) = self.queue.health.get() else {
+            return false;
+        };
+        let state = if std::thread::panicking() {
+            lane.state.try_lock().ok()
+        } else {
+            lane.state.lock().ok()
+        };
+        let Some(mut state) = state else {
+            self.queue.faults.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let Some(lease) = state.in_flight.remove(&self.first) else {
+            return false;
+        };
+        if !accounted {
+            self.queue
+                .abandoned_leases
+                .fetch_add(lease.count, Ordering::Relaxed);
+        }
+        lane.wake.notify_all();
+        true
+    }
+}
+
+impl crate::delivery::Batch for HealthBatch {
+    fn body(&self) -> &[u8] {
+        &self.body
+    }
+    fn records(&self) -> usize {
+        self.count
+    }
+    fn accepted(&self) {
+        let _ = guard::contain(|| self.queue.counters_acknowledged(&self.carried));
+    }
+    fn settle(self: Box<Self>) -> bool {
+        guard::contain(|| HealthBatch::settle(&self, true)).unwrap_or(false)
+    }
+}
+
+impl Drop for HealthBatch {
+    fn drop(&mut self) {
+        let _ = guard::contain(|| self.settle(false));
+    }
+}
+
+/// The health lane as Rust delivery's source: health batches only.
+pub struct HealthSource(pub Arc<EventQueue>);
+
+impl crate::delivery::Source for HealthSource {
+    fn take(&self, until: Instant, seen: u64) -> Option<Box<dyn crate::delivery::Batch>> {
+        self.0
+            .take_health_until(until, seen)
+            .map(|batch| Box::new(batch) as Box<dyn crate::delivery::Batch>)
+    }
+    fn wakes(&self) -> u64 {
+        self.0
+            .health
+            .get()
+            .map_or(0, |lane| lane.interrupts.load(Ordering::Acquire))
+    }
+    fn drained(&self) -> bool {
+        self.0.health_drained()
+    }
+    fn wake(&self) {
+        self.0.wake_health();
+    }
+    fn abandon_in_hand(&self) -> (usize, usize) {
+        (self.0.abandon_claimed_health(), 0)
+    }
+    fn route_missing(&self) {
+        self.0.stop_compact(super::OffReason::RouteMissing);
+    }
+}
+
+impl EventQueue {
+    /// Turns the health lane on with `limits`. Once only; later calls change nothing.
+    pub fn attach_health(&self, limits: HealthLimits) {
+        let _ = self.health.set(HealthLane {
+            limits,
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            interrupts: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
+            counts: std::array::from_fn(|_| AtomicUsize::new(0)),
+        });
+    }
+
+    /// Whether the health lane is on.
+    pub fn has_health(&self) -> bool {
+        self.health.get().is_some()
+    }
+
+    /// Queues one health record, which names `slot`'s plan, one of the codec's built-in health
+    /// plans. True if it was admitted; a refusal is counted. Never waits on a capture or a
+    /// sender: it takes only the lane's own lock, which nothing holds across work. False, and
+    /// nothing counted, in a forked child or without the lane.
+    pub fn offer_health(&self, slot: &PlanSlot, record: &CompactRecord) -> bool {
+        if self.armed != crate::fork::generation() {
+            return false;
+        }
+        let Some(lane) = self.health.get() else {
+            return false;
+        };
+        let plan = slot.plan();
+        let refuse = |cause: &str| {
+            lane.count(cause, 1);
+            self.count_for(plan, cause);
+            false
+        };
+        if lane.closed.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
+            return refuse("after_shutdown");
+        }
+        let size = record.encoded_len();
+        let largest = usize::try_from(MAX_RECORD).unwrap_or(usize::MAX);
+        if charge_of(size) > self.limits.record_bytes.min(largest) {
+            return refuse("record_too_large");
+        }
+        let mut body = vec![0_u8; size];
+        if !record.write(slot.slot(), &mut body) {
+            return refuse("snapshot_failed");
+        }
+        let Ok(mut state) = lane.state.lock() else {
+            return refuse("snapshot_failed");
+        };
+        if state.abandoned {
+            drop(state);
+            return refuse("after_shutdown");
+        }
+        if state.queued.len() >= lane.limits.records {
+            drop(state);
+            return refuse("queue_full");
+        }
+        if state.queued_bytes.saturating_add(size) > lane.limits.bytes {
+            drop(state);
+            return refuse("queue_bytes_full");
+        }
+        let number = state.next;
+        state.next = number.saturating_add(1);
+        state.queued_bytes = state.queued_bytes.saturating_add(size);
+        state.queued.push_back(Queued {
+            number,
+            stamp: monotonic_nanos(),
+            body,
+        });
+        lane.wake.notify_all();
+        drop(state);
+        lane.count("admitted", 1);
+        true
+    }
+
+    /// A health refusal against its built-in definition's counter, which the trailer carries.
+    /// Not in the ring's admission counts.
+    fn count_for(&self, plan: &CompactPlan, cause: &str) {
+        if let (Some(reason), Some(counters)) = (
+            super::CAUSES
+                .iter()
+                .position(|candidate| *candidate == cause),
+            plan.counters.get(),
+        ) {
+            counters.add(reason, 1);
+        }
+    }
+
+    /// Rust delivery's health take: the next due health batch, claimed, waiting until `until` at
+    /// most. A batch is due once the oldest record has waited the lane's delay, a batch's worth
+    /// waits, a flush asks for it, or the lane is closing. `None` on timeout, once closed and
+    /// drained, after shutdown abandoned, and at once if `wake_health` ran since `interrupts`.
+    pub fn take_health_until(
+        self: &Arc<Self>,
+        until: Instant,
+        interrupts: u64,
+    ) -> Option<HealthBatch> {
+        if self.armed != crate::fork::generation() {
+            return None;
+        }
+        let lane = self.health.get()?;
+        loop {
+            let mut state = lane.state.lock().ok()?;
+            // Everything below is read under the lock `offer_health`, `mark`, `close` and
+            // `wake_health` notify under, so none of them is slept through.
+            if lane.interrupts.load(Ordering::Acquire) != interrupts || state.abandoned {
+                return None;
+            }
+            let closing = lane.closed.load(Ordering::Acquire);
+            let due_at = match state.queued.front() {
+                None if closing => return None,
+                None => None,
+                Some(oldest) => {
+                    let delay = u64::try_from(lane.limits.delay.as_nanos()).unwrap_or(u64::MAX);
+                    let due_at = oldest.stamp.saturating_add(delay);
+                    let due = closing
+                        || oldest.number < state.flush_through
+                        || state.queued.len() >= self.limits.batch_records
+                        || state.queued_bytes >= self.limits.batch_bytes
+                        || monotonic_nanos() >= due_at;
+                    if due {
+                        let records = self.lease_health(&mut state);
+                        drop(state);
+                        if let Some(batch) = self.build_health(lane, records) {
+                            return Some(batch);
+                        }
+                        continue;
+                    }
+                    Some(due_at)
+                }
+            };
+            let now = Instant::now();
+            if now >= until {
+                return None;
+            }
+            let mut wait = until.saturating_duration_since(now);
+            if let Some(due_at) = due_at {
+                let to_due = Duration::from_nanos(due_at.saturating_sub(monotonic_nanos()));
+                wait = wait.min(to_due.max(Duration::from_millis(1)));
+            }
+            drop(lane.wake.wait_timeout(state, wait).ok()?);
+        }
+    }
+
+    /// Moves a batch's worth of records out of the lane and leases them, under its lock, so a
+    /// flush waiter never sees them in neither place.
+    fn lease_health(&self, state: &mut State) -> Vec<Queued> {
+        let mut taken = Vec::new();
+        let mut charge = 0_usize;
+        while taken.len() < self.limits.batch_records {
+            let Some(next) = state.queued.front() else {
+                break;
+            };
+            let next_charge = charge_of(next.body.len());
+            if !taken.is_empty() && charge.saturating_add(next_charge) > self.limits.batch_bytes {
+                break;
+            }
+            let Some(record) = state.queued.pop_front() else {
+                break;
+            };
+            state.queued_bytes = state.queued_bytes.saturating_sub(record.body.len());
+            charge = charge.saturating_add(next_charge);
+            taken.push(record);
+        }
+        if let Some(first) = taken.first() {
+            state.in_flight.insert(
+                first.number,
+                Lease {
+                    count: taken.len(),
+                    claimed: true,
+                },
+            );
+        }
+        taken
+    }
+
+    /// Builds one batch from `records` under `taker`, as the ring's batches are built: the codec
+    /// decides how many it takes, and the rest go back to the front of the lane in order.
+    fn build_health(
+        self: &Arc<Self>,
+        lane: &HealthLane,
+        records: Vec<Queued>,
+    ) -> Option<HealthBatch> {
+        let first = records.first()?.number;
+        let (taken, framed) = {
+            let taker = self.taker.lock();
+            let gathered: Vec<(u64, usize, &[u8])> = records
+                .iter()
+                .map(|record| {
+                    (
+                        record.number,
+                        charge_of(record.body.len()),
+                        record.body.as_slice(),
+                    )
+                })
+                .collect();
+            let framed = self.frame_compact(&gathered);
+            drop(taker);
+            framed
+        };
+        // As `detach`: an `abandon` that found `taker` held left the ring's abandonment to its
+        // holder, which was this lane's batcher.
+        fence(Ordering::SeqCst);
+        if self.abandoning.load(Ordering::Relaxed) {
+            if let Ok(mut taker) = self.taker.try_lock() {
+                self.abandon_locked(&mut taker);
+                drop(taker);
+            }
+        }
+        // Unencodable: preparation rules this out, so it is a fault. The first record goes,
+        // counted `encode_failed`; the rest go back.
+        let count = if framed.is_some() {
+            taken.clamp(1, records.len())
+        } else {
+            1
+        };
+        let mut rest = records;
+        let kept: Vec<Queued> = rest.drain(..count.min(rest.len())).collect();
+        let mut state = lane.state.lock().ok()?;
+        // Gone when shutdown's deadline ended the lease while it was built, and counted every
+        // record.
+        state.in_flight.remove(&first)?;
+        if state.abandoned {
+            drop(state);
+            lane.count("shutdown_abandoned", kept.len().saturating_add(rest.len()));
+            return None;
+        }
+        for record in rest.into_iter().rev() {
+            state.queued_bytes = state.queued_bytes.saturating_add(record.body.len());
+            state.queued.push_front(record);
+        }
+        let Some((body, carried)) = framed else {
+            lane.wake.notify_all();
+            drop(state);
+            lane.count("encode_failed", kept.len());
+            return None;
+        };
+        state.in_flight.insert(
+            first,
+            Lease {
+                count: kept.len(),
+                claimed: true,
+            },
+        );
+        lane.wake.notify_all();
+        drop(state);
+        let mut batch = HealthBatch {
+            queue: Arc::clone(self),
+            first,
+            count: kept.len(),
+            body: Vec::new(),
+            carried,
+        };
+        match gzip(&body) {
+            Some(body) => {
+                batch.body = body;
+                Some(batch)
+            }
+            None => {
+                if batch.settle(true) {
+                    lane.count("encode_failed", batch.count);
+                }
+                None
+            }
+        }
+    }
+
+    /// Closed, nothing waiting and nothing in flight in the health lane (or no lane).
+    pub fn health_drained(&self) -> bool {
+        let Some(lane) = self.health.get() else {
+            return true;
+        };
+        lane.closed.load(Ordering::Acquire)
+            && lane.state.lock().map_or(true, |state| {
+                state.abandoned || (state.queued.is_empty() && state.in_flight.is_empty())
+            })
+    }
+
+    /// Wakes the health sender, so it looks at the time and the lane again.
+    pub fn wake_health(&self) {
+        let Some(lane) = self.health.get() else {
+            return;
+        };
+        lane.interrupts.fetch_add(1, Ordering::AcqRel);
+        if let Ok(state) = lane.state.lock() {
+            lane.wake.notify_all();
+            drop(state);
+        }
+    }
+
+    /// No more health records: what is queued is still sent.
+    pub(super) fn close_health(&self) {
+        if let Some(lane) = self.health.get() {
+            lane.closed.store(true, Ordering::Release);
+            if let Ok(state) = lane.state.lock() {
+                lane.wake.notify_all();
+                drop(state);
+            }
+        }
+    }
+
+    /// Drops what is queued; a batch its sender holds stays its until the deadline
+    /// (`abandon_claimed_health`). Never waits on a sender.
+    pub(super) fn abandon_health(&self) {
+        let Some(lane) = self.health.get() else {
+            return;
+        };
+        let Ok(mut state) = lane.state.lock() else {
+            return;
+        };
+        state.abandoned = true;
+        let queued = state.queued.len();
+        state.queued.clear();
+        state.queued_bytes = 0;
+        let mut unclaimed = 0_usize;
+        state.in_flight.retain(|_, lease| {
+            if lease.claimed {
+                return true;
+            }
+            unclaimed = unclaimed.saturating_add(lease.count);
+            false
+        });
+        lane.wake.notify_all();
+        drop(state);
+        lane.count("shutdown_abandoned", queued.saturating_add(unclaimed));
+    }
+
+    /// At the shutdown deadline: also ends the lease of every health batch its sender still holds.
+    /// Returns their records, which delivery counts `shutdown_abandoned`; their sender, still in
+    /// an attempt, counts nothing later.
+    pub fn abandon_claimed_health(&self) -> usize {
+        self.abandon_health();
+        let Some(lane) = self.health.get() else {
+            return 0;
+        };
+        let Ok(mut state) = lane.state.lock() else {
+            return 0;
+        };
+        let records = state
+            .in_flight
+            .values()
+            .fold(0_usize, |total, lease| total.saturating_add(lease.count));
+        state.in_flight.clear();
+        lane.wake.notify_all();
+        drop(state);
+        records
+    }
+
+    /// A flush covers every health record offered so far too.
+    pub(super) fn mark_health(&self) {
+        if let Some(lane) = self.health.get() {
+            if let Ok(mut state) = lane.state.lock() {
+                state.flush_through = state.flush_through.max(state.next);
+                lane.wake.notify_all();
+            }
+        }
+    }
+
+    /// Whether every health record a flush marked has had its outcome.
+    pub(super) fn health_flushed(&self) -> bool {
+        self.health.get().is_none_or(|lane| {
+            lane.state.lock().map_or(true, |state| {
+                state.abandoned || state.pending_from() >= state.flush_through
+            })
+        })
+    }
+
+    /// The lane's counts, and what waits or is in flight now, for `stats`.
+    pub(super) fn health_stats(&self, into: &mut BTreeMap<String, usize>) {
+        let Some(lane) = self.health.get() else {
+            return;
+        };
+        for (key, counter) in HEALTH_STAT_KEYS.iter().zip(&lane.counts) {
+            into.insert((*key).into(), counter.load(Ordering::Relaxed));
+        }
+        if let Ok(state) = lane.state.lock() {
+            into.insert("health_queued_records".into(), state.queued.len());
+            into.insert("health_queued_bytes".into(), state.queued_bytes);
+            into.insert(
+                "health_in_flight_records".into(),
+                state
+                    .in_flight
+                    .values()
+                    .fold(0_usize, |total, lease| total.saturating_add(lease.count)),
+            );
+        }
+    }
+
+    /// Test surface: a due health batch without a sender, waiting up to `timeout`.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn take_health(self: &Arc<Self>, timeout: Duration) -> Option<HealthBatch> {
+        let lane = self.health.get()?;
+        let until = Instant::now().checked_add(timeout)?;
+        let seen = lane.interrupts.load(Ordering::Acquire);
+        self.take_health_until(until, seen)
+    }
+
+    /// Test surface: settles a batch taken with `take_health` as delivered.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn finish_health(batch: &HealthBatch) {
+        let _ = guard::contain(|| batch.settle(true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event_budget::Budget;
+    use crate::event_compact::tests::{plan, record, resource, ENCODING};
+    use crate::event_compact::{BuiltinValue as V, CompactPlan};
+    use crate::event_queue::{Limits, Offered};
+    use crate::testing::Held as _;
+    use flate2::read::GzDecoder;
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
+    use prost::Message;
+    use std::io::Read;
+    use std::sync::atomic::AtomicU64;
+    use struct_observation_codec::format2::health;
+    use struct_observation_codec::EncodingDefinition;
+
+    const LANE: HealthLimits = HealthLimits {
+        records: 64,
+        bytes: 1 << 20,
+        delay: Duration::ZERO,
+    };
+
+    /// A queue whose shared budget takes `ring_records` captured records, with the health lane
+    /// on, its condition plan and an ordinary plan registered.
+    fn lane(
+        ring_records: usize,
+        batch_records: usize,
+        limits: HealthLimits,
+    ) -> (Arc<EventQueue>, PlanSlot, PlanSlot) {
+        let queue = EventQueue::new_compact(
+            Arc::new(Budget::new(ring_records, 1 << 20)),
+            Limits {
+                record_bytes: 65536,
+                batch_records,
+                batch_bytes: 1 << 20,
+                delay: Duration::ZERO,
+            },
+            resource(),
+            Arc::new(AtomicU64::new(0)),
+            crate::testing::host_reasons,
+        )
+        .unwrap();
+        queue.attach_health(limits);
+        let condition =
+            Arc::new(CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap());
+        let condition = queue.register_plan(condition).unwrap();
+        let event = queue.register_plan(plan()).unwrap();
+        (queue, condition, event)
+    }
+
+    /// A health condition record whose process sequence is `sequence`.
+    fn condition(slot: &PlanSlot, sequence: i64) -> CompactRecord {
+        slot.plan()
+            .builtin_record(&[
+                V::Str("obs-1"),
+                V::Str("binding:obs-1"),
+                V::Str("recovered"),
+                V::Str(""),
+                V::Int(sequence),
+                V::Int(0),
+            ])
+            .unwrap()
+    }
+
+    fn raw(body: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        GzDecoder::new(body).read_to_end(&mut raw).unwrap();
+        raw
+    }
+
+    /// (stream ID, sequence, each record's event name and process sequence or `count`).
+    fn decode(body: &[u8]) -> ([u8; 16], u64, Vec<(String, i64)>) {
+        let definition = Arc::new(EncodingDefinition::from_json(ENCODING.as_bytes()).unwrap());
+        let rebuilt =
+            crate::event_compact::rebuild_batch(&raw(body), &|_| Some(definition.clone())).unwrap();
+        let request = ExportLogsServiceRequest::decode(rebuilt.otlp.as_slice()).unwrap();
+        let rows = request
+            .resource_logs
+            .iter()
+            .flat_map(|logs| &logs.scope_logs)
+            .flat_map(|scope| &scope.log_records)
+            .map(|record| {
+                let number = record
+                    .attributes
+                    .iter()
+                    .find(|a| a.key == "struct.observations.process_sequence" || a.key == "count")
+                    .and_then(|a| a.value.as_ref()?.value.as_ref())
+                    .map(|value| match value {
+                        Any::IntValue(number) => *number,
+                        other => panic!("an integer: {other:?}"),
+                    })
+                    .unwrap();
+                (record.event_name.clone(), number)
+            })
+            .collect();
+        (rebuilt.stream_id, rebuilt.sequence, rows)
+    }
+
+    /// Offers a captured record until the keeper has provisioned room for it.
+    fn capture(queue: &EventQueue, slot: &PlanSlot, count: i64) -> bool {
+        for _ in 0..1000 {
+            let before = queue.admitted_count();
+            assert!(matches!(
+                queue.offer_compact(&record(slot.plan(), count, 1), slot.slot(), slot.plan()),
+                Offered::Handled
+            ));
+            if queue.admitted_count() > before {
+                return true;
+            }
+            if queue.stats().get("queue_full").copied().unwrap_or(0) > 0 {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+
+    fn take(queue: &Arc<EventQueue>) -> HealthBatch {
+        queue
+            .take_health(Duration::from_secs(5))
+            .expect("a health batch")
+    }
+
+    #[test]
+    fn a_full_ring_refuses_no_health_record_and_health_leaves_in_its_own_batches() {
+        let (queue, condition_slot, event) = lane(2, 512, LANE);
+        assert!(capture(&queue, &event, 1));
+        assert!(capture(&queue, &event, 2));
+        // The shared budget is spent: the next capture is refused, health is not.
+        assert!(!capture(&queue, &event, 3));
+        assert_eq!(queue.stats()["queue_full"], 1);
+        for sequence in 1..=3 {
+            assert!(queue.offer_health(&condition_slot, &condition(&condition_slot, sequence)));
+        }
+        let health = take(&queue);
+        let (health_stream, health_sequence, rows) = decode(health.body());
+        let names = vec!["struct.observations.health".to_string(); 3];
+        assert_eq!(
+            rows.iter()
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(rows.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2, 3]);
+        EventQueue::finish_health(&health);
+        // The captured events go in the ring's own batch, on the same stream, with the next
+        // sequence number: one stream, no number used twice.
+        let events = queue.take(Duration::from_secs(5)).unwrap();
+        let (stream, sequence, rows) = decode(events.body());
+        assert_eq!(rows.iter().map(|(_, n)| *n).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(stream, health_stream);
+        assert_eq!(sequence, health_sequence + 1);
+        events.finish();
+        let stats = queue.stats();
+        assert_eq!(stats["health_admitted"], 3);
+        assert_eq!(stats["health_queue_full"], 0);
+        assert_eq!(stats["admitted"], 2);
+    }
+
+    #[test]
+    fn the_lane_adds_exactly_its_stat_keys() {
+        let (queue, _, _) = lane(16, 512, LANE);
+        let mut added: Vec<String> = queue
+            .stats()
+            .into_keys()
+            .filter(|key| key.starts_with("health_"))
+            .collect();
+        let mut keys: Vec<String> = HEALTH_STAT_KEYS.iter().map(|key| (*key).into()).collect();
+        added.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(added, keys);
+    }
+
+    #[test]
+    fn records_leave_in_the_order_offered_a_batch_at_a_time() {
+        let (queue, slot, _) = lane(16, 2, LANE);
+        for sequence in 1..=5 {
+            assert!(queue.offer_health(&slot, &condition(&slot, sequence)));
+        }
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let batch = take(&queue);
+            seen.extend(decode(batch.body()).2.into_iter().map(|(_, n)| n));
+            EventQueue::finish_health(&batch);
+        }
+        assert_eq!(seen, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn past_its_bounds_the_lane_refuses_and_counts_against_the_definition() {
+        let (queue, slot, _) = lane(16, 512, HealthLimits { records: 2, ..LANE });
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+        assert!(!queue.offer_health(&slot, &condition(&slot, 3)));
+        let one = condition(&slot, 1).encoded_len();
+        let (bytes, bytes_slot, _) = lane(
+            16,
+            512,
+            HealthLimits {
+                bytes: one + one / 2,
+                ..LANE
+            },
+        );
+        assert!(bytes.offer_health(&bytes_slot, &condition(&bytes_slot, 1)));
+        assert!(!bytes.offer_health(&bytes_slot, &condition(&bytes_slot, 2)));
+        let stats = queue.stats();
+        assert_eq!(stats["health_queue_full"], 1);
+        assert_eq!(stats["health_queued_records"], 2);
+        // The ring's own admission counts, which the configuration request reports, stay the
+        // ring's; the definition's counter, which the trailer carries, has the refusal.
+        assert_eq!(stats["queue_full"], 0);
+        let counted = slot.plan().counters.get().unwrap().snapshot();
+        let full = super::super::CAUSES
+            .iter()
+            .position(|cause| *cause == "queue_full")
+            .unwrap();
+        assert_eq!(counted[full], 1);
+        assert_eq!(bytes.stats()["health_queue_bytes_full"], 1);
+    }
+
+    #[test]
+    fn a_flush_covers_health_records_until_their_batch_settles() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        let target = queue.mark().unwrap();
+        assert!(!queue.wait(target, Duration::from_millis(20)));
+        let batch = take(&queue);
+        assert!(!queue.wait(target, Duration::from_millis(20)));
+        EventQueue::finish_health(&batch);
+        assert!(queue.wait(target, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn shutdown_sends_what_waits_then_abandons_and_refuses_what_comes_after() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        queue.close();
+        assert!(!queue.health_drained());
+        assert!(!queue.offer_health(&slot, &condition(&slot, 2)));
+        // Closing makes what waits due at once.
+        let batch = take(&queue);
+        EventQueue::finish_health(&batch);
+        assert!(queue.health_drained());
+        assert!(queue.take_health(Duration::from_millis(10)).is_none());
+        let (abandoned, abandoned_slot, _) = lane(16, 512, LANE);
+        assert!(abandoned.offer_health(&abandoned_slot, &condition(&abandoned_slot, 1)));
+        assert!(abandoned.offer_health(&abandoned_slot, &condition(&abandoned_slot, 2)));
+        abandoned.abandon();
+        assert!(abandoned.take_health(Duration::from_millis(10)).is_none());
+        let stats = abandoned.stats();
+        assert_eq!(stats["health_shutdown_abandoned"], 2);
+        assert_eq!(queue.stats()["health_after_shutdown"], 1);
+    }
+
+    #[test]
+    fn a_batch_held_at_the_deadline_is_given_up_once() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+        let batch = take(&queue);
+        assert_eq!(queue.abandon_claimed_health(), 2);
+        // The sender's late settle finds the lease gone and counts nothing again.
+        assert!(!batch.settle(true));
+    }
+
+    #[test]
+    fn without_the_lane_a_health_record_is_not_taken() {
+        let queue = EventQueue::new_compact(
+            Arc::new(Budget::new(4, 1 << 20)),
+            Limits {
+                record_bytes: 65536,
+                batch_records: 8,
+                batch_bytes: 1 << 20,
+                delay: Duration::ZERO,
+            },
+            resource(),
+            Arc::new(AtomicU64::new(0)),
+            crate::testing::host_reasons,
+        )
+        .unwrap();
+        let plan =
+            Arc::new(CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap());
+        let slot = queue.register_plan(plan).unwrap();
+        assert!(!queue.has_health());
+        assert!(!queue.offer_health(&slot, &condition(&slot, 1)));
+        assert!(queue.health_drained());
+    }
+}

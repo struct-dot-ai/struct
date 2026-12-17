@@ -37,6 +37,9 @@ use crate::event_compact::{
 use crate::event_ring::{footprint, Refusal, Ring, RingReader, MAX_RECORD};
 use crate::guard;
 
+mod health;
+pub use health::{HealthBatch, HealthLimits, HealthSource, HEALTH_COUNTS, HEALTH_STAT_KEYS};
+
 /// The refusals at admission: a capture's record never entered the ring.
 pub const ADMISSION_CAUSES: [&str; 8] = [
     "queue_full",
@@ -255,6 +258,8 @@ pub struct EventQueue {
     permit_until: AtomicU64,
     /// The host's own check before each event batch's first write, once it turns it on.
     fence: Fence,
+    /// Health records, apart from the ring, once the host turns the lane on (`attach_health`).
+    health: OnceLock<health::HealthLane>,
 }
 
 /// How long a sender waits for the host's answer before an event batch's first write. One that
@@ -575,6 +580,7 @@ impl EventQueue {
             withdrawn: AtomicU64::new(0),
             permit_until: AtomicU64::new(u64::MAX),
             fence: Fence::default(),
+            health: OnceLock::new(),
         }))
     }
 
@@ -1882,6 +1888,7 @@ impl EventQueue {
         if self.armed != crate::fork::generation() {
             return None;
         }
+        self.mark_health();
         let mut leases = self.leases.lock().ok()?;
         let (_, published, _) = self.ring.published();
         leases.flush_through = leases.flush_through.max(published);
@@ -1909,6 +1916,7 @@ impl EventQueue {
                     .in_flight
                     .first_key_value()
                     .is_none_or(|(position, _)| *position >= target)
+                && self.health_flushed()
             {
                 return true;
             }
@@ -2061,6 +2069,7 @@ impl EventQueue {
         if self.armed == crate::fork::generation() {
             self.closed.store(true, Ordering::Release);
             self.ring.stop();
+            self.close_health();
             // Under `leases`, which a waiting reader checks `closed` under: none sleeps past it.
             let leases = self.leases.lock();
             self.wake.notify_all();
@@ -2082,6 +2091,7 @@ impl EventQueue {
         self.fence.asked.notify_all();
         self.fence.answered.notify_all();
         self.abandoning.store(true, Ordering::Release);
+        self.abandon_health();
         // Pairs with the fence a reader runs after letting `taker` go (see `detach`).
         fence(Ordering::SeqCst);
         let Ok(mut taker) = self.taker.try_lock() else {
@@ -2204,6 +2214,7 @@ impl EventQueue {
         } else {
             result.insert("faults".into(), 1);
         }
+        self.health_stats(&mut result);
         result
     }
 }

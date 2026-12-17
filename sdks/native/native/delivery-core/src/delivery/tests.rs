@@ -34,9 +34,18 @@ struct Receiver {
     handlers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
+/// Picks a reply from a request's body, before the script is consulted; `None` leaves it to the
+/// script.
+type Matcher = Arc<dyn Fn(&[u8]) -> Option<Reply> + Send + Sync>;
+
 impl Receiver {
     /// Answers requests in order from `script`, then `fallback` for the rest.
     fn start(script: Vec<Reply>, fallback: Reply) -> Self {
+        Self::start_matching(script, fallback, None)
+    }
+
+    /// `start`, with `matcher` answering the requests whose body it recognises.
+    fn start_matching(script: Vec<Reply>, fallback: Reply, matcher: Option<Matcher>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let url = format!("http://{}/v1/logs", listener.local_addr().expect("address"));
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -71,8 +80,18 @@ impl Receiver {
                         probes.clone(),
                     );
                     let stop = stop.clone();
+                    let matcher = matcher.clone();
                     let handler = std::thread::spawn(move || {
-                        serve(stream, id, &seen, &script, &fallback, &probes, &stop);
+                        serve(
+                            stream,
+                            id,
+                            &seen,
+                            &script,
+                            &fallback,
+                            &probes,
+                            &stop,
+                            matcher.as_ref(),
+                        );
                     });
                     if let Ok(mut handlers) = handlers.lock() {
                         handlers.push(handler);
@@ -127,6 +146,7 @@ impl Drop for Receiver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     stream: TcpStream,
     connection: usize,
@@ -135,6 +155,7 @@ fn serve(
     fallback: &Reply,
     probes: &AtomicUsize,
     stop: &AtomicBool,
+    matcher: Option<&Matcher>,
 ) {
     /// However the handler ends, its connection closes: the receiver keeps a copy of it for
     /// teardown, so dropping this one alone would leave the socket open.
@@ -187,6 +208,7 @@ fn serve(
             }
             continue;
         }
+        let matched = matcher.and_then(|matcher| matcher(&body));
         if let Ok(mut seen) = seen.lock() {
             seen.push(Seen {
                 at: Instant::now(),
@@ -194,11 +216,13 @@ fn serve(
                 connection,
             });
         }
-        let reply = script
-            .lock()
-            .ok()
-            .and_then(|mut script| script.pop_front())
-            .unwrap_or_else(|| fallback.clone());
+        let reply = matched.unwrap_or_else(|| {
+            script
+                .lock()
+                .ok()
+                .and_then(|mut script| script.pop_front())
+                .unwrap_or_else(|| fallback.clone())
+        });
         match reply {
             Reply::Status(code, retry_after) => {
                 let extra = retry_after
@@ -946,6 +970,8 @@ fn an_inherited_delivery_does_nothing_in_a_child() {
             rng: AtomicU64::new(1),
         }),
         threads: Mutex::new(Vec::new()),
+        senders: SENDERS,
+        health: None,
     };
     assert_eq!(inherited.start(), 0);
     assert!(inherited.join(Instant::now()));
@@ -1579,4 +1605,212 @@ fn a_suspend_past_the_permit_retires_held_and_queued_records_without_sending() {
     ) == 1));
     assert_eq!(receiver.requests(), 3);
     shut(&delivery);
+}
+
+/// A delivery with the health lane: `data_senders` data senders over one test source, and the
+/// health sender over another.
+fn lanes(
+    receiver: &Receiver,
+    data_policy: Policy,
+    data_senders: usize,
+    health_policy: Policy,
+) -> (Delivery, Arc<TestSource>, Arc<TestSource>) {
+    let (data, health) = (
+        Arc::new(TestSource::default()),
+        Arc::new(TestSource::default()),
+    );
+    let route = Route::new(&receiver.url, &[], http::COMPACT).expect("route");
+    let delivery = Delivery::with_health(
+        data.clone(),
+        route,
+        data_policy,
+        data_senders,
+        health.clone(),
+        health_policy,
+    );
+    delivery.set_routing(
+        1,
+        http::Routing::default()
+            .client(Vec::new(), false, http::TEST_USER_AGENT)
+            .into(),
+    );
+    assert_eq!(
+        delivery.start_lanes(),
+        Started {
+            data: data_senders,
+            health: 1
+        }
+    );
+    assert!(eventually(Duration::from_secs(5), || delivery
+        .stats()
+        .probe
+        .is_some()));
+    (delivery, data, health)
+}
+
+/// Health batches' bodies start with `health`; anything else is data.
+fn health_body(body: &[u8]) -> bool {
+    body.starts_with(b"health")
+}
+
+fn health_count(delivery: &Delivery, outcome: &str) -> u64 {
+    delivery.stats().health.map_or(0, |health| {
+        health
+            .outcomes
+            .iter()
+            .filter(|(name, _, _)| *name == outcome)
+            .map(|(_, _, count)| *count)
+            .sum()
+    })
+}
+
+#[test]
+fn the_data_sender_count_is_the_hosts_and_new_keeps_two_with_no_health_sender() {
+    let receiver = Receiver::start(vec![], Reply::Status(200, None));
+    let (delivery, _, _) = lanes(&receiver, fast(), 1, fast());
+    assert!(delivery.stats().health.is_some());
+    shut(&delivery);
+    let (three, _, _) = lanes(&receiver, fast(), 3, fast());
+    assert_eq!(three.stats().counters[5], ("senders", 3));
+    assert_eq!(
+        three.stats().health.map(|health| health.counters[5]),
+        Some(("senders", 1))
+    );
+    shut(&three);
+    let (plain, _) = delivery_without_probe_wait(&receiver);
+    assert_eq!(
+        plain.start_lanes(),
+        Started {
+            data: SENDERS,
+            health: 0
+        }
+    );
+    assert!(plain.stats().health.is_none());
+    shut(&plain);
+}
+
+fn delivery_without_probe_wait(receiver: &Receiver) -> (Delivery, Arc<TestSource>) {
+    let source = Arc::new(TestSource::default());
+    let route = Route::new(&receiver.url, &[], http::COMPACT).expect("route");
+    (Delivery::new(source.clone(), route, fast()), source)
+}
+
+#[test]
+fn a_health_batch_is_sent_while_the_data_sender_waits_on_a_hung_receiver() {
+    let matcher: Matcher = Arc::new(|body: &[u8]| {
+        Some(if health_body(body) {
+            Reply::Status(200, None)
+        } else {
+            Reply::Hang
+        })
+    });
+    let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));
+    let policy = Policy {
+        attempt_base: Duration::from_secs(30),
+        ..fast()
+    };
+    let (delivery, data, health) = lanes(&receiver, policy, 1, policy);
+    data.push(b"data-1", 3);
+    data.push(b"data-2", 3);
+    assert!(eventually(Duration::from_secs(5), || receiver.requests() == 1));
+    let offered = Instant::now();
+    health.push(b"health-1", 2);
+    assert!(eventually(Duration::from_secs(5), || health_count(
+        &delivery, "accepted"
+    ) == 2));
+    // Well inside the data attempt's 30 seconds: health never waited for it.
+    assert!(offered.elapsed() < Duration::from_secs(2));
+    assert_eq!(count(&delivery, "accepted"), 0);
+    // One close ends both kinds of sender at the same deadline. The data sender is still in its
+    // attempt, so it has not ended; its batch in hand is given up, and the one queued is left.
+    delivery.close(Duration::from_millis(200));
+    assert!(!delivery.finish());
+    assert_eq!(count(&delivery, "shutdown_abandoned"), 3);
+    assert_eq!(health_count(&delivery, "shutdown_abandoned"), 0);
+}
+
+#[test]
+fn health_retries_under_its_own_policy_and_a_final_answer_ends_it_at_once() {
+    let matcher: Matcher = Arc::new(|body: &[u8]| {
+        Some(match body {
+            b"health-final" => Reply::Status(400, None),
+            body if health_body(body) => Reply::Status(503, None),
+            _ => Reply::Status(503, None),
+        })
+    });
+    let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));
+    let data_policy = Policy {
+        budget: Duration::from_secs(30),
+        initial_backoff: Duration::from_secs(10),
+        ..fast()
+    };
+    let health_policy = Policy {
+        budget: Duration::from_millis(300),
+        ..fast()
+    };
+    let (delivery, data, health) = lanes(&receiver, data_policy, 1, health_policy);
+    data.push(b"data-1", 1);
+    health.push(b"health-1", 4);
+    // Health's short budget ends its batch while data waits out its own 10-second backoff.
+    assert!(eventually(Duration::from_secs(5), || health_count(
+        &delivery,
+        "retry_exhausted"
+    ) == 4));
+    assert_eq!(count(&delivery, "retry_exhausted"), 0);
+    let seen = |prefix: &[u8]| {
+        receiver
+            .seen
+            .lock()
+            .map(|seen| seen.iter().filter(|s| s.body.starts_with(prefix)).count())
+            .unwrap_or(0)
+    };
+    assert_eq!(seen(b"data"), 1);
+    assert!(seen(b"health-1") >= 2);
+    // A final answer (any non-2xx but 429, 502, 503 and 504) ends a health batch on its first
+    // attempt, with no budget spent.
+    health.push(b"health-final", 1);
+    assert!(eventually(Duration::from_secs(5), || health_count(
+        &delivery, "rejected"
+    ) == 1));
+    assert_eq!(seen(b"health-final"), 1);
+    let stats = delivery.stats();
+    let lane = stats.health.expect("health stats");
+    assert_eq!(lane.last_failure, Some(http::Reason::Status(400)));
+    assert!(lane.failure_age.is_some());
+    // Data's own record of failures is data's: its one attempt so far.
+    assert_eq!(stats.last_failure, Some(http::Reason::Status(503)));
+    shut_quietly(&delivery);
+}
+
+/// Closes with no wait for the senders to end.
+fn shut_quietly(delivery: &Delivery) {
+    delivery.close(Duration::ZERO);
+    let _ = delivery.finish();
+}
+
+#[test]
+fn finish_is_true_only_when_the_health_sender_ended_too() {
+    let matcher: Matcher = Arc::new(|body: &[u8]| health_body(body).then_some(Reply::Hang));
+    let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));
+    let policy = Policy {
+        attempt_base: Duration::from_secs(30),
+        ..fast()
+    };
+    let (delivery, data, health) = lanes(&receiver, policy, 1, policy);
+    health.push(b"health-1", 2);
+    data.push(b"data-1", 5);
+    assert!(eventually(Duration::from_secs(5), || count(
+        &delivery, "accepted"
+    ) == 5));
+    delivery.close(Duration::from_millis(200));
+    assert!(!delivery.finish());
+    assert_eq!(health_count(&delivery, "shutdown_abandoned"), 2);
+    assert_eq!(count(&delivery, "shutdown_abandoned"), 0);
+    // A routing set released after shutdown is released for both.
+    delivery.release_routing();
+    assert!(delivery.shared.current().is_none());
+    assert!(delivery
+        .health
+        .as_ref()
+        .is_some_and(|lane| lane.shared.current().is_none()));
 }
