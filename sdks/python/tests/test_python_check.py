@@ -492,6 +492,8 @@ LINUX_312 = {"python_version": "3.12", "python_full_version": "3.12.8", "os_name
     ("wrapt>=99; unknown_variable == '1'", ("wrapt", "unreadable")),
     ("wrapt>=99; (python_version >= '3.8'", ("wrapt", "unreadable")),
     ("wrapt @ https://example.invalid/wrapt.whl ; python_version >= '3.8'", ("wrapt", "unreadable")),
+    ("??? /opt/Example Client", ("", "unreadable")),
+    ("??? ; python_version < '3.8'", None),
 ])
 def test_environment_markers_are_evaluated_for_this_interpreter(requirement, parsed):
     assert check.parse_requirement(requirement, LINUX_312) == parsed
@@ -753,7 +755,7 @@ def test_the_script_diagnoses_a_legacy_install_that_cannot_import(legacy_site):
     done = _run(site, project, "--json")
     assert done.returncode == 1, done.stderr
     result = json.loads(done.stdout)
-    assert result["checker_version"] == "2"
+    assert result["checker_version"] == "3"
     assert (result["verdict"], result["certainty"]) == ("import_incompatible", "confirmed")
     assert result["reason"] == "ImportError (missing_name: LogExportResult from opentelemetry.sdk._logs.export)"
     assert 'uv add "struct-sdk>=0.5.32"' in result["recovery"]
@@ -974,6 +976,22 @@ def test_a_requirement_with_a_marker_or_reference_is_checked_by_the_script(healt
     found = json.loads(done.stdout)
     assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
     assert "example.invalid" not in done.stdout
+
+
+@needs_capture
+@pytest.mark.parametrize("owner", ["struct-sdk", "opentelemetry-api"])
+def test_a_requirement_with_no_package_name_is_unreadable_never_skipped(healthy_site, owner):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: opentelemetry-api>=1.0\n")
+    _dist(site, "opentelemetry-api", "1.46.1")
+    owned = site / ("struct_sdk-0.5.32.dist-info" if owner == "struct-sdk" else "opentelemetry_api-1.46.1.dist-info")
+    (owned / "METADATA").write_text((owned / "METADATA").read_text() + "Requires-Dist: ??? /opt/Example Client\n")
+    done = _check(project, str(site), "--json")
+    found = json.loads(done.stdout)
+    assert (found["verdict"], done.returncode) == ("undetermined", 1)
+    assert "an unreadable requirement" in found["reason"] and "Example" not in done.stdout
+    assert check.UNREADABLE_REQUIREMENT in json.dumps(found["facts"])
 
 
 @needs_capture

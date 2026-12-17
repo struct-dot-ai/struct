@@ -86,7 +86,7 @@ def _interpreter_options() -> List[str]:
 if __name__ == "__main__":
     _skip_startup_hook()
 
-CHECKER_VERSION = "2"
+CHECKER_VERSION = "3"
 # The newest struct-sdk / struct-sdk-native pair this checker was verified against.
 VERIFIED_SDK = "0.5.32"
 VERIFIED_NATIVE = "0.2.3"
@@ -360,10 +360,10 @@ def satisfies(version: str, specifier: str) -> Optional[bool]:
 def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -> Optional[Tuple[str, str]]:
     """(name, specifier) for a requirement that applies to this interpreter, with no extra requested.
 
-    None when its environment marker is false (an extra's requirement, say) or the text isn't a
-    requirement. A specifier with a clause that isn't an operator and a PEP 440 version (or `==`/`!=`
-    wildcard), a direct reference (`name @ url`, whose URL is never kept) and a marker that can't be
-    evaluated give "unreadable", which no version satisfies or fails.
+    None when its environment marker is false (an extra's requirement, say). A specifier with a clause
+    that isn't an operator and a PEP 440 version (or `==`/`!=` wildcard), a direct reference (`name @
+    url`, whose URL is never kept) and a marker that can't be evaluated give "unreadable", which no
+    version satisfies or fails. Text with no package name gives ("", "unreadable"), never its text.
     """
     requirement, has_marker, marker = text.partition(";")
     active = marker_applies(marker, _marker_environment() if environment is None else environment) if has_marker else True
@@ -371,7 +371,7 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
         return None
     name = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
     if name is None:
-        return None
+        return "", UNREADABLE
     if "@" in requirement or active is None:
         return normalize(name.group(1)), UNREADABLE
     match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^)]*)\)?\s*$", requirement)
@@ -482,6 +482,8 @@ def _readable_clause(clause: str) -> bool:
 def requirement_text(parsed: Tuple[str, str]) -> str:
     """A parsed requirement written back so `parse_requirement` reads the same pair, unreadable included."""
     name, specifier = parsed
+    if not name:
+        return UNREADABLE_REQUIREMENT
     return "%s (%s)" % (name, specifier) if specifier == UNREADABLE else name + specifier
 
 
@@ -493,6 +495,8 @@ def normalize(name: str) -> str:
 
 
 UNREADABLE = "unreadable"
+# How a Requires-Dist entry with no package name is reported, in place of its text.
+UNREADABLE_REQUIREMENT = "(unreadable requirement)"
 
 
 def shown_version(version: Any) -> Optional[str]:
@@ -816,7 +820,7 @@ def collect(run_probe: bool = True, environ: Optional[Dict[str, str]] = None,
     requires = None if raw is None else [parse_requirement(r) for r in raw]
     dependencies = {
         parsed[0]: _installed(parsed[0], errors, texts)
-        for parsed in requires or [] if parsed and parsed[0] not in packages
+        for parsed in requires or [] if parsed and parsed[0] and parsed[0] not in packages
     }
     # OpenTelemetry's own packages pin each other exactly; their requirements are checked too.
     otel_requires: Dict[str, Optional[List[str]]] = {}
@@ -833,6 +837,8 @@ def collect(run_probe: bool = True, environ: Optional[Dict[str, str]] = None,
         parsed_otel = None if raw_otel is None else [p for p in map(parse_requirement, raw_otel) if p]
         otel_requires[name] = None if parsed_otel is None else [requirement_text(p) for p in parsed_otel]
         for required, _ in parsed_otel or []:
+            if not required:
+                continue
             if required not in packages and required not in dependencies:
                 dependencies[required] = _installed(required, errors, texts)
             if required.startswith("opentelemetry-"):
@@ -1001,6 +1007,9 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             if parsed is None:
                 continue
             name, specifier = parsed
+            if not name:
+                unchecked.append("an unreadable requirement" + by)
+                continue
             if name not in packages and name not in dependencies:
                 continue
             installed = packages.get(name) if name in packages else dependencies.get(name)
