@@ -75,12 +75,13 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `receiver_not_available`.
 - **Slack channels by ID only.** A name such as `#alerts` is refused with
   `slack_channel_id_required`.
-- **Slack alert cards for plain threshold and template monitors only, without a chart or a mute
-  menu.** A firing of a condition monitor whose `detect` is one threshold, or of a monitor made from
+- **Slack alert cards for plain threshold and template monitors only, without a mute menu.** A
+  firing of a condition monitor whose `detect` is one threshold, or of a monitor made from
   a template, gets the alert card; with a `groupBy`, the monitor's groups share one card in each
   channel. Struct's hosted service has more cards (anomaly, forecast, several signals at once, went
-  quiet, new rows); in this release those firings get the plain message. The card has no chart and
-  no `⋯` menu to mute it. See [Slack](monitors-and-alerts.md#slack).
+  quiet, new rows); in this release those firings get the plain message. The card has no `⋯` menu
+  to mute it, and it has a chart only when the Slack app has the `files:write` and `files:read`
+  scopes. See [Slack](monitors-and-alerts.md#slack).
 - **No plain message when Slack refuses an alert card.** If Slack refuses a card's post or an edit
   of it (`invalid_blocks`, `invalid_attachments`, `cant_update_message`), Struct tries again for
   24 hours and then drops that alert, without sending the plain message instead.

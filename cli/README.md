@@ -49,13 +49,19 @@ changes the app or publishes an Observation.
 
 - Check ordinary spans and logs separately from Observation captures. A count of
   `null` means Struct couldn't filter that signal by environment. An HTTP
-  instrumentation scope suggests automatic tracing is working.
+  instrumentation scope suggests automatic tracing is working. This includes
+  Node services that only use `fetch` and emit spans from
+  `@opentelemetry/instrumentation-undici`.
 - Look for `issue_reported` under target preparation or configuration polling.
   A transform or target binding failure can coexist with a successful capture.
   For a published revision, a ready artifact means only that a download is available.
 - A recent Observation event or span shows a capture worked on at least one instance.
   A matching metric name alone is weaker evidence because app code can emit that name.
   Even a capture leaves current polling unknown.
+
+If `observations.verification` is `partial`, the scope report may omit evidence.
+Run `struct observations verify <scope-id> --observation <id>` to narrow the check
+to one Observation. Add `--since 15m` to match the default doctor window.
 
 Exit 0 means the report completed. Results aggregate across instances. For a fresh
 test, publish a safe Observation in development, exercise its target without restarting,

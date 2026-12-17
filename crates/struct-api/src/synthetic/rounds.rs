@@ -25,7 +25,7 @@ use tokio::time::Instant;
 
 use super::otlp::{run_request_bytes, Identity};
 use super::store::{RunRecord, SyntheticRecord};
-use super::{Assertions, Request, Runner, DEFAULT_TIMEOUT_SECONDS, LOCATION};
+use super::{Assertions, Request, Runner, DEFAULT_TIMEOUT_SECONDS};
 
 /// How often the schedule looks for due synthetic monitors.
 pub const TICK: Duration = Duration::from_secs(60);
@@ -223,7 +223,7 @@ impl Runner {
                 .locations
                 .first()
                 .cloned()
-                .unwrap_or_else(|| LOCATION.to_owned()),
+                .unwrap_or_else(|| self.synthetics.location.clone()),
         };
         let bytes = run_request_bytes(&identity, &result, started, failures);
         // A write is made once more when the first fails: a connection the collector closed while
