@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::combine::{Combine, Combiner};
+use crate::shared::SharedSeeds;
 
 /// Inserts one process holds in flight, whatever it reads; a login's concurrency caps derive from
 /// it. Each insert waits for its flush, up to [`FLUSH_WINDOW_MS`], holding its permit and its
@@ -168,6 +169,8 @@ pub struct ClickHouse {
     flush: Flush,
     /// The combined event writer, started on first use: one installation's server without Kafka.
     combine: Option<(Combine, Arc<OnceLock<Combiner>>)>,
+    /// What the combined writer shares with other writers of the same tables, if any.
+    shared: Option<Arc<dyn SharedSeeds>>,
 }
 
 impl ClickHouse {
@@ -202,6 +205,7 @@ impl ClickHouse {
             kib_total,
             flush: Flush::FixedWindow,
             combine: None,
+            shared: None,
         })
     }
 
@@ -221,10 +225,17 @@ impl ClickHouse {
     }
 
     /// This client, writing batches' event rows through one combined writer by `combine`
-    /// ([`crate::combine`]). Only for a process that sees every batch: one installation's server
-    /// without Kafka.
+    /// ([`crate::combine`]). Exact for a process that sees every batch, such as one installation's
+    /// server without Kafka; writers that share the table also need [`ClickHouse::sharing`].
     pub fn combining(mut self, combine: Combine) -> Self {
         self.combine = Some((combine, Arc::new(OnceLock::new())));
+        self
+    }
+
+    /// This client's combined writer, asking `shared` about each group's seeds before its insert
+    /// ([`crate::shared`]): for several writers combining into one table.
+    pub fn sharing(mut self, shared: Arc<dyn SharedSeeds>) -> Self {
+        self.shared = Some(shared);
         self
     }
 
@@ -234,7 +245,8 @@ impl ClickHouse {
         Some(combiner.get_or_init(|| {
             let mut plain = self.clone();
             plain.combine = None;
-            Combiner::start(plain, *combine)
+            plain.shared = None;
+            Combiner::start(plain, *combine, self.shared.clone())
         }))
     }
 

@@ -34,8 +34,10 @@
 //!   checks positions if the count falls short. On a lost acknowledgement it checks stored
 //!   positions before retrying. A partially committed group repairs missing rows by seed.
 //!
-//! The seeds live in one process, so this holds only where one writer sees every batch: never
-//! with Kafka, where the copies share the partitions.
+//! The seeds live in one process, so this holds only where one writer sees every batch. Writers
+//! that share the table can share what they know through a [`SharedSeeds`]
+//! ([`ClickHouse::sharing`]), asked once per group before its insert. Without one, a batch sent to
+//! two writers is stored at least once.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,6 +47,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::clickhouse::ClickHouse;
+use crate::shared::{Elsewhere, SharedSeeds, Taken};
 use crate::typed;
 
 /// How the combined writer groups and remembers batches.
@@ -134,6 +137,8 @@ pub struct Recovery {
     claim: Option<watch::Sender<Option<Signature>>>,
     pub(crate) positions: Vec<u16>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// The seed, as the writers sharing the table gave it to this one, until the repair ends.
+    _taken: Option<Taken>,
 }
 
 impl Recovery {
@@ -191,6 +196,10 @@ struct Job {
     columns: Vec<(&'static str, &'static str)>,
     claim: watch::Sender<Option<Signature>>,
     signature: Signature,
+    /// The seed, as the writers sharing the table gave it to this one, until its insert ends.
+    taken: Option<Taken>,
+    /// How many times the writers sharing the table answered that another is writing it.
+    asked: u32,
 }
 
 /// A group's insert: its body, built once and sent unchanged on every attempt (each attempt shares
@@ -289,11 +298,17 @@ pub struct Combiner {
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
+    shared: Option<Arc<dyn SharedSeeds>>,
 }
 
 impl Combiner {
-    /// Start the writer on `clickhouse`, which must not combine itself.
-    pub fn start(clickhouse: ClickHouse, combine: Combine) -> Self {
+    /// Start the writer on `clickhouse`, which must not combine itself. With `shared`, other
+    /// writers combine into the same table, and each group's seeds are asked about first.
+    pub fn start(
+        clickhouse: ClickHouse,
+        combine: Combine,
+        shared: Option<Arc<dyn SharedSeeds>>,
+    ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
@@ -303,8 +318,14 @@ impl Combiner {
             seen.clone(),
             loaded_tx,
             combine,
+            shared.clone().map(|shared| (shared, jobs.downgrade())),
         ));
-        Self { jobs, seen, loaded }
+        Self {
+            jobs,
+            seen,
+            loaded,
+            shared,
+        }
     }
 
     /// Store one batch's event rows once. Returns when they are stored, by this call or an
@@ -349,13 +370,13 @@ impl Combiner {
         let mut rows = Some(rows);
         loop {
             let mut repair = None;
-            let mut waiting = {
+            let next = {
                 let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
                 seen.forget_before(now);
                 match seen.states.get(&seed) {
                     Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
-                    Some(State::Writing(receiver)) => receiver.clone(),
+                    Some(State::Writing(receiver)) => Ok(receiver.clone()),
                     None if can_group
                         && !seen.rebuilding
                         && seen.overflow.is_none_or(|until| now >= until) =>
@@ -370,18 +391,20 @@ impl Combiner {
                             columns: columns.to_vec(),
                             claim,
                             signature,
+                            taken: None,
+                            asked: 0,
                         };
                         if self.jobs.send(job).is_err() {
                             seen.states.remove(&seed);
                             panic!("the combined writer stopped");
                         }
-                        receiver
+                        Ok(receiver)
                     }
                     _ => {
                         let (claim, receiver) = watch::channel(None);
                         let previous = seen.states.insert(seed, State::Writing(receiver));
                         let rows = rows.take().expect("recovery owns the input");
-                        return Written::Separately(Recovery {
+                        Err(Recovery {
                             seed,
                             previous,
                             signature,
@@ -389,8 +412,19 @@ impl Combiner {
                             claim: Some(claim),
                             positions: rows.positions,
                             _held: rows.held.map(Arc::new),
-                        });
+                            _taken: None,
+                        })
                     }
+                }
+            };
+            let mut waiting = match next {
+                Ok(waiting) => waiting,
+                Err(mut recovery) => {
+                    // The repair checks stored positions, so only another writer's write waits.
+                    if let Some(shared) = &self.shared {
+                        recovery._taken = Some(take(shared, seed).await);
+                    }
+                    return Written::Separately(recovery);
                 }
             };
             if let Some(rx) = repair {
@@ -481,8 +515,87 @@ fn hand_back(
         claim: Some(job.claim),
         positions: job.rows.positions,
         _held: held.or_else(|| job.rows.held.map(Arc::new)),
+        _taken: job.taken,
     };
     let _ = job.repair.send(recovery);
+}
+
+/// The first wait for a seed another writer is writing; each wait doubles up to [`MOST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+const MOST_WAIT: Duration = Duration::from_secs(1);
+
+fn backoff(asked: u32) -> Duration {
+    FIRST_WAIT.saturating_mul(1 << asked.min(5)).min(MOST_WAIT)
+}
+
+/// Ask the writers sharing the table about the group's seeds, in one call. A batch another may
+/// have stored is handed back to check its stored positions. One another is writing joins a later
+/// group after a wait, unwritten and unacknowledged meanwhile; so does the whole group on an error.
+async fn ask_shared(
+    shared: &Arc<dyn SharedSeeds>,
+    requeue: &mpsc::WeakUnboundedSender<Job>,
+    seen: &Arc<Mutex<Seen>>,
+    jobs: &mut Vec<Job>,
+) {
+    let seeds: Vec<[u8; 16]> = jobs.iter().map(|job| job.rows.seed).collect();
+    let answers = match shared.before_write(&seeds).await {
+        Ok(answers) if answers.len() == seeds.len() => answers,
+        Ok(answers) => {
+            tracing::warn!(
+                seeds = seeds.len(),
+                answers = answers.len(),
+                "the writers sharing the table answered for a different number of batch seeds; asking again"
+            );
+            vec![Elsewhere::Writing; seeds.len()]
+        }
+        Err(error) => {
+            tracing::warn!(%error, seeds = seeds.len(), "could not ask the writers sharing the table about batch seeds; asking again");
+            vec![Elsewhere::Writing; seeds.len()]
+        }
+    };
+    let mut kept = Vec::with_capacity(jobs.len());
+    for (mut job, answer) in jobs.drain(..).zip(answers) {
+        match answer {
+            Elsewhere::New => {
+                job.taken = Some(Taken::new(job.rows.seed, shared.clone()));
+                kept.push(job);
+            }
+            Elsewhere::MaybeStored => {
+                job.taken = Some(Taken::new(job.rows.seed, shared.clone()));
+                hand_back(job, seen, None);
+            }
+            Elsewhere::Writing => {
+                let wait = backoff(job.asked);
+                job.asked += 1;
+                let requeue = requeue.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Some(jobs) = requeue.upgrade() {
+                        let _ = jobs.send(job);
+                    }
+                });
+            }
+        }
+    }
+    *jobs = kept;
+}
+
+/// Take `seed` from the writers sharing the table for a repair, once no other is writing it.
+async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
+    let mut asked = 0;
+    loop {
+        match shared.before_write(&[seed]).await {
+            Ok(answer) if matches!(answer[..], [Elsewhere::New | Elsewhere::MaybeStored]) => {
+                return Taken::new(seed, shared.clone());
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not ask the writers sharing the table about a batch seed; asking again");
+            }
+        }
+        tokio::time::sleep(backoff(asked)).await;
+        asked += 1;
+    }
 }
 
 async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: &mut Vec<Job>) {
@@ -518,6 +631,7 @@ async fn serve(
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Sender<bool>,
     combine: Combine,
+    shared: Option<(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
 ) {
     load(&clickhouse, &seen, combine).await;
     let _ = loaded.send(true);
@@ -552,6 +666,12 @@ async fn serve(
                     break;
                 }
                 _ => break,
+            }
+        }
+        if let Some((shared, requeue)) = &shared {
+            ask_shared(shared, requeue, &seen, &mut group).await;
+            if group.is_empty() {
+                continue;
             }
         }
         separate_known(&clickhouse, &seen, &mut group).await;

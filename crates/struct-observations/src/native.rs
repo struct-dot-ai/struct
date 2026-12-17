@@ -81,7 +81,7 @@ fn string_to(out: &mut Vec<u8>, text: &[u8]) {
 /// The width of the sort key's time bucket: `toStartOfInterval(Timestamp, 10 s)`.
 const TEN_SECONDS_NS: i64 = 10_000_000_000;
 
-type SortKey = (u32, i64, u64, i64, u32);
+type SortKey = (u32, u32, i64, u64, i64, u32);
 
 /// Heap bytes in addition to the already reserved RowBinary rows. Until parsing finishes the
 /// input owns those permits. After dropping the input, the column payloads (at most `rows` bytes)
@@ -170,7 +170,8 @@ impl Column {
 
 /// `pieces` (whole RowBinary rows of `columns`, in that order) as one Native block, sorted by
 /// `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`, the events table's
-/// `ORDER BY`. Ties keep arrival order. Unsupported or malformed rows come back unchanged.
+/// `ORDER BY`, after a leading `LowCardinality(String)` column a writer puts before the table's
+/// own ([`crate::typed::Prefix`]), which then leads the table's key. Ties keep arrival order. Unsupported or malformed rows come back unchanged.
 pub(crate) fn bounded_block(
     columns: &[(&str, &str)],
     pieces: Vec<Vec<u8>>,
@@ -407,6 +408,10 @@ fn sort_order(
             .expect("supports() found the sort key's columns")
     };
     let service = &parsed[position("ServiceName")].dictionary;
+    // A writer's leading column, before the table's own, leads its sort key too.
+    let leading = (position("ServiceName") > 0)
+        .then(|| parsed[0].dictionary.as_ref())
+        .flatten();
     let encoding = &parsed[position("EncodingId")];
     let timestamp = &parsed[position("Timestamp")];
     let fixed8 = |name: &str| kinds[position(name)] == Kind::Fixed(8);
@@ -424,6 +429,7 @@ fn sort_order(
                 0
             };
             (
+                leading.map_or(0, |d| d.indexes[row]),
                 service.as_ref().map_or(0, |d| d.indexes[row]),
                 time.div_euclid(TEN_SECONDS_NS),
                 encoding,
@@ -436,7 +442,7 @@ fn sort_order(
         keys.sort_unstable();
     }
     let mut order = Vec::with_capacity(count);
-    order.extend(keys.iter().map(|key| key.4));
+    order.extend(keys.iter().map(|key| key.5));
     order
 }
 
@@ -592,6 +598,37 @@ mod tests {
         );
         assert_eq!(text(&read[4].2), ["", "yy", "z", "later bucket", "x"]);
         assert_eq!(read[3].2[1], vec![2u8; 16]);
+    }
+
+    #[test]
+    fn a_leading_column_before_the_tables_own_leads_the_order() {
+        const LED: [(&str, &str); 6] = [
+            ("Owner", "LowCardinality(String)"),
+            ("ServiceName", "LowCardinality(String)"),
+            ("EncodingId", "UInt64"),
+            ("Timestamp", "DateTime64(9)"),
+            ("TraceId", "FixedString(16)"),
+            ("Str1", "String"),
+        ];
+        let mut rows = Vec::new();
+        for (owner, service, time) in [("y", "a", 1), ("x", "b", 2), ("y", "a", 0), ("x", "a", 3)] {
+            string_to(&mut rows, owner.as_bytes());
+            row(&mut rows, service, 1, time, "");
+        }
+        let read = read(&block(&LED, vec![rows]).unwrap());
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = read[0]
+            .2
+            .iter()
+            .cloned()
+            .zip(read[1].2.iter().cloned())
+            .collect();
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = [("x", "a"), ("x", "b"), ("y", "a"), ("y", "a")]
+            .iter()
+            .map(|(o, s)| (o.as_bytes().to_vec(), s.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(read[3].2[2], 0i64.to_le_bytes(), "then by time");
+        assert_eq!(read[3].2[3], 1i64.to_le_bytes());
     }
 
     #[test]

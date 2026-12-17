@@ -242,7 +242,21 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
-same resent batch, so this holds only where one server writes the table.
+same resent batch, so this holds only where one server writes the table: several copies store a
+batch sent to more than one of them at least once. The open-source server adds no work for that.
+
+Writers that share one table can be given a `SharedSeeds` (`ClickHouse::sharing`), which the writer
+asks once per group, before its insert, about all the group's seeds:
+
+- `New`: no other writer has stored or is writing it. The batch is combined as usual.
+- `MaybeStored`: another writer may have stored some of it. The batch is handed back to check its
+  stored positions, and only missing rows are written.
+- `Writing`: another writer is writing it now. The batch joins a later group after a wait of 50 ms,
+  doubling to at most 1 s, and is neither written nor acknowledged meanwhile. An error is treated
+  the same way.
+
+A seed answered `New` or `MaybeStored` belongs to the writer until its insert or repair ends, when
+the writer calls `done`. How the writers agree is the implementation's choice.
 
 See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
@@ -254,6 +268,9 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_resent_batch_writes_the_event_whose_definition_arrived_later`,
 `a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
 `a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
+For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
+`a_batch_another_writer_is_writing_waits_for_it_unacknowledged` and
+`writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)

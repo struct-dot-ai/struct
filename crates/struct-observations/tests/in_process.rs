@@ -24,6 +24,7 @@ use struct_observations::deadletter::{self, Kept, Reader};
 use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::process::{self, Origin, Processed};
 use struct_observations::run::{self, TypedWriter};
+use struct_observations::shared::{BoxFuture, Elsewhere, SharedSeeds};
 use struct_observations::store::MemoryEncodings;
 use struct_observations::typed::Prefix;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2735,4 +2736,147 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
          body_capacity={body} recovered_KiB={free}"
     )
     .unwrap();
+}
+
+/// Seeds shared in memory by writers in one test: which another writer is writing, and which one
+/// was done with.
+#[derive(Default)]
+struct MemorySeeds {
+    writing: Mutex<std::collections::HashSet<[u8; 16]>>,
+    done: Mutex<std::collections::HashSet<[u8; 16]>>,
+    asked: AtomicUsize,
+}
+
+impl SharedSeeds for MemorySeeds {
+    fn before_write<'a>(
+        &'a self,
+        seeds: &'a [[u8; 16]],
+    ) -> BoxFuture<'a, Result<Vec<Elsewhere>, String>> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let mut writing = self.writing.lock().unwrap();
+            let done = self.done.lock().unwrap();
+            Ok(seeds
+                .iter()
+                .map(|seed| {
+                    if writing.contains(seed) {
+                        Elsewhere::Writing
+                    } else {
+                        writing.insert(*seed);
+                        if done.contains(seed) {
+                            Elsewhere::MaybeStored
+                        } else {
+                            Elsewhere::New
+                        }
+                    }
+                })
+                .collect())
+        })
+    }
+
+    fn done(&self, seed: [u8; 16]) {
+        self.writing.lock().unwrap().remove(&seed);
+        self.done.lock().unwrap().insert(seed);
+    }
+}
+
+/// A combining writer on the stand-in and its consumer, sharing `shared` with other writers when
+/// given.
+fn writer(
+    endpoint: &str,
+    shared: Option<Arc<MemorySeeds>>,
+) -> (struct_observations::channel::BatchSender, JoinHandle<()>) {
+    let clickhouse = ClickHouse::with_inserts(settings(endpoint), 1_024)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(50)));
+    let clickhouse = match shared {
+        Some(shared) => clickhouse.sharing(shared),
+        None => clickhouse,
+    };
+    let typed = Arc::new(TypedWriter {
+        clickhouse,
+        catalogs: CatalogCache::default(),
+    });
+    let (sender, source) = channel(1 << 20);
+    (sender, consume_combined(endpoint, source, typed))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_sharing_seeds_store_a_batch_sent_to_both_once() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    let (a, a_consumer) = writer(&endpoint, Some(shared.clone()));
+    let (b, b_consumer) = writer(&endpoint, Some(shared.clone()));
+    let first = a.send(seeded(70, &[270]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(first).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    // The other writer never saw it: told it may be stored, it checks positions and finds them.
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let again = b.send(seeded(70, &[270]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        1,
+        "the second writer makes no insert"
+    );
+    // A batch it has not seen goes in as usual, asked about once with its group.
+    let asked = shared.asked.load(Ordering::SeqCst);
+    let other = b.send(seeded(71, &[271]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(other).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    assert_eq!(shared.asked.load(Ordering::SeqCst), asked + 1);
+    assert!(
+        shared.writing.lock().unwrap().is_empty(),
+        "every seed is done with"
+    );
+    drop((a, b));
+    within(a_consumer).await.unwrap();
+    within(b_consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_another_writer_is_writing_waits_for_it_unacknowledged() {
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    let (b, consumer) = writer(&endpoint, Some(shared.clone()));
+    let warm = b.send(seeded(72, &[272]), 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    shared.writing.lock().unwrap().insert([73; 16]);
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let waiting = tokio::spawn(b.send(seeded(73, &[273]), 1_800_000_000_000).await.unwrap());
+    let beside = tokio::spawn(b.send(seeded(74, &[274]), 1_800_000_000_000).await.unwrap());
+    // The rest of its group goes on.
+    until(|| stand.inserts_into("observation_events").len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "not acknowledged while another writes it"
+    );
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    // The other writer finishes: this one checks positions, finds them, and inserts nothing.
+    shared.done([73; 16]);
+    assert_eq!(within(waiting).await.unwrap(), Ok(()));
+    assert_eq!(within(beside).await.unwrap(), Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    drop(b);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once() {
+    let (stand, endpoint) = stand().await;
+    let (a, a_consumer) = writer(&endpoint, None);
+    let (b, b_consumer) = writer(&endpoint, None);
+    for sender in [&a, &b] {
+        let written = sender
+            .send(seeded(75, &[275]), 1_800_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(within(written).await, Ok(()));
+    }
+    // The default asks nobody: each writer knows only its own seeds, and stores the batch.
+    assert_eq!(stand.inserts_into("observation_events").len(), 2);
+    drop((a, b));
+    within(a_consumer).await.unwrap();
+    within(b_consumer).await.unwrap();
 }
