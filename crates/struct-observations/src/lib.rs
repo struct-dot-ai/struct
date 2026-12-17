@@ -29,6 +29,7 @@
 pub mod channel;
 pub mod clickhouse;
 pub mod collector;
+pub mod combine;
 pub mod dead_letter_table;
 pub mod deadletter;
 pub mod definitions;

@@ -114,12 +114,14 @@ The answer holds the key in `token`, once, and its `id`, which you need to revok
 | Scope | Allows |
 |---|---|
 | `telemetry:read` | Reading telemetry: `GET /api/telemetry/services`, `POST /api/telemetry/query`, `GET /api/telemetry/describe`, `GET /api/telemetry/guide` and `POST /api/telemetry/metric-labels` |
-| `monitors:read` | Reading monitors, their firings and time series, monitor templates, and previews: `GET /api/monitors/...`, `POST /api/monitors/preview` and `POST /api/monitors/evaluations/latest/query` |
-| `monitors:write` | Making and changing monitors: `POST /api/monitors/` and `PUT /api/monitors/{id}` |
+| `monitors:read` | Reading monitors, their firings and time series, monitor templates, and previews: `GET /api/monitors/...`, `POST /api/monitors/preview` and `POST /api/monitors/evaluations/latest/query`. Reading SLOs and previewing one: `GET /api/slos`, `GET /api/slos/{id}`, `GET /api/slos/panel` and `POST /api/slos/preview` |
+| `monitors:write` | Making and changing monitors: `POST /api/monitors/` and `PUT /api/monitors/{id}`. Making and changing SLOs: `POST /api/slos` and `PATCH /api/slos/{id}`; deleting one needs the administrator key |
 | `observations:publish` | Reading, drafting, previewing, publishing and verifying Observations under `/api/observations` |
 | `telemetry:write` | Sending telemetry to `/v1/...` with a signed API key only |
 | `observations:read` | Reading the SDK's Observation configuration for selected service and environment pairs or, when explicitly requested, every pair |
-| `deployments:write`, `dashboards:read`, `dashboards:write` | Accepted, but they allow nothing in this release |
+| `dashboards:read` | Reading saved dashboards: `GET /api/dashboards`, `GET /api/dashboards/{dashboard_id}`, and its `versions`, `versions/{version}` and `diff` |
+| `dashboards:write` | Making and saving dashboards: `POST /api/dashboards`, `PUT /api/dashboards/{dashboard_id}`, `PUT /api/dashboards/{dashboard_id}/panels/{panel_id}` and `POST /api/dashboards/{dashboard_id}/versions/{version}/restore` |
+| `deployments:write` | Accepted, but it allows nothing in this release |
 
 Always give `scopes`. A key made without them gets `deployments:write`, which allows nothing in
 this release. Runtime SDK scopes (`telemetry:write`, `observations:read`) cannot be combined with
@@ -127,7 +129,8 @@ automation scopes (`telemetry:read`, `monitors:read`, `monitors:write`, `observa
 `dashboards:read`, `dashboards:write`) on a newly created key; create separate keys instead.
 
 Everything else needs the administrator key: managing keys and notification groups, deleting
-monitors, silencing them, and resolving or re-sending a firing.
+monitors, silencing them, resolving or re-sending a firing, changing a dashboard's visibility,
+deleting a dashboard or bringing it back, the home dashboard and the dashboard folders.
 
 A key that may not call a route gets an error:
 

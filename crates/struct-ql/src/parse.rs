@@ -748,6 +748,13 @@ pub fn filter_variables(text: &str) -> Result<Vec<FilterVariable>, Unparsed> {
 /// filter `guard` refuses, one that doesn't parse with variables, and a `hasAny`/`hasAll` left out
 /// whose first argument isn't a field.
 pub fn omit_filter_predicates(text: &str, positions: &[usize]) -> Result<Option<String>, Unparsed> {
+    omit_with_compaction(text, positions).map(|(kept, _)| kept)
+}
+
+pub(crate) fn omit_with_compaction(
+    text: &str,
+    positions: &[usize],
+) -> Result<(Option<String>, bool), Unparsed> {
     guard(text, "filter")?;
     crate::filter::omit_filter_predicates(text, positions, nesting(text))
 }

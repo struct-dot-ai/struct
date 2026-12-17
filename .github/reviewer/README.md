@@ -63,7 +63,8 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Draft, bot requester, unrelated comment, stale event or replay | No paid review |
 | External contributor or fork | Wait for a maintainer or admin to comment `/review`. Require human review |
 | Abbreviated SHA or push before a pinned request starts | Skip before analysis |
-| Change to `engineering/` or rename out of that directory | Require human review |
+| Update a product or architecture page | Ask about each changed rule without maintainer confirmation. An otherwise eligible review can approve after confirmation. |
+| Edit `engineering/README.md` or reviewer policy | A bot approval still requires human code-owner review before merge |
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
 | Maintainer or admin, including the author, replies directly and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
@@ -82,7 +83,8 @@ The GitHub job group coalesces duplicate triggers. Superseded inputs are discard
 collection and delivery. An in-flight provider call may finish after a push.
 
 Review packets above 320,000 serialized characters require manual inspection. Partial
-source excerpts are labelled and omitted full files preclude an eligible recommendation.
+base file excerpts are labelled. An omitted reference only blocks review when it leaves
+a material question unanswered. All changed patches must be complete.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.
@@ -105,8 +107,8 @@ Run this read-only preflight with an account that can read effective rules.
 gh api repos/struct-dot-ai/struct/rules/branches/main | python3 .github/reviewer/rollout.py
 ```
 
-In approval mode the delivery step requires a successful GitHub Actions CI Status on the
-reviewed head and checks the current rules for each eligible review.
+In approval mode the delivery step checks the current rules for each eligible review.
+GitHub enforces successful CI Status and conversation resolution at merge.
 It posts a comment for an ineligible change or incomplete protections. If this App
 already approved the same commit, a later adverse verdict requests changes so the
 older approval cannot stand. A failed API

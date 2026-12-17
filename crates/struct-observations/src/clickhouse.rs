@@ -3,10 +3,12 @@
 //! catalog rows already written.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+
+use crate::combine::{Combine, Combiner};
 
 /// Inserts one process holds in flight, whatever it reads; a login's concurrency caps derive from
 /// it. Each insert waits for its flush, up to [`FLUSH_WINDOW_MS`], holding its permit and its
@@ -149,10 +151,14 @@ pub struct ClickHouse {
     client: reqwest::Client,
     settings: Settings,
     permits: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    pub(crate) event_writes: Arc<tokio::sync::RwLock<()>>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
     flush: Flush,
+    /// The combined event writer, started on first use: one installation's server without Kafka.
+    combine: Option<(Combine, Arc<OnceLock<Combiner>>)>,
 }
 
 impl ClickHouse {
@@ -166,6 +172,13 @@ impl ClickHouse {
         Self::with_bounds(settings, permits, INSERT_BYTES_IN_FLIGHT)
     }
 
+    /// A client holding at most `permits` inserts in flight, with no bound of its own on their
+    /// bodies' bytes: for a caller whose batches are already bounded by their bytes, as one
+    /// installation's in-process queue bounds them.
+    pub fn with_inserts(settings: Settings, permits: usize) -> Result<Self, String> {
+        Self::with_bounds(settings, permits, (u32::MAX as usize) * 1024)
+    }
+
     /// A client holding at most `permits` inserts and `bytes` of their bodies at once.
     pub fn with_bounds(settings: Settings, permits: usize, bytes: usize) -> Result<Self, String> {
         let kib_total = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
@@ -174,9 +187,12 @@ impl ClickHouse {
             client,
             settings,
             permits: Arc::new(Semaphore::new(permits)),
+            reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
+            event_writes: Arc::default(),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
+            combine: None,
         })
     }
 
@@ -195,9 +211,62 @@ impl ClickHouse {
         self
     }
 
-    /// One insert attempt into `table`, whose body is `bytes` long. It waits for one of the
-    /// process's [`INSERTS_IN_FLIGHT`] permits and for `bytes` of [`INSERT_BYTES_IN_FLIGHT`]
-    /// before calling `body`, and releases both before the caller's backoff. The live writer
+    /// This client, writing batches' event rows through one combined writer by `combine`
+    /// ([`crate::combine`]). Only for a process that sees every batch: one installation's server
+    /// without Kafka.
+    pub fn combining(mut self, combine: Combine) -> Self {
+        self.combine = Some((combine, Arc::new(OnceLock::new())));
+        self
+    }
+
+    /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.
+    pub fn combiner(&self) -> Option<&Combiner> {
+        let (combine, combiner) = self.combine.as_ref()?;
+        Some(combiner.get_or_init(|| {
+            let mut plain = self.clone();
+            plain.combine = None;
+            Combiner::start(plain, *combine)
+        }))
+    }
+
+    /// The database inserts go to.
+    pub fn database(&self) -> &str {
+        &self.settings.database
+    }
+
+    /// One read query's TSV answer, as the writer's login. ClickHouse holds the answer until the
+    /// query ends (`wait_end_of_query`), so a query that fails late answers with an error status
+    /// rather than rows followed by the exception.
+    pub async fn select(&self, sql: &str) -> Result<String, String> {
+        // Bound recovery reads independently of inserts, including after a restart.
+        let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
+        let response = self
+            .client
+            .post(format!("{}/", self.settings.endpoint))
+            .basic_auth(&self.settings.username, Some(&self.settings.password))
+            .query(&[("wait_end_of_query", "1")])
+            .body(sql.to_string())
+            .send()
+            .await
+            .map_err(|error| format!("select: {error}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| format!("select: {error}"))?;
+        if status.is_success() && !text.contains("DB::Exception") {
+            Ok(text)
+        } else {
+            Err(format!(
+                "select: ClickHouse answered {status}: {}",
+                text.chars().take(300).collect::<String>()
+            ))
+        }
+    }
+
+    /// One insert attempt into `table`, whose body is `bytes` long. It reserves the body's bytes
+    /// in [`INSERT_BYTES_IN_FLIGHT`] before calling `body`, then waits for an insert permit in
+    /// [`ClickHouse::insert_held`]. Both are released before the caller's backoff. The live writer
     /// builds every body, catalog, event and span, only inside `body`; the replay's catalog
     /// bodies are built beforehand and copied per attempt.
     pub async fn insert(
@@ -207,17 +276,42 @@ impl ClickHouse {
         bytes: usize,
         body: impl FnOnce() -> Vec<u8>,
     ) -> Result<(), String> {
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| "insert permits closed".to_string())?;
+        let _bytes = self.reserve(bytes).await?;
+        self.insert_held(table, columns, body().into()).await
+    }
+
+    /// Room for `bytes` of insert bodies in [`INSERT_BYTES_IN_FLIGHT`], held until dropped: for
+    /// rows kept across attempts, which [`ClickHouse::insert_held`] then sends. Bytes are always
+    /// taken before an insert permit, so a holder of bytes waits only for inserts that hold theirs.
+    pub async fn reserve(&self, bytes: usize) -> Result<OwnedSemaphorePermit, String> {
         let kib = u32::try_from(bytes.div_ceil(1024))
             .unwrap_or(u32::MAX)
             .clamp(1, self.kib_total);
-        let _bytes = self
-            .kib
-            .acquire_many(kib)
+        self.kib
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(|_| "insert permits closed".to_string())
+    }
+
+    /// Room for `bytes` in [`INSERT_BYTES_IN_FLIGHT`] if it is free now, without waiting: for
+    /// working memory a caller can do without.
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let kib = u32::try_from(bytes.div_ceil(1024)).ok()?.max(1);
+        self.kib.clone().try_acquire_many_owned(kib).ok()
+    }
+
+    /// One insert attempt of a body whose bytes the caller holds under [`ClickHouse::reserve`]:
+    /// it waits only for an insert permit.
+    pub async fn insert_held(
+        &self,
+        table: &str,
+        columns: &[(&str, &str)],
+        body: reqwest::Body,
+    ) -> Result<(), String> {
+        let _permit = self
+            .permits
+            .acquire()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
@@ -234,7 +328,7 @@ impl ClickHouse {
             .post(format!("{}/", self.settings.endpoint))
             .basic_auth(&self.settings.username, Some(&self.settings.password))
             .query(&query)
-            .body(body())
+            .body(body)
             .send()
             .await
             .map_err(|error| format!("insert into {table}: {error}"))?;

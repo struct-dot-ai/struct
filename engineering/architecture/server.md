@@ -12,12 +12,18 @@ covers:
   - docs/self-hosting/*.md
   - crates/struct-api/src/*.rs
   - crates/struct-api/src/routes/mod.rs
+  - crates/struct-api/src/routes/slos*.rs
+  - crates/struct-api/src/store/slos.rs
   - crates/struct-api/src/store/mod.rs
   - crates/struct-api/src/store/memory.rs
   - crates/struct-api/examples/serve.rs
   - crates/struct-api/contract/**
   - crates/struct-api/tests/sign_in.rs
   - crates/struct-api/tests/openapi.rs
+  - crates/struct-api/src/dashboards/**
+  - crates/struct-api/src/store/dashboards/**
+  - crates/struct-api/tests/saved_dashboards.rs
+  - crates/struct-api/tests/dashboard_routes.rs
   - crates/struct-api/tests/support/**
 ---
 # Process lifecycle and trust boundaries
@@ -73,9 +79,11 @@ Verified by: [runtime.rs](../../crates/struct-supervisor/src/runtime.rs)
 
 ## PROCESS-5 — Route MCP requests through the API
 
-Keep tool dispatch tied to each tool's API operation. This keeps authorization and validation in one
-place. Record that a change came through MCP inside the server. A caller supplying its own HTTP header
-cannot claim that origin.
+Keep tool dispatch tied to API operations: each tool call makes one request, through the API's router
+with the caller's key, to a route the tool lists. A tool that serves several routes picks one from its
+arguments, as `diff_observations` and `observations_status` do. This keeps authorization and
+validation in one place. Record that a change came through MCP inside the server. A caller supplying
+its own HTTP header cannot claim that origin.
 
 See `every_tool_reaches_its_own_route` in [tool routing](../../crates/struct-mcp/tests/mcp.rs) and
 `a_change_through_mcp_is_marked_and_a_header_cannot_mark_one`.
@@ -135,8 +143,47 @@ credentials and implementation status. For implemented operations compare declar
 shapes against the contract. Check error bodies and HTTP statuses together because clients use both to
 decide how to recover.
 
+The seven SLO operations under `/api/slos` are first-release entries in the served contract, with
+the keys it declares, and the router serves them from the SLO store the server is given
+(`App::with_slos`). A server without that store does not start. Once it has one, the monitor
+routes refuse to create, change or delete an SLO's burn alert except through its SLO.
+
+Verified by: [SLO routes served](../../crates/struct-api/src/routes/slos_tests.rs#the_slo_routes_are_built_and_served_with_their_keys)
+Verified by: [SLO store required](../../crates/struct-server/src/api.rs#an_api_without_its_stores_is_refused_by_name_and_one_with_them_is_not)
+Verified by: [burn alert ownership](../../crates/struct-api/src/routes/slos_ownership.rs#only_the_owning_slo_writes_its_alerts)
+Verified by: [burn alert creation](../../crates/struct-api/src/routes/slos_tests.rs#an_slo_is_made_with_its_two_burn_alerts)
+
 See `the_document_lists_every_served_route_and_no_other`,
 `every_built_route_declares_what_the_contract_says` and
 `the_errors_the_contract_documents_are_the_errors_the_server_gives`.
 
 Verified by: [openapi.rs](../../crates/struct-api/tests/openapi.rs)
+
+The server serves the 15 dashboard operations from the saved dashboard library, over the
+installation's PostgreSQL. `dashboards:read` reads dashboards, their versions and diffs.
+`dashboards:write` creates and saves them and restores a version. Visibility, deletion, undeletion,
+the home dashboard and the folders take the administrator key. Every answer carries
+`Cache-Control: private, no-store`. A save checks the document, then the names its filters read,
+then the SLOs its SLO panels name, then each panel's queries, within one 30-second deadline. The
+library checks the full default filter before probing panels or saving a version. If omitting a
+predicate would exceed 10,000 characters, the save probe keeps the valid first expansion. This
+fallback does not change viewer selections.
+
+Verified by: [every dashboard route is served](../../crates/struct-api/tests/saved_dashboards.rs#every_dashboard_route_is_served_in_the_first_release)
+Verified by: [dashboard scopes](../../crates/struct-api/tests/dashboard_routes.rs#a_key_reads_and_writes_only_with_its_dashboard_scopes)
+Verified by: [dashboards in PostgreSQL](../../crates/struct-store/tests/dashboards_postgres.rs#every_dashboard_route_reads_and_writes_postgresql)
+Verified by: [default filter refusal](../../crates/struct-api/tests/saved_dashboards.rs#default_overflow_refuses_before_a_probe_write_or_retry)
+Verified by: [probe fallback](../../crates/struct-api/tests/saved_dashboards.rs#the_save_probe_keeps_the_first_filter_only_if_the_second_expansion_overflows)
+
+## PROCESS-7 — The image carries one locked web build
+
+The image's `web` stage runs `pnpm install --frozen-lockfile` with the pnpm version
+`web/package.json` names and builds `web/app`. Only `dist/` is copied, to `/usr/share/struct/web`,
+which `STRUCT_WEB_DIR` names, beside the licences of the packages it bundles. There is no Node at
+runtime. The page calls only `/api` on its own origin, keeps the key in memory and sends no
+telemetry, so serving it adds no process, port or outbound connection to the container.
+
+See the `web` stage in [the Dockerfile](../../image/Dockerfile) and the web app checks in
+[smoke.sh](../../image/tests/smoke.sh).
+
+Verified by: [smoke.sh](../../image/tests/smoke.sh)

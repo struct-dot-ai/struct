@@ -14,12 +14,13 @@
 //! Refused as unsupported (never decided) where the parser has no answer for a filter
 //! ([`crate::parse::Unparsed::Failed`]) or the document's check is refused.
 
-use crate::contract::QueryDoc;
+use crate::contract::{QueryDoc, Signal};
 use crate::errors::{Fail, Refusal};
+use crate::fields::{resolve, FieldKind};
 use crate::json::Json;
 use crate::model_errors::{query_doc_errors, ValidationIssue};
 use crate::parse::{
-    filter_variables, omit_filter_predicates, FilterVariable, Unparsed, VariablePosition, MAX_TEXT,
+    filter_variables, omit_with_compaction, FilterVariable, Unparsed, VariablePosition, MAX_TEXT,
 };
 use crate::parser::Parser;
 use crate::pyfmt::float_repr;
@@ -173,14 +174,54 @@ fn format_list_bounded(
     Some(format!("{open}{}{close}", parts.join(", ")))
 }
 
+fn default_literal(
+    selection: &Selection,
+    signal: Signal,
+    position: VariablePosition,
+    remaining: i64,
+) -> Option<String> {
+    let fallback;
+    let values = if selection.value.is_all() {
+        fallback = match resolve(signal, &selection.field).map(|field| field.kind) {
+            Ok(FieldKind::Number | FieldKind::Time) => Scalar::Int(0),
+            _ => Scalar::Str("__var__".into()),
+        };
+        std::slice::from_ref(&fallback)
+    } else {
+        match &selection.value {
+            SelectionValue::List(items) => items.as_slice(),
+            SelectionValue::One(item) => std::slice::from_ref(item),
+        }
+    };
+    match position {
+        VariablePosition::In => format_list_bounded(values, remaining, '(', ')'),
+        VariablePosition::Array => format_list_bounded(values, remaining, '[', ']'),
+        _ => format_literal_bounded(values.first()?, remaining),
+    }
+}
+
+pub fn expand_default_filter(
+    filter: &str,
+    refs: &[FilterVariable],
+    defaults: &[Selection],
+    signal: Signal,
+) -> Result<Result<String, String>, Fail> {
+    substitute_vars_bounded(filter, refs, defaults, Some(signal))
+}
+
 /// `substitute_vars_bounded`: `filter` with each of `refs` written as its selection's literal, or why
 /// that passes the filter's limit. A selection missing for a variable is Python's `KeyError`.
 fn substitute_vars_bounded(
     filter: &str,
     refs: &[FilterVariable],
-    selections: &[&Selection],
-    value_label: &str,
+    selections: &[Selection],
+    defaults_for: Option<Signal>,
 ) -> Result<Result<String, String>, Fail> {
+    let value_label = if defaults_for.is_some() {
+        "default"
+    } else {
+        "selection"
+    };
     let budget = MAX_FILTER_CHARS as i64;
     let chars: Vec<char> = filter.chars().collect();
     let total = length(filter);
@@ -226,8 +267,11 @@ fn substitute_vars_bounded(
                             variable.name
                         )))
                     })?;
-                match &selection.value {
-                    SelectionValue::List(items) => {
+                match (defaults_for, &selection.value) {
+                    (Some(signal), _) => {
+                        default_literal(selection, signal, variable.position, remaining)
+                    }
+                    (None, SelectionValue::List(items)) => {
                         let (open, close) = if variable.position == VariablePosition::In {
                             ('(', ')')
                         } else {
@@ -235,7 +279,7 @@ fn substitute_vars_bounded(
                         };
                         format_list_bounded(items, remaining, open, close)
                     }
-                    SelectionValue::One(value) => format_literal_bounded(value, remaining),
+                    (None, SelectionValue::One(value)) => format_literal_bounded(value, remaining),
                 }
             }
         };
@@ -296,6 +340,32 @@ pub fn bind_query_variables(
     document: &Json,
     selections: &[Selection],
     parser: &dyn Parser,
+) -> Result<Result<Json, BindError>, Fail> {
+    bind(document, selections, parser, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DefaultForm {
+    Validation,
+    Probe,
+}
+
+impl DefaultForm {
+    pub fn bind(
+        self,
+        document: &Json,
+        defaults: &[Selection],
+        parser: &dyn Parser,
+    ) -> Result<Result<Json, BindError>, Fail> {
+        bind(document, defaults, parser, Some(self))
+    }
+}
+
+fn bind(
+    document: &Json,
+    selections: &[Selection],
+    parser: &dyn Parser,
+    form: Option<DefaultForm>,
 ) -> Result<Result<Json, BindError>, Fail> {
     if document.as_object().is_none() {
         return Err(Fail::Refused(Refusal::invalid(
@@ -397,20 +467,22 @@ pub fn bind_query_variables(
                     sub.signal.as_str()
                 ));
             }
-            if selection.value.is_all() {
+            if form != Some(DefaultForm::Validation) && selection.value.is_all() {
                 omitted.push(variable.start);
             }
         }
 
         let mut bound = source.clone();
+        let original = text;
         let mut text = text.to_string();
         if !omitted.is_empty() {
-            match omit_filter_predicates(&text, &omitted) {
-                Ok(Some(rest)) => {
+            match omit_with_compaction(&text, &omitted) {
+                Ok((Some(_), true)) if form == Some(DefaultForm::Probe) => {}
+                Ok((Some(rest), _)) => {
                     refs = variables_of(&rest)?;
                     text = rest;
                 }
-                Ok(None) => {
+                Ok((None, _)) => {
                     if let Json::Object(items) = &mut bound {
                         items.retain(|(key, _)| key != "filter");
                     }
@@ -423,7 +495,13 @@ pub fn bind_query_variables(
                 Err(Unparsed::Failed(why)) => return Err(unported(&why)),
             }
         }
-        match substitute_vars_bounded(&text, &refs, &variables, "selection")? {
+        let mut result =
+            substitute_vars_bounded(&text, &refs, selections, form.map(|_| sub.signal))?;
+        if result.is_err() && form == Some(DefaultForm::Probe) && !omitted.is_empty() {
+            result =
+                expand_default_filter(original, &variables_of(original)?, selections, sub.signal)?;
+        }
+        match result {
             Ok(expanded) => set(&mut bound, "filter", Json::Str(expanded)),
             Err(error) => return refused(format!("Query '{qid}' {error}")),
         }
@@ -440,6 +518,122 @@ pub fn bind_query_variables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_save_probe_keeps_a_predicate_when_omission_needs_compaction() {
+        let parser = crate::TextParser::shared();
+        let defaults = [Selection {
+            name: "x".into(),
+            field: "duration".into(),
+            multi: false,
+            value: SelectionValue::One(Scalar::Str("all".into())),
+        }];
+        let filters = |doc: &Json| {
+            doc.get("queries")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| q.get("filter").and_then(Json::as_str).map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        for n in [MAX_FILTER_CHARS - 1, MAX_FILTER_CHARS] {
+            let right = "(resource.fast='ok')";
+            let overhead = "(service.name='')a=$x".len() + right.len();
+            let left = format!("(service.name='{}')", "雪".repeat(n - overhead));
+            let raw = format!("{left}a=$x{right}");
+            let doc = Json::parse(&format!(r#"{{
+                "kind":"query","result":"scalar","output":"main","range":{{"last":"1h"}},
+                "queries":[
+                    {{"name":"main","signal":"traces","aggregation":"count()","filter":"{raw}"}},
+                    {{"name":"other","signal":"traces","aggregation":"count()","filter":"b=$x AND c=2"}},
+                    {{"name":"dropped","signal":"traces","aggregation":"count()","filter":"d=$x"}}
+                ]
+            }}"#)).unwrap();
+            let viewer = bind_query_variables(&doc, &defaults, &*parser)
+                .unwrap()
+                .unwrap();
+            let probe = DefaultForm::Probe
+                .bind(&doc, &defaults, &*parser)
+                .unwrap()
+                .unwrap();
+            let compact = n == MAX_FILTER_CHARS;
+            for (bound, keep) in [(&viewer, false), (&probe, compact)] {
+                let separator = if keep {
+                    "a=0"
+                } else if compact {
+                    " "
+                } else {
+                    " AND "
+                };
+                let expected = format!("{left}{separator}{right}");
+                let got = filters(bound);
+                assert_eq!(
+                    got[0].as_ref().unwrap().chars().count(),
+                    expected.chars().count()
+                );
+                assert_eq!(got, [Some(expected), Some("c=2".into()), None]);
+            }
+        }
+    }
+
+    #[test]
+    fn defaults_use_the_picker_kind_on_each_signal_and_the_grammar_position() {
+        let mut x = Selection {
+            name: "x".into(),
+            field: "duration".into(),
+            multi: false,
+            value: SelectionValue::One(Scalar::Str("all".into())),
+        };
+        let expand = |text: &str, selection: &Selection, signal| {
+            let refs = filter_variables(text).unwrap();
+            expand_default_filter(text, &refs, std::slice::from_ref(selection), signal)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(expand("a=$x", &x, Signal::Traces), "a=0");
+        assert_eq!(expand("a=$x", &x, Signal::Logs), "a='__var__'");
+        x.field = "timestamp".into();
+        assert_eq!(expand("a=$x", &x, Signal::Logs), "a=0");
+        x.field = "service.name".into();
+        x.multi = true;
+        let filter = "a IN $x OR hasAny(b, $x)";
+        assert_eq!(
+            expand(filter, &x, Signal::Traces),
+            "a IN ('__var__') OR hasAny(b, ['__var__'])"
+        );
+        x.value = SelectionValue::List(vec![
+            Scalar::Str("all".into()),
+            Scalar::Bool(true),
+            Scalar::Float(1e16),
+        ]);
+        assert_eq!(
+            expand(filter, &x, Signal::Logs),
+            "a IN ('all', true, 1e+16) OR hasAny(b, ['all', true, 1e+16])"
+        );
+    }
+
+    #[test]
+    fn escaped_literals_and_cached_replacements_count_characters_not_bytes() {
+        let filter = "a=$x OR b=$x";
+        let refs = filter_variables(filter).unwrap();
+        let expand = |n| {
+            let value = Scalar::Str(format!("{}'\\", "雪".repeat(n)));
+            let x = Selection {
+                name: "x".into(),
+                field: "service.name".into(),
+                multi: false,
+                value: SelectionValue::One(value),
+            };
+            expand_default_filter(filter, &refs, &[x], Signal::Traces).unwrap()
+        };
+        let full = expand(4990).unwrap();
+        assert_eq!(full.chars().count(), MAX_FILTER_CHARS);
+        assert!(full.ends_with("\\'\\\\'"));
+        assert!(expand(4991)
+            .unwrap_err()
+            .contains("after expanding variable '$x'"));
+    }
 
     #[test]
     fn literals_are_written_as_python_writes_them_within_the_budget() {

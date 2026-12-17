@@ -195,9 +195,10 @@ No SDK release reads this server's Observation configuration yet; see
 ## Observations
 
 An Observation tells Struct's SDK to watch a function in your running application and send what
-it finds, with no new deployment. You publish Observations through the API (scope
-`observations:publish`). The SDK then reads its configuration from Struct and sends Observation
-batches to `/v1/observations/batches`.
+it finds, with no new deployment. You publish Observations with a key that has the scope
+`observations:publish`: through the [MCP server](mcp.md)'s Observation tools, the CLI's
+`struct observations` commands, or the API. The SDK then reads its configuration from Struct and
+sends Observation batches to `/v1/observations/batches`.
 
 How the pieces fit together:
 

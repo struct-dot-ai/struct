@@ -147,17 +147,17 @@ for (const [mode, kind, firings] of [
     mode + ' monitors preview sends the JSON document and preserves the declared response',
     async (t) => {
       const send = await server(t, mode);
-      const cloud = mode === 'cloud';
       const { MonitorPreviewRequest, MonitorPreviewResult } = components.schemas;
-      assert.equal(Object.hasOwn(MonitorPreviewRequest.properties, 'name'), cloud);
-      assert.equal(Object.hasOwn(MonitorPreviewRequest.properties, 'severity'), cloud);
-      assert.equal(Object.hasOwn(MonitorPreviewResult.properties, 'cardPreview'), cloud);
+      assert.ok(Object.hasOwn(MonitorPreviewRequest.properties, 'name'));
+      assert.ok(Object.hasOwn(MonitorPreviewRequest.properties, 'severity'));
+      assert.ok(Object.hasOwn(MonitorPreviewResult.properties, 'cardPreview'));
       const body = {
         sourceType: 'template',
         sourceConfig: { template_id: 'llm_error_rate', params: {} },
         threshold: { comparator: 'gt', value: 0.05 },
         groupByKeys: ['service.name'],
-        ...(cloud && { name: 'Error rate', severity: 'warning' }),
+        name: 'Error rate',
+        severity: 'warning',
       };
       const defaults = MonitorPreviewRequest.properties;
       assert.equal(defaults.forSeconds.default, 0);
@@ -165,14 +165,12 @@ for (const [mode, kind, firings] of [
         buckets: [],
         query: { sql: '', error: null },
         summary: { wouldHaveFiredCount: 0 },
-        ...(cloud && {
-          cardPreview: {
-            heading: 'Warning',
-            headline: 'Error rate',
-            byline: 'Last week',
-            warnings: [],
-          },
-        }),
+        cardPreview: {
+          heading: 'Warning',
+          headline: 'Error rate',
+          byline: 'Last week',
+          warnings: [],
+        },
       };
       const preview = (document) =>
         send(['monitors', 'preview', '--file', '-'], {

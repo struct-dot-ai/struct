@@ -8,7 +8,9 @@
 //! (`monitors_checks`): the policy limits on what one check may read, and one real check of an
 //! enabled monitor. What the hosted API does around a save that this server leaves out: the
 //! per-account monitor limit, the Managed Monitors rules, and the scheduler and band-training
-//! signals (the evaluator finds a changed monitor by its row).
+//! signals (the evaluator finds a changed monitor by its row). Once the server is given SLOs, a
+//! monitor an SLO owns is made, changed beyond its groups and deleted only by its SLO
+//! (`slos_ownership`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +33,7 @@ use super::monitors_search::search_services;
 use super::monitors_view::{
     firing_view, listed_firing_view, monitor_view, silence_view, FiringView,
 };
+use super::slos_ownership as ownership;
 use crate::auth::Caller;
 use crate::error::{json_response, ApiError, Detail};
 use crate::receivers::{receiver_count, Fingerprints, Place, Receivers, Secrets};
@@ -40,6 +43,7 @@ use crate::store::monitoring::{
     FiringResolved, GroupRecord, MonitorChange, MonitorChanged, MonitorCreated, MonitorRecord,
     Monitoring, SilenceChanged, SilenceRecord,
 };
+use crate::store::slos::SloAlertChange;
 use crate::validation::{self as v, Issues};
 
 const NOT_FOUND: &str = "Monitor not found";
@@ -420,7 +424,7 @@ fn attached_groups<'a>(
 }
 
 /// Python's `==` over JSON: numbers equal by value (`1 == 1.0`), objects whatever their order.
-fn py_equal(a: &Value, b: &Value) -> bool {
+pub(crate) fn py_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match (x.as_i64(), y.as_i64()) {
             (Some(x), Some(y)) => x == y,
@@ -737,6 +741,18 @@ async fn create(ctx: Ctx) -> Result<Response, Refused> {
     .map_err(|error| invalid_body(error, &create_known(), &receivers.secret_fields()))?;
     let caller = ctx.caller().map_err(refused)?.clone();
     refuse_api_key_delivery(&caller, &input.delivery_configs)?;
+    if ctx.app.slos().is_some() {
+        // Only an SLO makes a monitor with its label: its burn alerts.
+        ownership::refuse_unless_owner(None, Some(&input.labels), false)?;
+        ownership::admit(
+            &ctx,
+            &input.labels,
+            SloAlertChange::Create {
+                enabled: input.enabled,
+            },
+        )
+        .await?;
+    }
     refuse_unsent_deliveries(receivers.as_ref(), &input.delivery_configs)?;
     let monitoring = monitoring(&ctx)?;
     if monitoring
@@ -958,6 +974,22 @@ async fn validate_update(
     existing: &MonitorRecord,
     input: &UpdateMonitor,
 ) -> Result<Validated, Refused> {
+    if ctx.app.slos().is_some() {
+        ownership::refuse_unless_owner(
+            Some(&existing.labels),
+            input.labels.as_ref(),
+            ownership::changes_only_groups(input),
+        )?;
+        ownership::admit(
+            ctx,
+            &existing.labels,
+            SloAlertChange::Update {
+                enabled: existing.enabled,
+                requested: input.enabled,
+            },
+        )
+        .await?;
+    }
     let mut req = input.clone();
     if let Some(name) = req.name.as_ref().filter(|n| **n != existing.name) {
         if let Some(other) = monitoring
@@ -1029,7 +1061,9 @@ async fn validate_update(
                 stored_threshold,
             )
             .map_err(invalid_condition)?;
-            check_limits(ctx, monitoring, &condition).await?;
+            if !ownership::restoring() {
+                check_limits(ctx, monitoring, &condition).await?;
+            }
             target_group_by_keys = condition.group_by_keys.clone();
             admitted = Some(condition);
         } else if let Some(sent) = req.threshold.as_ref() {
@@ -1217,7 +1251,9 @@ async fn check_update(
     let Some(query) = validated.query(&existing) else {
         return Ok(None);
     };
-    checks::check_before_save(&ctx.app, monitoring, &query, Some(&existing.id)).await?;
+    if !ownership::restoring() {
+        checks::check_before_save(&ctx.app, monitoring, &query, Some(&existing.id)).await?;
+    }
     Ok(Some(checks::query_identity(&query)))
 }
 
@@ -1291,8 +1327,16 @@ async fn update(ctx: Ctx) -> Result<Response, Refused> {
         refuse_while_checked(&monitoring, &id).await?;
         None
     };
+    let expected = ownership::current()
+        .map(|write| write.expected)
+        .unwrap_or_default();
     for _ in 0..UPDATE_ATTEMPTS {
         let existing = live_readable(&monitoring, &id).await?;
+        if !ownership::holds(&existing, &expected) {
+            // Compared with the monitor this attempt writes over: the store refuses the write when
+            // the monitor changed after this read, and the next attempt compares again.
+            return Err(ownership::changed_meanwhile());
+        }
         let planned = plan_update(&ctx, &monitoring, &keys, &existing, &input, &actor).await?;
         if let Some(query) = &planned.query {
             if Some(checks::query_identity(query)) != checked {
@@ -1349,6 +1393,12 @@ async fn delete(ctx: Ctx) -> Result<Response, Refused> {
     let caller = ctx.caller().map_err(refused)?.clone();
     let monitoring = monitoring(&ctx)?;
     let id = ctx.param("monitor_id");
+    if ctx.app.slos().is_some() {
+        if let Some(existing) = monitoring.store.monitor(id).await.map_err(store_failed)? {
+            ownership::refuse_unless_owner(Some(&existing.labels), None, false)?;
+            ownership::admit(&ctx, &existing.labels, SloAlertChange::Delete).await?;
+        }
+    }
     let deleted = monitoring
         .store
         .delete_monitor(id, ctx.app.clock().now())

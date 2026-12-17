@@ -64,6 +64,7 @@ fn person(name: &str, role: &str) -> Caller {
         credential_id: format!("session-{name}"),
         // Only an owner is free of the rules for API keys.
         key_rules: role != "owner",
+        admin: role == "admin",
         observation_actor: ObservationActor {
             kind: "person".into(),
             channel: "web".into(),
@@ -80,6 +81,7 @@ fn outside_key(id: &str) -> Caller {
         actor: format!("token:{id}"),
         credential_id: id.into(),
         key_rules: true,
+        admin: false,
         observation_actor: ObservationActor {
             kind: "outside_key".into(),
             channel: "api".into(),

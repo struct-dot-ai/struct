@@ -48,6 +48,8 @@ pub const CLICKHOUSE_DATABASE: &str = "STRUCT_CLICKHOUSE_DATABASE";
 pub const CLICKHOUSE_ROOM_WAIT_SECONDS: &str = "STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS";
 pub const CLICKHOUSE_FLUSH_MAX_MS: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_MS";
 pub const CLICKHOUSE_FLUSH_MAX_BYTES: &str = "STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES";
+pub const CLICKHOUSE_INSERTS_IN_FLIGHT: &str = "STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT";
+pub const CLICKHOUSE_INSERT_BYTES_IN_FLIGHT: &str = "STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT";
 pub const COLLECTOR_URL: &str = "STRUCT_COLLECTOR_URL";
 pub const KAFKA_BROKERS: &str = "STRUCT_KAFKA_BROKERS";
 pub const KAFKA_TOPIC_PREFIX: &str = "STRUCT_KAFKA_TOPIC_PREFIX";
@@ -60,6 +62,7 @@ pub const WEBHOOK_ALLOWED_NETWORKS: &str = "STRUCT_WEBHOOK_ALLOWED_NETWORKS";
 pub const WEBHOOK_CA_FILE: &str = "STRUCT_WEBHOOK_CA_FILE";
 pub const SLACK_API_URL: &str = "STRUCT_SLACK_API_URL";
 pub const WEB_URL: &str = "STRUCT_WEB_URL";
+pub const WEB_DIR: &str = "STRUCT_WEB_DIR";
 pub const ADMIN_KEY_FILE: &str = "STRUCT_ADMIN_KEY_FILE";
 pub const CREDENTIAL_ENCRYPTION_KEY_FILE: &str = "STRUCT_CREDENTIAL_ENCRYPTION_KEY_FILE";
 pub const SYNTHETIC_ALLOWED_NETWORKS: &str = "STRUCT_SYNTHETIC_ALLOWED_NETWORKS";
@@ -111,7 +114,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: POSTGRES_URL,
         default: "Required",
-        meaning: "The PostgreSQL that holds the keys, monitors and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket",
+        meaning: "The PostgreSQL that holds the keys, monitors, SLOs and Observations: a `postgres://` or `postgresql://` URL with its user, password and database. `?host=/path` reaches a Unix socket",
     },
     Setting {
         name: POSTGRES_SCHEMA,
@@ -121,7 +124,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: POSTGRES_CONNECTIONS,
         default: "`10`",
-        meaning: "The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below)",
+        meaning: "The most connections the server's own pool opens to PostgreSQL; the evaluator opens its own besides (below). A change of an SLO holds one while it writes on another, so with `1` every SLO change is refused as busy (409)",
     },
     Setting {
         name: CLICKHOUSE_URL,
@@ -162,6 +165,16 @@ pub const SETTINGS: &[Setting] = &[
         name: CLICKHOUSE_FLUSH_MAX_BYTES,
         default: "`67108864` (64 MiB)",
         meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
+    },
+    Setting {
+        name: CLICKHOUSE_INSERTS_IN_FLIGHT,
+        default: "`2048`",
+        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each waits for its flush, so this bounds the queries and memory ClickHouse holds for them; keep it under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
+    },
+    Setting {
+        name: CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
+        default: "`1073741824` (1 GiB)",
+        meaning: "Without Kafka: how many bytes of Observation insert bodies the server holds at once, from 16 MiB, the largest insert, to 64 GiB. The in-process queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not the server's total memory: the queue's batches, request bodies and working memory come on top, so a server set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka the server holds 64 MiB",
     },
     Setting {
         name: COLLECTOR_URL,
@@ -222,6 +235,11 @@ pub const SETTINGS: &[Setting] = &[
         name: WEB_URL,
         default: "Unset: messages link nowhere",
         meaning: "The web app's address, an `http://` or `https://` URL, that links in alerts and in a notification group's test message start with",
+    },
+    Setting {
+        name: WEB_DIR,
+        default: "Unset: no web app",
+        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
     },
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
@@ -369,6 +387,10 @@ pub struct ClickHouse {
     pub room_wait: Duration,
     /// When ClickHouse writes the Observation consumer's buffered inserts as a part.
     pub flush: struct_observations::clickhouse::Flush,
+    /// Without Kafka: the Observation inserts in flight at once.
+    pub inserts_in_flight: usize,
+    /// Without Kafka: the bytes of Observation insert bodies in flight at once.
+    pub insert_bytes_in_flight: usize,
     /// The PEM file of certificate authorities ClickHouse's certificate is also checked against,
     /// when one is named.
     pub ca_file: Option<PathBuf>,
@@ -456,6 +478,8 @@ pub struct Config {
     /// How metric scrapes go out: their own networks and certificate authorities.
     pub scrape_http: JobHttp,
     pub admin_key_file: Option<PathBuf>,
+    /// The web app's build, served beside the API.
+    pub web_dir: Option<PathBuf>,
     pub installation_id: String,
     pub api_key_issuance: ApiKeyIssuance,
     pub store_wait: Duration,
@@ -491,6 +515,16 @@ impl std::error::Error for ConfigErrors {}
 /// The smallest in-process queue: it must hold the largest record ingest queues, a decoded
 /// request.
 pub const MIN_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Observation inserts in flight at once without Kafka. Event inserts may combine several
+/// requests; ClickHouse's own limit in the image is 4000 queries.
+pub const DEFAULT_INSERTS_IN_FLIGHT: u64 = 2_048;
+
+/// Bytes of Observation insert bodies in flight at once without Kafka. Event rows measured 256
+/// bytes an event, and an event insert took at most 2.5 s (p99 1.9 s) at 72,000 events a second:
+/// 640,000 events a second keep about 640,000 x 256 x 1.9 = 297 MiB in flight, about a third of
+/// this.
+pub const DEFAULT_INSERT_BYTES_IN_FLIGHT: u64 = 1 << 30;
 
 /// The longest flush wait: well inside the typed writer's insert timeout, which an insert waiting
 /// for its flush must not reach.
@@ -584,6 +618,18 @@ impl Config {
                     1 << 30,
                 ),
             },
+            inserts_in_flight: read.whole(
+                CLICKHOUSE_INSERTS_IN_FLIGHT,
+                DEFAULT_INSERTS_IN_FLIGHT,
+                1,
+                65_536,
+            ) as usize,
+            insert_bytes_in_flight: read.whole(
+                CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
+                DEFAULT_INSERT_BYTES_IN_FLIGHT,
+                struct_observations::typed::MAX_INSERT_BYTES as u64,
+                64 << 30,
+            ) as usize,
             ca_file,
             authorities,
         };
@@ -595,6 +641,7 @@ impl Config {
         let synthetic_http = read.job_http(SYNTHETIC_ALLOWED_NETWORKS, SYNTHETIC_CA_FILE);
         let scrape_http = read.job_http(SCRAPE_ALLOWED_NETWORKS, SCRAPE_CA_FILE);
         let admin_key_file = read.text(ADMIN_KEY_FILE).map(PathBuf::from);
+        let web_dir = read.text(WEB_DIR).map(|t| PathBuf::from(t.trim()));
         let installation_id = read
             .text(INSTALLATION_ID)
             .map(|id| id.trim().to_string())
@@ -663,6 +710,7 @@ impl Config {
             synthetic_http,
             scrape_http,
             admin_key_file,
+            web_dir,
             installation_id,
             api_key_issuance,
             store_wait,
@@ -1249,6 +1297,8 @@ mod tests {
                 max_bytes: 64 * 1024 * 1024,
             }
         );
+        assert_eq!(config.clickhouse.inserts_in_flight, 2_048);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 1 << 30);
         assert_eq!(config.clickhouse.ca_file, None);
         assert!(config.clickhouse.authorities.is_empty());
         assert_eq!(config.collector_url, "http://127.0.0.1:4318");
@@ -1316,6 +1366,8 @@ mod tests {
             (CLICKHOUSE_ROOM_WAIT_SECONDS, "0"),
             (CLICKHOUSE_FLUSH_MAX_MS, "250"),
             (CLICKHOUSE_FLUSH_MAX_BYTES, "16777216"),
+            (CLICKHOUSE_INSERTS_IN_FLIGHT, "512"),
+            (CLICKHOUSE_INSERT_BYTES_IN_FLIGHT, "268435456"),
             (COLLECTOR_URL, "http://127.0.0.1:14318"),
             (KAFKA_BROKERS, "kafka-1:9092, kafka-2:9092"),
             (KAFKA_TOPIC_PREFIX, "obs."),
@@ -1364,6 +1416,8 @@ mod tests {
                 max_bytes: 16 * 1024 * 1024,
             }
         );
+        assert_eq!(config.clickhouse.inserts_in_flight, 512);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 256 << 20);
         assert_eq!(config.clickhouse.ca_file, Some(ca_file));
         assert_eq!(config.clickhouse.authorities.len(), 1);
         assert_eq!(config.collector_url, "http://127.0.0.1:14318");
@@ -1433,6 +1487,8 @@ mod tests {
             (CLICKHOUSE_DATABASE, "my-db"),
             (CLICKHOUSE_FLUSH_MAX_MS, "10001"),
             (CLICKHOUSE_FLUSH_MAX_BYTES, "16777215"),
+            (CLICKHOUSE_INSERTS_IN_FLIGHT, "0"),
+            (CLICKHOUSE_INSERT_BYTES_IN_FLIGHT, "1048576"),
             (COLLECTOR_URL, "http://127.0.0.1:4318/v1/traces"),
             (KAFKA_BROKERS, "kafka:9092,,kafka"),
             (WEBHOOK_ALLOWED_NETWORKS, "10.0.0.0/8,10.0.0.0/33"),
@@ -1453,6 +1509,8 @@ mod tests {
             CLICKHOUSE_DATABASE,
             CLICKHOUSE_FLUSH_MAX_MS,
             CLICKHOUSE_FLUSH_MAX_BYTES,
+            CLICKHOUSE_INSERTS_IN_FLIGHT,
+            CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
             COLLECTOR_URL,
             KAFKA_BROKERS,
             KAFKA_BROKERS,

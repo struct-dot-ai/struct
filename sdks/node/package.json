@@ -44,6 +44,16 @@
         "default": "./dist/commonjs/register.js"
       }
     },
+    "./start": {
+      "import": {
+        "types": "./dist/esm/start.d.ts",
+        "default": "./dist/esm/start.js"
+      },
+      "require": {
+        "types": "./dist/commonjs/start.d.ts",
+        "default": "./dist/commonjs/start.js"
+      }
+    },
     "./observations": {
       "import": {
         "types": "./dist/esm/observations/preload.d.ts",
@@ -223,6 +233,7 @@
       ".": "./src/index.ts",
       "./next": "./src/next.ts",
       "./register": "./src/register.ts",
+      "./start": "./src/start.ts",
       "./observations": "./src/observations/preload.ts",
       "./observations/webpack-loader": "./src/observations/transform/webpack-loader.ts",
       "./esbuild": "./src/observations/esbuild.ts",
