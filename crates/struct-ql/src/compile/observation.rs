@@ -10,7 +10,7 @@
 //! version changed during it (`evaluate.with_current_encodings`), is the caller's: it passes the
 //! catalog it read ([`ObservationCatalog::from_encodings`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -64,10 +64,11 @@ const MAX_SPAN_FIELD_STATES: usize = 128;
 /// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
 /// values sit in the numbered slot columns.
 const HEAD_FIELDS: usize = 8;
-/// A span read whose encodings set more attributes than this, fields and statics counted per
-/// encoding, builds its attribute map from arrays ([`Wide`]): a column a name would take the
-/// statement past ClickHouse's 256 KiB `max_query_size` on a span of many wide encodings.
-const WIDE_ATTRIBUTES: usize = 256;
+/// A statement a typed read makes longer than this is built again with its attributes read from
+/// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
+/// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
+/// it well below.
+const LIST_STATEMENT_BYTES: usize = 64 * 1024;
 /// The grouped column a wide map's merged entries travel in, by rank.
 const WIDE_COLUMN: &str = "__wide";
 /// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
@@ -1171,16 +1172,6 @@ struct Wide {
     statics: Vec<String>,
 }
 
-/// The state code of the field at position `p` (a lambda's argument) of `row`, as [`state_sql`]
-/// reads it at a known position. A position past the tail reads 0.
-fn state_at_sql(p: &str, row: &str) -> String {
-    format!(
-        "if({p} < {HEAD_FIELDS}, bitAnd(bitShiftRight({row}.o_StatePack, {STATE_BITS} * {p}), {}), toUInt32({row}.o_TailStates[toInt64({p}) - {}]))",
-        (1u32 << STATE_BITS) - 1,
-        HEAD_FIELDS - 1
-    )
-}
-
 /// A position no field has: its state reads 0, as a static's does.
 const NO_FIELD: usize = 4096;
 
@@ -1188,6 +1179,9 @@ const NO_FIELD: usize = 4096;
 /// none, an empty list). A read that binds its arrays sends every list in one flat parameter
 /// and writes each encoding's start and length; else they are constants.
 fn encoding_lists(lists: &[Vec<usize>], ty: &str, at: &str, arrays: &mut EncodingArrays) -> String {
+    if lists.iter().all(Vec::is_empty) {
+        return format!("CAST([], 'Array({ty})')");
+    }
     let Some(params) = arrays.params else {
         let constants: Vec<String> = lists
             .iter()
@@ -1222,6 +1216,106 @@ fn uint32_list(numbers: &[usize]) -> String {
     format!("CAST([{}], 'Array(UInt32)')", items.join(", "))
 }
 
+/// One number per encoding, for the row's encoding at place `at` (0 for none).
+fn encoding_numbers(values: &[usize], at: &str) -> String {
+    if values.iter().all(|v| *v == 0) {
+        return "0".into();
+    }
+    let items: Vec<String> = values.iter().map(usize::to_string).collect();
+    format!("[{}][{at}]", items.join(", "))
+}
+
+/// The elements of a row's array `values` in the order each encoding's `picks` give, `values`
+/// holding `lens` elements for the row's encoding at place `at`: `picks[e][i]` is the index (from
+/// 0) of the `i`-th element to take. The row's elements are sorted by a key list, never indexed
+/// from a lambda: a lambda copies every array it refers to once per element it maps, so indexing a
+/// row's tail arrays per attribute grows as the attributes times the tail.
+fn gather_sql(
+    values: &str,
+    lens: &[usize],
+    picks: &[Vec<usize>],
+    at: &str,
+    arrays: &mut EncodingArrays,
+) -> String {
+    let keys: Vec<Vec<usize>> = lens
+        .iter()
+        .zip(picks)
+        .map(|(len, pick)| {
+            let mut keys: Vec<usize> = (0..*len).map(|j| GATHER_UNPICKED + j).collect();
+            for (i, j) in pick.iter().enumerate() {
+                if let Some(key) = keys.get_mut(*j) {
+                    *key = i;
+                }
+            }
+            keys
+        })
+        .collect();
+    let counts: Vec<usize> = picks.iter().map(Vec::len).collect();
+    format!(
+        "arraySlice(arraySort((v, k) -> k, {values}, {}), 1, {})",
+        encoding_lists(&keys, "UInt32", at, arrays),
+        encoding_numbers(&counts, at)
+    )
+}
+
+/// A [`gather_sql`] key past every pick.
+const GATHER_UNPICKED: usize = 1 << 20;
+
+/// The states of the fields at `positions` of each encoding, in that order, `Array(UInt8)`, for
+/// the row's encoding at place `at`: [`NO_FIELD`] reads 0, as a static's state does.
+fn states_at_sql(
+    positions: &[Vec<usize>],
+    row: &str,
+    at: &str,
+    arrays: &mut EncodingArrays,
+) -> String {
+    let (mut lens, mut heads, mut tails, mut zeros, mut picks) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for list in positions {
+        let tail = list
+            .iter()
+            .filter(|p| **p != NO_FIELD && **p >= HEAD_FIELDS)
+            .map(|p| p - HEAD_FIELDS + 1)
+            .max()
+            .unwrap_or(0);
+        let head = if list.is_empty() { 0 } else { HEAD_FIELDS };
+        let statics = list.iter().filter(|p| **p == NO_FIELD).count();
+        let mut seen = 0;
+        let pick = list
+            .iter()
+            .map(|p| match *p {
+                NO_FIELD => {
+                    seen += 1;
+                    head + tail + seen - 1
+                }
+                p => p,
+            })
+            .collect();
+        lens.push(head + tail + statics);
+        heads.push(head);
+        tails.push(tail);
+        zeros.push(statics);
+        picks.push(pick);
+    }
+    let head: Vec<String> = (0..HEAD_FIELDS)
+        .map(|p| {
+            format!(
+                "toUInt8(bitAnd(bitShiftRight({row}.o_StatePack, {}), {}))",
+                STATE_BITS as usize * p,
+                (1u32 << STATE_BITS) - 1
+            )
+        })
+        .collect();
+    let values = format!(
+        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({row}.o_TailStates, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
+        head.join(", "),
+        encoding_numbers(&heads, at),
+        encoding_numbers(&tails, at),
+        encoding_numbers(&zeros, at)
+    );
+    gather_sql(&values, &lens, &picks, at, arrays)
+}
+
 /// A row's encoding's place among `numbers` (1-based), else 0.
 fn encoding_places(numbers: &[u64], row: &str, arrays: &mut EncodingArrays) -> String {
     let cases: Vec<(u64, String)> = numbers
@@ -1232,28 +1326,19 @@ fn encoding_places(numbers: &[u64], row: &str, arrays: &mut EncodingArrays) -> S
     by_encoding(&cases, "0", row, arrays)
 }
 
+/// An empty list of [`Wide`] entries, typed as [`Wide::entries`] writes them.
+const NO_ENTRIES: &str = "CAST([], 'Array(Tuple(UInt32, String))')";
+
 impl Wide {
-    /// A row's set entries, `Array(Tuple(UInt32, String))`: each name's rank and text.
+    /// A row's set entries, `Array(Tuple(UInt32, String))`: each name's rank and text. Typed and
+    /// empty when no encoding sets a name of the map (a stamp or the record's own columns can
+    /// supply every name).
     fn entries(&self, row: &str, arrays: &mut EncodingArrays) -> String {
+        if self.encodings.iter().all(|(_, entries)| entries.is_empty()) {
+            return NO_ENTRIES.to_string();
+        }
         let numbers: Vec<u64> = self.encodings.iter().map(|(n, _)| *n).collect();
         let at = encoding_places(&numbers, row, arrays);
-        let mut column = |pick: fn(&WideEntry) -> usize, ty: &str| {
-            let lists: Vec<Vec<usize>> = self
-                .encodings
-                .iter()
-                .map(|(_, entries)| entries.iter().map(pick).collect())
-                .collect();
-            encoding_lists(&lists, ty, &at, arrays)
-        };
-        let ranks = column(|e| e.0 + 1, "UInt32");
-        let sources = column(|e| e.1 as usize, "UInt8");
-        let indexes = column(|e| e.2, "UInt32");
-        let positions = column(|e| e.3, "UInt32");
-        let used: BTreeSet<Source> = self
-            .encodings
-            .iter()
-            .flat_map(|(_, entries)| entries.iter().map(|e| e.1))
-            .collect();
         let most = |source: Source| {
             self.encodings
                 .iter()
@@ -1263,37 +1348,177 @@ impl Wide {
                 .max()
                 .unwrap_or(0)
         };
-        let head = |prefix: &str, source: Source| {
-            let columns: Vec<String> = (1..=most(source))
-                .map(|n| format!("{row}.o_{prefix}{n}"))
-                .collect();
-            format!("[{}][i]", columns.join(", "))
+        // Each row's texts in one array: the head slots, then each tail column as far as an entry
+        // reads it, then the encoding's statics. Each entry picks its text from it.
+        let head = |text: &dyn Fn(usize) -> String, source: Source| -> Vec<String> {
+            (1..=HEAD_FIELDS)
+                .map(|n| {
+                    if n <= most(source) {
+                        text(n)
+                    } else {
+                        "''".into()
+                    }
+                })
+                .collect()
         };
-        let mut branches = Vec::new();
-        for source in &used {
-            let text = match source {
-                Source::Int => format!("toString({})", head("Int", Source::Int)),
-                Source::Float => float_text_sql(&head("Float", Source::Float)),
-                Source::Str => head("Str", Source::Str),
-                Source::Bool => {
-                    format!("if(bitAnd(bitShiftRight({row}.o_Bools, i), 1) = 1, 'true', 'false')")
-                }
-                Source::TailInt => format!("toString({row}.o_TailInts[i])"),
-                Source::TailFloat => float_text_sql(&format!("{row}.o_TailFloats[i]")),
-                Source::TailBool => format!("if({row}.o_TailBools[i], 'true', 'false')"),
-                Source::TailStr => format!("{row}.o_TailStrs[i]"),
-                Source::Static => format!("{}[i]", arrays.strings(self.statics.iter())),
-            };
-            branches.push(format!("k = {}, {text}", *source as u8));
+        let mut texts = head(&|n| format!("toString({row}.o_Int{n})"), Source::Int);
+        texts.extend(head(
+            &|n| float_text_sql(&format!("{row}.o_Float{n}")),
+            Source::Float,
+        ));
+        texts.extend(head(&|n| format!("{row}.o_Str{n}"), Source::Str));
+        let head_bools = most(Source::Bool) > 0
+            || self
+                .encodings
+                .iter()
+                .any(|(_, entries)| entries.iter().any(|e| e.1 == Source::Bool));
+        texts.extend((0..HEAD_FIELDS).map(|b| {
+            if head_bools {
+                format!("if(bitAnd(bitShiftRight({row}.o_Bools, {b}), 1) = 1, 'true', 'false')")
+            } else {
+                "''".into()
+            }
+        }));
+        let heads = texts.len();
+        let per = |source: Source| -> Vec<usize> {
+            self.encodings
+                .iter()
+                .map(|(_, entries)| {
+                    entries
+                        .iter()
+                        .filter(|e| e.1 == source)
+                        .map(|e| e.2)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        let tails = [
+            (Source::TailInt, "TailInts", "toString(x)".to_string()),
+            (Source::TailFloat, "TailFloats", float_text_sql("x")),
+            (
+                Source::TailBool,
+                "TailBools",
+                "if(x, 'true', 'false')".to_string(),
+            ),
+            (Source::TailStr, "TailStrs", "x".to_string()),
+        ];
+        let mut blocks = vec![format!(
+            "arraySlice([{}], 1, {})",
+            texts.join(", "),
+            encoding_numbers(
+                &self
+                    .encodings
+                    .iter()
+                    .map(|(_, entries)| if entries.is_empty() { 0 } else { heads })
+                    .collect::<Vec<_>>(),
+                &at
+            )
+        )];
+        for (source, column, text) in &tails {
+            let lens = per(*source);
+            if lens.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let values = format!(
+                "arrayResize({row}.o_{column}, {})",
+                encoding_numbers(&lens, &at)
+            );
+            blocks.push(if text == "x" {
+                values
+            } else {
+                format!("arrayMap(x -> {text}, {values})")
+            });
         }
-        let set = format!(
-            "if(k = {}, 1, {} IN (0, {TRUNCATED}))",
-            Source::Static as u8,
-            state_at_sql("p", row)
+        let statics: Vec<usize> = self
+            .encodings
+            .iter()
+            .map(|(_, entries)| entries.iter().filter(|e| e.1 == Source::Static).count())
+            .collect();
+        if statics.iter().any(|n| *n > 0) {
+            let starts: Vec<usize> = self
+                .encodings
+                .iter()
+                .map(|(_, entries)| {
+                    entries
+                        .iter()
+                        .filter(|e| e.1 == Source::Static)
+                        .map(|e| e.2)
+                        .min()
+                        .unwrap_or(0)
+                })
+                .collect();
+            blocks.push(format!(
+                "arraySlice({}, {}, {})",
+                arrays.strings(self.statics.iter()),
+                encoding_numbers(&starts, &at),
+                encoding_numbers(&statics, &at)
+            ));
+        }
+        let (mut lens, mut picks) = (Vec::new(), Vec::new());
+        for (_, entries) in &self.encodings {
+            if entries.is_empty() {
+                lens.push(0);
+                picks.push(Vec::new());
+                continue;
+            }
+            let width = |source: Source| {
+                entries
+                    .iter()
+                    .filter(|e| e.1 == source)
+                    .map(|e| e.2)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let ints = heads;
+            let floats = ints + width(Source::TailInt);
+            let bools = floats + width(Source::TailFloat);
+            let strs = bools + width(Source::TailBool);
+            let static_start = strs + width(Source::TailStr);
+            let statics = entries.iter().filter(|e| e.1 == Source::Static);
+            let first_static = statics.clone().map(|e| e.2).min().unwrap_or(0);
+            lens.push(static_start + statics.count());
+            picks.push(
+                entries
+                    .iter()
+                    .map(|(_, source, index, _)| match source {
+                        Source::Int => index - 1,
+                        Source::Float => HEAD_FIELDS + index - 1,
+                        Source::Str => 2 * HEAD_FIELDS + index - 1,
+                        Source::Bool => 3 * HEAD_FIELDS + index,
+                        Source::TailInt => ints + index - 1,
+                        Source::TailFloat => floats + index - 1,
+                        Source::TailBool => bools + index - 1,
+                        Source::TailStr => strs + index - 1,
+                        Source::Static => static_start + index - first_static,
+                    })
+                    .collect(),
+            );
+        }
+        let values = if blocks.len() == 1 {
+            blocks.remove(0)
+        } else {
+            format!("arrayConcat({})", blocks.join(", "))
+        };
+        let texts = gather_sql(&values, &lens, &picks, &at, arrays);
+        let positions: Vec<Vec<usize>> = self
+            .encodings
+            .iter()
+            .map(|(_, entries)| entries.iter().map(|e| e.3).collect())
+            .collect();
+        let states = states_at_sql(&positions, row, &at, arrays);
+        let ranks = encoding_lists(
+            &self
+                .encodings
+                .iter()
+                .map(|(_, entries)| entries.iter().map(|e| e.0 + 1).collect())
+                .collect::<Vec<_>>(),
+            "UInt32",
+            &at,
+            arrays,
         );
         format!(
-            "arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3, arrayMap((rank, k, i, p) -> tuple(rank, multiIf({}, ''), toUInt8({set})), {ranks}, {sources}, {indexes}, {positions})))",
-            branches.join(", ")
+            "arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3 IN (0, {TRUNCATED}), arrayZip({ranks}, {texts}, {states})))"
         )
     }
 
@@ -1405,6 +1630,9 @@ pub struct TypedRead<'c> {
     pub token: String,
     names: RefCell<Vec<String>>,
     catalogs_joined: RefCell<BTreeSet<&'static str>>,
+    /// Whether the read builds its attributes from lists of numbers whatever their count, as a
+    /// statement past [`LIST_STATEMENT_BYTES`] does.
+    lists: Cell<bool>,
 }
 
 impl<'c> TypedRead<'c> {
@@ -1446,6 +1674,7 @@ impl<'c> TypedRead<'c> {
             token: token.unwrap_or(Self::RELATION).to_string(),
             names: RefCell::new(Vec::new()),
             catalogs_joined: RefCell::new(BTreeSet::new()),
+            lists: Cell::new(false),
         })
     }
 
@@ -1876,11 +2105,7 @@ impl<'c> TypedRead<'c> {
         let encoding_numbers: Vec<u64> = self.encodings.iter().map(|e| e.number).collect();
         let index = encoding_places(&encoding_numbers, "r", arrays);
         let (states, ids, name_lens) = if self.wide_fields() {
-            let positions = encoding_lists(&positions, "UInt32", &index, arrays);
-            let states = format!(
-                "arrayMap(p -> toUInt8({}), {positions})",
-                state_at_sql("p", "r")
-            );
+            let states = states_at_sql(&positions, "r", &index, arrays);
             let ids = encoding_lists(&ids, "UInt32", "c.2", arrays);
             let lens = name_lens
                 .iter()
@@ -1959,14 +2184,13 @@ impl<'c> TypedRead<'c> {
                         .unzip()
                 })
                 .unzip();
-            let positions = encoding_lists(&positions, "UInt32", &at, arrays);
+            let states = states_at_sql(&positions, row, &at, arrays);
             let lens = encoding_lists(&lens, "UInt32", &at, arrays);
             let codes: Vec<String> = (0..1usize << STATE_BITS)
                 .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
                 .collect();
-            let state = state_at_sql("p", row);
             return format!(
-                "toUInt8(if({at} = 0, {any}, arrayExists(p -> {state} != 0, {positions}) AND 1 + arraySum((p, l) -> if({state} != 0, l + [{}][{state} + 1], 0), {positions}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
+                "toUInt8(if({at} = 0, {any}, arrayExists(s -> s != 0, {states}) AND 1 + arraySum((s, l) -> if(s != 0, l + [{}][s + 1], 0), {states}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
                 codes.join(", ")
             );
         }
@@ -2137,8 +2361,31 @@ impl<'c> TypedRead<'c> {
         params: &Params,
         picker: Option<&dyn Fn() -> Result<Option<String>, Fail>>,
     ) -> Result<String, Fail> {
-        let relation = self.relation(sql, params, picker)?;
-        Ok(sql.replace(&self.token, &format!("({relation})")))
+        self.sized(sql, params, &|| self.relation(sql, params, picker))
+    }
+
+    /// `sql` with this read's token replaced by the relation `build` makes; built again from lists
+    /// of numbers when that statement is longer than [`LIST_STATEMENT_BYTES`].
+    fn sized(
+        &self,
+        sql: &str,
+        params: &Params,
+        build: &dyn Fn() -> Result<String, Fail>,
+    ) -> Result<String, Fail> {
+        let (names, joined, bound) = (
+            self.names.borrow().len(),
+            self.catalogs_joined.borrow().clone(),
+            params.len(),
+        );
+        let statement = sql.replace(&self.token, &format!("({})", build()?));
+        if statement.len() <= LIST_STATEMENT_BYTES || self.lists.get() || !self.can_list() {
+            return Ok(statement);
+        }
+        self.names.borrow_mut().truncate(names);
+        *self.catalogs_joined.borrow_mut() = joined;
+        params.truncate(bound);
+        self.lists.set(true);
+        Ok(sql.replace(&self.token, &format!("({})", build()?)))
     }
 
     fn relation(
@@ -2507,16 +2754,17 @@ impl<'c> TypedRead<'c> {
                 .is_some_and(|s| s.attribute == name))
     }
 
-    /// Whether the encodings set more than [`WIDE_ATTRIBUTES`] attributes, every slot one
+    /// Whether the statement outgrew [`LIST_STATEMENT_BYTES`] and every slot is one
     /// [`slot_source`] reads: the read builds its attribute map and field states from lists of
     /// numbers, and binds its arrays.
     fn wide_fields(&self) -> bool {
-        let set: usize = self
-            .encodings
-            .iter()
-            .map(|e| e.attribute_fields().count() + e.statics.len())
-            .sum();
-        set > WIDE_ATTRIBUTES
+        self.lists.get() && self.can_list()
+    }
+
+    /// Whether the read can build its attributes from lists: it reads encodings, and every slot is
+    /// one [`slot_source`] reads.
+    fn can_list(&self) -> bool {
+        !self.encodings.is_empty()
             && self
                 .encodings
                 .iter()
@@ -2524,8 +2772,8 @@ impl<'c> TypedRead<'c> {
                 .all(|f| slot_source(&f.slot).is_some())
     }
 
-    /// The attribute map from arrays, when the encodings set more than [`WIDE_ATTRIBUTES`]
-    /// attributes and every slot is one [`slot_source`] reads; `None` to build it a column a name.
+    /// The attribute map from arrays, when the read builds from lists ([`Self::wide_fields`]);
+    /// `None` to build it a column a name.
     fn wide(&self, names: &[String], allowed: Option<&BTreeSet<u64>>) -> Option<Wide> {
         if !self.wide_fields() {
             return None;
@@ -2804,7 +3052,7 @@ impl<'c> TypedRead<'c> {
         joins: &BTreeSet<&str>,
         merge_keys: bool,
     ) -> Result<String, Fail> {
-        let mut needed = self.needed(sql);
+        let needed = self.needed(sql);
         let seen = self.seen_filter(params);
         let mut extra = Vec::new();
         let mut missing = Vec::new();
@@ -2835,14 +3083,15 @@ impl<'c> TypedRead<'c> {
             ));
         }
         self.raw_where.extend(extra);
-        let relation = self.spans(
-            &mut needed,
-            Some(merge_keys),
-            has_word(sql, "SpanName"),
-            params,
-            None,
-        )?;
-        Ok(sql.replace(&self.token, &format!("({relation})")))
+        self.sized(sql, params, &|| {
+            self.spans(
+                &mut needed.clone(),
+                Some(merge_keys),
+                has_word(sql, "SpanName"),
+                params,
+                None,
+            )
+        })
     }
 
     fn spans(

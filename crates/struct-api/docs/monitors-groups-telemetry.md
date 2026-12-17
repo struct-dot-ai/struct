@@ -564,7 +564,10 @@ minute, and the last takes the rest when that is at most half as wide again, so 
 data, is that planning time. Subtract the estimate's planning time before calculating time per row.
 If the remaining time is no greater than the planning time, ignore that window's time measurement
 because planning variation could account for it.
-An estimate ClickHouse doesn't give leaves the walk sizing from the summaries alone. The
+An estimate ClickHouse doesn't give leaves the walk sizing from the summaries alone. Without the
+estimate's time, a window narrower than the last, as when the time left runs down, is sized by a
+fixed cost and a rate drawn through the narrowest and widest windows the walk timed, so the
+planning that a narrower window still pays isn't spread over the wider windows' range. The
 estimate waits for room at the login's query cap as the run's reads do, under the same deadline
 (`store::telemetry::room::answer_by`). That estimate is no read of the plan, which
 estimates the windows the run read. A reader without summaries (the in-memory one) walks by its rows

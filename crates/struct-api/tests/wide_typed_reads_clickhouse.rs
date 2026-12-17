@@ -36,8 +36,12 @@
 //! `struct.capture.field_states` and `struct.capture.refs`. A check from the cursor the last one
 //! returned emits only events stored since.
 //!
-//! The same events in a catalog of 25, 117 and 121 fields, 263 attributes, read their exact values
-//! and states from the lists of numbers that reads of more than 256 attributes use.
+//! The same events in a catalog of 25, 117 and 121 fields, beside an encoding of 121 long names,
+//! read their exact values and states from the lists of numbers that a read uses when its statement
+//! would be past 64 KiB with an expression a name.
+//!
+//! Events whose only field is the one a read scope stamps, two and 257 encodings of them, read and
+//! check with the stamp, their metadata and their record IDs, each once.
 //!
 //! Nine event encodings of 121 fields, each name 256 bytes and every name distinct: 278,784 bytes
 //! of names, past ClickHouse's 256 KiB `max_query_size` were they written into a statement; and
@@ -908,9 +912,9 @@ async fn tail_ints_floats_and_bools_filter_group_and_sum_like_head_fields() {
         .unwrap();
 }
 
-/// The numbers test's events in a catalog of 25, 117 and 121 fields: 263 attributes, so reads build
-/// the attribute map from lists of numbers. Each event's raw read, filtered to its encoding and
-/// unfiltered, holds the same exact values and states.
+/// The numbers test's events in a catalog of 25, 117 and 121 fields, beside an encoding of 121
+/// long names, so the unfiltered read builds the attribute map from lists of numbers. Each event's
+/// raw read, filtered to its encoding and unfiltered, holds the same exact values and states.
 #[tokio::test]
 #[ignore]
 async fn tail_ints_floats_and_bools_read_exactly_past_256_attributes() {
@@ -929,9 +933,20 @@ async fn tail_ints_floats_and_bools_read_exactly_past_256_attributes() {
         })
         .collect();
     store_events(&admin, &database, &widths, &rows).await;
+    // And an encoding of 121 long names with no events, so that the unfiltered read's statement
+    // would be past 64 KiB with an expression a name, and reads from the lists.
+    let long: Vec<Value> = (0..MAX_TYPED_FIELDS)
+        .map(|i| json!({"name": format!("padding.{i:03}.{}", "p".repeat(240)), "type": "string"}))
+        .collect();
+    let padding = json!({
+        "definition_id": "def_padding", "event_name": "padding", "fields": long,
+        "kind": "event", "output_id": "out_padding", "severity": "info", "static": [],
+        "version": 1,
+    });
     let encodings: Vec<(String, String)> = widths
         .iter()
         .map(|w| (encoding_id(*w).0, definition(*w)))
+        .chain([(encoding_id(200).0, padding.to_string())])
         .collect();
     let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
     let telemetry = Telemetry::new(Arc::new(reader))
@@ -1541,4 +1556,208 @@ async fn assert_statements_fit(admin: &ClickHouse, database: &str, since: &str) 
         assert!(statement.sql < 262_144, "{statement:?}");
     }
     sent
+}
+
+/// The share setting and stamp of the stamped-region test.
+const SHARE_SETTING: &str = "SQL_share";
+const SHARE: &str = "synthetic";
+const REGION: &str = "region";
+const REGION_EVENTS: usize = 257;
+
+#[tokio::test]
+#[ignore]
+async fn events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp() {
+    // Two encodings read their attributes name by name; 257 read them from lists.
+    for events in [2, REGION_EVENTS] {
+        read_stamped(events).await;
+    }
+}
+
+/// [`events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`] over `events` encodings.
+async fn read_stamped(events: usize) {
+    let database = format!("{DATABASE}_stamped_{events}");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    // Encodings of one string field, each named `region`, which the scope's stamp supplies, so no
+    // encoding sets a name of the map itself. One event of each,
+    // stored a minute ago, each a millisecond apart.
+    let ids: Vec<(String, u64)> = (0..events)
+        .map(|n| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (n % 256) as u8;
+            bytes[1] = (n / 256) as u8;
+            bytes[2] = 0x7e;
+            bytes[31] = 0x5a;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut first = [0u8; 8];
+            first.copy_from_slice(&bytes[..8]);
+            (hex, u64::from_le_bytes(first))
+        })
+        .collect();
+    let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
+    let rows: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (_, number))| {
+            let fields = [Spec {
+                kind: "string",
+                text: format!("stored {n}"),
+                state: 0,
+            }];
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {n}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (ingested(n) - TimeDelta::seconds(1)).timestamp_micros(),
+                slot_values(&fields),
+                ingested(n).timestamp_micros(),
+            )
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+                 ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+                rows.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let bindings: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (_, number))| {
+            format!("({number}, {number}, 'region.obs.{n}', '', 1, NULL, NULL, NULL, now())")
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_bindings VALUES {}",
+                bindings.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_resources VALUES \
+                 (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let encodings: Vec<(String, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| {
+            let definition = json!({
+                "definition_id": format!("def_region_{n}"),
+                "event_name": format!("region.{n}"),
+                "fields": [{"name": REGION, "type": "string"}],
+                "kind": "event",
+                "output_id": format!("out_region_{n}"),
+                "severity": "info",
+                "static": [],
+                "version": 1,
+            });
+            (id.clone(), definition.to_string())
+        })
+        .collect();
+    let scope = struct_ql::scope::ReadScope::with_share(
+        &database,
+        SHARE_SETTING,
+        SHARE,
+        REGION,
+        Vec::new(),
+        struct_ql::scope::Words::installation(),
+    );
+    let reader =
+        ClickHouseTelemetry::scoped(ClickHouse::new(connection()).unwrap(), scope, Vec::new())
+            .unwrap();
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, encodings)));
+    let since: Vec<ServerNow> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    let since = &since[0].at;
+
+    // Every event's attributes: the stamp, not the stored value, and the capture metadata.
+    let expected = |n: usize| -> BTreeMap<String, String> {
+        [
+            (REGION.to_string(), SHARE.to_string()),
+            ("struct.capture.metadata_version".into(), "1".into()),
+            (
+                "struct.capture.refs".into(),
+                format!(
+                    r#"[{{"definition_id":"def_region_{n}","observation_id":"region.obs.{n}","output_id":"out_region_{n}","owner":{{"kind":"baseline"}},"publication_revision":1}}]"#
+                ),
+            ),
+        ]
+        .into()
+    };
+    let event_of = |name: &str| -> usize { name.strip_prefix("region.").unwrap().parse().unwrap() };
+
+    // A raw read of every event.
+    let page = answer(
+        &telemetry,
+        now,
+        json!({"result": "raw",
+               "queries": [{"name": "rows", "signal": "logs", "limit": 1000,
+                            "select": ["log.event_name", "attributes"]}]}),
+    )
+    .await;
+    let mut seen = BTreeMap::new();
+    for row in page["result"]["rows"].as_array().unwrap() {
+        let n = event_of(row["fields"]["log.event_name"].as_str().unwrap());
+        let mut attributes: BTreeMap<String, String> =
+            serde_json::from_value(row["fields"]["attributes"].clone()).unwrap();
+        let uid = attributes.remove("log.record.uid").unwrap();
+        assert_eq!(attributes, expected(n), "event {n}");
+        assert!(seen.insert(n, uid).is_none(), "event {n} twice");
+    }
+    assert_eq!(seen.len(), events, "{page}");
+
+    // Each new row from a cursor 15 minutes back, a check at a time from the cursor the last one
+    // returned, until a check finds none: every event once, with the same record IDs.
+    let mut cursor = Some(RowCursor {
+        ingested_at: micros(now - TimeDelta::minutes(15)),
+        row_hash: None,
+    });
+    let mut emitted = BTreeMap::new();
+    let mut at = now;
+    for _ in 0..events {
+        at += TimeDelta::seconds(60);
+        let result = check_new_rows(&telemetry, at, cursor.clone()).await;
+        assert_eq!(result.error, None);
+        let rows = result.new_rows.unwrap();
+        if rows.rows.is_empty() {
+            break;
+        }
+        for row in &rows.rows {
+            let mut attributes = row_attributes(row);
+            let uid = attributes.remove("log.record.uid").unwrap();
+            let n = seen
+                .iter()
+                .find(|(_, u)| **u == uid)
+                .map(|(n, _)| *n)
+                .unwrap();
+            assert_eq!(attributes, expected(n), "event {n}");
+            assert!(emitted.insert(n, uid).is_none(), "event {n} twice");
+        }
+        cursor = rows.cursor.clone();
+    }
+    assert_eq!(emitted, seen);
+
+    assert_statements_fit(&admin, &database, since).await;
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
 }
