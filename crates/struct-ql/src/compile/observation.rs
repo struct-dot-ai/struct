@@ -1621,6 +1621,66 @@ impl<'c> TypedRead<'c> {
         arrays.field(texts, sets, literals, row)
     }
 
+    /// Whether a span of several contributions has `struct.capture.field_states`, when an
+    /// encoding's map can pass [`MAX_FIELD_STATES_BYTES`]; `None` when none can, and each
+    /// contribution's own presence decides. As `span_metadata` writes it, the map exists once a
+    /// contribution with states leaves a merged map within the limits. Before then, that map is
+    /// the contribution's own states less those an earlier or the same contribution captured (or
+    /// holds static) since its last truncation, a truncated one named `truncated`.
+    fn merged_field_states_present(&self, arrays: &mut EncodingArrays) -> Option<String> {
+        let reaches_limit = self.encodings.iter().any(|e| {
+            let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
+            field_states_fit_sql(&attributes, "r").is_some()
+        });
+        if !reaches_limit {
+            return None;
+        }
+        const ENTRIES: &str = "Array(Tuple(String, UInt8, UInt32))";
+        let cases: Vec<(u64, String)> = self
+            .encodings
+            .iter()
+            .map(|e| {
+                let mut entries: Vec<String> = e
+                    .attribute_fields()
+                    .map(|f| {
+                        format!(
+                            "tuple({}, toUInt8({}), toUInt32({}))",
+                            lit(&f.name),
+                            state_sql(f.position, "r"),
+                            json_string(&f.name).len() + 2
+                        )
+                    })
+                    .collect();
+                entries.extend(
+                    e.statics
+                        .iter()
+                        .map(|(name, _)| format!("tuple({}, toUInt8(0), toUInt32(0))", lit(name))),
+                );
+                (
+                    e.number,
+                    format!("CAST([{}], '{ENTRIES}')", entries.join(", ")),
+                )
+            })
+            .collect();
+        let entries = by_encoding(&cases, &format!("CAST([], '{ENTRIES}')"), "r", arrays);
+        let contributions = "__field_states_contributions";
+        let lens: Vec<String> = (0..1usize << STATE_BITS)
+            .map(|code| state_text_len(code).to_string())
+            .collect();
+        let lens = format!("[{}]", lens.join(", "));
+        let truncated = state_text_len(TRUNCATED);
+        // 2 when the last contribution up to k naming x truncated it, 1 when it captured it.
+        let touch = format!(
+            "arrayLast(t -> t != 0, arrayMap(j -> multiIf(arrayExists(e -> e.1 = x.1 AND e.2 = {TRUNCATED}, {contributions}[j].2), 2, arrayExists(e -> e.1 = x.1 AND e.2 = 0, {contributions}[j].2), 1, 0), range(1, k + 1)))"
+        );
+        let kept = format!(
+            "arrayFilter(x -> {touch} != 1, arrayFilter(x -> x.2 != 0, {contributions}[k].2))"
+        );
+        Some(format!(
+            "toUInt8(arrayExists(k -> notEmpty(arrayFilter(x -> x.2 != 0, {contributions}[k].2)) AND length({kept}) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> x.3 + if({touch} = 2, {truncated}, {lens}[x.2 + 1]), {kept}) <= {MAX_FIELD_STATES_BYTES}, arrayEnumerate((arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))) AS {contributions}))))"
+        ))
+    }
+
     fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
         let mut cases: Vec<(u64, String)> = Vec::new();
         for e in &self.encodings {
@@ -2548,7 +2608,13 @@ impl<'c> TypedRead<'c> {
                 grouped.push(format!(
                     "argMaxIf({text}, r.o_Contribution, {is_set} = 1) AS a{index}"
                 ));
-                grouped.push(format!("toUInt8(max({is_set})) AS p{index}"));
+                let merged = (name == FIELD_STATES)
+                    .then(|| self.merged_field_states_present(&mut arrays))
+                    .flatten();
+                match merged {
+                    Some(present) => grouped.push(format!("{present} AS p{index}")),
+                    None => grouped.push(format!("toUInt8(max({is_set})) AS p{index}")),
+                }
             }
         }
         if needed.contains("SpanAttributes") {
