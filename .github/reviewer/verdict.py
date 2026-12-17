@@ -223,7 +223,9 @@ def history(c):
     watermarks(old["seen"])
     require(old["issued"].keys() == {"P", "A"})
     require(all(type(n) is int and 0 <= n < 10**7 for n in old["issued"].values()))
-    validate(old["findings"], SCHEMA["properties"]["findings"])
+    require(type(old["findings"]) is list)
+    overflow = [f for f in old["findings"] if f["key"].startswith("review-overflow-")]
+    validate(old["findings"], dict(SCHEMA["properties"]["findings"], maxItems=50 + bool(overflow)))
     ids = set()
     for d in old["decisions"]:
         validate(
@@ -247,7 +249,7 @@ def history(c):
             validate(row[field], DEFS["requirement"]["properties"][field])
         require(type(row["gaps"]) is list and set(row["gaps"]) <= set(CELLS))
     index(old["decisions"] + old["requirements"] + old["findings"])
-    require(len(json.dumps(old)) <= 21000)
+    require(len(json.dumps(old)) <= (21500 if overflow else 21000))
     return old
 
 
@@ -881,6 +883,29 @@ def findings(result, old, state, names, updates):
     return inline, notes
 
 
+def overflow_review(previous, context, result):
+    """Keep an explicit unresolved hold even when no individual key will fit."""
+    state = dict(previous) if previous else {
+        **{key: context[key] for key in ("repository", "number", "base_sha", "head_sha")},
+        "issued": {"P": 0, "A": 0}, "seen": {}, "decisions": [], "requirements": [],
+    }
+    retained = [f for f in state.get("findings", []) if not f["key"].startswith("review-overflow-")]
+    keys = set(index(state["decisions"] + state["requirements"] + retained))
+    key = next(f"review-overflow-{i}" for i in range(len(keys) + 1)
+               if f"review-overflow-{i}" not in keys)
+    state["findings"] = retained + [dict(
+        key=key, severity="ERROR", path="", start_line=0, line=0,
+        body="Account for all overflowed findings in prior incomplete reviews before resolving.",
+    )]
+    history({**context, "previous": state})
+    problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
+    return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
+            "summary": "## Struct Review · Incomplete\n\nHuman review required. "
+                       "Review history could not retain each new blocker. "
+                       f"Resolve {key} with evidence for all prior and current blockers: "
+                       + ", ".join(problems)}
+
+
 def partial_review(result, context, previous):
     """Report established findings without resolving prior ones or granting approval."""
     reason = ("GitHub did not supply a complete file list for inline comments."
@@ -905,22 +930,37 @@ def partial_review(result, context, previous):
             "issued": {"P": 0, "A": 0}, "seen": {}, "decisions": [], "requirements": [],
         }
         state["findings"] = list(pending.values())
+        # Reserve space for earlier decisions. If retaining the full prose
+        # would exceed the marker limit, keep every blocking key and level.
+        if len(json.dumps(state)) > 21000 or len(state["findings"]) > 50:
+            state["findings"] = [
+                dict(f, body="Recheck this open finding in the preceding review.",
+                     path="", start_line=0, line=0)
+                for f in state["findings"] if f["severity"] != "INFO"
+            ]
         history({**context, "previous": state})
     lines.extend(["", "<details><summary>Verification · incomplete</summary>", "",
                   f"Reviewed `{context['head_sha']}` against `{context['base_sha']}`.",
                   "Open warnings and errors carry forward to the next review.", "", "</details>"])
-    return {"summary": "\n".join(lines), "findings": [], "state": state,
+    summary = "\n".join(lines)
+    if len(summary.encode()) > 32000:
+        summary = ("## Struct Review · Incomplete\n\nFindings exceed the comment size limit. "
+                   "Human review required. Open blockers: " +
+                   ", ".join(f["key"] for f in state.get("findings", []) if f["severity"] != "INFO"))
+    return {"summary": summary, "findings": [], "state": state,
             "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
 
 
 def evaluate(result, context):
     """Return a recommendation only. Never count this as a CI or human approval."""
     previous = {}
+    validated = False
     try:
         validate_context(context)
         previous = history(context)
         validate(result, SCHEMA)
         require(all(result[k] == context[k] for k in ("base_sha", "head_sha")))
+        validated = True
         if not result["complete"] or context.get("summary_only"):
             return partial_review(result, context, previous)
         names, reasons = eligibility(context, result)
@@ -1014,6 +1054,20 @@ def evaluate(result, context):
         require(len(summary.encode()) <= 32000)
         return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        if validated and any(f["severity"] != "INFO" for f in result["findings"]):
+            # A malformed matrix must never discard separately validated
+            # findings. Never consume resolutions from a partial pass.
+            try:
+                reserved = {
+                    item["key"] for source in (previous, result)
+                    for group in ("requirements", "decisions") for item in source.get(group, [])
+                }
+                require(not any(f["key"] in reserved for f in result["findings"]))
+                return partial_review(result, context, previous)
+            except ValueError:
+                # A union beyond the supported key count or a collision
+                # with a previous decision cannot be encoded safely.
+                return overflow_review(previous, context, result)
         return {
             "summary": "## Struct Review · Incomplete\n\nThe review data could not be verified. "
             "Please request a fresh review. Human review is required.",

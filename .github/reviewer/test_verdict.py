@@ -496,6 +496,32 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(set(comment), {"path", "start_line", "line", "body"})
                     self.assertIn(f"**{severity}**", comment["body"])
 
+    def test_large_incomplete_results_cannot_silently_lose_blockers(self):
+        for count in (17, 50):
+            findings = [dict(finding("ERROR"), key=f"problem-{i}", body="x" * 1250)
+                        for i in range(count)]
+            partial = dict(self.result, complete=False, findings=findings)
+            response = evaluate(partial, snapshot(prior_approval=True))
+            self.assertEqual(response["verdict"], "REQUEST_CHANGES")
+            self.assertLessEqual(len(response["summary"].encode()), 32000)
+            old = response["state"]
+            self.assertEqual([f["key"] for f in old["findings"]], [f["key"] for f in findings])
+            again = evaluate(self.result, snapshot(previous=old))
+            self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+            if count == 50:
+                more = dict(self.result, complete=False, findings=[finding()])
+                over = evaluate(more, snapshot(previous=old))
+                self.assertEqual(over["verdict"], "REQUEST_CHANGES")
+                self.assertIn("review-overflow", over["summary"])
+                again = evaluate(self.result, snapshot(previous=over["state"]))
+                self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+
+    def test_invalid_matrix_cannot_hide_a_valid_warning(self):
+        issue = dict(finding(), key=self.row["key"])
+        response = evaluate(dict(self.result, findings=[issue]), snapshot())
+        self.assertEqual(response["verdict"], "REQUEST_CHANGES")
+        self.assertIn("Incomplete", response["summary"])
+
     def test_partial_reviews_retain_blockers_until_a_complete_resolution(self):
         resolution = [{"key": "late-flush", "evidence": "test_stalled_receiver now asserts the deadline."}]
         for summary_only in (True, False):
