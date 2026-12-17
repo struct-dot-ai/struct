@@ -60,6 +60,23 @@ def recover_check(env, url):
     return None
 
 
+def clear_reaction(reactions, reaction_id):
+    if reaction_id:
+        change("DELETE", f"{reactions}/{int(reaction_id)}")
+        return
+    # GitHub allows one eyes reaction per account on this comment.
+    page = 1
+    while True:
+        rows = change("GET", f"{reactions}?content=eyes&per_page=100&page={page}")
+        for row in rows:
+            if (row.get("user") or {}).get("login") == "github-actions[bot]":
+                change("DELETE", f"{reactions}/{int(row['id'])}")
+                return
+        if len(rows) < 100:
+            return
+        page += 1
+
+
 def finish(number, url, env):
     issue = f"issues/{number}"
     state = env["REVIEW_STATE"]
@@ -73,12 +90,7 @@ def finish(number, url, env):
     finally:
         reactions = f"issues/comments/{int(env['COMMENT_ID'])}/reactions"
         try:
-            if env.get("REACTION_ID"):
-                change("DELETE", f"{reactions}/{int(env['REACTION_ID'])}")
-            else:
-                for row in change("GET", reactions + "?content=eyes&per_page=100"):
-                    if row["user"]["login"] == "github-actions[bot]":
-                        change("DELETE", f"{reactions}/{int(row['id'])}")
+            clear_reaction(reactions, env.get("REACTION_ID"))
         except (RuntimeError, subprocess.TimeoutExpired):
             print("::warning::Could not clear the review reaction")
         # Startup can fail before GitHub allocates a check.

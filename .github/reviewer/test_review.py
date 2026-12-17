@@ -612,6 +612,38 @@ class Flow(unittest.TestCase):
                 for i in range(41, count + 1):
                     self.assertIn(f"{PATH} L{i} — ℹ️ **INFO** Note {i}.", report)
 
+    def test_partial_info_overflow_preserves_feedback_without_blockers(self):
+        from test_verdict import finding, sample_result
+
+        records = [dict(finding("INFO", FILE["filename"]), key=f"note-{i}",
+                        body=f"Observation {i} @someone <img> " + "x" * 1200 + f" end {i}.")
+                   for i in range(50)]
+        result = dict(sample_result(), complete=False, findings=records)
+        _, metadata = self.collect()
+        bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+        sent = []
+
+        def send(number, fields):
+            sent.append(fields)
+            return dict(id=23, state="COMMENTED", commit_id=HEAD)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary"
+            with patch.dict(os.environ, GITHUB_RUN_ID="123", GITHUB_STEP_SUMMARY=str(summary)):
+                run.deliver(self.api, self.event, BOT, bundle, send, approvals=True)
+            fields, = sent
+            self.assertFalse(fields["comments"])
+            self.assertLess(len(fields["body"].encode()), 64_000)
+            self.assertIn("actions/runs/123", fields["body"])
+            self.assertNotIn("Open blockers:", fields["body"])
+            self.assertEqual(context.history(fields["body"])["state"], {})
+            report = summary.read_text()
+            self.assertNotIn("@someone", report)
+            self.assertNotIn("<img>", report)
+            for i in range(50):
+                self.assertIn(f"**INFO** note-{i} · src/task.py L1–1 · Observation {i} ", report)
+                self.assertIn(f" end {i}.", report)
+
     def test_overflow_publishes_recoverable_details_and_keeps_hold(self):
         from test_verdict import finding, sample_result
 

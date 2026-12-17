@@ -883,11 +883,11 @@ def findings(result, old, state, names, updates):
     return inline, notes
 
 
-def blocker_details(result, repo):
+def finding_details(result, repo, *, blockers_only=False):
     """Render validated findings as inert text for the Actions job summary."""
     rows = []
     for item in result["findings"]:
-        if item["severity"] == "INFO":
+        if blockers_only and item["severity"] == "INFO":
             continue
         path = md(item["path"]) or "General"
         location = f"{path} L{item['start_line']}–{item['line']}" if item["path"] else path
@@ -913,17 +913,19 @@ def overflow_review(previous, context, result, run_id):
     history({**context, "previous": state})
     problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
     return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
-            "details": blocker_details(result, context["repository"]),
+            "details": finding_details(result, context["repository"]),
             "summary": "## Struct Review · Incomplete\n\nHuman review required. "
                        "Review history could not retain each new blocker. "
                        f"Resolve {key} with evidence for all prior and current blockers: "
                        + ", ".join(problems)}
 
 
-def partial_review(result, context, previous, run_id):
+def partial_review(result, context, previous, run_id, *, omitted=None):
     """Report established findings without resolving prior ones or granting approval."""
     reason = ("GitHub did not supply a complete file list for inline comments."
               if context.get("summary_only") else "Review coverage is incomplete.")
+    if omitted:
+        reason = f"Revisit **{omitted}** on `{context['head_sha']}` or explain its withdrawal with evidence."
     lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
              reason + " Human review required."]
     # An incomplete pass cannot certify, retract or downgrade anything.
@@ -948,7 +950,7 @@ def partial_review(result, context, previous, run_id):
         # Reserve space for earlier decisions. If retaining the full prose
         # would exceed the marker limit, keep every blocking key and level.
         if len(json.dumps(state)) > 21000 or len(state["findings"]) > 50:
-            details = blocker_details(result, context["repository"])
+            details = finding_details(result, context["repository"], blockers_only=True)
             current_keys = {f["key"] for f in result["findings"] if f["severity"] != "INFO"}
             # Keep the original reference when a subsequent pass omits an open item.
             state["findings"] = [
@@ -964,10 +966,13 @@ def partial_review(result, context, previous, run_id):
                   "Open warnings and errors carry forward to the next review.", "", "</details>"])
     summary = "\n".join(lines)
     if len(summary.encode()) > 32000:
-        details = blocker_details(result, context["repository"])
-        summary = ("## Struct Review · Incomplete\n\nFindings exceed the comment size limit. "
-                   "Human review required. Open blockers: " +
-                   ", ".join(f["key"] for f in state.get("findings", []) if f["severity"] != "INFO"))
+        details = finding_details(result, context["repository"])
+        summary = (f"## Struct Review · Incomplete\n\n{reason} Human review required. "
+                   "Findings exceed the comment size limit.")
+        if adverse:
+            summary += " Open blockers: " + ", ".join(
+                f["key"] for f in state["findings"] if f["severity"] != "INFO"
+            )
     return {"summary": summary, "findings": [], "state": state, "details": details,
             "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
 
@@ -1003,13 +1008,7 @@ def evaluate(result, context, *, run_id=0):
         for key, section in old.items():
             require(key not in new or new[key] == section)
             if section != "findings" and key not in new and key not in resolved:
-                return {
-                    "summary": f"## Struct Review · Incomplete\n\nRevisit **{key}** on "
-                    f"`{context['head_sha']}` or explain its withdrawal with evidence.",
-                    "verdict": "COMMENT",
-                    "findings": [],
-                    "state": previous,
-                }
+                return partial_review(result, context, previous, run_id, omitted=key)
 
         seen, comments = replies(context, previous)
         state = {key: context[key] for key in ("repository", "number", "base_sha", "head_sha")}

@@ -11,6 +11,8 @@ workflow code and have no environment credentials. The analysis job retains read
 workflow permissions. A maintainer request opens a **PR Review** check on the head.
 If startup fails before creating the check, the final job still posts a failure
 notice on the PR. A stale request that skips review without failing stays silent.
+If the progress reaction ID is lost, cleanup searches the triggering comment's
+eyes reactions across pages and removes only the workflow bot's reaction.
 A thumbs up records delivery, including feedback-only reviews. Only a verified
 approval adds `ai-approved`. The label records history and can outlive an approval.
 Always inspect the review receipt on the current commit.
@@ -105,8 +107,12 @@ The reviewer keeps additional findings and questions with their locations in
 the review body or the linked Actions run summary and withholds automatic approval
 when the inline limit is exceeded. If the rendered report exceeds 32,000 bytes,
 the reviewer links the full report in the run summary and withholds approval.
-For incomplete reviews exceeding the review or history limits, the same summary
-preserves blocker text and locations. Review the details before the run expires. If the details become unavailable, request another
+Omitting a prior requirement or decision without resolving it makes the review
+incomplete. The reviewer keeps earlier rules and open blockers, ignores proposed
+resolutions and records new blockers. Oversized incomplete reports preserve
+all finding text and locations in the run summary, including informational notes.
+Informational notes do not create approval holds.
+Review the details before the run expires. If the details become unavailable, request another
 full review and verify every outstanding blocker before resolving the hold.
 A CI link needs a matching successful job on this head and an observation. The reviewer
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)

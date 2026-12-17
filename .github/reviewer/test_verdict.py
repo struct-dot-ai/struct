@@ -516,6 +516,22 @@ class PolicyTests(unittest.TestCase):
                 again = evaluate(self.result, snapshot(previous=over["state"]))
                 self.assertEqual(again["verdict"], "REQUEST_CHANGES")
 
+    def test_omitted_decision_keeps_prior_state_and_ignores_resolutions(self):
+        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
+        first = dict(sample_result(), decisions=[decision], findings=[finding()])
+        first["requirements"][0].update(change="changed", decision_key="deadline")
+        old = evaluate(first, snapshot())["state"]
+        self.assertEqual(old["decisions"][0]["id"], "P1")
+        issue = dict(finding("ERROR"), key="new-error")
+        result = dict(self.result, findings=[issue], resolved=[
+            dict(key="late-flush", evidence="A later test exercises the stalled receiver."),
+        ])
+        output = evaluate(result, snapshot(previous=old))
+        self.assertIn("Revisit **deadline**", output["summary"])
+        self.assertEqual(output["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(output["state"], dict(old, findings=[finding(), issue]))
+
     def test_invalid_matrix_cannot_hide_a_valid_warning(self):
         issue = dict(finding(), key=self.row["key"])
         response = evaluate(dict(self.result, findings=[issue]), snapshot())

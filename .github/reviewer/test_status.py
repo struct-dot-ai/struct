@@ -79,6 +79,8 @@ if method == "GET" and "check-runs" in path:
         dict(id=n, app=dict(id=15368), head_sha=os.environ["TARGET"], name="PR Review",
              details_url="https://github.com/struct-dot-ai/struct/actions/runs/" + str(n))
         for n in ([99] if os.environ.get("RECOVERY") == "missing" else [99, 100])]}))
+elif method == "GET" and os.environ.get("MANY_EYES") and path.endswith("&page=1"):
+    print(json.dumps([dict(id=i, user=dict(login=f"reader-{i}")) for i in range(200, 300)]))
 elif method == "GET":
     print(json.dumps([dict(id=71, user=dict(login="github-actions[bot]")),
                       dict(id=72, user=dict(login="owner"))]))
@@ -165,6 +167,21 @@ runpy.run_module("status", run_name="__main__")
                 self.assertEqual(any(d.get("content") == "+1" for _, _, d in writes), bool(receipt))
                 self.assertEqual(any(d.get("labels") for _, _, d in writes), receipt == "APPROVED")
                 self.assertFalse(any("/reviews" in p for _, p, _ in writes))
+
+            # The bot follows a full page of human reactions on this comment.
+            calls.write_text("")
+            run("finish", TARGET=HEAD, CHECK_ID="100", REACTION_ID="", MANY_EYES="yes",
+                REVIEW_STATE="COMMENTED", JOB_RESULT="success")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            reactions = "repos/struct-dot-ai/struct/issues/comments/80/reactions"
+            self.assertEqual(writes, [
+                ["PATCH", "repos/struct-dot-ai/struct/check-runs/100",
+                 {"status": "completed", "conclusion": "success"}],
+                ["GET", reactions + "?content=eyes&per_page=100&page=1", {}],
+                ["GET", reactions + "?content=eyes&per_page=100&page=2", {}],
+                ["DELETE", reactions + "/71", {}],
+                ["POST", reactions, {"content": "+1"}],
+            ])
 
             # Feedback skips when begin never hands off a head. Recover only this run.
             for startup in ("failure", "cancelled", "success"):

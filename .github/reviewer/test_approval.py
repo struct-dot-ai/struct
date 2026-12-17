@@ -243,6 +243,13 @@ class Delivery(unittest.TestCase):
             self.assertEqual((submissions, receipts), ([], []))
 
     def test_queued_request_sees_preceding_approval_and_supersedes_it(self):
+        self.check_queued_review(omit_rule=False)
+
+    def test_omitted_requirement_cannot_hide_new_error_after_approval(self):
+        self.check_queued_review(omit_rule=True)
+
+    def check_queued_review(self, *, omit_rule):
+        from context import history
         from test_review import Service
 
         class API(Service):
@@ -256,9 +263,11 @@ class Delivery(unittest.TestCase):
         second["comment"]["id"] += 1
         reviews = api.rows["pulls/3/reviews"]
 
-        def collect(event, findings):
+        def collect(event, findings, *, replace=False):
             _, data = run.review_context(api, event, BOT)
             result = dict(sample_result(), findings=findings)
+            if replace:
+                result["requirements"][0]["key"] = "replacement"
             result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
             return {"fingerprint": run.fingerprint(data, result), "result": result}
 
@@ -277,6 +286,21 @@ class Delivery(unittest.TestCase):
         # overwrite it. The actual queued job collects after that receipt.
         with self.assertRaises(run.Skip):
             run.deliver(api, second, BOT, premature, send, approvals=True)
-        fresh = collect(second, [finding()])
+        issue = finding("ERROR" if omit_rule else "WARNING")
+        fresh = collect(second, [issue], replace=omit_rule)
         run.deliver(api, second, BOT, fresh, send, approvals=True)
         self.assertEqual([r["state"] for r in reviews], ["APPROVED", "CHANGES_REQUESTED"])
+        if omit_rule:
+            body = reviews[-1]["body"]
+            self.assertIn("Revisit **default-timeout**", body)
+            self.assertIn(issue["body"], body)
+            self.assertIn(f"{issue['path']} L1", body)
+            state = history(body)["state"]
+            self.assertEqual(state["requirements"], history(reviews[0]["body"])["state"]["requirements"])
+            self.assertEqual(state["findings"], [issue])
+            third = command()
+            third["comment"]["id"] += 2
+            again = collect(third, [])
+            run.deliver(api, third, BOT, again, send, approvals=True)
+            self.assertEqual(reviews[-1]["state"], "COMMENTED")
+            self.assertEqual(history(reviews[-1]["body"])["state"]["findings"], [issue])
