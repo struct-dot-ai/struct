@@ -376,8 +376,24 @@ class Flow(unittest.TestCase):
         rows[3]["author_association"] = "NONE"
         self.assertEqual(
             [c["maintainer"] for c in self.collect()[1]["comments"]],
-            [True, True, True, False],
+            [True, True, True, True],
         )
+
+    def test_confirmations_use_current_user_role_across_channels(self):
+        self.api.roles["alex"] = "admin"
+        for i, path in enumerate(("issues/3/comments", "pulls/3/comments", "pulls/3/reviews"), 1):
+            self.api.rows[path].append(dict(
+                id=i, user=AUTHOR, body="I confirm P1.", performed_via_github_app={"id": 4},
+                html_url=f"https://github.com/{context.REPOSITORY}/pull/3#discussion_r{i}",
+            ))
+        self.assertTrue(self.collect()[1]["maintainer_description"])
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [True] * 3)
+        self.api.roles["alex"] = "write"
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [False] * 3)
+        self.api.roles["alex"] = "maintain"
+        for path in ("issues/3/comments", "pulls/3/comments", "pulls/3/reviews"):
+            self.api.rows[path][-1].update(user=dict(AUTHOR, id=123), author_association="OWNER")
+        self.assertEqual([n["maintainer"] for n in self.collect()[1]["comments"]], [False] * 3)
 
     def test_author_confirmation_requires_current_identity_and_role_with_any_client(self):
         note = {
