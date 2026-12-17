@@ -212,6 +212,10 @@ types, shared and disjoint names, span creators with updates and mixes of events
 read shape in statements of at most about 64 KB. ClickHouse's query log counts bound values in a
 statement's length, so it shows some reads longer than the text that was sent.
 
+The span rollups' source reads each contribution's fields once, in one projection that its spans
+of one contribution and of several both read, and it reads the same names and dimensions as the
+query route for every type, slot and state.
+
 See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `nine_encodings_of_121_long_names_read_and_check_within_the_statement_limit`,
 `seventeen_encodings_of_121_names_read_and_check_within_the_statement_limit`,
@@ -229,6 +233,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_codec_merge`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
+`the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
 

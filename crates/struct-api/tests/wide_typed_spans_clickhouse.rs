@@ -37,6 +37,9 @@
 //!   head and tail slots in each: single and merged spans read 0, false, finite values, NaN and
 //!   both infinities exactly, leave null and missing values out, and take each value from the last
 //!   contribution that captured it.
+//! - The span rollups' source and the query route read the same name and the same eight rollup
+//!   dimensions of single and merged spans whose dimensions sit in every type of slot, in the head,
+//!   the tail and the last field, in every state, and as statics.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -3006,6 +3009,191 @@ async fn a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_qu
     assert_within_limits(&logged);
     let largest = logged.iter().map(|r| r.sql).max().unwrap();
     eprintln!("{} reads, the largest {largest} bytes", logged.len());
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The dimensions the span rollups' source reads, in its map's order.
+const DIMENSIONS: [&str; 8] = [
+    "http.route",
+    "http.response.status_code",
+    "http.request.method",
+    "gen_ai.provider.name",
+    "gen_ai.request.model",
+    "gen_ai.operation.name",
+    "gen_ai.tool.name",
+    "http.status_code",
+];
+
+/// One span as the rollups' source reads it.
+#[derive(serde::Deserialize, Debug)]
+struct Sourced {
+    name: String,
+    duration: u64,
+    attributes: BTreeMap<String, String>,
+}
+
+/// The text of a field of `kind`, the `n`-th of its kind's examples.
+fn example(kind: &str, n: usize) -> String {
+    let texts: &[&str] = match kind {
+        "string" => &["", "GET /orders", "a value with 'quotes' and \\ slashes"],
+        "int" => &["-42", "0", "9007199254740993"],
+        "float" => &[
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e+21",
+            "2.5",
+            "0",
+            "-1.5e-7",
+        ],
+        _ => &["true", "false"],
+    };
+    texts[n % texts.len()].to_string()
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does() {
+    let database = format!("{DATABASE}_source_parity");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    // Each encoding holds the eight dimensions at eight positions in a row, so each one is every
+    // type somewhere: in the head slots, across the head and the tail, in the tail, and at the last
+    // field. The span name's field is a string in the head or the tail; one encoding names its
+    // spans by a literal and gives half the dimensions as statics instead.
+    let at_positions = |seed, label, base: usize, name_at| {
+        let named: Vec<(usize, &str)> = DIMENSIONS
+            .iter()
+            .enumerate()
+            .map(|(k, d)| (base + k, *d))
+            .collect();
+        Encoding::new(seed, label, "span", 121, &named, name_at)
+    };
+    let mut literal = Encoding::new(
+        200,
+        "lit",
+        "span",
+        121,
+        &[
+            (10, DIMENSIONS[0]),
+            (13, DIMENSIONS[2]),
+            (118, DIMENSIONS[5]),
+        ],
+        None,
+    );
+    literal.literal = Some("literal name");
+    literal.statics = vec![
+        (DIMENSIONS[1], "static status"),
+        (DIMENSIONS[7], "static code"),
+    ];
+    let encodings = [
+        at_positions(196, "head", 0, Some(8)),
+        at_positions(197, "across", 1, Some(0)),
+        at_positions(198, "tail", 9, Some(120)),
+        at_positions(199, "last", 113, Some(4)),
+        literal,
+    ];
+    // Updates: no span name or kind of their own.
+    let updates = [
+        at_positions(201, "uhead", 0, None),
+        at_positions(202, "uacross", 1, None),
+        at_positions(203, "utail", 9, None),
+        at_positions(204, "ulast", 113, None),
+    ];
+    let states = [0u8, 1, 2, 8];
+    // A contribution of `e`: the `t`-th rotation of states and values over its dimensions and name.
+    let values = |e: &Encoding, t: usize| {
+        let mut set: Vec<(&str, String, u8)> = Vec::new();
+        for (k, d) in DIMENSIONS.iter().enumerate() {
+            if let Some(index) = e.fields.iter().position(|(n, _)| n == d) {
+                let kind = e.fields[index].1;
+                set.push((d, example(kind, k + t), states[(k + t) % 4]));
+            }
+        }
+        if e.name_at.is_some() {
+            set.push((SPAN_NAME, example("string", t + 1), states[t % 4]));
+        }
+        let borrowed: Vec<(&str, &str, u8)> =
+            set.iter().map(|(n, v, s)| (*n, v.as_str(), *s)).collect();
+        e.values(&borrowed)
+    };
+    let mut rows = Vec::new();
+    let mut spans = 0u64;
+    let mut add = |parts: &[(&Encoding, usize)]| {
+        spans += 1;
+        for (index, (e, t)) in parts.iter().enumerate() {
+            rows.push(span_row(
+                e,
+                at,
+                0x5000 + spans,
+                index as u8,
+                parts.len() as u16,
+                spans * 1_000_000,
+                "complete",
+                &values(e, *t),
+            ));
+        }
+    };
+    for e in &encodings {
+        for t in 0..4 {
+            add(&[(e, t)]);
+        }
+    }
+    for (i, e) in encodings.iter().enumerate() {
+        for (j, u) in updates.iter().enumerate() {
+            add(&[(e, i + j), (u, i + j + 1)]);
+        }
+        let first = &updates[i % updates.len()];
+        let second = &updates[(i + 2) % updates.len()];
+        add(&[(e, i), (first, i + 2), (second, i + 3)]);
+        // Updates from encodings that name spans too.
+        let next = &encodings[(i + 1) % encodings.len()];
+        let third = &encodings[(i + 3) % encodings.len()];
+        for t in 0..4 {
+            add(&[(e, t), (next, t + 1)]);
+        }
+        add(&[(e, 0), (next, 1), (third, 2)]);
+        add(&[(e, 3), (third, 0), (next, 2)]);
+    }
+    let all: Vec<&Encoding> = encodings.iter().chain(&updates).collect();
+    let telemetry = store(&admin, &database, &all, &[], &rows).await;
+
+    let source: Vec<Sourced> = admin
+        .rows(
+            &format!(
+                "SELECT SpanName AS name, intDiv(toUInt64(Duration), 1000000) AS duration, \
+                 CAST(SpanAttributes, 'Map(String, String)') AS attributes \
+                 FROM {database}.span_metrics_1m_source WHERE ServiceName = 'wide-shop' \
+                 ORDER BY duration"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(source.len() as u64, spans);
+    let read = read_spans(&telemetry, at, &DIMENSIONS).await;
+    assert_eq!(read.len() as u64, spans);
+    let mut captured = 0;
+    for span in &source {
+        let (name, values) = &read[&span.duration];
+        let sourced: Vec<String> = DIMENSIONS
+            .iter()
+            .map(|d| span.attributes.get(*d).cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            (&span.name, &sourced),
+            (name, values),
+            "span of {} ms",
+            span.duration
+        );
+        captured += values.iter().filter(|v| !v.is_empty()).count();
+    }
+    // Most dimensions hold a value; the rest are unusable, empty or absent.
+    assert!(captured > 4 * source.len(), "{captured}");
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
