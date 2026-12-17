@@ -16,6 +16,7 @@ import { DashboardPage, DashboardsPage, HomePage } from './dashboards/Dashboards
 import { ExplorePage, RecentSpansRedirect } from './explore/ExplorePage';
 import { MonitorFormPage } from './monitors/form';
 import { MonitorPage, MonitorsPage, SyntheticPage } from './monitors';
+import { SloFormPage, SloPage } from './slos';
 import {
   ObservationHistory,
   ObservationPage,
@@ -181,6 +182,9 @@ function SignedInApp({ session, onSignOut }: { session: Session; onSignOut: () =
               <Route path="explore/spans" element={<RecentSpansRedirect />} />
               <Route path="monitors" element={<MonitorsPage />} />
               <Route path="monitors/new" element={<MonitorFormPage />} />
+              <Route path="monitors/slos/new" element={<SloFormPage />} />
+              <Route path="monitors/slos/:sloId/edit" element={<SloFormPage />} />
+              <Route path="monitors/slos/:sloId" element={<SloPage />} />
               <Route path="monitors/synthetics/new" element={<SyntheticPage />} />
               <Route path="monitors/synthetics/:checkId/edit" element={<SyntheticPage />} />
               <Route path="monitors/:monitorId/edit" element={<MonitorFormPage />} />
