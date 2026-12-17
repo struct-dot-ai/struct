@@ -100,6 +100,15 @@ a separate ref. It verifies both SHAs before review. Codex reads Git directly
 and uses separate files for the PR description, discussion, checks, previous
 decisions and documentation paths. No source or diff is bundled into these files.
 The reviewer must inspect the entire change, even above the approval threshold.
+For the 1,000-line approval limit, count additions and deletions once per file.
+Only prose under the top-level `docs/` directory can be excluded. When the total
+exceeds the limit, delivery checks the paths, Git modes and raw blobs at the merge
+base and head. Both sides of a rename or copy must qualify. A candidate must be a
+regular non-executable `.md`, `.mdx`, `.rst` or `.txt` file. Count scripts, moved
+code and pages with signs of executable content such as shebangs, imports, exports,
+markup, expressions or active directives. This conservative check can count prose
+containing code examples. Inspect all content for risks regardless of the count.
+
 Delivery checks GitHub's current hunks for placement and completeness. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
 Findings and decision questions share a limit of 40 inline comments per review.
@@ -111,7 +120,9 @@ Omitting a prior requirement or decision without resolving it makes the review
 incomplete. The reviewer keeps earlier rules and open blockers, ignores proposed
 resolutions and records new blockers. Oversized incomplete reports preserve
 all finding text and locations in the run summary, including informational notes.
-Informational notes do not create approval holds.
+If a complete review exceeds the history budget, the report preserves informational
+notes and their locations while the history keeps decisions, requirements and open
+blockers. Oversized reports require human review.
 Review the details before the run expires. If the details become unavailable, request another
 full review and verify every outstanding blocker before resolving the hold.
 A CI link needs a matching successful job on this head and an observation. The reviewer

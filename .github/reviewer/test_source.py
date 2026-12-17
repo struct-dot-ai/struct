@@ -23,6 +23,81 @@ class GitReview(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", feedback)
         self.assertEqual(feedback.count("if: steps.source.outputs.current == 'true'"), 4)
 
+    def test_large_docs_changes_check_git_modes_and_both_blobs_at_delivery(self):
+        from test_approval import RULES
+        from test_review import BOT
+        from test_verdict import file, snapshot
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgSign=false", *args], cwd=root
+                ).decode().strip()
+
+            git("init", "-q", "-b", "main")
+            docs = root / "docs"
+            docs.mkdir()
+            old = {
+                "plain.md": "", "active.mdx": "export const example = 1\n",
+                "new.mdx": "", "mode.txt": "", "script.md": "#!/bin/sh\n",
+                "directive.rst": ".. raw:: html\n", "old.md": "import Widget from './widget'\n",
+            }
+            for name, prefix in old.items():
+                (docs / name).write_text(prefix + "context\n" * 8 + "old\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("switch", "-qc", "proposal")
+            for name, prefix in old.items():
+                if name == "new.mdx":
+                    prefix = "{runExample()}\n"
+                if name == "old.md":
+                    (docs / name).unlink()
+                    name, prefix = "moved.md", ""
+                (docs / name).write_text(prefix + "context\n" * 8 + "new\n" * 1000)
+            git("add", "-A")
+            git("update-index", "--chmod=+x", "docs/mode.txt")
+            git("commit", "-qm", "change pages")
+            head = git("rev-parse", "HEAD")
+            git("switch", "-q", "main")
+
+            class API(Service):
+                def get(self, path):
+                    return RULES if path == "rules/branches/main" else super().get(path)
+
+            api = API()
+            api.base = api.main = base
+            api.pr["base"]["sha"] = base
+            api.pr["head"]["sha"] = head
+            api.pr["body"] = snapshot(head_sha=head)["description"]
+            event = command(head=head)
+            for name in old:
+                with self.subTest(name=name), patch("run.Path.cwd", return_value=root):
+                    # The API fixture supplies identical prose hunks for each path.
+                    change = file(f"docs/{name}", 1000)
+                    if name == "old.md":
+                        change.update(status="renamed", filename="docs/moved.md",
+                                      previous_filename="docs/old.md")
+                    api.rows["pulls/3/files"] = [change]
+                    _, packet = run.review_context(api, event, BOT)
+                    result = sample_result(base, head)
+                    result["requirements"][0]["tests"]["detail"] += " Passed locally."
+                    bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
+                    expected = name == "plain.md"
+
+                    def send(number, fields, *, approve=False):
+                        self.assertEqual(approve, expected)
+                        if not expected:
+                            self.assertIn("1,001 changed lines", fields["body"])
+                        return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
+
+                    run.deliver(api, event, BOT, bundle, send, approvals=True)
+            self.assertEqual(git("rev-parse", "HEAD"), base)
+            self.assertFalse(git("status", "--porcelain"))
+
     def test_large_divergent_review(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

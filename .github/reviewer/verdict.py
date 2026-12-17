@@ -125,6 +125,11 @@ def documentation_tree(path):
     )
 
 
+def prose_paths(file):
+    return all(path.startswith("docs/") and path.lower().endswith(PROSE)
+               for path in (file["filename"], file.get("previous_filename", file["filename"])))
+
+
 def eligibility(c, result):
     reasons = []
     if not c["trusted"]:
@@ -147,20 +152,19 @@ def eligibility(c, result):
         path_ok(name)
         require(name not in names)
         names.add(name)
-        paths = [name]
         if file.get("status") not in {"added", "removed", "modified", "renamed", "copied"}:
             reasons.append("unknown file status")
         if "previous_filename" in file or file.get("status") in {"renamed", "copied"}:
             path_ok(file["previous_filename"])
-            paths.append(file["previous_filename"])
         counts = file["additions"], file["deletions"]
         require(all(type(n) is int and n >= 0 for n in counts))
         patch = file.get("patch") or ""
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
             reasons.append("missing or incomplete diff")
-        # Review every path. GitHub independently enforces CODEOWNERS.
-        if "docs" not in name.split("/")[:-1]:
+        # Only verified prose is exempt. Count a rename or copy once if
+        # either path or either Git object fails to qualify.
+        if not prose_paths(file) or name not in c.get("prose_files", ()):
             lines += sum(counts)
     if lines > 1000:
         reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
@@ -1040,6 +1044,10 @@ def evaluate(result, context, *, run_id=0):
             f["severity"] != "INFO" for f in state["findings"]
         )
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
+        # Preserve the full report even when INFO text cannot fit in the marker.
+        compact = len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
+        if compact:
+            notes, inline = [], []
         # GitHub owns the review state. A policy hold must not masquerade
         # as a second set of code findings or a submitted change request.
         lines = [md(result["summary"])]
@@ -1076,8 +1084,11 @@ def evaluate(result, context, *, run_id=0):
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
         lines += ["", "</details>"]
         summary = "\n".join(lines)
+        if compact:
+            summary += "\n\n### Findings\n\n" + finding_details(state, context["repository"])
+            state["findings"] = [f for f in state["findings"] if f["severity"] != "INFO"]
         history({**context, "previous": state})
-        if len(summary.encode()) > 32000:
+        if compact or len(summary.encode()) > 32000:
             # Keep the complete rendered evidence, findings and resolution history.
             # Never upgrade an oversized result to an approval.
             preview = [md(result["summary"]), "", "Human review required. "

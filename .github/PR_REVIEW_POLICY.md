@@ -11,9 +11,11 @@ The author cannot mark a change as standard. All of these conditions must hold.
 
 - The contributor has Write, Maintain or Admin access and proposes a branch in this
   repository. Only a maintainer or administrator can request the paid review.
-- Count at most 1,000 additions plus deletions across files whose current path has
-  no directory named `docs`. Inspect the entire diff, including executable content
-  in documentation. A missing patch prevents approval.
+- Allow at most 1,000 additions plus deletions. Exclude only verified prose under
+  the repository's top-level `docs/` directory in Markdown, MDX, reStructuredText
+  or plain text. For renames and copies both paths and both versions must qualify.
+  Count scripts, executable documentation and code moved into or out of docs.
+  Review the entire diff. A missing patch prevents approval.
 - For each changed product or architecture rule check current maintainer confirmation
   in the description or discussion. An author with Maintain or Admin access may
   confirm intent. Require explicit human confirmation. An authorized App may relay

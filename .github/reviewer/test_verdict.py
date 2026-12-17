@@ -196,23 +196,32 @@ class PolicyTests(unittest.TestCase):
         ):
             self.assertFalse(observed_result("receiver delivery", expected, observed))
 
-    def test_mixed_paths_exclude_docs_directory(self):
+    def test_mixed_paths_exclude_verified_prose_only(self):
         for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
             files = [file(lines=lines), file("docs/page.md", 1400)]
-            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], expected)
+            data = snapshot(files=files, prose_files=["docs/page.md"])
+            self.assertEqual(evaluate(self.result, data)["verdict"], expected)
+            self.assertEqual(evaluate(self.result, snapshot(files=files))["verdict"], "COMMENT")
 
-    def test_threshold_uses_current_path_for_moves_and_never_ignores_findings(self):
+    def test_threshold_checks_both_paths_and_never_ignores_findings(self):
         for change, verdict in (
             (file("cli/package.json", 999), "APPROVE"),
             (file("cli/package.json", 1000), "COMMENT"),
-            (file("docs/script.js", 1200), "APPROVE"),
-            (dict(file("docs/moved.rs", 1200), status="renamed", previous_filename="src/lib.rs"), "APPROVE"),
+            (file("docs/script.js", 999), "APPROVE"),
+            (file("docs/script.js", 1000), "COMMENT"),
+            (dict(file("docs/moved.rs", 1200), status="renamed", previous_filename="src/lib.rs"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="src/lib.rs"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="docs/run.sh"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="copied", previous_filename="src/old.md"), "COMMENT"),
+            (dict(file("docs/moved.md", 1200), status="renamed", previous_filename="docs/old.rst"), "APPROVE"),
+            (dict(file("src/new.md", 1200), status="renamed", previous_filename="docs/old.md"), "COMMENT"),
             (dict(file("src/lib.rs", 1200), status="renamed", previous_filename="docs/moved.rs"), "COMMENT"),
             (file("engineering/product/cli.md", 1200), "COMMENT"),
             (file("external-docs/guide.md", 1200), "COMMENT"),
         ):
             with self.subTest(path=change["filename"], count=change["additions"]):
-                data = snapshot(files=[change])
+                # A regular text blob alone cannot exempt a script or a move.
+                data = snapshot(files=[change], prose_files=[change["filename"]])
                 self.assertEqual(evaluate(self.result, data)["verdict"], verdict)
                 for level in ("WARNING", "ERROR"):
                     result = dict(self.result, findings=[finding(level, change["filename"])])
@@ -227,13 +236,16 @@ class PolicyTests(unittest.TestCase):
             ("docs/generated/list.md", 1000, "APPROVE"),
             ("docs/prose.mdx", 1000, "APPROVE"),
             ("docs/credentials.mdx", 1300, "APPROVE"),
-            ("nested/docs/guide.md", 1300, "APPROVE"),
+            ("nested/docs/guide.md", 1300, "COMMENT"),
             ("engineering/architecture/cli.md", 1300, "COMMENT"),
-            ("docs/runner.js", 1000, "APPROVE"),
+            ("docs/runner.js", 1000, "COMMENT"),
+            ("docs/runner.py", 1000, "COMMENT"),
+            ("docs/notes.txt", 1000, "APPROVE"),
+            ("docs/guide.rst", 1000, "APPROVE"),
             ("src/generated.rs", 1000, "COMMENT"),
         ):
             with self.subTest(path=path):
-                output = evaluate(self.result, snapshot(files=[file(path, lines)]))
+                output = evaluate(self.result, snapshot(files=[file(path, lines)], prose_files=[path]))
                 self.assertEqual(output["verdict"], verdict)
 
     def test_inconclusive_or_malformed_results_are_not_actionable(self):
@@ -531,6 +543,23 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("Revisit **deadline**", output["summary"])
         self.assertEqual(output["verdict"], "REQUEST_CHANGES")
         self.assertEqual(output["state"], dict(old, findings=[finding(), issue]))
+
+    def test_compact_info_history_preserves_the_prior_rule_and_error(self):
+        self.row.update(change="changed", decision_key="deadline")
+        self.result["decisions"] = [dict(
+            key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
+            after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="",
+        )]
+        old = evaluate(dict(self.result, findings=[finding("ERROR")]), snapshot())["state"]
+        self.assertEqual(old["decisions"][0]["id"], "P1")
+        self.result["findings"] = [
+            dict(finding("INFO"), key=f"note-{i}", body="x" * 1250) for i in range(50)
+        ]
+        output = evaluate(self.result, snapshot(previous=old))
+        self.assertEqual(output["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(output["state"], old)
+        self.assertIn("note-49", output["details"])
+        self.assertIn(finding("ERROR")["body"], output["details"])
 
     def test_invalid_matrix_cannot_hide_a_valid_warning(self):
         issue = dict(finding(), key=self.row["key"])

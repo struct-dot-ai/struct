@@ -613,12 +613,18 @@ class Flow(unittest.TestCase):
                     self.assertIn(f"{PATH} L{i} — ℹ️ **INFO** Note {i}.", report)
 
     def test_partial_info_overflow_preserves_feedback_without_blockers(self):
+        self.check_info_overflow(complete=False)
+
+    def test_complete_info_overflow_keeps_feedback_and_requirements(self):
+        self.check_info_overflow(complete=True)
+
+    def check_info_overflow(self, *, complete):
         from test_verdict import finding, sample_result
 
         records = [dict(finding("INFO", FILE["filename"]), key=f"note-{i}",
                         body=f"Observation {i} @someone <img> " + "x" * 1200 + f" end {i}.")
                    for i in range(50)]
-        result = dict(sample_result(), complete=False, findings=records)
+        result = dict(sample_result(), complete=complete, findings=records)
         _, metadata = self.collect()
         bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
         sent = []
@@ -636,7 +642,12 @@ class Flow(unittest.TestCase):
             self.assertLess(len(fields["body"].encode()), 64_000)
             self.assertIn("actions/runs/123", fields["body"])
             self.assertNotIn("Open blockers:", fields["body"])
-            self.assertEqual(context.history(fields["body"])["state"], {})
+            saved = context.history(fields["body"])["state"]
+            if complete:
+                self.assertEqual(saved["findings"], [])
+                self.assertEqual(saved["requirements"][0]["key"], "default-timeout")
+            else:
+                self.assertEqual(saved, {})
             report = summary.read_text()
             self.assertNotIn("@someone", report)
             self.assertNotIn("<img>", report)

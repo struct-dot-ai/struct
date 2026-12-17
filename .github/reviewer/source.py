@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -11,6 +12,70 @@ from mapper import map_changes
 
 class StaleRevision(ValueError):
     """The requested head changed after metadata collection."""
+
+
+# Treat active markup, scripts and executable documentation directives
+# conservatively even when they are outside the GitHub patch.
+ACTIVE = re.compile(
+    rb"^\s*(?:#!|(?:import|export)\b|\.\.\s+(?:raw|include|exec|code-cell)::)"
+    rb"|<[a-z!/]|[{}]|\x00", re.I,
+)
+
+
+def verified_prose(root, base, head, candidates):
+    try:
+        return inspect_prose(root, base, head, candidates)
+    except (OSError, subprocess.CalledProcessError):
+        # An unavailable comparison grants no exemption. Still deliver findings.
+        return set()
+
+
+def inspect_prose(root, base, head, candidates):
+    """Verify regular, non-executable docs blobs on both sides of the PR."""
+    if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+        raise ValueError("Invalid review revision")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root)
+
+    def tree(revision):
+        blobs = {}
+        for entry in git("ls-tree", "-rz", revision, "--", "docs/").split(b"\0"):
+            if entry.startswith(b"100644 blob "):
+                info, name = entry.split(b"\t", 1)
+                blobs[name] = info.split()[-1].decode("ascii")
+        return blobs
+
+    checked = {}
+
+    def prose(blobs, path):
+        oid = blobs.get(path.encode())
+        if not oid:
+            return False
+        if oid not in checked:
+            # Read the raw blob. Never check out the proposal or apply filters.
+            with subprocess.Popen(["git", "cat-file", "blob", oid], cwd=root,
+                                  stdout=subprocess.PIPE) as process:
+                for line in process.stdout:
+                    if ACTIVE.search(line):
+                        checked[oid] = False
+                        break
+                else:
+                    checked[oid] = process.wait() == 0
+        return checked[oid]
+
+    before = tree(git("merge-base", base, head).strip().decode("ascii"))
+    after = tree(head)
+    verified = set()
+    for file in candidates:
+        name, status = file["filename"], file["status"]
+        old = file.get("previous_filename", name)
+        if status != "added" and not prose(before, old):
+            continue
+        if status != "removed" and not prose(after, name):
+            continue
+        verified.add(name)
+    return verified
 
 
 def prepare_source(root, directory):
