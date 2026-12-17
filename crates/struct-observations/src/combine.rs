@@ -12,11 +12,11 @@
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
 //! - On first use it waits until ClickHouse holds no insert into this database's table, in its
-//!   queue or in progress, then reads the seeds stored in the last [`Combine::retain`] with their
-//!   row counts, reading further back while it finds fewer than [`Combine::keep`], so a batch
-//!   stored before a restart is still recognised after it. A batch with
-//!   fewer rows stored than it holds is owned by its first copy, which writes only the missing
-//!   rows ([`Written::Separately`]); the other copies wait for it.
+//!   queue or in progress, then reloads a bounded set of recent seeds and the newest seeds
+//!   regardless of age. On overflow, misses are checked against storage during the retention
+//!   window. The writer checks positions for a reloaded seed or a changed set of accepted
+//!   records. One copy inserts any missing rows while the others wait.
+//!   Its original byte reservation covers the entire recovery, including retries.
 //! - Only a batch whose events fit one insert is combined; a larger one keeps its per-batch
 //!   inserts, every time, since the choice depends on the batch alone.
 //! - A combined insert is retried with the same body, so ClickHouse drops a retry it already
@@ -28,10 +28,11 @@
 //! The seeds live in one process, so this holds only where one writer sees every batch: never
 //! with Kafka, where the copies share the partitions.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::clickhouse::ClickHouse;
@@ -69,6 +70,10 @@ pub struct Rows {
     pub seed: [u8; 16],
     /// How many rows `rows` holds.
     pub count: usize,
+    /// Original batch positions in the same order as the accepted event rows.
+    pub positions: Vec<u16>,
+    /// Distinct UTC days touched by these rows.
+    pub days: std::collections::BTreeSet<u64>,
     /// The `RowBinaryWithNamesAndTypes` header every batch of the same columns shares.
     pub header: Vec<u8>,
     pub rows: Vec<u8>,
@@ -87,14 +92,26 @@ pub enum Written {
     Separately(Recovery),
 }
 
-/// The ownership of a seed ClickHouse holds only some rows of, while its missing rows are written.
-/// Dropped before [`Recovery::stored`] (its caller cancelled), the seed is as it was reloaded, and
-/// the next copy owns it.
+type Signature = [u8; 32];
+
+fn signature(positions: &[u16]) -> Signature {
+    let mut digest = Sha256::new();
+    for position in positions {
+        digest.update(position.to_le_bytes());
+    }
+    digest.finalize().into()
+}
+
+/// Own a position check and any repair. The input rows are discarded before
+/// rebuilding, but their reservation stays with this claim until it finishes.
 pub struct Recovery {
     seed: [u8; 16],
-    reloaded: (usize, Instant),
+    previous: Option<State>,
+    signature: Signature,
     seen: Arc<Mutex<Seen>>,
-    claim: Option<watch::Sender<bool>>,
+    claim: Option<watch::Sender<Option<Signature>>>,
+    pub(crate) positions: Vec<u16>,
+    _held: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Recovery {
@@ -102,12 +119,17 @@ impl Recovery {
         self.seed
     }
 
-    /// The missing rows are stored: remember the seed, and let its copies go.
-    pub fn stored(mut self) {
+    pub fn stored(mut self, inserted: bool) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.remember(self.seed, State::Stored(Instant::now()));
+        let prior = self.previous.as_ref().and_then(State::since);
+        if let Some(at) = prior {
+            seen.order.remove(&(at, self.seed));
+        }
+        let now = Instant::now();
+        let at = if inserted { now } else { prior.unwrap_or(now) };
+        seen.remember(self.seed, State::Stored(at, self.signature));
         if let Some(claim) = self.claim.take() {
-            let _ = claim.send(true);
+            let _ = claim.send(Some(self.signature));
         }
     }
 }
@@ -123,9 +145,12 @@ impl std::fmt::Debug for Recovery {
 impl Drop for Recovery {
     fn drop(&mut self) {
         if self.claim.is_some() {
-            let (rows, at) = self.reloaded;
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            seen.states.insert(self.seed, State::Reloaded(rows, at));
+            if let Some(previous) = self.previous.take() {
+                seen.remember(self.seed, previous);
+            } else {
+                seen.states.remove(&self.seed);
+            }
         }
     }
 }
@@ -133,7 +158,8 @@ impl Drop for Recovery {
 struct Job {
     rows: Rows,
     columns: Vec<(&'static str, &'static str)>,
-    claim: watch::Sender<bool>,
+    claim: watch::Sender<Option<Signature>>,
+    signature: Signature,
 }
 
 /// A group's insert: its body, built once and sent unchanged on every attempt (each attempt shares
@@ -146,16 +172,16 @@ struct Group {
 
 enum State {
     /// Stored, remembered at that time.
-    Stored(Instant),
-    Writing(watch::Receiver<bool>),
-    /// Read from ClickHouse on first use, at that time: how many of the seed's rows it stores.
-    Reloaded(usize, Instant),
+    Stored(Instant, Signature),
+    Writing(watch::Receiver<Option<Signature>>),
+    /// Counts alone cannot distinguish two different subsets of the same batch.
+    Reloaded(Instant),
 }
 
 impl State {
     fn since(&self) -> Option<Instant> {
         match self {
-            State::Stored(at) | State::Reloaded(_, at) => Some(*at),
+            State::Stored(at, _) | State::Reloaded(at) => Some(*at),
             State::Writing(_) => None,
         }
     }
@@ -163,22 +189,22 @@ impl State {
 
 struct Seen {
     states: HashMap<[u8; 16], State>,
-    /// Stored and reloaded seeds, oldest first, with when they were remembered.
-    order: VecDeque<([u8; 16], Instant)>,
+    order: BTreeSet<(Instant, [u8; 16])>,
     retain: Duration,
     keep: usize,
-    /// How far back the first-use read went, and when.
-    read: (Duration, Instant),
+    /// If the recent query filled its limit, check uncached seeds until
+    /// even the newest omitted row is outside the retention interval.
+    overflow: Option<Instant>,
 }
 
 impl Seen {
     fn new(retain: Duration, keep: usize) -> Self {
         Self {
             states: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeSet::new(),
             retain,
             keep,
-            read: (retain, Instant::now()),
+            overflow: None,
         }
     }
 
@@ -188,17 +214,17 @@ impl Seen {
         };
         self.forget_before(at);
         self.states.insert(seed, state);
-        self.order.push_back((seed, at));
+        self.order.insert((at, seed));
     }
 
     /// Forget the seeds remembered longer than `retain` ago, except the newest `keep` and one
     /// being written again.
     fn forget_before(&mut self, now: Instant) {
-        while let Some((seed, at)) = self.order.front().copied() {
+        while let Some((at, seed)) = self.order.first().copied() {
             if self.order.len() <= self.keep || now.duration_since(at) < self.retain {
                 return;
             }
-            self.order.pop_front();
+            self.order.pop_first();
             // Only the entry this one remembered: a seed remembered again later stays.
             if self.states.get(&seed).and_then(State::since) == Some(at) {
                 self.states.remove(&seed);
@@ -235,38 +261,29 @@ impl Combiner {
     /// it after the rows are handed over still marks the seed stored once their insert is.
     pub async fn write(&self, columns: &[(&'static str, &'static str)], rows: Rows) -> Written {
         let mut loaded = self.loaded.clone();
-        let _ = loaded.wait_for(|done| *done).await;
+        loaded
+            .wait_for(|done| *done)
+            .await
+            .expect("the combined writer stopped during startup");
         let seed = rows.seed;
+        let signature = signature(&rows.positions);
         let mut rows = Some(rows);
         loop {
             let mut waiting = {
                 let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-                seen.forget_before(Instant::now());
+                let now = Instant::now();
+                seen.forget_before(now);
                 match seen.states.get(&seed) {
-                    Some(State::Stored(_)) => return Written::Stored,
-                    Some(State::Reloaded(stored, at)) => {
-                        let count = rows.as_ref().map_or(0, |rows| rows.count);
-                        if *stored >= count {
-                            return Written::Stored;
-                        }
-                        let reloaded = (*stored, *at);
-                        let (claim, receiver) = watch::channel(false);
-                        seen.states.insert(seed, State::Writing(receiver));
-                        return Written::Separately(Recovery {
-                            seed,
-                            reloaded,
-                            seen: self.seen.clone(),
-                            claim: Some(claim),
-                        });
-                    }
+                    Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
                     Some(State::Writing(receiver)) => receiver.clone(),
-                    None => {
-                        let (claim, receiver) = watch::channel(false);
+                    None if seen.overflow.is_none_or(|until| now >= until) => {
+                        let (claim, receiver) = watch::channel(None);
                         seen.states.insert(seed, State::Writing(receiver.clone()));
                         let job = Job {
                             rows: rows.take().expect("rows are sent once"),
                             columns: columns.to_vec(),
                             claim,
+                            signature,
                         };
                         if self.jobs.send(job).is_err() {
                             seen.states.remove(&seed);
@@ -274,42 +291,45 @@ impl Combiner {
                         }
                         receiver
                     }
+                    _ => {
+                        let (claim, receiver) = watch::channel(None);
+                        let previous = seen.states.insert(seed, State::Writing(receiver));
+                        let rows = rows.take().expect("recovery owns the input");
+                        return Written::Separately(Recovery {
+                            seed,
+                            previous,
+                            signature,
+                            seen: self.seen.clone(),
+                            claim: Some(claim),
+                            positions: rows.positions,
+                            _held: rows.held,
+                        });
+                    }
                 }
             };
-            if waiting.wait_for(|stored| *stored).await.is_ok() {
-                return Written::Stored;
+            // A concurrent copy may have used a different set of definitions.
+            // Recheck under the lock if it did not store our exact positions.
+            if let Ok(saved) = waiting.wait_for(Option::is_some).await {
+                if *saved == Some(signature) {
+                    return Written::Stored;
+                }
+                continue;
             }
-            // The insert ended without storing the rows: only when the writer's task is gone.
-            if rows.is_none() {
-                panic!("the combined writer stopped");
-            }
-            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if matches!(seen.states.get(&seed), Some(State::Writing(receiver)) if receiver.has_changed().is_err())
-            {
-                seen.states.remove(&seed);
-            }
+            assert!(rows.is_some(), "the combined writer stopped");
         }
     }
 
-    /// The positions of `seed`'s event rows ClickHouse stores, among those ingested as far back
-    /// as the first-use read went, and a minute more. Read whole, or an error.
+    /// Recover every stored position, including seeds older than the recent window.
     pub async fn stored_positions(
         &self,
         clickhouse: &ClickHouse,
         seed: [u8; 16],
     ) -> Result<HashSet<u16>, String> {
-        let (back, at) = self
-            .seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .read;
         let sql = format!(
-            "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') \
-             AND IngestedAt >= now64(9) - INTERVAL {window} SECOND FORMAT TSV",
+            "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') FORMAT TSV",
             database = clickhouse.database(),
             table = typed::EVENTS,
             seed = hex::encode(seed),
-            window = (back + at.elapsed()).as_secs() + 60,
         );
         clickhouse
             .select(&sql)
@@ -344,12 +364,14 @@ async fn serve(
         };
         let deadline = tokio::time::Instant::now() + combine.wait;
         let mut bytes = first.rows.header.len() + first.rows.rows.len();
+        let mut days = first.rows.days.clone();
         let mut group = vec![first];
         while bytes < combine.max_bytes {
             match tokio::time::timeout_at(deadline, jobs.recv()).await {
                 Ok(Some(job))
                     if job.rows.header == group[0].rows.header
-                        && bytes + job.rows.rows.len() <= combine.max_bytes =>
+                        && bytes + job.rows.rows.len() <= combine.max_bytes
+                        && typed::try_add_days(&mut days, &job.rows.days) =>
                 {
                     bytes += job.rows.rows.len();
                     group.push(job);
@@ -430,8 +452,8 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
     let now = Instant::now();
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
-        seen.remember(job.rows.seed, State::Stored(now));
-        let _ = job.claim.send(true);
+        seen.remember(job.rows.seed, State::Stored(now, job.signature));
+        let _ = job.claim.send(Some(job.signature));
     }
 }
 
@@ -485,29 +507,34 @@ fn busy_query(database: &str) -> String {
     )
 }
 
-/// The farthest back the first-use read goes for [`Combine::keep`] seeds: a week.
-const READ_BACK_MOST: Duration = Duration::from_secs(7 * 24 * 3_600);
+/// Bound the startup response even after a burst of single-event batches.
+const RECENT_LIMIT: usize = 50_000;
 
-/// The seeds stored in the last `back`, with their rows and their newest row's age in ms.
-fn seeds_query(database: &str, back: Duration) -> String {
+fn seeds_query(database: &str, back: Option<Duration>, limit: usize) -> String {
+    let filter = back.map_or_else(String::new, |window| {
+        format!(
+            "WHERE IngestedAt >= now64(9) - INTERVAL {} SECOND ",
+            window.as_secs()
+        )
+    });
     format!(
         "SELECT hex(BatchSeed), count(), toUInt64(greatest(0, dateDiff('millisecond', \
-         max(IngestedAt), now64(3)))) FROM `{database}`.`{table}` WHERE IngestedAt >= \
-         now64(9) - INTERVAL {back} SECOND GROUP BY BatchSeed FORMAT TSV",
+         max(IngestedAt), now64(3)))) FROM `{database}`.`{table}` {filter}\
+         GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed LIMIT {limit} FORMAT TSV",
         table = typed::EVENTS,
-        back = back.as_secs()
     )
 }
 
-/// Wait until ClickHouse holds no insert into this database's events table, then remember the
-/// seeds it stored in the last `combine.retain`, with their row counts. While that finds fewer
-/// than `combine.keep` seeds, it reads four times further back, up to [`READ_BACK_MOST`], and
-/// remembers the newest `keep` of them as well.
+/// The recent window can be sparse. Fetch the newest seeds across the retained
+/// table in that case. Limiting both responses avoids loading an entire older burst.
 async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
     let database = clickhouse.database().to_string();
     let busy = busy_query(&database);
+    let limit = RECENT_LIMIT.max(combine.keep);
+    let recent = seeds_query(&database, Some(combine.retain), limit + 1);
+    let floor = seeds_query(&database, None, combine.keep);
     let started = Instant::now();
-    let (back, reloaded) =
+    let (mut reloaded, overflow) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
             let busy = clickhouse.select(&busy).await?;
             if busy.trim() != "0" {
@@ -516,36 +543,29 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
                     busy.trim()
                 ));
             }
-            let mut back = combine.retain;
-            let mut found: HashMap<[u8; 16], (usize, Duration)> = HashMap::new();
-            loop {
-                let text = clickhouse.select(&seeds_query(&database, back)).await?;
-                for (seed, rows, age) in parse_seeds(&text)? {
-                    let entry = found.entry(seed).or_insert((rows, age));
-                    *entry = (entry.0.max(rows), entry.1.min(age));
-                }
-                if found.len() >= combine.keep || back >= READ_BACK_MOST {
-                    return Ok((back, found));
-                }
-                back = (back * 4).min(READ_BACK_MOST);
+            let mut rows = parse_seeds(&clickhouse.select(&recent).await?)?;
+            if rows.len() < combine.keep {
+                rows = parse_seeds(&clickhouse.select(&floor).await?)?;
             }
+            let overflow = rows.len() > limit;
+            rows.truncate(limit);
+            Ok((rows, overflow))
         })
         .await;
     let now = Instant::now();
-    let mut reloaded: Vec<_> = reloaded.into_iter().collect();
-    reloaded.sort_by_key(|(_, (_, age))| std::cmp::Reverse(*age));
+    reloaded.sort_by_key(|(_, _, age)| std::cmp::Reverse(*age));
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    seen.read = (back, now);
-    let count = reloaded.len();
-    for (seed, (rows, age)) in reloaded {
+    if overflow {
+        seen.overflow = Some(now + combine.retain);
+    }
+    for (seed, _, age) in reloaded {
         let at = now.checked_sub(age).unwrap_or(now);
-        seen.remember(seed, State::Reloaded(rows, at));
+        seen.remember(seed, State::Reloaded(at));
     }
     seen.forget_before(now);
     tracing::info!(
-        seeds = count,
         remembered = seen.order.len(),
-        back_s = back.as_secs(),
+        overflow,
         ms = started.elapsed().as_millis() as u64,
         "the combined Observation writer read the batches ClickHouse stored recently"
     );
@@ -607,13 +627,13 @@ mod tests {
     fn a_stored_seed_is_remembered_for_the_retention_and_forgotten_after() {
         let mut seen = Seen::new(Duration::from_secs(300), 0);
         let start = Instant::now();
-        seen.remember([1; 16], State::Stored(start));
-        seen.remember([2; 16], State::Stored(start + Duration::from_secs(200)));
+        seen.remember([1; 16], State::Stored(start, [0; 32]));
+        seen.remember([2; 16], State::Stored(start + Duration::from_secs(200), [0; 32]));
         seen.forget_before(start + Duration::from_secs(299));
-        assert!(matches!(seen.states.get(&[1; 16]), Some(State::Stored(_))));
+        assert!(matches!(seen.states.get(&[1; 16]), Some(State::Stored(..))));
         seen.forget_before(start + Duration::from_secs(300));
         assert!(!seen.states.contains_key(&[1; 16]));
-        assert!(matches!(seen.states.get(&[2; 16]), Some(State::Stored(_))));
+        assert!(matches!(seen.states.get(&[2; 16]), Some(State::Stored(..))));
     }
 
     #[test]
@@ -623,7 +643,7 @@ mod tests {
         for n in 1..=3u8 {
             seen.remember(
                 [n; 16],
-                State::Stored(start + Duration::from_secs(u64::from(n))),
+                State::Stored(start + Duration::from_secs(u64::from(n)), [0; 32]),
             );
         }
         seen.forget_before(start + Duration::from_secs(3_600));
@@ -640,7 +660,7 @@ mod tests {
             seed[..4].copy_from_slice(&n.to_be_bytes());
             seen.remember(
                 seed,
-                State::Stored(start + Duration::from_micros(u64::from(n))),
+                State::Stored(start + Duration::from_micros(u64::from(n)), [0; 32]),
             );
         }
         assert_eq!(seen.states.len(), 200_000);

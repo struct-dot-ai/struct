@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use struct_observation_codec::format2::{
     AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
 };
-use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
+use struct_observation_codec::{Binding, Definition, EncodingDefinition, FieldValue, Value};
 use struct_observations::channel::{channel, ChannelSource, NotAcknowledged, SendError};
 use struct_observations::clickhouse::{
     CatalogCache, ClickHouse, Flush, Settings, INSERTS_IN_FLIGHT, INSERT_BYTES_IN_FLIGHT,
@@ -21,8 +21,10 @@ use struct_observations::combine::Combine;
 use struct_observations::dead_letter_table::{self, ClickHouseDeadLetters};
 use struct_observations::deadletter::{self, Kept, Reader};
 use struct_observations::installation::{Installation, InstallationCounts};
+use struct_observations::process::{self, Origin, Processed};
 use struct_observations::run::{self, TypedWriter};
 use struct_observations::store::MemoryEncodings;
+use struct_observations::typed::Prefix;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
@@ -50,6 +52,9 @@ impl Request {
 
     /// What the stand-in refuses or holds requests by: the table an insert names, or the path.
     fn key(&self) -> String {
+        if self.body.starts_with(b"SELECT DISTINCT Position") {
+            return "positions".into();
+        }
         self.table()
             .map_or_else(|| self.target.clone(), str::to_string)
     }
@@ -67,8 +72,9 @@ struct Stand {
     gate: Arc<Semaphore>,
     holding: Arc<AtomicUsize>,
     most_held: Arc<AtomicUsize>,
-    /// The seeds, in hex, the combined writer's start-up read finds stored.
+    /// Recent seeds, and additional older seeds visible only to the all-ages read.
     stored_seeds: Arc<Mutex<Vec<String>>>,
+    older_seeds: Arc<Mutex<Vec<String>>>,
     /// What a refused insert's answer says, and the rows each count of stored seeds finds, in
     /// turn (the last one again once they run out).
     refusal: Arc<Mutex<String>>,
@@ -91,6 +97,7 @@ impl Stand {
             holding: Arc::default(),
             most_held: Arc::default(),
             stored_seeds: Arc::default(),
+            older_seeds: Arc::default(),
             refusal: Arc::default(),
             stored_rows: Arc::new(Mutex::new(vec!["0".into()])),
             counts: Arc::default(),
@@ -108,6 +115,14 @@ impl Stand {
         self.received()
             .into_iter()
             .filter(|request| request.table() == Some(table))
+            .collect()
+    }
+
+    fn queries(&self, prefix: &[u8]) -> Vec<String> {
+        self.received()
+            .into_iter()
+            .filter(|request| request.body.starts_with(prefix))
+            .map(|request| String::from_utf8(request.body).unwrap())
             .collect()
     }
 
@@ -233,11 +248,16 @@ async fn serve(listener: TcpListener, stand: Stand) {
                         busy.remove(0)
                     }
                 } else if request.body.starts_with(b"SELECT hex(BatchSeed)") {
+                    let sql = std::str::from_utf8(&request.body).unwrap();
                     let mut reads = stand.seed_reads.lock().unwrap();
-                    if reads.is_empty() {
+                    if !reads.is_empty() {
+                        reads.remove(0)
+                    } else if sql.contains(" WHERE ") {
                         stand.stored_seeds.lock().unwrap().join("\n")
                     } else {
-                        reads.remove(0)
+                        let mut seeds = stand.stored_seeds.lock().unwrap().clone();
+                        seeds.extend_from_slice(&stand.older_seeds.lock().unwrap());
+                        seeds.join("\n")
                     }
                 } else if request.body.starts_with(b"SELECT DISTINCT Position") {
                     let mut positions = stand.positions.lock().unwrap();
@@ -963,6 +983,7 @@ async fn combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_on
     let header = column_names(&inserts[0].body);
     assert!(header.contains(&"BatchSeed".to_string()));
     // The same batch again, as an SDK resends it: acknowledged, never inserted again.
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
     let again = sender
         .send(seeded(2, &[202]), 1_800_000_000_000)
         .await
@@ -1034,6 +1055,7 @@ async fn a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert() 
         .unwrap();
     // The copy and another batch arrive only once the original's insert is in ClickHouse.
     until(|| stand.holding() == 1).await;
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
     let copy = sender
         .send(seeded(21, &[221]), 1_800_000_000_000)
         .await
@@ -1076,6 +1098,7 @@ async fn a_seed_past_its_retention_is_written_again() {
         .await
         .unwrap();
     assert_eq!(within(first).await, Ok(()));
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
     let within_retention = sender
         .send(seeded(30, &[230]), 1_800_000_000_000)
         .await
@@ -1228,13 +1251,15 @@ fn header_len(body: &[u8]) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started() {
+async fn restart_recognises_a_seed_among_the_newest_even_after_eight_days() {
     let (stand, endpoint) = stand().await;
+    let seed = hex::encode_upper([9u8; 16]);
     stand
-        .stored_seeds
+        .older_seeds
         .lock()
         .unwrap()
-        .push(format!("{}\t1\t0", hex::encode_upper([9u8; 16])));
+        .push(format!("{seed}\t1\t691200000"));
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
     let (sender, source) = channel(1 << 20);
     let consumer = consume_combined(
         &endpoint,
@@ -1247,25 +1272,67 @@ async fn the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started()
         .unwrap();
     assert_eq!(within(stored).await, Ok(()));
     assert!(stand.inserts_into("observation_events").is_empty());
-    // Fewer seeds than it keeps: the read went four times further back each time, up to a week.
-    let reads: Vec<String> = stand
-        .received()
-        .iter()
-        .filter(|request| request.body.starts_with(b"SELECT hex(BatchSeed)"))
-        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-        .collect();
-    for (read, back) in reads
-        .iter()
-        .zip([300, 1_200, 4_800, 19_200, 76_800, 307_200, 604_800])
-    {
-        assert!(read.contains(&format!("INTERVAL {back} SECOND")), "{read}");
+    let reads = stand.queries(b"SELECT hex(BatchSeed)");
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    assert!(reads[0].contains("WHERE IngestedAt >= now64(9) - INTERVAL 300 SECOND"));
+    let order = "GROUP BY BatchSeed ORDER BY max(IngestedAt) DESC, BatchSeed";
+    assert!(reads[0].contains(&format!("{order} LIMIT 50001 FORMAT TSV")));
+    assert!(!reads[1].contains("WHERE"), "the floor covers every age");
+    assert!(reads[1].contains(&format!("{order} LIMIT 10000 FORMAT TSV")));
+    let positions = stand.queries(b"SELECT DISTINCT Position");
+    assert_eq!(positions.len(), 1);
+    assert!(positions[0].contains(&seed));
+    if let Some((_, interval)) = positions[0].split_once("INTERVAL ") {
+        let seconds = interval.split_whitespace().next().unwrap();
+        assert!(seconds.parse::<u64>().unwrap() >= 691_200);
     }
-    assert_eq!(reads.len(), 7);
+    *stand.positions.lock().unwrap() = vec![String::new()];
     let new = sender
         .send(seeded(10, &[210]), 1_800_000_000_000)
         .await
         .unwrap();
     assert_eq!(within(new).await, Ok(()));
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_recent_read_checks_unlisted_seeds_on_demand() {
+    let (stand, endpoint) = stand().await;
+    // The extra row signals overflow. Neither batch below appears even in that extra row.
+    *stand.stored_seeds.lock().unwrap() = (0..50_001)
+        .map(|index| format!("{index:032X}\t1\t0"))
+        .collect();
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, waiting(Duration::from_millis(20))),
+    );
+    let resent = sender
+        .send(seeded(42, &[242]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(resent).await, Ok(()));
+    let reads = stand.queries(b"SELECT hex(BatchSeed)");
+    assert_eq!(reads.len(), 1, "the recent read already covers the floor");
+    assert!(reads[0].contains("LIMIT 50001 FORMAT TSV"));
+    assert!(stand.inserts_into("observation_events").is_empty());
+
+    // A genuinely new seed also misses the cache. Its empty lookup must allow the insert.
+    *stand.positions.lock().unwrap() = vec![String::new()];
+    let new = sender
+        .send(seeded(43, &[243]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(new).await, Ok(()));
+    let positions = stand.queries(b"SELECT DISTINCT Position");
+    assert_eq!(positions.len(), 2);
+    for (query, seed) in positions.iter().zip([42u8, 43]) {
+        assert!(query.to_ascii_lowercase().contains(&hex::encode([seed; 16])));
+    }
     assert_eq!(stand.inserts_into("observation_events").len(), 1);
     drop(sender);
     within(consumer).await.unwrap();
@@ -1279,6 +1346,8 @@ async fn a_seed_read_cut_short_by_a_late_exception_is_read_again_before_any_even
         format!("{other}\t1\t0\nCode: 241. DB::Exception: memory limit exceeded"),
         format!("{other}\t1\t0\n{stored}\t1\t0\n"),
     ];
+    *stand.stored_seeds.lock().unwrap() = vec![format!("{stored}\t1\t0")];
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
     let (sender, source) = channel(1 << 20);
     let consumer = consume_combined(
         &endpoint,
@@ -1291,7 +1360,8 @@ async fn a_seed_read_cut_short_by_a_late_exception_is_read_again_before_any_even
         .await
         .unwrap();
     assert_eq!(within(resent).await, Ok(()));
-    assert!(stand.seed_reads.lock().unwrap().is_empty(), "read twice");
+    let reads = stand.queries(b"SELECT hex(BatchSeed)");
+    assert!(reads.len() >= 2 && reads[0] == reads[1], "{reads:?}");
     assert!(stand.inserts_into("observation_events").is_empty());
     drop(sender);
     within(consumer).await.unwrap();
@@ -1329,6 +1399,87 @@ async fn event_inserts_wait_until_clickhouse_holds_no_insert_into_the_table() {
     within(consumer).await.unwrap();
 }
 
+/// The same wire batch can yield different accepted positions as definitions arrive.
+fn two_definitions() -> Vec<u8> {
+    let mut encoder = BatchEncoder::new(&header()).unwrap();
+    for (text, id, status) in [(ONE_INT, "obs_one", 201), (UNPUBLISHED, "obs_later", 202)] {
+        let definition = EncodingDefinition::from_json(text.as_bytes()).unwrap();
+        let slot = encoder
+            .add_event_definition(&definition, &binding(id))
+            .unwrap();
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: BASE,
+                trace: None,
+                enclosing_span_id: None,
+                fields: &[FieldValue::Value(Value::Int(status))],
+            })
+            .unwrap();
+    }
+    encoder.finish(&Trailer::default()).unwrap()
+}
+
+fn checked_with<'a>(batch: &'a [u8], known: &[&str]) -> Processed<'a> {
+    let definitions = known
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    process::process(
+        batch,
+        Origin::default(),
+        Prefix::none(),
+        &definitions,
+        struct_observation_codec::MAX_OTLP_BYTES,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resent_batch_writes_the_event_whose_definition_arrived_later() {
+    let (stand, endpoint) = stand().await;
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let batch = two_definitions();
+    let first = checked_with(&batch, &[ONE_INT]);
+    let both = checked_with(&batch, &[ONE_INT, UNPUBLISHED]);
+    let later = checked_with(&batch, &[UNPUBLISHED]);
+    assert_eq!(first.accepted(), 1);
+    assert_eq!(both.accepted(), 2);
+    assert_eq!(later.accepted(), 1);
+    within(run::write_typed(&typed, &first, Instant::now())).await;
+    *stand.positions.lock().unwrap() = vec!["0\n".into(), "0\n1\n".into()];
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    within(run::write_typed(&typed, &both, Instant::now())).await;
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 2, "the last resend adds nothing");
+    assert_eq!(inserts[0].body, first.event_insert(0));
+    assert_eq!(inserts[1].body, later.event_insert(0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matching_row_counts_after_restart_can_hide_different_positions() {
+    let (stand, endpoint) = stand().await;
+    let seed = hex::encode_upper(header().seed);
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{seed}\t1\t0"));
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let batch = two_definitions();
+    // Only position 1 is accepted now. The stored count of one belongs to position 0.
+    let later = checked_with(&batch, &[UNPUBLISHED]);
+    assert_eq!(later.accepted(), 1);
+    within(run::write_typed(&typed, &later, Instant::now())).await;
+    assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    assert_eq!(inserts[0].body, later.event_insert(0));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written() {
     let (stand, endpoint) = stand().await;
@@ -1338,7 +1489,7 @@ async fn a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_writte
         .lock()
         .unwrap()
         .push(format!("{}\t1\t0", hex::encode_upper([12u8; 16])));
-    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    *stand.positions.lock().unwrap() = vec!["0\n".into(), "0\n1\n".into()];
     let (sender, source) = channel(1 << 20);
     let consumer = consume_combined(
         &endpoint,
@@ -1366,6 +1517,46 @@ async fn a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_writte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_keeps_its_bytes_while_reading_positions_under_saturation() {
+    let (stand, endpoint) = stand().await;
+    stand
+        .stored_seeds
+        .lock()
+        .unwrap()
+        .push(format!("{}\t1\t0", hex::encode_upper([16u8; 16])));
+    *stand.positions.lock().unwrap() = vec!["0\n".into(), "0\n1\n".into()];
+    stand.hold("positions");
+    let (sender, source) = channel(1 << 20);
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1, 1_024)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let consumer = consume_combined(&endpoint, source, typed.clone());
+    let batch = seeded(16, &[216, 217]);
+    let first = sender.send(batch.clone(), 1_800_000_000_000).await.unwrap();
+    until(|| stand.holding() == 1).await;
+
+    // Queue a contender for the only KiB ahead of a duplicate. If recovery gives its
+    // reservation back, the contender takes it and the missing row cannot be written.
+    let mut contender = std::pin::pin!(typed.clickhouse.reserve(1_024));
+    assert!(futures::poll!(&mut contender).is_pending());
+    let copy = sender.send(batch, 1_800_000_000_000).await.unwrap();
+    stand.release();
+    assert_eq!(within(first).await, Ok(()));
+    drop(within(contender).await.unwrap());
+    assert_eq!(within(copy).await, Ok(()));
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 1);
+    let body = &inserts[0].body;
+    let has = |value: i64| body.windows(8).any(|bytes| bytes == value.to_le_bytes());
+    assert!(has(217) && !has(216), "only the missing row was stored");
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn copies_of_a_batch_stored_in_part_wait_for_the_one_writing_its_missing_rows() {
     let (stand, endpoint) = stand().await;
     stand
@@ -1373,7 +1564,7 @@ async fn copies_of_a_batch_stored_in_part_wait_for_the_one_writing_its_missing_r
         .lock()
         .unwrap()
         .push(format!("{}\t1\t0", hex::encode_upper([13u8; 16])));
-    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    *stand.positions.lock().unwrap() = vec!["0\n".into(), "0\n1\n".into()];
     let (sender, source) = channel(1 << 20);
     let consumer = consume_combined(
         &endpoint,
@@ -1661,6 +1852,7 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
     // Every batch's rows have the same bytes: the warm-up's two rows give their size.
     let warm = stand.inserts_into("observation_events")[0].body.clone();
     let row_bytes = (warm.len() - header_len(&warm)) / 2;
+    *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
     stand.hold("observation_events");
     const BATCHES: u16 = 600;
     let mut written = Vec::new();

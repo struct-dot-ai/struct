@@ -205,18 +205,21 @@ insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of 
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
 
-- A seed already stored is acknowledged without an insert. A seed whose insert is in flight is
-  waited for.
+- A group spans at most 100 distinct UTC record days. A batch that would cross the limit
+  starts the next group intact.
+- Wait for a concurrent insert of the same seed. Only acknowledge it directly when the accepted
+  record positions match. When more definitions become available, check stored positions and
+  write just the missing events.
 - A stored seed is remembered for 300 s, and the 10,000 most recently stored seeds are remembered
   whatever their age. Without combining, the table's own deduplication remembers the last 10,000
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
 - On first use, the writer waits until ClickHouse holds no insert into this database's events table.
-  It then reads the seeds stored in the last 300 s with their row counts and newest ages, reading
-  four times further back, up to a week, while it finds fewer than 10,000. It uses a read only when
-  every line is whole. A batch stored only in part is finished by its first copy, which inserts only
-  the missing positions while the other copies wait.
+  It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
+  interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
+  seeds across all retained rows. After restart it checks the actual stored positions on a resend.
+  A repair keeps its original byte reservation until the missing rows have been written.
 - A combined insert is retried with the same body. ClickHouse 26.6 can answer a retry that it fully
   dropped as already stored with `Invalid partition key size: 0` (code 49). On that answer the writer
   counts the group's rows under its seeds, at most 1,000 seeds per query, and treats the group as
@@ -229,7 +232,9 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `a_batch_sent_again_while_its_group_is_inserted_waits_for_that_insert`,
 `batches_resent_while_many_groups_are_combined_and_after_are_each_stored_once`,
 `a_seed_past_its_retention_is_written_again`,
-`the_combined_writer_drops_a_batch_clickhouse_stored_before_it_started`,
+`restart_recognises_a_seed_among_the_newest_even_after_eight_days`,
+`recovery_keeps_its_bytes_while_reading_positions_under_saturation`,
+`a_resent_batch_writes_the_event_whose_definition_arrived_later`,
 `a_batch_clickhouse_stored_only_in_part_has_only_its_missing_rows_written` and
 `a_combined_retry_clickhouse_answers_with_its_empty_flush_error_is_stored_once_its_rows_are`.
 
