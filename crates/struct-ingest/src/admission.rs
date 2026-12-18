@@ -168,7 +168,9 @@ pub fn missing_key() -> Response {
 /// retryable 503 would only send it back. A body whose length is not declared can only be judged
 /// as it is read, after it is admitted. Next, admission screens the key the same way, at once and
 /// at capacity or not ([`Admission::screen`]), and checks again once the permit is held
-/// ([`Admission::after_permit`]).
+/// ([`Admission::after_permit`]). Where the server set a batch queue gate, an Observation batch
+/// request is refused the same way, before the permit, while that queue is nearly full
+/// ([`Ingest::refuse_batches_while_queue_full`]).
 pub async fn admit<A: Admission>(
     State(state): State<Arc<Ingest<A>>>,
     request: axum::extract::Request,
@@ -182,6 +184,17 @@ pub async fn admit<A: Admission>(
         Screened::Pass(held) => held,
         Screened::Refuse(refusal) => return refusal,
     };
+    if request.uri().path() == crate::observations::BATCHES_PATH
+        && state
+            .batch_queue_gate
+            .as_ref()
+            .is_some_and(|queue| queue.is_at_least(crate::limits::QUEUE_ADMISSION_PERCENT))
+    {
+        state
+            .refused_queue_full
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return service_unavailable("Telemetry queue is full; retry");
+    }
     let Ok(_permit) = state.request_permits.try_acquire() else {
         state
             .refused_at_capacity

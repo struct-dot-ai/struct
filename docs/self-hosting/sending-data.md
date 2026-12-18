@@ -192,12 +192,12 @@ brokers have the data, and a few answers differ, as the table says.
 | `200` | Accepted. OTLP JSON gets `{"partialSuccess":{}}`, or `{}` with Kafka |
 | `202` | An Observation batch was accepted |
 | `400` | The body cannot be used, and sending it again does not help. OTLP that does not parse: without Kafka, the answer is the collector's own, an OTLP `Status` that says why; with Kafka, `Request body is not a valid OTLP JSON object` (or `protobuf message`). Also gzip that is not valid, or an Observation batch that Struct refuses, whose `x-struct-observation-error` header says why |
-| `401` | No ingest key, or a key that is wrong, revoked or expired |
+| `401` | No ingest key, or a key that is wrong, revoked or expired. An Observation batch sent while its queue is nearly full gets the `503` below first, before its key is checked |
 | `405` | Not a `POST` |
 | `413` | The body is larger than 2 MiB as sent, or larger than 16 MiB once uncompressed. An Observation batch may be at most 1 MiB uncompressed. With Kafka, also an OTLP request too large for its topic's `max.message.bytes`. Send smaller batches |
 | `415` | The `Content-Type` is not one of those above |
 | `502` | Without Kafka: the collector inside the image could not be reached, or answered anything but `200` or `400` |
-| `503` | Struct cannot take the request now: more requests at once than `STRUCT_INGEST_MAX_IN_FLIGHT` (64), too many compressed requests at once, the key could not be checked, or the queue of Observation batches is full or switched off. With Kafka, also when the brokers have not taken the data within about 10 seconds, or when Struct cannot see the topic of Observation batches. Send it again after the seconds in `Retry-After`, when the answer has it |
+| `503` | Struct cannot take the request now: more requests at once than `STRUCT_INGEST_MAX_IN_FLIGHT`, more compressed requests at once than `STRUCT_INGEST_GZIP_BODIES`, the key could not be checked, or the queue of Observation batches is full or switched off. Without Kafka, an Observation batch gets `503` with `Retry-After: 2` as soon as that queue is 90% full, before its body is read or its key is checked, so a batch with a missing or wrong key gets it too and its `401` comes once there is room. With Kafka, also when the brokers have not taken the data within about 10 seconds, or when Struct cannot see the topic of Observation batches. Send it again after the seconds in `Retry-After`, when the answer has it |
 
 OpenTelemetry exporters retry a `502` or `503` by themselves.
 
