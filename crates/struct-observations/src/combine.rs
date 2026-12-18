@@ -19,9 +19,11 @@
 //!   the [`Combine::keep`] most recently stored seeds are remembered whatever their age. A batch
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
-//! - On first use it waits until ClickHouse holds no insert into this database's table, in its
-//!   queue or in progress, then reloads a bounded set of recent seeds and the newest seeds
-//!   regardless of age. On overflow, misses are checked against storage during the retention
+//! - On first use without a [`SharedSeeds`], it waits until ClickHouse holds no insert into this
+//!   database's table, in its queue or in progress, before loading seeds. With one, it loads
+//!   without waiting for the table to go idle: the [`SharedSeeds`] must keep each seed whose
+//!   insert an earlier writer may still commit until that insert can no longer commit. It then
+//!   reloads a bounded set of recent seeds and the newest seeds regardless of age. On overflow, misses are checked against storage during the retention
 //!   window. The writer checks positions for a reloaded seed or a changed set of accepted
 //!   records. One copy inserts any missing rows while the others wait.
 //!   Its original byte reservation covers the entire recovery, including retries.
@@ -34,8 +36,10 @@
 //!   checks positions if the count falls short. On a lost acknowledgement it checks stored
 //!   positions before retrying. A partially committed group repairs missing rows by seed.
 //!
-//! The seeds live in one process, so this holds only where one writer sees every batch: never
-//! with Kafka, where the copies share the partitions.
+//! The seeds live in one process, so this holds only where one writer sees every batch. Writers
+//! that share the table can share what they know through a [`SharedSeeds`]
+//! ([`ClickHouse::sharing`]), asked once per group before its insert. Without one, a batch sent to
+//! two writers is stored at least once.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,6 +49,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
 use crate::clickhouse::ClickHouse;
+use crate::shared::{Elsewhere, SharedSeeds, Taken};
 use crate::typed;
 
 /// How the combined writer groups and remembers batches.
@@ -136,54 +141,104 @@ fn signature(positions: &[u16]) -> Signature {
 /// Own a position check and any repair. The input rows are discarded before
 /// rebuilding, but their reservation stays with this claim until it finishes.
 pub struct Recovery {
-    seed: [u8; 16],
-    previous: Option<State>,
-    signature: Signature,
-    seen: Arc<Mutex<Seen>>,
-    claim: Option<watch::Sender<Option<Signature>>>,
+    hold: Arc<Hold>,
     pub(crate) positions: Vec<u16>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    /// The seed, as the writers sharing the table gave it to this one, until the repair and any
+    /// insert attempt it started have ended.
+    taken: Option<Arc<Taken>>,
 }
 
 impl Recovery {
-    pub fn seed(&self) -> [u8; 16] {
-        self.seed
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        seed: [u8; 16],
+        previous: Option<State>,
+        signature: Signature,
+        seen: Arc<Mutex<Seen>>,
+        claim: watch::Sender<Option<Signature>>,
+        positions: Vec<u16>,
+        held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+        taken: Option<Arc<Taken>>,
+    ) -> Recovery {
+        Recovery {
+            hold: Arc::new(Hold {
+                seed,
+                signature,
+                seen,
+                open: Mutex::new(Some((previous, claim))),
+            }),
+            positions,
+            _held: held,
+            taken,
+        }
     }
 
-    pub fn stored(mut self, inserted: bool) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let prior = self.previous.as_ref().and_then(State::since);
+    pub fn seed(&self) -> [u8; 16] {
+        self.hold.seed
+    }
+
+    /// What one insert attempt of this repair holds until it ends, even if the repair is dropped
+    /// first: this process's claim on the seed, the seed as the writers sharing the table gave
+    /// it, and the reserved bytes.
+    pub(crate) fn keep(&self) -> Keep {
+        Keep {
+            _hold: self.hold.clone(),
+            _taken: self.taken.clone(),
+            _held: self._held.clone(),
+        }
+    }
+
+    pub fn stored(self, inserted: bool) {
+        let hold = &self.hold;
+        let Some((previous, claim)) = hold
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        let mut seen = hold.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let prior = previous.as_ref().and_then(State::since);
         if let Some(at) = prior {
-            seen.order.remove(&(at, self.seed));
+            seen.order.remove(&(at, hold.seed));
         }
         let now = Instant::now();
         if let Some(at) = if inserted { Some(now) } else { prior } {
-            seen.remember(self.seed, State::Stored(at, self.signature));
+            seen.remember(hold.seed, State::Stored(at, hold.signature));
         } else {
             // An overflow lookup found old data. A read is not a fresh insert:
             // leave it uncached rather than displacing a newer stored seed.
             seen.evicted = true;
-            seen.states.remove(&self.seed);
+            seen.states.remove(&hold.seed);
         }
-        if let Some(claim) = self.claim.take() {
-            let _ = claim.send(Some(self.signature));
-        }
+        let _ = claim.send(Some(hold.signature));
     }
 }
 
-impl std::fmt::Debug for Recovery {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Recovery")
-            .field("seed", &hex::encode(self.seed))
-            .finish_non_exhaustive()
-    }
+/// This process's claim on a seed under repair: a copy of the batch waits for it. A repair dropped
+/// before [`Recovery::stored`] gives it up only once every insert attempt it started has ended.
+struct Hold {
+    seed: [u8; 16],
+    signature: Signature,
+    seen: Arc<Mutex<Seen>>,
+    open: Mutex<Option<Open>>,
 }
 
-impl Drop for Recovery {
+/// An unsettled claim: the seed's state before it, and the sender its waiters watch.
+type Open = (Option<State>, watch::Sender<Option<Signature>>);
+
+impl Drop for Hold {
     fn drop(&mut self) {
-        if self.claim.is_some() {
+        let open = self
+            .open
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((previous, _claim)) = open {
             let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(previous) = self.previous.take() {
+            if let Some(previous) = previous {
                 seen.remember(self.seed, previous);
             } else {
                 // A cancelled repair may have committed a subset.
@@ -194,12 +249,38 @@ impl Drop for Recovery {
     }
 }
 
+/// One repair insert attempt's hold on its claim, its seed and its bytes ([`Recovery::keep`]).
+pub(crate) struct Keep {
+    _hold: Arc<Hold>,
+    _taken: Option<Arc<Taken>>,
+    _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Keep {
+    /// The seed as the writers sharing the table gave it, if they did.
+    pub(crate) fn taken(&self) -> Option<&Taken> {
+        self._taken.as_deref()
+    }
+}
+
+impl std::fmt::Debug for Recovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Recovery")
+            .field("seed", &hex::encode(self.hold.seed))
+            .finish_non_exhaustive()
+    }
+}
+
 struct Job {
     repair: tokio::sync::oneshot::Sender<Recovery>,
     rows: Rows,
     columns: Vec<(&'static str, &'static str)>,
     claim: watch::Sender<Option<Signature>>,
     signature: Signature,
+    /// The seed, as the writers sharing the table gave it to this one, until its insert ends.
+    taken: Option<Taken>,
+    /// How many times the writers sharing the table answered that another is writing it.
+    asked: u32,
 }
 
 /// A group's insert: its body, the same bytes on every attempt (each attempt shares it rather
@@ -304,11 +385,30 @@ pub struct Combiner {
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
+    shared: Option<Arc<dyn SharedSeeds>>,
 }
 
 impl Combiner {
     /// Start the writer on `clickhouse`, which must not combine itself.
     pub fn start(clickhouse: ClickHouse, combine: Combine) -> Self {
+        Self::launch(clickhouse, combine, None)
+    }
+
+    /// Start the writer on `clickhouse`, which must not combine itself, for one of several
+    /// writers combining into the same table: each group's seeds are asked about first.
+    pub fn start_sharing(
+        clickhouse: ClickHouse,
+        combine: Combine,
+        shared: Arc<dyn SharedSeeds>,
+    ) -> Self {
+        Self::launch(clickhouse, combine, Some(shared))
+    }
+
+    fn launch(
+        clickhouse: ClickHouse,
+        combine: Combine,
+        shared: Option<Arc<dyn SharedSeeds>>,
+    ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
@@ -318,8 +418,14 @@ impl Combiner {
             seen.clone(),
             loaded_tx,
             combine,
+            shared.clone().map(|shared| (shared, jobs.downgrade())),
         ));
-        Self { jobs, seen, loaded }
+        Self {
+            jobs,
+            seen,
+            loaded,
+            shared,
+        }
     }
 
     /// Store one batch's event rows once. Returns when they are stored, by this call or an
@@ -364,13 +470,13 @@ impl Combiner {
         let mut rows = Some(rows);
         loop {
             let mut repair = None;
-            let mut waiting = {
+            let next = {
                 let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
                 seen.forget_before(now);
                 match seen.states.get(&seed) {
                     Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
-                    Some(State::Writing(receiver)) => receiver.clone(),
+                    Some(State::Writing(receiver)) => Ok(receiver.clone()),
                     None if can_group
                         && !seen.rebuilding
                         && seen.overflow.is_none_or(|until| now >= until) =>
@@ -385,27 +491,40 @@ impl Combiner {
                             columns: columns.to_vec(),
                             claim,
                             signature,
+                            taken: None,
+                            asked: 0,
                         };
                         if self.jobs.send(job).is_err() {
                             seen.states.remove(&seed);
                             panic!("the combined writer stopped");
                         }
-                        receiver
+                        Ok(receiver)
                     }
                     _ => {
                         let (claim, receiver) = watch::channel(None);
                         let previous = seen.states.insert(seed, State::Writing(receiver));
                         let rows = rows.take().expect("recovery owns the input");
-                        return Written::Separately(Recovery {
+                        Err(Recovery::new(
                             seed,
                             previous,
                             signature,
-                            seen: self.seen.clone(),
-                            claim: Some(claim),
-                            positions: rows.positions,
-                            _held: rows.held.map(Arc::new),
-                        });
+                            self.seen.clone(),
+                            claim,
+                            rows.positions,
+                            rows.held.map(Arc::new),
+                            None,
+                        ))
                     }
+                }
+            };
+            let mut waiting = match next {
+                Ok(waiting) => waiting,
+                Err(mut recovery) => {
+                    // The repair checks stored positions, so only another writer's write waits.
+                    if let Some(shared) = &self.shared {
+                        recovery.taken = Some(Arc::new(take(shared, seed).await));
+                    }
+                    return Written::Separately(recovery);
                 }
             };
             if let Some(rx) = repair {
@@ -488,16 +607,113 @@ fn hand_back(
     seen: &Arc<Mutex<Seen>>,
     held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) {
-    let recovery = Recovery {
-        seed: job.rows.seed,
-        previous: None,
-        signature: job.signature,
-        seen: seen.clone(),
-        claim: Some(job.claim),
-        positions: job.rows.positions,
-        _held: held.or_else(|| job.rows.held.map(Arc::new)),
-    };
+    let recovery = Recovery::new(
+        job.rows.seed,
+        None,
+        job.signature,
+        seen.clone(),
+        job.claim,
+        job.rows.positions,
+        held.or_else(|| job.rows.held.map(Arc::new)),
+        job.taken.map(Arc::new),
+    );
     let _ = job.repair.send(recovery);
+}
+
+/// The first wait for a seed another writer is writing; each wait doubles up to [`MOST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+const MOST_WAIT: Duration = Duration::from_secs(1);
+
+fn backoff(asked: u32) -> Duration {
+    FIRST_WAIT.saturating_mul(1 << asked.min(5)).min(MOST_WAIT)
+}
+
+/// Ask the writers sharing the table about the group's seeds, in one call. A batch another may
+/// have stored is handed back to check its stored positions. One another is writing joins a later
+/// group after a wait, unwritten and unacknowledged meanwhile; so does the whole group on an error.
+async fn ask_shared(
+    shared: &Arc<dyn SharedSeeds>,
+    requeue: &mpsc::WeakUnboundedSender<Job>,
+    seen: &Arc<Mutex<Seen>>,
+    jobs: &mut Vec<Job>,
+) {
+    let seeds: Vec<[u8; 16]> = jobs.iter().map(|job| job.rows.seed).collect();
+    let answers = match shared.before_write(&seeds).await {
+        Ok(answers) if answers.len() == seeds.len() => answers,
+        Ok(answers) => {
+            tracing::warn!(
+                seeds = seeds.len(),
+                answers = answers.len(),
+                "the writers sharing the table answered for a different number of batch seeds; asking again"
+            );
+            give_back(shared, &seeds, &answers);
+            vec![Elsewhere::Writing; seeds.len()]
+        }
+        Err(error) => {
+            tracing::warn!(%error, seeds = seeds.len(), "could not ask the writers sharing the table about batch seeds; asking again");
+            vec![Elsewhere::Writing; seeds.len()]
+        }
+    };
+    let mut kept = Vec::with_capacity(jobs.len());
+    for (mut job, answer) in jobs.drain(..).zip(answers) {
+        match answer {
+            Elsewhere::New => {
+                job.taken = Some(Taken::new(job.rows.seed, shared.clone()));
+                kept.push(job);
+            }
+            Elsewhere::MaybeStored => {
+                job.taken = Some(Taken::new(job.rows.seed, shared.clone()));
+                hand_back(job, seen, None);
+            }
+            Elsewhere::Writing => {
+                let wait = backoff(job.asked);
+                job.asked += 1;
+                let requeue = requeue.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Some(jobs) = requeue.upgrade() {
+                        let _ = jobs.send(job);
+                    }
+                });
+            }
+        }
+    }
+    *jobs = kept;
+}
+
+/// After an answer this writer can't use: give back each seed it was given (answered `New` or
+/// `MaybeStored` in its place), so none stays held. A seed another writer is writing stays theirs.
+fn give_back(shared: &Arc<dyn SharedSeeds>, seeds: &[[u8; 16]], answers: &[Elsewhere]) {
+    for (seed, answer) in seeds.iter().zip(answers) {
+        if matches!(answer, Elsewhere::New | Elsewhere::MaybeStored) {
+            shared.done(*seed);
+        }
+    }
+}
+
+/// Take `seed` from the writers sharing the table for a repair, once no other is writing it.
+async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
+    let mut asked = 0;
+    loop {
+        match shared.before_write(&[seed]).await {
+            Ok(answer) if matches!(answer[..], [Elsewhere::New | Elsewhere::MaybeStored]) => {
+                return Taken::new(seed, shared.clone());
+            }
+            Ok(answer) if answer.len() != 1 => {
+                tracing::warn!(
+                    answers = answer.len(),
+                    "the writers sharing the table answered for a different number of batch seeds; asking again"
+                );
+                give_back(shared, &[seed], &answer);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "could not ask the writers sharing the table about a batch seed; asking again");
+            }
+        }
+        tokio::time::sleep(backoff(asked)).await;
+        asked += 1;
+    }
 }
 
 async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: &mut Vec<Job>) {
@@ -529,8 +745,9 @@ async fn serve(
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Sender<bool>,
     combine: Combine,
+    shared: Option<(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
 ) {
-    load(&clickhouse, &seen, combine).await;
+    load(&clickhouse, &seen, combine, shared.is_some()).await;
     let _ = loaded.send(true);
     let mut carry: Option<Job> = None;
     loop {
@@ -560,6 +777,12 @@ async fn serve(
                     break;
                 }
                 _ => break,
+            }
+        }
+        if let Some((shared, requeue)) = &shared {
+            ask_shared(shared, requeue, &seen, &mut group).await;
+            if group.is_empty() {
+                continue;
             }
         }
         separate_known(&clickhouse, &seen, &mut group).await;
@@ -643,32 +866,120 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
     }
 }
 
-/// A timeout can leave later partitions of a block committing after the
-/// first are already visible. Do not split it into repairs during that gap.
-/// Normal writes share the lock. An uncertain result takes it exclusively
-/// so a steady stream of new groups cannot prevent the table from draining.
-pub(crate) async fn send_events(
+/// One events insert attempt: its own query ID, its deadline, and whether its request may be in
+/// ClickHouse. It is marked sent once it holds an insert permit and its request can leave, with a
+/// deadline ClickHouse enforces when the query starts ([`ClickHouse::insert_direct`]), and settled
+/// once its end is known. While it is sent and not settled, the seeds it holds are not given back
+/// ([`Taken`]), so dropping it there, as a runtime shutting down does, leaves them held.
+pub(crate) struct Attempt {
+    pub(crate) query_id: String,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds since the Unix epoch, by ClickHouse's clock, after which the query is refused.
+    deadline: std::sync::atomic::AtomicU64,
+    /// ClickHouse answered, so the query has ended there.
+    answered: std::sync::atomic::AtomicBool,
+    /// The insert permit the attempt was sent under, held until the attempt has settled: a query
+    /// still running after its answer timed out keeps its slot.
+    permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Attempt {
+    pub(crate) fn sending(&self, deadline: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.deadline.store(deadline, SeqCst);
+        self.answered.store(false, SeqCst);
+        self.sent.store(true, SeqCst);
+    }
+
+    pub(crate) fn answered(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Keep `permit` until the attempt has settled ([`send_events`]).
+    pub(crate) fn hold(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        *self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permit);
+    }
+}
+
+/// One events insert attempt of the seeds in `taken`, sent by `send`. A timeout can leave later
+/// partitions of a block committing after the first are already visible, and a request held up on
+/// its way can still reach ClickHouse. So after a result ClickHouse did not give, this waits until
+/// ClickHouse's clock is past the attempt's deadline, after which it refuses the request, and it no
+/// longer holds the attempt, queued or running, before anything reads its positions. After an
+/// answer from ClickHouse it waits only for the attempt to leave. Other inserts into the table,
+/// this process's or another writer's, do not hold it up.
+pub(crate) async fn send_events<'t, F, Fut>(
     clickhouse: &ClickHouse,
-    send: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
-    let result = {
-        let _writing = clickhouse.event_writes.read().await;
-        send.await
-    };
-    if result.is_err() {
-        let _draining = clickhouse.event_writes.write().await;
-        let sql = busy_query(clickhouse.database());
-        crate::run::until_ok_since(Instant::now(), "drain pending inserts", || async {
-            let busy = clickhouse.select(&sql).await?;
-            if busy.trim() == "0" {
+    taken: impl IntoIterator<Item = &'t Taken>,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Arc<Attempt>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let attempt = Arc::new(Attempt {
+        query_id: attempt_id(),
+        sent: Arc::default(),
+        deadline: Default::default(),
+        answered: Default::default(),
+        permit: Default::default(),
+    });
+    for taken in taken {
+        taken.follow(&attempt.sent);
+    }
+    let query_id = attempt.query_id.clone();
+    let result = send(attempt.clone()).await;
+    let sent = attempt.sent.load(std::sync::atomic::Ordering::SeqCst);
+    if result.is_err() && sent {
+        let fence = if attempt.answered.load(std::sync::atomic::Ordering::SeqCst) {
+            0
+        } else {
+            attempt.deadline.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let sql = attempt_query(&query_id, fence);
+        crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
+            let held = clickhouse.select(&sql).await?;
+            if held.trim() == "0" {
                 Ok(())
             } else {
-                Err(format!("pending event inserts: {}", busy.trim()))
+                Err(format!("insert {query_id} still in ClickHouse"))
             }
         })
         .await;
     }
+    attempt
+        .permit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    attempt
+        .sent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     result
+}
+
+/// A query ID no other insert attempt shares: this process's random prefix and a count.
+fn attempt_id() -> String {
+    static PROCESS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let process = *PROCESS.get_or_init(rand::random);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("struct-observations-{process:016x}-{count}")
+}
+
+/// How many reasons the insert `query_id` may still store rows: 1 while ClickHouse's clock has not
+/// passed `deadline` (milliseconds since the Unix epoch), plus each place ClickHouse holds it,
+/// running or queued for an asynchronous flush. 0 once it can store nothing more.
+fn attempt_query(query_id: &str, deadline: u64) -> String {
+    format!(
+        "SELECT (toUnixTimestamp64Milli(now64(3)) <= {deadline}) + \
+         (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
+         (SELECT count() FROM system.asynchronous_inserts WHERE has(entries.query_id, '{query_id}'))"
+    )
 }
 
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
@@ -693,15 +1004,18 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         started,
         "insert into observation_events (combined)",
         || async move {
-            let send = match payload {
-                Body::Native(block, sent) => {
-                    clickhouse.insert_direct(typed::EVENTS, sent, true, block.clone().into())
-                }
-                Body::Rows(rows) => {
-                    clickhouse.insert_direct(typed::EVENTS, all, false, rows.body())
-                }
+            let send = |sending: Arc<Attempt>| async move {
+                let (columns, native, attempt): (&[(&str, &str)], bool, reqwest::Body) =
+                    match payload {
+                        Body::Native(block, sent) => (sent, true, block.clone().into()),
+                        Body::Rows(rows) => (all, false, rows.body()),
+                    };
+                clickhouse
+                    .insert_direct_as(Some(&sending), typed::EVENTS, columns, native, attempt)
+                    .await
             };
-            match send_events(clickhouse, send).await {
+            let taken = jobs.iter().filter_map(|job| job.taken.as_ref());
+            match send_events(clickhouse, taken, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
                     // block cache. Never replay before checking the records.
@@ -746,11 +1060,16 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         return;
     };
     let now = Instant::now();
+    let mut taken = Vec::with_capacity(group.len());
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
         seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
         let _ = job.claim.send(Some(job.signature));
+        taken.extend(job.taken);
     }
+    drop(seen);
+    // Each seed goes back to the writers sharing the table with the seed cache unlocked.
+    drop(taken);
 }
 
 /// ClickHouse's answer to an asynchronous insert whose every row it dropped as already stored
@@ -836,7 +1155,13 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
-async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
+///
+/// Alone, the writer first waits until ClickHouse holds no insert into the events table, so the
+/// read sees every row an earlier run of this process sent. With writers sharing the table it
+/// does not: their inserts never stop, and any seed whose insert may still be in ClickHouse, an
+/// earlier run's included, is held by the [`SharedSeeds`] until that insert ends, so the writer
+/// is told to wait for it or to check its stored positions.
+async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sharing: bool) {
     let database = clickhouse.database().to_string();
     let busy = busy_query(&database);
     let limit = RECENT_LIMIT.max(combine.keep);
@@ -845,12 +1170,14 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
     let started = Instant::now();
     let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
-            let busy = clickhouse.select(&busy).await?;
-            if busy.trim() != "0" {
-                return Err(format!(
-                    "{} inserts into the events table still in ClickHouse",
-                    busy.trim()
-                ));
+            if !sharing {
+                let busy = clickhouse.select(&busy).await?;
+                if busy.trim() != "0" {
+                    return Err(format!(
+                        "{} inserts into the events table still in ClickHouse",
+                        busy.trim()
+                    ));
+                }
             }
             // A dense table may exceed the bounded aggregation. Keep
             // malformed responses retryable, but fall back to exact lookups

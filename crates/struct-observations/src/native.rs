@@ -540,7 +540,7 @@ fn views<'a>(kinds: &[Kind], events: &'a EventColumns) -> Option<Vec<View<'a>>> 
     Some(out)
 }
 
-type SortKey = (u32, i64, u64, i64, u32, u32);
+type SortKey = (u32, u32, i64, u64, i64, u32, u32);
 
 /// Heap bytes a [`block`] of `parts` can take beyond the parts themselves. The block's data is
 /// at most the rows' RowBinary bytes: each value has the same bytes, and a dictionary's keys are
@@ -669,7 +669,8 @@ impl<'a> Dictionary<'a> {
 
 /// The group's rows as one Native block of `columns`, sorted by
 /// `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`, the events table's
-/// `ORDER BY`, ties in arrival order, and the indexes of the columns it holds; `None` when the
+/// `ORDER BY`, after a leading `LowCardinality(String)` column a writer puts before the table's
+/// own ([`crate::typed::Prefix`]), which then leads the table's key; ties in arrival order, and the indexes of the columns it holds; `None` when the
 /// columns are unsupported or malformed, a time is past what the bucket holds, or the block would
 /// be larger than `limit`.
 pub(crate) fn block(
@@ -800,6 +801,10 @@ fn sort_order(
     encoding: Option<usize>,
 ) -> Vec<(u32, u32)> {
     let total: usize = counts.iter().sum();
+    // A writer's leading column, before the table's own, leads its sort key too.
+    let leading = service
+        .filter(|index| *index > 0)
+        .and_then(|_| dictionaries[0].as_ref());
     let service = service.and_then(|index| dictionaries[index].as_ref());
     let mut keys: Vec<SortKey> = Vec::with_capacity(total);
     let mut global = 0usize;
@@ -808,6 +813,7 @@ fn sort_order(
             let time = time.map_or(0, |index| view[index].word(row) as i64);
             let encoding = encoding.map_or(0, |index| view[index].word(row));
             keys.push((
+                leading.map_or(0, |d| d.indexes[global]),
                 service.map_or(0, |d| d.indexes[global]),
                 time.div_euclid(TEN_SECONDS_NS),
                 encoding,
@@ -821,7 +827,7 @@ fn sort_order(
     if !keys.windows(2).all(|pair| pair[0] <= pair[1]) {
         keys.sort_unstable();
     }
-    keys.iter().map(|key| (key.4, key.5)).collect()
+    keys.iter().map(|key| (key.5, key.6)).collect()
 }
 
 /// One `LowCardinality(String)` column as ClickHouse's Native format writes it: the keys'
@@ -993,6 +999,37 @@ mod tests {
         );
         assert_eq!(text(&read[4].2), ["", "yy", "z", "later bucket", "x"]);
         assert_eq!(read[3].2[1], vec![2u8; 16]);
+    }
+
+    #[test]
+    fn a_leading_column_before_the_tables_own_leads_the_order() {
+        const LED: [(&str, &str); 6] = [
+            ("Owner", "LowCardinality(String)"),
+            ("ServiceName", "LowCardinality(String)"),
+            ("EncodingId", "UInt64"),
+            ("Timestamp", "DateTime64(9)"),
+            ("TraceId", "FixedString(16)"),
+            ("Str1", "String"),
+        ];
+        let mut rows = Vec::new();
+        for (owner, service, time) in [("y", "a", 1), ("x", "b", 2), ("y", "a", 0), ("x", "a", 3)] {
+            string_to(&mut rows, owner.as_bytes());
+            row(&mut rows, service, 1, time, "");
+        }
+        let read = read(&block(&LED, &[rows]).unwrap());
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = read[0]
+            .2
+            .iter()
+            .cloned()
+            .zip(read[1].2.iter().cloned())
+            .collect();
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = [("x", "a"), ("x", "b"), ("y", "a"), ("y", "a")]
+            .iter()
+            .map(|(o, s)| (o.as_bytes().to_vec(), s.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(read[3].2[2], 0i64.to_le_bytes(), "then by time");
+        assert_eq!(read[3].2[3], 1i64.to_le_bytes());
     }
 
     #[test]
