@@ -308,7 +308,7 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: INGEST_QUEUE_BYTES,
-        default: "32 MiB per core, at most 1/32 of memory, at least `67108864` (64 MiB)",
+        default: "32 MiB per core or 1/64 of memory, whichever is more, at most 1/32 of memory, at least `67108864` (64 MiB)",
         meaning: "Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503",
     },
     Setting {
@@ -1378,7 +1378,7 @@ mod tests {
             config.ingest,
             Ingest {
                 max_in_flight: 64,
-                queue_bytes: 64 * 1024 * 1024,
+                queue_bytes: 128 * 1024 * 1024,
                 unpacked_bytes: 512 * 1024 * 1024,
                 gzip_bodies: 8,
                 native_batches: true,
@@ -2089,12 +2089,12 @@ mod tests {
         let sized = on_big(&[(POSTGRES_URL, URL)]);
         assert_eq!(
             (sized.queue_bytes, sized.max_in_flight, sized.gzip_bodies),
-            (256 << 20, 256, 32)
+            (512 << 20, 256, 32)
         );
         let set = on_big(&[(POSTGRES_URL, URL), (INGEST_MAX_IN_FLIGHT, "64")]);
         assert_eq!(
             (set.queue_bytes, set.max_in_flight, set.gzip_bodies),
-            (256 << 20, 64, 32)
+            (512 << 20, 64, 32)
         );
         let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "8")]);
         assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 8));
