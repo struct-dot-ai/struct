@@ -977,6 +977,12 @@ SDK_KEY_COMMAND = (
 
 # A process restates an unresolved condition every four minutes, so a five-minute window that starts
 # after a restart holds the running processes' conditions and none from the processes it stopped.
+PATH_NOTE = (
+    " The import check used this checker's import path, which starts with the checker's own folder "
+    "unless Python runs with -I or -P. So it finds a local struct_sdk only when the checker is saved in "
+    "the application's first import folder: its entry script's folder, or the folder it runs from with "
+    "-m or a server command such as uvicorn or gunicorn."
+)
 CONFIRM = (
     "Once the restarted service has run for five minutes, send one new request through the observed "
     "code and run 'struct observations verify <scope-id> --since 5m': a configuration_* condition it "
@@ -1356,13 +1362,13 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
         return _result(
             "ready", "likely", reported,
             "The packages import and capture is available, but struct-sdk %s is older than the newest "
-            "verified pair (%s / %s)." % (sdk, VERIFIED_SDK, VERIFIED_NATIVE),
+            "verified pair (%s / %s)." % (sdk, VERIFIED_SDK, VERIFIED_NATIVE) + PATH_NOTE,
             _upgrade(facts),
         )
     return _result(
         "ready", "confirmed", reported,
         "struct-sdk %s, struct-sdk-native %s and OpenTelemetry %s are a matched set and capture is available."
-        % (sdk, native, otel_sdk or "(not installed)"),
+        % (sdk, native, otel_sdk or "(not installed)") + PATH_NOTE,
         "Restart the service if it predates this install. " + CONFIRM,
     )
 

@@ -1062,6 +1062,44 @@ def test_a_local_struct_sdk_that_shadows_the_installed_one_is_named(healthy_site
     assert str(project) not in done.stdout and str(site) not in done.stdout
 
 
+def _venv_with(site: Path, where: Path) -> Path:
+    """A clean venv holding the synthetic site's packages, so nothing reaches the checker through PYTHONPATH."""
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where)], check=True, timeout=120)
+    python = where / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    purelib = subprocess.run([str(python), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+                             capture_output=True, text=True, check=True, timeout=60).stdout.strip()
+    shutil.copytree(site, purelib, dirs_exist_ok=True)
+    return python
+
+
+@pytest.mark.skipif(sys.version_info[:2] not in ((3, 12), (3, 13)), reason="capture needs CPython 3.12 or 3.13 here")
+@pytest.mark.parametrize("launch", ["script", "module"])
+@pytest.mark.parametrize("shadow", ["", "raise ImportError('local file')\n", None])
+def test_a_checker_saved_in_the_applications_first_import_folder_sees_its_shadows(healthy_site, tmp_path, launch, shadow):
+    site, project = healthy_site
+    python = _venv_with(site, tmp_path / "venv")
+    first = project / "src" if launch == "script" else project
+    first.mkdir(exist_ok=True)
+    (first / "app.py").write_text("import struct_sdk\n")
+    if shadow is not None:
+        (first / "struct_sdk.py").write_text(shadow)
+    shutil.copy(CHECKER, first / CHECKER.name)
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("STRUCT_", "OTEL_", "PYTHON"))}
+    app = [str(python), "src/app.py"] if launch == "script" else [str(python), "-m", "app"]
+    started = subprocess.run(app, cwd=project, env=env, capture_output=True, text=True, timeout=60)
+    assert (started.returncode == 0) == (shadow != "raise ImportError('local file')\n")
+    checker = [str(python), str(first.relative_to(project) / CHECKER.name), "--json"]
+    done = subprocess.run(checker, cwd=project, env=env, capture_output=True, text=True, timeout=120)
+    found = json.loads(done.stdout)
+    expected = "ready" if shadow is None else "import_incompatible"
+    assert (found["verdict"], done.returncode) == (expected, 0 if shadow is None else 1)
+    if shadow is None:
+        assert "first import folder" in found["why"]
+    isolated = subprocess.run([str(python), "-I", *checker[1:]], cwd=project, env=env,
+                              capture_output=True, text=True, timeout=120)
+    assert (json.loads(isolated.stdout)["verdict"], isolated.returncode) == ("ready", 0)
+
+
 @needs_capture
 @pytest.mark.parametrize("reported", ["client_not_approved", "invalid_plan"])
 def test_an_sdk_version_that_is_not_a_version_never_reaches_a_version_conclusion(healthy_site, reported):
