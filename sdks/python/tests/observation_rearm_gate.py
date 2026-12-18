@@ -314,12 +314,14 @@ def _delivered(collector: Any, known: list[bytes]) -> dict[bytes, dict[str, Any]
         otlp, _, stream, _ = _native.decode_observation_batch(
             gzip.decompress(body), known
         )
-        entry = streams.setdefault(
-            bytes(stream), {"values": [], "instances": set(), "spans": set()}
-        )
         for record in flat(ExportLogsServiceRequest.FromString(otlp)):
             if "value" not in record["attributes"]:
-                continue  # Not an Observation's event: a health record on the same stream.
+                # Not an Observation's event: a health record, which its own batches carry. A
+                # process that captured nothing (a re-armed grandchild) may send only those.
+                continue
+            entry = streams.setdefault(
+                bytes(stream), {"values": [], "instances": set(), "spans": set()}
+            )
             entry["values"].append(record["attributes"]["value"][1])
             entry["instances"].add(record["resource"]["service.instance.id"][1])
             # The spans an event names: its enclosing Observation span, and its trace context's.

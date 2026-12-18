@@ -133,3 +133,23 @@ shared accounting or block on an inherited lock.
 See the test `test_a_forked_child_records_nothing_through_its_parents_runtime`.
 
 Verified by: [native_test.rb](../../sdks/native/ruby/test/native_test.rb)
+
+## NATIVE-CORE-13 — Deliver health apart from captured data
+
+A host can give health records a lane of their own. They wait in a bounded queue with the host's
+record, byte and delay limits, never charged to the capture budget, and leave on a sender of their
+own under their own retry policy. A health report then never waits behind captured data or its
+retries, and a full ring never refuses one. Health batches take the stream's next sequence and
+carry its trailer like any other batch. A host that does not turn the lane on keeps two data
+senders and no health sender.
+
+Health batches have no send gate. A host's withdrawal, permit and first-write fence govern captured
+data only, so health still reports while the data it describes is withheld. The lane's refusals
+are counted in its own `health_*` counts and against the record's definition in the trailer, not
+in the ring's admission refusals a host reports on its configuration request. Delivery status
+counts the health sender's latest success or failure with the data senders', ordered by when each
+happened.
+
+See the test `a_health_batch_is_sent_while_the_data_sender_waits_on_a_hung_receiver`.
+
+Verified by: [tests.rs](../../sdks/native/native/delivery-core/src/delivery/tests.rs)

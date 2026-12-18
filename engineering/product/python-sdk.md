@@ -3,6 +3,7 @@ covers:
   - docs/observability/instrumentation/python.mdx
   - sdks/python/src/struct_sdk/*.py
   - sdks/python/pyproject.toml
+  - sdks/python/scripts/struct-python-check.py
   - sdks/native/native/src/otlp_encode.rs
 ---
 
@@ -131,9 +132,29 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Export each application log once with serializable attributes and the current trace context when
 available. Avoid duplicating delivery through a second bridge.
 
-See the test `test_app_logs_exported_with_trace_context`.
+When no OpenTelemetry span is current, a record Struct's logging handler (the root bridge or
+`get_logging_handler()`) translates carries the trace and span IDs of ddtrace's current span, or of
+the context ddtrace continued from another service before starting a local span, with flags 1.
+Struct detects ddtrace with its tracer enabled when the handler is created: at `init()` for the
+root bridge, at each call for `get_logging_handler()`. So a log line in a request Struct left to
+ddtrace (SDK-PY-36) links to Datadog's span, whether the app starts with `opentelemetry-instrument
+ddtrace-run` or calls `init()` under `ddtrace-run`. A current OpenTelemetry span wins. A failed
+read of ddtrace leaves the record without IDs and is logged at DEBUG only; the record is still
+exported if that diagnostic fails too. A translation that fails leaves the caller's OpenTelemetry
+context as it was. Records that reach Struct through a host `LoggerProvider` keep their own IDs.
+
+See the tests `test_app_logs_exported_with_trace_context`,
+`test_app_logs_in_a_request_ddtrace_owns_carry_ddtraces_ids`,
+`test_app_logs_without_a_ddtrace_request_carry_no_ids`,
+`test_app_logs_in_a_context_ddtrace_continued_carry_its_ids`,
+`test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context`,
+`test_a_failing_ddtrace_read_with_a_failing_debug_handler_still_exports_the_record` and, with real
+ddtrace 3.19.9, 4.15.0 and 4.17.2 and a Flask app in both start modes,
+`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [test_ddtrace_zero_code_start.py](../../sdks/python/tests/test_ddtrace_zero_code_start.py)
 
 ## SDK-PY-30 — The log bridge never changes the app's own logging
 
@@ -198,9 +219,32 @@ Duplicating instrumentation can report the same operation twice. An application 
 tracers in code must start ddtrace first
 ([PY-RUNTIME-9](../architecture/python-runtime.md#py-runtime-9--start-after-ddtrace-patches)).
 
-See the test `test_libraries_ddtrace_instruments_are_left_to_it`.
+`ddtrace-run` imports the next `sitecustomize` before it patches anything, so a zero-code start in
+front of it (`opentelemetry-instrument ddtrace-run …` with `OTEL_PYTHON_DISTRO=struct`) would see
+nothing patched. Inside that import, decide what to leave to ddtrace only after ddtrace's
+post-preload step, which patches libraries and still runs before any app code. This covers contrib
+instrumentors and AI patches; the log bridge, Azure SDK tracing and process metrics start at
+`init()`, and AI-only mode patches at `init()`. If the app shuts Struct down before that step,
+the deferred step patches nothing. A failure in it reaches neither ddtrace nor the logs above DEBUG,
+and ddtrace's later steps still run. Datadog then receives the same spans as without Struct, each
+outgoing `traceparent` names ddtrace's span, and an OpenAI call gets a Struct model span only when
+ddtrace does not patch openai.
+
+See the tests `test_libraries_ddtrace_instruments_are_left_to_it`,
+`test_a_start_inside_ddtrace_run_bootstrap_leaves_what_ddtrace_patches_after_it`,
+`test_ai_only_mode_inside_ddtrace_run_bootstrap_patches_at_init`,
+`test_a_failure_after_ddtrace_run_bootstrap_stays_out_of_ddtrace`,
+`test_an_unowned_ai_library_imported_before_init_inside_ddtrace_run_bootstrap_is_patched_after_it`,
+`test_shutting_down_inside_ddtrace_run_bootstrap_leaves_nothing_patched_after_it`,
+`test_shutting_down_inside_ddtrace_run_bootstrap_leaves_litellm_unwrapped` and, with real ddtrace
+3.19.9, 4.15.0 and 4.17.2,
+`test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`,
+`test_a_failure_in_structs_deferred_step_leaves_ddtrace_and_the_app_running` and
+`test_an_openai_call_is_structs_only_when_ddtrace_does_not_patch_openai`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
+
+Verified by: [test_ddtrace_zero_code_start.py](../../sdks/python/tests/test_ddtrace_zero_code_start.py)
 
 With `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` or `DD_METRICS_OTEL_ENABLED` on, the SDK
 requires ddtrace 4.1.0 or later. Earlier releases can give OpenTelemetry span contexts whose
@@ -370,3 +414,48 @@ encoder on missing support or an encoder failure.
 See the test `test_both_paths_send_the_same_request`.
 
 Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)
+
+## SDK-PY-116 — A standalone checker diagnoses version mismatches even when the SDK can't import
+
+An old install can't contain a new diagnostic, so the checker isn't part of the wheel. It is one
+standard-library file for Python 3.8 and later, published unchanged at
+`python/v<CHECKER_VERSION>/struct-python-check.py` in `struct-dot-ai/agent-skills`. The Python guide
+links that copy with its SHA-256. A published copy never changes, so a changed checker gets a new
+`CHECKER_VERSION` and directory. It reads the installed `struct-sdk`, `struct-sdk-native` and
+OpenTelemetry versions and their requirements from package metadata. Unless `--metadata-only` is
+given, it imports `struct_sdk` and calls the native capability report in an isolated child
+interpreter (`-I -S`) with a 60-second limit, on the checker's own import path. That path starts with
+the checker's folder, so the guide has users save the checker in the application's first import
+folder and start it from the application's own folder with its `PYTHONPATH` and interpreter options,
+and `ready` says so; the checker never adds the working directory itself, which would
+break `-I` and `-P`. It keeps only the last 64 KiB of that child's output.
+On Windows it starts no child. It makes no network call and never calls `init()`.
+
+Return exactly one verdict (`ready`, `sdk_missing`, `import_incompatible`, `native_unavailable`,
+`plan_incompatible`, `permission_denied`, `no_matching_process`, `absent_traffic` or `undetermined`),
+a certainty, a reason and one next step. Exit 0 only for `ready`, 1 for any other verdict and 2 for a
+usage error. `ready` needs a successful import of the installed `struct_sdk` and available capture. Check
+each requirement whose environment marker holds for the running interpreter, with no extra requested. A
+version, requirement, marker, direct reference or metadata read that can't be evaluated gives
+`undetermined`, never `ready`.
+An upgrade goes through the project's dependency manager, and a permission denial never recommends
+a key that reads every service.
+
+By default, report the key only by its kind and each error only by its type, a fixed category and
+the fields the checker parses itself. Show a version only when it reads as PEP 440, else as
+`unreadable`. A usage error names the argument, never the value. `--include-error-text` adds each
+error's text, at most 4,000 characters, which may contain file paths, names or keys. Installed
+package names and versions appear as their metadata records them, so the guide asks users to
+review the output before sharing it.
+
+See `test_the_recorded_legacy_import_failure_is_confirmed_and_upgraded`,
+`test_the_working_pair_is_ready`, `test_readiness_needs_the_import_and_capture_confirmed`,
+`test_an_import_error_is_reported_by_category_and_its_text_only_on_request`,
+`test_a_checker_saved_in_the_applications_first_import_folder_sees_its_shadows`,
+`test_usage_errors_never_echo_paths_or_keys` and `test_the_docs_publish_this_files_checksum`.
+
+Verified by: [test_python_check.py](../../sdks/python/tests/test_python_check.py)
+
+See `VERIFIED_SDK` and `diagnose` for the verified pair and the verdicts.
+
+Verified by: [struct-python-check.py](../../sdks/python/scripts/struct-python-check.py)

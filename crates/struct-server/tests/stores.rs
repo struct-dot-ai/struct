@@ -1287,11 +1287,20 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         fresh: &Fresh,
         busy: &str,
     ) {
+        free_within(writer, config, fresh, busy, Duration::from_secs(5)).await;
+    }
+    async fn free_within(
+        writer: &struct_observations::clickhouse::ClickHouse,
+        config: &Config,
+        fresh: &Fresh,
+        busy: &str,
+        within: Duration,
+    ) {
         let full = (
             config.clickhouse.inserts_in_flight,
             config.clickhouse.insert_bytes_in_flight / 1024,
         );
-        timeout(Duration::from_secs(5), async {
+        timeout(within, async {
             while writer.free() != full {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -1299,6 +1308,26 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         .await
         .unwrap_or_else(|_| panic!("free {:?} of {full:?}", writer.free()));
         assert_eq!(fresh.clickhouse(busy).await.trim(), "0");
+    }
+    // A held insert is answered by the proxy, not by ClickHouse: its attempt keeps its permit and
+    // room until its deadline, the send time plus the 30 s insert timeout, has passed in
+    // ClickHouse, and then gives them back. The writer checks that with backoff up to 30 s, so the
+    // release comes up to that much after the deadline. `sent` is when the proxy received it.
+    async fn whole_after_deadline(
+        writer: &struct_observations::clickhouse::ClickHouse,
+        config: &Config,
+        fresh: &Fresh,
+        busy: &str,
+        sent: Instant,
+    ) {
+        let full = (
+            config.clickhouse.inserts_in_flight,
+            config.clickhouse.insert_bytes_in_flight / 1024,
+        );
+        assert_ne!(writer.free(), full, "held while its deadline is ahead");
+        free_within(writer, config, fresh, busy, Duration::from_secs(75)).await;
+        let held = sent.elapsed();
+        assert!(held >= Duration::from_secs(25), "given back after {held:?}");
     }
     // Until the writer has at most `kib` of its budget free: taken by batches waiting for it.
     async fn waiting(consumer: &Consumer, kib: usize) {
@@ -1329,7 +1358,9 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     //    A writer that was not stopped drains, and is sent every batch again. Each writer is then
     //    stopped, its old work finished, a new one started and sent the round's batches again.
     //    After each round: every column equal to the RowBinary reference, count() equal to
-    //    uniqExact(BatchSeed, Position), no insert running and the writers' whole budgets free.
+    //    uniqExact(BatchSeed, Position), no insert running and the writers' whole budgets free: in
+    //    4 and 5 only once the held insert's deadline has passed, as the proxy, not ClickHouse,
+    //    answers it.
     //    `server_groups_whole_batches_within_the_writer_budget` covers the 64 MiB limit.
     let mut sent = 0;
     let faults = [
@@ -1369,10 +1400,12 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
         proxy.seeds_release.notify_one();
         let old = consumer.writer();
+        let mut held_since = None;
         if let Fault::Hold(_) = fault {
             timeout(Duration::from_secs(30), proxy.arrived.notified())
                 .await
                 .unwrap();
+            held_since = Some(Instant::now());
             drop(queue);
             consumer.stop(Instant::now()).await;
             proxy.release.notify_one();
@@ -1387,8 +1420,11 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         }
         assert!(proxy.applied());
         // The stopped writer's inserts finish on their own, as a stopped process's would in
-        // ClickHouse; its whole budget comes back.
-        whole(&old, &config, &fresh, &busy).await;
+        // ClickHouse; its whole budget comes back, after the held insert's deadline.
+        match held_since {
+            Some(sent) => whole_after_deadline(&old, &config, &fresh, &busy, sent).await,
+            None => whole(&old, &config, &fresh, &busy).await,
+        }
         let snapshot = proxy.snapshots.lock().unwrap().pop().unwrap();
         writeln!(
             std::io::stdout().lock(),
@@ -1453,8 +1489,8 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     // 7. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
     //    nearly all of it, so no group finds room to join its batches or for Native workspace:
     //    the first insert goes at once as RowBinary, without waiting. It is held at the door
-    //    while the writer is stopped, then stored; the writer restarts as in 4 and 5, and afterwards
-    //    its whole budget is free.
+    //    while the writer is stopped, then stored; the writer restarts as in 4 and 5, and its whole
+    //    budget is free once the held insert's deadline has passed.
     config.clickhouse.insert_bytes_in_flight = 16 << 20;
     *proxy.hold_seeds.lock().unwrap() = true;
     let (queue, consumer) = start(&config);
@@ -1470,6 +1506,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     timeout(Duration::from_secs(30), proxy.arrived.notified())
         .await
         .unwrap();
+    let held_since = Instant::now();
     assert_eq!(
         *proxy.held_format.lock().unwrap(),
         "RowBinaryWithNamesAndTypes"
@@ -1479,7 +1516,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     consumer.stop(Instant::now()).await;
     proxy.release.notify_one();
     proxy.finished.notified().await;
-    whole(&old, &config, &fresh, &busy).await;
+    whole_after_deadline(&old, &config, &fresh, &busy, held_since).await;
     let (queue, consumer) = start(&config);
     send(&queue, &tight).await;
     drained(&queue).await;
