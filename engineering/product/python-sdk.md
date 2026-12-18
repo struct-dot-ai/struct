@@ -360,8 +360,9 @@ links that copy with its SHA-256. A published copy never changes, so a changed c
 OpenTelemetry versions and their requirements from package metadata. Unless `--metadata-only` is
 given, it imports `struct_sdk` and calls the native capability report in an isolated child
 interpreter (`-I -S`) with a 60-second limit, on the checker's own import path. That path starts with
-the checker's folder, so the guide has users save and run the checker in the application's first
-import folder, and `ready` says so; the checker never adds the working directory itself, which would
+the checker's folder, so the guide has users save the checker in the application's first import
+folder and start it from the application's own folder with its `PYTHONPATH` and interpreter options,
+and `ready` says so; the checker never adds the working directory itself, which would
 break `-I` and `-P`. It keeps only the last 64 KiB of that child's output.
 On Windows it starts no child. It makes no network call and never calls `init()`.
 

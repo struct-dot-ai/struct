@@ -1100,6 +1100,29 @@ def test_a_checker_saved_in_the_applications_first_import_folder_sees_its_shadow
     assert (json.loads(isolated.stdout)["verdict"], isolated.returncode) == ("ready", 0)
 
 
+@pytest.mark.skipif(sys.version_info[:2] not in ((3, 12), (3, 13)), reason="capture needs CPython 3.12 or 3.13 here")
+@pytest.mark.parametrize("shadow", [True, False])
+def test_a_relative_pythonpath_is_taken_from_the_folder_the_application_starts_in(healthy_site, tmp_path, shadow):
+    site, project = healthy_site
+    python = _venv_with(site, tmp_path / "venv")
+    (project / "src").mkdir()
+    (project / "deps").mkdir()
+    (project / "src" / "app.py").write_text("import struct_sdk\n")
+    if shadow:
+        (project / "deps" / "struct_sdk.py").write_text("raise ImportError('local file')\n")
+    shutil.copy(CHECKER, project / "src" / CHECKER.name)
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("STRUCT_", "OTEL_", "PYTHON"))}
+    env.update(PYTHONPATH="deps")
+    started = subprocess.run([str(python), "src/app.py"], cwd=project, env=env, capture_output=True, timeout=60)
+    assert (started.returncode == 0) == (not shadow)
+    checker = [str(python), os.path.join("src", CHECKER.name), "--json"]
+    done = subprocess.run(checker, cwd=project, env=env, capture_output=True, text=True, timeout=120)
+    assert (json.loads(done.stdout)["verdict"], done.returncode) == (("import_incompatible", 1) if shadow else ("ready", 0))
+    isolated = subprocess.run([str(python), "-I", *checker[1:]], cwd=project, env=env,
+                              capture_output=True, text=True, timeout=120)
+    assert (json.loads(isolated.stdout)["verdict"], isolated.returncode) == ("ready", 0)
+
+
 @needs_capture
 @pytest.mark.parametrize("reported", ["client_not_approved", "invalid_plan"])
 def test_an_sdk_version_that_is_not_a_version_never_reaches_a_version_conclusion(healthy_site, reported):
