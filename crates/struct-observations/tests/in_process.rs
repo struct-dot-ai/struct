@@ -464,6 +464,14 @@ async fn within<F: Future>(future: F) -> F::Output {
         .expect("timed out")
 }
 
+/// [`within`], for a test that runs several writers past their start fence and insert timeouts
+/// while the rest of the store suite shares ClickHouse.
+async fn within_long<F: Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(90), future)
+        .await
+        .expect("timed out")
+}
+
 /// Wait up to 10 seconds for `condition`.
 async fn until(condition: impl Fn() -> bool) {
     for _ in 0..1_000 {
@@ -7729,8 +7737,8 @@ async fn revoked_while_an_insert_runs_past_its_timeout(commit: bool, seed: u8) -
     );
     let b = leased_writer(direct.clone(), Duration::from_millis(20));
     const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
-    within(store_typed(a.clone(), seeded(seed + 1, &[1]), BOTH)).await;
-    within(store_typed(b.clone(), seeded(seed + 2, &[1]), BOTH)).await;
+    within_long(store_typed(a.clone(), seeded(seed + 1, &[1]), BOTH)).await;
+    within_long(store_typed(b.clone(), seeded(seed + 2, &[1]), BOTH)).await;
     let fence = Fence::new();
     fence.assign([0]);
     let lease = fence.lease(0);
@@ -7780,7 +7788,7 @@ async fn revoked_while_an_insert_runs_past_its_timeout(commit: bool, seed: u8) -
     );
     let ended = held.elapsed();
     relay.release(commit);
-    let revoked = within(tokio::task::spawn_blocking(move || {
+    let revoked = within_long(tokio::task::spawn_blocking(move || {
         revoking.join().unwrap()
     }))
     .await
@@ -7791,7 +7799,7 @@ async fn revoked_while_an_insert_runs_past_its_timeout(commit: bool, seed: u8) -
     );
     let before = stored_rows(&admin, seed).await.lines().count();
     b.clickhouse.combiner().unwrap().handed_over();
-    within(store_typed(b.clone(), batch, BOTH)).await;
+    within_long(store_typed(b.clone(), batch, BOTH)).await;
     assert_eq!(stored_rows(&admin, seed).await, once_each(101));
     all_free(&a).await;
     all_free(&b).await;
