@@ -326,8 +326,12 @@ batch is answered only after its group's insert, so a group holding a whole wind
 partition until the insert ended. With half, the next group fills while this one is inserted: a
 busy partition closes its groups early, and a quiet one waits for more batches, making fewer
 parts. A group still waiting when its partition's window fills anyway, as when one batch with
-events is followed by batches without any, closes at once: no later batch of that partition is
-acknowledged before it, so the partition would otherwise wait out the group's wait.
+events is followed by batches without any, closes a quarter of its wait (750 ms on Kafka) after
+its earliest batch arrived, or at once if that has passed: no later batch of that partition is
+acknowledged before it, so the partition would otherwise wait out the group's wait. It does not
+close sooner, because under sustained load the windows stay full: closing at once cut nearly
+every group to one or two batches, and the many small inserts slowed ClickHouse enough to keep
+the windows full.
 
 With or without Kafka, a group closes at most its wait after the earliest of its batches reached
 the writer, not after the loop that builds the groups took the first. Time that loop spends on the
@@ -420,6 +424,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_requeued_batch_is_grouped_after_its_backoff_without_another_full_wait`,
 `an_earlier_batch_joining_a_group_brings_its_close_forward`,
 `a_group_holding_a_batch_of_a_full_window_closes_at_once`,
+`a_full_window_closes_its_group_a_quarter_of_the_wait_after_its_first_batch`,
+`windows_full_under_sustained_load_still_make_inserts_of_many_batches`,
 `a_revoked_partition_refuses_new_inserts_and_waits_for_those_sent` and, against ClickHouse,
 `a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settled`,
 `a_starting_writer_waits_only_for_the_inserts_from_before_it_started`,

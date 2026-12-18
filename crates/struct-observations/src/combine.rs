@@ -573,9 +573,9 @@ impl Combiner {
     }
 
     /// The source's window of batches in flight for `partition` is full, or has room again. While
-    /// it is full, a group holding one of its batches closes at once rather than wait out
-    /// [`Combine::wait`]: no later batch of the partition is acknowledged before it, so the
-    /// partition would wait too.
+    /// it is full, a group holding one of its batches closes a quarter of [`Combine::wait`] after
+    /// its earliest batch arrived rather than wait it out: no later batch of the partition is
+    /// acknowledged before it, so the partition would wait too.
     pub fn window_full(&self, partition: u64, full: bool) {
         self.full.send_if_modified(|partitions| {
             if full {
@@ -849,8 +849,11 @@ async fn serve(
 /// writers sharing the table about its seeds, counts against the wait, and the group closes at
 /// once if one of its batches waited that long (one put back after another writer was writing it).
 /// It closes sooner on its bytes, on one partition's share ([`fills_partition`]), on a batch it
-/// cannot hold (kept in `carry` for the next group), or once `full` names one of its partitions.
-/// Its batches and their bytes, header included.
+/// cannot hold (kept in `carry` for the next group), or once `full` names one of its partitions
+/// and a quarter of the wait has passed since its earliest batch arrived. That partition can take
+/// no batch until this group's are acknowledged, so waiting longer only delays it; closing before
+/// the quarter would cut groups to a batch or two whenever windows stay full under load, and the
+/// many small inserts would keep them full. Its batches and their bytes, header included.
 async fn form(
     first: Job,
     jobs: &mut mpsc::UnboundedReceiver<Job>,
@@ -865,13 +868,17 @@ async fn form(
     let mut share = fills_partition(&mut partitions, &first.rows, combine);
     let mut group = vec![first];
     let mut flushing = true;
-    let waiting = |full: &mut watch::Receiver<HashSet<u64>>, partitions: &HashMap<u64, _>| {
-        !full
-            .borrow_and_update()
+    let holds_full = |full: &mut watch::Receiver<HashSet<u64>>, partitions: &HashMap<u64, _>| {
+        full.borrow_and_update()
             .iter()
             .any(|partition| partitions.contains_key(partition))
     };
-    while !share && bytes < combine.max_bytes && waiting(full, &partitions) {
+    while !share && bytes < combine.max_bytes {
+        let close = if holds_full(full, &partitions) {
+            deadline - combine.wait + combine.wait / 4
+        } else {
+            deadline
+        };
         let next = tokio::select! {
             biased;
             changed = full.changed(), if flushing => {
@@ -879,7 +886,7 @@ async fn form(
                 flushing = changed.is_ok();
                 continue;
             }
-            next = tokio::time::timeout_at(deadline, jobs.recv()) => next,
+            next = tokio::time::timeout_at(close, jobs.recv()) => next,
         };
         match next {
             Ok(Some(job))
@@ -1684,6 +1691,42 @@ mod tests {
         let first = jobs.recv().await.unwrap();
         let (seeds, done) = formed(first, &mut jobs, &mut flush).await;
         assert_eq!((seeds, done - now), (vec![2], Duration::from_secs(1)));
+    }
+
+    /// A window that fills right after its batch arrived closes the group only a quarter of the
+    /// wait after that batch, and takes what arrives meanwhile, so windows full under load still
+    /// make groups of many batches.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_window_closes_its_group_a_quarter_of_the_wait_after_its_first_batch() {
+        let (send, mut jobs) = mpsc::unbounded_channel();
+        let (full, mut flush) = watch::channel(HashSet::from([0]));
+        let start = tokio::time::Instant::now();
+        send.send(job(1, 0, start)).unwrap();
+        let later = send.clone();
+        tokio::spawn(async move {
+            for (seed, ms) in [(2, 100), (3, 200), (4, 300)] {
+                tokio::time::sleep_until(start + Duration::from_millis(ms)).await;
+                later
+                    .send(job(seed, seed.into(), tokio::time::Instant::now()))
+                    .unwrap();
+            }
+        });
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!(
+            (seeds, closed - start),
+            (vec![1, 2, 3], Duration::from_millis(250))
+        );
+        // A batch that already waited a quarter of the wait closes its group at once.
+        drop(full);
+        let (_full, mut flush) = watch::channel(HashSet::from([0]));
+        let first = jobs.recv().await.unwrap();
+        let now = tokio::time::Instant::now();
+        send.send(job(5, 0, now)).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let arrived = tokio::time::Instant::now();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed - arrived), (vec![4, 5], Duration::ZERO));
     }
 
     #[test]

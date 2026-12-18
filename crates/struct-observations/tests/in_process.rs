@@ -109,6 +109,8 @@ struct Stand {
     busy: Arc<Mutex<Vec<String>>>,
     /// Answers to the stored-positions read, in turn; the last repeats.
     positions: Arc<Mutex<Vec<String>>>,
+    /// Milliseconds each `observation_events` insert takes before it is answered.
+    events_insert_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Stand {
@@ -129,6 +131,7 @@ impl Stand {
             seed_reads: Arc::default(),
             busy: Arc::default(),
             positions: Arc::default(),
+            events_insert_ms: Arc::default(),
         }
     }
 
@@ -273,6 +276,10 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     // The gate has no permits: the wait ends when it is closed.
                     let _ = stand.gate.acquire().await;
                     stand.holding.fetch_sub(1, Ordering::SeqCst);
+                }
+                if key == "observation_events" {
+                    let ms = stand.events_insert_ms.load(Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
                 // The combined writer's start-up reads: nothing in flight, and the stored seeds.
                 let text = if request.body.starts_with(b"SELECT (SELECT count()")
@@ -1631,6 +1638,138 @@ async fn a_batch_whose_partition_is_taken_is_never_acknowledged_and_its_insert_s
     }))
     .await
     .unwrap();
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// A channel's batches spread over `partitions` partitions in turn, as a Kafka topic's are.
+struct Spread {
+    channel: ChannelSource,
+    partitions: u64,
+    next: AtomicUsize,
+}
+
+struct SpreadBatch {
+    batch: struct_observations::channel::ChannelBatch,
+    origin: Origin,
+}
+
+impl struct_observations::source::Batch for SpreadBatch {
+    type Context = ();
+
+    fn payload(&self) -> &[u8] {
+        self.batch.payload()
+    }
+
+    fn origin(&self) -> Origin {
+        self.origin.clone()
+    }
+
+    fn context(&self) -> &() {
+        &()
+    }
+}
+
+impl BatchSource for Spread {
+    type Context = ();
+    type Batch<'a> = SpreadBatch;
+
+    async fn next(&self) -> Result<Option<SpreadBatch>, String> {
+        Ok(self.channel.next().await?.map(|batch| {
+            let mut origin = batch.origin();
+            origin.partition = self.next.fetch_add(1, Ordering::SeqCst) as u64 % self.partitions;
+            SpreadBatch { batch, origin }
+        }))
+    }
+
+    fn acknowledge(&self, batch: &SpreadBatch) {
+        self.channel.acknowledge(&batch.batch);
+    }
+
+    fn stopping(&self) {
+        self.channel.stopping();
+    }
+
+    fn stop(&self) {
+        self.channel.stop();
+    }
+}
+
+/// Sustained load over four partitions whose windows (4 batches each) stay full: batches arrive
+/// faster than inserts, which take 200 ms each, acknowledge them. The full windows close each group
+/// a quarter of its 1 s wait after its first batch, not at once, so inserts carry many batches
+/// rather than one or two each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_full_under_sustained_load_still_make_inserts_of_many_batches() {
+    const BATCHES: usize = 160;
+    let (stand, endpoint) = stand().await;
+    stand.events_insert_ms.store(200, Ordering::SeqCst);
+    let (sender, channel) = channel(1 << 24);
+    let source = Spread {
+        channel,
+        partitions: 4,
+        next: AtomicUsize::new(0),
+    };
+    let typed = combining(
+        &endpoint,
+        Combine {
+            wait: Duration::from_secs(1),
+            partition_batches: usize::MAX,
+            partition_bytes: usize::MAX,
+            ..Combine::OPEN_SOURCE
+        },
+    );
+    let consumer = {
+        let collector = CollectorSink::new(&endpoint).unwrap();
+        let dead_letters = ClickHouseDeadLetters::new(settings(&endpoint)).unwrap();
+        let store = MemoryEncodings::new();
+        store.insert(ONE_INT).unwrap();
+        tokio::spawn(async move {
+            run::run_window(
+                &source,
+                &Installation::new(store),
+                &collector,
+                &dead_letters,
+                &mut InstallationCounts::default(),
+                &typed,
+                run::Window {
+                    per_partition: 4,
+                    bytes_per_partition: usize::MAX,
+                },
+                usize::MAX,
+                std::future::pending(),
+            )
+            .await;
+        })
+    };
+    let started = Instant::now();
+    let mut written = Vec::new();
+    for seed in 0..BATCHES {
+        let batch = seeded(seed as u8, &[201]);
+        written.push(sender.send(batch, 1_800_000_000_000).await.unwrap());
+    }
+    for written in written {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(60), written)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+    }
+    let took = started.elapsed();
+    let inserts = stand.inserts_into("observation_events").len();
+    let per_insert = BATCHES as f64 / inserts as f64;
+    writeln!(
+        std::io::stdout().lock(),
+        "sustained load: {BATCHES} batches over 4 full windows in {} ms, {inserts} events \
+         inserts, {per_insert:.1} batches each",
+        took.as_millis()
+    )
+    .unwrap();
+    assert!(
+        per_insert >= 10.0,
+        "{inserts} inserts for {BATCHES} batches: {per_insert:.1} each"
+    );
     drop(sender);
     within(consumer).await.unwrap();
 }
