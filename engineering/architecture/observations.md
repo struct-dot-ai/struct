@@ -204,7 +204,11 @@ definition table's signatures, and each histogram bucket a metric point declares
 row repeats: the service name in every event and span row, and a span's trace state and status
 message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
 a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
-packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. Spans of up
+to 121 fields keep every contribution's tail arrays while the batch is planned, and the 32 bytes a
+value covers them: a batch just under 1 MiB of spans, each a creator and 255 updates of 121 missing
+or null string fields, held 27.8 MB while it was processed with its span inserts built, within its
+35.8 MB charge. It keeps the
 reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
 retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
 batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
