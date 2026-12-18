@@ -43,6 +43,7 @@ use rdkafka::util::Timeout;
 use struct_ingest::native_batches;
 use struct_ingest::otlp_check::{Encoding, Signal};
 use struct_ingest::queue::{self, QueueError, RecordQueue, SendFuture, TopicFuture};
+use struct_observations::clickhouse::ClickHouse;
 use struct_observations::fence::{Fence, Lease};
 use struct_observations::process::Origin;
 use struct_observations::sink::{self, OtlpSink, Refused};
@@ -631,10 +632,11 @@ pub struct KafkaSource {
 }
 
 impl KafkaSource {
-    /// Join the group and subscribe to the batch topic.
-    pub fn subscribe(kafka: &Kafka) -> Result<KafkaSource, String> {
+    /// Join the group and subscribe to the batch topic, for batches `writer` writes: the combining
+    /// writer the fence is made for ([`Fence::for_writer`]).
+    pub fn subscribe(kafka: &Kafka, writer: &ClickHouse) -> Result<KafkaSource, String> {
         let reports = Reports {
-            fence: Some(Fence::new()),
+            fence: Some(Fence::for_writer(writer)?),
             ..Reports::default()
         };
         let consumer: StreamConsumer<Reports> = source_config(kafka)
@@ -910,7 +912,23 @@ mod tests {
             Some("kafka-1:9092,kafka-2:9092")
         );
         // Joining and subscribing need no broker yet.
-        let source = KafkaSource::subscribe(&prefixed).expect("a consumer is made");
+        let writer = ClickHouse::with_inserts(
+            struct_observations::clickhouse::Settings {
+                endpoint: "http://127.0.0.1:1".into(),
+                username: "default".into(),
+                password: String::new(),
+                database: "default".into(),
+                timeout: Duration::from_secs(30),
+            },
+            1,
+        )
+        .expect("a client is made")
+        .combining(struct_observations::combine::Combine::OPEN_SOURCE);
+        let source = KafkaSource::subscribe(&prefixed, &writer).expect("a consumer is made");
+        assert!(
+            KafkaSource::subscribe(&prefixed, &writer.clone()).is_err(),
+            "a second source on the same writer is refused"
+        );
         assert_eq!(source.topic(), "obs.observation-batches");
     }
 

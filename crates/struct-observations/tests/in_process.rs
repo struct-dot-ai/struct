@@ -1601,13 +1601,13 @@ async fn a_batch_whose_partition_is_taken_is_never_acknowledged_and_its_insert_s
 
     let (stand, endpoint) = stand().await;
     let (sender, channel) = channel(1 << 20);
-    let fence = Fence::new();
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let fence = Fence::for_writer(&typed.clickhouse).unwrap();
     fence.assign([0]);
     let source = Leased {
         channel,
         fence: fence.clone(),
     };
-    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
     let consumer = {
         let collector = CollectorSink::new(&endpoint).unwrap();
         let dead_letters = ClickHouseDeadLetters::new(settings(&endpoint)).unwrap();
@@ -1799,7 +1799,8 @@ async fn a_writer_that_does_not_combine_refuses_a_leased_batch_and_sends_nothing
         clickhouse: ClickHouse::with_inserts(settings(&endpoint), 8).unwrap(),
         catalogs: CatalogCache::default(),
     });
-    let fence = Fence::new();
+    let other = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let fence = Fence::for_writer(&other.clickhouse).unwrap();
     fence.assign([0, 1]);
     let revoked = fence.lease(1);
     fence.revoke(&[1]);
@@ -1813,6 +1814,62 @@ async fn a_writer_that_does_not_combine_refuses_a_leased_batch_and_sends_nothing
         assert!(within(written).await.unwrap_err().is_panic());
     }
     assert!(stand.received().is_empty(), "nothing reached ClickHouse");
+}
+
+/// One fence per writer: a second fence for a writer, or for one of its clones that share its
+/// combined writer, is refused while the first exists, as is a fence for a writer that does not
+/// combine, so two sources can never both count inserts of one combined writer. Once the first
+/// fence is gone, the writer can have another. A batch leased from another writer's fence is
+/// refused and nothing reaches ClickHouse.
+#[tokio::test]
+async fn a_writer_has_one_fence_at_a_time() {
+    use struct_observations::fence::Fence;
+
+    let (stand, endpoint) = stand().await;
+    let typed = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let fence = Fence::for_writer(&typed.clickhouse).unwrap();
+    let clone = typed.clickhouse.clone();
+    for writer in [&typed.clickhouse, &clone] {
+        assert!(
+            Fence::for_writer(writer).is_err(),
+            "a second fence for the writer or its clone"
+        );
+    }
+    let plain = ClickHouse::with_inserts(settings(&endpoint), 8).unwrap();
+    assert!(
+        Fence::for_writer(&plain).is_err(),
+        "a writer that does not combine"
+    );
+
+    let other = combining(&endpoint, waiting(Duration::from_millis(20)));
+    let foreign = Fence::for_writer(&other.clickhouse).unwrap();
+    foreign.assign([0]);
+    let lease = foreign.lease(0);
+    let written = {
+        let typed = typed.clone();
+        tokio::spawn(async move {
+            let batch = seeded(6, &[201]);
+            let processed = checked_with(&batch, &[ONE_INT]);
+            run::write_typed_leased(&typed, &processed, Instant::now(), Some(&lease)).await;
+        })
+    };
+    assert!(within(written).await.unwrap_err().is_panic());
+    assert!(stand.received().is_empty(), "nothing reached ClickHouse");
+
+    drop(fence);
+    let again = Fence::for_writer(&clone).unwrap();
+    again.assign([0]);
+    let lease = again.lease(0);
+    let batch = seeded(7, &[201]);
+    let processed = checked_with(&batch, &[ONE_INT]);
+    within(run::write_typed_leased(
+        &typed,
+        &processed,
+        Instant::now(),
+        Some(&lease),
+    ))
+    .await;
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
 }
 
 /// One batch with events, then batches with none in the same partition (only refused records, here)
@@ -1865,6 +1922,76 @@ async fn a_window_filled_exactly(window: impl FnOnce(&[Vec<u8>]) -> run::Window)
     assert_eq!(stand.inserts_into("observation_events").len(), 2);
     drop(sender);
     within(consumer).await.unwrap();
+}
+
+/// A run is cancelled while its partition's window is full: two batches in flight, their group's
+/// insert held, and a third set aside. The writer outlives the run: another run on it starts with
+/// every window empty, so its first quiet batch waits the whole wait, and the writer's insert
+/// permits and bytes come back once the held insert ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_reused_after_a_cancelled_run_waits_the_whole_wait_for_a_quiet_batch() {
+    const WAIT: Duration = Duration::from_secs(2);
+    let (stand, endpoint) = stand().await;
+    let typed = combining(&endpoint, waiting(WAIT));
+    let free = typed.clickhouse.free();
+    let window = run::Window {
+        per_partition: 2,
+        bytes_per_partition: usize::MAX,
+    };
+    stand.hold("observation_events");
+    let (sender, source) = channel(1 << 20);
+    let first = consume_typed(
+        &endpoint,
+        source,
+        window,
+        typed.clone(),
+        std::future::pending(),
+    );
+    let mut sent = Vec::new();
+    for seed in 1..=3 {
+        sent.push(
+            sender
+                .send(seeded(seed, &[201]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    until(|| stand.holding() == 1).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    drop((sender, sent));
+    stand.release();
+    let freed = Instant::now();
+    while typed.clickhouse.free() != free {
+        assert!(
+            freed.elapsed() < Duration::from_secs(10),
+            "permits and bytes come back"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (sender, source) = channel(1 << 20);
+    let second = consume_typed(
+        &endpoint,
+        source,
+        window,
+        typed.clone(),
+        std::future::pending(),
+    );
+    let quiet = Instant::now();
+    let written = sender
+        .send(seeded(4, &[202]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(written).await, Ok(()));
+    let waited = quiet.elapsed();
+    assert!(
+        waited >= WAIT,
+        "a full window left by the cancelled run closed the quiet group after {waited:?}"
+    );
+    drop(sender);
+    within(second).await.unwrap();
+    assert_eq!(typed.clickhouse.free(), free);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7563,7 +7690,7 @@ async fn moved_while_held(
     use struct_observations::fence::Fence;
 
     let [x, with_a, with_b] = seeds;
-    let fence = Fence::new();
+    let fence = Fence::for_writer(&a.clickhouse).unwrap();
     fence.assign([0]);
     let lease = fenced.then(|| fence.lease(0));
     relay.hold_requests(0, 1);
@@ -7842,7 +7969,7 @@ async fn revoked_during_an_uncertain_repair(commit: bool, seed: u8) -> String {
     const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
     within(store_typed(a.clone(), seeded(seed + 1, &[1]), BOTH)).await;
     within(store_typed(b.clone(), seeded(seed + 2, &[1]), BOTH)).await;
-    let fence = Fence::new();
+    let fence = Fence::for_writer(&a.clickhouse).unwrap();
     fence.assign([0]);
     let lease = fence.lease(0);
     let batch = hundred_and_one_days_of([seed; 16]);
@@ -7955,7 +8082,7 @@ async fn revoked_while_an_insert_runs_past_its_timeout(commit: bool, seed: u8) -
     const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
     within_long(store_typed(a.clone(), seeded(seed + 1, &[1]), BOTH)).await;
     within_long(store_typed(b.clone(), seeded(seed + 2, &[1]), BOTH)).await;
-    let fence = Fence::new();
+    let fence = Fence::for_writer(&a.clickhouse).unwrap();
     fence.assign([0]);
     let lease = fence.lease(0);
     let batch = hundred_and_one_days_of([seed; 16]);
@@ -8373,7 +8500,7 @@ async fn a_queued_group_with_a_revoked_partition_writes_only_the_other_partition
     observation_tables(&admin).await;
     let writer = leased_writer(direct.clone(), Duration::from_secs(2));
     within(store_typed(writer.clone(), seeded(180, &[1]), &[ONE_INT])).await;
-    let fence = Fence::new();
+    let fence = Fence::for_writer(&writer.clickhouse).unwrap();
     fence.assign([0, 1]);
     let write = |seed: u8, partition: u64| {
         let (writer, lease) = (writer.clone(), fence.lease(partition));
@@ -8526,6 +8653,184 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
          written {} ms after the start; 190 and 191 once each",
         flush.lines().next().unwrap().split('\t').next().unwrap(),
         flush_end - flush_start,
+        wrote.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Isolates startup's wait for asynchronous work. Events are queued as an asynchronous insert
+/// before a writer with a 2 s fence is made, and stay queued past the fence (flushed 5 s after
+/// they were queued, through a view that makes the flush of its rows take about two seconds). A
+/// direct insert
+/// started after the fence keeps running throughout. The writer reads no seed and writes no event
+/// while the entry is queued or flushing, then finds the queued seed stored when it arrives again
+/// with another, while the later direct insert still runs: each position once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_starting_writer_waits_for_entries_queued_past_its_fence_but_not_for_later_inserts() {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let direct = store_settings("queued_past_fence");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let seed = hex::encode([195u8; 16]);
+    admin
+        .select(&format!(
+            "CREATE TABLE {db}.slow_sink (x UInt8) ENGINE = Null"
+        ))
+        .await
+        .unwrap();
+    admin
+        .select(&format!(
+            "CREATE MATERIALIZED VIEW {db}.slow TO {db}.slow_sink AS \
+             SELECT sleepEachRow(1) AS x FROM {db}.observation_events \
+             WHERE BatchSeed = unhex('{seed}')"
+        ))
+        .await
+        .unwrap();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = ClickHouse::with_inserts(
+        Settings {
+            endpoint,
+            ..direct.clone()
+        },
+        8,
+    )
+    .unwrap();
+    admin
+        .select(&format!(
+            "INSERT INTO {db}.observation_events (BatchSeed, Position, Timestamp) \
+             SETTINGS async_insert = 1, wait_for_async_insert = 0, \
+             async_insert_use_adaptive_busy_timeout = 0, async_insert_busy_timeout_max_ms = 5000 \
+             VALUES (unhex('{seed}'), 0, now64(9)), (unhex('{seed}'), 1, now64(9))"
+        ))
+        .await
+        .unwrap();
+    const FENCE: Duration = Duration::from_secs(2);
+    let made = server_millis(&admin).await;
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(direct.clone(), 64, LEASED_BYTES)
+            .unwrap()
+            .capping_deadlines(FENCE)
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let started = Instant::now();
+    writer.clickhouse.combiner().unwrap();
+    let both =
+        [195, 196].map(|seed| store_typed(writer.clone(), seeded(seed, &[201, 202]), &[ONE_INT]));
+    let both = tokio::spawn(futures::future::join_all(both));
+
+    // Past the fence by ClickHouse's clock, the entry is still queued.
+    let fence = made + FENCE.as_millis() as u64;
+    while server_millis(&admin).await <= fence + 200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let queued_at_fence = admin
+        .select(&format!(
+            "SELECT count() FROM system.asynchronous_inserts WHERE database = '{db}' \
+             AND table = 'observation_events' FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(queued_at_fence.trim(), "1", "queued past the fence");
+    // A direct insert starts after the fence and runs on with half its body.
+    relay.hold_bodies(0, 1);
+    let later = {
+        let rows = checked_with(&seeded(197, &[1]), &[ONE_INT])
+            .missing_event_rows(&std::collections::HashSet::new())
+            .unwrap();
+        tokio::spawn(async move {
+            relayed
+                .insert_direct("observation_events", &EVENT_COLUMNS, false, rows.into())
+                .await
+                .unwrap();
+        })
+    };
+    until(|| relay.holding() == 1).await;
+
+    within(both).await.unwrap();
+    let wrote = started.elapsed();
+    let running = admin
+        .select(&format!(
+            "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+             AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(running.trim(), "1", "the later direct insert still runs");
+    relay.release(true);
+    within(later).await.unwrap();
+    assert_eq!(stored_rows(&admin, 195).await, once_each(2));
+    assert_eq!(stored_rows(&admin, 196).await, once_each(2));
+    assert_eq!(stored_rows(&admin, 197).await, once_each(1));
+    all_free(&writer).await;
+
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let times = |filter: String| {
+        let admin = &admin;
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT toUnixTimestamp64Milli(query_start_time_microseconds), \
+                     toUnixTimestamp64Milli(event_time_microseconds) FROM system.query_log \
+                     WHERE type = 'QueryFinish' AND {filter} \
+                     AND query_start_time_microseconds >= fromUnixTimestamp64Milli({made}) \
+                     ORDER BY query_start_time_microseconds FORMAT TSV"
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let first = |text: &str, index: usize| -> u64 {
+        text.lines()
+            .next()
+            .unwrap_or_else(|| panic!("no row: {text}"))
+            .split('\t')
+            .nth(index)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let flush = times(format!(
+        "query_kind = 'AsyncInsertFlush' AND has(tables, '{db}.observation_events')"
+    ))
+    .await;
+    let reads = times(format!(
+        "query LIKE 'SELECT hex(BatchSeed), count()%' AND has(databases, '{db}')"
+    ))
+    .await;
+    let writes = times(format!(
+        "query_kind = 'Insert' AND query_id LIKE 'struct-observations-%' \
+         AND has(tables, '{db}.observation_events')"
+    ))
+    .await;
+    let (flush_start, flush_end) = (first(&flush, 0), first(&flush, 1));
+    let (first_read, first_write) = (first(&reads, 0), first(&writes, 0));
+    assert!(
+        flush_start > fence,
+        "the flush began past the fence: {flush}"
+    );
+    assert!(
+        first_read >= flush_end && first_write >= flush_end,
+        "no seed read or event write before the flush ended: flush {flush} reads {reads} writes {writes}"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "queued past the fence: writer made at {made}, fence {fence}; entry still queued at the \
+         fence; flush from {} to {} ms after the start; a direct insert started after the fence \
+         still ran when both batches were written; first seed read {} ms and first event write {} \
+         ms after the start; both written {} ms after; 195, 196 and 197 once each, permits and \
+         bytes free",
+        flush_start - made,
+        flush_end - made,
+        first_read - made,
+        first_write - made,
         wrote.as_millis()
     )
     .unwrap();

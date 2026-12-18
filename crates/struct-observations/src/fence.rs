@@ -37,7 +37,21 @@ struct State {
 }
 
 impl Fence {
-    pub fn new() -> Arc<Fence> {
+    /// A fence for the batches one source hands to `writer`: the combining writer that writes them,
+    /// shared with its clones. A writer has one fence at a time, so every insert a revocation must
+    /// wait for is counted in it.
+    ///
+    /// # Errors
+    ///
+    /// When `writer` does not combine, or another fence made for it, or for one of its clones,
+    /// still exists.
+    pub fn for_writer(writer: &crate::clickhouse::ClickHouse) -> Result<Arc<Fence>, String> {
+        let fence = Self::new();
+        writer.register_fence(&fence).map_err(str::to_string)?;
+        Ok(fence)
+    }
+
+    fn new() -> Arc<Fence> {
         Arc::new(Fence {
             state: Mutex::default(),
             settled: Condvar::new(),
@@ -143,6 +157,10 @@ impl Lease {
     pub fn partition(&self) -> u64 {
         self.partition
     }
+
+    pub(crate) fn fence(&self) -> &Arc<Fence> {
+        &self.fence
+    }
 }
 
 impl std::fmt::Debug for Lease {
@@ -166,7 +184,10 @@ pub(crate) fn sending<'l>(leases: impl IntoIterator<Item = &'l Lease>) -> Option
     let mut state = fence.state();
     let mut partitions = Vec::new();
     for lease in leases {
-        debug_assert!(Arc::ptr_eq(&lease.fence, &fence));
+        assert!(
+            Arc::ptr_eq(&lease.fence, &fence),
+            "one insert's batches share their writer's fence"
+        );
         if lease.assignment == 0 || state.owned.get(&lease.partition) != Some(&lease.assignment) {
             return None;
         }

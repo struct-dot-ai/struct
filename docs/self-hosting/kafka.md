@@ -187,8 +187,11 @@ What this means for you:
 - Data that Struct answered with `200` or `202` is stored, even when the copy that took it dies a
   moment later. It is stored once, except in the Observation event cases below.
 - An Observation batch's events are stored once with one copy of Struct, also across restarts,
-  and with several copies across clean restarts and partitions moving between them. With several
-  copies they can be stored twice in these cases:
+  and with several copies across clean restarts and partitions moving between them, as long as
+  any copy that sends it again does so within 5 minutes of its storing or while it is among the
+  10,000 most recently stored batches. Even with one copy, a batch sent again after both, more
+  than 5 minutes later and behind 10,000 newer batches, can be stored twice. With several copies
+  they can also be stored twice in these cases:
   - A copy dies while it is still writing the batch, and the copy that takes its partition over
     reads it again.
   - A running copy is removed from the group while it is still writing the batch: it waited for
