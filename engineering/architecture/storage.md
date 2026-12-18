@@ -226,15 +226,31 @@ read shape in statements of at most about 72 KB.
 Lists that would grow with the number of encodings are bound once. Each encoding's list starts and
 lengths, and the numbers the read indexes by encoding, are bound parameters that the statement
 names wherever it uses them. A set of more than 64 encoding numbers is a bound parameter too. Large
-bound arrays travel in the request body, as other large parameters do. The last check is on the
-statement that will be sent, rebuilt or not: one past ClickHouse's 256 KiB limit is refused with
-the reason and a suggestion to filter to fewer events or spans or select fewer attributes, before
-ClickHouse is asked. Catalogs of 4,096 encodings of nine fields shared by name, of strings or of
+bound arrays travel in the request body, as other large parameters do. Catalogs of 4,096 encodings of nine fields shared by name, of strings or of
 mixed types, and of 16,384 encodings of strings, compile in statements of at most about 72 KB;
 before, a read of 4,096 such string encodings was a statement of 993,962 bytes. On ClickHouse, 4,096 event
 encodings of nine shared fields read raw and through each-new-row checks with exact attributes, in
 the same order as a read of two encodings, in statements of at most about 34 KB. ClickHouse's query log counts bound values in a
 statement's length, so it shows some reads longer than the text that was sent.
+
+The ClickHouse reader checks each statement's size just before it sends it, as ClickHouse counts
+it: after the read's sources are joined by `UNION ALL`, an each-new-row check's wait for late rows
+and the answer's `FORMAT` clause are added, and large array parameters have moved into the request
+body. The limit is the `max_query_size` the reader sends with its reads, or ClickHouse's default of
+262,144 bytes when it sends none. A statement that is not itself an estimate keeps room for the 17
+bytes `EXPLAIN ESTIMATE ` adds, so its estimate is accepted too. A statement past the limit is not
+sent: the read fails with its size, the limit, and what to change (filter to fewer Observation
+events or spans, select fewer attributes, or raise `max_query_size` in the reader's settings), and
+an each-new-row check emits nothing and keeps its cursor. Reads the same run already sent, such as
+an earlier query of the document, stay sent. The self-hosted server's reader sends no
+`max_query_size`, so it checks against the default whatever the ClickHouse user profile allows.
+A fixture pads every statement that reads typed records with a comment, so that the bytes sent
+are exactly the limit or one past it, in catalogs of 2 to 4,096 encodings of nine fields. Up to 130
+encodings read by name; from 140 they read from lists whose arrays travel in the request body. Raw reads walking windows with their
+estimate, counts of logs and events together, and each-new-row checks return the rows, counts and
+cursors of an unpadded reader at the limit; one byte past it each fails with the reason, and
+ClickHouse logs no typed statement. With `max_query_size` of 300,000 on the reader, statements
+of 299,983 bytes and their estimates of 300,000 are read.
 
 The span rollups' source reads each contribution's fields once, in one projection that its spans
 of one contribution and of several both read, and it reads the same names and dimensions as the
@@ -258,6 +274,9 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
+`typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_refused`,
+`a_statement_is_refused_past_the_query_size_the_reader_sends_with_room_for_its_estimate`,
+`the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
@@ -265,4 +284,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
 Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
 Verified by: [typed_statement_sizes.rs](../../crates/struct-api/tests/typed_statement_sizes.rs)
+Verified by: [statement_limit_clickhouse.rs](../../crates/struct-api/tests/statement_limit_clickhouse.rs)
+Verified by: [clickhouse.rs](../../crates/struct-api/src/store/telemetry/clickhouse.rs)
+Verified by: [arrays.rs](../../crates/struct-telemetry/src/client/arrays.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)

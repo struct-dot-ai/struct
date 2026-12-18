@@ -62,6 +62,43 @@ fn reserved(name: &str) -> Option<&'static str> {
     }
 }
 
+/// ClickHouse's default `max_query_size`: the most bytes of a statement it parses, when the reader
+/// sends no other value.
+const DEFAULT_MAX_QUERY_SIZE: usize = 262_144;
+/// What an estimate of a statement puts before it ([`super::estimate`]): a statement sent is kept
+/// short enough for its estimate to be sent too.
+const ESTIMATE_PREFIX: &str = "EXPLAIN ESTIMATE ";
+
+/// Why the statement of `bytes` that `sql` is sent as, with `pairs`, is not sent: more than the
+/// `max_query_size` `pairs` gives ClickHouse, or its default, once a statement that isn't an
+/// estimate has room for its estimate's prefix. The text holds no value of the read.
+fn too_long(sql: &str, bytes: usize, pairs: &[(&str, &str)]) -> Option<String> {
+    let limit = pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| *name == "max_query_size")
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_QUERY_SIZE);
+    let estimate = if sql.starts_with(ESTIMATE_PREFIX) {
+        0
+    } else {
+        ESTIMATE_PREFIX.len()
+    };
+    if bytes.saturating_add(estimate) <= limit {
+        return None;
+    }
+    let counted = if estimate == 0 {
+        String::new()
+    } else {
+        format!(" with the {estimate} bytes its estimate adds")
+    };
+    Some(format!(
+        "the statement for this read would be {bytes} bytes, past the {limit} bytes ClickHouse \
+         accepts (max_query_size){counted}; filter the query to fewer Observation events or \
+         spans, select fewer attributes, or raise max_query_size in the telemetry reader's settings"
+    ))
+}
+
 /// What the services list's reads leave of their 30 seconds ([`EVENT_READ_BUDGET`]) for the read
 /// itself once a wait for room is over: they wait the hosted service's 20 seconds and no longer,
 /// whatever the reader's wait, so a login still full then answers busy before those 30 seconds end
@@ -236,6 +273,9 @@ impl ClickHouseTelemetry {
         let pairs = self
             .pairs(read, output, &parameters)
             .map_err(ReadError::Failed)?;
+        if let Some(why) = too_long(&read.sql, ClickHouse::rows_bytes(&read.sql, &pairs), &pairs) {
+            return Err(ReadError::Failed(why));
+        }
         // A failure's text holds no value of the read: a refusal's is its code and name, and the
         // client's own texts leave out the URL, the statement and the rows.
         self.sent(|| self.client.rows(&read.sql, &pairs))
@@ -269,6 +309,9 @@ impl ClickHouseTelemetry {
             .pairs(read, &OUTPUT_SETTINGS, &parameters)
             .map_err(|refused| QueryReadError::other("ScopeRefused", refused))?;
         let sql = format!("{}\nFORMAT JSONCompactEachRowWithNamesAndTypes", read.sql);
+        if let Some(why) = too_long(&sql, ClickHouse::text_bytes(&sql, &pairs), &pairs) {
+            return Err(QueryReadError::other("QueryTooLarge", why));
+        }
         // A refusal's name is the one the client read from ClickHouse's whole answer, before its
         // message was cut; what a log line says of it is that code and name.
         let (answer, summary) = self
@@ -515,6 +558,32 @@ impl TelemetryReader for ClickHouseTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_statement_is_refused_past_the_query_size_the_reader_sends_with_room_for_its_estimate() {
+        let default: [(&str, &str); 0] = [];
+        let raised = [("max_query_size", "300000")];
+        let select = "SELECT 1";
+        let estimate = "EXPLAIN ESTIMATE SELECT 1";
+        assert_eq!(too_long(select, 262_127, &default), None);
+        assert_eq!(too_long(estimate, 262_144, &default), None);
+        assert_eq!(too_long(select, 262_145, &raised), None);
+        assert_eq!(too_long(select, 299_983, &raised), None);
+        assert_eq!(
+            too_long(select, 262_128, &default).unwrap(),
+            "the statement for this read would be 262128 bytes, past the 262144 bytes ClickHouse \
+             accepts (max_query_size) with the 17 bytes its estimate adds; filter the query to \
+             fewer Observation events or spans, select fewer attributes, or raise max_query_size \
+             in the telemetry reader's settings"
+        );
+        assert!(too_long(estimate, 262_145, &default)
+            .unwrap()
+            .starts_with("the statement for this read would be 262145 bytes, past the 262144 bytes ClickHouse accepts (max_query_size);"));
+        assert!(too_long(select, 299_984, &raised).is_some());
+        // The value the reader sends last is the one ClickHouse keeps.
+        let twice = [("max_query_size", "100"), ("max_query_size", "300000")];
+        assert_eq!(too_long(select, 299_983, &twice), None);
+    }
 
     #[test]
     fn raw_and_mixed_attribute_aggregates_use_smaller_blocks_without_changing_their_limits() {

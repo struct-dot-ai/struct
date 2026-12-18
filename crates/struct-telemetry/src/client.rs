@@ -260,11 +260,8 @@ impl ClickHouse {
         sql: &str,
         settings: &[(&str, &str)],
     ) -> Result<Vec<T>, Error> {
-        let mut all = vec![("output_format_json_quote_64bit_integers", "0")];
-        all.extend_from_slice(settings);
-        let body = self
-            .send(&format!("{sql}\nFORMAT JSONEachRow"), &all)
-            .await?;
+        let (sql, all) = rows_request(sql, settings);
+        let body = self.send(&sql, &all).await?;
         body.lines()
             .filter(|line| !line.trim().is_empty())
             .enumerate()
@@ -286,6 +283,21 @@ impl ClickHouse {
         settings: &[(&str, &str)],
     ) -> Result<(String, Option<Summary>), Error> {
         self.answer(sql, settings).await
+    }
+
+    /// The bytes of the statement [`ClickHouse::text`] and [`ClickHouse::text_summarized`] send
+    /// for `sql` with `settings`, after large array parameters move into the request body: what
+    /// ClickHouse's `max_query_size` counts. No request is made.
+    pub fn text_bytes(sql: &str, settings: &[(&str, &str)]) -> usize {
+        let mut query: Vec<(&str, &str)> = ALWAYS.to_vec();
+        query.extend_from_slice(settings);
+        arrays::statement_bytes(sql, &query)
+    }
+
+    /// [`ClickHouse::text_bytes`] for the statement [`ClickHouse::rows`] sends.
+    pub fn rows_bytes(sql: &str, settings: &[(&str, &str)]) -> usize {
+        let (sql, all) = rows_request(sql, settings);
+        ClickHouse::text_bytes(&sql, &all)
     }
 
     async fn send(&self, sql: &str, settings: &[(&str, &str)]) -> Result<String, Error> {
@@ -350,6 +362,17 @@ impl ClickHouse {
             },
         }))
     }
+}
+
+/// What [`ClickHouse::rows`] sends for `sql` with `settings`: the statement, its rows asked for as
+/// JSON lines, and its settings, integers of 64 bits written as numbers.
+fn rows_request<'a>(
+    sql: &str,
+    settings: &[(&'a str, &'a str)],
+) -> (String, Vec<(&'a str, &'a str)>) {
+    let mut all = vec![("output_format_json_quote_64bit_integers", "0")];
+    all.extend_from_slice(settings);
+    (format!("{sql}\nFORMAT JSONEachRow"), all)
 }
 
 /// The HTTP client: each statement answered within `timeout`, its TLS trusting `authorities` as
