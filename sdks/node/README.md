@@ -78,13 +78,34 @@ import { struct } from "@struct-ai/sdk";
 
 struct.init({
   ingestKey: process.env.STRUCT_INGEST_KEY,
-  serviceName: process.env.OTEL_SERVICE_NAME,
+  serviceName: "checkout-api",
   environment: "development",
   endpoint: process.env.STRUCT_INGEST_URL,
   observationRedactAttributes: ["password", "*.password"],
 });
 await struct.ready;
 ```
+
+**Upgrading an app that calls `init()` itself?** Check the service and environment
+your key can read. Omitting an option now lets OpenTelemetry settings supply it.
+The app can start reporting under a different name or receive different Observation
+rules. To keep a specific pair, pass both options as above. A denied request does not
+make the SDK try a different service or environment.
+
+For private spans, logs and Observations, each explicit `init()` option wins:
+
+| Option | If omitted | Default |
+| --- | --- | --- |
+| `serviceName` | `OTEL_SERVICE_NAME`, then `service.name` in `OTEL_RESOURCE_ATTRIBUTES` | `default-agent` |
+| `serviceVersion` | `service.version` in that list | `0.0.0` |
+| `environment` | `deployment.environment.name`, then `deployment.environment` in that list | `development` |
+
+Private telemetry includes both environment keys. An explicit environment sets
+both. If the list gives two different values and you omit the option, both survive
+and the current `.name` key selects the rules. No other list entries are copied
+to the private resource. Inferred values do not override your providers. The
+combined `start` preload still requires a configured service and environment;
+it passes its selected environment explicitly to `init()`.
 
 Already using OpenTelemetry? Keep your providers and use the
 [Struct exporters](#add-struct-to-your-existing-opentelemetry) in place of

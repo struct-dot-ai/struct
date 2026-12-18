@@ -65,7 +65,7 @@ import {
 import { recordSpanError } from "./genai-content.js";
 import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
-import { detectedAttributes } from "./resource.js";
+import { detectedAttributes, privateIdentity } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
 import {
   ERROR_TYPE,
@@ -729,9 +729,8 @@ export class StructSDK {
       loggerProvider,
       meterProvider,
     } = options;
-    const serviceName = explicitServiceName ?? "default-agent";
-    const serviceVersion = explicitServiceVersion ?? "0.0.0";
-    const environment = explicitEnvironment ?? "development";
+    const identity = privateIdentity(explicitServiceName, explicitServiceVersion, explicitEnvironment);
+    const serviceName = identity["service.name"];
     const hasAppTracer = tracerProvider !== undefined;
     const hasAppLogger = loggerProvider !== undefined;
     const hasAppMeter = meterProvider !== undefined;
@@ -764,12 +763,7 @@ export class StructSDK {
         endpoint: this._endpoint,
         ingestKey: typeof ingestKey === "string" ? ingestKey : "",
       };
-      const resourceAttributes = {
-        ...detectedAttributes(),
-        "service.name": serviceName,
-        "service.version": serviceVersion,
-        "deployment.environment": environment,
-      };
+      const resourceAttributes = { ...detectedAttributes(), ...identity };
 
       // Validate each supplied provider independently so any combination works on its own.
       if (hasAppTracer && typeof (tracerProvider as { getTracer?: unknown }).getTracer !== "function") {
@@ -892,7 +886,7 @@ export class StructSDK {
         apiUrl,
         ingestKey: typeof ingestKey === "string" ? ingestKey : "",
         serviceName,
-        environment,
+        environment: identity["deployment.environment.name"],
         resource: resourceAttributes,
       });
     } catch (err) {

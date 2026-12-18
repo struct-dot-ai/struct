@@ -80,7 +80,7 @@ import { struct } from '@struct-ai/sdk';
 
 struct.init({
   ingestKey: process.env.STRUCT_INGEST_KEY,
-  serviceName: process.env.OTEL_SERVICE_NAME,
+  serviceName: 'checkout-api',
   environment: 'production',
   endpoint: process.env.STRUCT_INGEST_URL,
   observationRedactAttributes: ['password', '*.password'],
@@ -89,6 +89,12 @@ await struct.ready;
 ```
 
 Use the same service and environment for both pipelines. This example masks emitted Observation attributes. Configure your logger's redaction separately. In ESM, loading this module before application imports also lets the SDK intercept supported AI library imports.
+
+**Check identity before upgrading.** When calling `struct.init()` yourself, set the service and environment explicitly as above to pin your Observation scope. With the identity fallback, omitted options can change where telemetry appears and which rules apply. Verify the key has access to the intended pair. If denied, the SDK does not try another pair.
+
+For private telemetry and Observations, each explicit option wins. Otherwise, the SDK uses `OTEL_SERVICE_NAME` ahead of `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and reads `service.version` and `deployment.environment.name` (or `deployment.environment`) from that list. The defaults remain `default-agent`, `0.0.0` and `development`. Other entries are not copied into the private resource. This does not override your providers or let the combined preload guess a missing scope.
+
+Struct writes both environment keys. An explicit environment sets both. If you omit it and the list supplies conflicting values, Struct keeps them and uses `deployment.environment.name` for Observation requests. The combined preload passes its selected environment explicitly.
 
 ## Verify the result
 
@@ -445,7 +451,7 @@ Call `struct.init()` once, as early as possible in your process. It never throws
 
 What `struct.init()` creates and runs:
 
-1. **Telemetry providers (private by default):** builds a private `NodeTracerProvider` when `tracerProvider` is omitted, and a private `LoggerProvider` when neither `tracerProvider` nor `loggerProvider` is supplied (when either is supplied, Struct's private logger is built lazily on first Observations health record). Private providers export OTLP/HTTP protobuf to `endpoint` (default: Struct's ingest endpoint; ignores `OTEL_EXPORTER_OTLP_*`), set `service.name`, `service.version`, `deployment.environment`, plus detected `host.*`, `os.type`, and `process.runtime.*` attributes, and never install global OpenTelemetry providers. Passing `meterProvider` delegates `struct.getMeter()` to it without building a private meter provider.
+1. **Telemetry providers (private by default):** builds a private `NodeTracerProvider` when `tracerProvider` is omitted, and a private `LoggerProvider` when neither `tracerProvider` nor `loggerProvider` is supplied (when either is supplied, Struct's private logger is built lazily on first Observations health record). Private providers export OTLP/HTTP protobuf to `endpoint` (default: Struct's ingest endpoint; ignores `OTEL_EXPORTER_OTLP_*`), set `service.name`, `service.version`, `deployment.environment.name` and `deployment.environment`, plus detected `host.*`, `os.type`, and `process.runtime.*` attributes, and never install global OpenTelemetry providers. Passing `meterProvider` delegates `struct.getMeter()` to it without building a private meter provider.
 2. **AI library auto-instrumentation (lazy on Node 22.15+, 24+, 26+):** on Node.js versions with `module.registerHooks()`, `struct.init()` does not eagerly import unused AI libraries. It patches already-loaded CommonJS copies from `Module._cache`, installs lazy `Module._load` and `module.registerHooks()` hooks so enabled libraries are patched when your app loads them, and registers a lazy revocable proxy on `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS` for Vercel AI SDK. In ESM apps, run `struct.init()` before static AI imports (using `node --import ./instrumentation.mjs app.mjs`, Next.js `instrumentation.ts`, or dynamic `import()`). On older supported Node versions without `module.registerHooks()` (`18.19+`, `20.6+`, `22.0`–`22.14`), it falls back to eager patching of enabled libraries:
    - **`@anthropic-ai/sdk`** (`Messages.prototype.create` and `.stream`, plus best-effort `@anthropic-ai/bedrock-sdk` and `@anthropic-ai/vertex-sdk`) — emits `chat {model}` spans with cache-token accounting and streaming tool-use reconstruction. Defers to LangChain when a LangChain `BaseChatModel` owns the call.
    - **`openai`** (`Responses.prototype.create`, including `AzureOpenAI`) — emits `chat {model}` spans with cache and reasoning token accounting and `function_call` linkage. **Non-streaming Responses API calls only:** `responses.create({ stream: true })`, `responses.stream()`, and `chat.completions` are not instrumented and pass through untouched.
