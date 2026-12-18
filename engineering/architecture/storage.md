@@ -272,7 +272,11 @@ on `struct.capture.field_states` read the same encoding as the metadata, for spa
 contribution and of several. On ClickHouse, two encodings of eight strings whose IDs share their
 first 8 bytes, next to 20 more whose names take the read past 64 KiB, return the same names and
 values from lists as a read with an expression for each name, raw and through each-new-row checks
-from a cursor, each event once. Two nine-field span encodings sharing a number, the first named by
+from a cursor, each event once. There the first holds a name static that the second captures, and
+both hold another static that none captures, the first with empty text: the captured slot supplies
+the first name, truncated text included, and a null or missing slot leaves it out rather than read
+the static; the other name is the first's empty static. `EXISTS` and `NOT EXISTS` counts on those
+names and on the shared captured name agree in both reads. Two nine-field span encodings sharing a number, the first named by
 its ninth field and the second by a literal with an ordinary ninth field, return the second's field
 states for a span whose ninth field is null, and `EXISTS` and `NOT EXISTS` count it 1 and 0, in
 both kinds of read. The list path numbers an encoding's place in the catalog with 32 bits, as
