@@ -110,8 +110,11 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   Python SDK on Linux. The Python package's `README.md` and `PYPI.md` run only packaging
   and license checks.
 - Native changes also run native qualification, including macOS and musl wheels. On a PR,
-  a change only under `sdks/python/` skips it; on main and merge groups it runs native
-  qualification too, so a release commit has passed it. For a PR only under
+  a change only under `sdks/python/` skips it; its push to main and merge groups run it.
+  A later commit that selects no native suite does not repeat it, and a green run on
+  that commit does not show native passed. Before a release, confirm native
+  qualification passed on main for every SDK change since the previous release, with the
+  platform results in [Releasing](RELEASING.md). For a PR only under
   `sdks/native/ruby/` the selector requests only gems. The native workflow runs both
   wheels and gems otherwise.
 - Server crates run Rust, database and license checks. Shared codec, language, toolchain
