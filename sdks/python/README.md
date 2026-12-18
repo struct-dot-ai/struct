@@ -736,18 +736,30 @@ it is. It includes a
 `service.instance.id` so replicas stay distinguishable; an ID from
 `OTEL_RESOURCE_ATTRIBUTES` is preserved.
 
-In pre-fork servers (for example `gunicorn --preload`), create host OpenTelemetry
-providers and call `struct.init()` inside each worker (`post_fork`). Alternatively,
-save options with `struct.init(..., defer_start=True)` in the master and call
-`struct.start()` in each worker, after its host OTel setup. Deferred configuration
-creates no telemetry resources; repeated `init()` does not activate it. Call
-`struct.shutdown()` from the worker's exit hook. Preloaded agent/tool decorators
-activate when the worker starts.
+In pre-fork servers (for example `gunicorn --preload`), save options with
+`struct.init(..., defer_start=True)` in the master before it imports decorated
+code, and call `struct.start()` in each worker (`post_fork`), after its host OTel
+setup. Deferred configuration creates no telemetry resources; repeated `init()`
+does not activate it. Call `struct.shutdown()` from the worker's exit hook.
+Agent/tool decorators applied after the deferred `init()` activate when the worker
+starts; decorators applied before any `init()` stay no-ops. An app created in the
+master before `start()` needs its framework instrumentor applied in the worker (for
+example `FlaskInstrumentor.instrument_app(app)`). Calling `struct.init()` in each
+worker instead also works when the worker imports the decorated code and creates the
+app after it.
 
 Forking an already-active telemetry pipeline is not a supported recovery mode:
 child `init()`/`start()` leaves Observations inactive and does not repair inherited
 host provider locks. Active inherited frames can retain objects until exit. The
 first ordinary export from an inherited provider keeps its existing INFO diagnostic.
+In such a child, the exit hook and `struct.shutdown()` flush none of its spans, logs
+or metrics, so it loses what it still holds when it exits. A process that started
+Struct (`init()` without `defer_start=True`, or `start()`) must not fork workers that
+are expected to send, and zero-code launches of a forking server start Struct in the
+process that forks. A deferred `init()` before the fork is safe. Gunicorn, Celery
+(`worker_process_init` / `worker_process_shutdown`) and RQ (a `Worker` subclass that
+starts and shuts down Struct around `perform_job`) setups are in the
+[Python instrumentation guide](../../docs/observability/instrumentation/python.mdx#servers-that-fork-workers).
 
 ### Redaction
 
@@ -870,9 +882,11 @@ struct_sdk.struct.init(ingest_key="pk-...")  # sees the reader and adds no secon
 
 ### Datadog ddtrace
 
-Under `ddtrace-run`, Struct leaves the libraries ddtrace patches to it, and
-`urllib3` beneath `requests` or `botocore`, to avoid duplicate spans and
-conflicting trace headers, and logs one INFO line listing them. AWS clients
+Under `ddtrace-run`, including a zero-code start in front of it
+(`opentelemetry-instrument ddtrace-run …`), Struct leaves the libraries
+ddtrace patches to it, and `urllib3` beneath `requests` or `botocore`, to
+avoid duplicate spans and conflicting trace headers, and logs one INFO line
+listing them. AWS clients
 are the exception: Struct still records every botocore and aiobotocore
 operation, and the AWS instrumentors it turns on propagate nothing (no trace
 header, nothing in SNS message attributes or Lambda payloads), so Datadog's
@@ -885,6 +899,16 @@ from ddtrace 4.17.0. With `DD_TRACE_OTEL_ENABLED=true`,
 ddtrace's OpenTelemetry provider isn't the OpenTelemetry SDK, so Struct attaches no
 span exporter to it. AI spans go to Struct on Struct's own provider, and Struct installs
 its provider for metrics and logs if you left those unset.
+
+`DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` and `DD_METRICS_OTEL_ENABLED` need
+ddtrace 4.1.0 or later. With earlier releases, `DD_TRACE_OTEL_ENABLED` makes Struct
+drop the `struct.tool()` spans inside `struct.agent()`, and the logs or metrics setting
+can make some app HTTP requests fail with
+`AttributeError: 'int' object has no attribute 'sampled'` (seen with 3.19.9 and
+4.0.4). When your code starts ddtrace itself, `import ddtrace.auto` (or
+`ddtrace.patch_all()`) must come before `struct.init()`, or before `struct.start()`
+after a deferred `init()`; in the other order both tracers instrument the same
+libraries.
 
 ### Zero-code activation
 

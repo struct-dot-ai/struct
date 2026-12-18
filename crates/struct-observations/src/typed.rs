@@ -155,14 +155,19 @@ pub fn rowbinary_string(text: &str) -> Vec<u8> {
 
 /// The `INSERT` statement for `table` with these columns, in the format the body uses.
 pub fn insert_statement(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
+    format!(
+        "{} FORMAT RowBinaryWithNamesAndTypes",
+        insert_into(database, table, columns)
+    )
+}
+
+/// `INSERT INTO` `table` with these columns' names, without a source or format.
+pub(crate) fn insert_into(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
     let names: Vec<String> = columns
         .iter()
         .map(|(name, _)| format!("`{name}`"))
         .collect();
-    format!(
-        "INSERT INTO `{database}`.`{table}` ({}) FORMAT RowBinaryWithNamesAndTypes",
-        names.join(", ")
-    )
+    format!("INSERT INTO `{database}`.`{table}` ({})", names.join(", "))
 }
 
 // ---------------------------------------------------------------------------------------------
