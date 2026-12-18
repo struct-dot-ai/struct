@@ -7,10 +7,14 @@ on:
   push:
     branches: [main]
 concurrency:
-  # Only new pushes to the same PR share a group. Keep manual retries and other events independent.
+  # New pushes to the same PR cancel its older run. Pushes to main share one group without
+  # cancelling: the running build finishes and only the newest waiting push runs after it.
+  # Keep manual retries and merge queue entries independent.
   group: >-
-    ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
-      && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+    ${{ github.workflow }}-${{ github.run_attempt != '1' && github.run_id
+      || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number)
+      || github.event_name == 'push' && 'main'
+      || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
@@ -18,6 +22,10 @@ jobs:
   scope:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Read earlier main runs to find the last commit CI tested.
+      actions: read
     outputs:
       docs: ${{ steps.paths.outputs.docs }}
       rust: ${{ steps.paths.outputs.rust }}
@@ -35,10 +43,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # A waiting main run replaced by a newer push never runs, so compare with the last
+      # main commit whose run finished, not just the previous push.
+      - id: push
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_push_base.py >> "$GITHUB_OUTPUT"
       - id: paths
         env:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || steps.push.outputs.base }}
         run: python3 .github/scripts/ci_scope.py >> "$GITHUB_OUTPUT"
       - name: Validate workflow changes
         if: steps.paths.outputs.workflows == 'true'
@@ -52,6 +67,7 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -shellcheck="" -pyflakes=""
       - run: python3 -m unittest discover -s .github/scripts -p 'test_release*.py'
+      - run: python3 -m unittest discover -s .github/scripts -p 'test_ci_*.py'
       - run: python3 docs-tests/check_guides.py
       - name: Validate engineering pages and review helpers
         run: |

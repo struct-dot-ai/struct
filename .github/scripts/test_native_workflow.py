@@ -15,6 +15,7 @@ CONFIG = yaml.safe_load(WORKFLOW.read_text())
 JOBS = CONFIG["jobs"]
 LOCKS = JOBS["lockfile"]
 GEMS = JOBS["verify-gems"]
+MAC_GEMS = JOBS["verify-gems-macos"]
 MACS = ("arm64-darwin", "x86_64-darwin")
 MINORS = CONFIG["env"]["RUBY_MINORS"].split(",")
 
@@ -37,14 +38,36 @@ class NativeWorkflowTests(unittest.TestCase):
             self.assertEqual(option["type"], "boolean")
             self.assertIs(option["default"], True)
             for job in roots:
-                needs = ["checks", "fallback"] if job == "native" else "checks"
-                self.assertEqual(JOBS[job]["needs"], needs)
+                self.assertEqual(JOBS[job]["needs"], "checks")
                 self.assertEqual(JOBS[job]["if"], f"toJSON(inputs.{family}) != 'false'")
-        for job in ("verify", "verify-musl", "check-dist"):
+        for job in ("verify", "verify-musl"):
             self.assertCountEqual(JOBS[job]["needs"], ["fallback", "native"])
+        self.assertCountEqual(JOBS["check-dist"]["needs"], ["fallback", "native", "native-macos"])
         self.assertCountEqual(JOBS["verify-gems"]["needs"], ["generic", "cross"])
-        self.assertEqual(LOCKS["needs"], "verify-gems")
-        self.assertCountEqual(JOBS["receipt"]["needs"], ["ruby-tests", "verify-gems", "lockfile"])
+        self.assertEqual(LOCKS["needs"], "verify-gems-macos")
+        self.assertCountEqual(
+            JOBS["receipt"]["needs"], ["ruby-tests", "verify-gems", "verify-gems-macos", "lockfile"]
+        )
+
+    def test_macs_start_after_the_same_work_passes_on_linux(self):
+        for linux, mac, needs in (
+            ("native", "native-macos", ["fallback", "native"]),
+            ("qualify", "qualify-macos", "qualify"),
+            ("verify-gems", "verify-gems-macos", "verify-gems"),
+        ):
+            with self.subTest(job=mac):
+                self.assertEqual(JOBS[mac]["needs"], needs)
+                self.assertEqual(JOBS[mac].get("if"), JOBS[linux].get("if"))
+                self.assertEqual(JOBS[mac].get("env"), JOBS[linux].get("env"))
+                self.assertEqual(JOBS[mac]["timeout-minutes"], JOBS[linux]["timeout-minutes"])
+                self.assertIs(JOBS[mac]["steps"], JOBS[linux]["steps"])
+                matrix = JOBS[mac]["strategy"]["matrix"]
+                runners = [entry.get("runner") or entry["target"]["runner"] for entry in matrix["include"]]
+                self.assertTrue(runners and all(runner.startswith("macos-") for runner in runners), runners)
+        for job, config in JOBS.items():
+            if job.endswith("-macos"):
+                continue
+            self.assertNotIn("macos-", str({key: value for key, value in config.items() if key != "steps"}), job)
 
     def test_both_locks_for_every_linux_target_and_minor(self):
         matrix = LOCKS["strategy"]["matrix"]
@@ -118,8 +141,8 @@ esac
                     self.assertIn(f"sha256={digest}", (lock / "Gemfile.lock").read_text())
 
     def test_each_mac_installs_its_own_wheels_on_every_supported_python(self):
-        native = JOBS["native"]
-        macs = [entry["runner"] for entry in native["strategy"]["matrix"]["include"] if entry["runner"].startswith("macos")]
+        native = JOBS["native-macos"]
+        macs = [entry["runner"] for entry in native["strategy"]["matrix"]["include"]]
         self.assertEqual(macs, ["macos-15", "macos-15-intel"])
         built = native["steps"][1]["with"]["python-version"].split()
         install = step("native", "Install from the macOS and fallback wheels and check the wheel each Python picked")
@@ -137,7 +160,7 @@ esac
         self.assertEqual(matrix["ruby"], MINORS)
         self.assertFalse([target for target in matrix["target"] if "darwin" in target["name"]])
         self.assertEqual(
-            [(entry["ruby"], entry["target"]["name"]) for entry in matrix["include"]],
+            [(entry["ruby"], entry["target"]["name"]) for entry in MAC_GEMS["strategy"]["matrix"]["include"]],
             [("all", mac) for mac in MACS],
         )
         rubies = [s for s in GEMS["steps"] if s.get("uses", "").startswith("ruby/setup-ruby@")]

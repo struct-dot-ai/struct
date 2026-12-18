@@ -20,7 +20,7 @@ Run the **Release** workflow manually on a reviewed commit. Enter the component 
 
 ## After cutover approval
 
-Publish a stable GitHub Release for one protected tag on a reviewed main commit. Publishing the release selects what to upload; no repository variables are involved. Pushing a tag alone never uploads. The job requires a matching source version and successful main CI. Another release manager compares the candidate with the release plan before approving the protected job. The person who published the release cannot approve it.
+Publish a stable GitHub Release for one protected tag on a reviewed main commit. Publishing the release selects what to upload; no repository variables are involved. Pushing a tag alone never uploads. The job requires a matching source version and a successful main CI run on that commit (a main run replaced by a newer push has none; see [When you push another commit](VERIFYING.md#when-you-push-another-commit)). Another release manager compares the candidate with the release plan before approving the protected job. The person who published the release cannot approve it.
 
 Only the upload jobs can request a registry identity. They receive the candidate by artifact ID, verify the checksums and complete file list, and never check out the project. npm stages under `candidate`. PyPI stable files become available immediately. The image job preserves the index digest for both version tags. No job promotes `latest`.
 

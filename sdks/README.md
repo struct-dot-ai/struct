@@ -40,9 +40,11 @@ gem index and bundle. CI attempts both architectures even if one lockfile is
 missing, has an invalid source or fails checksum preparation. Both installs and
 their checks must pass before CI produces the gem receipt.
 
-macOS runners are scarce, so each Mac does all of its own install checks in one job. The
-Mac that builds the Python wheels installs them, alongside the pure-Python fallback
-wheel, in a fresh environment for each supported Python. Each Python must pick the
-compiled wheel. One gem job per Mac checks every supported Ruby minor in turn, each Ruby
-with its own gems and Bundler. It keeps going after a failure, so one run reports every
-minor that fails. Linux installs keep one job per interpreter or Ruby minor.
+macOS runners are scarce, so each Mac does all of its own install checks in one job.
+Each macOS job starts only after the same work passes on Linux: the wheel builds, native
+qualification and the gem checks. The Mac that builds the Python wheels installs them,
+alongside the pure-Python fallback wheel, in a fresh environment for each supported
+Python. Each Python must pick the compiled wheel. One gem job per Mac checks every
+supported Ruby minor in turn, each Ruby with its own gems and Bundler. It keeps going
+after a failure, so one run reports every minor that fails. Linux installs keep one job
+per interpreter or Ruby minor.

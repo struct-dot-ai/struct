@@ -52,7 +52,13 @@ verified, CI also runs all suites. A selected suite must pass.
 
 A new push cancels older automatic CI runs on the same PR, including CLI contract checks.
 Check the results for the latest commit. Manual retries run independently, as do
-checks on other PRs, pushes to `main` and merge queue entries.
+checks on other PRs and merge queue entries.
+
+Pushes to `main` run one at a time and never cancel a running build. While one runs,
+only the newest push waits; a newer push replaces an older waiting run, which then shows
+as cancelled. The next run compares with the last `main` commit whose run finished, so
+it selects the suites for every change it covers. A replaced commit has no CI result of
+its own. Release a newer commit, or rerun that commit's CI if it must be released.
 
 ## Try the codec example
 

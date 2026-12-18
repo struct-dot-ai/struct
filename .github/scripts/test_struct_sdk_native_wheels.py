@@ -301,7 +301,7 @@ class PlatformTests(unittest.TestCase):
             + [("ubuntu-latest", version, "fallback") for version in ("3.10", "3.14t", "3.15")],
         )
         # Each Mac installs the wheels it built, on every supported interpreter.
-        self.assertCountEqual(re.findall(r"- { name: macos-[^,]+, runner: (\S+) }", workflow), mac)
+        self.assertCountEqual(re.findall(r"- { name: macos-[^,]+, runner: ([^,]+), arch:", workflow), mac)
         self.assertIn(f"for version in {' '.join(versions)}; do", workflow)
         musl = re.findall(r"- { runner: (\S+), image: '([^']+)', expect: native }", workflow)
         images = ["alpine:3.22", *(f"python:{version}-alpine" for version in versions)]
