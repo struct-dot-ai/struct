@@ -100,18 +100,21 @@ impl<A: Admission> Ingest<A> {
 }
 
 /// Every `TOTALS_INTERVAL`: the `Telemetry totals` lines and admission's lines for the same
-/// window, then a warning for requests refused at capacity and admission's refusals, then one for
-/// log lines dropped, each only when some were since the last one.
+/// window, then a warning for requests refused at capacity, one for batches refused for a full
+/// queue and admission's refusals, then one for log lines dropped, each only when some were since
+/// the last one.
 pub async fn log_totals_every<A: Admission>(state: Arc<Ingest<A>>, dropped_lines: ErrorCounter) {
     let mut tick = tokio::time::interval_at(Instant::now() + TOTALS_INTERVAL, TOTALS_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reported = 0;
     let mut refusals_reported = 0;
+    let mut queue_full_reported = 0;
     loop {
         tick.tick().await;
         log_totals(&state);
         state.admission.report_totals();
         refusals_reported = log_refusals(&state, refusals_reported);
+        queue_full_reported = log_queue_full_refusals(&state, queue_full_reported);
         state.admission.report_refusals();
         let dropped = dropped_lines.dropped_lines();
         if dropped > reported {
@@ -124,6 +127,22 @@ pub async fn log_totals_every<A: Admission>(state: Arc<Ingest<A>>, dropped_lines
             reported = dropped;
         }
     }
+}
+
+/// WARN `Observation batches refused: the queue is full` if `admit` refused any batch request
+/// for a full queue since `reported`, the total the last line gave. Returns the total now
+/// reported.
+pub fn log_queue_full_refusals<A: Admission>(state: &Ingest<A>, reported: u64) -> u64 {
+    let refused = state.refused_queue_full.load(Ordering::Relaxed);
+    if refused > reported {
+        warn!(
+            target: LOG_TARGET,
+            refused = refused - reported,
+            refused_total = refused,
+            "Observation batches refused: the queue is full"
+        );
+    }
+    refused
 }
 
 /// WARN `Requests refused at capacity` if `admit` refused any request since `reported`, the total
