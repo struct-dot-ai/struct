@@ -37,9 +37,11 @@
 //! planning time varies by about its own size from one statement to the next, so a window whose time
 //! past it is no more than it again gives no rate: its rows are too few to tell from the variation.
 //! Such a window took at most twice the fixed cost, and the next grows from it as a window with no
-//! rate does, under the byte cap. When no window gave a rate and less than a window's
-//! [`WINDOW_SECONDS`] is left, the next is also no wider than the seconds it may take allow at the
+//! rate does, under the byte cap. When no window gave a rate, the next is also no wider than the
+//! seconds it may take ([`WINDOW_SECONDS`], or half the time left when that is less) allow at the
 //! time the timed windows took a microsecond of range, planning included, or the last one's if more.
+//! The rest read at once because its rows are few is held to that only when less than
+//! [`WINDOW_SECONDS`] is left.
 //!
 //! When the estimate doesn't say how long it took, the walk can't take the planning off: a rate per
 //! microsecond of range, measured over wide windows, spreads it thin, and a narrower window would
@@ -406,9 +408,11 @@ impl TimeWalk {
                 out.push(width);
             }
         }
-        // Short of time, with every window's time no more than planning: the time each took, its
-        // planning included, still bounds what a window of its range costs.
-        if total < WINDOW_SECONDS && self.rate(What::Seconds, Per::Microsecond)?.is_none() {
+        // With every window's time no more than planning: the time each took, its planning
+        // included, still bounds what a window of its range costs. The rest read at once is
+        // bounded by its rows instead, unless time is short.
+        let bounded = total < WINDOW_SECONDS || !self.rest_at_once;
+        if bounded && self.rate(What::Seconds, Per::Microsecond)?.is_none() {
             if let Some(per_us) = self.whole_rate()? {
                 out.push(whole(total / per_us, f64::floor)?);
             }
@@ -1247,6 +1251,25 @@ mod tests {
             walk.estimated(Some(5_900_000), Some(0.6)).unwrap();
             let next = walk.next(0, 3, Some(left)).unwrap().unwrap();
             assert_eq!(minutes_of(&next), minutes, "{left} s left");
+        }
+    }
+
+    #[test]
+    fn a_window_whose_time_gives_no_rate_is_bounded_at_exactly_its_six_seconds() {
+        // An hour of 100,000 rows a minute at 100 bytes, each minute 0.1 s of planning and 7.9 s
+        // of rows. The first minute took 8 s, and the estimate of the rest 6 s, so the minute's time
+        // past planning gives no rate. Whether the next window may take a little under 6 s, exactly
+        // 6 s or 6 s of more time left, the time per microsecond the minute took holds it to a
+        // minute, under 30 s; four minutes would take 31.7 s.
+        for left in [11.9, 12.0, 12.1, 46.0] {
+            let mut walk = TimeWalk::start(Span::window(at(T), HOUR).unwrap(), true, None);
+            walk.next(0, 3, Some(60.0)).unwrap().unwrap();
+            walk.record(Some(100_000), Some(10_000_000), Some(8.0));
+            walk.estimated(Some(5_900_000), Some(6.0)).unwrap();
+            let next = walk.next(0, 3, Some(left)).unwrap().unwrap();
+            let minutes = minutes_of(&next);
+            assert_eq!(minutes, 1.0, "{left} s left");
+            assert!(0.1 + 7.9 * minutes < CLICKHOUSE_MAX_EXECUTION_TIME_SECONDS);
         }
     }
 

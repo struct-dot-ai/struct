@@ -141,9 +141,11 @@ route's 60 seconds. The estimate plans the same statements and reads no data, so
 ClickHouse says it took is taken off each window's time before its rate per row is worked out.
 Planning time varies by about its own size between statements, so if a window's elapsed time after
 subtracting planning time is no greater than that planning time, its timing sample is ignored and
-the next window grows as if no rate were known. When every sample so far is ignored and less than a
-window's 6 seconds is left, the next window is also no wider than the time left allows at the pace
-the timed windows took, planning included. A fixture on ClickHouse reads an hour of 100,000 logs a
+the next window grows as if no rate were known. When every sample so far is ignored, the next window
+is also no wider than the time it may take allows at the pace the timed windows took, planning
+included: 6 seconds, or half the time left when that is less. That holds at exactly 6 seconds too.
+The rest of the range read at once because its rows are few is held to that pace only when less than
+6 seconds is left. A fixture on ClickHouse reads an hour of 100,000 logs a
 minute, 100 bytes each, through a reader that takes 0.6 seconds to plan a statement and half a
 second for a minute's rows. The newest minute holds no match and the next minute holds four. With a
 3.2 second budget, the first minute and the estimate leave 1.5 seconds. The next window is a minute
@@ -158,6 +160,15 @@ does. The same fixture with an estimate that takes 1.2 seconds, longer than the 
 a 20 second budget reads a four-minute second window in 2.64 seconds and finishes in 4.96 seconds,
 through the query route too, with the reference's rows and cursor. Taken as cheap, the remaining
 59 minutes were one window modeled at 30.1 seconds, and the run failed at its budget.
+
+A sample can be ignored with a whole minute's budget too. The same hour, read through a reader that
+plans in 0.1 seconds and takes 7.9 more for a minute's rows, with an estimate that takes 6 seconds,
+gives no rate after its first minute of about 8 seconds, while the next window may take exactly 6
+seconds. The next window is a minute, and the run and the query route each finish in about 23 of
+their 60 seconds with the reference's rows and cursor. The reader stops a statement at its
+`max_execution_time`, as ClickHouse does, and no statement reaches it. When only a budget under 6
+seconds was held to that pace, the next window was four minutes, modeled at 31.7 seconds, and
+ClickHouse's 30 second limit stopped it.
 
 When the estimate does not say how long it took, the planning cannot be taken off. A rate per
 microsecond of range measured over wide windows spreads that planning thin, so a narrower window,
@@ -178,6 +189,8 @@ See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`,
 `short_of_time_a_window_all_planning_still_bounds_the_next`,
 `an_estimate_slower_than_the_first_window_does_not_make_the_rest_cheap`,
 `an_estimate_slower_than_the_first_window_leaves_the_rest_in_bounded_windows`,
+`a_window_whose_time_gives_no_rate_is_bounded_at_exactly_its_six_seconds`,
+`a_first_minute_that_gives_no_rate_holds_the_next_window_under_the_statement_limit`,
 `a_window_whose_timing_is_all_planning_still_fits_a_short_budget`,
 `dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse_s_own_summaries_do` and
 `field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields`.
