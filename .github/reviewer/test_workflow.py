@@ -105,6 +105,9 @@ class Workflow(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 self.rehearse(Path(tmp), root, event_sha, base, large, "missing-live-path", advance=ancestor)
 
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "missing-decision-path", advance=ancestor)
+
             # Advance main across shared consumers, including engineering rules.
             # Each fixture exercises both cached and refreshed GitHub base SHAs.
             for reviewed, changed in (
@@ -156,10 +159,16 @@ class Workflow(unittest.TestCase):
         api.pr["head"]["sha"] = head
         api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
-        if case in ("smaller-live-diff", "missing-live-path"):
+        smaller = case in ("smaller-live-diff", "missing-live-path", "missing-decision-path")
+        if smaller:
             api.pr["base"]["sha"] = advance
-        if case == "missing-live-path":
+        if case in ("missing-live-path", "missing-decision-path"):
             api.rows["pulls/3/files"][0]["filename"] = "cli/different.ts"
+        if case == "missing-decision-path":
+            api.rows["pulls/3/reviews"].append(dict(
+                id=7, user=dict(login="example[bot]", type="Bot"), commit_id=head,
+                state="APPROVED", body="",
+            ))
         if RELEASE in (reviewed, changed):
             patch_text = subprocess.check_output(
                 ["git", "diff", f"{base}...{head}", "--", reviewed], cwd=root, text=True,
@@ -205,7 +214,7 @@ class Workflow(unittest.TestCase):
                 api.pr["head"]["sha"] = "f" * 40
             outcome = {}
             if case != "cancel":
-                mode = "approve" if case in ("smaller-live-diff", "missing-live-path") else "feedback"
+                mode = "approve" if smaller else "feedback"
                 settings = dict(STRUCT_REVIEW_MODE=mode,
                                 APP_SLUG="example", REVIEW_BASE=base)
                 outcome = stage(run.entrypoint, "collect", REVIEW_HEAD=start["target"], **settings)
@@ -215,6 +224,13 @@ class Workflow(unittest.TestCase):
                     result = sample_result(base, head)
                     if case == "missing-live-path":
                         result["findings"] = [finding("INFO", reviewed)]
+                    if case == "missing-decision-path":
+                        result["decisions"] = [dict(
+                            key="timeout", kind="product", title="Timeout",
+                            before="Fixed", after="Configurable", confirmation_comment_id=0,
+                            confirmation_quote="", path=reviewed, line=1,
+                        )]
+                        result["requirements"][0].update(change="changed", decision_key="timeout")
                     (tmp / "codex-output.json").write_text(json.dumps(result))
                     stage(run.entrypoint, "validate", **settings)
                     if case != "fresh":
@@ -224,7 +240,8 @@ class Workflow(unittest.TestCase):
                         if case == "push-after-analysis":
                             api.pr["head"]["sha"] = "f" * 40
                         api.rows.pop("pulls/3/files")
-                    publish.return_value = dict(id=8, commit_id=head, state="COMMENTED")
+                    state = "CHANGES_REQUESTED" if case == "missing-decision-path" else "COMMENTED"
+                    publish.return_value = dict(id=8, commit_id=head, state=state)
                     outcome = stage(run.entrypoint, "deliver", REVIEW_TOKEN="fixture",
                                     ISSUED_APP_SLUG="example", **settings)
             stage(status.main, "finish", TARGET=start["target"], COMMENT_ID="80",
@@ -239,7 +256,12 @@ class Workflow(unittest.TestCase):
             if delivered:
                 publish.assert_called_once()
                 fields = publish.call_args.args[-1]
-                self.assertEqual((fields["commit_id"], fields["event"]), (head, "COMMENT"))
+                expected = "REQUEST_CHANGES" if case == "missing-decision-path" else "COMMENT"
+                self.assertEqual((fields["commit_id"], fields["event"]), (head, expected))
+                if case == "missing-decision-path":
+                    self.assertIn("I confirm P1.", fields["body"])
+                    self.assertIn("| Behavior verified |", fields["body"])
+                    self.assertFalse(fields["comments"])
                 self.assertIn(base, fields["body"])
                 if case == "smaller-live-diff":
                     self.assertIn("The PR snapshot is incomplete", fields["body"])

@@ -158,7 +158,7 @@ def prepare_source(root, directory):
         if set(paths) != captured:
             # A pinned location may have vanished from the live file list.
             # Preserve all findings and their locations in the review body.
-            data.update(incomplete=True, summary_only=True, files=[])
+            data.update(incomplete=True, summary_only=True, files=[], pinned_paths=paths)
             placement.write_text(json.dumps(saved))
         elif not data.get("incomplete"):
             stats = git("diff", "--no-ext-diff", "--no-textconv", "--find-renames",
