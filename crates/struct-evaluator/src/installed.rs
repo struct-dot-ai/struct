@@ -17,6 +17,6 @@ pub mod settings;
 mod saves;
 
 pub use process::{
-    build, build_charted, config, run, run_until, senders, BuiltEvaluator, CLEANUP_JOB,
+    build, build_with, config, run, run_until, senders, BuiltEvaluator, CardSources, CLEANUP_JOB,
 };
 pub use settings::Settings;

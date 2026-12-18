@@ -55,7 +55,8 @@ when a reminder is due.
 
 A Slack receiver gets Struct's alert card where the hosted service would post one and this release
 has it: a firing of the threshold family on a condition monitor whose groups don't roll up into one
-card. The delivery's sender runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
+card, or on a monitor made from one of the installation's templates, whose card is worded with the
+template's display name from the API's template catalog. The delivery's sender runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
 posts the card on the page; at each reminder the checks offer, it edits the card with the current
 value and replies in its thread when the reminder is this receiver's (its interval passed) or the
 value got worse; and it closes the card in place on the all-clear, except for a monitor deleted or
