@@ -160,6 +160,11 @@ impl InProcessQueue {
         self.max_bytes - self.room.available_permits()
     }
 
+    /// Whether the records queued cost at least `percent` of what the queue may hold.
+    pub fn is_at_least(&self, percent: usize) -> bool {
+        self.queued_bytes() as u128 * 100 >= self.max_bytes as u128 * percent as u128
+    }
+
     /// Whether the receiving half has been dropped.
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
@@ -291,6 +296,25 @@ mod tests {
         assert_eq!(queue.queued_bytes(), empty);
         drop(records.recv().await.unwrap());
         assert_eq!(queue.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_queue_is_at_a_share_once_its_records_cost_that_share_and_not_before() {
+        let one = record_cost(TOPIC, &[], b"");
+        let (queue, mut records) = channel(10 * one, Duration::from_millis(100));
+        for _ in 0..8 {
+            queue.send(TOPIC, &[], b"").await.unwrap();
+        }
+        assert!(queue.is_at_least(80));
+        assert!(!queue.is_at_least(90), "80% is below 90%");
+        queue.send(TOPIC, &[], b"").await.unwrap();
+        assert!(queue.is_at_least(90), "90% is at 90%");
+        assert!(!queue.is_at_least(91));
+        // A record the consumer still holds is still counted; one it drops is not.
+        let taken = records.recv().await.unwrap();
+        assert!(queue.is_at_least(90));
+        drop(taken);
+        assert!(!queue.is_at_least(90));
     }
 
     #[tokio::test(start_paused = true)]

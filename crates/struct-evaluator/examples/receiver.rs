@@ -23,6 +23,15 @@
 //! when a process is killed), a client that goes away meanwhile written down as `closed_by_client`, and
 //! `ratelimit <seconds>` answers the next request 429 with `Retry-After: <seconds>` and sets the mode
 //! back to `ok`.
+//!
+//! It also stands in for the Slack calls the alert card's chart makes, answered as Slack answers
+//! them and kept in the journal with `"files": true` (none takes a line of `slack-answers`):
+//! `auth.test` names the token's scopes in `x-oauth-scopes`, `<directory>/slack-scopes` when it
+//! exists, else `chat:write,files:write,files:read`; `files.getUploadURLExternal` gives an upload
+//! address on this receiver, where the bytes are kept as `<directory>/uploads/<file id>.png`;
+//! `files.completeUploadExternal` finishes the upload; `files.info` names the file's `mimetype`,
+//! `image/png` from `<directory>/files-ready-ms` milliseconds (default 500) after the upload was
+//! finished and empty before, as Slack's processing goes; and `files.delete` deletes it.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -169,6 +178,109 @@ fn record(dir: &Path, entry: serde_json::Value) {
     }
 }
 
+/// Slack's answer to a call of the chart's (`auth.test`, the `files.*` methods, the upload address it
+/// gives): its status, extra headers and body; `None` for any other request.
+fn files(
+    dir: &Path,
+    path: &str,
+    host: Option<String>,
+    body: &[u8],
+) -> Option<(u16, String, String)> {
+    let uploads = dir.join("uploads");
+    let form: std::collections::HashMap<String, String> = url::form_urlencoded::parse(body)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let ok = |value: serde_json::Value| Some((200, String::new(), value.to_string()));
+    let missing = || ok(serde_json::json!({"ok": false, "error": "file_not_found"}));
+    let id_ok = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    if let Some(id) = path.strip_prefix("/slack-upload/") {
+        if !id_ok(id) {
+            return Some((404, String::new(), String::new()));
+        }
+        let _ = std::fs::create_dir_all(&uploads);
+        let _ = std::fs::write(uploads.join(format!("{id}.png")), body);
+        return Some((200, String::new(), String::new()));
+    }
+    let method = path.rsplit('/').next().unwrap_or_default();
+    match method {
+        "auth.test" => {
+            let scopes = std::fs::read_to_string(dir.join("slack-scopes"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "chat:write,files:write,files:read".to_string());
+            Some((
+                200,
+                format!("x-oauth-scopes: {scopes}\r\n"),
+                serde_json::json!({"ok": true, "team": "Stand-in", "user": "struct"}).to_string(),
+            ))
+        }
+        "files.getUploadURLExternal" => {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let id = format!(
+                "F0PROOF{:04}",
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let host = host.unwrap_or_else(|| "127.0.0.1".to_string());
+            ok(serde_json::json!({
+                "ok": true,
+                "upload_url": format!("https://{host}/slack-upload/{id}"),
+                "file_id": id,
+            }))
+        }
+        "files.completeUploadExternal" => {
+            let listed: serde_json::Value = form
+                .get("files")
+                .and_then(|files| serde_json::from_str(files).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let mut done = Vec::new();
+            for file in listed.as_array().into_iter().flatten() {
+                let id = file["id"].as_str().unwrap_or_default();
+                if !id_ok(id) || !uploads.join(format!("{id}.png")).exists() {
+                    return missing();
+                }
+                let _ = std::fs::write(
+                    uploads.join(format!("{id}.complete")),
+                    chrono::Utc::now().timestamp_millis().to_string(),
+                );
+                done.push(serde_json::json!({"id": id, "title": file["title"]}));
+            }
+            ok(serde_json::json!({"ok": true, "files": done}))
+        }
+        "files.info" => {
+            let id = form.get("file").cloned().unwrap_or_default();
+            if !id_ok(&id) {
+                return missing();
+            }
+            let Ok(finished) = std::fs::read_to_string(uploads.join(format!("{id}.complete")))
+            else {
+                return missing();
+            };
+            let ready_ms: i64 = std::fs::read_to_string(dir.join("files-ready-ms"))
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+                .unwrap_or(500);
+            let finished: i64 = finished.trim().parse().unwrap_or(0);
+            let ready = chrono::Utc::now().timestamp_millis() >= finished + ready_ms;
+            ok(serde_json::json!({
+                "ok": true,
+                "file": {"id": id, "mimetype": if ready { "image/png" } else { "" }},
+            }))
+        }
+        "files.delete" => {
+            let id = form.get("file").cloned().unwrap_or_default();
+            if !id_ok(&id) || !uploads.join(format!("{id}.png")).exists() {
+                return missing();
+            }
+            let _ = std::fs::rename(
+                uploads.join(format!("{id}.png")),
+                uploads.join(format!("{id}.deleted.png")),
+            );
+            let _ = std::fs::remove_file(uploads.join(format!("{id}.complete")));
+            ok(serde_json::json!({"ok": true}))
+        }
+        _ => None,
+    }
+}
+
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -212,6 +324,38 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
             .map(|token| token.trim().to_string())
     });
     let bearer = token.is_some();
+    let path = request_line
+        .split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    if let Some((status, headers, answer)) = files(dir, &path, header("host"), &body) {
+        let mut logged = serde_json::json!({
+            "at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "request": request_line,
+            "files": true,
+            "bearer": bearer,
+            "outcome": status.to_string(),
+            "bytes": body.len(),
+            "answer": serde_json::from_str::<serde_json::Value>(&answer).unwrap_or(serde_json::Value::Null),
+        });
+        if !path.starts_with("/slack-upload/") {
+            logged["form"] = serde_json::Value::Object(
+                url::form_urlencoded::parse(&body)
+                    .map(|(k, v)| (k.into_owned(), serde_json::Value::String(v.into_owned())))
+                    .collect(),
+            );
+        }
+        record(dir, logged);
+        let reply = format!(
+            "HTTP/1.1 {status} Stand-in\r\nContent-Type: application/json\r\n{headers}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
     let slack = request_line
         .split(' ')
         .nth(1)
@@ -305,8 +449,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, dir: &Path) {
         let _ = stream.shutdown().await;
         return;
     }
-    let path = request_line.split(' ').nth(1).unwrap_or_default();
-    let failing = mode == "fail" || mode.strip_prefix("fail ") == Some(path);
+    let failing = mode == "fail" || mode.strip_prefix("fail ") == Some(path.as_str());
     let status = if failing {
         503
     } else if let Some(seconds) = mode

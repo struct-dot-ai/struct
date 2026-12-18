@@ -11,16 +11,18 @@ use std::time::Duration;
 
 use axum::Router;
 use sqlx::PgPool;
-use struct_api::accounts::{AccountStore, Accounts, AccountsConfig, MemoryAccounts};
+use struct_api::accounts::{AccountNames, AccountStore, Accounts, AccountsConfig, MemoryAccounts};
 use struct_api::auth::signing::SigningSecret;
 use struct_api::dashboards::{Dashboards, DashboardsConfig};
 use struct_api::group_tests::{GroupTests, NotifyGroupTestSender};
 use struct_api::observations::artifacts::Builder;
 use struct_api::observations::{Observations, ObservationsConfig};
 use struct_api::routes::monitor_evaluations::Evaluations;
+use struct_api::saved_queries::{SavedQueries, SavedQueriesConfig};
 use struct_api::store::dashboards::{DashboardStore, MemoryDashboards};
 use struct_api::store::evaluations::MemoryEvaluationStore;
 use struct_api::store::monitoring::{Monitoring, SaveChecks, SystemResolver};
+use struct_api::store::saved_queries::{MemorySavedQueries, SavedQueryStore};
 use struct_api::store::slos::{MemorySloStore, Slos};
 use struct_api::store::telemetry::{ClickHouseTelemetry, Telemetry};
 use struct_api::store::KeyStore;
@@ -30,6 +32,7 @@ use struct_api::time::SystemClock;
 use struct_api::{AccountSignIn, ApiConfig, App, AppParts, InstallationKeys};
 use struct_mcp::McpConfig;
 use struct_store::dashboards::PgDashboardStore;
+use struct_store::saved_queries::PgSavedQueryStore;
 use struct_store::PgAccountStore;
 use struct_store::{
     PgEvaluationStore, PgMonitorStore, PgObservations, PgSloStore, Schema, SloTurns,
@@ -170,6 +173,15 @@ pub fn with_stores(
         Some(pool) => Arc::new(PgAccountStore::new(pool.clone(), schema.clone())),
         None => Arc::new(MemoryAccounts::new()),
     };
+    // Explore's saved queries, each shown with its saver's name.
+    let saved_queries: Arc<dyn SavedQueryStore> = match pool {
+        Some(pool) => Arc::new(PgSavedQueryStore::new(pool.clone(), schema.clone())),
+        None => Arc::new(MemorySavedQueries::new()),
+    };
+    let app = app.with_saved_queries(
+        SavedQueries::new(saved_queries, SavedQueriesConfig::default())
+            .with_names(Arc::new(AccountNames::new(people.clone()))),
+    );
     let app = app.with_accounts(Accounts::new(
         people,
         AccountsConfig {
@@ -280,7 +292,8 @@ mod tests {
                 "the SLOs",
                 "the saved dashboards",
                 "the metric scrape endpoints",
-                "the synthetic monitors"
+                "the synthetic monitors",
+                "Explore's saved queries"
             ]
         );
         let (given, builder) = with_stores(bare, &config, None).unwrap();

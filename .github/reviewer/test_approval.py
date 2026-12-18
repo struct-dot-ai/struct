@@ -46,6 +46,48 @@ class Delivery(unittest.TestCase):
         self.assertEqual(len(submitted), 1)
         return submitted[0]
 
+    def test_approval_reason_is_visible_before_collapsed_verification(self):
+        def render(**changes):
+            packet = snapshot(number=3, **changes)
+            fields, approved, adverse = run.payload(
+                Revision.from_pr(PR), PR, packet, sample_result(), "request", approvals=True,
+            )
+            self.assertFalse(adverse)
+            lead, details = fields["body"].split("<details>")
+            self.assertIn("| Requirement |", details)
+            return approved, lead.strip()
+
+        summary = sample_result()["summary"]
+        self.assertEqual(render(files=[file(lines=999)]), (True, summary))
+        self.assertEqual(render(files=[file(lines=1000)]), (
+            False, summary + "\n\n----\n\nNo blocking findings, but 1001 changed lines is above the "
+            "1000-line limit for automated approval. A human reviewer must approve this PR.",
+        ))
+        for change, reason in (
+            (dict(trusted=False), "External contributions require independent human review."),
+            (dict(files=[dict(file(), patch=None)]), "A file diff is missing or incomplete."),
+            (dict(incomplete=True), "The PR snapshot is incomplete."),
+        ):
+            with self.subTest(reason=reason):
+                approved, lead = render(**change)
+                self.assertFalse(approved)
+                self.assertIn("\n\n----\n\n" + reason, lead)
+                self.assertNotIn("No blocking findings", lead)
+
+    def test_size_and_warning_both_visible_without_claiming_a_clean_review(self):
+        result = dict(sample_result(), findings=[finding()])
+        fields, approved, adverse = run.payload(
+            Revision.from_pr(PR), PR, snapshot(number=3, files=[file(lines=1000)]),
+            result, "request", approvals=True,
+        )
+        lead = fields["body"].split("<details>")[0]
+        self.assertFalse(approved)
+        self.assertTrue(adverse)
+        self.assertEqual(len(fields["comments"]), 1)
+        self.assertIn("Resolve the WARNING or ERROR findings.", lead)
+        self.assertIn("1001 changed lines", lead)
+        self.assertNotIn("No blocking findings", lead)
+
     def test_approval_requires_enabled_mode_and_verified_receipt(self):
         self.assertTrue(self.submit())
         self.assertFalse(self.submit(enabled=False))
