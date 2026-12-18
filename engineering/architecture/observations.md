@@ -224,10 +224,12 @@ several times larger than the compact batches the queue counts, so every body re
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
 inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
-The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
-before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
-Queued batches, request bodies and other process allocations use additional memory. Allow for these
-when sizing the server. Neither byte setting bounds total process memory.
+Each batch's event columns stay within the bytes reserved for its RowBinary insert. The writer
+reserves the Native block, string spans, dictionaries and sorting arrays before building a block.
+When it cannot reserve that workspace immediately it sends RowBinary instead, written from the same
+columns while the request is sent, in frames of at most 64 KiB (a longer row is a frame of its
+own). Queued batches, request bodies in transit and other process allocations use additional
+memory. Allow for these when sizing the server. Neither byte setting bounds total process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
@@ -278,8 +280,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   Once the cache may omit stored seeds, check each new group against that index in chunks of
   at most 1,000 seeds. Verify matches individually before combining the remaining batches.
   This costs an extra read but avoids treating a silent duplicate as a new write.
-- Charge the destination buffer while copying a group. If there is no room, restore each batch's
-  header in its original allocation and send it individually.
+- Charge a joined group's room, its rows' RowBinary bytes, before joining its batches. If there is
+  no room, send each batch as its own insert.
 - Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
   and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
   statement built from its parts with the deadline written only into that condition, so
@@ -417,8 +419,8 @@ A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
 retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
-depend on partitions and encoding: ClickHouse writes one part per record day a group spans. Large
-parts keep
+depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group
+spans, and a batch sent alone when there is no room to join it makes its own. Large parts keep
 ClickHouse's merge work, and so its disk writes, low. A group's batches stay
 charged to `STRUCT_INGEST_UNPACKED_BYTES` until its insert is answered, and its body and Native
 workspace to `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` (OBS-READ-6). A group never waits for room

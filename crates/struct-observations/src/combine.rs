@@ -789,18 +789,37 @@ async fn serve(
         if group.is_empty() {
             continue;
         }
+        // Never wait while holding input permits. Under pressure, send each batch as its own
+        // insert rather than joining them.
+        let scratch = if group.len() > 1 {
+            let Some(room) = clickhouse.try_reserve(bytes) else {
+                for job in group {
+                    let single = assemble(&clickhouse, None, None, vec![job]).await;
+                    tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
+                }
+                continue;
+            };
+            Some(room)
+        } else {
+            None
+        };
         let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
-        let group = assemble(&clickhouse, native, group).await;
+        let group = assemble(&clickhouse, native, scratch, group).await;
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
 }
 
 /// The group's body, built here, one group at a time, and their held bytes become the body's.
 /// With `native`, a sorted `Native` block when the room to build it is free in the writer's
-/// bound; the batches' columns are dropped once it is built, and the output stays charged through
-/// retries. Otherwise, without waiting, RowBinary rows written from the batches' columns as each
-/// attempt sends them, within the bound the columns already hold.
-async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<Job>) -> Group {
+/// bound, sharing `scratch`, the room a joined group took; the batches' columns are dropped once
+/// it is built, and the output stays charged through retries. Otherwise, without waiting,
+/// RowBinary rows written from the batches' columns as each attempt sends them.
+async fn assemble(
+    clickhouse: &ClickHouse,
+    native: Option<usize>,
+    mut scratch: Option<tokio::sync::OwnedSemaphorePermit>,
+    mut jobs: Vec<Job>,
+) -> Group {
     let mut held: Option<tokio::sync::OwnedSemaphorePermit> = None;
     for job in &mut jobs {
         if let Some(permit) = job.rows.held.take() {
@@ -815,12 +834,29 @@ async fn assemble(clickhouse: &ClickHouse, native: Option<usize>, mut jobs: Vec<
         .iter_mut()
         .map(|job| std::mem::take(&mut job.rows.events))
         .collect();
-    // Never wait for workspace here: other batches in the queue can already own all remaining
-    // permits.
-    let room = native.and_then(|_| {
+    // The input permits cover the columns. Never wait for workspace here: other batches in the
+    // queue can already own all remaining permits.
+    let input: usize = parts
+        .iter()
+        .map(crate::native::EventColumns::heap_bytes)
+        .sum();
+    let covered = held.as_ref().map_or(0, |p| p.num_permits()) >= input.div_ceil(1024);
+    let room = native.filter(|_| covered).and_then(|_| {
         let parts: Vec<&crate::native::EventColumns> = parts.iter().collect();
-        crate::native::reservation(&columns, &parts).and_then(|bytes| clickhouse.try_reserve(bytes))
+        crate::native::reservation(&columns, &parts).and_then(|bytes| {
+            // Share the joined group's room and take only the extra Native space.
+            let reserved = scratch.as_ref().map_or(0, |p| p.num_permits()) * 1024;
+            if bytes <= reserved {
+                return scratch.take();
+            }
+            let mut extra = clickhouse.try_reserve(bytes - reserved)?;
+            if let Some(room) = scratch.take() {
+                extra.merge(room);
+            }
+            Some(extra)
+        })
     });
+    drop(scratch);
     let (Some(room), Some(limit)) = (room, native) else {
         return Group {
             jobs,

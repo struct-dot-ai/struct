@@ -1451,8 +1451,8 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     consumer.stop(Instant::now() + wait).await;
 
     // 7. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
-    //    nearly all of it, so no group finds room for Native workspace: the first insert goes at
-    //    once as RowBinary, written from its batches' columns, without waiting. It is held at the door
+    //    nearly all of it, so no group finds room to join its batches or for Native workspace:
+    //    the first insert goes at once as RowBinary, without waiting. It is held at the door
     //    while the writer is stopped, then stored; the writer restarts as in 4 and 5, and afterwards
     //    its whole budget is free.
     config.clickhouse.insert_bytes_in_flight = 16 << 20;
