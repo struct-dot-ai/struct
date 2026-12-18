@@ -198,7 +198,7 @@ class ReceiptTests(unittest.TestCase):
     def test_build_and_install_cover_every_platform(self) -> None:
         workflow = (Path(__file__).resolve().parents[1] / "workflows/native-wheels.yml").read_text()
         builds = re.findall(r"- { platform: ([^,]+), target:", workflow)
-        installs = re.findall(r"- { name: ([^,]+), runner: [^}]+expect: native }", workflow)
+        installs = re.findall(r"{ name: ([^,]+), runner: [^}]+expect: native }", workflow)
         self.assertCountEqual(builds, receipt.PLATFORMS)
         self.assertCountEqual(installs, receipt.PLATFORMS)
 
