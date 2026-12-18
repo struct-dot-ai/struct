@@ -801,12 +801,13 @@ async fn one_stall_clock_covers_requests_and_dead_letters_with_no_window() {
 }
 
 /// Admits the batch's first `initial` letters, then refuses every admission until `from`, on the
-/// runtime's clock, recording when each was asked and the answer.
+/// runtime's clock, recording when each was asked and the answer. The times keep their full
+/// precision: an admission just after an alert would otherwise round down onto the alert's second.
 struct AdmitFrom {
     initial: usize,
     from: tokio::time::Instant,
     start: tokio::time::Instant,
-    asked: Arc<Mutex<Vec<(u64, bool)>>>,
+    asked: Arc<Mutex<Vec<(Duration, bool)>>>,
 }
 
 impl Counts<()> for AdmitFrom {
@@ -814,7 +815,7 @@ impl Counts<()> for AdmitFrom {
         let now = tokio::time::Instant::now();
         let mut asked = self.asked.lock().unwrap();
         let admitted = asked.len() < self.initial || now >= self.from;
-        asked.push((now.duration_since(self.start).as_secs(), admitted));
+        asked.push((now.duration_since(self.start), admitted));
         admitted
     }
 
@@ -939,11 +940,14 @@ async fn the_allowance_wait_alerts_on_the_batch_stall_clock(unbounded: bool) {
         .iter()
         .skip(3)
         .take_while(|(_, admitted)| !admitted)
-        .all(|(at, _)| *at < 340));
-    assert!(admitted_at >= 340, "admitted at {admitted_at} s: {asked:?}");
+        .all(|(at, _)| *at < Duration::from_secs(340)));
+    assert!(
+        admitted_at >= Duration::from_secs(340),
+        "admitted at {admitted_at:?}: {asked:?}"
+    );
     // One alert at 300 and 330 s, then one every 30 s while the allowance was refused.
     let later = (1..)
-        .map(|n| 330 + 30 * n)
+        .map(|n| Duration::from_secs(330 + 30 * n))
         .take_while(|at| *at < admitted_at)
         .count();
     assert_eq!(stalled(), 2 + later, "admissions asked {asked:?}");

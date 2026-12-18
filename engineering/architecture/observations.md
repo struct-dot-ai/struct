@@ -245,14 +245,15 @@ Verified by: [machine.rs](../../crates/struct-server/src/machine.rs)
 ## OBS-READ-7 — Store each combined batch once by its seed
 
 Without Kafka, one process sees every batch. It combines the event rows of batches arriving within
-1 s, up to 128 MiB and at most a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, into one
+1 s, up to 64 MiB and at most a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, into one
 `observation_events` insert ([OBS-READ-8](#obs-read-8--insert-combined-events-directly-as-sorted-native-blocks)). A batch whose events need more than one
 insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of its body, but a
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
 
-- A group spans at most 100 distinct UTC record days and 65,536 rows. A batch that would cross the limit
-  starts the next group intact.
+- A group spans at most 100 distinct UTC record days. It has no row limit: the 65,536 rows and 16 MiB
+  that cap one batch's inserts do not apply to a group of whole batches. A batch that would cross
+  the day or byte limit starts the next group intact.
 - Wait for a concurrent insert of the same seed. Only acknowledge it directly when the accepted
   record positions match. When more definitions become available, check stored positions and
   write just the missing events.
@@ -317,8 +318,25 @@ Keep the output charged through retries. When space is unavailable, a column typ
 or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
 straight to RowBinary without waiting for more batches.
 
-A group waits up to 1 s for more batches. This can delay visibility at low rates. At high rates
-a group can reach its size limit first.
+A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
+backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
+retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
+depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group
+spans, and a batch sent alone when there is no room to join it makes its own. Large parts keep
+ClickHouse's merge work, and so its disk writes, low. A group's batches stay
+charged to `STRUCT_INGEST_UNPACKED_BYTES` until its insert is answered, and its body and Native
+workspace to `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` (OBS-READ-6). A group never waits for room
+to grow: when no more batches fit those bounds, it closes on its wait.
+
+See `the_open_source_group_closes_after_a_second_or_64_mib`,
+`a_group_closes_on_its_bytes_and_never_on_a_row_count`,
+`a_group_closes_after_the_open_source_wait`,
+`with_unpacked_room_for_one_batch_each_group_closes_on_its_wait` and
+`an_oversized_singleton_does_not_wait_or_allocate_a_native_block`.
+
+Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 
 See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
 `rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
