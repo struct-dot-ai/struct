@@ -50,6 +50,12 @@
 //! its exact values, states and record ID, and every statement the reads send finishes under the
 //! server's normal limits. For the logged statement lengths to be whole, the server's
 //! `log_queries_cut_to_length` must be above 256 KiB.
+//!
+//! Two encodings of eight strings whose IDs share their first eight bytes, so their rows share one
+//! `EncodingId`, with disjoint names and one shared name. Beside one more encoding, a read builds
+//! its map with an expression a name; beside 20 more, from lists. Raw reads and each-new-row checks
+//! from a cursor return the same names and values both ways: each name from the first encoding
+//! that carries it, the names only the second carries included, and each event once.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -1991,6 +1997,258 @@ async fn thousands_of_event_encodings_read_and_check_within_the_statement_limit(
 
     let sent = assert_statements_fit(&admin, &database, since).await;
     assert!(sent.iter().any(|s| s.lists == 1), "{sent:#?}");
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The ID of a pair encoding (`suffix` 1 or 2) whose first eight bytes the other shares, or of
+/// filler encoding `suffix` past 2, and its `EncodingId`.
+fn pair_id(suffix: usize) -> (String, u64) {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 0x9c;
+    bytes[1] = if suffix > 2 { (suffix % 256) as u8 } else { 0 };
+    bytes[2] = if suffix > 2 {
+        1 + (suffix / 256) as u8
+    } else {
+        0
+    };
+    bytes[31] = (suffix % 256) as u8;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&bytes[..8]);
+    (hex, u64::from_le_bytes(first))
+}
+
+/// The eight string fields of the first pair encoding, the second's, and filler `n`'s. The pair
+/// share `pair.shared`, the first's eighth field and the second's first.
+fn pair_names(suffix: usize) -> Vec<String> {
+    match suffix {
+        1 => (0..7)
+            .map(|i| format!("pair.first.{i}"))
+            .chain(["pair.shared".to_string()])
+            .collect(),
+        2 => ["pair.shared".to_string()]
+            .into_iter()
+            .chain((1..8).map(|i| format!("pair.second.{i}")))
+            .collect(),
+        n => (0..8)
+            .map(|i| {
+                let head = format!("filler{n}.f{i}.");
+                format!("{head}{}", "x".repeat(150 - head.len()))
+            })
+            .collect(),
+    }
+}
+
+fn pair_definition(suffix: usize) -> String {
+    let fields: Vec<Value> = pair_names(suffix)
+        .into_iter()
+        .map(|name| json!({"name": name, "type": "string"}))
+        .collect();
+    json!({
+        "definition_id": format!("def_pair_{suffix}"),
+        "event_name": format!("pair.{suffix}"),
+        "fields": fields,
+        "kind": "event",
+        "output_id": format!("out_pair_{suffix}"),
+        "severity": "info",
+        "static": [],
+        "version": 1,
+    })
+    .to_string()
+}
+
+const FILLERS: usize = 20;
+
+#[tokio::test]
+#[ignore]
+async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists() {
+    // Two encodings of eight string fields whose IDs differ only past the eighth byte, so their
+    // rows share one `EncodingId`, and 20 more whose 160 names of 150 bytes take a read's
+    // statement past 64 KiB.
+    let database = format!("{DATABASE}_sharing");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let ago = |seconds: i64| now - TimeDelta::seconds(seconds);
+    let (_, number) = pair_id(1);
+    assert_eq!(pair_id(2).1, number);
+    assert_ne!(pair_id(1).0, pair_id(2).0);
+    // Rows of the shared number, one stored 5 minutes ago and one 5 seconds ago, and one of the
+    // third encoding. Each holds `value(row, slot)` in its eight string slots.
+    let value = |row: usize, slot: usize| format!("row {row} slot {slot}");
+    let stored: [(u64, i64); 3] = [(number, 300), (number, 5), (pair_id(3).1, 300)];
+    let rows: Vec<String> = stored
+        .iter()
+        .enumerate()
+        .map(|(row, (number, seconds))| {
+            let specs: Vec<Spec> = (1..=8)
+                .map(|slot| Spec {
+                    kind: "string",
+                    text: value(row, slot),
+                    state: 0,
+                })
+                .collect();
+            let at = ago(*seconds - row as i64);
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {row}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (at - TimeDelta::seconds(1)).timestamp_micros(),
+                slot_values(&specs),
+                at.timestamp_micros(),
+            )
+        })
+        .collect();
+    let numbers: std::collections::BTreeSet<u64> = stored.iter().map(|(n, _)| *n).collect();
+    let bindings: Vec<String> = numbers
+        .iter()
+        .map(|n| format!("({n}, {n}, 'pair.obs.{n}', '', 1, NULL, NULL, NULL, now())"))
+        .collect();
+    for statement in [
+        format!(
+            "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+             ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+            rows.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_bindings VALUES {}",
+            bindings.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_resources VALUES \
+             (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+        ),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+
+    // Each name of the shared number reads the slot of the first encoding that carries it: the
+    // first's seven own names and `pair.shared` its eight slots, the second's seven own names its
+    // last seven.
+    let expected = |row: usize| -> BTreeMap<String, String> {
+        let mut attributes: BTreeMap<String, String> = (1..=8)
+            .map(|slot| (pair_names(1)[slot - 1].clone(), value(row, slot)))
+            .chain((2..=8).map(|slot| (pair_names(2)[slot - 1].clone(), value(row, slot))))
+            .collect();
+        attributes.insert("struct.capture.metadata_version".into(), "1".into());
+        attributes
+    };
+    assert_eq!(expected(0)["pair.shared"], value(0, 8));
+    assert_eq!(expected(0)["pair.second.1"], value(0, 2));
+
+    // A read of the pair and one filler builds its map a name at a time; one of every filler
+    // builds it from lists.
+    let telemetry = |fillers: usize| {
+        let encodings: Vec<(String, String)> = (1..=2 + fillers)
+            .map(|suffix| (pair_id(suffix).0, pair_definition(suffix)))
+            .collect();
+        let (catalog, skipped) = ObservationCatalog::from_encodings(1, &encodings).unwrap();
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(
+            catalog.of(struct_ql::contract::Signal::Logs).len(),
+            2 + fillers
+        );
+        let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+        Telemetry::new(Arc::new(reader))
+            .with_encodings(Arc::new(StoredEncodings::new(1, encodings)))
+    };
+    // The attributes of every row a read returns, by record ID, each once.
+    let by_uid =
+        |rows: Vec<BTreeMap<String, String>>| -> BTreeMap<String, BTreeMap<String, String>> {
+            let mut out = BTreeMap::new();
+            for mut attributes in rows {
+                attributes.remove("struct.capture.refs").unwrap();
+                let uid = attributes.remove("log.record.uid").unwrap();
+                assert!(out.insert(uid.clone(), attributes).is_none(), "{uid} twice");
+            }
+            out
+        };
+    let reads = |telemetry: Telemetry| async move {
+        let page = answer(
+            &telemetry,
+            now,
+            json!({"result": "raw", "queries": [{"name": "rows", "signal": "logs", "limit": 100,
+                                                  "select": ["attributes"]}]}),
+        )
+        .await;
+        let raw = by_uid(
+            page["result"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| serde_json::from_value(row["fields"]["attributes"].clone()).unwrap())
+                .collect(),
+        );
+        // From a cursor 15 minutes back: the rows stored 5 minutes ago; from the cursor it returns,
+        // a minute on, the row stored 5 seconds ago.
+        let mut cursor = Some(RowCursor {
+            ingested_at: micros(ago(900)),
+            row_hash: None,
+        });
+        let mut emitted = Vec::new();
+        for at in [now, now + TimeDelta::seconds(60)] {
+            let result = check_new_rows(&telemetry, at, cursor).await;
+            assert_eq!(result.error, None);
+            let rows = result.new_rows.unwrap();
+            emitted.push(by_uid(rows.rows.iter().map(row_attributes).collect()));
+            cursor = rows.cursor;
+        }
+        (raw, emitted)
+    };
+
+    let since = |rows: Vec<ServerNow>| rows[0].at.clone();
+    let named_since = since(
+        admin
+            .rows("SELECT toString(now64(6)) AS at", &[])
+            .await
+            .unwrap(),
+    );
+    let (named_raw, named_emitted) = reads(telemetry(1)).await;
+    let named_sent = assert_statements_fit(&admin, &database, &named_since).await;
+    assert!(named_sent.iter().all(|s| s.lists == 0), "{named_sent:#?}");
+    let listed_since = since(
+        admin
+            .rows("SELECT toString(now64(6)) AS at", &[])
+            .await
+            .unwrap(),
+    );
+    let (listed_raw, listed_emitted) = reads(telemetry(FILLERS)).await;
+    let listed_sent = assert_statements_fit(&admin, &database, &listed_since).await;
+    assert!(listed_sent.iter().any(|s| s.lists == 1), "{listed_sent:#?}");
+
+    assert_eq!(listed_raw, named_raw);
+    assert_eq!(listed_emitted, named_emitted);
+    assert_eq!(named_raw.len(), 3);
+    let pair_rows: Vec<&BTreeMap<String, String>> = named_raw
+        .values()
+        .filter(|a| a.contains_key("pair.shared"))
+        .collect();
+    let mut seen: Vec<usize> = pair_rows
+        .iter()
+        .map(|a| {
+            let row = (0..2)
+                .find(|row| a["pair.first.0"] == value(*row, 1))
+                .unwrap();
+            assert_eq!(**a, expected(row));
+            row
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(seen, [0, 1]);
+    let [first, second] = named_emitted.as_slice() else {
+        panic!("{named_emitted:?}");
+    };
+    assert_eq!(first.len(), 2);
+    assert_eq!(second.len(), 1);
+    let all: BTreeMap<String, BTreeMap<String, String>> = first
+        .iter()
+        .chain(second)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(all, named_raw);
+    assert!(second.values().all(|a| *a == expected(1)));
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
