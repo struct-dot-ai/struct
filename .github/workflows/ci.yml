@@ -38,6 +38,8 @@ jobs:
       native: ${{ steps.paths.outputs.native }}
       stores: ${{ steps.paths.outputs.stores }}
       web: ${{ steps.paths.outputs.web }}
+      # The commit the selection compared with; empty when unknown, which selects every suite.
+      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || steps.push.outputs.base }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -184,13 +186,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # Compare with the same commit as the selection. Without one, require the CLI.
       - name: Detect the CLI and reject removal of required build inputs
         id: source
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE: ${{ needs.scope.outputs.base }}
         run: |
           set -euo pipefail
-          if [[ -d cli ]] || git cat-file -e "$BASE:cli/package.json" 2>/dev/null; then
+          if [[ -d cli || -z "$BASE" ]] || git cat-file -e "$BASE:cli/package.json" 2>/dev/null; then
             for path in cli/package.json cli/package-lock.json contracts/cli/{cloud,core}.json; do
               test -s "$path"
             done

@@ -15,7 +15,7 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
 
-class PushBaseTests(unittest.TestCase):
+class ApiCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = self.tmp.name
@@ -65,6 +65,8 @@ class PushBaseTests(unittest.TestCase):
         self.runs.append({"id": run_id, "head_sha": self.commits[commit], "status": status,
                           "conclusion": conclusion})
 
+
+class PushBaseTests(ApiCase):
     def test_the_previous_push_ran(self):
         self.run_record(30, 2, "success")
         self.run_record(20, 1, "success")
@@ -110,6 +112,87 @@ class PushBaseTests(unittest.TestCase):
                 base, log = self.run_script()
                 self.assertEqual(base, "")
                 self.assertIn("running every suite", log)
+
+
+def step_script(workflow, name):
+    """The run block of the named step, as the runner receives it."""
+    lines = workflow.read_text().splitlines()
+    start = next(index for index, line in enumerate(lines) if line.strip() == f"- name: {name}")
+    run = next(index for index in range(start, len(lines)) if lines[index].strip() == "run: |")
+    indent = len(lines[run]) - len(lines[run].lstrip()) + 2
+    body = []
+    for line in lines[run + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) < indent:
+            break
+        body.append(line[indent:])
+    return "\n".join(body) + "\n"
+
+
+class CliGuardTests(ApiCase):
+    """A replaced or failed main run must not hide a removal from the next run's CLI guard."""
+
+    GUARD = step_script(SCRIPT.parents[1] / "workflows/ci.yml", "Detect the CLI and reject removal of required build inputs")
+
+    def commit(self, message, write=(), remove=()):
+        for path in write:
+            Path(self.repo, path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.repo, path).write_text(message)
+        if remove:
+            git(self.repo, "rm", "-rq", *remove)
+        git(self.repo, "add", "-A")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", message)
+        self.commits.append(git(self.repo, "rev-parse", "HEAD"))
+
+    def guard(self, base):
+        output = Path(self.repo, ".output")
+        output.write_text("")
+        result = subprocess.run(["bash", "-e", "-c", self.GUARD], cwd=self.repo, capture_output=True, text=True,
+                                env=dict(os.environ, BASE=base, GITHUB_OUTPUT=str(output)))
+        return result.returncode, output.read_text()
+
+    def selection(self, base):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT.with_name("ci_scope.py"))], cwd=self.repo, check=True,
+            capture_output=True, text=True, env=dict(os.environ, GITHUB_EVENT_NAME="push", BASE=base),
+        )
+        return {line.split("=")[0] for line in result.stdout.split() if line.endswith("=true")}
+
+    def test_the_guard_compares_with_the_selection_base(self):
+        workflow = (SCRIPT.parents[1] / "workflows/ci.yml").read_text()
+        self.assertIn("      base: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha"
+                      " || steps.push.outputs.base }}\n", workflow)
+        self.assertIn("          BASE: ${{ needs.scope.outputs.base }}\n        run: |\n          set -euo pipefail\n"
+                      '          if [[ -d cli || -z "$BASE" ]]', workflow)
+        self.assertNotIn("github.event.before", workflow)
+
+    def test_a_removal_in_a_replaced_or_failed_run_still_fails_the_next_run(self):
+        cli = ["cli/package.json", "cli/package-lock.json", "contracts/cli/cloud.json", "contracts/cli/core.json"]
+        for outcome in ("cancelled", "failure"):
+            with self.subTest(outcome=outcome):
+                self.commits = []
+                git(self.repo, "rm", "-rq", "--ignore-unmatch", ".")
+                self.commit("A", write=[*cli, "engineering/cli.md"])
+                self.commit("B", write=["engineering/cli.md"], remove=["cli"])
+                self.commit("C", write=["engineering/other.md"])
+                self.runs = []
+                self.run_record(10, 0, "success")
+                self.run_record(20, 1, outcome)
+                base = self.run_script(run_id=30)[0]
+                self.assertEqual(base, self.commits[0])
+                self.assertIn("cli", self.selection(base))
+                code, output = self.guard(base)
+                self.assertNotEqual(code, 0)
+                self.assertEqual(output, "")
+                # Comparing with the previous push alone would see no CLI to require and pass.
+                self.assertEqual(self.guard(self.commits[1]), (0, ""))
+                self.assertNotIn("cli", self.selection(self.commits[1]))
+
+    def test_without_a_base_the_cli_is_required(self):
+        self.assertNotEqual(self.guard("")[0], 0)
+        for path in ("cli/package.json", "cli/package-lock.json", "contracts/cli/cloud.json", "contracts/cli/core.json"):
+            Path(self.repo, path).parent.mkdir(parents=True, exist_ok=True)
+            Path(self.repo, path).write_text("{}")
+        self.assertEqual(self.guard(""), (0, "enabled=true\n"))
 
 
 if __name__ == "__main__":

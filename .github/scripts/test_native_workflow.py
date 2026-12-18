@@ -69,6 +69,60 @@ class NativeWorkflowTests(unittest.TestCase):
                 continue
             self.assertNotIn("macos-", str({key: value for key, value in config.items() if key != "steps"}), job)
 
+    def test_mac_jobs_never_start_after_an_unsuccessful_linux_prerequisite(self):
+        # GitHub's rules for these jobs: a job whose `if` uses no status function is skipped when
+        # any job it needs did not succeed, and is skipped when its `if` is false.
+        families = {None: None, "toJSON(inputs.python) != 'false'": "python", "toJSON(inputs.ruby) != 'false'": "ruby"}
+        for job, config in JOBS.items():
+            self.assertIn(config.get("if"), families, job)
+
+        def needs(job):
+            value = JOBS[job].get("needs", [])
+            return [value] if isinstance(value, str) else value
+
+        def simulate(outcomes=None, disabled=()):
+            results = {}
+            def result(job):
+                if job not in results:
+                    upstream = [result(need) for need in needs(job)]
+                    if any(state != "success" for state in upstream) or families[JOBS[job].get("if")] in disabled:
+                        results[job] = "skipped"
+                    else:
+                        results[job] = (outcomes or {}).get(job, "success")
+                return results[job]
+            for job in JOBS:
+                result(job)
+            return results
+
+        def ancestors(job):
+            found = set()
+            for need in needs(job):
+                found |= {need} | ancestors(need)
+            return found
+
+        macs = [job for job in JOBS if "macos-" in str(JOBS[job].get("strategy"))]
+        self.assertEqual(sorted(macs), ["native-macos", "qualify-macos", "verify-gems-macos"])
+        self.assertEqual(set(simulate().values()), {"success"})
+        for mac in macs:
+            linux = ancestors(mac)
+            self.assertFalse([job for job in linux if job in macs])
+            for prerequisite in linux:
+                for outcome in ("failure", "cancelled"):
+                    with self.subTest(mac=mac, prerequisite=prerequisite, outcome=outcome):
+                        self.assertEqual(simulate({prerequisite: outcome})[mac], "skipped")
+        self.assertTrue({"native-macos", "fallback", "native"} <= ancestors("check-dist"))
+        self.assertTrue({"verify-gems-macos", "lockfile"} <= ancestors("receipt"))
+
+        for disabled, family, kept in (("python", "check-dist", "receipt"), ("ruby", "receipt", "check-dist")):
+            with self.subTest(disabled=disabled):
+                results = simulate(disabled=(disabled,))
+                skipped = {job for job, state in results.items() if state == "skipped"}
+                roots = {job for job in JOBS if families[JOBS[job].get("if")] == disabled}
+                self.assertEqual(skipped, roots | {job for job in JOBS if ancestors(job) & roots})
+                self.assertIn(family, skipped)
+                self.assertEqual(results[kept], "success")
+                self.assertFalse({job for job in skipped if families[JOBS[job].get("if")] not in (None, disabled)})
+
     def test_both_locks_for_every_linux_target_and_minor(self):
         matrix = LOCKS["strategy"]["matrix"]
         self.assertEqual(set(matrix), {"ruby", "target"})
