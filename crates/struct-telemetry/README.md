@@ -28,6 +28,11 @@ row per record the Observation consumer refused or batch it parked, written by t
 there is no queue to send dead letters to. The cloud's consumer sends them to a queue instead, so
 the cloud derives no table from this file.
 
+`migrations/0042_observation_ids_uncompressed.sql` stores `TraceId` and `SpanId` in
+`observation_events` without compression. They are random, so ZSTD stored them no smaller and
+only cost CPU on every insert and merge. The change applies to parts written from then on; parts
+already stored keep ZSTD until a merge rewrites them, so the migration rewrites nothing.
+
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and
 `CaptureEventId` on logs, and `SeriesHash` on gauge, sum, histogram and exponential histogram
@@ -47,10 +52,11 @@ later the minute rollups store its values as `__overflow__`, and queries on it r
 
 1. It creates the database and the state table `struct_migrations` if they don't exist.
 2. If every migration is recorded there with the checksum of its file, and the deduplication
-   window (below) is in place, it changes nothing and returns.
+   window and the statistics setting (below) are in place, it changes nothing and returns.
 3. Otherwise it takes the lock, reads the state again, and applies each missing migration in
    order, statement by statement, then records it with its file's SHA-256.
-4. It sets the deduplication window where it is missing, and releases the lock.
+4. It sets the deduplication window where it is missing, switches automatic statistics off on
+   `observation_events` where the server builds them, and releases the lock.
 
 It refuses, before changing anything, a database that records a migration whose file has since
 changed, a migration this binary doesn't have (a newer Struct applied it), or a gap.
@@ -92,6 +98,21 @@ store each first insert but lost its answer: every retried batch was stored once
 and twice without it. On ClickHouse 25.8 the window doesn't cover a table with a column filled by
 `DEFAULT now64(9)` that the insert doesn't name (such as `IngestedAt`): there a retry is stored
 twice.
+
+### Merges build no statistics nothing reads
+
+From ClickHouse 26.x a MergeTree table builds `minmax` and `uniq` statistics for every column
+while it merges parts (`auto_statistics_types`). No Struct query reads them on
+`observation_events`, and they took about 8% of ClickHouse's CPU in a load test of that table.
+So after applying the migrations the runner sets `auto_statistics_types = ''` on it. It isn't in
+the SQL files because ClickHouse 25.8 doesn't know the setting and refuses it; there the runner
+does nothing, as 25.8 builds no such statistics. A table whose settings already name
+`auto_statistics_types` is left as it is, so an operator can choose otherwise.
+
+Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 800,000 events a
+second: with both this and the uncompressed IDs of migration 0042, 6 of 12 runs took the whole
+load, against 0 of 12 before, and a merge cost 1.4 to 1.9 µs of CPU per event against 1.7 to 2.2.
+The table stored 39.19 bytes per event after a final merge, against 39.20.
 
 ## Configuration
 

@@ -12,6 +12,7 @@ use crate::client::{quote, ClickHouse, Connection, Error};
 use crate::dedup;
 use crate::lock::{self, LockError, LockSettings};
 use crate::migrations::{self, Applied, Migration, PlanError};
+use crate::statistics;
 
 /// The table that records each applied migration.
 pub const STATE_TABLE: &str = "struct_migrations";
@@ -115,6 +116,8 @@ pub struct Report {
     pub applied: Vec<String>,
     /// The tables it set the deduplication window on.
     pub deduplication_set: Vec<String>,
+    /// The tables it switched automatic statistics off on.
+    pub statistics_off: Vec<String>,
 }
 
 /// Where a database stands, read without changing anything.
@@ -156,8 +159,9 @@ impl Runner {
     }
 
     /// Bring the database to the head: apply every migration it lacks, in order, under the lock,
-    /// then make sure the tables writers insert into drop a retried insert. A database already at
-    /// the head is only read.
+    /// then make sure the tables writers insert into drop a retried insert, and that
+    /// [`statistics::TABLES`] build no automatic statistics. A database already at the head is
+    /// only read.
     pub async fn migrate(&self) -> Result<Report, MigrateError> {
         self.migrate_unless(&|| false).await
     }
@@ -176,6 +180,9 @@ impl Runner {
             migrations::plan(&built_in, &self.applied().await?).map_err(MigrateError::Plan)?;
         if pending.is_empty()
             && dedup::missing(&self.clickhouse, &self.database)
+                .await?
+                .is_empty()
+            && statistics::missing(&self.clickhouse, &self.database)
                 .await?
                 .is_empty()
         {
@@ -229,6 +236,22 @@ impl Runner {
                 tables = report.deduplication_set.join(", "),
                 window = dedup::WINDOW,
                 "set the deduplication window"
+            );
+        }
+        for table in statistics::missing(&self.clickhouse, &self.database).await? {
+            if stopped() {
+                return Err(MigrateError::Stopped);
+            }
+            lock.check(&self.clickhouse).await?;
+            self.clickhouse
+                .execute(&statistics::statement(&self.database, &table), &[])
+                .await?;
+            report.statistics_off.push(table);
+        }
+        if !report.statistics_off.is_empty() {
+            tracing::info!(
+                tables = report.statistics_off.join(", "),
+                "switched automatic statistics off"
             );
         }
         Ok(report)

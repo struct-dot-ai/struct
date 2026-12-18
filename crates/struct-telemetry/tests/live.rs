@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, statistics, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -103,13 +103,48 @@ async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(report.applied, every_migration());
     assert_eq!(report.deduplication_set.len(), dedup::TABLES.len());
+    // ClickHouse 25.8 has no automatic statistics, and no setting to switch them off.
+    let statistics_known = count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        == 1;
+    let expected: &[&str] = if statistics_known {
+        &statistics::TABLES
+    } else {
+        &[]
+    };
+    assert_eq!(report.statistics_off, expected);
     assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+    assert_eq!(
+        count(&format!(
+            "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+             AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = \\'\\'%'"
+        ))
+        .await,
+        u64::from(statistics_known),
+        "observation_events builds no automatic statistics"
+    );
+    assert_eq!(
+        count(&format!(
+            "SELECT count() AS n FROM system.columns WHERE database = '{database}' \
+             AND table = 'observation_events' AND name IN ('TraceId', 'SpanId') \
+             AND compression_codec = 'CODEC(NONE)'"
+        ))
+        .await,
+        2,
+        "trace and span IDs are stored uncompressed"
+    );
 
     let again = runner(&database, LockSettings::default())
         .migrate()
         .await
         .unwrap();
-    assert!(again.applied.is_empty() && again.deduplication_set.is_empty());
+    assert!(
+        again.applied.is_empty()
+            && again.deduplication_set.is_empty()
+            && again.statistics_off.is_empty()
+    );
     assert_eq!(records(&database).await, every_migration().len() as u64);
     let status = runner(&database, LockSettings::default())
         .status()
