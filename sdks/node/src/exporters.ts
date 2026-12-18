@@ -27,8 +27,9 @@ import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { limitExportAttempts } from "./export-attempts.js";
 import otel from "./otel-bindings.cjs";
 import { ProtobufLogsSerializer, ProtobufTraceSerializer } from "./otlp-serializers.js";
+import { routeTo } from "./network-route.js";
 
-const { createOtlpHttpExportDelegate, httpAgentFactoryFromOptions } = otel.nodeHttp;
+const { createOtlpHttpExportDelegate } = otel.nodeHttp;
 
 /**
  * The exporter self-metrics arguments `createOtlpHttpExportDelegate` takes from 0.221 on; 0.220
@@ -79,9 +80,10 @@ export interface DebugLogger {
  * can still succeed.
  */
 function httpConfiguration(target: StructTarget, signal: StructSignal, connections: ExportConnections) {
-  const agentFor = httpAgentFactoryFromOptions({ keepAlive: true });
+  const destination = new URL(`${target.endpoint}/v1/${signal}`);
+  const agentFor = routeTo(destination);
   return {
-    url: new URL(`${target.endpoint}/v1/${signal}`).href,
+    url: destination.href,
     headers: async () => ({
       "Content-Type": "application/x-protobuf",
       "x-struct-ingest-key": target.ingestKey,

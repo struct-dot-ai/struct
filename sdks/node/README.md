@@ -20,6 +20,31 @@ npm install @anthropic-ai/sdk openai @langchain/core @langchain/langgraph
 
 Requires Node 18.19 or later on Node 18, or Node 20.6 or later (`engines`: `^18.19.0 || >=20.6.0`).
 
+## Company proxies
+
+Before upgrading, check the proxy variables already set in your service. In this
+source build, Struct's own traces, logs, metrics and Observation requests use
+them even when Node's global proxy support is off. This includes the `start`
+and `register` preloads. The SDK doesn't configure proxy support for the
+application or its other exporters.
+
+For example, if an HTTP proxy listens on the local machine at port 8080,
+`HTTPS_PROXY=http://127.0.0.1:8080` routes HTTPS destinations through it.
+
+- Set `HTTP_PROXY` for HTTP destinations and `HTTPS_PROXY` for HTTPS. Set
+  `ALL_PROXY` as a fallback. A nonempty lowercase variable wins over uppercase.
+- Set `NO_PROXY` for direct routes. It accepts exact hosts, suffixes such as
+  `.example.com` or `*.example.com`, optional ports, IP literals, IP ranges
+  separated by a dash, CIDR networks and `*`. IP rules don't look up names.
+  The Observation API and ingest endpoint are checked separately.
+- Use an HTTP or HTTPS proxy URL. For Basic authentication, supply the URL
+  with percent-encoded credentials through your secret store. Prefer an HTTPS
+  proxy to protect the proxy credentials in transit. Use HTTPS **destinations**
+  too: even an HTTPS proxy sees the Struct key when forwarding plain HTTP.
+- Use Node's normal trust settings, such as `NODE_EXTRA_CA_CERTS`, not your
+  app's OpenTelemetry certificate options. A failed or invalid proxy doesn't
+  trigger a direct connection. Restart after changing proxy settings or trust.
+
 ## Quickstart
 
 Get an ingest key from
