@@ -1023,9 +1023,22 @@ impl<B> Default for Lane<B> {
 impl<B: Batch> Lane<B> {
     /// Whether a batch of `bytes` may start beside what the partition has in flight.
     fn has_room(&self, bytes: usize, window: Window) -> bool {
-        self.batches.is_empty()
-            || (self.batches.len() < window.per_partition
-                && self.bytes + bytes <= window.bytes_per_partition)
+        let (count, room) = self.limits(window);
+        self.batches.is_empty() || (self.batches.len() < count && self.bytes + bytes <= room)
+    }
+
+    /// The window's count and bytes for this partition: [`settings::BEHIND_WINDOW`] times both
+    /// while it is behind, so a backlog clears with more of its batches in flight.
+    fn limits(&self, window: Window) -> (usize, usize) {
+        let times = if self.behind {
+            settings::BEHIND_WINDOW
+        } else {
+            1
+        };
+        (
+            window.per_partition.saturating_mul(times),
+            window.bytes_per_partition.saturating_mul(times),
+        )
     }
 
     /// Whether the set-aside batch may start.
@@ -1051,9 +1064,8 @@ impl<B: Batch> Lane<B> {
     /// window's count or bytes, or a batch waits for room; and whether the partition is behind
     /// ([`crate::combine::Combiner::window_full`]).
     fn report(&mut self, partition: u64, window: Window, typed: &TypedWriter) {
-        let full = self.parked.is_some()
-            || self.batches.len() >= window.per_partition
-            || self.bytes >= window.bytes_per_partition;
+        let (count, room) = self.limits(window);
+        let full = self.parked.is_some() || self.batches.len() >= count || self.bytes >= room;
         let told = (full, full && self.behind);
         if told != self.told {
             self.told = told;

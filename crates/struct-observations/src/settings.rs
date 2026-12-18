@@ -21,6 +21,9 @@ pub const TOTALS_INTERVAL: Duration = Duration::from_secs(60);
 /// ([`crate::combine::Combiner::window_full`]).
 pub const BEHIND_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How many times its window a partition that is behind may hold in flight.
+pub const BEHIND_WINDOW: usize = 2;
+
 /// Batches of one partition in flight at once, and their bytes (always at least one batch): the
 /// collector's `partition_processing.max_in_flight`. What a restart reads
 /// again behind a batch that fails on every try is at most this.
