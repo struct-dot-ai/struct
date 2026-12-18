@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useParams } from 'react-router-dom';
 import { monitorHref, type Monitor } from 'struct-web-ui/monitors';
+import { sloRoutes } from 'struct-web-ui/slos';
 import {
   MonitorBacktestPanel,
   MonitorFormPage as Form,
@@ -36,13 +38,13 @@ function validTemplate(template: MonitorTemplateInfo) {
 
 const values: MonitorValueSource = {
   useValues(params, enabled) {
-    const { key } = useSession();
+    const { csrf } = useSession();
     return useQuery({
       queryKey: ['monitor-values', params],
       enabled,
       queryFn: async ({ signal }) => {
         const result = await apiRequest<{ values: string[] }>(
-          key,
+          csrf,
           withParams('/telemetry/sessions/filter-options', params),
           { signal }
         );
@@ -63,10 +65,10 @@ function ValueCombobox(props: MonitorValueProps) {
 }
 
 function Preview(props: BacktestProps) {
-  const { key, signal: session } = useSession();
+  const { csrf, signal: session } = useSession();
   const preview = useCallback(
     async (body: MonitorPreviewRequest, signal: AbortSignal) => {
-      const result = await apiRequest<MonitorPreviewResult>(key, '/monitors/preview', {
+      const result = await apiRequest<MonitorPreviewResult>(csrf, '/monitors/preview', {
         method: 'POST',
         body,
         signal: AbortSignal.any([signal, session]),
@@ -85,17 +87,17 @@ function Preview(props: BacktestProps) {
       }
       return result;
     },
-    [key, session]
+    [csrf, session]
   );
   return <MonitorBacktestPanel {...props} preview={preview} />;
 }
 
 const useSave: MonitorFormSource['useSave'] = () => {
-  const { key, signal } = useSession();
+  const { csrf, signal } = useSession();
   const client = useQueryClient();
   async function save(path: string, method: 'POST' | 'PUT', body: unknown, id?: string) {
     signal.throwIfAborted();
-    const result = await apiRequest<Monitor>(key, path, { method, body, signal });
+    const result = await apiRequest<Monitor>(csrf, path, { method, body, signal });
     signal.throwIfAborted();
     if (typeof result.id !== 'string' || !result.id || (id && result.id !== id)) {
       throw new Error('Invalid monitor');
@@ -117,10 +119,11 @@ const useSave: MonitorFormSource['useSave'] = () => {
   };
 };
 
-function formSource(key: string): MonitorFormSource {
+function formSource(csrf: string): MonitorFormSource {
   return {
-    ...monitorReads(key),
+    ...monitorReads(csrf),
     monitorHref,
+    extraPreset: { href: sloRoutes.create(), label: 'SLO' },
     useSave,
     Preview,
     ValueCombobox,
@@ -129,7 +132,7 @@ function formSource(key: string): MonitorFormSource {
       return useQuery({
         queryKey: ['monitor-templates'],
         queryFn: async ({ signal }) => {
-          const result = await apiRequest<Templates>(key, '/monitors/templates', { signal });
+          const result = await apiRequest<Templates>(csrf, '/monitors/templates', { signal });
           if (!Array.isArray(result.templates) || !result.templates.every(validTemplate)) {
             throw new Error('Invalid monitor templates');
           }
@@ -142,7 +145,7 @@ function formSource(key: string): MonitorFormSource {
         queryKey: ['monitor-presets'],
         enabled,
         queryFn: async ({ signal }) => {
-          const result = await apiRequest<Presets>(key, '/monitors/presets', { signal });
+          const result = await apiRequest<Presets>(csrf, '/monitors/presets', { signal });
           if (
             !Array.isArray(result.presets) ||
             !result.presets.every(
@@ -160,7 +163,7 @@ function formSource(key: string): MonitorFormSource {
         request,
         async (body, signal) =>
           readExpansion(
-            await apiRequest(key, '/monitors/presets/expand', { method: 'POST', body, signal })
+            await apiRequest(csrf, '/monitors/presets/expand', { method: 'POST', body, signal })
           ),
         (error) => (error instanceof Error ? error.message : 'the request failed')
       );
@@ -168,15 +171,41 @@ function formSource(key: string): MonitorFormSource {
   };
 }
 
+const READ_ONLY = 'You can see monitors but not change them.';
+
+/**
+ * The form as a person without the admin role sees it: read only, and without the reads only an
+ * admin may make (presets, their expansion, notification groups).
+ */
+function readOnlySource(csrf: string): MonitorFormSource {
+  const source = formSource(csrf);
+  return {
+    ...source,
+    readOnly: () => READ_ONLY,
+    extraPreset: undefined,
+    usePresets: () => source.usePresets(false),
+    usePresetExpansion: () => source.usePresetExpansion(null),
+    useNotificationGroups: () => ({
+      data: undefined,
+      isPending: false,
+      isError: false,
+      isSuccess: false,
+      isFetching: false,
+      refetch: () => undefined,
+    }),
+  };
+}
+
 export function MonitorFormPage() {
-  const { key, me } = useSession();
-  if (me.permission !== 'admin') {
+  const { csrf, me } = useSession();
+  const { monitorId } = useParams();
+  if (me.permission !== 'admin' && !monitorId) {
     return (
       <div className="flex w-full flex-col">
         <PageHeader title="Monitor" back={{ label: 'Monitors', to: '/monitors' }} />
-        <EmptyState title="An administrator key is required to set up monitors." />
+        <EmptyState title="Only an admin can set up monitors." />
       </div>
     );
   }
-  return <Form adapter={formSource(key)} />;
+  return <Form adapter={me.permission === 'admin' ? formSource(csrf) : readOnlySource(csrf)} />;
 }

@@ -2,16 +2,16 @@ import type { ExploreApi, ExploreRequest, ExploreTransport } from 'struct-web-ui
 import { apiRequest, withParams } from '../api';
 
 /**
- * The telemetry routes Explore reads, under the signed-in key. Each answers `{ data }`, the shape
+ * The telemetry routes Explore reads, as the signed-in person. Each answers `{ data }`, the shape
  * Explore's reads take; a refusal rejects with the app's `ApiError` (its `status`, `retryAfter`).
  */
-export function exploreApi(key: string): ExploreApi {
+export function exploreApi(csrf: string): ExploreApi {
   const ask = async <T>(
     path: string,
     request: ExploreRequest | undefined,
     body?: unknown
   ): Promise<{ data: T }> => ({
-    data: await apiRequest<T>(key, path, {
+    data: await apiRequest<T>(csrf, path, {
       method: body === undefined ? 'GET' : 'POST',
       body,
       signal: request?.signal,

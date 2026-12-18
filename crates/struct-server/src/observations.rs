@@ -94,7 +94,11 @@ fn writers(
                 config.clickhouse.inserts_in_flight,
                 config.clickhouse.insert_bytes_in_flight,
             )
-            .map(|clickhouse| clickhouse.combining(Combine::OPEN_SOURCE))
+            .map(|clickhouse| {
+                clickhouse.combining(
+                    Combine::OPEN_SOURCE.within(config.clickhouse.insert_bytes_in_flight),
+                )
+            })
         }
         .and_then(|clickhouse| clickhouse.trusting(roots))
         .map(|clickhouse| clickhouse.flushing(config.clickhouse.flush))
@@ -119,6 +123,7 @@ impl Consumer {
             .map_err(|error| failed("collector client", error))?;
         let installation = Installation::new(lookup);
         let (sender, source) = channel(config.ingest.queue_bytes);
+        let unpacked_bytes = config.ingest.unpacked_bytes;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(
             async move {
@@ -135,6 +140,7 @@ impl Consumer {
                         &mut counts,
                         &typed,
                         run::Window::UNBOUNDED,
+                        unpacked_bytes,
                         stopped,
                     )
                     .await;
@@ -146,6 +152,7 @@ impl Consumer {
         );
         tracing::info!(
             channel_bytes = config.ingest.queue_bytes,
+            unpacked_bytes,
             "the Observation consumer reads ingest's queue"
         );
         Ok(Consumer {

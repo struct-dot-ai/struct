@@ -34,12 +34,12 @@ function endpointRecord(data: ScrapeEndpoint): ScrapeEndpoint {
 
 /** The installation's scrape endpoints, read again every minute for their last scrape. */
 export function useScrapeEndpoints() {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['scrape-endpoints', 'list'],
     refetchInterval: MINUTE,
     queryFn: async ({ signal }) => {
-      const data = await apiRequest<ScrapeEndpointList>(key, ENDPOINTS, { signal });
+      const data = await apiRequest<ScrapeEndpointList>(csrf, ENDPOINTS, { signal });
       if (!Array.isArray(data.endpoints) || typeof data.scrapeIntervalSeconds !== 'number') {
         throw new Error('Invalid endpoints');
       }
@@ -50,12 +50,12 @@ export function useScrapeEndpoints() {
 
 /** The presets: one per service whose endpoint is fixed, and `generic`. */
 export function useScrapePresets() {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['scrape-endpoints', 'presets'],
     staleTime: Infinity,
     queryFn: async ({ signal }) => {
-      const data = await apiRequest<{ presets: ScrapePreset[] }>(key, `${ENDPOINTS}/presets`, {
+      const data = await apiRequest<{ presets: ScrapePreset[] }>(csrf, `${ENDPOINTS}/presets`, {
         signal,
       });
       if (!Array.isArray(data.presets) || !data.presets.every((p) => typeof p.key === 'string')) {
@@ -68,11 +68,11 @@ export function useScrapePresets() {
 
 /** The writes, each followed by a fresh read of the list. */
 export function useScrapeWrites() {
-  const { key, signal } = useSession();
+  const { csrf, signal } = useSession();
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries({ queryKey: ['scrape-endpoints', 'list'] });
   const send = <T>(path: string, method: string, body?: unknown) =>
-    apiRequest<T>(key, path, { method, body, signal });
+    apiRequest<T>(csrf, path, { method, body, signal });
   return {
     test: (body: ScrapeRequest) => send<ScrapeTestResult>(`${ENDPOINTS}/test`, 'POST', body),
     async add(body: ScrapeRequest) {

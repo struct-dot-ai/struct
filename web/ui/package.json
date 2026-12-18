@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./shell": "./src/shell/index.ts",
+    "./auth": "./src/auth/index.ts",
     "./services": "./src/services/index.ts",
     "./fixtures": "./src/fixtures/index.ts",
     "./theme.css": "./src/theme.css",
@@ -60,6 +61,7 @@
     "./redesign/copyText": "./src/redesign/copyText.ts",
     "./monitors/form": "./src/monitors/form/index.ts",
     "./monitors/notifications": "./src/monitors/notifications/index.ts",
+    "./monitors/synthetics": "./src/monitors/synthetics/index.ts",
     "./search": "./src/search/index.ts",
     "./redesign/useClipboardFeedback": "./src/redesign/useClipboardFeedback.ts",
     "./redesign/chartProfile": "./src/redesign/chartProfile.ts",
@@ -95,7 +97,9 @@
     "./dashboards/dashboard-v1": "./src/dashboards/dashboard-v1.ts",
     "./dashboards/dashboard-height": "./src/dashboards/dashboard-height.ts",
     "./redesign/responsive": "./src/redesign/responsive.tsx",
-    "./redesign/useWideLayout": "./src/redesign/useWideLayout.ts"
+    "./redesign/useWideLayout": "./src/redesign/useWideLayout.ts",
+    "./settings/ThemePicker": "./src/settings/ThemePicker.tsx",
+    "./redesign/ErrorBoundary": "./src/redesign/ErrorBoundary.tsx"
   },
   "scripts": {
     "lint": "eslint . --max-warnings 0",

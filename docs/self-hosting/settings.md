@@ -94,12 +94,14 @@ No log line shows a password or a key.
 | `STRUCT_CLICKHOUSE_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for an outside ClickHouse whose certificate your own authority signed. Mount the file into the container. Only with an `https://` `STRUCT_CLICKHOUSE_URL`: refused without one, and with `http://`. A file that is missing, can't be read or holds no certificate stops the start with exit code 2, naming the file. Struct, its monitor checks and the collector inside the image all trust it |
 | `STRUCT_CLICKHOUSE_DATABASE` | `default` | The database that holds Struct's tables, made if it is missing: letters, digits and underscores, not starting with a digit |
 | `STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS` | `20` | How long an API read is sent again while ClickHouse refuses it at the login's query cap (`max_concurrent_queries_for_user` in the login's settings profile), 0 to 600. A read still refused then is answered busy (`503`, `telemetry_query_busy`). 0 answers it busy at once. A login without a query cap is never refused this way, so it changes nothing there. The wait is an upper bound: each call cuts it so its own time still leaves the read room to run, and a read still refused then is answered busy. Describe's reads wait at most 5 seconds, the services list's 20, and a query document's or a monitor check's or preview's at most 30, less as the call's time runs out |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | The longest ClickHouse's buffer timer may hold Struct's Observation inserts before it writes them to disk as one part, 1 to 10000 milliseconds. ClickHouse writes sooner when inserts are sparse (its adaptive timer). A longer wait makes fewer, larger parts, so ClickHouse spends less CPU merging them at high rates, and rows become readable later. Writing the part and any retry add to when rows can be read. Sent as `async_insert_busy_timeout_max_ms` with every insert, so it also applies to an outside ClickHouse |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once, from 16777216 (16 MiB, Struct's largest insert) to 1073741824 (1 GiB). It is when a buffer is written, not a limit on ClickHouse's memory: ClickHouse keeps one buffer per kind of insert and still holds a buffer it is writing while the next one fills. Sent as `async_insert_max_data_size` with every insert |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | The longest ClickHouse's buffer timer may hold Struct's Observation inserts before it writes them to disk as one part, 1 to 10000 milliseconds. ClickHouse writes sooner when inserts are sparse (its adaptive timer). A longer wait makes fewer, larger parts, so ClickHouse spends less CPU merging them at high rates, and rows become readable later. Writing the part and any retry add to when rows can be read. Sent as `async_insert_busy_timeout_max_ms` with each buffered insert, so it also applies to an outside ClickHouse |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once, from 16777216 (16 MiB, maximum individual insert) to 1073741824 (1 GiB). It is when a buffer is written, not a limit on ClickHouse's memory: ClickHouse keeps one buffer per kind of insert and still holds a buffer it is writing while the next one fills. Sent as `async_insert_max_data_size` with each buffered insert |
 | `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` | `2048` | Without Kafka: how many Observation inserts Struct sends ClickHouse at once, 1 to 65536. Each insert stays open until ClickHouse writes it, and ClickHouse holds memory for each one, so this bounds what a backlog of small batches can ask of ClickHouse after an outage. Keep it below ClickHouse's `max_concurrent_queries` (4000 in the image). With Kafka, Struct holds 64 |
-| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka: how many bytes of Observation insert bodies Struct holds at once, from 16 MiB to 64 GiB. Ingest's queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not Struct's total memory: the queue's batches, request bodies and working memory come on top, so a Struct set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka, Struct holds 64 MiB |
+| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka, this bounds Observation insert bodies and reserved workspace for Native conversion and sorting. Choose a value from 16 MiB to 64 GiB. Queued batches, request bodies and other process allocations use additional memory. Allow for these when sizing the server. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka, Struct holds 64 MiB |
 | `STRUCT_CLICKHOUSE_HTTP_PORT` | `8123` | The HTTP port of the ClickHouse inside the image. Refused with `STRUCT_CLICKHOUSE_URL` |
 | `STRUCT_CLICKHOUSE_TCP_PORT` | `9000` | The native port of the ClickHouse inside the image, which `clickhouse client` uses. Refused with `STRUCT_CLICKHOUSE_URL` |
+
+The two flush settings apply to buffered inserts. Without Kafka, Struct sends combined event groups directly to ClickHouse. A group collects batches for up to one second and closes at 128 MiB or one quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever is smaller. A batch larger than that threshold goes alone.
 
 ## The collector inside the image
 
@@ -136,7 +138,8 @@ These settings put your own Kafka or Redpanda between ingest and the writers. Se
 | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | Unset: public addresses only | Networks that webhooks may reach although they are not public, separated by commas, such as `10.0.0.0/8,192.168.1.20` |
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | A file of PEM certificates to trust as well, for webhook and Slack receivers whose certificate your own authority signed. Mount the file into the container |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API: an `https://` address that ends in `/`. Change it only if your Slack's API has another address |
-| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. Unset, the card has no **Open in Struct** button |
+| `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`, which the image installs | The TrueType font the Slack alert card's chart is drawn in. Read at the start; if it can't be read, cards have no chart and Struct logs that once |
+| `STRUCT_WEB_URL` | Unset: messages link nowhere | An `http://` or `https://` address that links in alerts and the Slack alert card's **Open in Struct** button start with: the address people open the web app at, such as `https://struct.example.com`. It is also the start of every [invitation and password reset link](accounts.md#invite-people). Unset, the card has no **Open in Struct** button, and an invitation or reset link starts with the address its request was sent to |
 
 There is no setting for a Slack bot token, and Struct does not read `STRUCT_SLACK_BOT_TOKEN`: each
 Slack destination holds the token that its alerts and its test are posted with. The command-line
@@ -186,8 +189,10 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_INGEST_MAX_IN_FLIGHT` | `64` | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
-| `STRUCT_INGEST_QUEUE_BYTES` | `67108864` (64 MiB) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
+| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per CPU core, at least `64` (see below) | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes (1 TiB). Batches waiting for room keep their place in the queue, which answers `503` once it is full. A batch that counts more than the whole setting runs alone and may go past it. How a batch is counted is below. With Kafka, this setting does nothing |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. Rebuilding an Observation batch in the older compact format (`SOC1`) takes one of the same places. One more gets `503` with `Retry-After: 1`. Each can take up to 34 MiB of memory while it is unpacked |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once, 1 to 1000000. One more gets `503`. The [MCP server](mcp.md) at `/mcp` serves as many requests again, and its tools' calls take the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body, from 1024 to 1073741824 bytes. A larger one gets `413` |
@@ -195,6 +200,43 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 | `STRUCT_STORE_WAIT_SECONDS` | `60` | How long a start waits for PostgreSQL and ClickHouse to answer, and for Kafka when it is set, 0 to 3600 |
 | `STRUCT_MIGRATION_LOCK_WAIT_SECONDS` | `300` | How long a start waits while another copy updates the database tables, 0 to 86400 |
 | `STRUCT_SHUTDOWN_TIMEOUT_SECONDS` | `7` | How long the server may take to stop, 1 to 3600. The supervisor gives it one second more. A longer value makes the whole container's stop longer by as much, so raise `--stop-timeout` too |
+
+Without a setting, the ingest queue, requests in flight and gzip bodies grow with the machine. Struct
+counts the CPU cores and memory it may use, including a container's CPU and memory limits, and
+takes the smaller of two sizes:
+
+| Setting | Per core | Memory cap | Never below |
+|---|---|---|---|
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB | 1/32 of memory | 64 MiB |
+| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 | 1/32 of memory at 2 MiB a request | 64 |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 | 1/16 of memory at 34 MiB a body | 8 |
+
+For example, on 8 cores and 32 GiB of memory the queue holds 256 MiB, and Struct serves 256
+requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 64 MiB, 64 and 8.
+The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
+data. When the queue is 90% full, Struct refuses new Observation batch requests
+with `503` before reading them, so senders retry instead of waiting. Every 10 seconds in which it
+refused any, it logs one warning, `Observation batches refused: the queue is full`, with how many it
+refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
+from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`. An interval with no refusals produces no
+warning.
+
+The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its value.
+
+Without a setting, `STRUCT_INGEST_UNPACKED_BYTES` grows with the machine. Struct counts the CPU
+cores and memory it may use, including a container's CPU and memory limits, and takes 256 MiB a
+core, at most 1/16 of memory, and never less than 256 MiB: 2 GiB on 8 cores and 32 GiB, 512 MiB on
+2 cores and 8 GiB. A queued batch is packed: written, it takes about twelve times as much memory, or more for many small records,
+so this bound keeps a slow ClickHouse from having every queued batch unpacked at once. A batch's dead letters are stored only after its metrics and logs are accepted, so while the collector is unreachable they wait too, with Kafka as well. The log line
+`the Observation consumer reads ingest's queue` shows the value in use. Set the variable to fix it.
+
+Each batch counts, before it is unpacked, the largest of 12 times its size in the queue, what
+framing its records takes (up to 32 bytes for each 2-byte record) and what its records decode to
+(640 bytes a record or span contribution, 32 bytes a value, and text such as the service name that
+each stored row repeats), plus 4 KiB. It keeps that until its events and spans are stored and its
+metrics and logs are accepted, then keeps only what its refused records' dead letters need until
+they are stored too. So the setting limits how much is unpacked at once, not the most one batch
+can take.
 
 ## The MCP server
 
@@ -206,7 +248,13 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 
 | Variable | Default | What it does |
 |---|---|---|
-| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api` and `/mcp`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+| `STRUCT_WEB_DIR` | `/usr/share/struct/web`, the build in the image | The web app's build, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known`. Set it to an empty value to serve no web app. A directory that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start |
+
+## Accounts
+
+| Variable | Default | What it does |
+|---|---|---|
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the [sign-in](accounts.md) cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than `localhost`. Only for testing: anyone on the network can then read the cookie |
 
 ## Logs
 

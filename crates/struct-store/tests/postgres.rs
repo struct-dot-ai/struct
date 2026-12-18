@@ -21,9 +21,15 @@ use postgres::{admin_url, TestDb};
 
 /// Every table the migrations make, besides sqlx's ledger.
 const TABLES: &[&str] = &[
+    "account_audit",
+    "account_device_codes",
+    "account_links",
+    "account_sessions",
+    "accounts",
     "dashboard_home",
     "dashboard_versions",
     "dashboards",
+    "explore_saved_queries",
     "ingest_key_signing_secrets",
     "keys",
     "metric_scrape_endpoints",

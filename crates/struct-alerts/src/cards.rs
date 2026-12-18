@@ -314,8 +314,8 @@ pub enum EvidenceRead {
     GroupSeries { end: Option<DateTime<Utc>> },
 }
 
-/// The alert trend chart an A card shows (Python's `render_trend_png`), which this crate doesn't
-/// draw yet: the arguments the card gives it, for the host to draw.
+/// The alert trend chart an A card shows (Python's `render_trend_png`): the arguments the card gives
+/// it, which [`crate::trend::render_card_trend`] lays out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrendArgs {
     pub values: Vec<f64>,

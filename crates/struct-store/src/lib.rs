@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "api")]
+pub mod accounts;
 #[cfg(feature = "band-training")]
 pub mod band_training;
 #[cfg(feature = "api")]
@@ -27,6 +29,8 @@ pub mod monitoring;
 mod observation_catalog;
 #[cfg(feature = "api")]
 pub mod observations;
+#[cfg(feature = "api")]
+pub mod saved_queries;
 mod schema;
 #[cfg(feature = "api")]
 pub mod slos;
@@ -35,6 +39,8 @@ pub mod synthetic;
 
 use sqlx::postgres::PgConnectOptions;
 
+#[cfg(feature = "api")]
+pub use accounts::PgAccountStore;
 #[cfg(feature = "band-training")]
 pub use band_training::{
     BandTrainingStore, BandTrainingStoreError, PgBandTrainingStore, StoreFuture,

@@ -156,8 +156,8 @@ Verified by: [typed_reads.rs](../../crates/struct-api/tests/typed_reads.rs)
 
 ## OBS-READ-5 — Let ClickHouse flush the server's inserts adaptively
 
-The server's Observation writer sends each insert through ClickHouse's asynchronous insert buffer,
-using ClickHouse's adaptive timer. The buffer is written as a part within
+The server uses ClickHouse's asynchronous insert buffer and adaptive timer for individual inserts.
+Combined event groups bypass that buffer (OBS-READ-8). The buffer is written as a part within
 `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` (1 s by default, 1 to 10,000 ms), or as soon as it holds
 `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` (64 MiB by default, 16 MiB to 1 GiB). The timer writes sooner when
 inserts are sparse. Other callers of the shared writer keep the fixed 3 s window unless they choose a
@@ -165,7 +165,7 @@ flush. Keep the wait well inside the writer's 30 s insert timeout, because an in
 flush. Keep the size threshold at or above the largest insert, so that no single insert is written
 outside the buffer.
 
-Each insert stays open through its flush and its part write. The bundled ClickHouse allows 4,000
+Each buffered insert stays open through its flush and its part write. The bundled ClickHouse allows 4,000
 queries at once instead of ClickHouse's default 1,000, so several writers sharing it are not refused at
 high rates. The [running guide](../../docs/self-hosting/running.md) shows the same setting for an
 outside ClickHouse.
@@ -175,32 +175,66 @@ See `an_adaptive_flush_replaces_the_fixed_window_in_every_insert`.
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
 
-## OBS-READ-6 — Bound the in-process writer by inserts and built bytes
+## OBS-READ-6 — Bound the in-process writer by inserts, built bytes and unpacked batches
 
-Without Kafka, the server's in-process queue is a single partition whose bytes already bound the
-batches in flight. The consumer therefore starts every batch the queue hands out at once, without
-the per-partition window of 16 batches and 256 KiB. Its writer holds at most
-`STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
-`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes of insert bodies (1 GiB by default). Event rows are
+Without Kafka, the server's in-process queue is a single partition whose bytes bound the packed
+batches in flight. The consumer takes every batch the queue hands out at once, without the
+per-partition window of 16 batches and 256 KiB. A batch then waits for room in
+`STRUCT_INGEST_UNPACKED_BYTES` (256 MiB a core, at most 1/16 of the memory the process may use, at
+least 256 MiB) before its definitions are looked up or it is decoded. It reserves the largest of 12
+times its packed size, the most its framing allocates (the parser's peak: up to 32 bytes for each
+2-byte record) and what its records decode to, plus 4 KiB. What records decode to is 640 bytes for
+each record and each span contribution, 32 bytes for each value they carry, counted from the
+definition table's signatures, and each histogram bucket a metric point declares, plus the text each
+row repeats: the service name in every event and span row, and a span's trace state and status
+message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
+a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
+reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
+retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
+batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
+letters are built from: its frames, letters and refusals, the letters it builds and holds while
+the dead-letter queue is full, and delivery's account of each letter (a pending answer, and a place
+in the list of letters to write again). It gives that back once its dead letters are written, or
+when a stop drops it. It takes this room before the definitions' room and never holds room while it
+waits for more: it frames its records within its size's share and gives that back before it waits
+for its whole charge. A charge above the bound takes all of it, so the batch runs alone. A waiting
+batch keeps its queue bytes, so a full queue answers ingest's retryable `503` while ClickHouse is
+slow.
+
+The writer holds at most `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes for insert bodies and reserved Native conversion and
+sorting workspace (1 GiB by default). Event rows are
 several times larger than the compact batches the queue counts, so every body reserves its bytes
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
-inserts and 64 MiB stay in place.
+inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
-The byte setting counts insert bodies only, not the server's total memory. The queue's batches,
-request bodies and working memory come on top of it. Size the server's memory for both.
+The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
+before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
+Queued batches, request bodies and other process allocations use additional memory. Allow for these
+when sizing the server. Neither byte setting bounds total process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
+`with_no_window_the_unpacked_bound_holds_a_burst_to_the_batches_it_has_room_for`,
+`a_batch_gives_its_unpacked_room_back_once_written_refused_or_retried`,
+`with_room_for_less_than_one_batch_the_combining_writer_writes_one_batch_at_a_time`,
+`a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound`,
+`room_comes_back_when_a_holder_is_dropped_and_a_cancelled_wait_takes_none`,
 `insert_bodies_wait_for_room_in_their_byte_bound` and
 `combined_rows_are_built_only_within_the_writers_byte_bound`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [unpacked_charge.rs](../../crates/struct-observations/tests/unpacked_charge.rs)
+Verified by: [run.rs](../../crates/struct-observations/src/run.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+Verified by: [machine.rs](../../crates/struct-server/src/machine.rs)
 
 ## OBS-READ-7 — Store each combined batch once by its seed
 
 Without Kafka, one process sees every batch. It combines the event rows of batches arriving within
-20 ms, up to 16 MiB, into one `observation_events` insert. A batch whose events need more than one
+1 s, up to 128 MiB and at most a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, into one
+`observation_events` insert ([OBS-READ-8](#obs-read-8--insert-combined-events-directly-as-sorted-native-blocks)). A batch whose events need more than one
 insert keeps its own inserts. ClickHouse drops a repeated insert by the hash of its body, but a
 resent batch lands in a different group with a different body. The writer therefore recognises
 batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and resends unchanged.
@@ -253,3 +287,33 @@ See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
+
+## OBS-READ-8 — Insert combined events directly as sorted Native blocks
+
+Send each combined group as one direct insert (`async_insert=0`, `insert_deduplicate=1`), not
+through ClickHouse's asynchronous insert buffer. ClickHouse writes the parts before it answers.
+The bridge releases the queued batches after the consumer acknowledges storage. HTTP 202 still
+means that ingest accepted the batch into the queue. After an ambiguous result, check for
+committed positions before replaying the original body or repairing missing rows (OBS-READ-7).
+The migrations set `non_replicated_deduplication_window` for block deduplication on a single server.
+
+Send the group in ClickHouse's `Native` column format, sorted by the table's key
+`(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
+keep their arrival order, so the same rows always produce the same block. ClickHouse then neither
+parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
+Keep the output charged through retries. When space is unavailable, a column type is unsupported
+or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
+straight to RowBinary without waiting for more batches.
+
+A group waits up to 1 s for more batches. This can delay visibility at low rates. At high rates
+a group can reach its size limit first.
+
+See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
+`rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+
+Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
+
+See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once` and
+`combined_rows_are_built_only_within_the_writers_byte_bound`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

@@ -99,7 +99,10 @@ Struct posts to Slack with your own Slack app:
 1. Make a Slack app, give its bot the `chat:write` scope, and install it. Copy its bot token, which
    starts with `xoxb-`. `chat:write` is the only scope Struct needs: with it, the app posts alerts
    and edits the alert cards it posted (`chat.postMessage` and `chat.update`). Slack refuses a token
-   without it with `missing_scope`, and Struct does not try that alert again.
+   without it with `missing_scope`, and Struct does not try that alert again. Add the `files:write`
+   and `files:read` scopes too for the alert card's chart: with them, the app uploads the chart as a
+   file it shares in no channel and shows it in the card. Without them, the card has no chart and
+   is otherwise the same; Struct logs that once.
 2. Invite the app to the channel: in the channel, type `/invite @<your app's name>`.
 3. Find the channel's ID: it starts with `C` (or `G`), and the channel's details show it at the
    bottom. A link to the channel works too, such as `https://x.slack.com/archives/C0123ABCDE`.
@@ -343,9 +346,10 @@ and your own `headers`. The body follows the format of Prometheus Alertmanager's
 ### Slack
 
 A firing of a condition monitor whose `detect` is one threshold, with no `groupBy`, like the
-monitor above, gets an **alert card**: one message at the top of the channel, which Struct edits
-when the firing's reminders come round and closes in place on its all-clear. It is the card
-Struct's hosted service posts, without its chart and its menu:
+monitor above, gets an **alert card**, and so does a firing of a monitor made from a template
+without a `groupBy`, whose card names its template (`*LLM latency is 5.8*`). The card is one
+message at the top of the channel, which Struct edits when the firing's reminders come round and
+closes in place on its all-clear. It is the card Struct's hosted service posts, without its menu:
 
 - A first line with the severity and the monitor's name: `Critical · *Checkout errors*`.
 - A bar in the severity's colour (red for `critical`, yellow for `warning`, blue for `info`). In
@@ -354,12 +358,20 @@ Struct's hosted service posts, without its chart and its menu:
   (each reader sees their own time), the limit, and the `detail` or else the window it counts over:
   `since 2:43 AM · limit 5 · last 1 min`; once the value is back from its worst, the line starts
   with the value now, such as `now 12 · since 2:43 AM · …`. Then the `note`, on a line of its own.
+- A chart of the monitor's value with its limit and when it fired, when the Slack app has the
+  `files:write` and `files:read` scopes (see [Slack destinations](#slack-destinations)). It covers
+  at least the last hour and reaches back to when the firing started, at most 24 hours, in at
+  most 30 points. Struct draws it in the font `STRUCT_SLACK_CHART_FONT` names, which the image
+  installs, uploads it as a file shared in no channel, and edits it into the card once Slack can
+  show it, within 10 seconds of the post. A chart that misses that is tried again at the next
+  checks, three times in all, and then every 30 minutes; while the firing lasts, the chart is
+  redrawn every 30 minutes.
 - A button for each of the `links`, and **Open in Struct** when `STRUCT_WEB_URL` is set.
 
 Notifications show its text: `Critical · Checkout errors: checkout had 30 failed spans in a minute`.
 
-While the firing lasts, the card changes only when a reminder of the firing comes round, as in
-Struct's hosted service:
+While the firing lasts, the card changes only when a reminder of the firing comes round or its
+chart is added or redrawn, as in Struct's hosted service:
 
 - Struct offers a reminder once the shortest reminder interval among the monitor's receivers has
   passed, and a notification group counts as 4 hours there. So for a monitor whose receivers are
@@ -380,11 +392,11 @@ Struct's hosted service:
   because its monitor was deleted or disabled is the exception: its card stays as it last read,
   still firing.
 
-This release has no chart and no way to mute an alert from Slack: Struct's hosted service adds
-both to its card.
+This release has no way to mute an alert from Slack: Struct's hosted service adds a menu for it to
+its card.
 
 Every other firing gets a plain message at the top of the channel: one of a monitor with a
-`groupBy`, a `detect` other than one threshold or a monitor made from a template, and a firing
+`groupBy` or a `detect` other than one threshold, and a firing
 whose message an older Struct posted (see [Upgrades](backups-and-upgrades.md#upgrades)). Struct
 sends it in Slack's own format, where `:rotating_light:` is an emoji and `*...*` is bold:
 

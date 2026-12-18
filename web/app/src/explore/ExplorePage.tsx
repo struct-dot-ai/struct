@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { useTheme } from 'next-themes';
 import { Navigate, useLocation } from 'react-router-dom';
 import {
@@ -21,6 +21,12 @@ import { Plot } from '../services/RangeChart';
 import { useSession } from '../session';
 import { exploreApi, exploreTransport } from './api';
 
+/** Create monitor on a chart is offered to a person with the admin role. */
+function AdminPermission({ children }: { children: (canConfigure: boolean) => ReactNode }) {
+  const { me } = useSession();
+  return children(me.permission === 'admin');
+}
+
 /** The app's renderer, with Explore's palette names in the page's colours. */
 function ExplorePlot(props: ExplorePlotProps) {
   const { resolvedTheme } = useTheme();
@@ -35,17 +41,17 @@ function ExplorePlot(props: ExplorePlotProps) {
  * dashboard opened it. A new link opens a new Explore.
  */
 export function ExplorePage() {
-  const { key, me, signal } = useSession();
+  const { csrf, signal } = useSession();
   const { search } = useLocation();
   const source = useMemo<ExploreSource>(
     () => ({
       read: exploreTransport(signal),
-      api: exploreApi(key),
+      api: exploreApi(csrf),
       Plot: ExplorePlot,
-      canConfigure: me.permission === 'admin',
+      MonitorPermission: AdminPermission,
       newMonitorHref: (params) => `/monitors/new?${new URLSearchParams(params)}`,
     }),
-    [key, me.permission, signal]
+    [csrf, signal]
   );
   const params = useMemo(() => new URLSearchParams(search), [search]);
   const initial = useMemo(() => readExploreLink(params), [params]);

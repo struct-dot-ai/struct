@@ -110,9 +110,13 @@ failed sign-in must leave the store untouched. Check route permissions even when
 implementation supplies an already identified caller.
 
 See `each_request_runs_on_the_state_its_sign_in_picked_and_never_the_other` and
-`the_router_holds_a_key_caller_to_its_route_and_wants_a_caller_on_a_keyed_route`.
+`the_router_holds_a_key_caller_to_its_route_and_wants_a_caller_on_a_keyed_route`. The accounts
+sign-in checks a person's role against the route before it vouches for them: see
+`a_member_reaches_everyday_routes_and_never_an_admin_route`.
 
 Verified by: [sign_in.rs](../../crates/struct-api/tests/sign_in.rs)
+
+Verified by: [accounts.rs](../../crates/struct-api/tests/accounts.rs)
 
 ## API-2 — Release request capacity on every exit
 

@@ -16,5 +16,7 @@ pub mod settings;
 #[cfg(test)]
 mod saves;
 
-pub use process::{build, config, run, run_until, senders, BuiltEvaluator, CLEANUP_JOB};
+pub use process::{
+    build, build_with, config, run, run_until, senders, BuiltEvaluator, CardSources, CLEANUP_JOB,
+};
 pub use settings::Settings;

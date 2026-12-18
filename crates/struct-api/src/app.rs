@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use struct_scrape::Scrapes;
 
+use crate::accounts::Accounts;
 use crate::auth::signing::{SigningSecret, Verifier};
 use crate::dashboards::Dashboards;
 use crate::group_tests::GroupTests;
@@ -12,6 +13,7 @@ use crate::monitor_catalog::MonitorCatalog;
 use crate::observations::{MemoryObservations, Observations, ObservationsConfig};
 use crate::receivers::{Receivers, ServerReceivers};
 use crate::routes::monitor_evaluations::Evaluations;
+use crate::saved_queries::SavedQueries;
 use crate::store::monitoring::{Monitoring, Network};
 use crate::store::slos::Slos;
 use crate::store::telemetry::Telemetry;
@@ -93,9 +95,11 @@ struct Inner {
     monitor_catalog: OnceLock<MonitorCatalog>,
     slos: OnceLock<Slos>,
     dashboards: OnceLock<Dashboards>,
+    accounts: OnceLock<Accounts>,
     scrapes: OnceLock<Scrapes>,
     /// The synthetic monitors, given with [`App::with_synthetics`].
     synthetics: OnceLock<Synthetics>,
+    saved_queries: OnceLock<SavedQueries>,
 }
 
 /// The server's state, cheap to clone into every request.
@@ -125,8 +129,10 @@ impl App {
             monitor_catalog: OnceLock::new(),
             slos: OnceLock::new(),
             dashboards: OnceLock::new(),
+            accounts: OnceLock::new(),
             scrapes: OnceLock::new(),
             synthetics: OnceLock::new(),
+            saved_queries: OnceLock::new(),
         }))
     }
 
@@ -214,6 +220,9 @@ impl App {
         if self.0.synthetics.get().is_none() {
             missing.push("the synthetic monitors");
         }
+        if self.saved_queries().is_none() {
+            missing.push("Explore's saved queries");
+        }
         missing
     }
 
@@ -239,6 +248,27 @@ impl App {
 
     pub fn dashboards(&self) -> Option<&Dashboards> {
         self.0.dashboards.get()
+    }
+
+    /// Explore's saved queries: their store, the names they show and their words.
+    pub fn with_saved_queries(self, saved_queries: SavedQueries) -> Self {
+        let _ = self.0.saved_queries.set(saved_queries);
+        self
+    }
+
+    pub fn saved_queries(&self) -> Option<&SavedQueries> {
+        self.0.saved_queries.get()
+    }
+
+    /// Give the state its people: the routes under `/api/auth` and `/api/members`, and sign-in
+    /// with a session ([`crate::AccountSignIn`]). Without them those routes answer 404.
+    pub fn with_accounts(self, accounts: Accounts) -> Self {
+        let _ = self.0.accounts.set(accounts);
+        self
+    }
+
+    pub fn accounts(&self) -> Option<&Accounts> {
+        self.0.accounts.get()
     }
 
     pub fn with_group_tests(self, group_tests: GroupTests) -> Self {

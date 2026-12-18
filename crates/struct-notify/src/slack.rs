@@ -34,6 +34,16 @@
 //! service. `chat.update` needs only `chat:write`, the scope a post already needs: Slack lets an
 //! app edit the messages it posted with it. A token without `chat:write` is refused by both with
 //! `missing_scope`, which is permanent.
+//!
+//! **Files of the caller's own.** The alert card's chart is a picture the app uploads without
+//! sharing it anywhere, then shows in the card as a Block Kit `slack_file`, as Struct's hosted client
+//! does: [`SlackSender::upload_private_file`] (`files.getUploadURLExternal`, the bytes, then
+//! `files.completeUploadExternal` with no channel), [`SlackSender::file_info`] (`files.info`, to see
+//! when Slack can show it) and [`SlackSender::delete_file`] (`files.delete`, for one the card no
+//! longer shows). These need the `files:write` and `files:read` scopes, which
+//! [`SlackSender::token_scopes`] reads (`auth.test` answers with the token's scopes). The bytes go
+//! only to the address Slack's answer names, on Slack's own domain or the API's own host, and
+//! without the token.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +66,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const SECTION_TEXT_LIMIT: usize = 3000;
 /// The most of an answer read: `chat.postMessage` answers with the message it posted, a few KiB.
 const ANSWER_BYTES: usize = 256 * 1024;
+/// The largest file uploaded: an alert chart's PNG is tens of KiB.
+pub const MOST_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// How much of a monitor's description a message shows.
 const DESCRIPTION_LIMIT: usize = 500;
 /// Slack errors that retrying won't fix: the receiver's configuration is wrong.
@@ -447,10 +459,6 @@ struct Answer {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
-    channel: Option<String>,
-    #[serde(default)]
-    ts: Option<String>,
 }
 
 /// The channel a receiver names, trimmed; refused without a channel or a bot token, before
@@ -512,9 +520,50 @@ fn refused(channel: &str, token: &Secret) -> Option<Outcome> {
 #[derive(Clone)]
 pub struct SlackSender {
     client: reqwest::Client,
+    /// The Web API's base address, ending in `/`.
+    base: Arc<str>,
     post_url: Arc<str>,
     update_url: Arc<str>,
     timeout: Duration,
+}
+
+/// A Web API call's body.
+enum Body {
+    Json(String),
+    Form(String),
+}
+
+/// What Slack answered to a call it accepted: the answer, and the token's scopes when it named them
+/// (`x-oauth-scopes`).
+struct Answered {
+    answer: Value,
+    scopes: Option<String>,
+}
+
+/// A form body of `pairs`.
+fn form(pairs: &[(&str, &str)]) -> Body {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in pairs {
+        serializer.append_pair(name, value);
+    }
+    Body::Form(serializer.finish())
+}
+
+/// Whether `upload` may receive a file for the API at `base`: an address on the API's own host, or,
+/// for Slack's API, on Slack's domain, over HTTPS unless the API itself is not.
+fn upload_allowed(base: &str, upload: &str) -> bool {
+    let (Ok(base), Ok(upload)) = (reqwest::Url::parse(base), reqwest::Url::parse(upload)) else {
+        return false;
+    };
+    let (Some(base_host), Some(host)) = (base.host_str(), upload.host_str()) else {
+        return false;
+    };
+    let secure =
+        upload.scheme() == "https" || (base.scheme() == "http" && upload.scheme() == "http");
+    let slack = |host: &str| host == "slack.com" || host.ends_with(".slack.com");
+    let same_host =
+        host == base_host && upload.port_or_known_default() == base.port_or_known_default();
+    secure && upload.username().is_empty() && (same_host || (slack(base_host) && slack(host)))
 }
 
 impl std::fmt::Debug for SlackSender {
@@ -535,6 +584,7 @@ impl SlackSender {
         reqwest::Url::parse(&post_url)
             .map_err(|error| format!("the Slack API address can't be read: {error}"))?;
         let update_url = format!("{base}chat.update");
+        let base_url: Arc<str> = base.clone().into();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -554,6 +604,7 @@ impl SlackSender {
             .map_err(|error| format!("the Slack client could not be built: {error}"))?;
         Ok(SlackSender {
             client,
+            base: base_url,
             post_url: post_url.into(),
             update_url: update_url.into(),
             timeout: settings.request_timeout,
@@ -706,15 +757,147 @@ impl SlackSender {
     /// Send `body` to the Web API method at `url` with `token`, and classify Slack's answer: what
     /// it accepted, or the outcome of a call it didn't.
     async fn call(&self, url: &str, token: &Secret, body: &Value) -> Result<Accepted, Outcome> {
+        let Answered { answer, .. } = self
+            .request(url, token, Body::Json(body.to_string()))
+            .await?;
+        let text = |key: &str| answer.get(key).and_then(Value::as_str).map(str::to_string);
+        Ok(Accepted {
+            channel: text("channel"),
+            ts: text("ts"),
+        })
+    }
+
+    /// Call the Web API method `method` with `token` and a form of `pairs`: Slack's answer, or the
+    /// outcome of a call it didn't accept, classified as a message's.
+    async fn method(
+        &self,
+        method: &str,
+        token: &Secret,
+        pairs: &[(&str, &str)],
+    ) -> Result<Answered, Outcome> {
+        if token.expose().trim().is_empty() {
+            return Err(Outcome::permanent(
+                "slack_not_authed",
+                "the Slack receiver has no bot token",
+            ));
+        }
+        let url = format!("{}{method}", self.base);
+        self.request(&url, token, form(pairs)).await
+    }
+
+    /// The scopes Slack names for `token` (`auth.test`'s `x-oauth-scopes`), or the outcome of the
+    /// call when Slack didn't accept it. Empty when Slack named none.
+    pub async fn token_scopes(&self, token: &Secret) -> Result<Vec<String>, Outcome> {
+        let answered = self.method("auth.test", token, &[]).await?;
+        Ok(answered
+            .scopes
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Upload `bytes` as `filename`, shared nowhere (Python's `upload_private_file`, which calls
+    /// `files_upload_v2` without a channel): the file's id. The file's title is its name.
+    pub async fn upload_private_file(
+        &self,
+        token: &Secret,
+        filename: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, Outcome> {
+        if bytes.is_empty() || bytes.len() > MOST_FILE_BYTES {
+            return Err(Outcome::permanent(
+                "slack_file_size",
+                format!("a file to upload must hold 1 to {} bytes", MOST_FILE_BYTES),
+            ));
+        }
+        let length = bytes.len().to_string();
+        let answered = self
+            .method(
+                "files.getUploadURLExternal",
+                token,
+                &[("filename", filename), ("length", &length)],
+            )
+            .await?;
+        let text = |key: &str| {
+            answered
+                .answer
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let (Some(upload_url), Some(file_id)) = (text("upload_url"), text("file_id")) else {
+            return Err(Outcome::retriable(
+                "slack_upload_url",
+                "Slack's answer named no upload address or no file",
+            ));
+        };
+        if !upload_allowed(&self.base, &upload_url) {
+            return Err(Outcome::permanent(
+                "slack_upload_url",
+                "Slack named an upload address off its own domain",
+            ));
+        }
+        let sent = self
+            .client
+            .post(&upload_url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await;
+        match sent {
+            Ok(response) if response.status().is_success() => {}
+            Ok(response) => {
+                let status = response.status().as_u16();
+                return Err(Outcome::retriable(
+                    format!("slack_upload_http_{status}"),
+                    format!("Slack's upload address answered HTTP {status}"),
+                ));
+            }
+            Err(error) => {
+                return Err(Outcome::retriable(
+                    "slack_upload_transport",
+                    format!(
+                        "Slack's upload address could not be reached: {}",
+                        crate::webhook::describe(&error)
+                    ),
+                ))
+            }
+        }
+        let files = json!([{ "id": file_id, "title": filename }]).to_string();
+        self.method("files.completeUploadExternal", token, &[("files", &files)])
+            .await?;
+        Ok(file_id)
+    }
+
+    /// The file `file` as `files.info` answers it (its `file` object), or the outcome of the call.
+    pub async fn file_info(&self, token: &Secret, file: &str) -> Result<Value, Outcome> {
+        let answered = self.method("files.info", token, &[("file", file)]).await?;
+        Ok(answered.answer.get("file").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Delete the file `file` (`files.delete`).
+    pub async fn delete_file(&self, token: &Secret, file: &str) -> Outcome {
+        match self.method("files.delete", token, &[("file", file)]).await {
+            Ok(_) => Outcome::Delivered { thread: None },
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Send `body` to `url` with `token`, and classify Slack's answer.
+    async fn request(&self, url: &str, token: &Secret, body: Body) -> Result<Answered, Outcome> {
+        let (content_type, body) = match body {
+            Body::Json(text) => ("application/json; charset=utf-8", text),
+            Body::Form(text) => ("application/x-www-form-urlencoded", text),
+        };
         let answer = self
             .client
             .post(url)
             .bearer_auth(token.expose())
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/json; charset=utf-8",
-            )
-            .body(body.to_string())
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body)
             .send()
             .await;
         let response = match answer {
@@ -736,6 +919,11 @@ impl SlackSender {
             }
         };
         let status = response.status().as_u16();
+        let scopes = response
+            .headers()
+            .get("x-oauth-scopes")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let retry_after = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
@@ -770,14 +958,15 @@ impl SlackSender {
             }
             Err(Unread::Failed) => String::new(),
         };
-        let answer: Option<Answer> = serde_json::from_str(&text).ok();
+        let value: Option<Value> = serde_json::from_str(&text).ok();
+        let answer: Option<Answer> = value
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok());
         match answer {
-            Some(Answer {
-                ok: true,
-                channel,
-                ts,
-                ..
-            }) if (200..300).contains(&status) => Ok(Accepted { channel, ts }),
+            Some(Answer { ok: true, .. }) if (200..300).contains(&status) => Ok(Answered {
+                answer: value.unwrap_or(Value::Null),
+                scopes,
+            }),
             Some(Answer {
                 ok: false,
                 error: Some(code),
@@ -808,5 +997,43 @@ impl SlackSender {
                 format!("Slack answered HTTP {status} without a usable result"),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::upload_allowed;
+
+    #[test]
+    fn a_file_goes_only_to_slack_s_domain_or_the_api_s_own_host() {
+        let slack = "https://slack.com/api/";
+        assert!(upload_allowed(
+            slack,
+            "https://files.slack.com/upload/v1/abc"
+        ));
+        assert!(!upload_allowed(
+            slack,
+            "http://files.slack.com/upload/v1/abc"
+        ));
+        assert!(!upload_allowed(
+            slack,
+            "https://files.slack.com.example.org/upload"
+        ));
+        assert!(!upload_allowed(
+            slack,
+            "https://user@files.slack.com/upload"
+        ));
+        assert!(!upload_allowed(slack, "https://example.org/upload"));
+        let own = "https://slack.internal.example:8443/api/";
+        assert!(upload_allowed(
+            own,
+            "https://slack.internal.example:8443/upload/1"
+        ));
+        assert!(!upload_allowed(
+            own,
+            "https://slack.internal.example:9443/upload/1"
+        ));
+        assert!(!upload_allowed(own, "https://files.slack.com/upload/1"));
+        assert!(!upload_allowed(own, "not a url"));
     }
 }

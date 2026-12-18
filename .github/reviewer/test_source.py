@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 
 from unittest.mock import patch
@@ -23,6 +24,45 @@ class GitReview(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", feedback)
         self.assertEqual(feedback.count("if: steps.source.outputs.current == 'true'"), 4)
 
+    def test_queued_workflow_checks_main_before_collection(self):
+        workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
+        feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
+        self.assertEqual(feedback.count("REVIEW_BASE: ${{ steps.base.outputs.sha }}"), 2)
+        self.assertIn("ref: ${{ steps.base.outputs.sha }}", feedback)
+        self.assertIn("if: steps.policy.outputs.current == 'true'", feedback)
+        policy = feedback.split("      - id: policy\n")[1].split("      - id: collect\n")[0]
+        script = textwrap.dedent(policy.split("        run: |\n")[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "result"
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            def check(event, expected):
+                output.write_text("")
+                subprocess.run(["bash", "-c", script], cwd=root, check=True,
+                               env=dict(os.environ, GITHUB_SHA=event, GITHUB_OUTPUT=str(output)))
+                self.assertEqual(output.read_text().strip(), expected)
+
+            git("init", "-q")
+            git("config", "user.name", "Reviewer")
+            git("config", "user.email", "reviewer@users.noreply.github.com")
+            git("commit", "--allow-empty", "-qm", "event")
+            event = git("rev-parse", "HEAD")
+            git("commit", "--allow-empty", "-qm", "unrelated merge")
+            check(event, "current=true")
+            advanced = git("rev-parse", "HEAD")
+            git("switch", "--detach", "-q", event)
+            check(advanced, "skip_code=workflow")
+            git("switch", "--detach", "-q", advanced)
+            path = root / ".github/workflows/struct-review.yml"
+            path.parent.mkdir(parents=True)
+            path.write_text("changed")
+            git("add", ".github")
+            git("commit", "-qm", "updated workflow")
+            check(event, "skip_code=workflow")
+
     def test_fetch_authentication_is_scoped_to_the_git_command(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
         feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
@@ -36,7 +76,6 @@ class GitReview(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", rest.split("      - id: deliver", 1)[0])
 
     def test_large_docs_changes_check_git_modes_and_both_blobs_at_delivery(self):
-        from test_approval import RULES
         from test_review import BOT
         from test_verdict import file, snapshot
 
@@ -81,11 +120,7 @@ class GitReview(unittest.TestCase):
             head = git("rev-parse", "HEAD")
             git("switch", "-q", "main")
 
-            class API(Service):
-                def get(self, path):
-                    return RULES if path == "rules/branches/main" else super().get(path)
-
-            api = API()
+            api = Service()
             api.base = api.main = base
             api.pr["base"]["sha"] = base
             api.pr["head"]["sha"] = head
@@ -114,7 +149,7 @@ class GitReview(unittest.TestCase):
                         self.assertEqual(approve, expected)
                         if not expected:
                             charged = {"code.py": 2000, "old.md": 1008}.get(name, 1001)
-                            self.assertIn(f"{charged:,} changed lines", fields["body"])
+                            self.assertIn(f"{charged} changed lines", fields["body"])
                         return dict(id=1, commit_id=head, state="APPROVED" if approve else "COMMENTED")
 
                     run.deliver(api, event, BOT, bundle, send, approvals=True)

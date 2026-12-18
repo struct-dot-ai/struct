@@ -28,6 +28,12 @@ unset. A value that is not what its variable takes, or settings that contradict 
 the start with exit code 2 and one line per problem, each naming its variable. No message ever
 holds a password.
 
+Ingest's queue, requests in flight and gzip bodies, and the bound on the Observation consumer's
+unpacked batches, default to sizes taken from the cores and memory the process may use, its CPU
+quota and cgroup memory limit included ([machine.rs](src/machine.rs)). The ingest limits never fall
+below the earlier fixed values. The start line `ingest is ready to serve` names the values in use
+and the machine they were sized for.
+
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_ROLE` | `all` | The role to run when no argument names one: `all`, `ingest`, `api` or `evaluator` |
@@ -44,10 +50,10 @@ holds a password.
 | `STRUCT_CLICKHOUSE_CA_FILE` | Unset: public certificate authorities only | With an `https://` `STRUCT_CLICKHOUSE_URL` only: a PEM file of certificate authorities that ClickHouse's certificate is also checked against, for a ClickHouse whose certificate a private authority signed. It is read before anything starts, and a file that is missing, can't be read or holds no usable certificate stops the start. The migrations, the API's reads, the Observation consumer's writes and the evaluator's checks all trust it |
 | `STRUCT_CLICKHOUSE_DATABASE` | `default` | The one database every role uses, made if it is missing: letters, digits and underscores. The migrations create the tables there, the Observation consumer writes there, and queries and monitors read it. Give the collector the same one |
 | `STRUCT_CLICKHOUSE_ROOM_WAIT_SECONDS` | `20` | How long a read someone waits on is sent again when ClickHouse refuses it at its login's query cap (`max_concurrent_queries_for_user`), 0 to 600; then it is answered busy (`503`). 0 answers busy at once. An upper bound: a call's own time cuts it to leave the read room to run (describe 5 s, the services list 20 s, a query or a monitor's check at most 30 s) |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | How long ClickHouse may hold Observation event and span inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read |
-| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory |
-| `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` | `2048` | Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each waits for its flush, so this bounds the queries and memory ClickHouse holds for them; keep it under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64 |
-| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka: how many bytes of Observation insert bodies the server holds at once, from 16 MiB, the largest insert, to 64 GiB. The in-process queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not the server's total memory: the queue's batches, request bodies and working memory come on top, so a server set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka the server holds 64 MiB |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` | `1000` | How long ClickHouse may hold buffered Observation inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read |
+| `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` | `67108864` (64 MiB) | How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest individual buffered insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory |
+| `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` | `2048` | Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each stays open until ClickHouse writes it. Keep this under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64 |
+| `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` | `1073741824` (1 GiB) | Without Kafka, the budget for Observation insert bodies and reserved Native conversion and sorting workspace, from 16 MiB to 64 GiB. Queued batches, request bodies and other process allocations use additional memory. With Kafka the server holds 64 MiB |
 | `STRUCT_COLLECTOR_URL` | `http://127.0.0.1:4318` | The OpenTelemetry collector's OTLP over HTTP endpoint, where ingest hands telemetry on |
 | `STRUCT_KAFKA_BROKERS` | Unset: ingest hands telemetry straight to the collector, and Observation batches to its in-process queue | A Kafka or Redpanda, as `host:port` pairs separated by commas. Ingest then writes OTLP telemetry and all-native Observation batches to its topics and answers once the brokers have them; the collector reads the telemetry into ClickHouse, and the Observation consumer the batches (Kafka, below) |
 | `STRUCT_KAFKA_TOPIC_PREFIX` | `struct-` | Put before the name of every topic and consumer group Struct uses there, so installations can share one Kafka: letters, digits, `.`, `_` and `-` |
@@ -60,7 +66,7 @@ holds a password.
 | `STRUCT_WEBHOOK_CA_FILE` | Unset: public certificate authorities only | PEM certificates that receivers' TLS (webhooks and Slack) is also trusted with, for receivers a private authority signed. The evaluator sends alerts with them, and the API sends a notification group's test with them |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API, an `https://` address ending in `/`, when the installation's Slack is elsewhere. The evaluator and the notification group test post there |
 | `STRUCT_WEB_URL` | Unset: messages link nowhere | The web app's address, an `http://` or `https://` URL, that links in alerts and in a notification group's test message start with |
-| `STRUCT_WEB_DIR` | Unset: no web app | A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web` |
+| `STRUCT_WEB_DIR` | Unset: no web app | A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web` |
 | `STRUCT_SYNTHETIC_ALLOWED_NETWORKS` | Unset: public addresses only | Networks synthetic monitors' requests may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and scrapes have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists |
 | `STRUCT_SYNTHETIC_CA_FILE` | Unset: public certificate authorities only | PEM certificates that synthetic monitors' requests also trust, for sites a private authority signed: a regular file, or a link to one, of at most 1 MiB. It is read before anything starts, and a file that can't be read, is not a regular file, is larger or holds no usable certificate stops the start |
 | `STRUCT_SCRAPE_ALLOWED_NETWORKS` | Unset: public addresses only | Networks metric scrapes may reach although they are not public, such as `10.0.0.0/8,192.168.1.20`, separated by commas. Theirs alone: webhooks and synthetic monitors have settings of their own. Link-local addresses and cloud metadata services stay refused whatever it lists |
@@ -72,13 +78,16 @@ holds a password.
 | `STRUCT_STORE_WAIT_SECONDS` | `60` | How long a start waits for PostgreSQL and ClickHouse to answer before it gives up |
 | `STRUCT_MIGRATION_LOCK_WAIT_SECONDS` | `300` | How long a start waits while another process holds a database's migration lock, then gives up; for ClickHouse's lock the error names the holder and how to clear it |
 | `STRUCT_SHUTDOWN_TIMEOUT_SECONDS` | `7` | How long a stop may take, from the signal to the exit. The image gives the server 8 seconds |
-| `STRUCT_INGEST_MAX_IN_FLIGHT` | `64` | OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read |
-| `STRUCT_INGEST_QUEUE_BYTES` | `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
+| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per core, at most what 1/32 of memory holds at 2 MiB each, at least `64` | OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read |
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per core, at most 1/32 of memory, at least `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB) | Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the largest of 12 times its queued size, what framing its records takes (up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value, and the text each row repeats), plus 4 KiB, until its typed inserts and OTLP requests are acknowledged; it then keeps only what its dead letters need until they are written. The rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8` | Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503 |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` answers every all-native Observation batch with a retryable 503 before it is queued for the Observation consumer |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once; one more gets 503. The MCP server at `/mcp` serves as many again, its tools' calls taking the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body; a larger one gets 413 |
 | `STRUCT_API_REQUEST_TIMEOUT_SECONDS` | `60` | How long one API request may run before it is stopped with 503, and one request to `/mcp`, its key's check included |
 | `STRUCT_MCP_ALLOWED_ORIGINS` | Unset: none | Browser origins that may call the MCP server at `/mcp`, such as `https://agent.example.com`, separated by commas. A request whose `Origin` header names another is refused with `403`; agents and command-line clients send none |
+| `STRUCT_SESSION_COOKIE_SECURE` | `on` | `off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie |
 | `STRUCT_LOG_FORMAT` | `json` | `json`, one object per line, or `text` for a person at a terminal |
 | `RUST_LOG` | `info,rmcp=warn` | Which log lines are written, as `tracing`'s filter reads it, such as `info,struct_ingest=debug`. The default leaves out the MCP library's (`rmcp`) own lines below `warn` |
 
@@ -86,8 +95,8 @@ The evaluator takes the PostgreSQL and ClickHouse settings and `STRUCT_KAFKA_BRO
 reads settings of its own: `STRUCT_EVALUATOR_*` (how many checks and sends run at once, the lag it assumes, its drain),
 besides `STRUCT_WEB_URL` (where links in alerts point), `STRUCT_WEBHOOK_CA_FILE`,
 `STRUCT_WEBHOOK_ALLOWED_NETWORKS` and `STRUCT_SLACK_API_URL`, which the API's notification group
-test reads too. A Slack alert is posted with the bot token of its destination, as the group's test
-is.
+test reads too, and `STRUCT_SLACK_CHART_FONT` (the font of the Slack alert card's chart). A Slack
+alert is posted with the bot token of its destination, as the group's test is.
 `struct-evaluator`'s settings module lists them with their defaults. Values its settings parser
 refuses stop the start before any store is touched, with exit code 1. Receiver certificates
 (`STRUCT_WEBHOOK_CA_FILE`) are read when the evaluator starts, after the stores; one it cannot use
@@ -120,6 +129,11 @@ consumer that cannot write fills the queue, and ingest then answers new batches 
 503. A batch that was answered 202 and not yet written when the process dies is lost, as OTLP the
 collector accepted and had not yet written is when there is no Kafka. With Kafka, batches go
 through it too, and survive the process ([Kafka](#kafka)).
+
+Without Kafka, the server groups whole event batches for up to one second or until the next
+batch would exceed 128 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`.
+It inserts these groups directly. The ClickHouse flush settings apply only to buffered inserts.
+A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations
 (`0040_observation_dead_letters.sql` in struct-telemetry).

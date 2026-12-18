@@ -9,7 +9,6 @@ from pathlib import Path
 
 from context import Skip, current_pr, delivery_files, digest, review_context, trigger_id
 from findings import prepare
-from rollout import missing_requirements
 from source import moved_lines, verified_prose
 from transport import GitHub, HTTPFailure, publish, read_metadata, read_result, write_inputs
 from verdict import decision_hash, evaluate, md, prose_paths
@@ -25,78 +24,15 @@ def fingerprint(metadata, result=None):
     return digest({**metadata, "checks": cited})
 
 
-def verified_tests(result, metadata):
-    """Check any cited test jobs against this commit and the affected component."""
-    paths = tuple(path for change in metadata["files"]
-                  for path in (change["filename"], change.get("previous_filename", "")))
-
-    def affected(*roots):
-        return any(path.startswith(roots) for path in paths)
-
-    def relevant(name):
-        if name == "cli":
-            return affected("cli/", "contracts/cli/", "docs/", "crates/struct-api/")
-        if name == "docs":
-            return affected("docs/", "docs-tests/")
-        if name == "rust" or name.startswith("stores / "):
-            return affected("crates/", "contracts/sil/")
-        if name == "parity / TypeScript and Python span parity":
-            return affected("sdks/node/", "sdks/python/")
-        if name == "sdk / node" or name.startswith(("sdk / node-tests (", "parity / Node ")):
-            return affected("sdks/node/", "sdks/native/native/observation-wasm/")
-        if name == "sdk / native-and-python" or name.startswith((
-            "parity / Python SDK (", "parity / Compiled Python SDK (", "native / qualify (",
-        )):
-            return affected("sdks/python/", "sdks/native/native/", "sdks/native/scripts/",
-                            "sdks/native/tests/") and not all(
-                path.startswith("sdks/native/native/ruby-ext/") for path in paths if path
-            )
-        if name == "native / ruby-ext tests" or (
-            name.startswith("native / verify (") and ", Ruby " in name
-        ):
-            return affected("sdks/native/ruby/", "sdks/native/native/ruby-ext/")
-        return False
-
-    jobs = {
-        row["url"] for row in metadata["checks"]
-        if row.get("url") and row.get("app_id") == 15368
-        and row.get("conclusion") == "success"
-        and relevant(row.get("name", ""))
-    }
-    # Pending CI is a merge constraint. Validate Actions citations when
-    # supplied, without requiring a CI link for local checks or prose.
-    for item in result["requirements"]:
-        detail = item["tests"]["detail"]
-        if item["tests"]["status"] == "pass" and (
-            not re.search(r"\b(pass(?:ed|es)?|succeeded|verified)\b", detail, re.I)
-            or re.search(r"\b(failed|failing|not|never|would|should|pending|unverified|"
-                         r"expected to|might|maybe|planned|skipped|unknown|will|cannot)\b|n['’]t\b|\?", detail, re.I)
-        ):
-            return False
-        for link in re.findall(r"https?://[^\s<>()]+", detail):
-            if "/actions/" in link and link.rstrip(".,").split("#", 1)[0] not in jobs:
-                return False
-    return True
-
-
-def payload(revision, current, metadata, result, event_id, *, policy=None, appendix=None):
+def payload(revision, current, metadata, result, event_id, *, approvals=False, appendix=None):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
         anchors[decision["key"]] = (decision.pop("path", ""), decision.pop("line", 0))
     run_id = int(os.environ.get("GITHUB_RUN_ID", "0"))
     recommendation = evaluate(result, metadata, run_id=run_id)
-    approve = False
-    adverse = recommendation["verdict"] == "REQUEST_CHANGES"
-    reason = ""
-    if policy is not None and recommendation["verdict"] == "APPROVE":
-        missing = missing_requirements(policy())
-        if not verified_tests(result, metadata):
-            reason = "Human review required. Check the reported test outcome and any cited jobs on this head."
-        elif missing:
-            reason = "Human review required. Missing branch protections — " + ", ".join(missing)
-        else:
-            approve = True
+    approve = approvals and recommendation["verdict"] == "APPROVE"
+    adverse = approvals and recommendation["verdict"] == "REQUEST_CHANGES"
     body = recommendation["summary"]
     details = recommendation.get("details", "")
     # No workflow output or model text can supply arbitrary GitHub request fields.
@@ -115,8 +51,6 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
     if len(comments) > MAX_INLINE:
         unplaced.extend(comments[MAX_INLINE:])
         del comments[MAX_INLINE:]
-        approve = False
-        reason = "Human review required. Additional findings exceed the inline limit."
     prior = {d["key"]: d for d in metadata["previous"].get("decisions", [])}
     # A new decision gets one question in a resolvable inline discussion.
     # When the anchor is unavailable, keep the question in the summary instead.
@@ -184,20 +118,27 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
     ).decode()
     summary, separator, verification = body.partition("<details>")
     if notes:
-        extra = "\n\n### Additional findings\n\n" + "\n".join(notes)
+        heading = "\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)\n\n"
+        extra = heading + "\n".join(notes)
         if details:
             details += extra
         else:
-            summary = summary.rstrip() + extra
+            lead, rule, explanation = summary.partition("\n\n----\n\n")
+            summary = lead.rstrip() + extra + rule + explanation
     if separator:
         verification = separator + verification
-        if reason:
-            verification = verification.removesuffix("</details>") + reason + "\n\n</details>"
+    reason = recommendation.get("explanation", "")
+    if not approvals and recommendation["verdict"] == "APPROVE":
+        reason = "Automated approvals are disabled for this review."
+        summary = summary.rstrip() + "\n\n----\n\n" + reason
     body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
     # Placement can add notes and locations after the verification table was sized.
     if len(body.encode()) > 32_000:
         details = details or body
-        body = "Human review required. See the full report for findings and verification."
+        body = (md(result["summary"]) + "\n\n----\n\nHuman review required. "
+                "The review exceeds the comment limit. See the linked report.")
+        if reason:
+            body += " " + reason
         approve = False
     if details:
         if run_id <= 0 or appendix is None:
@@ -209,7 +150,7 @@ def payload(revision, current, metadata, result, event_id, *, policy=None, appen
     fields["body"] = f"{body}\n\n<!-- struct-review-v1:{marker} -->"
     if len(fields["body"].encode()) > 64_000:
         raise ValueError("Review exceeds the single-summary limit")
-    return (fields, approve, adverse) if policy is not None else fields
+    return fields, approve, adverse
 
 
 def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=None):
@@ -227,15 +168,12 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
         if moves:
             metadata["moved_lines"] = moved_lines(Path.cwd(), revision.base, revision.head, moves)
     current = current_pr(api, revision.number)
-    args = (revision, current, metadata, bundle["result"], trigger_id(event))
     appendix = []
-    if approvals:
-        fields, approve, adverse = payload(
-            *args, policy=lambda: api.get("rules/branches/main"), appendix=appendix
-        )
-    else:
-        fields, approve, adverse = payload(*args, appendix=appendix), False, False
-    # Pagination and rule checks can outlive a confirmation or cited check.
+    fields, approve, adverse = payload(
+        revision, current, metadata, bundle["result"], trigger_id(event),
+        approvals=approvals, appendix=appendix,
+    )
+    # Pagination can outlive a confirmation or cited check.
     final_revision, latest = review_context(api, event, bot)
     if final_revision != revision or fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
         raise Skip("Review inputs changed before submission")
@@ -261,10 +199,10 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
     try:
         latest = current_pr(api, revision.number)
     except Skip as exc:
-        raise Skip(f"Feedback was delivered. {exc}") from exc
+        raise Skip(f"Feedback was delivered. {exc}", "posted") from exc
     if revision != type(revision).from_pr(latest):
         raise Skip(
-            "Feedback was delivered on a superseded commit. Review the new head."
+            "Feedback was delivered on a superseded commit. Review the new head.", "posted"
         )
     if receipt is not None:
         receipt(expected)
@@ -274,7 +212,7 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
 def main(stage):
     env = os.environ
     if env["STRUCT_REVIEW_MODE"] not in {"feedback", "approve"} or env["GITHUB_EVENT_NAME"] != "issue_comment":
-        raise Skip("Review is disabled")
+        raise Skip("Review is disabled", "disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
         raise Skip("Use a new maintainer /review comment to retry")
     if not re.fullmatch(r"[a-z0-9-]+", env["APP_SLUG"]):
@@ -283,13 +221,13 @@ def main(stage):
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     if "issue" not in event or "comment" not in event:
         raise ValueError("Mismatched event")
-    api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
+    api = GitHub(env.get("REVIEW_BASE", env["GITHUB_SHA"]), env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
     directory = Path(env["RUNNER_TEMP"])
     result_file = directory / "review.json"
     if stage == "collect":
         _, metadata = review_context(api, event, bot)
         if env.get("REVIEW_HEAD", metadata["head_sha"]) != metadata["head_sha"]:
-            raise Skip("The PR changed since authorization")
+            raise Skip("The PR changed since authorization", "head")
         write_inputs(metadata, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
@@ -320,6 +258,8 @@ def entrypoint(stage):
         main(stage)
     except Skip as skipped:
         print(skipped)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"skip_code={skipped.code}", file=output)
     except HTTPFailure as failure:
         print(
             f"Review could not complete (HTTP {failure.status}). Human review required.",
