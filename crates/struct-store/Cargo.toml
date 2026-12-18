@@ -88,6 +88,10 @@ required-features = ["api"]
 name = "slos_postgres"
 required-features = ["api"]
 
+[[test]]
+name = "saved_queries_postgres"
+required-features = ["api"]
+
 # The metric scrape endpoints' store: ignored by default.
 [[test]]
 name = "metric_scrape_postgres"

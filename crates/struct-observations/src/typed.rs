@@ -30,7 +30,9 @@ use struct_observation_codec::{
 /// The serialiser's version: bump it with any change to the bytes a batch writes. 2 adds span rows
 /// and span encodings' catalog columns; event rows and event catalog rows are unchanged.
 pub const SERIALISER_VERSION: u32 = 2;
-/// One insert's cap: whichever binds first.
+/// One batch's insert cap, whichever binds first: a batch's rows are split into inserts of at
+/// most these. A combined group of whole batches is bounded by its bytes and wait instead
+/// ([`crate::combine::Combine`]).
 pub const MAX_INSERT_BYTES: usize = 16 << 20;
 pub const MAX_INSERT_ROWS: usize = 65_536;
 /// Most record days (partitions of a typed table, `PARTITION BY toDate(Timestamp)`) one
@@ -1161,6 +1163,7 @@ pub fn write_spans(
     index: usize,
 ) -> Vec<u8> {
     let mut out = names_and_types(batch.prefix.columns, &SPAN_COLUMNS);
+    out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     for input in plan.insert_inputs(index) {
         write_span_rows(&mut out, batch, &inputs[input]);
     }

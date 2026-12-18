@@ -12,6 +12,7 @@ covers:
   - sdks/node/src/observations/transform-thread*.ts
   - sdks/node/src/otel-factories.ts
   - sdks/node/src/otel-bindings.cjs
+  - sdks/node/src/private-trace.cjs
   - sdks/node/scripts/bundle-otlp-serializers.mjs
   - sdks/node/scripts/dev.mjs
   - sdks/node/package.json
@@ -27,9 +28,13 @@ Bundle the metric protobuf serializer and exporter base for both module formats.
 Load the metrics SDK on demand. The installed OpenTelemetry API, core, metrics SDK
 and transport remain external so the host and SDK use the same runtime dependencies.
 
-On POSIX, the development wrapper watches both serializer and binding outputs in
-each module format. When the compiler replaces an output, run the bundler
-synchronously to restore all four files. A bundling failure must stop the compiler
+Bundle the private trace provider separately from the metric bindings. A tracer can
+replace a provider constructor at module load without registering a global provider.
+Keep the OpenTelemetry API external so the private provider sees the app's context.
+
+On POSIX, the development wrapper watches the serializers, metric bindings and
+private provider in each module format. When the compiler replaces an output, run
+the bundler synchronously to restore all six files. A bundling failure must stop the compiler
 and exit with an error. Stopping the wrapper must also stop the compiler.
 
 Verified by: [development rebuild and shutdown probe](../../sdks/node/scripts/dev-smoke.mjs)
