@@ -190,6 +190,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 |---|---|---|
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per CPU core, at least `64` (see below) | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
 | `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes (1 TiB). Batches waiting for room keep their place in the queue, which answers `503` once it is full. A batch that counts more than the whole setting runs alone and may go past it. How a batch is counted is below. With Kafka, this setting does nothing |
 | `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. Rebuilding an Observation batch in the older compact format (`SOC1`) takes one of the same places. One more gets `503` with `Retry-After: 1`. Each can take up to 34 MiB of memory while it is unpacked |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once, 1 to 1000000. One more gets `503`. The [MCP server](mcp.md) at `/mcp` serves as many requests again, and its tools' calls take the API's places |
@@ -220,6 +221,21 @@ from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`. An interval with no ref
 warning.
 
 The log line `ingest is ready to serve` shows the values in use. Set a variable to fix its value.
+
+Without a setting, `STRUCT_INGEST_UNPACKED_BYTES` grows with the machine. Struct counts the CPU
+cores and memory it may use, including a container's CPU and memory limits, and takes 256 MiB a
+core, at most 1/16 of memory, and never less than 256 MiB: 2 GiB on 8 cores and 32 GiB, 512 MiB on
+2 cores and 8 GiB. A queued batch is packed: written, it takes about twelve times as much memory, or more for many small records,
+so this bound keeps a slow ClickHouse from having every queued batch unpacked at once. A batch's dead letters are stored only after its metrics and logs are accepted, so while the collector is unreachable they wait too, with Kafka as well. The log line
+`the Observation consumer reads ingest's queue` shows the value in use. Set the variable to fix it.
+
+Each batch counts, before it is unpacked, the largest of 12 times its size in the queue, what
+framing its records takes (up to 32 bytes for each 2-byte record) and what its records decode to
+(640 bytes a record or span contribution, 32 bytes a value, and text such as the service name that
+each stored row repeats), plus 4 KiB. It keeps that until its events and spans are stored and its
+metrics and logs are accepted, then keeps only what its refused records' dead letters need until
+they are stored too. So the setting limits how much is unpacked at once, not the most one batch
+can take.
 
 ## The MCP server
 

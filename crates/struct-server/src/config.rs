@@ -78,6 +78,7 @@ pub const MIGRATION_LOCK_WAIT_SECONDS: &str = "STRUCT_MIGRATION_LOCK_WAIT_SECOND
 pub const SHUTDOWN_TIMEOUT_SECONDS: &str = "STRUCT_SHUTDOWN_TIMEOUT_SECONDS";
 pub const INGEST_MAX_IN_FLIGHT: &str = "STRUCT_INGEST_MAX_IN_FLIGHT";
 pub const INGEST_QUEUE_BYTES: &str = "STRUCT_INGEST_QUEUE_BYTES";
+pub const INGEST_UNPACKED_BYTES: &str = "STRUCT_INGEST_UNPACKED_BYTES";
 pub const INGEST_GZIP_BODIES: &str = "STRUCT_INGEST_GZIP_BODIES";
 pub const INGEST_NATIVE_BATCHES: &str = "STRUCT_INGEST_NATIVE_BATCHES";
 pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
@@ -311,6 +312,11 @@ pub const SETTINGS: &[Setting] = &[
         meaning: "Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503",
     },
     Setting {
+        name: INGEST_UNPACKED_BYTES,
+        default: "256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
+        meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the largest of 12 times its queued size, what framing its records takes (up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value, and the text each row repeats), plus 4 KiB, until its typed inserts and OTLP requests are acknowledged; it then keeps only what its dead letters need until they are written. The rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it",
+    },
+    Setting {
         name: INGEST_GZIP_BODIES,
         default: "4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8`",
         meaning: "Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503",
@@ -459,6 +465,7 @@ pub const SASL_MECHANISMS: [&str; 3] = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512
 pub struct Ingest {
     pub max_in_flight: usize,
     pub queue_bytes: usize,
+    pub unpacked_bytes: usize,
     pub gzip_bodies: usize,
     pub native_batches: bool,
     /// The machine the defaults were sized for ([`crate::machine`]).
@@ -706,6 +713,12 @@ impl Config {
                 machine.ingest_queue_bytes(),
                 MIN_QUEUE_BYTES,
                 u64::from(u32::MAX),
+            ) as usize,
+            unpacked_bytes: read.whole(
+                INGEST_UNPACKED_BYTES,
+                machine.observation_unpacked_bytes(),
+                MIN_QUEUE_BYTES,
+                1 << 40,
             ) as usize,
             gzip_bodies: read.whole(INGEST_GZIP_BODIES, machine.ingest_gzip_bodies(), 1, 4096)
                 as usize,
@@ -1366,6 +1379,7 @@ mod tests {
             Ingest {
                 max_in_flight: 64,
                 queue_bytes: 64 * 1024 * 1024,
+                unpacked_bytes: 512 * 1024 * 1024,
                 gzip_bodies: 8,
                 native_batches: true,
                 machine: SMALL,
@@ -1435,6 +1449,7 @@ mod tests {
             (SHUTDOWN_TIMEOUT_SECONDS, "25"),
             (INGEST_MAX_IN_FLIGHT, "128"),
             (INGEST_QUEUE_BYTES, "33554432"),
+            (INGEST_UNPACKED_BYTES, "536870912"),
             (INGEST_GZIP_BODIES, "12"),
             (INGEST_NATIVE_BATCHES, "Off"),
             (API_MAX_IN_FLIGHT, "16"),
@@ -1511,6 +1526,7 @@ mod tests {
             Ingest {
                 max_in_flight: 128,
                 queue_bytes: 32 * 1024 * 1024,
+                unpacked_bytes: 512 * 1024 * 1024,
                 gzip_bodies: 12,
                 native_batches: false,
                 machine: SMALL,
@@ -2096,6 +2112,13 @@ mod tests {
                 )]
             );
         }
+        assert_eq!(sized.unpacked_bytes, 2 << 30);
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "268435456")]);
+        assert_eq!(set.unpacked_bytes, 256 << 20);
+        assert_eq!(
+            problems(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "1024")]),
+            vec!["STRUCT_INGEST_UNPACKED_BYTES is \"1024\", not a whole number from 16777216 to 1099511627776"]
+        );
     }
 
     #[test]
