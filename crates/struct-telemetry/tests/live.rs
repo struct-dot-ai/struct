@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, statistics, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -103,13 +103,38 @@ async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(report.applied, every_migration());
     assert_eq!(report.deduplication_set.len(), dedup::TABLES.len());
+    // ClickHouse 25.8 has no automatic statistics, and no setting to switch them off.
+    let statistics_known = count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        == 1;
+    let expected: &[&str] = if statistics_known {
+        &statistics::TABLES
+    } else {
+        &[]
+    };
+    assert_eq!(report.statistics_off, expected);
     assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+    assert_eq!(
+        count(&format!(
+            "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+             AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = \\'\\'%'"
+        ))
+        .await,
+        u64::from(statistics_known),
+        "observation_events builds no automatic statistics"
+    );
 
     let again = runner(&database, LockSettings::default())
         .migrate()
         .await
         .unwrap();
-    assert!(again.applied.is_empty() && again.deduplication_set.is_empty());
+    assert!(
+        again.applied.is_empty()
+            && again.deduplication_set.is_empty()
+            && again.statistics_off.is_empty()
+    );
     assert_eq!(records(&database).await, every_migration().len() as u64);
     let status = runner(&database, LockSettings::default())
         .status()
@@ -117,6 +142,76 @@ async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(status.pending, Ok(vec![]));
     assert_eq!(status.lock_holder, None);
+    drop_database(&database).await;
+}
+
+/// A database at the head whose events table lost the statistics setting gets it back on the next
+/// run, with nothing else to apply. A table whose settings name `auto_statistics_types` keeps the
+/// operator's value.
+#[tokio::test]
+#[ignore]
+async fn the_statistics_setting_is_restored_and_an_operators_choice_kept() {
+    let database = fresh("statistics").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    // ClickHouse 25.8 has no automatic statistics, and no setting to switch them off.
+    if count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        == 0
+    {
+        drop_database(&database).await;
+        return;
+    }
+    let setting = |value: &str| {
+        format!(
+            "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+             AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = {value}%'"
+        )
+    };
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(&setting("")).await, 0, "the setting is gone");
+    let repaired = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(repaired.applied.is_empty() && repaired.deduplication_set.is_empty());
+    assert_eq!(repaired.statistics_off, statistics::TABLES);
+    assert_eq!(count(&setting("\\'\\'")).await, 1);
+
+    clickhouse
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events \
+                 MODIFY SETTING auto_statistics_types = 'minmax'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let kept = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(kept.statistics_off.is_empty());
+    assert_eq!(
+        count(&setting("\\'minmax\\'")).await,
+        1,
+        "the operator's choice stays"
+    );
+    assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
     drop_database(&database).await;
 }
 
