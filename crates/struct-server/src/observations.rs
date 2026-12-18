@@ -127,6 +127,7 @@ impl Consumer {
         let installation = Installation::new(lookup);
         let (sender, source) = channel(config.ingest.queue_bytes);
         let unpacked_bytes = config.ingest.unpacked_bytes;
+        let queue_bytes = config.ingest.queue_bytes;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(
             async move {
@@ -152,17 +153,25 @@ impl Consumer {
                     };
                     tokio::join!(bridge(records, sender), struct_observations::diag::Timed(Box::pin(consume)));
                 } else {
-                    let shared = std::sync::Arc::new((source, installation, collector, dead_letters, typed));
+                    drop((sender, source));
+                    let mut senders = Vec::new();
+                    let mut sources = Vec::new();
+                    for _ in 0..=extra {
+                        let (tx, rx) = channel(queue_bytes);
+                        senders.push(tx);
+                        sources.push(rx);
+                    }
+                    let shared = std::sync::Arc::new((installation, collector, dead_letters, typed));
                     let (stop_all, stopping) = tokio::sync::watch::channel(false);
                     let mut loops = Vec::new();
-                    for _ in 0..=extra {
+                    for source in sources {
                         let shared = shared.clone();
                         let mut stopping = stopping.clone();
                         loops.push(tokio::spawn(struct_observations::diag::Timed(Box::pin(async move {
-                            let (source, installation, collector, dead_letters, typed) = &*shared;
+                            let (installation, collector, dead_letters, typed) = &*shared;
                             let mut counts = InstallationCounts::default();
                             run::run_window(
-                                source,
+                                &source,
                                 installation,
                                 collector,
                                 dead_letters,
@@ -181,7 +190,7 @@ impl Consumer {
                         let _ = stopped.await;
                         let _ = stop_all.send(true);
                     };
-                    tokio::join!(bridge(records, sender), relay, async move {
+                    tokio::join!(bridge_many(records, senders), relay, async move {
                         for l in loops {
                             let _ = l.await;
                         }
@@ -308,6 +317,25 @@ impl Consumer {
 /// Hand each queued record to the consumer, in order, and keep it until the consumer has written
 /// its batch. Ends once ingest's queue is closed and empty; dropping the sender then lets the
 /// consumer end once it has written what it holds.
+async fn bridge_many(mut records: Records, senders: Vec<BatchSender>) {
+    let mut next = 0usize;
+    while let Some(record) = records.recv().await {
+        let sender = &senders[next % senders.len()];
+        next += 1;
+        let sent = sender.send(record.body().to_vec(), 0).await;
+        struct_observations::diag::BRIDGE_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(acknowledgement) = sent {
+            tokio::spawn(
+                async move {
+                    let _ = acknowledgement.await;
+                    drop(record);
+                }
+                .in_current_span(),
+            );
+        }
+    }
+}
+
 async fn bridge(mut records: Records, sender: BatchSender) {
     while let Some(record) = records.recv().await {
         let arrival_ms = record
