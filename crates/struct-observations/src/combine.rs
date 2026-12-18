@@ -1362,9 +1362,10 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
 ///
-/// Alone, the writer first waits until ClickHouse's clock is past its client's making plus
-/// [`crate::clickhouse::MAX_ATTEMPT_DEADLINE`], and ClickHouse holds no insert into the events table that started before then
-/// ([`busy_query`]), so the read sees every row an earlier run of this process sent, a request
+/// Alone, the writer first waits until ClickHouse's clock is past its client's making plus the
+/// longer of [`crate::clickhouse::MAX_ATTEMPT_DEADLINE`] and its insert timeout, and ClickHouse
+/// holds no insert into the events table that started before then, nor any asynchronous entry or
+/// flush into it ([`busy_query`]), so the read sees every row an earlier run of this process sent, a request
 /// still held on its way when that run ended included. Inserts that start after, another copy's on
 /// a queue whose partitions move between copies, do not hold it up: such a copy lets a partition go only once its inserts for it have settled
 /// ([`crate::fence`]). With writers sharing the table it does not wait: any seed whose insert may
