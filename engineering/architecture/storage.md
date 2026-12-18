@@ -137,3 +137,50 @@ This catches unnecessary scans that a correct result alone cannot reveal.
 See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`.
 
 Verified by: [raw_walk_clickhouse.rs](../../crates/struct-api/tests/raw_walk_clickhouse.rs)
+
+# Tiered storage
+
+These rules apply when an installation gives ClickHouse a storage policy with a `hot` volume on local
+disk and a `cold` volume on object storage (Azure Blob), and Struct's tables move parts to `cold` by
+age. Recent data stays on local disk; older data is read from object storage through a local cache.
+
+## STORE-TIER-1 — Write every insert to the local volume
+
+Set `perform_ttl_move_on_insert` to `false` on the `cold` volume. By default, ClickHouse writes a part
+whose rows are already older than the move age straight to object storage during the insert. A
+late batch then depends on object storage being reachable: with it unreachable, each such insert
+waited about five minutes and then failed with a timeout, which would hold the writer. With the
+setting off, inserts land on `hot` and the background move takes them once object storage answers;
+in the same outage every insert succeeded and the parts moved within ten seconds of recovery.
+
+Verified by: Gap — Not implemented; the outage was measured against an emulator before implementation.
+
+## STORE-TIER-2 — Move each part once and never merge on object storage
+
+Set `prefer_not_to_merge` on the `cold` volume. A merge on object storage reads its inputs (from the
+cache, or from the store) and uploads the whole result again, and the replaced parts are deleted
+later. With merges allowed, a 20-minute run uploaded 1.6 GB more for 2 GB of data and made 596
+deletes; with merges off, each part was uploaded once. Parts must therefore reach their final size
+on `hot` before they move: choose a move age long enough for merges on local disk to build large
+parts, because a moved part costs about 130 upload requests whatever its size.
+
+Verified by: Gap — Not implemented; the request counts were measured against an emulator.
+
+## STORE-TIER-3 — Keep the object disk's metadata with the hot data
+
+ClickHouse keeps, for every moved part, local metadata that maps its files to objects. Keep it on
+the same persistent disk as `hot` and include it in backups. Losing it does not raise an error: on
+restart the moved parts are gone, and any older copies still on local disk can come back in their
+place, so a table can silently answer with fewer rows. Restoring the metadata restored every row.
+Object storage holds no copy of it.
+
+Verified by: Gap — Not implemented; the loss and restore were measured against an emulator.
+
+## STORE-TIER-4 — Bound a read of moved data when object storage is unreachable
+
+Limit the object disk's retries (`max_tries`) so a read of moved data fails within the query's
+deadline. With the defaults, a query over moved data waited about five minutes before failing with
+a timeout while object storage was unreachable; with two tries it failed after about one minute.
+Queries over data still on `hot`, and inserts, keep working through the outage.
+
+Verified by: Gap — Not implemented; the timings were measured against an emulator.
