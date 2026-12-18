@@ -133,7 +133,7 @@ pub async fn ingest_handler<A: Admission>(
                 gunzip_limit,
                 permit,
                 move |limit, permit| (gunzip_limited(&body, limit), permit),
-                |result| matches!(result, Err(GunzipError::TooLarge)),
+                |result| result.is_err(),
             )
             .await;
             #[cfg(feature = "bench")]

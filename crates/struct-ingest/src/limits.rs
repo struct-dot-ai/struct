@@ -48,8 +48,9 @@ pub const INLINE_CHECK_MAX_BYTES: usize = 1024 * 1024;
 /// thread and waking the task again.
 pub const INLINE_GUNZIP_MAX_BYTES: usize = 64 * 1024;
 /// The most a body expands to on the request's own task. A small body can still expand far past
-/// it, so one that would go further stops there and is expanded again, whole, on a blocking
-/// thread. A body checked there reads at most this much output in each of its two passes (one
+/// it, so one that would go further stops there, and one that fails its checksum or size trailer
+/// fails there; either is then expanded again, whole, on a blocking thread, which gives the
+/// answer. A body checked on the task reads at most this much output in each of its two passes (one
 /// member at its stated size, then the streaming decoder), so a bomb or a bad trailer never keeps
 /// the worker longer than that.
 pub const INLINE_GUNZIP_OUTPUT_MAX_BYTES: usize = 256 * 1024;
@@ -111,9 +112,9 @@ pub fn body_too_large() -> Response {
 }
 
 /// `work(cap, owned)` for an input of `len` bytes whose output may reach `limit`. Up to
-/// `inline_max` bytes of input it runs on this task with its output capped at `inline_cap`; if
-/// that cap, below `limit`, is what stopped it (`past_cap`), it runs again on a blocking thread
-/// with the whole `limit`, as larger inputs do at once. `owned`
+/// `inline_max` bytes of input it runs on this task with its output capped at `inline_cap`; if it
+/// did not succeed there (`failed`), for one because that cap, below `limit`, stopped it, it runs
+/// again on a blocking thread with the whole `limit`, as larger inputs do at once. `owned`
 /// goes with the work and comes back with its result, so whatever it holds is held until the
 /// work ends.
 pub async fn on_task_or_blocking<O, T, W>(
@@ -123,7 +124,7 @@ pub async fn on_task_or_blocking<O, T, W>(
     limit: usize,
     owned: O,
     work: W,
-    past_cap: impl Fn(&T) -> bool,
+    failed: impl Fn(&T) -> bool,
 ) -> Result<(T, O), tokio::task::JoinError>
 where
     O: Send + 'static,
@@ -134,7 +135,7 @@ where
     if len <= inline_max {
         let cap = limit.min(inline_cap);
         let (output, back) = work(cap, owned);
-        if cap == limit || !past_cap(&output) {
+        if cap == limit || !failed(&output) {
             return Ok((output, back));
         }
         owned = back;
