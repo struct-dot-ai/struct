@@ -37,6 +37,7 @@ From the environment (`src/settings.rs` lists each variable with its default):
 | `STRUCT_WEB_URL` | none: alerts carry no links |
 | `STRUCT_WEBHOOK_CA_FILE`, `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | none: public receivers with public certificates only |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` |
+| `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`: the alert card chart's font; without it, cards have no chart |
 
 No cache, queue or service token is needed. `STRUCT_KAFKA_BROKERS` is accepted, but the consumer
 lag is not read yet: the lag is assumed.
@@ -54,7 +55,8 @@ when a reminder is due.
 
 A Slack receiver gets Struct's alert card where the hosted service would post one and this release
 has it: a firing of the threshold family on a condition monitor whose groups don't roll up into one
-card. The delivery's sender runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
+card, or on a monitor made from one of the installation's templates, whose card is worded with the
+template's display name from the API's template catalog. The delivery's sender runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
 posts the card on the page; at each reminder the checks offer, it edits the card with the current
 value and replies in its thread when the reminder is this receiver's (its interval passed) or the
 value got worse; and it closes the card in place on the all-clear, except for a monitor deleted or
@@ -64,8 +66,13 @@ replied with, as when its edit failed, only edits the card when it is tried agai
 statements, so a restart in the middle of a life goes on with the same card. A firing whose row the
 card can't read sends its Slack receivers nothing: their sends fail and are tried again. Each card
 send, and each failed edit between reminders, is logged as a plain send is (`alert delivered`,
-`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no chart and no mute
-menu, and without `STRUCT_WEB_URL` no **Open in Struct** button. Every other Slack
+`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no mute menu, and
+without `STRUCT_WEB_URL` no **Open in Struct** button. It has the hosted service's trend chart when
+the chart font loads and the destination's bot token has the `files:write` and `files:read` scopes
+(asked of Slack's `auth.test`, remembered for ten minutes): the chart is drawn by `struct-alerts-png`,
+uploaded as a file shared nowhere, and edited into the card once Slack can show it, within the
+hosted service's 10-second chart budget. Otherwise the card reads as it did without charts, and
+that is logged once. Every other Slack
 alert is the plain message, and so are the reminders and the all-clear of a firing whose plain
 message began a thread before (`evaluation_details.slack_threads`).
 

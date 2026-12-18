@@ -124,7 +124,7 @@ function CountLine({
         {full.format(count)} {count === 1 ? noun : `${noun}s`}
         {capped ? (
           <InfoMark label="About this list">
-            {`The list holds the first ${full.format(LIST_LIMIT)} ${noun}s.`}
+            {`The list holds the workspace's first ${full.format(LIST_LIMIT)} ${noun}s.`}
           </InfoMark>
         ) : null}
       </span>

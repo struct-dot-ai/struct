@@ -7,7 +7,8 @@ from pathlib import Path
 import subprocess
 import sys
 
-from context import REPOSITORY, Skip, authorize
+from context import REPOSITORY, Skip, authorize, requester
+from findings import SHA
 from transport import GitHub
 
 
@@ -24,18 +25,40 @@ def change(method, path, **data):
     return json.loads(response.stdout or "{}")
 
 
-def begin(api, event, url, emit=lambda **values: None, target=None):
+REASONS = {
+    "head": "The requested commit is no longer the PR head.",
+    "inactive": "The PR is closed, a draft, or no longer targets main.",
+    "base": "Main changed in a related area or the comparison was incomplete.",
+    "workflow": "The workflow changed or main was rewritten.",
+    "diff": "The comparison changed. Update the PR branch first.",
+    "authority": "The requester no longer has maintainer access.",
+    "inputs": "The PR or its review inputs changed.",
+    "disabled": "Review is disabled.",
+    "cancelled": "The job was cancelled or superseded.",
+    "posted": "Feedback was posted, but the revision changed before the final check.",
+}
+
+
+def skipped(number, comment, url, code):
+    # Only fixed messages from trusted workflow code go into public comments.
+    reason = REASONS.get(code, "No review receipt was recorded.")
+    title = "Review superseded" if code == "posted" else "Review skipped"
+    retry = "" if code in {"disabled", "inactive"} else " Request a fresh pass with `/review` if needed."
+    change("POST", f"issues/{int(number)}/comments",
+           body=f"{title} for [this request](https://github.com/{REPOSITORY}/pull/{int(number)}"
+                f"#issuecomment-{int(comment)}). {reason}{retry} [Run details]({url})."
+                "\n\n<!-- struct-review-status -->")
+
+
+def begin(api, event, url, emit=lambda **values: None):
     try:
-        _, revision, _ = authorize(api, event)
-    except Skip:
-        return {}
-    if target is not None and target != revision.head:
+        _, revision, _ = authorize(api, event, progress=True)
+    except Skip as exc:
+        # Only reached after verifying the command and the current maintainer.
+        if exc.code in {"head", "inactive"}:
+            skipped(event["issue"]["number"], event["comment"]["id"], url, exc.code)
         return {}
     result = {"head": revision.head}
-    check = change("POST", "check-runs", name="PR Review", head_sha=revision.head,
-                   status="in_progress", details_url=url)
-    result["check"] = int(check["id"])
-    emit(check=result["check"])
     try:
         # Scope reactions to the triggering comment so simultaneous reviews
         # cannot clear one another's progress.
@@ -45,7 +68,16 @@ def begin(api, event, url, emit=lambda **values: None, target=None):
             result["reaction"] = int(reaction["id"])
     except (RuntimeError, subprocess.TimeoutExpired):
         print("::warning::Could not add the review reaction")
-    emit(head=revision.head, reaction=result.get("reaction", ""))
+        number = int(event["issue"]["number"])
+        comment = int(event["comment"]["id"])
+        try:
+            change("POST", f"issues/{number}/comments",
+                   body=f"Accepted [this request](https://github.com/{REPOSITORY}/pull/{number}"
+                        f"#issuecomment-{comment}) for `{revision.head[:12]}`. [Track the run]({url})."
+                        "\n\n<!-- struct-review-status -->")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            print("::warning::Could not acknowledge the request. See the PR Review check")
+    emit(target=revision.head, reaction=result.get("reaction", ""))
     return result
 
 
@@ -91,7 +123,9 @@ def finish(number, url, env):
                  and state in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"})
     outcome = "failure" if failed else "success" if delivered else "cancelled"
     try:
-        check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else recover_check(env, url)
+        check = int(env["CHECK_ID"]) if env.get("CHECK_ID") else None
+        if not check and env.get("TARGET"):
+            check = recover_check(env, url)
         if check:
             change("PATCH", f"check-runs/{check}", status="completed", conclusion=outcome)
     finally:
@@ -103,8 +137,11 @@ def finish(number, url, env):
         # Startup can fail before GitHub allocates a check.
         if failed:
             change("POST", f"{issue}/comments",
-                   body=f"⚠️ PR review failed. Check the [workflow logs]({url}).")
-    if check and delivered:
+                   body=f"⚠️ PR review failed. Check the [workflow logs]({url}).\n\n<!-- struct-review-status -->")
+        elif not delivered:
+            reason = "cancelled" if "cancelled" in results else env.get("SKIP_CODE")
+            skipped(number, env["COMMENT_ID"], url, reason)
+    if delivered:
         if state == "APPROVED":
             # Historical audit label. The GitHub review on the current SHA is authoritative.
             try:
@@ -114,28 +151,55 @@ def finish(number, url, env):
                 # Already present, or unavailable. Attaching the label must succeed.
                 pass
             change("POST", f"{issue}/labels", labels=["ai-approved"])
-        change("POST", reactions, content="+1")
+        try:
+            change("POST", reactions, content="+1")
+        except (RuntimeError, subprocess.TimeoutExpired):
+            # The verified receipt is authoritative even when reactions are unavailable.
+            print("::warning::Could not acknowledge the delivered review")
 
 
-if __name__ == "__main__":
+def main(stage):
     env = os.environ
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     url = f"https://github.com/{REPOSITORY}/actions/runs/{int(env['GITHUB_RUN_ID'])}"
     if event["repository"]["full_name"] != REPOSITORY or env["GITHUB_RUN_ATTEMPT"] != "1":
         raise ValueError("Unexpected repository or replay")
-    if sys.argv[1] in {"authorize", "begin"}:
+    if stage == "progress":
+        target = env["TARGET"]
+        if not SHA.fullmatch(target):
+            raise ValueError("Invalid target")
+        check = change("POST", "check-runs", name="PR Review", head_sha=target,
+                       status="in_progress", details_url=url)
+        with open(env["GITHUB_OUTPUT"], "a") as output:
+            print(f"check={int(check['id'])}", file=output)
+    elif stage == "begin":
         api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
         def emit(**values):
             with open(env["GITHUB_OUTPUT"], "a") as output:
                 for key, value in values.items():
                     print(f"{key}={value}", file=output)
-        if sys.argv[1] == "authorize":
+        begin(api, event, url, emit)
+    elif stage == "finish":
+        if not env.get("TARGET"):
+            # No target means progress could not start. Revalidate before
+            # clearing the reaction or reporting a startup failure.
+            authorized = False
             try:
-                _, revision, _ = authorize(api, event)
+                api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env["GH_TOKEN"])
+                requester(api, event)
+                authorized = True
             except Skip:
-                sys.exit(0)
-            emit(target=revision.head)
-        else:
-            begin(api, event, url, emit, env["TARGET"])
-    elif sys.argv[1] == "finish":
+                return
+            finally:
+                # A role change or failed permission read must not strand
+                # the owned reaction. Keep transport errors visible to Actions.
+                if not authorized:
+                    try:
+                        clear_reaction(f"issues/comments/{int(event['comment']['id'])}/reactions", None)
+                    except (RuntimeError, subprocess.TimeoutExpired):
+                        print("::warning::Could not clear the review reaction")
         finish(int(event["issue"]["number"]), url, env)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

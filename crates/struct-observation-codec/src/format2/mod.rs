@@ -36,14 +36,15 @@ pub use encode::{refusals_len, BatchEncoder};
 pub use logs::{plan_logs, write_logs, LogInput, LogsPlan, ENCLOSING_SPAN_ID};
 pub use metric_otlp::{plan_metrics, write_metrics, MetricInput, MetricsPlan};
 pub use parse::{
-    is_format2, parse, parse_header, parse_record_header, read_header, ArrayView, AttributeView,
-    Attributes, Batch, Entry, Header, RecordFrame, RefusalCounterView, ScopeView,
+    is_format2, parse, parse_header, parse_heap_bytes, parse_record_header, read_header, ArrayView,
+    AttributeView, Attributes, Batch, Entry, Header, RecordFrame, RefusalCounterView, ScopeView,
 };
 pub use record::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,
-    decode_event, decode_metric_point, decode_span, record_refs, DecodedAggregate, DecodedBuckets,
-    DecodedContribution, DecodedEvent, DecodedExponentialHistogram, DecodedLink,
-    DecodedMetricPoint, DecodedSpan, RecordContext, RecordError, RecordRefs, Standalone,
+    decode_event, decode_metric_point, decode_span, metric_point_values, record_refs, span_extent,
+    DecodedAggregate, DecodedBuckets, DecodedContribution, DecodedEvent,
+    DecodedExponentialHistogram, DecodedLink, DecodedMetricPoint, DecodedSpan, RecordContext,
+    RecordError, RecordRefs, SpanExtent, Standalone,
 };
 pub use traces::{plan_traces, write_traces, TraceInput, TracesPlan};
 

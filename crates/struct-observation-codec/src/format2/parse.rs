@@ -570,6 +570,23 @@ pub struct Batch<'a> {
     pub records: Vec<RecordFrame<'a>>,
 }
 
+/// The least bytes one definition-table entry takes.
+const MIN_ENTRY_BYTES: usize = 38;
+/// The least bytes one record frame takes: its kind and a zero length.
+const MIN_FRAME_BYTES: usize = 2;
+
+/// The most [`parse`] allocates for an input of `len` bytes: its entry and frame lists, each as
+/// long as the format's limit and the input allow. Each list is sized for the entries or frames
+/// the bytes left can hold and never grows past that, so this holds for any input, whether it
+/// parses or not. A batch of 4,096 empty records frames 8 KiB into 128 KiB of frames.
+pub fn parse_heap_bytes(len: usize) -> usize {
+    let entries = MAX_DEFINITIONS.min(len / MIN_ENTRY_BYTES);
+    let frames = MAX_RECORDS.min(len / MIN_FRAME_BYTES);
+    entries
+        .saturating_mul(std::mem::size_of::<Entry<'_>>())
+        .saturating_add(frames.saturating_mul(std::mem::size_of::<RecordFrame<'_>>()))
+}
+
 /// Check a batch without definitions: format version, the header, the definition table, the
 /// trace table and every record's frame, against the format's limits. Record bodies are not
 /// read, so a bad value refuses one record later, not the batch.
@@ -587,8 +604,8 @@ pub fn parse(bytes: &[u8]) -> Decoded<Batch<'_>> {
     if entry_count > MAX_DEFINITIONS {
         return Err(DecodeError::LimitExceeded(Limit::Definitions));
     }
-    // Each entry takes at least 38 bytes, so the declared count never sizes more than the input.
-    let mut entries = Vec::with_capacity(entry_count.min(reader.len() / 38));
+    // The declared count never sizes more than the input can hold.
+    let mut entries = Vec::with_capacity(entry_count.min(reader.len() / MIN_ENTRY_BYTES));
     for _ in 0..entry_count {
         entries.push(entry(&mut reader)?);
     }
@@ -611,7 +628,7 @@ pub fn parse(bytes: &[u8]) -> Decoded<Batch<'_>> {
     if record_count == 0 {
         return Err(DecodeError::Malformed("a batch needs at least one record"));
     }
-    let mut records = Vec::with_capacity(record_count.min(reader.len() / 2));
+    let mut records = Vec::with_capacity(record_count.min(reader.len() / MIN_FRAME_BYTES));
     for position in 0..record_count {
         let kind = RecordKind::from_byte(reader.u8()?)
             .ok_or(DecodeError::Malformed("unknown record kind"))?;
