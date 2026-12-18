@@ -236,21 +236,28 @@ statement's length, so it shows some reads longer than the text that was sent.
 The ClickHouse reader checks each statement's size just before it sends it, as ClickHouse counts
 it: after the read's sources are joined by `UNION ALL`, an each-new-row check's wait for late rows
 and the answer's `FORMAT` clause are added, and large array parameters have moved into the request
-body. The limit is the `max_query_size` the reader sends with its reads, or ClickHouse's default of
-262,144 bytes when it sends none. A statement that is not itself an estimate keeps room for the 17
+body. The limit is the `max_query_size` ClickHouse applies to the reader's login. A statement
+within ClickHouse's default of 262,144 bytes is sent as it is; one past it, when the read sends no
+`max_query_size` of its own, makes the reader ask ClickHouse for its login's value
+(`SELECT getSetting('max_query_size')`, sent with the reader's own settings), so a value from the
+login's user or settings profile counts. The reader keeps that value for itself and its clones,
+so it asks once. A `max_query_size` the read itself sends wins, as ClickHouse applies it. When the
+ask fails, the reader checks against the default and asks again a minute later; the read goes on.
+A login whose limit is below the default has ClickHouse refuse a longer statement itself. A statement that is not itself an estimate keeps room for the 17
 bytes `EXPLAIN ESTIMATE ` adds, so its estimate is accepted too. A statement past the limit is not
 sent: the read fails with its size, the limit, and what to change (filter to fewer Observation
-events or spans, select fewer attributes, or raise `max_query_size` in the reader's settings), and
+events or spans, select fewer attributes, or raise the `max_query_size` ClickHouse applies to the reader's
+login), and
 an each-new-row check emits nothing and keeps its cursor. Reads the same run already sent, such as
-an earlier query of the document, stay sent. The self-hosted server's reader sends no
-`max_query_size`, so it checks against the default whatever the ClickHouse user profile allows.
+an earlier query of the document, stay sent.
 A fixture pads every statement that reads typed records with a comment, so that the bytes sent
 are exactly the limit or one past it, in catalogs of 2 to 4,096 encodings of nine fields. Up to 130
 encodings read by name; from 140 they read from lists whose arrays travel in the request body. Raw reads walking windows with their
 estimate, counts of logs and events together, and each-new-row checks return the rows, counts and
 cursors of an unpadded reader at the limit; one byte past it each fails with the reason, and
-ClickHouse logs no typed statement. With `max_query_size` of 300,000 on the reader, statements
-of 299,983 bytes and their estimates of 300,000 are read.
+ClickHouse logs no typed statement. With `max_query_size` of 300,000 in the reader's settings, or
+in the settings profile of the reader's login, statements of 299,983 bytes and their estimates of
+300,000 are read; without the reader asking ClickHouse, the profile's are refused.
 
 The span rollups' source reads each contribution's fields once, in one projection that its spans
 of one contribution and of several both read, and it reads the same names and dimensions as the
@@ -275,7 +282,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
 `typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_refused`,
-`a_statement_is_refused_past_the_query_size_the_reader_sends_with_room_for_its_estimate`,
+`a_statement_is_refused_past_the_query_size_clickhouse_applies_with_room_for_its_estimate`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
