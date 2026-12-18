@@ -144,8 +144,10 @@ subtracting planning time is no greater than that planning time, its timing samp
 the next window grows as if no rate were known. When every sample so far is ignored, the next window
 is also no wider than the time it may take allows at the pace the timed windows took, planning
 included: 6 seconds, or half the time left when that is less. That holds at exactly 6 seconds too.
-When no timing sample gives a rate, a remainder chosen by row count uses the same fallback target as
-every other window. The one-minute minimum and the remainder slack still apply. A fixture on ClickHouse reads an hour of 100,000 logs a
+When no timing sample gives a rate, a remainder chosen by row count is read at once only if the
+estimate's planning time plus the first window's time past planning, scaled to the rest's rows, fits
+the window's target; otherwise it uses the same fallback target as every other window. The
+one-minute minimum and the remainder slack still apply. A fixture on ClickHouse reads an hour of 100,000 logs a
 minute, 100 bytes each, through a reader that takes 0.6 seconds to plan a statement and half a
 second for a minute's rows. The newest minute holds no match and the next minute holds four. With a
 3.2 second budget, the first minute and the estimate leave 1.5 seconds. The next window is a minute
@@ -155,12 +157,16 @@ left, it answers in 59.8 seconds. Both return the rows and cursor of a reader wi
 summaries.
 
 An ignored sample also says nothing of what the rest of the range costs, so it never makes the
-rest cheap enough to read at once. An estimate of at most four times the first window's rows reads
-the rest at once only when it fits the same time target at the pace the first window took, planning
-included. A first minute of 100,000 rows read in 16 seconds, with an estimate of 400,000 rows more
-that took 9 seconds and 35 seconds left, keeps the next window to the one-minute minimum, about 16
-seconds; read at once, the 59 minutes would take about 37 seconds, past the 30 second statement
-limit (`a_remainder_of_few_rows_is_still_bounded_by_the_time_the_first_window_took`). Read from
+rest cheap enough to read at once by itself. An estimate of at most four times the first window's
+rows reads the rest at once only when planning plus the first window's time past planning, scaled
+to the rest's rows, fits the time target. A quiet read whose windows are all planning still reads
+its rest at once: the 65,537-encoding span read with ClickHouse held to half a CPU takes 43 reads,
+the slowest 1.06 seconds, where holding every remainder to the fallback took one read past the
+route's 60 seconds (`span_field_states_read_past_65_536_encodings`). A first minute of 100,000
+rows read in 16 seconds, with an estimate of 400,000 rows more that took 9 seconds and 35 seconds left, keeps the next window to the one-minute minimum, about 16
+seconds: 9 seconds of planning and 4 times its 7 seconds of work don't fit, and read at once the
+59 minutes would take about 37 seconds, past the 30 second statement limit
+(`a_remainder_of_few_rows_is_still_bounded_by_the_time_the_first_window_took`). Read from
 ClickHouse through a reader paced at 9 seconds of planning and 70 microseconds a row, over an hour
 whose newest two minutes hold 100,000 logs each and the 58 before them 300,000, a verification's run
 and the query route each read the second minute in 16.8 seconds and finish in 41.9 of their 60 with
