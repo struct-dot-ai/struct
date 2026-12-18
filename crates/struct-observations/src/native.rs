@@ -9,7 +9,8 @@
 //! the part without sorting it. A column left at its default in every batch of the group is left
 //! out of the block and of its insert, and ClickHouse fills it with that same default.
 //! `LowCardinality(String)` is sent as a dictionary of the distinct values and one index per row.
-//! Where no block can be built, the same columns go as RowBinary rows ([`RowBinary`]).
+//! Where no Native block can be built, [`rowbinary_body`] writes the same columns once as RowBinary
+//! rows.
 
 use std::ops::Range;
 
