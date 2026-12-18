@@ -19,6 +19,8 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use sha2::{Digest, Sha256};
+
+use crate::native;
 use struct_observation_codec::format2::{
     AttributeView, Attributes, Completion, Header, LogInput, TraceInput,
 };
@@ -1205,6 +1207,117 @@ pub fn write_events(
         );
     }
     out
+}
+
+/// Insert `index`'s rows by column, without the header: the values [`write_events`] writes, in
+/// the same rows, in one buffer sized before it is filled, with the batch's shared values kept
+/// once ([`native::EventColumns`]). A value at its type's default is left as the buffer's zeros.
+pub fn write_event_columns(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+) -> native::EventColumns {
+    let mut count = 0;
+    let mut text = [0usize; SLOTS_PER_TYPE];
+    for input in plan.insert_inputs(index) {
+        if let Some(values) = slotted(&inputs[input]) {
+            count += 1;
+            for (len, value) in text.iter_mut().zip(values.strs) {
+                *len += string_len(value);
+            }
+        }
+    }
+    let mut service = Vec::new();
+    string(&mut service, &batch.service_name);
+    // Each column's bytes: the batch's, or each row's (`count` times this width).
+    let mut sizes = [(0usize, false); EVENT_COLUMNS.len()];
+    for (size, (_, ty)) in sizes.iter_mut().zip(EVENT_COLUMNS) {
+        let width = match ty {
+            "UInt8" => 1,
+            "UInt16" => 2,
+            "UInt32" => 4,
+            "FixedString(8)" => 8,
+            "FixedString(16)" => 16,
+            _ => 8,
+        };
+        *size = (width * count, false);
+    }
+    sizes[0] = (service.len(), true);
+    sizes[3] = (8, true);
+    sizes[9] = (16, true);
+    for (size, len) in sizes[EVENT_COLUMNS.len() - SLOTS_PER_TYPE..]
+        .iter_mut()
+        .zip(text)
+    {
+        *size = (len, false);
+    }
+    let mut layout = Vec::with_capacity(sizes.len());
+    let mut at = [0usize; EVENT_COLUMNS.len()];
+    let mut end = 0;
+    for ((size, constant), at) in sizes.iter().zip(&mut at) {
+        *at = end;
+        end += size;
+        layout.push(if *constant {
+            native::Layout::Constant(*at..end)
+        } else {
+            native::Layout::Each(*at..end)
+        });
+    }
+    let mut data = vec![0u8; end];
+    let mut put = |column: usize, bytes: &[u8]| {
+        let start = at[column];
+        at[column] = start + bytes.len();
+        if bytes.iter().any(|byte| *byte != 0) {
+            data[start..at[column]].copy_from_slice(bytes);
+        }
+    };
+    put(0, &service);
+    put(3, &batch.resource_id.to_le_bytes());
+    put(9, &batch.seed);
+    let mut last_binding = None;
+    let mut length = Vec::with_capacity(10);
+    for input in plan.insert_inputs(index) {
+        let input = &inputs[input];
+        let Some(values) = slotted(input) else {
+            continue;
+        };
+        let (event, entry) = (input.event, input.entry);
+        put(1, &encoding_number(&entry.encoding_id).to_le_bytes());
+        let binding = binding_id_reusing(&mut last_binding, &entry.encoding_id, &entry.binding);
+        put(2, &binding.to_le_bytes());
+        // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
+        let nanos = i64::try_from(event.time_unix_nano).unwrap_or(i64::MAX);
+        put(4, &nanos.to_le_bytes());
+        let trace = event.trace;
+        put(
+            5,
+            trace.as_ref().map_or(&ZERO_TRACE, |trace| &trace.trace_id),
+        );
+        put(6, trace.as_ref().map_or(&ZERO_SPAN, |trace| &trace.span_id));
+        put(7, &[trace.map_or(0, |trace| trace.flags)]);
+        put(8, &event.enclosing_span_id.unwrap_or(ZERO_SPAN));
+        // A batch holds at most 4,096 records, so a position always fits.
+        let position = u16::try_from(input.position).unwrap_or(u16::MAX);
+        put(10, &position.to_le_bytes());
+        put(11, &values.state_pack.to_le_bytes());
+        for (slot, number) in values.ints.iter().enumerate() {
+            put(12 + slot, &number.to_le_bytes());
+        }
+        for (slot, number) in values.floats.iter().enumerate() {
+            put(12 + SLOTS_PER_TYPE + slot, &number.to_le_bytes());
+        }
+        put(12 + 2 * SLOTS_PER_TYPE, &[values.bools]);
+        for (slot, value) in values.strs.iter().enumerate() {
+            let column = 13 + 2 * SLOTS_PER_TYPE + slot;
+            length.clear();
+            leb128(&mut length, value.len() as u64);
+            put(column, &length);
+            put(column, value.as_bytes());
+        }
+    }
+    native::EventColumns::new(count, batch.prefix.values.clone(), data, layout)
+        .expect("every column within the buffer")
 }
 
 // ---------------------------------------------------------------------------------------------

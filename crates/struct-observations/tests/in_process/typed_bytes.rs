@@ -192,6 +192,121 @@ fn v2_full_repaired_and_catalog_bodies_match_fixed_vectors() {
     );
 }
 
+/// The columns the combined writer takes hold the rows the RowBinary insert writes, byte for
+/// byte: every binding, the empty and refused definitions, truncated and missing values, two
+/// record days, with and without a deployment's leading columns.
+#[test]
+fn event_columns_hold_the_rows_the_rowbinary_insert_writes() {
+    let bytes = fixture();
+    let definitions: HashMap<_, _> = [MIXED, EMPTY, &wide(), START, UPDATE]
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    let tenant = Prefix {
+        columns: &[("Tenant", "String"), ("Region", "UInt16")],
+        values: [
+            typed::rowbinary_string("tenant-a"),
+            7u16.to_le_bytes().to_vec(),
+        ]
+        .concat(),
+    };
+    for prefix in [Prefix::none(), tenant] {
+        let columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
+        let batch = process::process(
+            &bytes,
+            Origin::default(),
+            prefix,
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        );
+        let insert = batch.event_insert(0);
+        let header = typed::names_and_types(&[], &columns);
+        assert!(insert.starts_with(&header));
+        let rows = batch.event_rows().unwrap();
+        assert_eq!(rows.count, 13);
+        assert_eq!(rows.bytes, insert.len() - header.len());
+        assert_eq!(rows.events.rowbinary_len(&columns), Some(rows.bytes));
+        assert_eq!(rows.events.to_rowbinary(&columns), insert[header.len()..]);
+        assert!(rows.events.heap_bytes() <= insert.len());
+    }
+}
+
+/// The fixture's events through the combined writer, as columns into a Native block with its
+/// all-default columns left out, store in ClickHouse exactly the rows its RowBinary insert stores.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn clickhouse_stores_the_columns_native_block_as_the_rowbinary_insert() {
+    use struct_observations::combine::Written;
+
+    let settings = store_settings("columns");
+    let db = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)));
+    create_tables(&db).await;
+    let name = db.database();
+    db.select(&format!(
+        "CREATE TABLE {name}.reference AS {name}.{}",
+        typed::EVENTS
+    ))
+    .await
+    .unwrap();
+    let bytes = fixture();
+    let batch = checked(&bytes);
+    let columns = &typed::EVENT_COLUMNS;
+    let insert = batch.event_insert(0);
+    db.insert_direct("reference", columns, false, insert.into())
+        .await
+        .unwrap();
+    let mut rows = batch.event_rows().unwrap();
+    rows.held = Some(db.reserve(batch.event_insert_bytes(0)).await.unwrap());
+    let written = within(db.combiner().unwrap().write(columns, rows)).await;
+    assert!(matches!(written, Written::Stored));
+    let all = columns
+        .iter()
+        .map(|(column, _)| format!("`{column}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let events = format!("{name}.{}", typed::EVENTS);
+    let reference = format!("{name}.reference");
+    for (from, to) in [(&events, &reference), (&reference, &events)] {
+        let missing = db
+            .select(&format!(
+                "SELECT count() FROM (SELECT {all} FROM {from} EXCEPT ALL SELECT {all} FROM {to}) \
+                 FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.trim(), "0", "rows in {from} and not in {to}");
+    }
+    let counts = db
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {events} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counts.trim(), "13\t13");
+    db.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let sent = db
+        .select(&format!(
+            "SELECT query FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{name}`.`{}`') > 0 FORMAT TSV",
+            typed::EVENTS
+        ))
+        .await
+        .unwrap();
+    assert!(sent.contains("FORMAT Native"), "{sent}");
+    assert!(
+        !sent.contains("`Float8`"),
+        "an all-default column is left out: {sent}"
+    );
+    db.select(&format!("DROP DATABASE {name} SYNC"))
+        .await
+        .unwrap();
+}
+
 async fn create_tables(db: &ClickHouse) {
     let name = db.database();
     db.select(&format!("CREATE DATABASE {name}")).await.unwrap();

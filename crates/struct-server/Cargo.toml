@@ -35,6 +35,10 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # The operator's Kafka or Redpanda, when STRUCT_KAFKA_BROKERS is set: librdkafka, built from source
 # with OpenSSL (TLS and SCRAM) and zstd, and linked with the system's zlib.
 rdkafka = { version = "0.39", features = ["ssl-vendored", "zstd"] }
+# The process's memory allocator. It keeps freed pages for reuse rather than returning large blocks
+# to the kernel each time, so batches and insert bodies do not fault in fresh zeroed pages: less
+# CPU per event and a lower peak under load than the system allocator. Its C source is built in.
+mimalloc = { version = "0.1", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Ingest's writer that drops log lines rather than block, and its count of what it dropped.

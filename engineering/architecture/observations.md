@@ -228,10 +228,13 @@ several times larger than the compact batches the queue counts, so every body re
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
 inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
-The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
-before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
-Queued batches, request bodies and other process allocations use additional memory. Allow for these
-when sizing the server. Neither byte setting bounds total process memory.
+Each batch's event columns stay within the bytes reserved for its RowBinary insert. The writer
+reserves the Native block, string spans, dictionaries and sorting arrays before building a block.
+When it cannot reserve that workspace immediately it sends RowBinary instead, written once from the
+same columns: a joined group's body within the room it took to join, a single batch's beside its
+columns until they are dropped. Queued batches, request bodies and other process allocations use
+additional memory. Allow for these when sizing the server. Neither byte setting bounds total
+process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
@@ -282,8 +285,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   Once the cache may omit stored seeds, check each new group against that index in chunks of
   at most 1,000 seeds. Verify matches individually before combining the remaining batches.
   This costs an extra read but avoids treating a silent duplicate as a new write.
-- Charge the destination buffer while copying a group. If there is no room, restore each batch's
-  header in its original allocation and send it individually.
+- Charge a joined group's room, its rows' RowBinary bytes, before joining its batches. If there is
+  no room, send each batch as its own insert.
 - Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
   and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
   statement built from its parts with the deadline written only into that condition, so
@@ -406,11 +409,16 @@ Send the group in ClickHouse's `Native` column format, sorted by the table's key
 keep their arrival order, so the same rows always produce the same block. A writer whose rows start
 with one `LowCardinality(String)` column of its own, before the table's columns, writes to a table
 whose key starts with that column: its rows sort by that column first, then by the four above, and
-keep their arrival order where the whole key ties. ClickHouse then neither
-parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
-Keep the output charged through retries. When space is unavailable, a column type is unsupported
-or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
-straight to RowBinary without waiting for more batches.
+keep their arrival order where the whole key ties. ClickHouse then neither parses rows nor sorts the
+part. Each batch's events are written by column as they are decoded, so the block gathers values
+without parsing rows. A column at its type's default (zero or the empty string) in every row of the
+group is left out of the block and of the insert's column list, and ClickHouse fills it with that
+same default; the events table declares no other default for these columns. The sort key's columns
+and a writer's own leading columns are always sent. Reserve the output and sorting workspace before
+building a block. Keep the output charged through retries. When space is unavailable, a column type
+is unsupported or a time is past the sort key's range, send the group as RowBinary, written once
+from the same columns and shared by every attempt. A single batch above the grouping threshold
+goes straight to RowBinary without waiting for more batches.
 
 A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
@@ -434,7 +442,9 @@ Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.r
 
 See `rows_come_out_by_column_in_the_tables_order`,
 `a_leading_column_before_the_tables_own_leads_the_order`,
-`pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+`pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_are_refused`,
+`a_dictionary_past_256_values_takes_wider_indexes`, `columns_default_in_every_batch_are_left_out`
+and `the_rowbinary_body_is_the_header_and_rows_at_their_exact_length`.
 
 Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 

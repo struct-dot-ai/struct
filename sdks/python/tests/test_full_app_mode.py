@@ -561,6 +561,210 @@ def test_app_logs_exported_with_trace_context(sdk: StructSDK, captured: _Capture
     assert record.severity_text == "INFO"
 
 
+class _FakeDdtraceSpan:
+    def __init__(self, trace_id: int, span_id: int) -> None:
+        self.trace_id, self.span_id = trace_id, span_id
+
+
+def _fake_ddtrace_tracer(monkeypatch: pytest.MonkeyPatch, current: Any, enabled: bool = True) -> None:
+    """ddtrace's global tracer, as `ddtrace.trace.tracer`, with `current` as its current span
+    (or a function that raises)."""
+    _fake_ddtrace(monkeypatch, set())
+    module = types.ModuleType("ddtrace.trace")
+    module.tracer = types.SimpleNamespace(  # type: ignore[attr-defined]
+        enabled=enabled,
+        current_span=current if callable(current) else lambda: current,
+        current_trace_context=lambda: None,
+    )
+    monkeypatch.setitem(sys.modules, "ddtrace.trace", module)
+
+
+# A 128-bit ddtrace trace id, as ddtrace generates by default, and its current span's id.
+_DD_TRACE_ID = 0x6B20DAE600000000A7DB7471379BCDE3
+_DD_SPAN_ID = 0x90FAE540317F426A
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_app_logs_in_a_request_ddtrace_owns_carry_ddtraces_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    handler: str,
+) -> None:
+    # Struct left the framework to ddtrace, so no OpenTelemetry span is current.
+    _fake_ddtrace_tracer(monkeypatch, _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID))
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        app_logger.propagate = False
+        app_logger.addHandler(sdk.get_logging_handler())
+    try:
+        app_logger.info("payment declined")
+        with trace.get_tracer("host.app").start_as_current_span("charge") as span:
+            app_logger.info("charge retried")
+    finally:
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    records = {r.body: r for r in captured.log_records()}
+    declined = records["payment declined"]
+    assert (declined.trace_id, declined.span_id, int(declined.trace_flags)) == (_DD_TRACE_ID, _DD_SPAN_ID, 1)
+    # A current OpenTelemetry span still wins.
+    retried = records["charge retried"]
+    assert (retried.trace_id, retried.span_id) == (
+        span.get_span_context().trace_id, span.get_span_context().span_id,
+    )
+    assert trace.get_current_span() is trace.INVALID_SPAN
+    assert _warnings_or_worse(caplog) == []
+
+
+def test_app_logs_in_a_context_ddtrace_continued_carry_its_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A request continued from another service before ddtrace starts a local span.
+    _fake_ddtrace_tracer(monkeypatch, None)
+    sys.modules["ddtrace.trace"].tracer.current_trace_context = lambda: _FakeDdtraceSpan(  # type: ignore[attr-defined]
+        _DD_TRACE_ID, _DD_SPAN_ID
+    )
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+
+    app_logger.info("payment declined")
+    _flush(sdk)
+
+    record = next(r for r in captured.log_records() if r.body == "payment declined")
+    assert (record.trace_id, record.span_id) == (_DD_TRACE_ID, _DD_SPAN_ID)
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    handler: str,
+) -> None:
+    from opentelemetry import baggage
+
+    current: list[Any] = [_FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID)]
+    _fake_ddtrace_tracer(monkeypatch, lambda: current[0])
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        struct_handler = sdk.get_logging_handler()
+        app_logger.propagate = False
+        app_logger.addHandler(struct_handler)
+    else:
+        assert sdk._full_app is not None
+        struct_handler = sdk._full_app.log_handler
+    inner = struct_handler._inner  # type: ignore[union-attr]
+    translate = inner.emit
+    seen: list[Any] = []
+
+    def fails_once_attached(record: logging.LogRecord) -> None:
+        seen.append(trace.get_current_span().get_span_context().span_id)
+        if len(seen) == 1:
+            raise RuntimeError("translation failed")
+        translate(record)
+
+    monkeypatch.setattr(inner, "emit", fails_once_attached)
+    token = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        before = context.get_current()
+        app_logger.info("payment declined")
+        assert context.get_current() is before
+        assert baggage.get_baggage("tenant") == "acme"
+        current[0] = _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID + 1)
+        app_logger.info("charge retried")
+    finally:
+        context.detach(token)
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    assert seen == [_DD_SPAN_ID, _DD_SPAN_ID + 1]
+    records = {r.body: r for r in captured.log_records()}
+    assert "payment declined" not in records
+    assert (records["charge retried"].trace_id, records["charge retried"].span_id) == (_DD_TRACE_ID, _DD_SPAN_ID + 1)
+    assert _warnings_or_worse(caplog) == []
+
+
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_a_failing_ddtrace_read_with_a_failing_debug_handler_still_exports_the_record(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, handler: str
+) -> None:
+    from opentelemetry import baggage
+
+    reads: list[Any] = ["raises", _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID)]
+
+    def current_span() -> Any:
+        span = reads.pop(0)
+        if span == "raises":
+            raise RuntimeError("ddtrace read failed")
+        return span
+
+    _fake_ddtrace_tracer(monkeypatch, current_span)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        app_logger.propagate = False
+        app_logger.addHandler(sdk.get_logging_handler())
+    # Struct's own DEBUG diagnostics go to a handler that fails.
+    sdk_logger = logging.getLogger("struct_sdk")
+    level = sdk_logger.level
+    raising = _RaisingHandler(logging.DEBUG)
+    sdk_logger.addHandler(raising)
+    sdk_logger.setLevel(logging.DEBUG)
+    token = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        before = context.get_current()
+        app_logger.info("payment declined")
+        app_logger.info("charge retried")
+        assert context.get_current() is before
+        assert baggage.get_baggage("tenant") == "acme"
+    finally:
+        context.detach(token)
+        sdk_logger.removeHandler(raising)
+        sdk_logger.setLevel(level)
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    assert [
+        (r.body, r.trace_id, r.span_id)
+        for r in captured.log_records()
+        if r.body in ("payment declined", "charge retried")
+    ] == [("payment declined", 0, 0), ("charge retried", _DD_TRACE_ID, _DD_SPAN_ID)]
+
+
+@pytest.mark.parametrize(
+    "current, enabled",
+    [(None, True), (_FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID), False), ("raises", True)],
+    ids=["no ddtrace span", "ddtrace tracer disabled", "ddtrace read fails"],
+)
+def test_app_logs_without_a_ddtrace_request_carry_no_ids(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    current: Any, enabled: bool,
+) -> None:
+    def broken() -> Any:
+        raise RuntimeError("broken")
+
+    _fake_ddtrace_tracer(monkeypatch, broken if current == "raises" else current, enabled=enabled)
+    caplog.set_level(logging.DEBUG)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+
+    app_logger.info("payment declined")
+    _flush(sdk)
+
+    record = next(r for r in captured.log_records() if r.body == "payment declined")
+    assert (record.trace_id, record.span_id) == (0, 0)
+    assert _warnings_or_worse(caplog) == []
+
+
 def test_owned_bridge_queues_scalar_logs_without_rebuilding_them(
     sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -389,32 +389,37 @@ impl<'b> Processed<'b> {
             .map_or(0, |plan| plan.insert_inputs(index).count())
     }
 
-    /// The batch's seed and its accepted events' rows, without the `RowBinaryWithNamesAndTypes`
-    /// header, for the combined writer: only when they are one insert, within the insert cap.
-    /// `None` when the batch has no typed events or its events are more than one insert, which
-    /// keep their own inserts.
+    /// The batch's seed and its accepted events' rows by column, for the combined writer: only
+    /// when they are one insert, within the insert cap. `None` when the batch has no typed events
+    /// or its events are more than one insert, which keep their own inserts.
     pub fn event_rows(&self) -> Option<crate::combine::Rows> {
         let context = self.context.as_ref()?;
         let plan = self.event_plan.as_ref()?;
         if plan.insert_count() != 1 {
             return None;
         }
-        let header = typed::names_and_types(
-            &[],
-            &typed::columns(context.prefix.columns, typed::event_columns(plan.layout())),
-        );
+        let columns = typed::event_columns(plan.layout());
+        let header = typed::names_and_types(context.prefix.columns, columns);
         let inputs = self.typed_inputs();
         let positions = plan.positions(&inputs);
-        let mut rows = typed::write_events(context, &inputs, plan, 0);
-        debug_assert!(rows.starts_with(&header));
-        rows.drain(..header.len());
+        let events = match plan.layout() {
+            typed::Layout::Head => typed::write_event_columns(context, &inputs, plan, 0),
+            typed::Layout::Tail => {
+                let rows = typed::write_events(context, &inputs, plan, 0);
+                crate::native::EventColumns::from_rowbinary(
+                    &typed::columns(context.prefix.columns, columns),
+                    &rows[header.len()..],
+                )
+                .expect("rows written for these columns")
+            }
+        };
         Some(crate::combine::Rows {
             seed: context.seed,
             count: positions.len(),
             positions,
             days: plan.event_days(&inputs, 0),
-            header,
-            rows,
+            bytes: plan.insert_bytes(0) - header.len(),
+            events,
             held: None,
         })
     }

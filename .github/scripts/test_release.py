@@ -126,10 +126,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ci_scope.scope(["contracts/cli/core.json"]), {"cli", "rust"})
         self.assertEqual(ci_scope.scope(["web/app/src/App.tsx", "web/pnpm-lock.yaml"]), {"web"})
         for path in (
-            "contracts/sil/schema", "crates/sil-core/src/lib.rs", "Cargo.lock",
+            "contracts/sil/schema", "crates/sil-core/src/lib.rs", "rust-toolchain.toml",
             ".github/workflows/ci.yml", "new-directory/input",
         ):
             self.assertEqual(ci_scope.scope([path]), ci_scope.ALL)
+        for event in ("pull_request", "push", "merge_group"):
+            self.assertEqual(ci_scope.scope(["Cargo.lock"], event), {"rust", "stores", "licenses"})
+        self.assertEqual(ci_scope.scope(["Cargo.lock", "crates/struct-store/src/lib.rs"]), {"rust", "stores", "licenses"})
+        for shared in ("crates/sil-core/Cargo.toml", "crates/struct-observation-codec/src/lib.rs"):
+            self.assertEqual(ci_scope.scope(["Cargo.lock", shared]), ci_scope.ALL)
+        self.assertEqual(ci_scope.scope(["Cargo.lock", "sdks/native/native/Cargo.lock"]),
+                         {"rust", "stores", "licenses", "sdk", "parity", "native"})
+        self.assertEqual(ci_scope.scope([".github/CODEOWNERS"]), set())
+        self.assertEqual(ci_scope.scope([".github/CODEOWNERS", "cli/src/index.ts"]), {"cli"})
 
     def test_workflow_scope(self):
         cases = {
@@ -168,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
         for helper in (".github/scripts/release.py", ".github/scripts/release_archives.py",
                        ".github/scripts/test_struct_sdk_native_wheels.py"):
             self.assertEqual(ci_scope.scope([release, helper]), ci_scope.ALL)
-        for shared in ("Cargo.lock", ".github/scripts/ci_scope.py", ".github/workflows/new.yml"):
+        for shared in ("rust-toolchain.toml", ".github/scripts/ci_scope.py", ".github/workflows/new.yml"):
             self.assertEqual(ci_scope.scope([review, shared]), ci_scope.ALL)
             self.assertEqual(ci_scope.scope([shared, review]), ci_scope.ALL)
 

@@ -390,9 +390,11 @@ def test_metric_points_are_counted_apart_from_log_records(start, app):
     delivered = session.native.delivery_stats()
     assert delivered["point_outcomes"].get(("accepted", ""), 0) >= 8
     processed, _ = _export_counts(session.native.stats(), delivered)
-    # Only events delivered (none here, unless a health record went) count as processed logs.
+    # Only events delivered (none here) and health records count as processed logs.
     logs = sum(processed.values())
-    assert logs == sum(delivered["outcomes"].values()) < 8
+    health = sum(delivered.get("health", {}).get("outcomes", {}).values())
+    assert logs == sum(delivered["outcomes"].values()) + health
+    assert sum(delivered["outcomes"].values()) < 8
 
 
 def test_metric_points_lost_are_never_counted_as_log_records():
@@ -402,6 +404,20 @@ def test_metric_points_lost_are_never_counted_as_log_records():
     processed, exported = _export_counts(stats, {})
     assert processed == {"shutdown_abandoned": 2}
     assert exported == {}
+
+
+def test_health_lane_records_count_as_log_records_with_their_own_outcomes():
+    """The health lane's refusals and its sender's outcomes count as log records, beside the
+    ring's: a refusal as a processor loss, an unencodable record as reaching export and failing
+    there, and each delivered batch's records by its answer."""
+    stats = {"queue_full": 1, "health_queue_full": 2, "health_after_shutdown": 1, "health_encode_failed": 1}
+    delivered = {
+        "outcomes": {("accepted", ""): 4},
+        "health": {"outcomes": {("accepted", ""): 3, ("retry_exhausted", "503"): 2}},
+    }
+    processed, exported = _export_counts(stats, delivered)
+    assert processed == {"queue_full": 3, "after_shutdown": 1, "": 10}
+    assert exported == {"accepted": 7, "503": 2, "encode_failed": 1}
 
 
 def test_metrics_that_cannot_run_keep_the_binding_and_report_on_their_observation(start, app):
@@ -576,10 +592,10 @@ def test_republishing_around_an_open_paired_call_holds_back_only_its_own_key(sta
 
 
 def test_an_exit_with_the_handoff_still_full_returns_on_time_and_counts_each_loss_once(live, app):
-    """Both senders hang on an unanswered request, so the next interval stays in the handoff slot
-    and the last one can't be swapped in: shutdown gives up at its deadline. The two batches in
-    flight are counted by delivery (`point_outcomes`), the set left in the handoff and the
-    interval never swapped by the queue (`metric_shutdown_abandoned`), each once."""
+    """The data sender hangs on an unanswered request, so the next interval stays in the handoff
+    slot and the last one can't be swapped in: shutdown gives up at its deadline. The batch in
+    flight is counted by delivery (`point_outcomes`), the set left in the handoff and the interval
+    never swapped by the queue (`metric_shutdown_abandoned`), each once."""
     begin, receiver = live
     session = begin()
     session.instance._shutdown_timeout_seconds = 2.0
@@ -589,19 +605,18 @@ def test_an_exit_with_the_handoff_still_full_returns_on_time_and_counts_each_los
     native = session.native
     receiver.stall = True
     try:
-        # Two intervals, each taken by a sender that then hangs in its request.
-        for value in (1, 2):
-            assert app.run(value) == value
-            assert native.collect_metrics(5)
-            until = time.monotonic() + 10
-            while sum(path == "/v1/observations/batches" for path, _, _ in receiver.requests) < value:
-                assert time.monotonic() < until, "no sender took the interval"
-                time.sleep(0.02)
-        # A third interval goes into the handoff slot, which no sender is free to take.
-        assert app.run(3) == 3
+        # One interval, taken by the data sender, which then hangs in its request.
+        assert app.run(1) == 1
+        assert native.collect_metrics(5)
+        until = time.monotonic() + 10
+        while native.delivery_stats()["attempts"] < 1:
+            assert time.monotonic() < until, "no sender took the interval"
+            time.sleep(0.02)
+        # A second interval goes into the handoff slot, which no sender is free to take.
+        assert app.run(2) == 2
         assert native.collect_metrics(5)
         # The last is measured, but the slot is still full at exit.
-        assert app.run(4) == 4
+        assert app.run(3) == 3
         began = time.monotonic()
         session.instance.shutdown()
         # The caller's wait is bounded by the deadline; the runtime finishes its own shutdown on
@@ -612,7 +627,7 @@ def test_an_exit_with_the_handoff_still_full_returns_on_time_and_counts_each_los
             time.sleep(0.05)
         stats, delivered = native.stats(), native.delivery_stats()
         assert stats["metric_shutdown_abandoned"] == 2
-        assert delivered["point_outcomes"] == {("shutdown_abandoned", ""): 2}
+        assert delivered["point_outcomes"] == {("shutdown_abandoned", ""): 1}
     finally:
         receiver.release.set()
 

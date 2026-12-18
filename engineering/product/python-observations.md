@@ -108,11 +108,30 @@ See the test `test_an_unchanged_condition_waits_for_the_heartbeat_and_a_change_g
 
 Verified by: [test_observation_health.py](../../sdks/python/tests/test_observation_health.py)
 
+Native delivery queues condition records in a health lane of their own, up to 16,384 records and
+4 MiB, and sends them from a sender of their own. A report never waits behind captured data or its
+retries, and a full capture allowance never refuses one. A health batch becomes due once its oldest
+record has waited 50 ms, or the ring's batching delay when that is shorter. The one health sender
+sends batches in turn, so a due batch can still wait for an earlier health delivery and its
+retries. The lane
+refuses at its own bounds and counts each refusal in the lane's `health_*` counts, as a processor
+loss in self-metrics (SDK-PY-107) and against the record's definition in a subsequent batch
+trailer, subject to the trailer's counter limit. A record lost because its batch can't be built is
+counted in the lane's `health_*` counts and against its definition in a subsequent batch trailer
+too; self-metrics count it as processed, with the exporter error `encode_failed`.
+The configuration request's admission refusals remain the capture ring's; its delivery status
+counts the health sender's answers with the data sender's.
+
+See the test `test_a_health_report_arrives_while_the_data_sender_retries_a_failing_batch`.
+
+Verified by: [test_observation_rust_delivery.py](../../sdks/python/tests/test_observation_rust_delivery.py)
+
 ## SDK-PY-107 — Self-metrics count processing and terminal export separately
 
 Count processor loss separately from terminal export outcomes. A record discarded before handoff is
 only a processor loss. A retry does not add another terminal export. A rearmed child reports its own
-counters.
+counters. Health records count as log records too: the health lane's refusals as processor losses,
+and its sender's answers as terminal export outcomes.
 
 See the test `test_standard_metrics_count_processing_before_export_and_retries_once`.
 
@@ -130,8 +149,8 @@ Verified by: [test_observation_compact_events.py](../../sdks/python/tests/test_o
 
 ## SDK-PY-98 — The native queue charges one fixed allowance, refuses at once at its limits and never evicts
 
-Charge events, spans and native health against one allowance of 10,000 records and 32 MiB. Reject
-immediately at either bound. Moving work from the ring to a sender must never make its memory look
+Charge events and spans against one allowance of 10,000 records and 32 MiB. Reject immediately at
+either bound. Native health has its own bounded lane (SDK-PY-106), never charged to this allowance. Moving work from the ring to a sender must never make its memory look
 free.
 
 See the test `test_python_and_native_exports_share_one_budget`.
@@ -140,18 +159,20 @@ Verified by: [test_event_batches.py](../../sdks/native/tests/test_event_batches.
 
 ## SDK-PY-99 — One terminal outcome per delivered record
 
-Run at most two senders. Limit ring batches to 512 records or 1 MiB. Retry transport errors and HTTP
-429, 502, 503 and 504 within one 60-second batch budget. Honor Retry-After, resend identical bytes
-and count one final outcome per record.
+Run at most two senders: one for the ring's batches and one for health batches only. Limit ring
+batches to 512 records or 1 MiB. Retry transport errors and HTTP 429, 502, 503 and 504 within one
+60-second batch budget, for health batches as for the ring's. Honor Retry-After, resend identical
+bytes and count one final outcome per record.
 
 See the test `a_retried_batch_resends_the_same_bytes_until_accepted`.
 
 Verified by: [tests.rs](../../sdks/native/native/delivery-core/src/delivery/tests.rs)
 
-The first sender probes the route at startup. The other sender can finish a batch before
-that probe returns. An empty queue therefore says nothing about probe completion. To check a
-proxy change, wait for the probe result and the first batch, refresh routing, then verify that
-the second batch reaches the receiver without another connection to the original proxy.
+The ring's sender probes the route at startup, before its first batch. The health sender can
+finish a batch before that probe returns, so an empty queue says nothing about probe completion.
+To check a proxy change, wait for the probe result and the first batch, refresh routing, then
+verify that the second batch reaches the receiver without another connection to the original
+proxy.
 
 See the test `test_the_proxy_comes_from_the_environment_as_requests_reads_it_and_follows_it`.
 

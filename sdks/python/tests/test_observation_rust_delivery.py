@@ -1,12 +1,14 @@
 """Rust delivery of compact Observation batches, end to end.
 
-A real SDK captures compact events; two Rust sender threads take them from the compact ring and
-send them over HTTP to a scripted local receiver. These are the transport's retry, timeout and
+A real SDK captures compact events; one Rust sender thread takes them from the compact ring, and
+another takes health records from the health lane, and both send over HTTP to a scripted local
+receiver. These are the transport's retry, timeout and
 shutdown rules, run against the Rust loop, plus what is new
 with it: proxy and trust settings resolved by ``requests`` and re-resolved per poll. The retry
 rules' arithmetic is also unit-tested in Rust (``delivery/retry.rs``, ``delivery/tests.rs``).
 """
 
+import gzip
 import hashlib
 import http.client
 import os
@@ -25,6 +27,7 @@ from urllib.parse import urlsplit
 import pytest
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsPartialSuccess,
+    ExportLogsServiceRequest,
     ExportLogsServiceResponse,
 )
 
@@ -37,6 +40,8 @@ from .test_observation_compact_events import (  # noqa: F401 - fixtures
     app,
     decoder,
     drain,
+    flat,
+    health_outcomes,
     one_int,
     outcomes as native_outcomes,
     start,
@@ -52,13 +57,15 @@ class Scripted:
 
     Each script entry is ``(status, headers)``, ``"close"`` (read the request, close the
     connection unanswered), ``("hang", seconds)``, or a callable returning one of those when the
-    request arrives.
+    request arrives. ``answer``, when set, sees each batch's body first; anything but ``None``
+    is its answer, and the script is left untouched.
     """
 
     def __init__(self, script=(), *, tls=None):
         self.script = queue.SimpleQueue()
         for entry in script:
             self.script.put(entry)
+        self.answer = None
         self.seen = []  # (time, path, headers, body sha256, client port)
         self.lock = threading.Lock()
         # Set at close: a hanging handler ends, and every accepted connection is shut down.
@@ -84,7 +91,10 @@ class Scripted:
                 with receiver.lock:
                     receiver.seen.append((time.monotonic(), self.path, dict(self.headers.items()),
                                           hashlib.sha256(body).hexdigest(), self.client_address[1]))
-                entry = (200, ()) if self.path != BATCHES else receiver.next()
+                answer = receiver.answer if self.path == BATCHES else None
+                entry = answer(body) if answer is not None else None
+                if entry is None:
+                    entry = (200, ()) if self.path != BATCHES else receiver.next()
                 if callable(entry):
                     entry = entry()
                 if entry == "close":
@@ -192,15 +202,19 @@ def capture(session, app, values):
         assert app.run(value) == value
 
 
-def test_two_rust_senders_start_with_the_compact_ring_and_deliver(deliver, app, monkeypatch):
+def test_one_data_sender_and_one_health_sender_start_with_the_compact_ring_and_deliver(
+    deliver, app, monkeypatch
+):
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_COMPRESSION", "deflate")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "none")
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Content-Encoding=identity,x-host=example")
     session, receiver = deliver()
     session.install([one_int(app)])
-    # The compact binding starts the ring and both senders before any capture.
+    # The compact binding starts the ring, its data sender and the health lane's sender before any
+    # capture: at most two connections.
     before = session.native.delivery_stats()
-    assert before["senders"] == 2 and before["batches"] == 0 and before["attempts"] == 0
+    assert before["senders"] == 1 and before["batches"] == 0 and before["attempts"] == 0
+    assert before["health"]["senders"] == 1
     for value in range(10):
         assert app.run(value) == value
     session.flush()
@@ -208,7 +222,8 @@ def test_two_rust_senders_start_with_the_compact_ring_and_deliver(deliver, app, 
     assert native["admitted"] == 10
     assert outcomes(session) == {"accepted": 10}
     stats = session.native.delivery_stats()
-    assert stats["senders"] == 2 and stats["sender_panics"] == 0
+    assert stats["senders"] == 1 and stats["sender_panics"] == 0
+    assert stats["health"]["senders"] == 1 and stats["health"]["sender_panics"] == 0
     assert stats["last_success_ms"] > 0 and stats["last_failure"] is None
     # The configuration poller re-resolves proxy and trust after every poll.
     assert session.owner.client.on_poll == session.owner._native_events.refresh_routing
@@ -231,6 +246,45 @@ def test_a_retried_batch_resends_the_same_bytes_until_accepted(deliver, app):
     assert len(attempts) == 3 and len({sha for _, _, _, sha, _ in attempts}) == 1
     assert outcomes(session) == {"accepted": 1}
     assert session.native.delivery_stats()["attempts"] == 3
+
+
+def test_a_health_report_arrives_while_the_data_sender_retries_a_failing_batch(deliver, app):
+    """Every batch holding a captured event is answered 503 and retried, so the data sender stays
+    busy with it. A health condition reported meanwhile goes out from the health lane on its own
+    sender and arrives at once, never behind the capture's retries."""
+    session, receiver = deliver(retry_budget_seconds=30.0)
+    session.install([one_int(app)])
+    health_names = []
+
+    def captures(body):
+        otlp, *_ = decoder()(gzip.decompress(body), list(session.known.values()))
+        names = [r["name"] for r in flat(ExportLogsServiceRequest.FromString(otlp))]
+        health_names.extend(n for n in names if n.startswith("struct.observations.health"))
+        return (503, ()) if any(not n.startswith("struct.observations.health") for n in names) else None
+
+    receiver.answer = captures
+    assert app.run(1) == 1
+    until = time.monotonic() + 10
+    while session.native.delivery_stats()["attempts"] < 2:
+        assert time.monotonic() < until, "the captured event's batch was not retried"
+        time.sleep(0.02)
+    # Another captured event waits for a data sender; none would be free for health either.
+    assert app.run(2) == 2
+    time.sleep(0.2)
+    session.owner.health.report("binding:held", code="parameter_not_found", observation_id="held")
+    session.owner.tick()
+    until = time.monotonic() + 5
+    while not health_outcomes(session.native):
+        assert time.monotonic() < until, "the health report waited behind the failing capture"
+        time.sleep(0.02)
+    # Delivered alone, while the captured events still have no outcome.
+    assert health_outcomes(session.native) == {"accepted": 1} and health_names
+    assert outcomes(session) == {} and session.native.delivery_stats()["attempts"] >= 2
+    # Once the receiver accepts, the captured events arrive on later attempts.
+    receiver.answer = None
+    session.flush(30)
+    session.settled()
+    assert outcomes(session) == {"accepted": 2}
 
 
 def test_retry_after_is_waited_out_in_either_form(deliver, app):
@@ -461,7 +515,7 @@ def test_the_proxy_comes_from_the_environment_as_requests_reads_it_and_follows_i
         capture(session, app, [1])
         session.flush()
         session.settled()
-        # The first sender probes the route while the second can deliver the batch.
+        # The data sender probes the route while the health sender can deliver a batch.
         # Wait for both before counting tunnels or a late probe using the original
         # route could be mistaken for a batch ignoring the next routing update.
         assert delivery_header(session).get("probe") == "ok"
