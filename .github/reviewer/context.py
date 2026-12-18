@@ -253,7 +253,6 @@ def review_context(api, event, bot):
         user = note["user"]
         if (
             not user
-            or user["login"] == bot
             or not note["body"]
             or (user["login"] == "github-actions[bot]" and user["type"] == "Bot"
                 and note["body"].endswith("<!-- struct-review-status -->"))
@@ -266,12 +265,17 @@ def review_context(api, event, bot):
         # Association describes the relationship reported on the comment.
         # Use the authenticated account ID and current role for authorization.
         can_confirm = role(user) in MAINTAINERS
+        body = note["body"]
+        # Supply the original question alongside replies and the visible review
+        # alongside its structured history. Strip only our machine-only trailer.
+        if user["type"] == "Bot" and user["login"] == bot:
+            body = MARKER.sub("", body.strip()).rstrip()
         discussion.append(
             {
                 "id": note["id"],
                 "author": user["login"],
-                "body": note["body"],
-                "url": note["html_url"],
+                "body": body,
+                "url": note.get("html_url", ""),
                 "maintainer": can_confirm,
                 "kind": kind,
                 "in_reply_to_id": note.get("in_reply_to_id"),

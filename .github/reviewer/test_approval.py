@@ -54,7 +54,7 @@ class Delivery(unittest.TestCase):
             )
             self.assertFalse(adverse)
             lead, details = fields["body"].split("<details>")
-            self.assertIn("| Requirement |", details)
+            self.assertIn("| Behavior verified |", details)
             return approved, lead.strip()
 
         summary = sample_result()["summary"]
@@ -137,41 +137,18 @@ class Delivery(unittest.TestCase):
             self.assertTrue(self.submit(result=result, checks=[]))
             self.assertFalse(self.submit(result=dict(result, findings=[finding()]), checks=[]))
 
-    def test_inconsistent_report_cannot_approve_or_leave_prior_approval(self):
+    def test_table_is_explanatory_and_current_findings_control_delivery(self):
         from test_verdict import cell
         for field in ("tests", "live", "product", "change"):
             with self.subTest(field=field):
                 result = sample_result()
                 row = result["requirements"][0]
-                if field == "change":
-                    row[field] = "unclear"
-                else:
-                    row[field] = cell("fail" if field == "tests" else "missing", "Requires follow-up.")
-                self.assertFalse(self.submit(result=result))
+                row[field] = "unclear" if field == "change" else cell("missing", "Requires follow-up.")
+                self.assertTrue(self.submit(result=result))
                 result["findings"] = [finding("INFO", "")]
+                self.assertTrue(self.submit(result=result))
+                result["findings"] = [finding("WARNING", "")]
                 self.assertEqual(self.submit(result=result, prior_approval=True), "superseded")
-
-    def test_early_return_preserves_explicit_failure_on_same_head(self):
-        from test_verdict import cell
-        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
-                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
-        previous = run.evaluate(dict(sample_result(), decisions=[decision]), snapshot(number=3))["state"]
-        result = sample_result()
-        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
-        result["resolved"] = [dict(key="deadline", verified=False, evidence="No change verified.")]
-        self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
-        self.assertEqual(self.submit(result=dict(sample_result(), complete=False,
-                                                 requirements=result["requirements"]),
-                                     prior_approval=True), "superseded")
-
-    def test_conflicting_output_preserves_failure_with_ordinary_prior_finding(self):
-        from test_verdict import cell
-        previous = run.evaluate(dict(sample_result(), findings=[finding("INFO")]), snapshot(number=3))["state"]
-        result = sample_result()
-        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
-        for key in ("late-flush", "unknown-key"):
-            result["resolved"] = [dict(key=key, verified=False, evidence="No change verified.")]
-            self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
 
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(

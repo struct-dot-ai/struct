@@ -270,6 +270,6 @@ class GitReview(unittest.TestCase):
                 self.assertEqual(fields["comments"][0]["line"], 50001)
                 self.assertIn("INFO", fields["comments"][0]["body"])
                 self.assertIn("I confirm P1.", fields["comments"][1]["body"])
-                self.assertIn("| Requirement |", fields["body"])
+                self.assertIn("| Behavior verified |", fields["body"])
                 self.assertIn("<details>", fields["body"])
                 self.assertIn("review_state=COMMENTED", output.read_text())
