@@ -3,6 +3,7 @@ covers:
   - docs/observability/instrumentation/python.mdx
   - sdks/python/src/struct_sdk/*.py
   - sdks/python/pyproject.toml
+  - sdks/python/scripts/struct-python-check.py
   - sdks/native/native/src/otlp_encode.rs
 ---
 
@@ -393,3 +394,48 @@ encoder on missing support or an encoder failure.
 See the test `test_both_paths_send_the_same_request`.
 
 Verified by: [test_native_otlp_export.py](../../sdks/python/tests/test_native_otlp_export.py)
+
+## SDK-PY-116 — A standalone checker diagnoses version mismatches even when the SDK can't import
+
+An old install can't contain a new diagnostic, so the checker isn't part of the wheel. It is one
+standard-library file for Python 3.8 and later, published unchanged at
+`python/v<CHECKER_VERSION>/struct-python-check.py` in `struct-dot-ai/agent-skills`. The Python guide
+links that copy with its SHA-256. A published copy never changes, so a changed checker gets a new
+`CHECKER_VERSION` and directory. It reads the installed `struct-sdk`, `struct-sdk-native` and
+OpenTelemetry versions and their requirements from package metadata. Unless `--metadata-only` is
+given, it imports `struct_sdk` and calls the native capability report in an isolated child
+interpreter (`-I -S`) with a 60-second limit, on the checker's own import path. That path starts with
+the checker's folder, so the guide has users save the checker in the application's first import
+folder and start it from the application's own folder with its `PYTHONPATH` and interpreter options,
+and `ready` says so; the checker never adds the working directory itself, which would
+break `-I` and `-P`. It keeps only the last 64 KiB of that child's output.
+On Windows it starts no child. It makes no network call and never calls `init()`.
+
+Return exactly one verdict (`ready`, `sdk_missing`, `import_incompatible`, `native_unavailable`,
+`plan_incompatible`, `permission_denied`, `no_matching_process`, `absent_traffic` or `undetermined`),
+a certainty, a reason and one next step. Exit 0 only for `ready`, 1 for any other verdict and 2 for a
+usage error. `ready` needs a successful import of the installed `struct_sdk` and available capture. Check
+each requirement whose environment marker holds for the running interpreter, with no extra requested. A
+version, requirement, marker, direct reference or metadata read that can't be evaluated gives
+`undetermined`, never `ready`.
+An upgrade goes through the project's dependency manager, and a permission denial never recommends
+a key that reads every service.
+
+By default, report the key only by its kind and each error only by its type, a fixed category and
+the fields the checker parses itself. Show a version only when it reads as PEP 440, else as
+`unreadable`. A usage error names the argument, never the value. `--include-error-text` adds each
+error's text, at most 4,000 characters, which may contain file paths, names or keys. Installed
+package names and versions appear as their metadata records them, so the guide asks users to
+review the output before sharing it.
+
+See `test_the_recorded_legacy_import_failure_is_confirmed_and_upgraded`,
+`test_the_working_pair_is_ready`, `test_readiness_needs_the_import_and_capture_confirmed`,
+`test_an_import_error_is_reported_by_category_and_its_text_only_on_request`,
+`test_a_checker_saved_in_the_applications_first_import_folder_sees_its_shadows`,
+`test_usage_errors_never_echo_paths_or_keys` and `test_the_docs_publish_this_files_checksum`.
+
+Verified by: [test_python_check.py](../../sdks/python/tests/test_python_check.py)
+
+See `VERIFIED_SDK` and `diagnose` for the verified pair and the verdicts.
+
+Verified by: [struct-python-check.py](../../sdks/python/scripts/struct-python-check.py)
