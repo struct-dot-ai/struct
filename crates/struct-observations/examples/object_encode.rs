@@ -5,6 +5,10 @@ use struct_observations::object::{encode, Chunk};
 use struct_observations::typed::EVENT_COLUMNS;
 
 fn row(out: &mut Vec<u8>, i: u64, rng: &mut u64) {
+    row_at(out, i, 1_797_578_000_000_000_000i64 + i as i64 * 1000, rng)
+}
+
+fn row_at(out: &mut Vec<u8>, i: u64, ts: i64, rng: &mut u64) {
     let mut next = || {
         *rng ^= *rng << 13;
         *rng ^= *rng >> 7;
@@ -55,7 +59,50 @@ fn row(out: &mut Vec<u8>, i: u64, rng: &mut u64) {
     }
 }
 
+/// `dataset <dir> <files> <rows per file> <start ns> <file span ns>`: files as the writer names
+/// them, covering consecutive spans, for read probes.
+fn dataset(args: &[String]) {
+    let dir = std::path::PathBuf::from(&args[2]);
+    let files: usize = args[3].parse().unwrap();
+    let per_file: usize = args[4].parse().unwrap();
+    let start: i64 = args[5].parse().unwrap();
+    let span: i64 = args[6].parse().unwrap();
+    let mut rng = 0x2545f4914f6cdd1du64;
+    let mut i = 0u64;
+    for f in 0..files {
+        let base = start + f as i64 * span;
+        let mut chunks = Vec::new();
+        let mut left = per_file;
+        while left > 0 {
+            let n = left.min(512);
+            let mut out = Vec::new();
+            for r in 0..n {
+                let ts = base + ((per_file - left + r) as i64 * span) / per_file as i64;
+                row_at(&mut out, i, ts, &mut rng);
+                i += 1;
+            }
+            chunks.push(Chunk::parse(&EVENT_COLUMNS, &out, n).expect("parse"));
+            left -= n;
+        }
+        let refs: Vec<&Chunk> = chunks.iter().collect();
+        let bloom = std::env::var("BLOOM").as_deref() == Ok("1");
+        let (body, _, min_ts, _) = encode(&refs, 1, bloom, 1 << 20).expect("encode");
+        let secs = (min_ts / 1_000_000_000) as u64;
+        let hour = (secs % 86_400) / 3600;
+        let path = dir.join(format!(
+            "hour={hour:02}/{min_ts:020}-dataset-{f:08}.parquet"
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &body).unwrap();
+    }
+    println!("rows {i}");
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("dataset") {
+        return dataset(&args);
+    }
     let rows: usize = std::env::args()
         .nth(1)
         .and_then(|a| a.parse().ok())
