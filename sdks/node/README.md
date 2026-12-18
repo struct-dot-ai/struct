@@ -567,8 +567,39 @@ telemetry setup or load it after your app starts. It refuses an already-register
 OpenTelemetry owner, but cannot know what a later preload or application code will do.
 
 When Node's event loop empties naturally, the preload gives its providers up to
-two seconds to send queued records. It does not intercept signals, `process.exit()`,
-or crashes. It does not change `struct.flush()`.
+two seconds to send queued records. The same budget applies to both pipelines
+together with `start`. The clock starts at `beforeExit`, not at the last request.
+Open export sockets alone, export timers and retry delays don't keep Node running.
+Address lookup, connection setup and unfinished writes can delay `beforeExit`.
+Unsent records can be lost when the drain ends. The SDK does not intercept signals,
+`process.exit()` or crashes. This does not change `struct.flush()`.
+
+#### Plain console logs (opt in)
+
+By default, `console` calls still go only to the console. With a build that supports
+this option, set `STRUCT_CONSOLE_CAPTURE=true` before loading `@struct-ai/sdk/start`
+or `@struct-ai/sdk/register`. For example, with your ingest key already set:
+
+```sh
+STRUCT_CONSOLE_CAPTURE=true OTEL_SERVICE_NAME=checkout node --import @struct-ai/sdk/register app.mjs
+```
+
+`console.log`, `info`, `warn`, `error` and `debug` print as usual. The extra record
+includes the time, severity, method and active trace and span IDs when available.
+Only a string in the first position supplies message text. Above 1,024 UTF-16 code
+units, the SDK sends an omission marker. It does not expand placeholders, serialize
+objects or copy additional arguments. This is independent of AI and Observation settings.
+
+Even a short message can contain a secret. If you need filtering in the app, use
+`struct.init({ consoleCapture: true, loggerProvider })` with your configured logger
+and ingest settings **instead of** the preload. Match both message text and fields
+before every export. A processor on another logger cannot filter these records.
+Without a supplied logger, this uses the existing private logger if available;
+passing just a tracer creates no console route.
+
+Use a single route to each destination. Leave the switch off if another collector
+already forwards the same terminal output. Try `console.info("checkout started")`
+inside one request and verify one stored record with the same trace and span IDs.
 
 **The app already has OpenTelemetry.** Add Struct's three factories to it, as in
 [Add Struct to your existing OpenTelemetry](#add-struct-to-your-existing-opentelemetry).
@@ -722,6 +753,11 @@ response excludes). Matches the Python SDK.
 
 ## Development
 
+- Automatic startup has its own `preload-batches.js` in each built format.
+  Both `build` and `dev` bundle it with a local, unreferenced timer binding.
+  Run `node --experimental-transform-types scripts/start-smoke/run.mjs` and
+  `node --experimental-transform-types scripts/start-smoke/faults.mjs` on Node 24
+  to exercise packed startup and the shared drain against local receivers.
 - `npm test` — unit + e2e tests (mocked, no network, no API keys). Excludes
   `test/live/**` and `test/otel-vendors/**`. Run `npm run install:compat` first: it installs
   the OpenAI v5 client and the OpenTelemetry JS 3 host fixture the tests load.

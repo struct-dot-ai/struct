@@ -306,11 +306,25 @@ export interface DecodedLog {
 
 /** `ExportLogsServiceRequest`. */
 export function decodeLogs(body: Buffer): Array<ScopeBatch<DecodedLog>> {
-  return batches(body, (record) => ({
+  return batches(body, logFields);
+}
+
+function logFields(record: Buffer): DecodedLog {
+  return {
     eventName: str(record, 12),
     severityText: str(record, 3),
     body: anyValue(message(record, 5)),
     attributes: attributes(record, 6),
+  };
+}
+
+export function correlatedLogs(body: Buffer) {
+  return batches(body, (record) => ({
+    ...logFields(record),
+    time: int(record, 1),
+    level: int(record, 2),
+    trace: message(record, 9)?.toString("hex"),
+    span: message(record, 10)?.toString("hex"),
   }));
 }
 

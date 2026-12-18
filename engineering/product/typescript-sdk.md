@@ -163,6 +163,11 @@ Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.t
 
 Warn on the first contained telemetry failure at each site and use debug thereafter. Repeated faults
 should remain diagnosable without overwhelming application logs.
+Console capture itself fails silently: reporting a broken console hook through that same
+console risks recursion. Preserve the original call's result or exception and restore
+only methods still owned by the SDK.
+
+Verified by: [console-logs.test.ts](../../sdks/node/test/console-logs.test.ts)
 
 See the test `first failure per site logs WARN, subsequent log DEBUG (with the error)`.
 
@@ -321,9 +326,10 @@ temporality. Gauges and up-down counters use cumulative values. An invalid or em
 nothing and never filters sibling readers.
 
 The published SDK bundles the metric protobuf serializer and exporter base in
-`otel-bindings.cjs` for both module formats. The metric reader loads the installed
-OpenTelemetry metrics SDK on demand. The register preload creates its reader during
-startup without loading the full exporter and transformer packages.
+`otel-bindings.cjs` for both module formats. The app-managed metric reader loads
+the installed OpenTelemetry metrics SDK on demand. The register preload uses an
+isolated provider and reader with background timeouts, without loading the full
+exporter and transformer packages. Both paths use the same aggregation rules.
 
 See the tests `send counters and histograms as delta, up-down counters as cumulative`
 and `defers the %s SDK metric dependencies until the metric reader is called`.
@@ -363,6 +369,16 @@ See the test `gets one chat span per OpenAI, Anthropic and LangChain call throug
 Verified by: [cjs-consumer.test.ts](../../sdks/node/test/cjs-consumer.test.ts)
 
 ## SDK-TS-62 — On the app's providers, Struct's spans and events go only where the app sends them
+
+With `consoleCapture: true`, send console records through the supplied logger, otherwise
+the existing private logger. Do not add a route when only a tracer is supplied. Console
+capture is independent of AI content and Observation settings. Keep export diagnostics
+out of app logs, even for exports started before opt-in. Keep the app's own observable
+metric callbacks eligible for capture.
+
+Verified by: [console-logs.test.ts](../../sdks/node/test/console-logs.test.ts)
+
+Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
 
 Respect each supplied tracer, logger and meter provider independently. Send matching telemetry
 through the host’s configured destinations. Never flush or shut down a borrowed provider.

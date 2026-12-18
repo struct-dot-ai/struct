@@ -130,6 +130,23 @@ def node_notice(apache):
     packages = json.loads((NODE / "package-lock.json").read_text())["packages"]
     require(manifest.get("license") == packages[""].get("license") == "MIT", "Check npm license")
     require({"LICENSE", NOTICES} <= set(manifest["files"]), "Missing npm notices")
+    startup_pins = {
+        "sdk-logs": ("0.222.0", "sha512-+19YHODIjaUCArxleaJtuufFZVpz/xvvK+VllQqE+W8hHolxdoRwHfK/s667zezwh1hkx6FFF+oYzetYgqK+Bg=="),
+        "sdk-metrics": ("2.12.1", "sha512-HeSblYhpds4QWliBE7ANCfoa2p3QH83uUxX4vO2qtk6BhIcqP7qDYYT36z3LOXftEBpdfbDStZxv+Cw5mqKX5g=="),
+        "sdk-trace-base": ("2.12.1", "sha512-CMrcqFxTikYmYQCuHToBO4kQvWIseRk2ztzWidTd7VutIxj1rljvJZCZnFPJEGNOS7FvaSmRL21Jeuu3/wrCAQ=="),
+        "sdk-trace-base/node_modules/@opentelemetry/sdk-trace": ("2.12.1", "sha512-vANdmCYnn+Ka/alBKxwICMl4Koa+aQBlRC9zAZy+Ig1Obbo3RZt2oiyv+8/gET5rrBBYrO3YniPcXfwZrN01rg=="),
+        "semantic-conventions": ("1.45.0", "sha512-aOP45mbcOKbQVvFWfQmgoOPT8R2iwbbbgl83k4CujGV9BrJhFr3qG55MFpwFs4YLabpuW3HhzUY9eQxPlDqaZw=="),
+    }
+    startup = []
+    for module, (version, integrity) in startup_pins.items():
+        entry = packages["node_modules/@opentelemetry/" + module]
+        require(
+            entry["version"] == version and entry["integrity"] == integrity
+            and entry["license"] == "Apache-2.0",
+            f"Review startup processor dependency {module}",
+        )
+        startup.append(f"  @opentelemetry/{module.split('/')[-1]} {version}")
+    startup_list = "\n".join(startup)
     name = "@opentelemetry/otlp-transformer"
     dep = packages["node_modules/" + name]
     require(
@@ -175,6 +192,8 @@ def node_notice(apache):
         "b40ec5baec7bb34fa5b1c09521fa3cd52d5fad7adafed74932a2010d3612a681",
     )
     bundler = (NODE / "scripts/bundle-otlp-serializers.mjs").read_text()
+    startup_note = "Modified by Struct to unref timeouts in automatic startup processors."
+    require(startup_note in bundler, "Missing startup modification notice")
     modification = "Modified by Struct to bundle only the OTLP trace and log serializers."
     metric_modification = "Modified by Struct to bundle the OTLP metric serializer and exporter base."
     trace_modification = "Modified by Struct to isolate the private trace provider from module load hooks."
@@ -189,7 +208,12 @@ def node_notice(apache):
         and "esbuild/LICENSE.md" in bundler,
         "Review serializer bundling and license banners",
     )
-    return f"""The ESM and CommonJS otlp-serializers.js bundles include the trace and
+    return f"""The ESM and CommonJS preload-batches.js bundles include code from:
+{startup_list}
+{startup_note}
+Both include the esbuild runtime helpers licensed below.
+
+The ESM and CommonJS otlp-serializers.js bundles include the trace and
 log serializers from {name} {dep["version"]}.
 {modification}
 The otel-bindings.cjs bundles include the metric serializer from
