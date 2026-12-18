@@ -11,12 +11,20 @@ import unittest
 from unittest.mock import patch
 
 import run
-from source import StaleRevision, prepare_source
+from source import StaleRevision, matches_comparison, prepare_source
 from test_review import Service, command
 from test_verdict import finding, sample_result
 
 
 class GitReview(unittest.TestCase):
+    def test_pinned_counts_include_both_rename_paths(self):
+        row = dict(filename="new\tfile", previous_filename="old file", additions=0, deletions=0)
+        stats = b"0\t0\t\0old file\0new\tfile\0"
+        self.assertTrue(matches_comparison(stats, [row]))
+        self.assertFalse(matches_comparison(stats, [dict(row, previous_filename="other")]))
+        self.assertFalse(matches_comparison(stats, [dict(row, additions=1)]))
+        self.assertFalse(matches_comparison(stats[:-10], [row]))
+
     def test_delivery_is_serialized_and_requires_a_current_checkout(self):
         workflow = (Path(__file__).resolve().parents[1] / "workflows/struct-review.yml").read_text()
         feedback = workflow.split("\n  feedback:\n", 1)[1].split("\n  finish:\n", 1)[0]
@@ -266,10 +274,24 @@ class GitReview(unittest.TestCase):
                 self.assertIn("The PR head changed", stale["body"])
                 self.assertIn("L50001", stale["body"])
                 self.assertIn("I confirm P1.", stale["body"])
-                send.reset_mock()
+                api.rows["pulls/3/reviews"].append(dict(
+                    send.return_value, body=stale["body"], user=dict(login="example[bot]", type="Bot"),
+                ))
                 api.pr["head"]["sha"] = head
-                run.main("deliver")
+                with self.assertRaisesRegex(run.Skip, "already delivered"):
+                    run.main("deliver")
                 send.assert_called_once()
+
+                # Independently render an ordinary request with no prior reviews.
+                api.rows["pulls/3/reviews"].clear()
+                fresh = command(head=head)
+                fresh["comment"]["id"] += 1
+                event.write_text(json.dumps(fresh))
+                run.main("collect")
+                prepare_source(root, directory)
+                run.main("validate")
+                run.main("deliver")
+                self.assertEqual(send.call_count, 2)
                 fields = send.call_args.args[-1]
                 self.assertEqual((fields["event"], fields["commit_id"]), ("COMMENT", head))
                 self.assertEqual(fields["comments"][0]["line"], 50001)

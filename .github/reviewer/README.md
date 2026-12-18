@@ -125,7 +125,9 @@ markup, expressions or active directives. This conservative check can count pros
 containing code examples. Inspect all content for risks regardless of the count.
 
 Collection saves GitHub's hunks separately for placement and completeness on
-the original revision. Delivery uses that snapshot even as main moves. Missing
+the original revision. Git compares paths, rename sources and line counts with
+the pinned diff. A mismatch keeps the feedback and withholds approval.
+Delivery uses the original locations even as main moves. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
 Findings and decision questions share a limit of 40 inline comments per review.
 The reviewer keeps additional findings and questions with their locations in

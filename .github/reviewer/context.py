@@ -107,6 +107,7 @@ def authorize(api, event, *, progress=False, reviewed_head=None):
 def review_context(api, event, bot, *, reviewed_head=None):
     pr, revision, role = authorize(api, event, reviewed_head=reviewed_head)
     number = revision.number
+    evidence_head = reviewed_head or revision.head
     trusted = bool(
         (pr["head"].get("repo") or {}).get("id") == revision.repository_id
         and role(pr["user"]) in TRUSTED
@@ -124,7 +125,7 @@ def review_context(api, event, bot, *, reviewed_head=None):
             or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED", "CHANGES_REQUESTED"}
         ):
             continue
-        if review.get("commit_id") == revision.head and review["state"] != "COMMENTED":
+        if review.get("commit_id") == evidence_head and review["state"] != "COMMENTED":
             approved = review["state"] == "APPROVED"
         saved = history(review["body"] or "")
         if saved:
@@ -203,7 +204,7 @@ def review_context(api, event, bot, *, reviewed_head=None):
         repository=REPOSITORY,
         number=number,
         base_sha=revision.base,
-        head_sha=revision.head,
+        head_sha=evidence_head,
         author=pr["user"]["login"],
         trusted=trusted,
         title=pr["title"],
@@ -215,7 +216,7 @@ def review_context(api, event, bot, *, reviewed_head=None):
         prior_review_id=prior_id,
         prior_approval=approved,
         threads=threads,
-        checks=api.checks(revision.head),
+        checks=api.checks(evidence_head),
     )
     if reviewed_head is None:
         revision.check_current(current_pr(api, number))

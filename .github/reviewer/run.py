@@ -21,7 +21,11 @@ def fingerprint(metadata, result=None):
     # Ordinary CI progress can change while the reviewer runs. It never grants approval.
     text = json.dumps(result)
     cited = [row for row in metadata["checks"] if row["url"] and row["url"] in text]
-    return digest({**metadata, "checks": cited})
+    # GitHub relocates thread anchors when a branch changes. The comment text,
+    # authors, thread identities and resolution state are still revalidated.
+    threads = [{k: v for k, v in row.items() if k not in {"line", "isOutdated"}}
+               for row in metadata["threads"]]
+    return digest({**metadata, "checks": cited, "threads": threads})
 
 
 def payload(revision, current, metadata, result, event_id, *, approvals=False, appendix=None, outdated=False):
@@ -201,24 +205,30 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
         moves = [f for f in moves if f["filename"] not in metadata.get("prose_files", ())]
         if moves:
             metadata["moved_lines"] = moved_lines(Path.cwd(), revision.base, revision.head, moves)
-    # Keep authorization, replay protection and the current evidence check.
-    # The reviewed file count belongs to the original three-dot diff.
+
+    def render(outdated):
+        appendix = []
+        fields, approve, adverse = payload(
+            revision, current, metadata, bundle["result"], trigger_id(event),
+            approvals=approvals, appendix=appendix, outdated=outdated,
+        )
+        return fields, approve, adverse, appendix
+
+    fields, approve, adverse, appendix = render(False)
+    # Recheck after rendering. Even feedback on an older commit must still
+    # have an authorized requester, current citations and a unique event.
     final_revision, latest = review_context(api, event, bot, reviewed_head=revision.head)
+    if "changed_files" in metadata:
+        latest = dict(latest, changed_files=metadata["changed_files"])
+    if fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
+        raise Skip("Review inputs changed before submission")
     live = Revision.from_pr(current_pr(api, revision.number))
     if any(r.repository_id != revision.repository_id or r.number != revision.number
            or r.base != revision.base for r in (final_revision, live)):
         raise Skip("The review target changed")
     outdated = revision.head != final_revision.head or revision.head != live.head
-    if not outdated:
-        if "changed_files" in metadata:
-            latest = dict(latest, changed_files=metadata["changed_files"])
-        if fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
-            raise Skip("Review inputs changed before submission")
-    appendix = []
-    fields, approve, adverse = payload(
-        revision, current, metadata, bundle["result"], trigger_id(event),
-        approvals=approvals, appendix=appendix, outdated=outdated,
-    )
+    if outdated:
+        fields, approve, adverse, appendix = render(True)
     if appendix:
         details = "".join(appendix)
         if len(details.encode()) > 1024 * 1024:

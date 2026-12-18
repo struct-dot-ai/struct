@@ -85,6 +85,23 @@ class Workflow(unittest.TestCase):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
+            # The GitHub PR diff can shrink when main incorporates an ancestor
+            # between checkout and file collection. The pinned diff still counts.
+            git("switch", "--detach", "-q", base)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("line\n" * 1000)
+            git("add", "cli")
+            git("commit", "-qm", "ancestor")
+            ancestor = git("rev-parse", "HEAD")
+            with path.open("a") as out:
+                out.write("new\n")
+            git("commit", "-qam", "one more line")
+            large = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/pr/head", large)
+            git("switch", "--detach", "-q", base)
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "smaller-live-diff", advance=ancestor)
+
             # Advance main across shared consumers, including engineering rules.
             # Each fixture exercises both cached and refreshed GitHub base SHAs.
             for reviewed, changed in (
@@ -136,6 +153,8 @@ class Workflow(unittest.TestCase):
         api.pr["head"]["sha"] = head
         api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
+        if case == "smaller-live-diff":
+            api.pr["base"]["sha"] = advance
         if RELEASE in (reviewed, changed):
             patch_text = subprocess.check_output(
                 ["git", "diff", f"{base}...{head}", "--", reviewed], cwd=root, text=True,
@@ -181,7 +200,8 @@ class Workflow(unittest.TestCase):
                 api.pr["head"]["sha"] = "f" * 40
             outcome = {}
             if case != "cancel":
-                settings = dict(STRUCT_REVIEW_MODE="feedback", APP_SLUG="example", REVIEW_BASE=base)
+                settings = dict(STRUCT_REVIEW_MODE="approve" if case == "smaller-live-diff" else "feedback",
+                                APP_SLUG="example", REVIEW_BASE=base)
                 outcome = stage(run.entrypoint, "collect", REVIEW_HEAD=start["target"], **settings)
                 if outcome.get("eligible"):
                     prepare_source(root, tmp)
@@ -212,6 +232,8 @@ class Workflow(unittest.TestCase):
                 fields = publish.call_args.args[-1]
                 self.assertEqual((fields["commit_id"], fields["event"]), (head, "COMMENT"))
                 self.assertIn(base, fields["body"])
+                if case == "smaller-live-diff":
+                    self.assertIn("The PR snapshot is incomplete", fields["body"])
                 self.assertEqual("The PR head changed" in fields["body"], case == "push-after-analysis")
                 self.assertEqual(calls[-1][2], {"content": "+1"})
             else:
