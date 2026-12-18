@@ -387,14 +387,13 @@ impl ClickHouse {
     ) -> Result<(), String> {
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         let flush = self.flush.settings();
-        let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
-        query.extend(
-            INSERT_SETTINGS
-                .iter()
-                .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
-        );
+        let mut query: Vec<(&str, &str)> = INSERT_SETTINGS
+            .iter()
+            .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name))
+            .copied()
+            .collect();
         query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
-        self.send(table, &query, body, None).await
+        self.send(table, |_| statement, &query, body, None).await
     }
 
     /// One direct insert attempt ([`DIRECT_INSERT_SETTINGS`]) of a body whose bytes the caller
@@ -414,7 +413,7 @@ impl ClickHouse {
 
     /// [`ClickHouse::insert_direct`], as one events insert attempt when given ([`Attempt`]): the
     /// rows then pass through `input()` under a deadline ClickHouse checks when the query starts
-    /// ([`fenced`]), so a request that reaches it after the deadline stores nothing.
+    /// ([`direct_statement`]), so a request that reaches it after the deadline stores nothing.
     pub(crate) async fn insert_direct_as(
         &self,
         attempt: Option<&Attempt>,
@@ -423,23 +422,21 @@ impl ClickHouse {
         native: bool,
         body: reqwest::Body,
     ) -> Result<(), String> {
-        let mut statement = crate::typed::insert_statement(&self.settings.database, table, columns);
-        if native {
-            statement = statement.replace("FORMAT RowBinaryWithNamesAndTypes", "FORMAT Native");
-        }
-        if attempt.is_some() {
-            statement = fenced(&statement, columns);
-        }
-        let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
-        query.extend(DIRECT_INSERT_SETTINGS);
+        let database = &self.settings.database;
+        let statement =
+            |deadline: Option<u64>| direct_statement(database, table, columns, native, deadline);
+        let mut query: Vec<(&str, &str)> = DIRECT_INSERT_SETTINGS.to_vec();
         query.extend(attempt.map(|attempt| ("query_id", attempt.query_id.as_str())));
-        self.send(table, &query, body, attempt).await
+        self.send(table, statement, &query, body, attempt).await
     }
 
+    /// One insert of `body`: the statement `statement` builds, given an events attempt's deadline,
+    /// with `settings` as further query parameters.
     async fn send(
         &self,
         table: &str,
-        query: &[(&str, &str)],
+        statement: impl FnOnce(Option<u64>) -> String,
+        settings: &[(&str, &str)],
         body: reqwest::Body,
         attempt: Option<&Attempt>,
     ) -> Result<(), String> {
@@ -458,32 +455,27 @@ impl ClickHouse {
             }
             None => Some(permit),
         };
-        let mut fenced_query: Vec<(&str, String)> = Vec::new();
+        let mut deadline = None;
         if let Some(attempt) = attempt {
-            let deadline = SystemTime::now()
+            let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .saturating_add(self.settings.timeout)
                 .as_millis();
-            let deadline = u64::try_from(deadline)
+            let at = u64::try_from(millis)
                 .unwrap_or(u64::MAX)
                 .saturating_add_signed(self.deadline_skew_ms);
-            attempt.sending(deadline);
-            fenced_query = query
-                .iter()
-                .map(|(name, value)| (*name, value.replace(DEADLINE, &deadline.to_string())))
-                .collect();
+            attempt.sending(at);
+            deadline = Some(at);
         }
-        let request = self
+        let statement = statement(deadline);
+        let mut query = vec![("query", statement.as_str())];
+        query.extend(settings);
+        let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))
-            .basic_auth(&self.settings.username, Some(&self.settings.password));
-        let request = if attempt.is_some() {
-            request.query(&fenced_query)
-        } else {
-            request.query(query)
-        };
-        let response = request
+            .basic_auth(&self.settings.username, Some(&self.settings.password))
+            .query(&query)
             .body(body)
             .send()
             .await
@@ -524,14 +516,28 @@ impl ClickHouse {
     }
 }
 
-/// Where [`fenced`] puts the attempt's deadline, filled in when its request is sent.
-const DEADLINE: &str = "{deadline}";
-
-/// `statement` with its rows read through `input()` and refused whole, with an exception, when
-/// ClickHouse starts the query after the attempt's deadline (milliseconds since the Unix epoch,
-/// by ClickHouse's clock). A request held up on its way, by a proxy or a busy server, can then
-/// never store its rows once the writer has stopped waiting for it.
-fn fenced(statement: &str, columns: &[(&str, &str)]) -> String {
+/// A direct insert of `columns` into `table`: a `Native` block when `native`, else RowBinary rows
+/// with their header. Given an events attempt's `deadline` (milliseconds since the Unix epoch, by
+/// ClickHouse's clock), its rows are read through `input()` and refused whole, with an exception,
+/// when ClickHouse starts the query after it. A request held up on its way, by a proxy or a busy
+/// server, can then never store its rows once the writer has stopped waiting for it. The statement
+/// is built from its parts, so no column name or type is read as SQL.
+fn direct_statement(
+    database: &str,
+    table: &str,
+    columns: &[(&str, &str)],
+    native: bool,
+    deadline: Option<u64>,
+) -> String {
+    let into = crate::typed::insert_into(database, table, columns);
+    let format = if native {
+        "Native"
+    } else {
+        "RowBinaryWithNamesAndTypes"
+    };
+    let Some(deadline) = deadline else {
+        return format!("{into} FORMAT {format}");
+    };
     let structure: Vec<String> = columns
         .iter()
         .map(|(name, kind)| format!("`{name}` {kind}"))
@@ -541,13 +547,10 @@ fn fenced(statement: &str, columns: &[(&str, &str)]) -> String {
         .join(", ")
         .replace('\\', "\\\\")
         .replace('\'', "\\'");
-    statement.replacen(
-        " FORMAT ",
-        &format!(
-            " SELECT * FROM input('{structure}') WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > \
-             {DEADLINE}, 'insert attempt started after its deadline') = 0 FORMAT "
-        ),
-        1,
+    format!(
+        "{into} SELECT * FROM input('{structure}') WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > \
+         {deadline}, 'insert attempt started after its deadline') = 0 \
+         FORMAT {format}"
     )
 }
 
@@ -737,14 +740,37 @@ mod tests {
             ("At", "DateTime64(9, 'UTC')"),
             ("Kind", r"Enum8('it\'s' = 1, 'back\\slash' = 2)"),
         ];
-        let statement = crate::typed::insert_statement("db", "t", &columns);
-        let fenced = fenced(&statement, &columns);
+        let fenced = direct_statement("db", "t", &columns, false, Some(1));
         assert!(
             fenced.contains(
                 r"input('`At` DateTime64(9, \'UTC\'), `Kind` Enum8(\'it\\\'s\' = 1, \'back\\\\slash\' = 2)')"
             ),
             "{fenced}"
         );
+    }
+
+    /// Column names that read like SQL, or like the deadline's placeholder, stay names: each part
+    /// of the statement is placed, never searched for in the assembled text.
+    #[test]
+    fn a_direct_statement_keeps_column_names_that_read_like_its_own_parts() {
+        let columns = [
+            ("Owner FORMAT Label", "LowCardinality(String)"),
+            ("Owner {deadline}", "String"),
+        ];
+        let into = "INSERT INTO `db`.`t` (`Owner FORMAT Label`, `Owner {deadline}`)";
+        let structure = "`Owner FORMAT Label` LowCardinality(String), `Owner {deadline}` String";
+        let condition = "WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > 1797000000000, \
+                         'insert attempt started after its deadline') = 0";
+        for (native, format) in [(true, "Native"), (false, "RowBinaryWithNamesAndTypes")] {
+            assert_eq!(
+                direct_statement("db", "t", &columns, native, None),
+                format!("{into} FORMAT {format}")
+            );
+            assert_eq!(
+                direct_statement("db", "t", &columns, native, Some(1_797_000_000_000)),
+                format!("{into} SELECT * FROM input('{structure}') {condition} FORMAT {format}")
+            );
+        }
     }
 
     /// A catalog row of a day long past: its cache entry expires as soon as it is added.

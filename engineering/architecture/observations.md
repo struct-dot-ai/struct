@@ -238,7 +238,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
 - Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
-  and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, so
+  and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
+  statement built from its parts with the deadline written only into that condition, so
   ClickHouse refuses the whole request (code 395) if it starts the query after the deadline, the
   send time plus the insert timeout. On a result ClickHouse did not give (a timeout or a lost
   connection), wait until ClickHouse's clock is past the deadline and it holds the attempt neither
@@ -331,7 +332,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
 `a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
 `a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,
-`leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse` and
+`leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse`,
+`leading_columns_named_like_statement_parts_are_stored_in_clickhouse` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

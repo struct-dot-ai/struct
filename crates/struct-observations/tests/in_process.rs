@@ -4989,11 +4989,13 @@ async fn a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_dea
         .unwrap();
 }
 
-/// The deadline in an insert statement sent through the relay or logged by ClickHouse:
-/// milliseconds since the Unix epoch.
+/// The deadline in an insert statement held by the relay: milliseconds since the Unix epoch.
 fn deadline_in(statement: &str) -> u64 {
-    let rest = &statement[statement.find("now64(3)) > ").expect(statement) + 12..];
-    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap()]
+    let key = "now64(3)) > ";
+    let rest = &statement[statement.find(key).expect(statement) + key.len()..];
+    rest[..rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len())]
         .parse()
         .unwrap()
 }
@@ -5532,6 +5534,148 @@ async fn sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provi
     assert_eq!(*first.released.lock().unwrap(), vec![[7; 16]]);
     assert!(first.writing.lock().unwrap().is_empty());
     drop(within(typed.clickhouse.reserve(BYTES)).await.unwrap());
+}
+
+/// A leading column named like a part of the insert statement, `Owner FORMAT Label` or
+/// `Owner {deadline}`, each in a table of its own: a grouped batch goes as a `Native` block and a
+/// batch over 101 days that another writer was done with is repaired in two RowBinary inserts,
+/// all through the deadline's `input()`. Each is acknowledged, the column keeps its name and
+/// values, every position is stored once and the byte bound is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn leading_columns_named_like_statement_parts_are_stored_in_clickhouse() {
+    use struct_observations::typed::{
+        rowbinary_string, BINDINGS, BINDING_COLUMNS, ENCODINGS, ENCODING_COLUMNS, RESOURCES,
+        RESOURCE_COLUMNS, SPANS, SPAN_COLUMNS,
+    };
+
+    const FORMAT_NAME: &[(&str, &str)] = &[("Owner FORMAT Label", "LowCardinality(String)")];
+    const DEADLINE_NAME: &[(&str, &str)] = &[("Owner {deadline}", "LowCardinality(String)")];
+    const BYTES: usize = 64 << 20;
+    let definitions: HashMap<[u8; 32], Arc<Definition>> = [ONE_INT, UNPUBLISHED]
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for (name, leading) in [
+        ("format_name", FORMAT_NAME),
+        ("deadline_name", DEADLINE_NAME),
+    ] {
+        let settings = store_settings(name);
+        let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+        let db = settings.database.clone();
+        admin
+            .select(&format!("CREATE DATABASE {db}"))
+            .await
+            .unwrap();
+        for (table, columns) in [
+            (SPANS, &SPAN_COLUMNS[..]),
+            (ENCODINGS, &ENCODING_COLUMNS[..]),
+            (BINDINGS, &BINDING_COLUMNS[..]),
+            (RESOURCES, &RESOURCE_COLUMNS[..]),
+        ] {
+            let columns = leading
+                .iter()
+                .chain(columns)
+                .map(|(name, ty)| format!("`{name}` {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            admin
+                .select(&format!(
+                    "CREATE TABLE {db}.{table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
+                ))
+                .await
+                .unwrap();
+        }
+        let quoted: Vec<(String, &str)> = leading
+            .iter()
+            .map(|(name, ty)| (format!("`{name}`"), *ty))
+            .collect();
+        let quoted: Vec<(&str, &str)> = quoted.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        events_table(&admin, &quoted).await;
+        let shared = Arc::new(MemorySeeds::default());
+        let writer = TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        };
+        const VALUE: &str = "acme FORMAT Native {deadline}";
+        let write = |batch: Vec<u8>| {
+            let (writer, definitions) = (&writer, &definitions);
+            async move {
+                let processed = process::process(
+                    &batch,
+                    Origin::default(),
+                    Prefix {
+                        columns: leading,
+                        values: rowbinary_string(VALUE),
+                    },
+                    definitions,
+                    struct_observation_codec::MAX_OTLP_BYTES,
+                );
+                within(run::write_typed(writer, &processed, Instant::now())).await;
+            }
+        };
+        let since = now_micros();
+        write(seeded(60, &[1, 2, 3])).await;
+        shared.done.lock().unwrap().insert([61; 16]);
+        write(with_a_later_definition(61)).await;
+        assert_eq!(stored_rows(&admin, 60).await, once_each(3));
+        assert_eq!(stored_rows(&admin, 61).await, once_each(102));
+        let column = leading[0].0;
+        let stored = admin
+            .select(&format!(
+                "SELECT name FROM system.columns WHERE database = '{db}' \
+                 AND table = 'observation_events' AND position = 1 FORMAT TSVRaw"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stored, format!("{column}\n"));
+        let values = admin
+            .select(&format!(
+                "SELECT DISTINCT toString(`{column}`) FROM {db}.observation_events FORMAT TSVRaw"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(values, format!("{VALUE}\n"));
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        let inserts = admin
+            .select(&format!(
+                "SELECT type, position(query, 'FORMAT Native') > 0, \
+                 position(query, 'input(') > 0, written_rows FROM system.query_log \
+                 WHERE type != 'QueryStart' AND query_kind = 'Insert' \
+                 AND query_id LIKE 'struct-observations-%' AND has(databases, '{db}') \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} \
+                 ORDER BY event_time_microseconds FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            inserts, "QueryFinish\t1\t1\t3\nQueryFinish\t0\t1\t101\nQueryFinish\t0\t1\t1\n",
+            "{column}: a Native group and the repair's two RowBinary inserts, through input()"
+        );
+        assert!(shared.writing.lock().unwrap().is_empty());
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+        seen.push(format!("{column}:\n{inserts}"));
+        admin
+            .select(&format!("DROP DATABASE {db} SYNC"))
+            .await
+            .unwrap();
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "leading columns named like statement parts, value {:?}; inserts (type, Native, input(), \
+         rows) per column:\n{}names and values unchanged; 3 + 102 positions once each, no seed \
+         held, byte bound free",
+        "acme FORMAT Native {deadline}",
+        seen.concat()
+    )
+    .unwrap();
 }
 
 /// `sharing` on a client while a clone starts the combined writer: either the writer asks the
