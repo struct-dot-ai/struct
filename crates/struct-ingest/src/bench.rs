@@ -159,7 +159,9 @@ pub enum Stage {
     Request,
     /// Admission's `admit`: the key lookup.
     Auth,
-    /// `gunzip_limited` on the blocking pool, including the wait for a blocking thread.
+    /// Gzip expansion: the attempt on the request's task for a small body and, when that gives
+    /// nothing or the body is larger, `gunzip_limited` on the blocking pool, including the wait
+    /// for a blocking thread.
     Gunzip,
     /// The OTLP decode check on the async worker (bodies up to the inline limit).
     CheckInline,

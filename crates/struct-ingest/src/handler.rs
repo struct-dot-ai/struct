@@ -126,14 +126,15 @@ pub async fn ingest_handler<A: Admission>(
             } else {
                 limit!(MAX_DECOMPRESSED_BODY_SIZE, max_decompressed_body_size)
             };
+            let on_task_limit = gunzip_limit.min(crate::limits::INLINE_GUNZIP_OUTPUT_MAX_BYTES);
+            let len = body.len();
             let decoded = crate::limits::on_task_or_blocking(
-                body.len(),
+                body,
+                len,
                 crate::limits::INLINE_GUNZIP_MAX_BYTES,
-                crate::limits::INLINE_GUNZIP_OUTPUT_MAX_BYTES,
-                gunzip_limit,
                 permit,
-                move |limit, permit| (gunzip_limited(&body, limit), permit),
-                |result| result.is_err(),
+                |body| crate::body::one_member(body, on_task_limit).map(Ok),
+                move |body, permit| (gunzip_limited(&body, gunzip_limit), permit),
             )
             .await;
             #[cfg(feature = "bench")]

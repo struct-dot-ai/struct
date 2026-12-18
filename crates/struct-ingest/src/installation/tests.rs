@@ -1311,12 +1311,14 @@ async fn gzip_bodies_either_side_of_the_inline_sizes_arrive_whole_or_are_refused
         assert_eq!(response.status(), StatusCode::OK);
         sent.push(plain);
     }
-    // A small body that expands to exactly the inline output, and to one byte past it: the second
-    // stops there and is expanded again, whole, on a blocking thread.
+    // Small bodies that expand to exactly the inline output, one byte past it, and nearly the
+    // whole decompressed limit: the first on the request's own task, the others again, whole, on
+    // a blocking thread.
     let fixed = logs("").len();
     for pad in [
         INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed,
         INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed + 1,
+        crate::limits::MAX_DECOMPRESSED_BODY_SIZE - fixed - 1,
     ] {
         let plain = logs(&"a".repeat(pad));
         let compressed = gzip(&plain);
@@ -1325,15 +1327,23 @@ async fn gzip_bodies_either_side_of_the_inline_sizes_arrive_whole_or_are_refused
         assert_eq!(response.status(), StatusCode::OK);
         sent.push(plain);
     }
-    // Two members, the second past the inline output: the same.
+    // Two members, and thousands of empty members before a small payload: never expanded on the
+    // request's own task, so on a blocking thread.
     let plain = logs(&"b".repeat(INLINE_GUNZIP_OUTPUT_MAX_BYTES));
     let (head, tail) = plain.split_at(100);
     let response = send(&harness, post_gzip([gzip(head), gzip(tail)].concat())).await;
     assert_eq!(response.status(), StatusCode::OK);
     sent.push(plain.clone());
+    let small = logs("after empty members");
+    let mut members = gzip(b"").repeat(3_000);
+    members.extend(gzip(&small));
+    assert!(members.len() <= INLINE_GUNZIP_MAX_BYTES);
+    let response = send(&harness, post_gzip(members)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sent.push(small);
 
-    // A damaged checksum and a trailer that states the wrong size: 400 on the request's own
-    // task, as on a blocking thread, and nothing forwarded.
+    // A damaged checksum and a trailer that states the wrong size: 400 after the blocking retry,
+    // with nothing forwarded.
     let mut bad_crc = gzip(&logs("checked"));
     let at = bad_crc.len() - 8;
     bad_crc[at] ^= 1;

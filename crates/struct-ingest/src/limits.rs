@@ -47,12 +47,12 @@ pub const INLINE_CHECK_MAX_BYTES: usize = 1024 * 1024;
 /// ones on a blocking thread. Expanding a small body takes less than handing it to a blocking
 /// thread and waking the task again.
 pub const INLINE_GUNZIP_MAX_BYTES: usize = 64 * 1024;
-/// The most a body expands to on the request's own task. A small body can still expand far past
-/// it, so one that would go further stops there, and one that fails its checksum or size trailer
-/// fails there; either is then expanded again, whole, on a blocking thread, which gives the
-/// answer. A body checked on the task reads at most this much output in each of its two passes (one
-/// member at its stated size, then the streaming decoder), so a bomb or a bad trailer never keeps
-/// the worker longer than that.
+/// The most a body expands to on the request's own task. Only a body that is one plain gzip
+/// member stating at most this size is expanded there, in one pass into a buffer of that size, and
+/// only if it fills it exactly and matches its checksum. Anything else (several members, a larger
+/// stated size, a trailer that does not match the data, damaged data) stops there and is expanded
+/// again, whole, on a blocking thread, which gives the answer. A bomb or a body made of many
+/// members therefore never keeps the worker past this much output.
 pub const INLINE_GUNZIP_OUTPUT_MAX_BYTES: usize = 256 * 1024;
 /// How full the in-process queue of Observation batches may be, in percent, before `admit`
 /// refuses the next batch request with 503 before its body is read, where the server sets the
@@ -111,36 +111,29 @@ pub fn body_too_large() -> Response {
         .into_response()
 }
 
-/// `work(cap, owned)` for an input of `len` bytes whose output may reach `limit`. Up to
-/// `inline_max` bytes of input it runs on this task with its output capped at `inline_cap`; if it
-/// did not succeed there (`failed`), for one because that cap, below `limit`, stopped it, it runs
-/// again on a blocking thread with the whole `limit`, as larger inputs do at once. `owned`
-/// goes with the work and comes back with its result, so whatever it holds is held until the
-/// work ends.
-pub async fn on_task_or_blocking<O, T, W>(
+/// What `blocking(input, owned)` makes, tried first as `on_task(&input)` on this task when the
+/// input is at most `inline_max` bytes long. When that gives nothing, or for a longer input, it
+/// runs on a blocking thread. `owned` goes with the work and comes back with its result, so
+/// whatever it holds is held until the work ends.
+pub async fn on_task_or_blocking<I, O, T>(
+    input: I,
     len: usize,
     inline_max: usize,
-    inline_cap: usize,
-    limit: usize,
     owned: O,
-    work: W,
-    failed: impl Fn(&T) -> bool,
+    on_task: impl FnOnce(&I) -> Option<T>,
+    blocking: impl FnOnce(I, O) -> (T, O) + Send + 'static,
 ) -> Result<(T, O), tokio::task::JoinError>
 where
+    I: Send + 'static,
     O: Send + 'static,
     T: Send + 'static,
-    W: Fn(usize, O) -> (T, O) + Send + 'static,
 {
-    let mut owned = owned;
     if len <= inline_max {
-        let cap = limit.min(inline_cap);
-        let (output, back) = work(cap, owned);
-        if cap == limit || !failed(&output) {
-            return Ok((output, back));
+        if let Some(output) = on_task(&input) {
+            return Ok((output, owned));
         }
-        owned = back;
     }
-    tokio::task::spawn_blocking(move || work(limit, owned)).await
+    tokio::task::spawn_blocking(move || blocking(input, owned)).await
 }
 
 pub fn service_unavailable(message: &'static str) -> Response {
@@ -156,30 +149,23 @@ pub fn service_unavailable(message: &'static str) -> Response {
 mod tests {
     use std::thread::{self, ThreadId};
 
-    use super::{on_task_or_blocking, INLINE_GUNZIP_MAX_BYTES, INLINE_GUNZIP_OUTPUT_MAX_BYTES};
+    use super::{on_task_or_blocking, INLINE_GUNZIP_MAX_BYTES};
 
     const MAX: usize = INLINE_GUNZIP_MAX_BYTES;
-    const CAP: usize = INLINE_GUNZIP_OUTPUT_MAX_BYTES;
-    const LIMIT: usize = 16 << 20;
 
-    /// What a work making `output` bytes made (`None` past its cap), and where each run of it ran
-    /// with what cap.
-    async fn run_work(
-        len: usize,
-        limit: usize,
-        output: usize,
-    ) -> (Option<usize>, Vec<(ThreadId, usize)>) {
+    /// Where the work ran for an input of `len` bytes whose attempt on the task gives
+    /// `on_task_gives`, and what each run held.
+    async fn run_work(len: usize, on_task_gives: bool) -> (&'static str, Vec<ThreadId>) {
         on_task_or_blocking(
             len,
+            len,
             MAX,
-            CAP,
-            limit,
             Vec::new(),
-            move |cap, mut runs: Vec<(ThreadId, usize)>| {
-                runs.push((thread::current().id(), cap));
-                ((output <= cap).then_some(output), runs)
+            |_| on_task_gives.then_some("on task"),
+            |_, mut runs: Vec<ThreadId>| {
+                runs.push(thread::current().id());
+                ("blocking", runs)
             },
-            Option::is_none,
         )
         .await
         .unwrap()
@@ -189,33 +175,20 @@ mod tests {
     async fn small_inputs_run_on_the_task_and_large_ones_on_a_blocking_thread() {
         let here = thread::current().id();
         for len in [0, MAX] {
-            assert_eq!(
-                run_work(len, LIMIT, CAP).await,
-                (Some(CAP), vec![(here, CAP)])
-            );
+            assert_eq!(run_work(len, true).await, ("on task", vec![]));
         }
-        let (made, runs) = run_work(MAX + 1, LIMIT, 1_000).await;
-        assert_eq!(made, Some(1_000));
+        let (made, runs) = run_work(MAX + 1, true).await;
+        assert_eq!(made, "blocking");
         assert_eq!(runs.len(), 1);
-        assert_ne!(runs[0].0, here);
-        assert_eq!(runs[0].1, LIMIT);
+        assert_ne!(runs[0], here);
     }
 
     #[tokio::test]
-    async fn a_small_input_that_expands_past_the_cap_runs_again_on_a_blocking_thread() {
+    async fn a_small_input_the_task_gives_up_on_runs_on_a_blocking_thread() {
         let here = thread::current().id();
-        // Past the cap, within the limit: stopped here, then made whole elsewhere.
-        let (made, runs) = run_work(MAX, LIMIT, CAP + 1).await;
-        assert_eq!(made, Some(CAP + 1));
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0], (here, CAP));
-        assert_ne!(runs[1].0, here);
-        assert_eq!(runs[1].1, LIMIT);
-        // Past the limit too: refused on the blocking thread, with the whole limit.
-        let (made, runs) = run_work(MAX, LIMIT, LIMIT + 1).await;
-        assert_eq!(made, None);
-        assert_eq!(runs.len(), 2);
-        // A limit no larger than the cap: its answer here is final.
-        assert_eq!(run_work(MAX, CAP, CAP + 1).await, (None, vec![(here, CAP)]));
+        let (made, runs) = run_work(MAX, false).await;
+        assert_eq!(made, "blocking");
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0], here);
     }
 }
