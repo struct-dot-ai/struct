@@ -19,7 +19,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
@@ -105,7 +105,9 @@ struct Rows {
 
 /// The installation's dead-letter table.
 pub struct ClickHouseDeadLetters {
-    clickhouse: ClickHouse,
+    /// The client, shared with the writer so that a later [`ClickHouseDeadLetters::trusting`]
+    /// reaches the inserts it runs, retries included.
+    clickhouse: Arc<RwLock<ClickHouse>>,
     queued: Arc<Semaphore>,
     rows: Arc<Rows>,
     writer: OnceLock<Writer>,
@@ -117,7 +119,10 @@ impl ClickHouseDeadLetters {
     /// Inserting as `settings` say, with its own [`INSERTS_IN_FLIGHT`].
     pub fn new(settings: Settings) -> Result<Self, String> {
         Ok(Self {
-            clickhouse: ClickHouse::with_permits(settings, INSERTS_IN_FLIGHT)?,
+            clickhouse: Arc::new(RwLock::new(ClickHouse::with_permits(
+                settings,
+                INSERTS_IN_FLIGHT,
+            )?)),
             queued: Arc::new(Semaphore::new(QUEUED)),
             rows: Arc::default(),
             writer: OnceLock::new(),
@@ -141,8 +146,13 @@ impl ClickHouseDeadLetters {
 
     /// This table's client, its TLS trusting `roots` as well as the public certificate authorities
     /// ([`ClickHouse::trusting`]).
-    pub fn trusting(mut self, roots: &[reqwest::Certificate]) -> Result<Self, String> {
-        self.clickhouse = self.clickhouse.trusting(roots)?;
+    /// Letters already waiting or being retried are written with it from their next attempt.
+    pub fn trusting(self, roots: &[reqwest::Certificate]) -> Result<Self, String> {
+        let trusting = current(&self.clickhouse).trusting(roots)?;
+        *self
+            .clickhouse
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = trusting;
         Ok(self)
     }
 }
@@ -174,7 +184,7 @@ impl<C: ?Sized + Sync> DeadLetterSink<C> for ClickHouseDeadLetters {
 
     async fn write_once(&self, _: &C, letter: &DeadLetter<'_>) -> Result<(), String> {
         let body = insert_body(letter);
-        self.clickhouse
+        current(&self.clickhouse)
             .insert(TABLE, &COLUMNS, body.len(), || body)
             .await
     }
@@ -182,6 +192,14 @@ impl<C: ?Sized + Sync> DeadLetterSink<C> for ClickHouseDeadLetters {
     fn name(&self) -> &'static str {
         TABLE
     }
+}
+
+/// The table's client as it is now.
+fn current(clickhouse: &RwLock<ClickHouse>) -> ClickHouse {
+    clickhouse
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The writer task, stopped with the table that started it.
@@ -196,7 +214,11 @@ impl Drop for Writer {
 /// Write waiting letters, at most [`INSERTS_IN_FLIGHT`] inserts at once, each taking every letter
 /// waiting when its permit is free, up to [`INSERT_BYTES`]. The inserts are this task's own: when
 /// it is stopped, they stop too, and their letters resolve as not acknowledged.
-async fn write_waiting(clickhouse: ClickHouse, rows: Arc<Rows>, alert_after: Duration) {
+async fn write_waiting(
+    clickhouse: Arc<RwLock<ClickHouse>>,
+    rows: Arc<Rows>,
+    alert_after: Duration,
+) {
     let inserts = Arc::new(Semaphore::new(INSERTS_IN_FLIGHT));
     let mut groups = JoinSet::new();
     loop {
@@ -235,10 +257,10 @@ fn take(rows: &Rows) -> Vec<Waiting> {
 }
 
 /// Insert `group`'s rows as one insert, sent again (the same bytes) until it is acknowledged, then
-/// acknowledge each letter. A failure is logged at ERROR once the group's oldest letter has waited
-/// `alert_after`.
+/// acknowledge each letter. Each attempt uses the table's client as it is then. A failure is logged
+/// at ERROR once the group's oldest letter has waited `alert_after`.
 async fn write_group(
-    clickhouse: ClickHouse,
+    clickhouse: Arc<RwLock<ClickHouse>>,
     group: Vec<Waiting>,
     _permit: OwnedSemaphorePermit,
     alert_after: Duration,
@@ -249,7 +271,7 @@ async fn write_group(
     }
     let oldest = group.iter().map(|letter| letter.submitted).min();
     let mut wait = settings::BACKOFF_FIRST;
-    while let Err(error) = clickhouse
+    while let Err(error) = current(&clickhouse)
         .insert(TABLE, &COLUMNS, body.len(), || body.clone())
         .await
     {
