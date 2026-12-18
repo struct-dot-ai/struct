@@ -241,8 +241,13 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
   statement built from its parts with the deadline written only into that condition, so
   ClickHouse refuses the whole request (code 395) if it starts the query after the deadline, the
-  send time plus the insert timeout. On a result ClickHouse did not give (a timeout or a lost
-  connection), wait until ClickHouse's clock is past the deadline and it holds the attempt neither
+  send time plus the insert timeout. ClickHouse reads its clock once, when the query starts, so the
+  deadline controls when an insert may start, not how long it runs: one started before the
+  deadline stores what it reads, however late its body arrives or its write ends. The attempt is
+  sent with `deduplicate_insert_select = enable_even_for_bad_queries`, because ClickHouse would
+  otherwise skip block deduplication for a SELECT calling `now64()`; a block that passes the
+  deadline holds exactly the body's rows, so a resent body is still dropped. On a result
+  ClickHouse did not give (a timeout or a lost connection), wait until ClickHouse's clock is past the deadline and it holds the attempt neither
   running (`system.processes`) nor queued (`system.asynchronous_inserts`) before checking stored
   positions: a later partition can still be committing, and a request held up on its way can
   still arrive, but stores nothing once refused. After an answer from ClickHouse, wait only for
@@ -355,7 +360,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
 `a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,
 `leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse`,
-`leading_columns_named_like_statement_parts_are_stored_in_clickhouse` and
+`leading_columns_named_like_statement_parts_are_stored_in_clickhouse`,
+`a_fenced_attempt_sent_again_with_the_same_body_is_stored_once` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

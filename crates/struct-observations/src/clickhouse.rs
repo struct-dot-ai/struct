@@ -52,6 +52,12 @@ pub const DIRECT_INSERT_SETTINGS: [(&str, &str); 3] = [
     ("insert_deduplicate", "1"),
     ("throw_on_max_partitions_per_insert_block", "0"),
 ];
+/// An events attempt's statement reads its rows through `input()` under a deadline that calls
+/// `now64()`, which ClickHouse counts as a SELECT whose result can change, so it would skip block
+/// deduplication. A block that passes the deadline holds exactly the body's rows, so deduplication
+/// stays sound: an attempt sent again with the same body is dropped as the plain insert's is.
+const FENCED_DEDUPLICATION: (&str, &str) =
+    ("deduplicate_insert_select", "enable_even_for_bad_queries");
 /// When ClickHouse writes a table's buffered inserts as a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flush {
@@ -413,7 +419,9 @@ impl ClickHouse {
 
     /// [`ClickHouse::insert_direct`], as one events insert attempt when given ([`Attempt`]): the
     /// rows then pass through `input()` under a deadline ClickHouse checks when the query starts
-    /// ([`direct_statement`]), so a request that reaches it after the deadline stores nothing.
+    /// ([`direct_statement`]), so a request that reaches it after the deadline stores nothing. The
+    /// deadline bounds when the insert may start, not how long it then runs. Its blocks are still
+    /// deduplicated by their hashes ([`FENCED_DEDUPLICATION`]).
     pub(crate) async fn insert_direct_as(
         &self,
         attempt: Option<&Attempt>,
@@ -426,7 +434,10 @@ impl ClickHouse {
         let statement =
             |deadline: Option<u64>| direct_statement(database, table, columns, native, deadline);
         let mut query: Vec<(&str, &str)> = DIRECT_INSERT_SETTINGS.to_vec();
-        query.extend(attempt.map(|attempt| ("query_id", attempt.query_id.as_str())));
+        if let Some(attempt) = attempt {
+            query.push(("query_id", attempt.query_id.as_str()));
+            query.push(FENCED_DEDUPLICATION);
+        }
         self.send(table, statement, &query, body, attempt).await
     }
 

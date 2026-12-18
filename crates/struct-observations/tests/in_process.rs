@@ -3981,6 +3981,16 @@ struct Relay {
     gateway_timeout: Arc<std::sync::atomic::AtomicBool>,
     /// The request targets (percent-decoded) of the requests held so far.
     held_targets: Arc<Mutex<Vec<String>>>,
+    /// Each event insert sent on to ClickHouse.
+    sent: Arc<Mutex<Vec<Sent>>>,
+}
+
+#[derive(Clone)]
+struct Sent {
+    /// Percent-decoded.
+    target: String,
+    /// Head and body, as sent.
+    request: Vec<u8>,
 }
 
 impl Relay {
@@ -4094,6 +4104,12 @@ impl Relay {
                 .armed
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
+        if insert {
+            self.sent.lock().unwrap().push(Sent {
+                target: target.clone(),
+                request: [request.as_bytes(), &body].concat(),
+            });
+        }
         let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
             return;
         };
@@ -4116,6 +4132,94 @@ impl Relay {
         let _ = client.get_mut().write_all(&answer).await;
         let _ = client.get_mut().shutdown().await;
     }
+}
+
+/// Each events insert attempt the writer sends, a grouped `Native` insert, a batch's own RowBinary
+/// insert and the RowBinary repair of the insert whose request was lost, is sent again exactly as
+/// it was, before its deadline. ClickHouse accepts each and stores nothing more: the
+/// deadline's `now64()` does not turn off block deduplication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_fenced_attempt_sent_again_with_the_same_body_is_stored_once() {
+    let direct = store_settings("fenced_resend");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        timeout: Duration::from_secs(5),
+        ..direct.clone()
+    };
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(relayed, 8, 64 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let upstream = direct.endpoint.trim_start_matches("http://").to_string();
+    // Send the `index`th events insert again, as it was, before its deadline; it is a fenced
+    // attempt in the expected format.
+    let resend = |index: usize, format: &'static str| {
+        let (relay, upstream) = (&relay, &upstream);
+        async move {
+            let Sent { target, request } = relay.sent.lock().unwrap()[index].clone();
+            assert!(target.contains("throwIf("), "a fenced attempt: {target}");
+            assert!(target.contains(&format!("FORMAT {format}")), "{target}");
+            let mut server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            server.write_all(&request).await.unwrap();
+            let mut answer = Vec::new();
+            server.read_to_end(&mut answer).await.unwrap();
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(
+                answer.starts_with("HTTP/1.1 200"),
+                "accepted before its deadline: {target}\n{answer}"
+            );
+        }
+    };
+
+    within(store_typed(writer.clone(), seeded(92, &[1, 2, 3]), BOTH)).await;
+    assert_eq!(relay.sent.lock().unwrap().len(), 1, "one group");
+    resend(0, "Native").await;
+    assert_eq!(
+        stored_rows(&admin, 92).await,
+        once_each(3),
+        "the group once"
+    );
+
+    relay.hold_requests(1, 1);
+    let lost = tokio::spawn(store_typed(
+        writer.clone(),
+        with_a_later_definition(93),
+        BOTH,
+    ));
+    until(|| relay.holding() == 1).await;
+    resend(1, "RowBinaryWithNamesAndTypes").await;
+    assert_eq!(
+        stored_rows(&admin, 93).await,
+        once_each(101),
+        "the batch's first insert once"
+    );
+    relay.release(false);
+    within(lost).await.unwrap();
+    assert_eq!(relay.sent.lock().unwrap().len(), 3, "and the repair");
+    resend(2, "RowBinaryWithNamesAndTypes").await;
+    assert_eq!(
+        stored_rows(&admin, 93).await,
+        once_each(102),
+        "the batch once"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "fenced resend: a Native group, a RowBinary insert and a RowBinary repair, each sent again \
+         before its deadline and answered 200; 3 and 102 rows stored once each"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
 }
 
 /// A batch over 101 record days, one more than an insert may touch, so it is written as two inserts
