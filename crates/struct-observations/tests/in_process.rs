@@ -7875,6 +7875,8 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
             }
         })
     };
+    let made = server_millis(&admin).await;
+    let made_at = Instant::now();
     let writer = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(
             Settings {
@@ -7891,23 +7893,79 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
     });
     within(store_typed(writer, seeded(130, &[201, 202]), &[ONE_INT])).await;
     let wrote = started.elapsed();
+    let since_made = made_at.elapsed();
     let still = admin.select(&busy).await.unwrap();
     assert!(earlier.is_finished(), "the earlier insert ended first");
     assert!(
         still.trim().parse::<u32>().unwrap() > 0,
         "the other copy's inserts still run"
     );
-    // The fence (10 s), then the inserts started before it (each about 3 s).
+    // The fence (10 s, longer than the 6 s timeout), then the inserts started before it (each
+    // about 3 s).
+    assert!(
+        since_made >= TEST_DEADLINES,
+        "written {since_made:?} after the writer was made, before its fence"
+    );
     assert!(wrote < Duration::from_secs(20), "{wrote:?}");
     assert_eq!(stored_rows(&admin, 130).await, once_each(2));
     stop.store(true, Ordering::SeqCst);
     within(others).await.unwrap();
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let fence = made + TEST_DEADLINES.as_millis() as u64;
+    let column = |sql: String| {
+        let admin = &admin;
+        async move {
+            admin
+                .select(&format!("{sql} FORMAT TSV"))
+                .await
+                .unwrap()
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        }
+    };
+    let inserts = format!(
+        "FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+         AND position(query, 'INSERT INTO {db}.observation_events') > 0"
+    );
+    let before_fence_end = column(format!(
+        "SELECT max(toUnixTimestamp64Milli(event_time_microseconds)) {inserts} \
+         AND toUnixTimestamp64Milli(query_start_time_microseconds) < {fence}"
+    ))
+    .await;
+    let after_fence = column(format!(
+        "SELECT count() {inserts} AND toUnixTimestamp64Milli(query_start_time_microseconds) >= {fence}"
+    ))
+    .await;
+    let first_read = column(format!(
+        "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) FROM system.query_log \
+         WHERE type = 'QueryFinish' AND query LIKE 'SELECT hex(BatchSeed), count()%' \
+         AND has(databases, '{db}')"
+    ))
+    .await;
+    let first_write = column(format!(
+        "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) FROM system.query_log \
+         WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+         AND query_id LIKE 'struct-observations-%' AND has(tables, '{db}.observation_events')"
+    ))
+    .await;
+    assert!(
+        first_read >= fence && first_read >= before_fence_end && first_write >= first_read,
+        "fence {fence}, inserts from before it ended {before_fence_end}, read {first_read}, \
+         write {first_write}"
+    );
     writeln!(
         std::io::stdout().lock(),
-        "busy start: written {} ms after the start, after the earlier insert ended, while {} \
-         later inserts ran",
-        wrote.as_millis(),
-        still.trim()
+        "busy start: writer made at {made} (6 s timeout, 10 s cap), fence {fence}; the inserts \
+         started before the fence ended {} ms after it was made; first seed read {} ms and first \
+         events insert {} ms after; {} other inserts started after the fence, {} still running \
+         when the batch was stored, {} ms after the writer was made",
+        before_fence_end - made,
+        first_read - made,
+        first_write - made,
+        after_fence,
+        still.trim(),
+        since_made.as_millis()
     )
     .unwrap();
     admin
@@ -8375,6 +8433,8 @@ async fn a_restarted_writer_with_a_shorter_timeout_waits_for_its_crashed_runs_re
             runtime.spawn(async move {
                 let a = uncapped(relayed);
                 store_typed(a.clone(), seeded(121, &[1]), &[ONE_INT]).await;
+                // A byte every 10 s keeps ClickHouse receiving inside its 30 s receive timeout.
+                *relay.pace.lock().unwrap() = Some(Duration::from_secs(10));
                 relay.hold_bodies_answering_504(0, 1);
                 tokio::spawn(store_typed(a, seeded(120, &[201]), &[ONE_INT]));
                 until(|| relay.holding() == 1).await;
@@ -8476,6 +8536,147 @@ async fn a_restarted_writer_with_a_shorter_timeout_waits_for_its_crashed_runs_re
         deadline - made,
         a_start - made,
         released - made,
+        a_end - made,
+        first_read - made,
+        wrote.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// An upgrade from a version before the 30 s cap on attempt deadlines: writer A sets deadlines its
+/// full 60 s insert timeout after sending, as that version did, and crashes while a relay keeps its
+/// request after answering 504. Writer B, this version with the same 60 s timeout and the library's
+/// own cap, is made after the crash. The relay sends A's request on 40 s after B was made: past
+/// MAX_ATTEMPT_DEADLINE, within A's deadline. B's fence covers the previous horizon: B reads the
+/// stored seeds only after A's insert committed, and the batch sent again with another is stored
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_writer_upgraded_from_uncapped_deadlines_waits_for_the_old_runs_request() {
+    let direct = store_settings("upgraded");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    let (sent_tx, sent_rx) = oneshot::channel::<()>();
+    let (crash_tx, crash_rx) = std::sync::mpsc::channel::<()>();
+    let crashed = {
+        let relay = relay.clone();
+        let relayed = Settings {
+            endpoint,
+            timeout: TIMEOUT,
+            ..direct.clone()
+        };
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.spawn(async move {
+                // Deadlines the whole timeout after sending, as before the cap.
+                let a = Arc::new(TypedWriter {
+                    clickhouse: ClickHouse::with_bounds(relayed, 64, LEASED_BYTES)
+                        .unwrap()
+                        .capping_deadlines(TIMEOUT)
+                        .combining(waiting(Duration::from_millis(20)))
+                        .sharing(Arc::new(MemorySeeds::default())),
+                    catalogs: CatalogCache::default(),
+                });
+                relay.hold_requests_answering_504(0, 1);
+                tokio::spawn(store_typed(a, seeded(140, &[201]), &[ONE_INT]));
+                until(|| relay.holding() == 1).await;
+                let _ = sent_tx.send(());
+            });
+            crash_rx.recv().unwrap();
+            runtime.shutdown_background();
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(30), sent_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    crash_tx.send(()).unwrap();
+    crashed.join().unwrap();
+    let b = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                timeout: TIMEOUT,
+                ..direct.clone()
+            },
+            64,
+            LEASED_BYTES,
+        )
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    let made = server_millis(&admin).await;
+    let started = Instant::now();
+    b.clickhouse.combiner().unwrap();
+    let both = [140, 141].map(|seed| store_typed(b.clone(), seeded(seed, &[201]), &[ONE_INT]));
+    let both = tokio::spawn(futures::future::join_all(both));
+    tokio::time::sleep_until((started + Duration::from_secs(40)).into()).await;
+    let deadline = deadline_in(&relay.held_targets.lock().unwrap()[0].clone());
+    let forwarded = server_millis(&admin).await;
+    assert!(
+        forwarded > made + struct_observations::clickhouse::MAX_ATTEMPT_DEADLINE.as_millis() as u64
+            && forwarded < deadline,
+        "A's request arrives past the cap's horizon and within its own deadline"
+    );
+    assert!(!both.is_finished(), "B waits past the cap's horizon");
+    relay.release(true);
+    tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .unwrap()
+        .unwrap();
+    let wrote = started.elapsed();
+    assert_eq!(stored_rows(&admin, 140).await, once_each(1));
+    assert_eq!(stored_rows(&admin, 141).await, once_each(1));
+    all_free(&b).await;
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let a_end: u64 = admin
+        .select(&format!(
+            "SELECT max(toUnixTimestamp64Milli(event_time_microseconds)) FROM system.query_log \
+             WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND written_rows > 0 \
+             AND has(tables, '{db}.observation_events') \
+             AND query_start_time_microseconds < fromUnixTimestamp64Milli({}) FORMAT TSV",
+            forwarded + 5_000
+        ))
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let first_read: u64 = admin
+        .select(&format!(
+            "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) FROM \
+             system.query_log WHERE type = 'QueryFinish' \
+             AND query LIKE 'SELECT hex(BatchSeed), count()%' AND has(databases, '{db}') \
+             AND query_start_time_microseconds >= fromUnixTimestamp64Milli({made}) FORMAT TSV"
+        ))
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        first_read >= a_end,
+        "B read the seeds after A's insert ended"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "upgrade from uncapped deadlines: B (60 s timeout) made at {made}; A's request (deadline {} \
+         ms after B was made) sent on {} ms after and committed by {} ms after; B read the stored \
+         seeds {} ms after it was made and wrote {} ms after; 140 and 141 once each, B's permits \
+         and bytes free",
+        deadline - made,
+        forwarded - made,
         a_end - made,
         first_read - made,
         wrote.as_millis()
@@ -8663,7 +8864,7 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
 }
 
 /// Isolates startup's wait for asynchronous work. Events are queued as an asynchronous insert
-/// before a writer with a 2 s fence is made, and stay queued past the fence (flushed 5 s after
+/// before a writer with a 2 s fence (a 2 s timeout and cap) is made, and stay queued past the fence (flushed 5 s after
 /// they were queued, through a view that makes the flush of its rows take about two seconds). A
 /// direct insert
 /// started after the fence keeps running throughout. The writer reads no seed and writes no event
@@ -8697,6 +8898,7 @@ async fn a_starting_writer_waits_for_entries_queued_past_its_fence_but_not_for_l
     let relayed = ClickHouse::with_inserts(
         Settings {
             endpoint,
+            timeout: Duration::from_secs(60),
             ..direct.clone()
         },
         8,
@@ -8714,10 +8916,17 @@ async fn a_starting_writer_waits_for_entries_queued_past_its_fence_but_not_for_l
     const FENCE: Duration = Duration::from_secs(2);
     let made = server_millis(&admin).await;
     let writer = Arc::new(TypedWriter {
-        clickhouse: ClickHouse::with_bounds(direct.clone(), 64, LEASED_BYTES)
-            .unwrap()
-            .capping_deadlines(FENCE)
-            .combining(waiting(Duration::from_millis(20))),
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                timeout: FENCE,
+                ..direct.clone()
+            },
+            64,
+            LEASED_BYTES,
+        )
+        .unwrap()
+        .capping_deadlines(FENCE)
+        .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
     let started = Instant::now();

@@ -20,9 +20,11 @@
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
 //! - On first use without a [`SharedSeeds`], it waits for its fence: until ClickHouse's clock
-//!   passes the moment its client was made plus [`crate::clickhouse::MAX_ATTEMPT_DEADLINE`]
-//!   (30 s), whatever its insert timeout, as an earlier run's attempt carries a deadline no later
-//!   than that. Then until ClickHouse runs no direct insert into this database's table that started
+//!   passes the moment its client was made plus the longer of
+//!   [`crate::clickhouse::MAX_ATTEMPT_DEADLINE`] (30 s) and its insert timeout, as an earlier
+//!   run's attempt carries a deadline no later than that: this version's at most 30 s after its
+//!   sending, a version's before the cap at most its insert timeout after, when the timeout was
+//!   not lowered across the upgrade. Then until ClickHouse runs no direct insert into this database's table that started
 //!   before the fence, and holds no asynchronous insert entry or flush into it, whenever that
 //!   arrived or started; only then does it load seeds. Direct inserts that start after the fence
 //!   do not hold it up: a queue's consumer lets a partition go only once its inserts for it have

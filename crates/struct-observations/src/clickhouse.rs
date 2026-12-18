@@ -109,8 +109,8 @@ const FLUSH_SETTING_NAMES: [&str; 2] = [
 pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The furthest an events attempt's deadline lies after it is sent, whatever the insert timeout:
 /// ClickHouse refuses an attempt that reaches it later. A writer starting without seeds shared
-/// waits this long after its client was made ([`ClickHouse::fence`]), so an earlier run's request
-/// still on its way, sent with any timeout, has started or can no longer start.
+/// waits at least this long after its client was made ([`ClickHouse::fence`]), so an earlier run's
+/// request still on its way, sent with any timeout, has started or can no longer start.
 pub const MAX_ATTEMPT_DEADLINE: Duration = DEFAULT_INSERT_TIMEOUT;
 /// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
 pub const CATALOG_CACHE_ENTRIES: u64 = 200_000;
@@ -369,13 +369,15 @@ impl ClickHouse {
         )
     }
 
-    /// The database inserts go to.
     /// The latest deadline an events attempt sent before this client was made can carry
-    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus
-    /// [`MAX_ATTEMPT_DEADLINE`]. An earlier run of the process sent every attempt before, with
-    /// whatever insert timeout it had.
+    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus the longer of
+    /// [`MAX_ATTEMPT_DEADLINE`] and its insert timeout. An earlier run of the process sent every
+    /// attempt before: with this version, its deadlines lie at most [`MAX_ATTEMPT_DEADLINE`] after
+    /// their sending, whatever its insert timeout; with a version before the cap, up to that run's
+    /// insert timeout after, which this one covers while its own timeout is no shorter.
     pub(crate) fn fence(&self) -> u64 {
-        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + self.deadline_cap)
+        let horizon = self.deadline_cap.max(self.settings.timeout);
+        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + horizon)
             .saturating_add_signed(self.deadline_skew_ms)
     }
 

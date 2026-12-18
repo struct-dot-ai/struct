@@ -266,17 +266,20 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
 - On first use, a writer without `SharedSeeds` waits until ClickHouse's clock passes the moment
-  its ClickHouse client was made, at the process's start, plus `MAX_ATTEMPT_DEADLINE` (30 s)
-  whatever its insert timeout (the fence), then until ClickHouse holds no insert into this
+  its ClickHouse client was made, at the process's start, plus the longer of
+  `MAX_ATTEMPT_DEADLINE` (30 s) and its insert timeout (the fence), then until ClickHouse holds no insert into this
   database's events table that started before the fence, and for every queued asynchronous insert
   and asynchronous flush into it, whenever they arrived or started. An earlier run's attempt
   carries a deadline no later than the fence, which ClickHouse checks when the query starts, so a
-  request still on its way when that run ended is stored or refused before the read. The fence
-  uses `MAX_ATTEMPT_DEADLINE` (30 s), the furthest any attempt's deadline lies after its sending
+  request still on its way when that run ended is stored or refused before the read. This
+  version caps every attempt's deadline at `MAX_ATTEMPT_DEADLINE` (30 s) after its sending
   whatever the insert timeout, so a restart with a shorter timeout still covers an earlier run's
-  attempts. Initial event writes wait until ClickHouse's clock passes client creation plus
-  `MAX_ATTEMPT_DEADLINE` (30 seconds), regardless of the configured insert timeout, and longer
-  while earlier inserts or asynchronous work remain unsettled. ClickHouse records no arrival time for
+  attempts. A version before the cap set deadlines its full insert timeout after sending; the
+  fence covers those while the insert timeout is not lowered in the same restart. A library
+  writer whose timeout exceeded 30 s keeps it for its first start on this version. Initial event
+  writes wait until ClickHouse's clock passes client creation plus the longer of
+  `MAX_ATTEMPT_DEADLINE` and the insert timeout (30 seconds on the server), and longer while
+  earlier inserts or asynchronous work remain unsettled. ClickHouse records no arrival time for
   a queued asynchronous entry, and entries queued before the fence leave the queue when their
   flush begins. Later direct inserts, another Kafka
   consumer's, do not hold it up: a consumer lets a partition go only once its inserts for it
