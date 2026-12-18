@@ -34,8 +34,16 @@
 //! No rate at a whole window's time: the same hour, planning 0.1 seconds and a minute's rows 7.9
 //! seconds, and an estimate that takes 6 seconds, with a minute's budget. The first minute's time
 //! gives no rate while the next window may take exactly 6 seconds; it is held to a minute, as four
-//! would take 31.7 seconds. The reader stops each statement at its `max_execution_time`, as
-//! ClickHouse does, and in every case no statement reaches it or the 30 seconds one may take.
+//! would take 31.7 seconds.
+//!
+//! A remainder of few rows: the newest two minutes hold 100,000 logs each and the 58 before them
+//! 300,000, read through a reader that plans in 9 seconds and takes 70 microseconds a row, with an
+//! estimate of the 400,000 rows left that takes 9 seconds, and 35 of the minute's seconds left
+//! after it. The first minute's 16 seconds give no rate; read at once, the rest would take 37
+//! seconds. The next window is held to a minute and the page ends there, within the minute.
+//!
+//! The reader stops each statement at its `max_execution_time`, as ClickHouse does, and in every
+//! case no statement reaches it or the 30 seconds one may take.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -559,27 +567,35 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
 const SHORT_DATABASE: &str = "struct_api_window_caps_short";
 const SLOW_ESTIMATE_DATABASE: &str = "struct_api_window_caps_slow_estimate";
 const NO_RATE_DATABASE: &str = "struct_api_window_caps_no_rate";
+const FEW_ROWS_DATABASE: &str = "struct_api_window_caps_few_rows";
+/// The logs of [`store_hour`] before its newest two minutes, 100,000 a minute.
+const DENSE_OLDER_ROWS: u64 = 5_800_000;
 /// The seconds ClickHouse lets one statement of a query document take.
 const STATEMENT_SECONDS: f64 = 30.0;
 /// The budget of a call that has little left: its first minute and the estimate of the rest leave
 /// 1.5 seconds of it.
 const SHORT_SECONDS: f64 = 3.2;
 
-/// An hour to `end` of logs in `database`, 100,000 a minute, none of which match, and four that do between 90
-/// and 110 seconds before `end`: the second minute the walk reads.
-async fn store_hour(admin: &ClickHouse, database: &str, end: DateTime<Utc>) {
+/// An hour to `end` of logs in `database`, none of which match: 100,000 a minute in the newest two
+/// minutes and `older` spread evenly over the 58 before them. Four that match lie between 90 and
+/// 110 seconds before `end`: the second minute the walk reads.
+async fn store_hour(admin: &ClickHouse, database: &str, end: DateTime<Utc>, older: u64) {
     let start = (end - TimeDelta::hours(1)).timestamp_micros();
-    admin
-        .execute(
-            &format!(
-                "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, Body, \
-                 LogAttributes) SELECT fromUnixTimestamp64Micro({start} + number * 600, 'UTC'), \
-                 'caps', 'noise', map('hit', 'no') FROM numbers(6000000)"
-            ),
-            &[],
-        )
-        .await
-        .unwrap();
+    let recent = (end - TimeDelta::minutes(2)).timestamp_micros();
+    let step = (recent - start) / older as i64;
+    for (from, step, rows) in [(start, step, older), (recent, 600, 200_000)] {
+        admin
+            .execute(
+                &format!(
+                    "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, Body, \
+                     LogAttributes) SELECT fromUnixTimestamp64Micro({from} + number * {step}, \
+                     'UTC'), 'caps', 'noise', map('hit', 'no') FROM numbers({rows})"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
     for (i, seconds) in [90, 100, 105, 110].into_iter().enumerate() {
         let at = (end - TimeDelta::seconds(seconds)).timestamp_micros() + 1_001;
         admin
@@ -635,7 +651,7 @@ async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
         row_bytes: 100,
         estimate_said: true,
     };
-    walk_on_a_budget(SHORT_DATABASE, SHORT_SECONDS, cost).await;
+    walk_on_a_budget(SHORT_DATABASE, SHORT_SECONDS, cost, DENSE_OLDER_ROWS).await;
 }
 
 #[tokio::test]
@@ -651,7 +667,7 @@ async fn an_estimate_slower_than_the_first_window_leaves_the_rest_in_bounded_win
         row_bytes: 100,
         estimate_said: true,
     };
-    walk_on_a_budget(SLOW_ESTIMATE_DATABASE, 20.0, cost).await;
+    walk_on_a_budget(SLOW_ESTIMATE_DATABASE, 20.0, cost, DENSE_OLDER_ROWS).await;
 }
 
 #[tokio::test]
@@ -669,18 +685,36 @@ async fn a_first_minute_that_gives_no_rate_holds_the_next_window_under_the_state
         row_bytes: 100,
         estimate_said: true,
     };
-    walk_on_a_budget(NO_RATE_DATABASE, BUDGET_SECONDS, cost).await;
+    walk_on_a_budget(NO_RATE_DATABASE, BUDGET_SECONDS, cost, DENSE_OLDER_ROWS).await;
 }
 
-/// An hour of [`store_hour`]'s logs in `database`, read through a reader that costs what `cost`
+#[tokio::test]
+#[ignore]
+async fn a_remainder_of_few_rows_still_keeps_its_window_under_the_statement_limit() {
+    // Planning takes 9 s and each row 70 microseconds: the newest minute's 100,000 rows, 10 MB,
+    // take 16 s. The rest holds 400,000 rows, the next minute's 100,000 and 300,000 over the 58
+    // before it, and its estimate takes 9 s, so the minute's time past it is within its variation
+    // and gives no rate. 35 s are left. Read at once, the rest would take 37 s, past the 30 s a
+    // statement may take; the next window is held to a minute, 16 s, and the page ends there.
+    let cost = Cost {
+        plan: Duration::from_secs(9),
+        estimate: Duration::from_secs(9),
+        row: Duration::from_micros(70),
+        row_bytes: 100,
+        estimate_said: true,
+    };
+    walk_on_a_budget(FEW_ROWS_DATABASE, BUDGET_SECONDS, cost, 300_000).await;
+}
+
+/// An hour of [`store_hour`]'s logs in `database`, `older` before its newest two minutes, read through a reader that costs what `cost`
 /// says, by a verification's run with `seconds` of budget and by the query route's call reaching
 /// its first read with `seconds` of its 60 left. Each reads its second window no wider than four
 /// minutes, returns the rows and cursor of a reader with ClickHouse's own summaries, and finishes
 /// before its deadline.
-async fn walk_on_a_budget(database: &str, seconds: f64, cost: Cost) {
+async fn walk_on_a_budget(database: &str, seconds: f64, cost: Cost, older: u64) {
     let admin = clickhouse_support::fresh(&connection(), database, true).await;
     let end = Utc::now().duration_trunc(TimeDelta::minutes(1)).unwrap() - TimeDelta::minutes(5);
-    store_hour(&admin, database, end).await;
+    store_hour(&admin, database, end, older).await;
     admin
         .execute(&format!("OPTIMIZE TABLE {database}.otel_logs FINAL"), &[])
         .await

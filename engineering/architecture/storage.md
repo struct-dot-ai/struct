@@ -155,8 +155,17 @@ left, it answers in 59.8 seconds. Both return the rows and cursor of a reader wi
 summaries.
 
 An ignored sample also says nothing of what the rest of the range costs, so it never makes the
-rest cheap enough to read at once; only an estimate of at most four times the first window's rows
-does. The same fixture with an estimate that takes 1.2 seconds, longer than the first minute, and
+rest cheap enough to read at once. An estimate of at most four times the first window's rows reads
+the rest at once only when it fits the same time target at the pace the first window took, planning
+included. A first minute of 100,000 rows read in 16 seconds, with an estimate of 400,000 rows more
+that took 9 seconds and 35 seconds left, keeps the next window to the one-minute minimum, about 16
+seconds; read at once, the 59 minutes would take about 37 seconds, past the 30 second statement
+limit (`a_remainder_of_few_rows_is_still_bounded_by_the_time_the_first_window_took`). Read from
+ClickHouse through a reader paced at 9 seconds of planning and 70 microseconds a row, over an hour
+whose newest two minutes hold 100,000 logs each and the 58 before them 300,000, a verification's run
+and the query route each read the second minute in 16.8 seconds and finish in 41.9 of their 60 with
+the reference's rows and cursor; with the rest read at once, the run failed at its deadline
+(`a_remainder_of_few_rows_still_keeps_its_window_under_the_statement_limit`). The same fixture with an estimate that takes 1.2 seconds, longer than the first minute, and
 a 20 second budget reads a four-minute second window in 2.64 seconds and finishes in 4.96 seconds,
 through the query route too, with the reference's rows and cursor. Taken as cheap, the remaining
 59 minutes were one window modeled at 30.1 seconds, and the run failed at its budget.
