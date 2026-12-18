@@ -462,7 +462,7 @@ def _marker_atom(tokens: List[Tuple[str, str]], environment: Dict[str, str]) -> 
 def _marker_compare(left: str, op: str, right: str) -> Optional[bool]:
     if op in ("in", "not in"):
         return (left in right) == (op == "in")
-    if op != "===" and parse_version(left) is not None and _command_safe(right):
+    if op != "===" and parse_version(left) is not None and _readable_clause(op + right):
         return satisfies(left, op + right)
     if op in ("==", "!=", "==="):
         return (left == right) == (op != "!=")
@@ -561,6 +561,8 @@ def _key_kind(environ: Dict[str, str]) -> str:
         return "telemetry_only_ingest"
     if key.startswith("sk-"):
         return "api_key"
+    if key.startswith("ak-"):
+        return "administrator_key"
     return "unrecognized"
 
 
@@ -930,11 +932,18 @@ def upgrade_command(manager: str) -> str:
 def _upgrade(facts: Dict[str, Any]) -> str:
     return (
         "Upgrade with your dependency manager: %s, keeping struct-sdk-native unpinned so struct-sdk "
-        "installs its own exact native version. Then restart every process of the service, run "
-        "'struct observations verify <scope-id> --since 15m' to confirm no configuration_* condition "
-        "is reported, and send one new request through the observed code."
-        % upgrade_command(facts.get("manager") or "pip")
+        "installs its own exact native version. Then restart every process of the service. %s"
+        % (upgrade_command(facts.get("manager") or "pip"), CONFIRM)
     )
+
+
+# A process restates an unresolved condition every four minutes, so a five-minute window that starts
+# after a restart holds the running processes' conditions and none from the processes it stopped.
+CONFIRM = (
+    "Once the restarted service has run for five minutes, send one new request through the observed "
+    "code and run 'struct observations verify <scope-id> --since 5m': a configuration_* condition it "
+    "still reports comes from a running process, and conditions from processes that stopped are left out."
+)
 
 
 def _command_safe(version: Optional[str]) -> bool:
@@ -1165,6 +1174,15 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             _upgrade(facts) if behind else
             "Report it to Struct with this checker's --json output; struct-sdk %s should be approved." % sdk,
         )
+    if key == "administrator_key" and reported in (None, "no_data_yet", "configuration_forbidden"):
+        return _result(
+            "permission_denied", "confirmed", reported or "administrator_key",
+            "STRUCT_INGEST_KEY is the administrator key. Struct accepts neither telemetry nor Observation "
+            "configuration reads from it, so 'struct observations verify' can show only no_data_yet.",
+            "Create an SDK key for this service: 'struct keys api create --preset sdk --grant "
+            "<service>:<environment>', store it as STRUCT_INGEST_KEY in place of the administrator key, "
+            "then restart the service. " + CONFIRM,
+        )
     if key == "telemetry_only_ingest" and reported in (None, "no_data_yet", "configuration_forbidden"):
         return _result(
             "permission_denied", "confirmed", reported or "ingest_only_key",
@@ -1176,14 +1194,22 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
     if reported == "configuration_forbidden":
         return _result(
             "permission_denied", "confirmed", reported,
-            "Struct refused this key when it asked for Observation configuration (HTTP 401 or 403). The code "
-            "reported with configuration_forbidden says which: http_401 or key_revoked means the key itself "
-            "isn't accepted, and http_403 means it may not read this exact service and environment.",
-            "Read the code next to configuration_forbidden in 'struct observations verify'. For http_401 or "
-            "key_revoked, create an SDK key ('struct keys api create --preset sdk --grant "
-            "<service>:<environment>') and store it as STRUCT_INGEST_KEY. For http_403, add this service and "
-            "environment as a selected pair on the key the service uses in Settings → API Keys. Don't switch "
-            "to an every-service key. Then restart the service.",
+            "Struct refused a request for Observation configuration (HTTP 401 or 403). The code after "
+            "configuration_forbidden/ in 'struct observations verify' says why: http_401 or key_revoked means "
+            "the key itself isn't accepted; api_key_scope_required means an API key lacks the "
+            "observations:read scope; observation_configuration_not_permitted means the key may not read "
+            "this exact service and environment, or is an administrator key (ak-) or an ingest key this "
+            "Struct didn't sign; http_403 means the key may not read this service and environment; and "
+            "client_not_approved means Struct refused this SDK version, not the key.",
+            "Read the code after configuration_forbidden/ in 'struct observations verify'. For http_401, "
+            "key_revoked or api_key_scope_required, create an SDK key, which has only the scopes the SDK "
+            "needs ('struct keys api create --preset sdk --grant <service>:<environment>'), and store it as "
+            "STRUCT_INGEST_KEY. For observation_configuration_not_permitted, replace an administrator key "
+            "(ak-) with such an SDK key; for any other key, add this service and environment as a selected "
+            "pair on it in Settings → API Keys if it lacks them, or create an SDK key if it already has them. "
+            "For http_403, add the selected pair the same way. For client_not_approved, run this checker "
+            "again with --reported client_not_approved. Don't switch to an every-service key. Then restart "
+            "the service. " + CONFIRM,
         )
     old_plans = native is not None and older(native, PLAN_NATIVE) is True
     if reported == "invalid_plan" or (old_plans and reported is None):
@@ -1230,8 +1256,9 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
                 "configuration without sending spans. From this shell's settings the process reports %s." % identity,
                 "Send one new request that runs the observed function, then re-run 'struct observations "
                 "verify <scope-id> --since 15m'. If it still shows no_data_yet and no spans arrive from that "
-                "service and environment, make the service report the scope's exact service name and "
-                "environment and restart it.",
+                "service and environment, check that the service's STRUCT_INGEST_KEY is a key this Struct "
+                "issued (Struct drops telemetry sent with any other key), then make the service report the "
+                "scope's exact service name and environment and restart it.",
             )
         if service_telemetry == "seen":
             return _result(
@@ -1283,9 +1310,7 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
         "ready", "confirmed", reported,
         "struct-sdk %s, struct-sdk-native %s and OpenTelemetry %s are a matched set and capture is available."
         % (sdk, native, otel_sdk or "(not installed)"),
-        "Restart the service if it predates this install, confirm with 'struct observations verify "
-        "<scope-id> --since 15m' that no configuration_* condition is reported, and send one new "
-        "request through the observed code.",
+        "Restart the service if it predates this install. " + CONFIRM,
     )
 
 
@@ -1343,7 +1368,7 @@ def text(result: Dict[str, Any]) -> str:
         "Key:           STRUCT_INGEST_KEY %s" % {
             "not_set": "not set in this shell", "signed_ingest": "is a signed ingest key",
             "telemetry_only_ingest": "is a telemetry-only ingest key", "api_key": "is an API key",
-            "unrecognized": "has an unrecognized format"}.get(facts.get("key"), "unknown"),
+            "administrator_key": "is the administrator key", "unrecognized": "has an unrecognized format"}.get(facts.get("key"), "unknown"),
     ]
     if facts.get("startup_hook") == "ran":
         lines.append(

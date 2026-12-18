@@ -266,9 +266,24 @@ def test_a_genuine_access_denial_asks_for_the_exact_pair_never_a_wider_key():
 def test_configuration_forbidden_separates_a_refused_key_from_a_denied_pair():
     found = check.diagnose(facts(WORKING, key="signed_ingest"), reported="configuration_forbidden")
     assert "401 or 403" in found["why"] and "answered 403" not in found["why"]
-    for code in ("http_401", "key_revoked", "http_403"):
+    for code in ("http_401", "key_revoked", "api_key_scope_required", "observation_configuration_not_permitted",
+                 "http_403", "client_not_approved"):
         assert code in found["why"] and code in found["recovery"]
     assert found["recovery"].index("create an SDK key") < found["recovery"].index("selected pair")
+
+
+def test_configuration_forbidden_names_the_repair_for_each_structured_code():
+    found = check.diagnose(facts(WORKING, key="api_key"), reported="configuration_forbidden")
+    why, recovery = found["why"], found["recovery"]
+    assert "api_key_scope_required means an API key lacks the observations:read scope" in why
+    assert "For http_401, key_revoked or api_key_scope_required, create an SDK key" in recovery
+    assert "only the scopes the SDK needs" in recovery
+    # The same code covers a missing pair, an administrator key and a key this Struct didn't sign.
+    assert "administrator key (ak-) or an ingest key this Struct didn't sign" in why
+    assert "replace an administrator key (ak-)" in recovery and "if it lacks them" in recovery
+    assert "create an SDK key if it already has them" in recovery
+    assert "run this checker again with --reported client_not_approved" in recovery
+    assert "--all-services" not in recovery and "every-service key" in recovery
 
 
 def test_client_not_approved_is_a_version_check_not_a_grant():
@@ -285,6 +300,30 @@ def test_a_telemetry_only_key_never_reads_configuration():
     reported = check.diagnose(facts(WORKING, key="telemetry_only_ingest"), reported="configuration_forbidden")
     assert (reported["verdict"], reported["reason"]) == ("permission_denied", "configuration_forbidden")
     assert "before signing" in reported["why"]
+
+
+def test_the_administrator_key_is_named_whatever_verify_shows():
+    assert check._key_kind({"STRUCT_INGEST_KEY": "ak-synthetic"}) == "administrator_key"
+    # Struct drops its telemetry too, so verify shows no_data_yet, not configuration_forbidden.
+    for reported in (None, "no_data_yet", "configuration_forbidden"):
+        found = check.diagnose(facts(WORKING, key="administrator_key"), reported=reported, service_telemetry="absent")
+        assert (found["verdict"], found["certainty"], found["reason"]) == (
+            "permission_denied", "confirmed", reported or "administrator_key")
+        assert "--preset sdk" in found["recovery"] and "in place of the administrator key" in found["recovery"]
+    assert check.diagnose(facts(WORKING, key="administrator_key"), reported="invalid_plan")["verdict"] == "plan_incompatible"
+
+
+def test_zero_spans_check_the_key_before_the_identity():
+    found = check.diagnose(facts(WORKING, key="signed_ingest"), reported="no_data_yet", service_telemetry="absent")
+    recovery = found["recovery"]
+    assert recovery.index("a key this Struct issued") < recovery.index("exact service name and environment")
+
+
+@pytest.mark.parametrize("reported", [None, "configuration_forbidden"])
+def test_a_repair_is_confirmed_in_a_window_after_the_restart(reported):
+    found = check.diagnose(facts(WORKING, key="api_key"), reported=reported)
+    assert "--since 5m" in found["recovery"] and "--since 15m" not in found["recovery"]
+    assert "run for five minutes" in found["recovery"]
 
 
 @pytest.mark.parametrize(
@@ -489,6 +528,13 @@ LINUX_312 = {"python_version": "3.12", "python_full_version": "3.12.8", "os_name
     ("litellm[mcp]>=1.93.0; (python_version >= '3.14') and extra == 'litellm'", None),
     ("wrapt>=99; sys_platform == 'win32' or platform_machine in 'x86_64 aarch64'", ("wrapt", ">=99")),
     ('importlib-metadata>=6; python_version < "3.10" and implementation_name == "cpython"', None),
+    ("wrapt>=99; python_version == '3.12.*'", ("wrapt", ">=99")),
+    ("wrapt>=99; python_version == '3.11.*'", None),
+    ("wrapt>=99; python_version != '3.12.*'", None),
+    ("wrapt>=99; python_version != '3.11.*'", ("wrapt", ">=99")),
+    ("wrapt>=99; python_full_version == '3.12.*' and platform_version == '#1 SMP'", ("wrapt", ">=99")),
+    ("wrapt>=99; python_version == '3.12.*' and extra == 'example'", None),
+    ("wrapt>=99; python_version >= '3.12.*'", ("wrapt", "unreadable")),
     ("wrapt>=99; unknown_variable == '1'", ("wrapt", "unreadable")),
     ("wrapt>=99; (python_version >= '3.8'", ("wrapt", "unreadable")),
     ("wrapt @ https://example.invalid/wrapt.whl ; python_version >= '3.8'", ("wrapt", "unreadable")),
@@ -976,6 +1022,31 @@ def test_a_requirement_with_a_marker_or_reference_is_checked_by_the_script(healt
     found = json.loads(done.stdout)
     assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
     assert "example.invalid" not in done.stdout
+
+
+THIS_PYTHON = "%d.%d" % sys.version_info[:2]
+
+
+@needs_capture
+@pytest.mark.parametrize(("marker", "applies"), [
+    ("python_version == '%s.*'" % THIS_PYTHON, True),
+    ("python_version == '3.7.*'", False),
+    ("python_version != '%s.*'" % THIS_PYTHON, False),
+    ("python_version != '3.7.*'", True),
+])
+@pytest.mark.parametrize("wrapt", ["2.5.2", None])
+def test_a_wildcard_marker_is_checked_by_the_script(healthy_site, marker, applies, wrapt):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: wrapt>=99; %s\n" % marker)
+    if wrapt:
+        _dist(site, "wrapt", wrapt)
+    done = _check(project, str(site), "--json")
+    found = json.loads(done.stdout)
+    expected = ("import_incompatible", 1) if applies else ("ready", 0)
+    assert (found["verdict"], done.returncode) == expected
+    if applies:
+        assert "wrapt >=99" in found["why"]
 
 
 @needs_capture

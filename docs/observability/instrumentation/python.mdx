@@ -135,7 +135,7 @@ Run Struct's environment checker with the same Python interpreter as the applica
 
 ```bash
 curl -fsSLo struct-python-check.py https://raw.githubusercontent.com/struct-dot-ai/agent-skills/main/python/v3/struct-python-check.py
-echo "0feea778471369878962dc5c02a96cf36a022689e9901a3d53e1a23588c0bfab  struct-python-check.py" | sha256sum -c - && OTEL_PYTHON_DISTRO=none OTEL_PYTHON_CONFIGURATOR=none uv run python struct-python-check.py
+echo "4403c33ab47821af2cceb8e9e3cfb91015a6b589831df7f76c517137c25ff422  struct-python-check.py" | sha256sum -c - && OTEL_PYTHON_DISTRO=none OTEL_PYTHON_CONFIGURATOR=none uv run python struct-python-check.py
 ```
 
 On macOS, use `shasum -a 256 -c -` in place of `sha256sum -c -`. Instead of `uv run python`, use the interpreter the application runs with: `poetry run python`, `.venv/bin/python`, or `python` inside the container. Because of `&&`, the checker runs only if the checksum matches. The two `OTEL_PYTHON_*=none` settings keep OpenTelemetry's `auto_instrumentation` hook from starting an SDK, whether Python loads it through `PYTHONPATH` (as the OpenTelemetry Operator sets it) or through a startup hook installed in site-packages. Python runs startup hooks before any script.
@@ -157,14 +157,14 @@ Pass `--service-telemetry seen` if the count is above zero, or `--service-teleme
 | `import_incompatible` | `import struct_sdk` fails, the installed packages don't meet the SDK's or OpenTelemetry's own requirements, or a local file shadows the SDK | Reinstall or upgrade `struct-sdk` through your dependency manager, or remove the shadowing file, as the checker says |
 | `native_unavailable` | This interpreter or platform has no native capture, or the fallback wheel was installed | Telemetry still works. For Observations, use a supported interpreter or reinstall this platform's wheel |
 | `plan_incompatible` | Native code refuses the Observation's plan (`invalid_plan`) | Upgrade an old pair; on a current pair, report the Observation ID to Struct |
-| `permission_denied` | Struct refused the key (`http_401` or `key_revoked` next to `configuration_forbidden`), the key may not read this service's configuration (`http_403`), the key is telemetry-only, or Struct refused the SDK version | Create an SDK key, add the exact service and environment pair to the key, or upgrade, as the checker says |
+| `permission_denied` | Struct refused the key (`http_401` or `key_revoked` after `configuration_forbidden/` in `struct observations verify`), an API key lacks `observations:read` (`api_key_scope_required`), the key may not read this service and environment or is an administrator key or an ingest key this Struct didn't sign (`observation_configuration_not_permitted` or `http_403`), the key is telemetry-only, or Struct refused the SDK version (`client_not_approved`) | Create an SDK key, add the exact service and environment pair to the key, replace an administrator key, or re-run with `--reported client_not_approved`, as the checker says |
 | `no_matching_process` | No spans arrive from the scope's service and environment, or `STRUCT_OBSERVATIONS` switches Observations off | Send one request through the observed code; if spans still don't arrive, fix the service name or environment. Remove the switch, then restart |
 | `absent_traffic` | A process matches, but the observed code hasn't run since it fetched the configuration, or `observations=False` in `struct.init()` stops the fetch | Send a new request through the observed function; if nothing changes, check `struct.init()` |
 | `undetermined` | The checker can't separate the causes, couldn't read package metadata, or couldn't confirm the import and capture | Follow its next step |
 
 The checker never suggests a key that reads every service. When Struct denies configuration, add only the service and environment that are denied.
 
-To upgrade an old pair, upgrade `struct-sdk` through your dependency manager, for example `uv add "struct-sdk>=0.5.32"` or `poetry add "struct-sdk>=0.5.32"`. Leave `struct-sdk-native` unpinned so the SDK installs its exact match. Then restart every process, run `struct observations verify <scope-id> --since 15m`, check that no `configuration_*` condition is reported, and send one new request through the observed code.
+To upgrade an old pair, upgrade `struct-sdk` through your dependency manager, for example `uv add "struct-sdk>=0.5.32"` or `poetry add "struct-sdk>=0.5.32"`. Leave `struct-sdk-native` unpinned so the SDK installs its exact match. Then restart every process. Once the service has run for five minutes, send one new request through the observed code and run `struct observations verify <scope-id> --since 5m`. A process repeats an unresolved condition every four minutes, so a `configuration_*` condition in that window comes from a running process, while conditions from the processes the restart stopped are left out.
 
 Struct ran the checker in a clean CPython 3.12 Linux x86_64 virtual environment for every combination below: each published `struct-sdk` from 0.5.23 to 0.5.33 with the `struct-sdk-native` it installs, and each OpenTelemetry SDK listed for it:
 
