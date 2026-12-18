@@ -10,6 +10,7 @@
  */
 
 import { spawn } from 'child_process';
+import { constants } from 'fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -65,7 +66,7 @@ async function findExecutable(name: string): Promise<string | null> {
     for (const extension of extensions) {
       const candidate = path.join(directory, name + extension);
       try {
-        await fs.access(candidate, fs.constants.X_OK);
+        await fs.access(candidate, constants.X_OK);
         if ((await fs.stat(candidate)).isFile()) {
           return candidate;
         }
