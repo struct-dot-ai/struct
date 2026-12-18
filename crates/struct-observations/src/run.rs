@@ -619,6 +619,17 @@ pub struct TypedWriter {
 /// acknowledged (a replay sends the same event and span bytes, which ClickHouse drops); the stall
 /// alert counts from `started`.
 pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, started: Instant) {
+    write_typed_leased(writer, processed, started, None).await;
+}
+
+/// [`write_typed`] for a batch with a claim to its partition ([`crate::source::Batch::lease`]): no
+/// events insert of it starts once the partition is taken from this consumer.
+pub async fn write_typed_leased(
+    writer: &TypedWriter,
+    processed: &Processed<'_>,
+    started: Instant,
+    lease: Option<&crate::fence::Lease>,
+) {
     // A batch with no typed rows (unreadable, or refused whole) has no prefix and nothing to write.
     let Some(prefix) = processed.prefix() else {
         return;
@@ -692,6 +703,7 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
         // The whole plan owns the seed. Only a single insert can travel in a group.
         let written = if let Some(mut rows) = processed.event_rows() {
             rows.held = Some(held);
+            rows.lease = lease.cloned();
             combiner.write(event_columns, rows).await
         } else {
             let (seed, positions) = processed.event_identity();
@@ -705,6 +717,7 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
                 event_columns,
                 &recovery,
                 started,
+                lease,
             )
             .await;
             recovery.stored(inserted);
@@ -722,6 +735,7 @@ async fn write_missing(
     columns: &[(&str, &str)],
     recovery: &combine::Recovery,
     started: Instant,
+    lease: Option<&crate::fence::Lease>,
 ) -> bool {
     let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
@@ -745,6 +759,11 @@ async fn write_missing(
                     // The attempt runs to its end in a task of its own, holding the seed and its
                     // bytes, even if this repair's caller is cancelled: no other writer takes the
                     // seed and reads its positions while this insert can still commit.
+                    // Counted as sent until the attempt settles, so a partition taken from this
+                    // consumer is let go only after it; none starts once the partition is taken.
+                    let Some(sending) = crate::fence::sending(lease) else {
+                        return Err("its partition was taken from this consumer".to_string());
+                    };
                     let attempt: reqwest::Body = body.clone().into();
                     let (writer, keep) = (clickhouse.clone(), recovery.keep());
                     let owned: Vec<(String, String)> = columns
@@ -772,6 +791,7 @@ async fn write_missing(
                         };
                         let result = combine::send_events(&writer, keep.taken(), send).await;
                         drop(keep);
+                        drop(sending);
                         result
                     })
                     .await
@@ -1079,6 +1099,9 @@ pub async fn run_window<'s, S, D, O, L, N>(
                     ));
                     taken += 1;
                     source.resume(partition);
+                    if let Some(combiner) = typed.clickhouse.combiner() {
+                        combiner.window_full(partition, false);
+                    }
                 }
             }
             if let Some(batch) = waiting.take() {
@@ -1101,8 +1124,14 @@ pub async fn run_window<'s, S, D, O, L, N>(
                     taken += 1;
                 } else {
                     // Its partition is full: set it aside and read the other partitions meanwhile.
+                    // Batches of it the event writer holds for a group are inserted now: until
+                    // they are, none after them is acknowledged, and the partition would wait out
+                    // the group's wait.
                     lane.parked = Some(batch);
                     source.pause(partition);
+                    if let Some(combiner) = typed.clickhouse.combiner() {
+                        combiner.window_full(partition, true);
+                    }
                 }
             }
         }
@@ -1142,7 +1171,9 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 while lane.batches.front().is_some_and(|(_, batch)| batch.is_some()) {
                     if let Some((_, Some(batch))) = lane.batches.pop_front() {
                         lane.bytes -= batch.payload().len();
-                        source.acknowledge(&batch);
+                        if batch.lease().is_none_or(crate::fence::Lease::current) {
+                            source.acknowledge(&batch);
+                        }
                     }
                 }
                 if lane.batches.is_empty() && lane.parked.is_none() {
@@ -1269,7 +1300,7 @@ where
     N: Counts<B::Context>,
 {
     if !batch.skipped() {
-        handle(
+        let handled = handle(
             deployment,
             otlp,
             dead_letters,
@@ -1277,8 +1308,19 @@ where
             counts,
             typed,
             bounds,
-        )
-        .await;
+        );
+        // A batch whose partition is taken from this consumer is left to the consumer it moves to:
+        // its writing ends here, and the loop does not acknowledge it.
+        match batch.lease() {
+            Some(lease) => {
+                tokio::select! {
+                    biased;
+                    () = handled => {}
+                    () = lease.lost() => {}
+                }
+            }
+            None => handled.await,
+        }
     }
     (place, batch)
 }
@@ -1346,7 +1388,7 @@ async fn handle<B, D, O, L, N>(
     };
     // One stall clock for the whole batch's writing: the typed inserts and the deliveries.
     let started = Instant::now();
-    write_typed(typed, &processed, started).await;
+    write_typed_leased(typed, &processed, started, batch.lease()).await;
     let mut stall = Stall::since(started);
     let parts = (otlp, dead_letters, context, counts);
     deliver(

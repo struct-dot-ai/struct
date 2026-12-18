@@ -417,6 +417,7 @@ impl<'b> Processed<'b> {
             held: None,
             partition: self.origin.partition,
             batch_bytes: self.bytes.len(),
+            lease: None,
         })
     }
 

@@ -8,6 +8,7 @@
 
 use std::future::Future;
 
+use crate::fence::Lease;
 use crate::process::Origin;
 
 /// One batch as a source hands it out.
@@ -30,6 +31,13 @@ pub trait Batch {
     /// past an earlier batch still being written.
     fn skipped(&self) -> bool {
         false
+    }
+
+    /// The batch's claim to its partition, from a source whose partitions can move to another
+    /// consumer while this one writes their batches ([`crate::fence`]). Once it is lost, the
+    /// consumer stops writing the batch and does not acknowledge it.
+    fn lease(&self) -> Option<&Lease> {
+        None
     }
 }
 

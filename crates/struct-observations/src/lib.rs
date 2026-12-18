@@ -33,6 +33,7 @@ pub mod combine;
 pub mod dead_letter_table;
 pub mod deadletter;
 pub mod definitions;
+pub mod fence;
 pub mod installation;
 pub mod native;
 pub mod process;

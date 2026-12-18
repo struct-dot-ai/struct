@@ -37,10 +37,12 @@ use rdkafka::consumer::{
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::util::Timeout;
 use struct_ingest::native_batches;
 use struct_ingest::otlp_check::{Encoding, Signal};
 use struct_ingest::queue::{self, QueueError, RecordQueue, SendFuture, TopicFuture};
+use struct_observations::fence::{Fence, Lease};
 use struct_observations::process::Origin;
 use struct_observations::sink::{self, OtlpSink, Refused};
 use struct_observations::source::{Batch, BatchSource};
@@ -144,6 +146,8 @@ pub struct Reports {
     last: Arc<Mutex<Option<String>>>,
     /// A consumer's: partitions were assigned to it since [`KafkaSource::handed_over`] last asked.
     assigned: Arc<AtomicBool>,
+    /// A consumer's: the partitions it owns, and the events inserts it has sent for their batches.
+    fence: Option<Arc<Fence>>,
 }
 
 impl Reports {
@@ -156,9 +160,31 @@ impl Reports {
     }
 }
 
+/// The partitions a rebalance names.
+fn partitions(list: &TopicPartitionList) -> Vec<u64> {
+    list.elements()
+        .iter()
+        .filter_map(|element| u64::try_from(element.partition()).ok())
+        .collect()
+}
+
 impl ConsumerContext for Reports {
+    /// Before partitions are taken from this consumer, no events insert for their batches starts,
+    /// and every one already sent settles: only then does the group move them, so the consumer they
+    /// move to finds what this one stored. Meanwhile this holds the consumer's read, and the group
+    /// waits for it to rejoin, up to `max.poll.interval.ms`.
+    fn pre_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        if let (Rebalance::Revoke(list), Some(fence)) = (rebalance, &self.fence) {
+            let partitions = partitions(list);
+            off_the_runtime(|| fence.revoke(&partitions));
+        }
+    }
+
     fn post_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
-        if let Rebalance::Assign(_) = rebalance {
+        if let Rebalance::Assign(list) = rebalance {
+            if let Some(fence) = &self.fence {
+                fence.assign(partitions(list));
+            }
             self.assigned.store(true, Ordering::Release);
         }
     }
@@ -603,7 +629,10 @@ pub struct KafkaSource {
 impl KafkaSource {
     /// Join the group and subscribe to the batch topic.
     pub fn subscribe(kafka: &Kafka) -> Result<KafkaSource, String> {
-        let reports = Reports::default();
+        let reports = Reports {
+            fence: Some(Fence::new()),
+            ..Reports::default()
+        };
         let consumer: StreamConsumer<Reports> = source_config(kafka)
             .create_with_context(reports.clone())
             .map_err(|error| unusable(kafka, error))?;
@@ -702,6 +731,7 @@ pub fn group(kafka: &Kafka) -> String {
 pub struct KafkaBatch<'a> {
     message: BorrowedMessage<'a>,
     arrival_time_unix_ms: u64,
+    lease: Option<Lease>,
 }
 
 impl Batch for KafkaBatch<'_> {
@@ -722,6 +752,10 @@ impl Batch for KafkaBatch<'_> {
     fn context(&self) -> &() {
         &()
     }
+
+    fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
 }
 
 impl BatchSource for KafkaSource {
@@ -740,9 +774,17 @@ impl BatchSource for KafkaSource {
             .to_millis()
             .and_then(|ms| u64::try_from(ms).ok())
             .unwrap_or_default();
+        // Read after the rebalance that assigned its partition: librdkafka hands out no record of
+        // a partition before its assignment, nor one fetched under an earlier assignment after.
+        let lease = self
+            .reports
+            .fence
+            .as_ref()
+            .map(|fence| fence.lease(u64::try_from(message.partition()).unwrap_or_default()));
         Ok(Some(KafkaBatch {
             message,
             arrival_time_unix_ms,
+            lease,
         }))
     }
 

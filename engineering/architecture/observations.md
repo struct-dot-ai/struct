@@ -266,7 +266,9 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
 - On first use, a writer without `SharedSeeds` waits until ClickHouse holds no insert into this
-  database's events table. A writer with one does not wait, because other writers' inserts may never
+  database's events table that ClickHouse received before the writer started, by ClickHouse's
+  clock. Later inserts, another Kafka consumer's, do not hold it up: a consumer lets a partition go
+  only once its inserts for it settled. A writer with one does not wait, because other writers' inserts may never
   stop; the hook holds any seed whose insert may still be in ClickHouse, an earlier run's included.
   It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
@@ -315,18 +317,31 @@ up to 3 s, closing sooner once one partition's batches in it reach half that par
 batch is answered only after its group's insert, so a group holding a whole window would stop its
 partition until the insert ended. With half, the next group fills while this one is inserted: a
 busy partition closes its groups early, and a quiet one waits for more batches, making fewer
-parts. The time the last shared check took ([`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed))
-comes out of the next group's wait, because that check runs before each insert in the loop that
-builds the groups.
+parts. A group still waiting when its partition's window fills anyway, as when one batch with
+events is followed by batches without any, closes at once: no later batch of that partition is
+acknowledged before it, so the partition would otherwise wait out the group's wait.
+
+With or without Kafka, a group's wait counts from when its first batch reached the writer, not from
+when the loop that builds the groups took it. Time that loop spends on the group before, such as a
+[`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed) check, comes out of the
+wait, and a batch that waited a whole wait meanwhile closes its group at once with what is already
+queued. A batch put back after another writer was writing its seed keeps that time, so after its
+backoff it is grouped without waiting again.
 
 Ingest keys each batch's record by its seed, so a batch sent again lands on the partition that read
 it first. When partitions are assigned to a consumer, after a restart, a scale change or another
 consumer's death, batches another consumer stored can reach this one. For the 300 s retention
 interval after each assignment, its writer checks each group's seeds it does not remember against
 the table before combining them, as once its memory overflows. Nothing is checked until an
-assignment. A batch is then stored once across graceful restarts and handovers. It can still be
-stored twice when it reaches the new consumer while the consumer that had the partition is still
-writing it (one that died mid-insert), or when it is sent again more than 300 s after the handover.
+assignment. Before a rebalance takes partitions from a consumer, that consumer starts no events
+insert for their batches, ends the batches' writing without acknowledging them, and holds the
+rebalance until every insert it already sent for them has settled. Kafka gives the partitions to
+another consumer only then, so that consumer's check finds what the first stored. A ClickHouse
+outage therefore holds the rebalance for as long as the outage lasts, up to `max.poll.interval.ms`.
+A batch is then stored once across graceful restarts and handovers. It can still be stored twice
+when it reaches the new consumer while the consumer that had the partition is still writing it (one
+that died mid-insert), when it is sent again more than 300 s after the handover, or when a version
+before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade).
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table: several copies store a
@@ -387,7 +402,14 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `sharing_and_a_clones_first_use_never_leave_the_seeds_unasked`,
 `sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider`,
 `after_a_handover_a_batch_another_writer_stored_is_not_inserted_again`,
-`a_group_closes_once_one_partitions_share_is_full` and, against ClickHouse,
+`a_group_closes_once_one_partitions_share_is_full`,
+`a_partition_window_filled_by_batches_without_events_inserts_the_group_at_once`,
+`a_group_closes_its_wait_after_its_first_batch_arrived_whatever_came_before`,
+`a_requeued_batch_is_grouped_after_its_backoff_without_another_full_wait`,
+`a_group_holding_a_batch_of_a_full_window_closes_at_once`,
+`a_revoked_partition_refuses_new_inserts_and_waits_for_those_sent` and, against ClickHouse,
+`a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settled`,
+`a_starting_writer_waits_only_for_the_inserts_from_before_it_started`,
 `a_batch_resent_to_another_writer_after_a_handover_is_stored_once`,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
 `a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse`,
@@ -409,6 +431,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
+Verified by: [fence.rs](../../crates/struct-observations/src/fence.rs)
+Verified by: [kafka.rs](../../crates/struct-server/src/kafka.rs)
 
 ## OBS-READ-8 — Insert combined events directly as sorted Native blocks
 
@@ -430,8 +454,9 @@ Keep the output charged through retries. When space is unavailable, a column typ
 or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
 straight to RowBinary without waiting for more batches.
 
-A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
-backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
+Without Kafka, a group closes after 1 s or at 64 MiB, whichever comes first, and never on a row
+count; with Kafka, the wait and size follow OBS-READ-7. With no backlog and healthy dependencies,
+grouping adds up to one second without Kafka; queueing, lookups, writes and
 retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
 depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group

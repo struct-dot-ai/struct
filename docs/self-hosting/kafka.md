@@ -162,25 +162,37 @@ Struct delivers telemetry **at least once, with repeats dropped**:
 2. The collector and the Observation consumer mark a record as read (they commit its offset) only
    after what it holds is in ClickHouse. If a copy of Struct, its collector or ClickHouse fails
    before that, the record stays in Kafka, and the next reader of its partition reads it again.
-3. A record read again is written again with the same inserts. ClickHouse drops them as repeats,
-   as long as they come within the last 10,000 inserts into their table: Struct sets this on the
-   tables it makes. Replicated tables keep such a window by themselves.
+3. OTLP records, and the spans of Observation batches, are written again with the same inserts when
+   they are read again. ClickHouse drops them as repeats, as long as they come within the last
+   10,000 inserts into their table: Struct sets this on the tables it makes. Replicated tables keep
+   such a window by themselves. Observation events use batch seeds and stored positions instead;
+   their retention and handover limits are described below.
 4. The Observation consumer combines the events of many batches into one insert, so it recognises
    a batch by its seed, 16 random bytes the SDK draws once per batch and sends unchanged on every
    retry. Each copy remembers the seeds it stored for at least 5 minutes, and reads the newest back
    from ClickHouse when it starts. Ingest keys each batch's record by its seed, so a batch sent
    again lands on the partition that read it first. For 5 minutes after partitions move to a copy,
-   that copy checks ClickHouse for the seeds it has not seen before it writes them.
+   that copy checks ClickHouse for the seeds it has not seen before it writes them. Before
+   partitions move away from a running copy, it starts no new events insert for their batches and
+   waits until the ones it sent have ended, so the copy that takes them over finds those batches
+   stored. While ClickHouse is down, that wait holds the move, and the group's other partitions
+   wait for it too.
 
 What this means for you:
 
-- Data that Struct answered with `200` or `202` is stored, and stored once, even when the copy that
-  took it dies a moment later.
+- Data that Struct answered with `200` or `202` is stored, even when the copy that took it dies a
+  moment later. It is stored once, except in the Observation event cases below.
 - An Observation batch's events are stored once with one copy of Struct, also across restarts,
   and with several copies across clean restarts and partitions moving between them. With several
-  copies they can be stored twice in two cases: a copy dies while it is still writing the batch,
-  and the copy that takes its partition over reads it again, or an SDK sends the batch again more
-  than 5 minutes after its partition moved to a copy that has not seen it.
+  copies they can be stored twice in three cases: a copy dies while it is still writing the batch,
+  and the copy that takes its partition over reads it again; an SDK sends the batch again more
+  than 5 minutes after its partition moved to a copy that has not seen it; or, while you upgrade
+  from a version whose ingest wrote batches without a key, an older copy took the batch and its
+  retry reached a newer one. The older record and the retry can then sit on two partitions, read
+  by two copies. To rule this out, stop every older copy, start one copy of the new version, and
+  start the others 5 minutes later: one copy reads every partition, and an SDK's retries of a
+  batch end well within 5 minutes. Records the older version wrote stay in Kafka and are read as
+  usual.
 - A `503` means Struct does not know whether the data was written: a broker that was only slow may
   still store it. Senders try a `503` again, and a repeat of data that was stored is dropped. The
   one exception is an Observation batch that was stored and is sent again: its dead letters (the

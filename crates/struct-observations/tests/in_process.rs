@@ -284,6 +284,11 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     } else {
                         busy.remove(0)
                     }
+                } else if request
+                    .body
+                    .starts_with(b"SELECT toUnixTimestamp64Milli(now64(3))")
+                {
+                    "1800000000000\n".to_string()
                 } else if request.body.starts_with(b"SELECT hex(BatchSeed)") {
                     let sql = std::str::from_utf8(&request.body).unwrap();
                     let mut reads = stand.seed_reads.lock().unwrap();
@@ -1508,6 +1513,54 @@ async fn after_a_handover_a_batch_another_writer_stored_is_not_inserted_again() 
     );
     drop(sender);
     within(task).await.unwrap();
+}
+
+/// One batch with events, then batches with none in the same partition (only refused records, here)
+/// until its window is full: the group holding the first is inserted then, not after its wait,
+/// though it holds less than the partition's share. Until it is, no later batch of the partition
+/// is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_window_filled_by_batches_without_events_inserts_the_group_at_once() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let combine = Combine {
+        wait: Duration::from_secs(20),
+        partition_batches: 2,
+        partition_bytes: usize::MAX,
+        ..Combine::OPEN_SOURCE
+    };
+    let window = run::Window {
+        per_partition: 4,
+        bytes_per_partition: usize::MAX,
+    };
+    let consumer = consume_typed(
+        &endpoint,
+        source,
+        window,
+        combining(&endpoint, combine),
+        std::future::pending(),
+    );
+    let started = Instant::now();
+    let mut sent = vec![sender
+        .send(seeded(1, &[201]), 1_800_000_000_000)
+        .await
+        .unwrap()];
+    for _ in 0..4 {
+        sent.push(
+            sender
+                .send(batch(UNPUBLISHED, &[1]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        );
+    }
+    for written in sent {
+        assert_eq!(within(written).await, Ok(()));
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    drop(sender);
+    within(consumer).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3216,6 +3269,7 @@ fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::com
         held: None,
         partition: 0,
         batch_bytes: 0,
+        lease: None,
     }
 }
 
@@ -6829,6 +6883,240 @@ async fn a_shared_repair_cancelled_between_its_inserts_hands_over_only_once_its_
         "a repair cancelled between its inserts: B unacknowledged while A's insert was held; \
          a late commit left B nothing to write, a dropped insert left B position 101 alone; \
          102 rows = 102 positions for each seed, no seed held, both byte bounds free\n{log}"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Two running consumers, A and B, each with its own writer on one table; A writes through a relay.
+/// A's group holding batch `x` and another batch of the same partition is held by the relay before
+/// it reaches ClickHouse when the partition is taken from A ([`Fence::revoke`]); B is given it once
+/// that returns, as a queue does, and gets `x` again with a different batch, so its insert body
+/// differs from A's. The relay sends A's request on after `hold`. Returns `x`'s stored rows and how
+/// long the revocation took.
+#[allow(clippy::too_many_arguments)]
+async fn moved_while_held(
+    a: &Arc<TypedWriter>,
+    b: &Arc<TypedWriter>,
+    relay: &Relay,
+    admin: &ClickHouse,
+    fenced: bool,
+    seeds: [u8; 3],
+    hold: Duration,
+) -> (String, Duration) {
+    use struct_observations::fence::Fence;
+
+    let [x, with_a, with_b] = seeds;
+    let fence = Fence::new();
+    fence.assign([0]);
+    let lease = fenced.then(|| fence.lease(0));
+    relay.hold_requests(0, 1);
+    let writes: Vec<_> = [x, with_a]
+        .into_iter()
+        .map(|seed| {
+            let (a, lease) = (a.clone(), lease.clone());
+            tokio::spawn(async move {
+                let batch = seeded(seed, &[201, 202]);
+                let processed = checked_with(&batch, &[ONE_INT]);
+                run::write_typed_leased(&a, &processed, Instant::now(), lease.as_ref()).await;
+            })
+        })
+        .collect();
+    until(|| relay.holding() == 1).await;
+    let revoked = Instant::now();
+    let revoking = std::thread::spawn({
+        let fence = fence.clone();
+        move || {
+            fence.revoke(&[0]);
+            revoked.elapsed()
+        }
+    });
+    let releasing = {
+        let relay = relay.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(hold).await;
+            relay.release(true);
+        })
+    };
+    let took = within(tokio::task::spawn_blocking(move || {
+        revoking.join().unwrap()
+    }))
+    .await
+    .unwrap();
+    // The partition is B's now.
+    b.clickhouse.combiner().unwrap().handed_over();
+    let resend =
+        [x, with_b].map(|seed| store_typed(b.clone(), seeded(seed, &[201, 202]), &[ONE_INT]));
+    within(futures::future::join_all(resend)).await;
+    within(releasing).await.unwrap();
+    for write in writes {
+        within(write).await.unwrap();
+    }
+    if fenced {
+        // A batch A read before its partition was taken starts no insert after.
+        let late = {
+            let (a, lease) = (a.clone(), lease.clone());
+            tokio::spawn(async move {
+                let batch = seeded(with_b.wrapping_add(1), &[201, 202]);
+                let processed = checked_with(&batch, &[ONE_INT]);
+                run::write_typed_leased(&a, &processed, Instant::now(), lease.as_ref()).await;
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!late.is_finished(), "a refused batch is never written");
+        late.abort();
+        assert_eq!(stored_rows(admin, with_b.wrapping_add(1)).await, "");
+    }
+    (stored_rows(admin, x).await, took)
+}
+
+/// A queue moves a partition from consumer A to consumer B, both running, while A's group insert
+/// holding one of its batches has not reached ClickHouse. Without a fence, B finds nothing stored,
+/// inserts the batch with other rows, and A's insert commits after: two copies. With the fence,
+/// the partition moves only once A's insert has settled, B finds the batch stored, and each
+/// position is stored once; A starts no insert for that partition's batches after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settled() {
+    let direct = store_settings("moved_partition");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let writer = |settings: Settings| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings, 64, 64 << 20)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(500))),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let a = writer(Settings {
+        endpoint,
+        timeout: Duration::from_secs(20),
+        ..direct.clone()
+    });
+    let b = writer(direct.clone());
+    // Both consumers have started and written.
+    within(store_typed(a.clone(), seeded(100, &[201, 202]), &[ONE_INT])).await;
+    within(store_typed(b.clone(), seeded(101, &[201, 202]), &[ONE_INT])).await;
+    const HOLD: Duration = Duration::from_secs(1);
+
+    let (unfenced, at_once) =
+        moved_while_held(&a, &b, &relay, &admin, false, [110, 111, 112], HOLD).await;
+    assert_eq!(unfenced, "0\t2\n1\t2\n", "without the fence, stored twice");
+    assert!(at_once < HOLD, "{at_once:?}");
+
+    let (fenced, waited) =
+        moved_while_held(&a, &b, &relay, &admin, true, [120, 121, 122], HOLD).await;
+    assert_eq!(fenced, once_each(2), "with the fence, once");
+    assert!(
+        waited >= HOLD,
+        "the partition moved {waited:?} after A's hold began"
+    );
+    for seed in [121, 122] {
+        assert_eq!(stored_rows(&admin, seed).await, once_each(2));
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "moved partition: without the fence the revocation returned after {} ms and the batch \
+         was stored twice; with it, after {} ms, once A's held insert had settled, and once",
+        at_once.as_millis(),
+        waited.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {} SYNC", direct.database))
+        .await
+        .unwrap();
+}
+
+/// A copy starting alone (no seeds shared) on a table another copy keeps busy, as a consumer joining
+/// a Kafka group does: its first write waits for the events insert ClickHouse received before it
+/// started, and not for the other copy's inserts that keep overlapping after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
+    let direct = store_settings("busy_start");
+    let admin = ClickHouse::with_inserts(direct.clone(), 64).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    // An events insert that runs for about `seconds`: another copy's, as ClickHouse sees it.
+    let slow = {
+        let (direct, db) = (direct.clone(), db.clone());
+        move |seconds: u32| {
+            let (admin, db) = (
+                ClickHouse::with_inserts(
+                    Settings {
+                        timeout: Duration::from_secs(60),
+                        ..direct.clone()
+                    },
+                    8,
+                )
+                .unwrap(),
+                db.clone(),
+            );
+            tokio::spawn(async move {
+                admin
+                    .select(&format!(
+                        "INSERT INTO {db}.observation_events (BatchSeed) \
+                     SELECT unhex(repeat('ee', 16)) FROM numbers({}) WHERE sleepEachRow(0.5) = 0 \
+                     SETTINGS max_block_size = 1",
+                        seconds * 2
+                    ))
+                    .await
+                    .unwrap();
+            })
+        }
+    };
+    let busy = format!(
+        "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+         AND position(query, 'INSERT INTO {db}.observation_events') > 0 FORMAT TSV"
+    );
+    let earlier = slow(4);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    // The other copy keeps inserting: a new insert every second, each running 3 seconds.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others = {
+        let (stop, slow) = (stop.clone(), slow.clone());
+        tokio::spawn(async move {
+            let mut running = Vec::new();
+            while !stop.load(Ordering::SeqCst) {
+                running.push(slow(3));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            for insert in running {
+                insert.await.unwrap();
+            }
+        })
+    };
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(direct.clone(), 64, 64 << 20)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    within(store_typed(writer, seeded(130, &[201, 202]), &[ONE_INT])).await;
+    let wrote = started.elapsed();
+    let still = admin.select(&busy).await.unwrap();
+    assert!(earlier.is_finished(), "the earlier insert ended first");
+    assert!(
+        still.trim().parse::<u32>().unwrap() > 0,
+        "the other copy's inserts still run"
+    );
+    assert!(wrote < Duration::from_secs(10), "{wrote:?}");
+    assert_eq!(stored_rows(&admin, 130).await, once_each(2));
+    stop.store(true, Ordering::SeqCst);
+    within(others).await.unwrap();
+    writeln!(
+        std::io::stdout().lock(),
+        "busy start: written {} ms after the start, after the earlier insert ended, while {} \
+         later inserts ran",
+        wrote.as_millis(),
+        still.trim()
     )
     .unwrap();
     admin

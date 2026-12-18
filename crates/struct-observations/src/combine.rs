@@ -20,7 +20,9 @@
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
 //! - On first use without a [`SharedSeeds`], it waits until ClickHouse holds no insert into this
-//!   database's table, in its queue or in progress, before loading seeds. With one, it loads
+//!   database's table that it received before the writer started, in its queue or in progress,
+//!   before loading seeds. A queue's consumer lets a partition go only once its inserts for it
+//!   have settled ([`crate::fence`]), so another consumer's later inserts need no wait. With one, it loads
 //!   without waiting for the table to go idle: the [`SharedSeeds`] must keep each seed whose
 //!   insert an earlier writer may still commit until that insert can no longer commit. It then
 //!   reloads a bounded set of recent seeds and the newest seeds regardless of age. On overflow, misses are checked against storage during the retention
@@ -55,8 +57,8 @@ use crate::typed;
 /// How the combined writer groups and remembers batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Combine {
-    /// How long a group waits for more batches after its first. Each group is one part per
-    /// partition, and its batches are answered only after its insert.
+    /// How long a group waits for more batches after its first reached the writer. Each group is
+    /// one part per partition, and its batches are answered only after its insert.
     pub wait: Duration,
     /// A group's most bytes, its header included.
     pub max_bytes: usize,
@@ -128,6 +130,9 @@ pub struct Rows {
     /// ([`Combine::partition_batches`]).
     pub partition: u64,
     pub batch_bytes: usize,
+    /// The batch's claim to its partition, on a queue that can move partitions between consumers:
+    /// no insert of these rows starts once the partition is taken ([`crate::fence`]).
+    pub lease: Option<crate::fence::Lease>,
 }
 
 /// What [`Combiner::write`] did with a batch.
@@ -284,6 +289,8 @@ impl std::fmt::Debug for Recovery {
 }
 
 struct Job {
+    /// When it was handed to the group loop: its group closes [`Combine::wait`] after.
+    arrived: tokio::time::Instant,
     repair: tokio::sync::oneshot::Sender<Recovery>,
     rows: Rows,
     columns: Vec<(&'static str, &'static str)>,
@@ -396,6 +403,9 @@ pub struct Combiner {
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
     shared: Option<Arc<dyn SharedSeeds>>,
+    /// The source partitions whose window is full: a group holding one of their batches closes at
+    /// once ([`Combiner::window_full`]).
+    full: watch::Sender<HashSet<u64>>,
 }
 
 impl Combiner {
@@ -421,6 +431,7 @@ impl Combiner {
     ) -> Self {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let (loaded_tx, loaded) = watch::channel(false);
+        let (full, flushed) = watch::channel(HashSet::new());
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
         tokio::spawn(serve(
             clickhouse,
@@ -429,12 +440,14 @@ impl Combiner {
             loaded_tx,
             combine,
             shared.clone().map(|shared| (shared, jobs.downgrade())),
+            flushed,
         ));
         Self {
             jobs,
             seen,
             loaded,
             shared,
+            full,
         }
     }
 
@@ -462,6 +475,7 @@ impl Combiner {
             held: Some(held),
             partition: 0,
             batch_bytes: 0,
+            lease: None,
         };
         self.claim(&[], rows, false).await
     }
@@ -498,6 +512,7 @@ impl Combiner {
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         repair = Some(rx);
                         let job = Job {
+                            arrived: tokio::time::Instant::now(),
                             repair: tx,
                             rows: rows.take().expect("rows are sent once"),
                             columns: columns.to_vec(),
@@ -555,6 +570,20 @@ impl Combiner {
             }
             assert!(rows.is_some(), "the combined writer stopped");
         }
+    }
+
+    /// The source's window of batches in flight for `partition` is full, or has room again. While
+    /// it is full, a group holding one of its batches closes at once rather than wait out
+    /// [`Combine::wait`]: no later batch of the partition is acknowledged before it, so the
+    /// partition would wait too.
+    pub fn window_full(&self, partition: u64, full: bool) {
+        self.full.send_if_modified(|partitions| {
+            if full {
+                partitions.insert(partition)
+            } else {
+                partitions.remove(&partition)
+            }
+        });
     }
 
     /// A queue moved partitions to this writer: batches another writer stored, which this one never
@@ -771,14 +800,11 @@ async fn serve(
     loaded: watch::Sender<bool>,
     combine: Combine,
     shared: Option<(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
+    mut full: watch::Receiver<HashSet<u64>>,
 ) {
     load(&clickhouse, &seen, combine, shared.is_some()).await;
     let _ = loaded.send(true);
     let mut carry: Option<Job> = None;
-    // How long the last shared check took: it runs before each insert, in this loop, so it comes
-    // out of the next group's wait.
-    let mut checking = Duration::ZERO;
-    let mut partitions: HashMap<u64, (usize, usize)> = HashMap::new();
     loop {
         let first = match carry.take() {
             Some(job) => job,
@@ -787,34 +813,9 @@ async fn serve(
                 None => return,
             },
         };
-        let deadline = tokio::time::Instant::now() + combine.wait.saturating_sub(checking);
-        let mut bytes = first.rows.header.len() + first.rows.rows.len();
-        let mut days = first.rows.days.clone();
-        partitions.clear();
-        let mut full = fills_partition(&mut partitions, &first.rows, &combine);
-        let mut group = vec![first];
-        while !full && bytes < combine.max_bytes {
-            match tokio::time::timeout_at(deadline, jobs.recv()).await {
-                Ok(Some(job))
-                    if job.rows.header == group[0].rows.header
-                        && bytes + job.rows.rows.len() <= combine.max_bytes
-                        && typed::try_add_days(&mut days, &job.rows.days) =>
-                {
-                    bytes += job.rows.rows.len();
-                    full = fills_partition(&mut partitions, &job.rows, &combine);
-                    group.push(job);
-                }
-                Ok(Some(job)) => {
-                    carry = Some(job);
-                    break;
-                }
-                _ => break,
-            }
-        }
+        let (mut group, bytes) = form(first, &mut jobs, &mut carry, &combine, &mut full).await;
         if let Some((shared, requeue)) = &shared {
-            let asked = Instant::now();
             ask_shared(shared, requeue, &seen, &mut group).await;
-            checking = asked.elapsed();
             if group.is_empty() {
                 continue;
             }
@@ -841,6 +842,62 @@ async fn serve(
         let group = assemble(&clickhouse, native, scratch, group).await;
         tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
+}
+
+/// Collect a group after `first`: the batches that arrive until [`Combine::wait`] after `first`
+/// did, so time spent on the previous group, such as asking the writers sharing the table about
+/// its seeds, counts against the wait, and the group closes at once if `first` waited that long.
+/// It closes sooner on its bytes, on one partition's share ([`fills_partition`]), on a batch it
+/// cannot hold (kept in `carry` for the next group), or once `full` names one of its partitions.
+/// Its batches and their bytes, header included.
+async fn form(
+    first: Job,
+    jobs: &mut mpsc::UnboundedReceiver<Job>,
+    carry: &mut Option<Job>,
+    combine: &Combine,
+    full: &mut watch::Receiver<HashSet<u64>>,
+) -> (Vec<Job>, usize) {
+    let deadline = first.arrived + combine.wait;
+    let mut bytes = first.rows.header.len() + first.rows.rows.len();
+    let mut days = first.rows.days.clone();
+    let mut partitions = HashMap::new();
+    let mut share = fills_partition(&mut partitions, &first.rows, combine);
+    let mut group = vec![first];
+    let mut flushing = true;
+    let waiting = |full: &mut watch::Receiver<HashSet<u64>>, partitions: &HashMap<u64, _>| {
+        !full
+            .borrow_and_update()
+            .iter()
+            .any(|partition| partitions.contains_key(partition))
+    };
+    while !share && bytes < combine.max_bytes && waiting(full, &partitions) {
+        let next = tokio::select! {
+            biased;
+            changed = full.changed(), if flushing => {
+                // A writer dropped while its loop runs flushes nothing more.
+                flushing = changed.is_ok();
+                continue;
+            }
+            next = tokio::time::timeout_at(deadline, jobs.recv()) => next,
+        };
+        match next {
+            Ok(Some(job))
+                if job.rows.header == group[0].rows.header
+                    && bytes + job.rows.rows.len() <= combine.max_bytes
+                    && typed::try_add_days(&mut days, &job.rows.days) =>
+            {
+                bytes += job.rows.rows.len();
+                share = fills_partition(&mut partitions, &job.rows, combine);
+                group.push(job);
+            }
+            Ok(Some(job)) => {
+                *carry = Some(job);
+                break;
+            }
+            _ => break,
+        }
+    }
+    (group, bytes)
 }
 
 /// Count `rows` in its partition's share of the group: whether that share is now full.
@@ -1112,6 +1169,13 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         started,
         "insert into observation_events (combined)",
         || async move {
+            // A batch whose partition was taken from this consumer is not sent again: each copy
+            // goes back to check what is stored, and its caller ends with the partition.
+            let Some(_sending) =
+                crate::fence::sending(jobs.iter().filter_map(|job| job.rows.lease.as_ref()))
+            else {
+                return Ok(None);
+            };
             let attempt: reqwest::Body = payload.clone().into();
             let send = |sending: Arc<Attempt>| async move {
                 clickhouse
@@ -1216,17 +1280,31 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 }
 
 /// The query counting the inserts into this database's events table that ClickHouse still holds,
-/// queued or running.
+/// queued or running, from before `started` (milliseconds since the Unix epoch, by ClickHouse's
+/// clock): those an earlier run of this writer may have sent. Other writers' later inserts do not
+/// count, so a busy table holds up the start only as long as its inserts from before.
 /// An asynchronous flush has its own query kind and ClickHouse may format
 /// its identifiers without the backticks used by the original request.
-fn busy_query(database: &str) -> String {
+fn busy_query(database: &str, started: u64) -> String {
     let table = typed::EVENTS;
     format!(
         "SELECT (SELECT count() FROM system.asynchronous_inserts WHERE database = '{database}' \
-         AND table = '{table}') + (SELECT count() FROM system.processes \
+         AND table = '{table}' AND toUnixTimestamp64Milli(first_update) < {started}) + \
+         (SELECT count() FROM system.processes \
          WHERE query_kind IN ('Insert', 'AsyncInsertFlush') \
+         AND toUnixTimestamp64Milli(now64(3)) - elapsed * 1000 < {started} \
          AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0)"
     )
+}
+
+/// ClickHouse's clock: milliseconds since the Unix epoch.
+async fn clickhouse_now(clickhouse: &ClickHouse) -> Result<u64, String> {
+    let now = clickhouse
+        .select("SELECT toUnixTimestamp64Milli(now64(3)) FORMAT TSV")
+        .await?;
+    now.trim()
+        .parse()
+        .map_err(|_| format!("ClickHouse's clock: not a time: {now}"))
 }
 
 /// Bound the startup response even after a burst of single-event batches.
@@ -1260,22 +1338,31 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
 ///
-/// Alone, the writer first waits until ClickHouse holds no insert into the events table, so the
-/// read sees every row an earlier run of this process sent. With writers sharing the table it
-/// does not: their inserts never stop, and any seed whose insert may still be in ClickHouse, an
-/// earlier run's included, is held by the [`SharedSeeds`] until that insert ends, so the writer
-/// is told to wait for it or to check its stored positions.
+/// Alone, the writer first waits until ClickHouse holds no insert into the events table that it
+/// received before this writer started, so the read sees every row an earlier run of this process
+/// sent. Inserts that came after, another copy's on a queue whose partitions move between copies,
+/// do not hold it up: such a copy lets a partition go only once its inserts for it have settled
+/// ([`crate::fence`]). With writers sharing the table it does not wait: any seed whose insert may
+/// still be in ClickHouse, an earlier run's included, is held by the [`SharedSeeds`] until that
+/// insert ends, so the writer is told to wait for it or to check its stored positions.
 async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sharing: bool) {
     let database = clickhouse.database().to_string();
-    let busy = busy_query(&database);
     let limit = RECENT_LIMIT.max(combine.keep);
     let recent = seeds_query(&database, Some(combine.retain), limit + 1);
     let floor = seeds_query(&database, None, combine.keep);
     let started = Instant::now();
+    let since = std::sync::OnceLock::new();
     let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
             if !sharing {
-                let busy = clickhouse.select(&busy).await?;
+                let start = match since.get() {
+                    Some(start) => *start,
+                    None => {
+                        let now = clickhouse_now(clickhouse).await?;
+                        *since.get_or_init(|| now)
+                    }
+                };
+                let busy = clickhouse.select(&busy_query(&database, start)).await?;
                 if busy.trim() != "0" {
                     return Err(format!(
                         "{} inserts into the events table still in ClickHouse",
@@ -1354,6 +1441,195 @@ fn parse_seeds(text: &str) -> Result<Vec<([u8; 16], usize, Duration)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job for the group loop: one row of `seed` on `partition`, handed over at `arrived`.
+    fn job(seed: u8, partition: u64, arrived: tokio::time::Instant) -> Job {
+        let (repair, _) = tokio::sync::oneshot::channel();
+        let (claim, _) = watch::channel(None);
+        Job {
+            arrived,
+            repair,
+            rows: Rows {
+                seed: [seed; 16],
+                count: 1,
+                positions: vec![0],
+                days: BTreeSet::from([20_000]),
+                header: b"header".to_vec(),
+                rows: vec![seed; 10],
+                held: None,
+                partition,
+                batch_bytes: 10,
+                lease: None,
+            },
+            columns: Vec::new(),
+            claim,
+            signature: [0; 32],
+            taken: None,
+            asked: 0,
+        }
+    }
+
+    const SECOND: Combine = Combine {
+        wait: Duration::from_secs(1),
+        ..Combine::OPEN_SOURCE
+    };
+
+    /// Form one group from `first` and what arrives after; the seeds in it and when it closed.
+    async fn formed(
+        first: Job,
+        jobs: &mut mpsc::UnboundedReceiver<Job>,
+        flush: &mut watch::Receiver<HashSet<u64>>,
+    ) -> (Vec<u8>, tokio::time::Instant) {
+        let mut carry = None;
+        let (group, _) = form(first, jobs, &mut carry, &SECOND, flush).await;
+        assert!(carry.is_none());
+        (
+            group.iter().map(|job| job.rows.seed[0]).collect(),
+            tokio::time::Instant::now(),
+        )
+    }
+
+    /// The group loop's clock is the test's: time moves only when every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_group_closes_its_wait_after_its_first_batch_arrived_whatever_came_before() {
+        let (send, mut jobs) = mpsc::unbounded_channel();
+        let (_flush, mut flush) = watch::channel(HashSet::new());
+        let start = tokio::time::Instant::now();
+        let at = move |ms: u64| start + Duration::from_millis(ms);
+
+        // Idle: the group waits the whole second, and takes what arrives within it.
+        let late = send.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(at(900)).await;
+            late.send(job(2, 0, at(900))).unwrap();
+            tokio::time::sleep_until(at(1100)).await;
+            late.send(job(3, 0, at(1100))).unwrap();
+        });
+        let (seeds, closed) = formed(job(1, 0, at(0)), &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed), (vec![1, 2], at(1000)));
+
+        // Batch 3 arrived at 1.1 s, while the previous group's shared check ran until 1.4 s: its
+        // group waits the 700 ms left of its second.
+        tokio::time::sleep_until(at(1400)).await;
+        let (seeds, closed) = formed(jobs.recv().await.unwrap(), &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed), (vec![3], at(2100)));
+        tokio::time::sleep_until(at(3000)).await;
+        send.send(job(4, 0, at(3000))).unwrap();
+        tokio::time::sleep_until(at(3400)).await;
+        send.send(job(5, 0, at(3400))).unwrap();
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed), (vec![4, 5], at(4000)));
+
+        // A check longer than the wait: the group closes at once, with the batches already there.
+        send.send(job(6, 0, at(4000))).unwrap();
+        send.send(job(7, 0, at(4100))).unwrap();
+        tokio::time::sleep_until(at(5500)).await;
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed), (vec![6, 7], at(5500)));
+
+        // After an idle minute, the next group waits the whole second again.
+        tokio::time::sleep_until(at(65_500)).await;
+        send.send(job(8, 0, at(65_500))).unwrap();
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!((seeds, closed), (vec![8], at(66_500)));
+    }
+
+    /// A seed another writer is writing goes back to the queue after its backoff, and keeps the
+    /// time it first arrived: it waits no second full wait, and is stored once it is this writer's.
+    #[tokio::test(start_paused = true)]
+    async fn a_requeued_batch_is_grouped_after_its_backoff_without_another_full_wait() {
+        struct Busy(Mutex<u32>);
+        impl SharedSeeds for Busy {
+            fn before_write<'a>(
+                &'a self,
+                seeds: &'a [[u8; 16]],
+            ) -> crate::shared::BoxFuture<'a, Result<Vec<Elsewhere>, String>> {
+                Box::pin(async move {
+                    // Each answer takes 300 ms; the first two say another writer has the seeds,
+                    // the third fails, and later ones give them to this writer.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let mut asked = self.0.lock().unwrap();
+                    *asked += 1;
+                    match *asked {
+                        1 | 2 => Ok(vec![Elsewhere::Writing; seeds.len()]),
+                        3 => Err("unavailable".into()),
+                        _ => Ok(vec![Elsewhere::New; seeds.len()]),
+                    }
+                })
+            }
+            fn done(&self, _: [u8; 16]) {}
+        }
+        let shared: Arc<dyn SharedSeeds> = Arc::new(Busy(Mutex::new(0)));
+        let (send, mut jobs) = mpsc::unbounded_channel();
+        let (_flush, mut flush) = watch::channel(HashSet::new());
+        let seen = Arc::new(Mutex::new(Seen::new(Duration::from_secs(300), 0)));
+        let start = tokio::time::Instant::now();
+        send.send(job(1, 0, start)).unwrap();
+        let mut rounds = Vec::new();
+        loop {
+            let first = jobs.recv().await.unwrap();
+            let formed_at = tokio::time::Instant::now();
+            let (mut group, _) = form(first, &mut jobs, &mut None, &SECOND, &mut flush).await;
+            let closed = tokio::time::Instant::now();
+            ask_shared(&shared, &send.downgrade(), &seen, &mut group).await;
+            rounds.push((formed_at - start, closed - formed_at, group.len()));
+            if !group.is_empty() {
+                assert!(group[0].taken.is_some(), "the seed is this writer's");
+                break;
+            }
+        }
+        let ms = |d: Duration| d.as_millis() as u64;
+        let rounds: Vec<(u64, u64, usize)> = rounds
+            .into_iter()
+            .map(|(at, waited, kept)| (ms(at), ms(waited), kept))
+            .collect();
+        // Formed at once each time: the batch arrived at 0. Requeued after each answer (300 ms)
+        // and its backoff (50, 100 then 200 ms).
+        assert_eq!(
+            rounds,
+            vec![(0, 1000, 0), (1350, 0, 0), (1750, 0, 0), (2250, 0, 1)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_group_holding_a_batch_of_a_full_window_closes_at_once() {
+        let (send, mut jobs) = mpsc::unbounded_channel();
+        let (full, mut flush) = watch::channel(HashSet::new());
+        let start = tokio::time::Instant::now();
+        send.send(job(1, 0, start)).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            full.send_modify(|full| {
+                full.insert(5);
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            full.send_modify(|full| {
+                full.insert(0);
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            full.send_modify(|full| {
+                full.remove(&0);
+            });
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!(
+            (seeds, closed - start),
+            (vec![1], Duration::from_millis(300)),
+            "another partition's full window does not close it; its own does"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // With room again, a batch of the partition waits as usual.
+        let now = tokio::time::Instant::now();
+        send.send(job(2, 0, now)).unwrap();
+        let first = jobs.recv().await.unwrap();
+        let (seeds, done) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!((seeds, done - now), (vec![2], Duration::from_secs(1)));
+    }
 
     #[test]
     fn a_seed_read_with_anything_but_seeds_and_counts_is_not_used() {
@@ -1440,8 +1716,10 @@ mod tests {
     }
 
     #[test]
-    fn only_this_databases_inserts_hold_the_start() {
-        let query = busy_query("installation_a");
+    fn only_this_databases_inserts_from_before_the_start_hold_it() {
+        let query = busy_query("installation_a", 1_800_000_000_000);
+        assert!(query.contains("elapsed * 1000 < 1800000000000"));
+        assert!(query.contains("toUnixTimestamp64Milli(first_update) < 1800000000000"));
         assert!(query.contains("database = 'installation_a'"));
         assert!(query.contains("'Insert', 'AsyncInsertFlush'"));
         assert!(query.contains("replaceAll(query, '`', '')"));
