@@ -17,7 +17,14 @@ impl NativeSender {
             web_url,
             clock: std::sync::Arc::new(Utc::now),
             parser: TextParser::new(),
+            charts: None,
         }
+    }
+
+    /// The same sender, drawing the alert card's chart with `charts`.
+    pub fn with_charts(mut self, charts: cards::Charts) -> NativeSender {
+        self.charts = Some(std::sync::Arc::new(charts));
+        self
     }
 
     /// The same sender, with the alert card's operations started at `clock`'s times, and its

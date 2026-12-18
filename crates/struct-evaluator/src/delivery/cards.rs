@@ -17,33 +17,41 @@
 //!   firing that already has a card in the channel keeps it for its life, and one whose page went
 //!   out as the plain message (`slack_threads`, which every page posted before this release
 //!   wrote) keeps that for its life: its reminders and all-clear reply in its thread.
-//! - **What the card shows** is the hosted service's card as it reads with no chart and no mute
-//!   menu. No chart is drawn: an A card's series isn't read ([`Facts::series`] is false), and the
-//!   chart a family's own card asks to upload is answered "nothing drawn". The mute menu's
-//!   entries (Unmute and the menu, [`CARD_ACTIONS`]) are taken out of every post and edit, as the
-//!   hosted service draws a card it doesn't offer mutes on. Without a web address
+//! - **What the card shows** is the hosted service's card with no mute menu, and with its chart
+//!   where the installation can draw and upload one ([`Charts`]). An A card's chart is the hosted
+//!   service's alert trend chart: its series read as the API's monitor chart reads it
+//!   ([`ChartSeries`], `GET /monitors/{id}/timeseries`), drawn by `struct-alerts-png` in the chart
+//!   font, uploaded to Slack as a file shared nowhere, and edited into the card once Slack can show
+//!   it, all within [`cards::CHART_BUDGET_SECONDS`]. A card gets no chart, and reads as it did
+//!   before charts, when the chart font couldn't be loaded, when no series source is given, or when
+//!   the receiver's bot token lacks `files:write` or `files:read` ([`CHART_SCOPES`]); each is
+//!   logged once. The chart a family's own card asks to upload is answered "nothing drawn". The
+//!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are taken out of every post and
+//!   edit, as the hosted service draws a card it doesn't offer mutes on. Without a web address
 //!   (`STRUCT_WEB_URL`), Open in Struct is taken out too, since it would link nowhere; an actions
 //!   block left with no button is left out.
 //! - **No metric or model catalog, no time zone.** The card names a metric by its own name, says
 //!   nothing of a deprecated model, and reads times as UTC, as the hosted card does when its
 //!   catalogs have nothing to say.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
-use futures::future::join_all;
+use futures::future::{join_all, BoxFuture};
 use sqlx::postgres::PgRow;
 use sqlx::Row;
 use struct_alerts::cards::{
-    self, Action, CardEvent, CardFiring, CardMonitor, CardState, Context, Dispatch, EvidenceRead,
-    Facts, OpenFiring,
+    self, Action, Buckets, CardEvent, CardFiring, CardMonitor, CardState, ChartImage, Context,
+    Dispatch, EvidenceRead, Facts, OpenFiring, SeriesRead,
 };
 use struct_alerts::chart_layout::{Ink, Measure};
 use struct_alerts::render::{FiringButtonValues, CARD_ACTIONS, OPEN_ACTION_ID};
 use struct_alerts::rollup::{self, RollupMonitor};
 use struct_alerts::shared::{self, MonitorSource};
 use struct_alerts::{py, seams};
+use struct_alerts_png::Font;
 use struct_notify::{Delivery, Destination, Outcome, Post, Receiver, Secret, Sent, Update};
 use struct_ql::json::Json;
 use struct_ql::parser::TextParser;
@@ -59,6 +67,108 @@ const LEASE_POLL: Duration = Duration::from_millis(500);
 /// The zone a mute until tomorrow would fall back to: none is offered here.
 const DEFAULT_ZONE: &str = "UTC";
 const RETRY_AFTER_KEY: &str = "retry_after_until";
+
+/// The scopes a bot token needs for the card's chart: to upload it and to see when Slack can show
+/// it.
+pub const CHART_SCOPES: [&str; 2] = ["files:write", "files:read"];
+/// How long a token's scopes are trusted before Slack is asked again.
+const SCOPES_FOR: Duration = Duration::from_secs(600);
+/// How long Slack is given to name a token's scopes.
+const SCOPES_WAIT: Duration = Duration::from_secs(3);
+/// How long Slack is given to delete a chart the card doesn't show (best-effort).
+const DELETE_WAIT: Duration = Duration::from_secs(5);
+/// How long the card waits for Slack to show an upload when the card says nothing (Python's
+/// `wait_for_image_file` default), and how often it asks.
+const IMAGE_WAIT_SECONDS: f64 = 12.0;
+const IMAGE_POLL: Duration = Duration::from_millis(400);
+
+/// Where an A card's chart reads its series: the monitor's live chart, as the API's
+/// `GET /monitors/{monitor_id}/timeseries` answers it with `window_seconds` and `bucket_seconds`
+/// (its JSON: `buckets` of `at` and `value`, `groups` of `groupDimensions` and `buckets`), or why
+/// not.
+pub trait ChartSeries: Send + Sync {
+    fn read(
+        &self,
+        monitor_id: &str,
+        window_seconds: i64,
+        bucket_seconds: i64,
+    ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
+}
+
+/// What the card's chart is drawn and read with, and which bot tokens may upload it.
+pub struct Charts {
+    font: Arc<Font>,
+    series: Arc<dyn ChartSeries>,
+    /// Per token (its SHA-256), whether it holds [`CHART_SCOPES`], and since when that is known.
+    scopes: Mutex<HashMap<String, (Instant, bool)>>,
+}
+
+impl Charts {
+    pub fn new(font: Font, series: Arc<dyn ChartSeries>) -> Charts {
+        Charts {
+            font: Arc::new(font),
+            series,
+            scopes: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+/// When a chart's time ([`cards::CHART_BUDGET_SECONDS`]) runs out, if it starts now.
+fn chart_budget() -> Instant {
+    Instant::now() + Duration::from_secs_f64(cards::CHART_BUDGET_SECONDS)
+}
+
+/// A token's key in [`Charts`]'s memory of scopes: never the token itself.
+fn token_key(token: &Secret) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.expose().as_bytes());
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The answer of [`ChartSeries::read`] as the card reads it: each bucket's time and its value when
+/// it is a number; a bucket whose time doesn't read is left out.
+pub fn series_read(answer: &serde_json::Value) -> SeriesRead {
+    let buckets = |list: Option<&serde_json::Value>| -> Buckets {
+        list.and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|bucket| {
+                        let at = bucket.get("at").and_then(serde_json::Value::as_str)?;
+                        let at = DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc);
+                        let value = bucket.get("value").and_then(serde_json::Value::as_f64);
+                        Some((at, value))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let groups = answer
+        .get("groups")
+        .and_then(serde_json::Value::as_array)
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|group| {
+                    let dimensions = match group.get("groupDimensions") {
+                        Some(serde_json::Value::Object(fields)) => fields
+                            .iter()
+                            .map(|(key, value)| {
+                                let value = Json::parse(&value.to_string()).unwrap_or(Json::Null);
+                                (key.clone(), value)
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    (dimensions, buckets(group.get("buckets")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    SeriesRead {
+        buckets: buckets(answer.get("buckets")),
+        groups,
+    }
+}
 
 /// What a card reads of a delivery's monitor and firing, from their rows.
 #[derive(Clone, Debug)]
@@ -574,6 +684,17 @@ impl Host<'_> {
     /// Run one operation, from `start` to its end: each step's actions done in order, and the last
     /// one's answer passed back.
     pub async fn operate(&self, start: CardEvent, facts: &Facts, setting: &Setting<'_>) -> Ended {
+        let charted;
+        let facts = if self.charts_ready().await {
+            charted = Facts {
+                series: true,
+                ..facts.clone()
+            };
+            &charted
+        } else {
+            facts
+        };
+        let mut chart_until: Option<Instant> = None;
         let nouns = BTreeMap::new();
         let refresh = matches!(start, CardEvent::Refresh { .. });
         let mut claimed = None;
@@ -594,7 +715,9 @@ impl Host<'_> {
             let mut reply = None;
             for (index, action) in step.actions.iter().enumerate() {
                 let asks = index + 1 == count && step.outcome == cards::Outcome::Waiting;
-                let answer = self.perform(action, open, &mut ended).await;
+                let answer = self
+                    .perform(action, open, &mut ended, facts, &mut chart_until)
+                    .await;
                 if refresh {
                     self.keep_slack_wait(action, answer.as_ref(), &ended, &mut claimed)
                         .await;
@@ -616,7 +739,14 @@ impl Host<'_> {
     }
 
     /// Do `action`, and give the answer the card reads, when it reads one.
-    async fn perform(&self, action: &Action, open: bool, ended: &mut Ended) -> Option<CardEvent> {
+    async fn perform(
+        &self,
+        action: &Action,
+        open: bool,
+        ended: &mut Ended,
+        facts: &Facts,
+        chart_until: &mut Option<Instant>,
+    ) -> Option<CardEvent> {
         let slack = self.sender.notifier.slack();
         match action {
             Action::Claim {
@@ -711,16 +841,45 @@ impl Host<'_> {
                 };
                 Some(self.done(slack.post_message(&self.token, &post).await, ended))
             }
-            // No series is read and no chart drawn in this release: an A card asks for neither
-            // ([`Facts::series`] is false); a family's own chart is answered "nothing drawn".
-            Action::Read(EvidenceRead::Series { .. }) => Some(CardEvent::Series(None)),
+            // An A card's chart; a family's own chart is answered "nothing drawn".
+            Action::Read(EvidenceRead::Series {
+                window_seconds,
+                bucket_seconds,
+            }) => Some(
+                self.read_series(&facts.monitor.id, *window_seconds, *bucket_seconds, chart_until)
+                    .await,
+            ),
             Action::Read(EvidenceRead::Gather { .. } | EvidenceRead::Redraw { .. }) => {
                 Some(CardEvent::Evidence(None))
             }
             Action::Read(EvidenceRead::GroupSeries { .. }) => Some(CardEvent::GroupSeries(None)),
+            Action::Upload {
+                filename,
+                chart: ChartImage::Trend(args),
+                ..
+            } => Some(
+                self.upload(filename, ChartImage::Trend(args.clone()), chart_until)
+                    .await,
+            ),
             Action::Upload { .. } => Some(CardEvent::Uploaded(None)),
-            Action::WaitForImage { .. } => Some(CardEvent::Failed),
-            Action::Delete { .. } => None,
+            Action::WaitForImage {
+                file,
+                timeout_seconds,
+                ..
+            } => Some(self.wait_for_image(file, *timeout_seconds, *chart_until).await),
+            Action::Delete { file, .. } => {
+                let deleted = tokio::time::timeout(DELETE_WAIT, slack.delete_file(&self.token, file));
+                match deleted.await {
+                    Ok(Outcome::Delivered { .. }) => {}
+                    Ok(outcome) => {
+                        tracing::warn!(file = %file, ?outcome, "an alert card's chart upload wasn't deleted")
+                    }
+                    Err(_) => {
+                        tracing::warn!(file = %file, "an alert card's chart upload wasn't deleted in time")
+                    }
+                }
+                None
+            }
             // A roll-up card's reads: no monitor's cards roll up in this release.
             Action::OpenFirings | Action::Firing { .. } | Action::Firings { .. } => {
                 Some(CardEvent::Failed)
@@ -729,6 +888,157 @@ impl Host<'_> {
                 tracing::info!(event = %name, fields = %value(fields), "alert card");
                 None
             }
+        }
+    }
+
+    /// Whether this operation's card may have a chart: charts are set up and the receiver's token
+    /// holds [`CHART_SCOPES`], as Slack last said within [`SCOPES_FOR`]. A token found without them
+    /// is logged once, and again only after it has had them.
+    async fn charts_ready(&self) -> bool {
+        let Some(charts) = self.sender.charts.as_deref() else {
+            return false;
+        };
+        let key = token_key(&self.token);
+        let known = match charts.scopes.lock() {
+            Ok(scopes) => scopes.get(&key).copied(),
+            Err(poisoned) => poisoned.into_inner().get(&key).copied(),
+        };
+        if let Some((since, ready)) = known {
+            if since.elapsed() < SCOPES_FOR {
+                return ready;
+            }
+        }
+        let slack = self.sender.notifier.slack();
+        let ready = match tokio::time::timeout(SCOPES_WAIT, slack.token_scopes(&self.token)).await {
+            Ok(Ok(scopes)) => {
+                let ready = CHART_SCOPES
+                    .iter()
+                    .all(|wanted| scopes.iter().any(|scope| scope == wanted));
+                if !ready && known.is_none_or(|(_, was)| was) {
+                    tracing::warn!(
+                        "alert cards in this Slack get no chart: the app's bot token lacks the {} scopes",
+                        CHART_SCOPES.join(" and ")
+                    );
+                }
+                ready
+            }
+            Ok(Err(outcome)) => {
+                tracing::warn!(?outcome, "Slack didn't name the bot token's scopes; this card gets no chart");
+                return false;
+            }
+            Err(_) => {
+                tracing::warn!("Slack didn't name the bot token's scopes in time; this card gets no chart");
+                return false;
+            }
+        };
+        let mut scopes = match charts.scopes.lock() {
+            Ok(scopes) => scopes,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        scopes.insert(key, (Instant::now(), ready));
+        ready
+    }
+
+    /// The chart's series ([`ChartSeries`]), read within the chart's time, which starts here.
+    async fn read_series(
+        &self,
+        monitor_id: &str,
+        window_seconds: i128,
+        bucket_seconds: i128,
+        chart_until: &mut Option<Instant>,
+    ) -> CardEvent {
+        let Some(charts) = self.sender.charts.as_deref() else {
+            return CardEvent::Series(None);
+        };
+        let until = *chart_until.get_or_insert_with(chart_budget);
+        let (Ok(window), Ok(bucket)) = (i64::try_from(window_seconds), i64::try_from(bucket_seconds))
+        else {
+            return CardEvent::Series(None);
+        };
+        match tokio::time::timeout_at(until, charts.series.read(monitor_id, window, bucket)).await {
+            Ok(Ok(answer)) => CardEvent::Series(Some(series_read(&answer))),
+            Ok(Err(error)) => {
+                tracing::warn!(monitor = %monitor_id, "the alert card's chart series wasn't read: {error}");
+                CardEvent::Series(None)
+            }
+            Err(_) => {
+                tracing::warn!(monitor = %monitor_id, "the alert card's chart series wasn't read in time");
+                CardEvent::TimedOut
+            }
+        }
+    }
+
+    /// The chart drawn and uploaded as `filename`, shared nowhere, within the chart's time.
+    async fn upload(
+        &self,
+        filename: &str,
+        image: ChartImage,
+        chart_until: &mut Option<Instant>,
+    ) -> CardEvent {
+        let Some(charts) = self.sender.charts.as_deref() else {
+            return CardEvent::Uploaded(None);
+        };
+        let until = *chart_until.get_or_insert_with(chart_budget);
+        let font = charts.font.clone();
+        let drawing = tokio::task::spawn_blocking(move || struct_alerts_png::draw_image(&image, &font));
+        let png = match tokio::time::timeout_at(until, drawing).await {
+            Ok(Ok(Some(png))) => png,
+            Ok(Ok(None)) => return CardEvent::Uploaded(None),
+            Ok(Err(error)) => {
+                tracing::warn!("the alert card's chart wasn't drawn: {error}");
+                return CardEvent::Uploaded(None);
+            }
+            Err(_) => return CardEvent::TimedOut,
+        };
+        let slack = self.sender.notifier.slack();
+        let upload = slack.upload_private_file(&self.token, filename, png);
+        match tokio::time::timeout_at(until, upload).await {
+            Ok(Ok(file)) => CardEvent::Uploaded(Some(file)),
+            Ok(Err(outcome)) => {
+                tracing::warn!(?outcome, "the alert card's chart wasn't uploaded");
+                CardEvent::Failed
+            }
+            Err(_) => CardEvent::TimedOut,
+        }
+    }
+
+    /// Asks Slack about `file` every [`IMAGE_POLL`] until it is an image (`Ready`), for
+    /// `timeout_seconds` (or [`IMAGE_WAIT_SECONDS`]; then `NotReady`), and within the chart's time
+    /// when one runs (then `TimedOut`). Slack's refusing to answer is `NotReady`, as Python's
+    /// `wait_for_image_file` answers nothing then.
+    async fn wait_for_image(
+        &self,
+        file: &str,
+        timeout_seconds: Option<f64>,
+        chart_until: Option<Instant>,
+    ) -> CardEvent {
+        let own = timeout_seconds.unwrap_or(IMAGE_WAIT_SECONDS).clamp(0.0, 60.0);
+        let gives_up = Instant::now() + Duration::from_secs_f64(own);
+        let slack = self.sender.notifier.slack();
+        loop {
+            let now = Instant::now();
+            if chart_until.is_some_and(|until| now >= until) {
+                return CardEvent::TimedOut;
+            }
+            if now >= gives_up {
+                return CardEvent::NotReady;
+            }
+            let ends = chart_until.map_or(gives_up, |until| until.min(gives_up));
+            match tokio::time::timeout_at(ends, slack.file_info(&self.token, file)).await {
+                Ok(Ok(info)) => {
+                    let mimetype = info.get("mimetype").and_then(serde_json::Value::as_str);
+                    if mimetype.is_some_and(|m| m.starts_with("image/")) {
+                        return CardEvent::Ready;
+                    }
+                }
+                Ok(Err(outcome)) => {
+                    tracing::warn!(file = %file, ?outcome, "Slack didn't say whether the alert card's chart is ready");
+                    return CardEvent::NotReady;
+                }
+                Err(_) => continue,
+            }
+            let next = (Instant::now() + IMAGE_POLL).min(ends);
+            tokio::time::sleep_until(next).await;
         }
     }
 
@@ -1152,6 +1462,32 @@ fn log(delivery: &Delivery, sent: &Sent, operation: Operation) {
 mod tests {
     use super::*;
     use struct_ql::json::object;
+
+    #[test]
+    fn the_api_s_chart_reads_as_the_card_s_series() {
+        let answer = serde_json::json!({
+            "buckets": [
+                {"at": "2026-03-09T15:00:00+00:00", "value": 1.5},
+                {"at": "2026-03-09T15:05:00Z", "value": null},
+                {"at": "not a time", "value": 3.0},
+            ],
+            "groups": [{"groupDimensions": {"service": "checkout"}, "buckets": [
+                {"at": "2026-03-09T15:00:00Z", "value": 2.0},
+            ]}],
+            "queryError": null,
+        });
+        let read = series_read(&answer);
+        let at = |minute: u32| chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, 9, 15, minute, 0).unwrap();
+        assert_eq!(read.buckets, vec![(at(0), Some(1.5)), (at(5), None)]);
+        assert_eq!(read.groups.len(), 1);
+        assert_eq!(
+            read.groups[0].0,
+            vec![("service".to_string(), struct_ql::json::Json::Str("checkout".into()))]
+        );
+        assert_eq!(read.groups[0].1, vec![(at(0), Some(2.0))]);
+        let failed = series_read(&serde_json::json!({"buckets": [], "queryError": "boom"}));
+        assert!(failed.buckets.is_empty() && failed.groups.is_empty());
+    }
 
     fn button(id: &str) -> Json {
         object(vec![
