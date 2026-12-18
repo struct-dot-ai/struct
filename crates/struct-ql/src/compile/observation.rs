@@ -2343,12 +2343,21 @@ impl<'c> TypedRead<'c> {
         }
         let ids = arrays.ids(self.encodings.iter().map(|e| e.number));
         let values = if matches!(what, Const::SeverityNumber) {
-            let numbers: Vec<_> = self
-                .encodings
-                .iter()
-                .map(|e| e.severity_number.to_string())
-                .collect();
-            format!("[{}]", numbers.join(", "))
+            if arrays.params.is_some() {
+                let numbers: Vec<usize> = self
+                    .encodings
+                    .iter()
+                    .map(|e| usize::try_from(e.severity_number).unwrap_or(0))
+                    .collect();
+                arrays.numbers(&numbers)
+            } else {
+                let numbers: Vec<_> = self
+                    .encodings
+                    .iter()
+                    .map(|e| e.severity_number.to_string())
+                    .collect();
+                format!("[{}]", numbers.join(", "))
+            }
         } else {
             arrays.strings(self.encodings.iter().map(|e| match what {
                 Const::SeverityText => &e.severity_text,

@@ -267,22 +267,34 @@ and `EXISTS` and `NOT EXISTS` count each 1 and 0.
 
 Lists that would grow with the number of encodings are bound once. Each encoding's list starts and
 lengths, and the numbers the read indexes by encoding, are bound parameters that the statement
-names wherever it uses them. A set of more than 64 encoding numbers is a bound parameter too. Large
-bound arrays travel in the request body, as other large parameters do. Catalogs of 4,096 encodings of nine fields shared by name, of strings or of
-mixed types, and of 16,384 encodings of strings, compile in statements of at most about 72 KB;
+names wherever it uses them. A set of more than 64 encoding numbers is a bound parameter too, and so
+is each encoding's severity number, as a read of every field (`*`) selects it. Large bound arrays
+travel in the request body, as other large parameters do: the ClickHouse reader sends all the
+large arrays of one request as one external table, an array to a column in its single row, so a
+request sends the same few form fields however many arrays it binds. ClickHouse accepts 1,000
+fields in a request's URL by default; with one table for each array and two URL settings for each
+table, a read of 32,768 encodings, which binds hundreds of large arrays, passed that limit. Catalogs of 4,096
+encodings of nine fields shared by name, of strings or of mixed types, and of 16,384, 32,768 and
+65,537 encodings of strings, compile in statements of under 72 KB;
 before, a read of 4,096 such string encodings was a statement of 993,962 bytes. On ClickHouse, 4,096 event
 encodings of nine shared fields read raw and through each-new-row checks with exact attributes, in
-the same order as a read of two encodings, in statements of at most about 34 KB. ClickHouse's query log counts bound values in a
-statement's length, so it shows some reads longer than the text that was sent.
+the same order as a read of two encodings, in statements of at most about 34 KB. On ClickHouse,
+16,384 event encodings of nine shared strings, each with one of the six severities, read raw with
+every field and return each event's exact severity number and text; a count filtered on each
+severity number counts exactly that severity's events. ClickHouse's query log counts bound values
+in a statement's length, so it shows some reads longer than the text that was sent.
 
 The compiler keeps statements small by binding lists and parameters, and ClickHouse enforces its
 own `max_query_size`: the reader sends each statement without a check of its own. The size tests
-hold the bound. They measure every statement each generated catalog sends, up to 16,384
-encodings, as ClickHouse counts it: as the ClickHouse reader would send it, after the read's
+hold the bound. They measure every statement each generated catalog sends, up to 65,537
+encodings and including unfiltered reads of every field, as ClickHouse counts it: as the ClickHouse reader would send it, after the read's
 sources are joined by `UNION ALL` and an each-new-row check's wait is added, with the answer's
 `FORMAT` clause, its large array parameters moved into the request body and the 17 bytes of
 `EXPLAIN ESTIMATE ` an estimate of it adds. The largest is 71,606 bytes, against ClickHouse's
-default of 262,144. When ClickHouse refuses a statement as longer than its login's
+default of 262,144; a parameter longer than 4 KiB always has a type the reader moves into the
+request body. Larger catalogs and other query shapes can produce longer statements; ClickHouse
+enforces the login's `max_query_size`. Reads over much larger catalogs can also pass the read's
+memory limit while ClickHouse plans the query. When ClickHouse refuses a statement as longer than its login's
 `max_query_size` (code 62, `SYNTAX_ERROR`, with `Max query size exceeded`), the read fails with
 that reason and what to change: filter to fewer Observation events or spans, select fewer
 attributes, or raise `max_query_size` for the reader's login. An each-new-row check then emits
@@ -312,6 +324,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
+`a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly`,
 `encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists`,
 `encodings_sharing_a_number_merge_their_lists_by_first_carrier`,
 `span_field_states_exists_follows_the_last_encoding_sharing_a_number`,
@@ -319,6 +332,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_statement_past_the_login_s_query_size_fails_with_what_to_change`,
 `only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
+`every_moved_array_shares_one_external_table_however_many_there_are`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.

@@ -1,6 +1,8 @@
 //! Carry large array parameters in the same HTTP request as the statement. A URL can overflow
 //! reqwest's URI length even before reaching ClickHouse. Ordinary multipart fields also have a
-//! size limit. A file part is a ClickHouse external table, scoped to this one request.
+//! size limit. A file part is a ClickHouse external table, scoped to this one request. All large
+//! arrays of a request share one table, a column each in its single row, so a request sends the
+//! same few form fields however many arrays a large catalog binds.
 
 use reqwest::multipart::{Form, Part};
 use reqwest::RequestBuilder;
@@ -9,6 +11,8 @@ use reqwest::RequestBuilder;
 const INLINE_BYTES: usize = 48 * 1024;
 /// Stay below the HTTP form parser's field limit. ClickHouse concatenates repeated query fields.
 const QUERY_BYTES: usize = 64 * 1024;
+/// The external table that carries the moved arrays.
+const TABLE: &str = "_struct_arrays";
 
 /// Bound percent encoding (one to three bytes per byte) without first allocating a huge URL.
 fn fits(pairs: &[(&str, &str)]) -> bool {
@@ -50,20 +54,29 @@ pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -
     for chunk in statement.as_bytes().chunks(QUERY_BYTES) {
         form = form.part("query", Part::bytes(chunk.to_vec()));
     }
+    let (settings, row) = external(pairs, &types);
+    form = form.part(TABLE, Part::text(row).file_name("arrays.tsv"));
+    request.query(&settings).multipart(form)
+}
+
+/// The URL settings of a request whose arrays of a known type move into [`TABLE`], and that
+/// table's one row. Each array keeps its escaped TabSeparated spelling, the same as the bound
+/// parameter's, so a tab or newline inside a string never ends its column.
+fn external(pairs: &[(&str, &str)], types: &[Option<&str>]) -> (Vec<(String, String)>, String) {
     let mut settings = Vec::new();
+    let mut columns = Vec::new();
+    let mut row = Vec::new();
     for (index, (&(key, value), kind)) in pairs.iter().zip(types).enumerate() {
         if let Some(kind) = kind {
-            // A single row, one typed array. Its TabSeparated spelling is the same escaped
-            // array literal as the bound parameter, including quotes, tabs and newlines.
-            let table = format!("_struct_array_{index}");
-            settings.push((format!("{table}_format"), "TabSeparated".to_owned()));
-            settings.push((format!("{table}_structure"), format!("items {kind}")));
-            form = form.part(table, Part::text(value.to_owned()).file_name("array.tsv"));
+            columns.push(format!("a{index} {kind}"));
+            row.push(value);
         } else {
             settings.push((key.to_owned(), value.to_owned()));
         }
     }
-    request.query(&settings).multipart(form)
+    settings.push((format!("{TABLE}_format"), "TabSeparated".to_owned()));
+    settings.push((format!("{TABLE}_structure"), columns.join(", ")));
+    (settings, row.join("\t"))
 }
 
 /// Replace generated array placeholders, never quoted text. A repeated use reads the same table.
@@ -121,16 +134,14 @@ fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], types: &mut [Option<&'a str
         }) {
             statement.push_str(head);
             statement.push_str(&format!(
-                "(TraceId IN (SELECT arrayJoin(items) FROM _struct_array_{index}))"
+                "(TraceId IN (SELECT arrayJoin(a{index}) FROM {TABLE}))"
             ));
             i += TRACE.len();
         } else {
             statement.push_str(before);
             // Keep the array a scalar even on the right of IN, where a bare subquery
             // would instead mean a set containing one array.
-            statement.push_str(&format!(
-                "identity((SELECT items FROM _struct_array_{index}))"
-            ));
+            statement.push_str(&format!("identity((SELECT a{index} FROM {TABLE}))"));
         }
         start = i;
     }
@@ -149,7 +160,7 @@ mod tests {
         assert_eq!(statement_bytes(sql, &[("param_xs", &small)]), sql.len());
         let items: Vec<String> = (0..20_000).map(|n| n.to_string()).collect();
         let large = format!("[{}]", items.join(","));
-        let moved = "SELECT 1 WHERE has(identity((SELECT items FROM _struct_array_0)), number)";
+        let moved = "SELECT 1 WHERE has(identity((SELECT a0 FROM _struct_arrays)), number)";
         assert_eq!(statement_bytes(sql, &[("param_xs", &large)]), moved.len());
         // A large parameter no placeholder names stays in the URL, and the statement as it is.
         assert_eq!(statement_bytes("SELECT 1", &[("param_xs", &large)]), 8);
@@ -182,9 +193,26 @@ mod tests {
         assert_eq!(
             actual,
             format!(
-                "{untouched}WHERE NOT (TraceId IN (SELECT arrayJoin(items) FROM _struct_array_0)) \
-             AND has(identity((SELECT items FROM _struct_array_0)), ServiceName)"
+                "{untouched}WHERE NOT (TraceId IN (SELECT arrayJoin(a0) FROM _struct_arrays)) \
+             AND has(identity((SELECT a0 FROM _struct_arrays)), ServiceName)"
             )
         );
+    }
+
+    #[test]
+    fn every_moved_array_shares_one_external_table_however_many_there_are() {
+        let names: Vec<String> = (0..2_000).map(|n| format!("param_p{n}")).collect();
+        let mut pairs: Vec<(&str, &str)> = vec![("database", "telemetry")];
+        pairs.extend(names.iter().map(|name| (name.as_str(), "['a\\\tb']")));
+        let mut types = vec![Some("Array(String)"); pairs.len()];
+        types[0] = None;
+        let (settings, row) = external(&pairs, &types);
+        assert_eq!(settings.len(), 3);
+        assert_eq!(settings[0], ("database".to_owned(), "telemetry".to_owned()));
+        assert_eq!(settings[1].0, "_struct_arrays_format");
+        let structure = &settings[2].1;
+        assert!(structure.starts_with("a1 Array(String), a2 Array(String), "));
+        assert!(structure.ends_with(", a2000 Array(String)"));
+        assert_eq!(row.split("']\t['").count(), 2_000);
     }
 }
