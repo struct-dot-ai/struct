@@ -58,10 +58,11 @@
 //! that carries it, the names only the second carries included, and each event once.
 //!
 //! 16,384 event encodings of nine shared string names, each with one of the six severities, and
-//! an event of every 33rd. An unfiltered raw read binds the encodings' severity numbers with their
+//! an event of every 31st and of the last, so each severity has events, at early and late
+//! positions of the bound lists. An unfiltered raw read binds the encodings' severity numbers with their
 //! IDs, as listing them would put the statement past 64 KiB, and returns every event once with its
 //! exact severity number, severity text and attributes; a count filtered on each severity number
-//! counts exactly that severity's events.
+//! counts exactly that severity's events, each count above zero.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2277,7 +2278,8 @@ const SEVERITIES: [(&str, u8); 6] = [
 #[ignore]
 async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
     // 16,384 encodings of nine shared string names, each with a severity of its own, and one event
-    // of every 33rd, stored a minute ago, each a millisecond apart: an unfiltered read of every
+    // of every 31st and of the last, so each of the six severities has events, stored a minute ago,
+    // each a millisecond apart: an unfiltered read of every
     // field binds the severity numbers with the encoding numbers, as a statement listing them would
     // be past 64 KiB.
     let database = format!("{DATABASE}_severity");
@@ -2296,7 +2298,10 @@ async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
             (hex, u64::from_le_bytes(first))
         })
         .collect();
-    let stored: Vec<usize> = (0..SEVERITY_ENCODINGS).step_by(33).collect();
+    let stored: Vec<usize> = (0..SEVERITY_ENCODINGS)
+        .step_by(31)
+        .chain([SEVERITY_ENCODINGS - 1])
+        .collect();
     let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
     let fields = |n: usize| -> Vec<Spec> {
         (0..9)
@@ -2420,6 +2425,7 @@ async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
             .iter()
             .filter(|n| SEVERITIES[*n % SEVERITIES.len()].1 == number)
             .count();
+        assert!(want > 0, "{text} is stored");
         let got = page["result"]["rows"][0]["values"]["q"]
             .as_f64()
             .unwrap_or(0.0);
