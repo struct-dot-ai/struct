@@ -148,6 +148,9 @@ pub(super) struct HealthLane {
     counts: [AtomicUsize; HEALTH_COUNTS.len()],
     #[cfg(any(test, feature = "adapter-test-surface"))]
     pause: Pause,
+    /// Test surface: the next compression fails, once.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    fail_compress: AtomicBool,
 }
 
 /// Test surface: a step of the health sender's take where it stops until released, so a test
@@ -191,6 +194,14 @@ impl HealthLane {
         {
             counter.fetch_add(n, Ordering::Relaxed);
         }
+    }
+
+    fn compress(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(any(test, feature = "adapter-test-surface"))]
+        if self.fail_compress.swap(false, Ordering::Relaxed) {
+            return None;
+        }
+        gzip(raw)
     }
 }
 
@@ -317,6 +328,8 @@ impl EventQueue {
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             #[cfg(any(test, feature = "adapter-test-surface"))]
             pause: Pause::default(),
+            #[cfg(any(test, feature = "adapter-test-surface"))]
+            fail_compress: AtomicBool::new(false),
         });
     }
 
@@ -553,7 +566,8 @@ impl EventQueue {
         lane.pause.reach("compress");
         // Compressed before the lane's lock, so a loss is known while its records still pin their
         // plans: each lost record counts against its definition in a later batch's trailer.
-        let built = framed.and_then(|(body, carried)| gzip(&body).map(|body| (body, carried)));
+        let built =
+            framed.and_then(|(body, carried)| lane.compress(&body).map(|body| (body, carried)));
         let lost_plans = if built.is_none() {
             self.plans_of(&kept)
         } else {
@@ -909,6 +923,27 @@ impl EventQueue {
         }
     }
 
+    /// Test surface: while `deny` is set, no batch of the stream gets OS random bytes for its
+    /// seed, so none can be framed.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn deny_batch_seed(&self, deny: bool) {
+        self.compact.no_seed.store(deny, Ordering::Relaxed);
+    }
+
+    /// Test surface: the next health batch to be compressed fails compression and is lost.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn fail_next_health_compression(&self) {
+        if let Some(lane) = self.health.get() {
+            lane.fail_compress.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Test surface: how many plan slots health records still pin.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn health_pinned_slot_count(&self) -> usize {
+        self.health_pinned_slots().len()
+    }
+
     /// Test surface: waits up to `timeout` for the health sender to stop at its step.
     #[cfg(any(test, feature = "adapter-test-surface"))]
     pub fn health_paused(&self, timeout: Duration) -> bool {
@@ -1169,9 +1204,9 @@ mod tests {
         let (queue, slot, _) = lane(16, 512, LANE);
         assert!(queue.offer_health(&slot, &condition(&slot, 1)));
         // No random bytes for the batch seed: the record's batch can't be built, and it is lost.
-        queue.compact.no_seed.store(true, Ordering::Relaxed);
+        queue.deny_batch_seed(true);
         assert!(queue.take_health(Duration::ZERO).is_none());
-        queue.compact.no_seed.store(false, Ordering::Relaxed);
+        queue.deny_batch_seed(false);
         assert!(queue.offer_health(&slot, &condition(&slot, 2)));
         let stats = queue.stats();
         assert_eq!(
@@ -1186,17 +1221,146 @@ mod tests {
         let batch = take(&queue);
         let rows = decode(batch.body()).2;
         assert_eq!(rows.iter().map(|row| row.1).collect::<Vec<_>>(), [2]);
-        let body = raw(batch.body());
-        let parsed = struct_observation_codec::format2::parse(&body).unwrap();
-        let header = &parsed.header;
-        let id = slot.plan().encoding_id();
-        let lost: Vec<(String, u64)> = header
+        assert_eq!(
+            definition_counters(batch.body(), slot.plan().encoding_id()),
+            [("encode_failed".to_string(), 1)]
+        );
+        EventQueue::finish_health(&batch);
+    }
+
+    /// A batch trailer's per-definition counters for the definition `id`, as (reason, count).
+    fn definition_counters(body: &[u8], id: [u8; 32]) -> Vec<(String, u64)> {
+        let raw = raw(body);
+        let parsed = struct_observation_codec::format2::parse(&raw).unwrap();
+        parsed
+            .header
             .refusal_counters()
             .filter(|counter| counter.encoding_id == id)
             .map(|counter| (counter.reason.to_string(), counter.count))
-            .collect();
-        assert_eq!(lost, [("encode_failed".to_string(), 1)]);
-        EventQueue::finish_health(&batch);
+            .collect()
+    }
+
+    #[test]
+    fn a_compression_failure_loses_only_the_framed_records_each_counted_once_through_retirement() {
+        const BOUND: usize = 3 << 19;
+        let (queue, slot, event) = lane(
+            16,
+            512,
+            HealthLimits {
+                records: 512,
+                bytes: BOUND,
+                delay: Duration::ZERO,
+            },
+        );
+        let id = slot.plan().encoding_id();
+        // Filling the lane also refuses a record at its byte bound; only the losses matter here.
+        let failed = |body: &[u8]| {
+            definition_counters(body, id)
+                .into_iter()
+                .filter(|(reason, _)| reason == "encode_failed")
+                .map(|(_, count)| count)
+                .collect::<Vec<_>>()
+        };
+        let number = slot.slot();
+        let long = "k".repeat(4096);
+        let large = |sequence| {
+            slot.plan()
+                .builtin_record(&[
+                    V::Str(&long),
+                    V::Str(&long),
+                    V::Str("recovered"),
+                    V::Str(&long),
+                    V::Int(sequence),
+                    V::Int(0),
+                ])
+                .unwrap()
+        };
+        // More than one batch's bytes, so the codec leaves a suffix of the leased records out.
+        let mut offered = 0;
+        while offered < 512 && queue.offer_health(&slot, &large(offered)) {
+            offered += 1;
+        }
+        queue.pause_health_at(Some("compress"));
+        let taking = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.take_health(Duration::from_secs(5)))
+        };
+        assert!(queue.health_paused(Duration::from_secs(5)));
+        // The binding lets go while the batch is compressed: its records still pin the plan.
+        drop(slot);
+        queue.collect_retired_plans(true);
+        assert!(queue.health_pinned_slots().contains(&number));
+        queue.fail_next_health_compression();
+        queue.pause_health_at(None);
+        let first = taking.join().unwrap().expect("the suffix's first batch");
+        let lost = queue.stats()["health_encode_failed"];
+        let offered = usize::try_from(offered).unwrap();
+        assert!(lost > 1 && lost < offered, "lost {lost} of {offered}");
+        // The suffix leaves once, in order, each trailer counting every lost record once.
+        let mut seen = Vec::new();
+        let mut batch = Some(first);
+        while let Some(held) = batch {
+            assert_eq!(failed(held.body()), [lost as u64]);
+            seen.extend(decode(held.body()).2.into_iter().map(|(_, n)| n));
+            EventQueue::finish_health(&held);
+            batch = queue.take_health(Duration::from_millis(100));
+        }
+        let expected: Vec<i64> = (lost..offered).map(|n| i64::try_from(n).unwrap()).collect();
+        assert_eq!(seen, expected);
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats["health_encode_failed"],
+                stats["health_queued_records"],
+                stats["health_in_flight_records"],
+                stats["encode_failed"],
+            ),
+            (lost, 0, 0, 0)
+        );
+        assert!(queue.health_pinned_slots().is_empty());
+        // Freed now, the definition's counters retire: the next batch carries them, unchanged.
+        queue.collect_retired_plans(true);
+        assert!(capture(&queue, &event, 1));
+        let ring = queue
+            .take(Duration::from_secs(5))
+            .expect("the ring's batch");
+        assert_eq!(failed(ring.body()), [lost as u64]);
+        ring.finish();
+    }
+
+    #[test]
+    fn shutdown_while_a_failing_batch_is_compressed_counts_its_records_once_as_abandoned() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+        queue.pause_health_at(Some("compress"));
+        let taking = {
+            let queue = Arc::clone(&queue);
+            std::thread::spawn(move || queue.take_health(Duration::from_secs(5)).is_some())
+        };
+        assert!(queue.health_paused(Duration::from_secs(5)));
+        // The deadline: no sender holds the batch, so the lane counts its records.
+        assert_eq!(queue.abandon_claimed_health(), 0);
+        queue.fail_next_health_compression();
+        queue.pause_health_at(None);
+        assert!(!taking.join().unwrap());
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats["health_shutdown_abandoned"],
+                stats["health_encode_failed"],
+                stats["health_queued_records"],
+                stats["health_in_flight_records"],
+            ),
+            (2, 0, 0, 0)
+        );
+        assert!(queue.health_pinned_slots().is_empty());
+        let counted = slot.plan().counters.get().unwrap().snapshot();
+        let failed = super::super::CAUSES
+            .iter()
+            .position(|cause| *cause == "encode_failed")
+            .unwrap();
+        assert_eq!(counted[failed], 0);
     }
 
     #[test]
