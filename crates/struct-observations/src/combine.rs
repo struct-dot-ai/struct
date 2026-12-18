@@ -297,6 +297,7 @@ pub struct Combiner {
     jobs: mpsc::UnboundedSender<Job>,
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
+    object: Option<crate::object::ObjectWriter>,
 }
 
 impl Combiner {
@@ -305,6 +306,17 @@ impl Combiner {
         let (jobs, receiver) = mpsc::unbounded_channel();
         let (loaded_tx, loaded) = watch::channel(false);
         let seen = Arc::new(Mutex::new(Seen::new(combine.retain, combine.keep)));
+        if let Some(settings) = crate::object::ObjectSettings::from_env() {
+            tracing::info!(?settings.window, settings.max_bytes, settings.ack_after_upload, "scratch: event rows go to object storage");
+            let _ = loaded_tx.send(true);
+            drop(receiver);
+            return Self {
+                jobs,
+                seen,
+                loaded,
+                object: Some(crate::object::ObjectWriter::start(settings)),
+            };
+        }
         tokio::spawn(serve(
             clickhouse,
             receiver,
@@ -312,13 +324,39 @@ impl Combiner {
             loaded_tx,
             combine,
         ));
-        Self { jobs, seen, loaded }
+        Self {
+            jobs,
+            seen,
+            loaded,
+            object: None,
+        }
     }
 
     /// Store one batch's event rows once. Returns when they are stored, by this call or an
     /// earlier one with the same seed, or when the batch must be written separately. Cancelling
     /// it after the rows are handed over still marks the seed stored once their insert is.
     pub async fn write(&self, columns: &[(&'static str, &'static str)], rows: Rows) -> Written {
+        if let Some(object) = &self.object {
+            let seed = rows.seed;
+            let signature = signature(&rows.positions);
+            {
+                let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.forget_before(Instant::now());
+                if let Some(State::Stored(_, saved)) = seen.states.get(&seed) {
+                    if *saved == signature {
+                        return Written::Stored;
+                    }
+                }
+            }
+            if let Some(chunk) = crate::object::Chunk::parse(columns, &rows.rows, rows.count) {
+                drop(rows);
+                object.write(chunk).await;
+                let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                seen.acknowledge(seed, signature, Some(Instant::now()));
+                return Written::Stored;
+            }
+            tracing::warn!("scratch: rows not parsed for object storage; inserted instead");
+        }
         self.claim(columns, rows, true).await
     }
 

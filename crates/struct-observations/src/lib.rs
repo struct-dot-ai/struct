@@ -35,6 +35,7 @@ pub mod deadletter;
 pub mod definitions;
 pub mod installation;
 pub mod native;
+pub mod object;
 pub mod process;
 pub mod run;
 pub mod settings;

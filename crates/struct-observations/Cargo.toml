@@ -22,6 +22,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # The header's refusal counts and ages are written as OTLP metric points.
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "metrics", "logs", "trace"] }
 prost = "0.14"
+# Scratch: event rows as Parquet files in object storage.
+parquet = { version = "60", default-features = false, features = ["zstd"] }
 # Native Observation batches (format 2). Outside this directory until the existing crates move in.
 struct-observation-codec = { path = "../struct-observation-codec" }
 
