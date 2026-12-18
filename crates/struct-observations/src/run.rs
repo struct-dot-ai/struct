@@ -1005,7 +1005,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     let counts = Shared(Mutex::new(counts));
     let bounds = Bounds {
         definitions: ByteBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
-        unpacked: ByteBound::new(unpacked_bytes),
+        unpacked: ByteBound::new(unpacked_bytes).tracked(),
     };
     let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
     let mut in_flight = FuturesUnordered::new();
@@ -1162,6 +1162,7 @@ struct Bounds {
 pub struct ByteBound {
     kib: tokio::sync::Semaphore,
     total: u32,
+    track: bool,
 }
 
 impl ByteBound {
@@ -1170,16 +1171,37 @@ impl ByteBound {
         Self {
             kib: tokio::sync::Semaphore::new(total as usize),
             total,
+            track: false,
+        }
+    }
+
+    fn tracked(mut self) -> Self {
+        self.track = true;
+        crate::diag::UNPACKED_TOTAL_KIB.store(self.total as u64, std::sync::atomic::Ordering::Relaxed);
+        self.note();
+        self
+    }
+
+    fn note(&self) {
+        if self.track {
+            crate::diag::UNPACKED_FREE_KIB.store(self.kib.available_permits() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     /// Wait for `bytes` of room (all of it for more than there is).
     pub async fn reserve(&self, bytes: usize) -> Held<'_> {
         let kib = Self::kib(bytes, self.total);
+        if self.track {
+            crate::diag::UNPACKED_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         // The semaphore is never closed.
         if let Ok(permit) = self.kib.acquire_many(kib).await {
             permit.forget();
         }
+        if self.track {
+            crate::diag::UNPACKED_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.note();
         Held { bound: self, kib }
     }
 
@@ -1202,12 +1224,14 @@ impl Held<'_> {
         let keep = ByteBound::kib(bytes, self.bound.total).min(self.kib);
         self.bound.kib.add_permits((self.kib - keep) as usize);
         self.kib = keep;
+        self.bound.note();
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.bound.kib.add_permits(self.kib as usize);
+        self.bound.note();
     }
 }
 
@@ -1231,6 +1255,9 @@ where
     N: Counts<B::Context>,
 {
     if !batch.skipped() {
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::diag::BATCHES_IN_FLIGHT.fetch_add(1, Relaxed);
+        let began = std::time::Instant::now();
         handle(
             deployment,
             otlp,
@@ -1241,6 +1268,8 @@ where
             bounds,
         )
         .await;
+        crate::diag::BATCH_MAX_MS.fetch_max(began.elapsed().as_millis() as u64, Relaxed);
+        crate::diag::BATCHES_IN_FLIGHT.fetch_sub(1, Relaxed);
     }
     (place, batch)
 }

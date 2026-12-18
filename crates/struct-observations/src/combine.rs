@@ -764,6 +764,18 @@ pub(crate) async fn send_events(
 }
 
 async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
+    struct Open(Instant, usize);
+    impl Drop for Open {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            crate::diag::INSERTS_OPEN.fetch_sub(1, Relaxed);
+            crate::diag::INSERTS_DONE.fetch_add(1, Relaxed);
+            crate::diag::INSERT_ROWS.fetch_add(self.1 as u64, Relaxed);
+            crate::diag::INSERT_MAX_MS.fetch_max(self.0.elapsed().as_millis() as u64, Relaxed);
+        }
+    }
+    crate::diag::INSERTS_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _open = Open(Instant::now(), group.jobs.iter().map(|job| job.rows.count).sum());
     let started = Instant::now();
     let Group {
         jobs: group,

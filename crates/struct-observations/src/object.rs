@@ -302,12 +302,15 @@ impl ObjectWriter {
     /// Hold one batch's rows for a file. Returns once they are held (or uploaded, with "upload").
     pub async fn write(&self, chunk: Chunk) {
         let kib = (chunk.bytes().div_ceil(1024) as u32).clamp(1, self.kib_total);
+        let waited = std::time::Instant::now();
         let permit = self
             .room
             .clone()
             .acquire_many_owned(kib)
             .await
             .expect("object buffer open");
+        crate::diag::OBJ_WAIT_MAX_US.fetch_max(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::diag::OBJ_FREE_KIB.store(self.room.available_permits() as u64, Ordering::Relaxed);
         let (done, wait) = if self.ack_after_upload {
             let (tx, rx) = oneshot::channel();
             (Some(tx), Some(rx))

@@ -120,6 +120,47 @@ impl IngestRole {
                 .instrument(LogRole::Ingest.span()),
         )];
         background.extend(native_batches::watch(&state));
+        if let Some(ms) = std::env::var("STRUCT_SCRATCH_SAMPLE_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            let (state, queue) = (state.clone(), queue.clone());
+            background.push(tokio::spawn(async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                use struct_observations::diag as d;
+                let tick = 100.0 / 1000.0;
+                let _ = tick;
+                let mut every = tokio::time::interval(Duration::from_millis(ms));
+                let start = std::time::Instant::now();
+                loop {
+                    every.tick().await;
+                    let cpu = std::fs::read_to_string("/proc/self/stat").ok().and_then(|s| {
+                        let rest = &s[s.rfind(')')? + 2..];
+                        let f: Vec<&str> = rest.split(' ').collect();
+                        Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+                    }).unwrap_or(0);
+                    tracing::info!(
+                        target: "diag",
+                        t_ms = start.elapsed().as_millis() as u64,
+                        q = queue.as_ref().map_or(0, |q| q.queued_bytes()),
+                        req_free = state.request_permits.available_permits(),
+                        gzip_free = state.gzip_permits.available_permits(),
+                        check_free = state.native_check_permits.available_permits(),
+                        rqf = state.refused_queue_full.load(Relaxed),
+                        rcap = state.refused_at_capacity.load(Relaxed),
+                        unp_free = d::UNPACKED_FREE_KIB.load(Relaxed),
+                        unp_wait = d::UNPACKED_WAITERS.load(Relaxed),
+                        inflight = d::BATCHES_IN_FLIGHT.load(Relaxed),
+                        batch_max = d::BATCH_MAX_MS.swap(0, Relaxed),
+                        ins_open = d::INSERTS_OPEN.load(Relaxed),
+                        ins_max = d::INSERT_MAX_MS.swap(0, Relaxed),
+                        ins_done = d::INSERTS_DONE.load(Relaxed),
+                        ins_rows = d::INSERT_ROWS.load(Relaxed),
+                        obj_wait_us = d::OBJ_WAIT_MAX_US.swap(0, Relaxed),
+                        obj_free = d::OBJ_FREE_KIB.load(Relaxed),
+                        cpu_ticks = cpu,
+                        "diag sample"
+                    );
+                }
+            }));
+        }
         let consumer = {
             let _role = LogRole::Observations.span().entered();
             match (records, &kafka, &config.kafka) {
