@@ -167,7 +167,7 @@ class Delivery(unittest.TestCase):
         packet = dict(result=result, files=[file("cli/tests/routes.test.mjs")])
         self.assertIs(self.submit(**packet, prior_approval=True), True)
 
-    def test_head_change_before_approval_prevents_write(self):
+    def test_head_change_before_approval_only_comments_on_the_old_commit(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
                                           "url": "", "conclusion": "success"},
                                          {"name": "sdk / native-and-python", "app_id": 15368,
@@ -178,9 +178,55 @@ class Delivery(unittest.TestCase):
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
         with patch("run.delivery_files", return_value=packet), \
                 patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
-                patch("run.current_pr", side_effect=[PR, newer]), \
-                patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
-            run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
+                patch("run.current_pr", side_effect=[PR, newer, newer]), \
+                patch("run.GitHub") as api:
+            def send(number, fields):
+                self.assertEqual(fields["commit_id"], HEAD)
+                self.assertIn("The PR head changed", fields["body"])
+                return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+            self.assertEqual(run.deliver(api, command(), BOT, bundle, send, approvals=True), 7)
+
+    def test_revalidate_after_rendering(self):
+        from test_review import Service
+
+        for case in ("push", "role", "push-with-withdrawal", "push-with-failed-check"):
+            with self.subTest(case=case):
+                api = Service()
+                job = dict(url=JOB, conclusion="success")
+                api.checks = lambda head: [job.copy()] if head == HEAD else self.fail("Wrong checks")
+                event = command()
+                rev, metadata = run.review_context(api, event, BOT)
+                original = run.capture(api, rev, metadata), metadata
+                result = sample_result()
+                result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                render = run.payload
+
+                def change(*args, **kwargs):
+                    fields = render(*args, **kwargs)
+                    if case == "role":
+                        api.roles["owner"] = "write"
+                    else:
+                        api.pr["head"]["sha"] = "c" * 40
+                        if case == "push-with-withdrawal":
+                            api.pr["body"] = "I withdraw my earlier confirmation"
+                        if case == "push-with-failed-check":
+                            job["conclusion"] = "failure"
+                    return fields
+
+                def send(number, fields):
+                    self.assertEqual(fields["commit_id"], HEAD)
+                    self.assertIn("The PR head changed", fields["body"])
+                    return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+                with patch("run.payload", side_effect=change):
+                    if case == "push":
+                        self.assertEqual(run.deliver(api, event, BOT, bundle, send,
+                                                     approvals=True, snapshot=original), 7)
+                    else:
+                        with self.assertRaises(run.Skip):
+                            run.deliver(api, event, BOT, bundle, self.fail, approvals=True, snapshot=original)
 
     def test_clean_review_can_precede_ci_and_thread_resolution(self):
         from test_verdict import cell

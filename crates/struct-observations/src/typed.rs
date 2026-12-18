@@ -30,7 +30,9 @@ use struct_observation_codec::{
 /// The serialiser's version: bump it with any change to the bytes a batch writes. 2 adds span rows
 /// and span encodings' catalog columns; event rows and event catalog rows are unchanged.
 pub const SERIALISER_VERSION: u32 = 2;
-/// One insert's cap: whichever binds first.
+/// One batch's insert cap, whichever binds first: a batch's rows are split into inserts of at
+/// most these. A combined group of whole batches is bounded by its bytes and wait instead
+/// ([`crate::combine::Combine`]).
 pub const MAX_INSERT_BYTES: usize = 16 << 20;
 pub const MAX_INSERT_ROWS: usize = 65_536;
 /// Most record days (partitions of a typed table, `PARTITION BY toDate(Timestamp)`) one
@@ -147,14 +149,19 @@ pub fn rowbinary_string(text: &str) -> Vec<u8> {
 
 /// The `INSERT` statement for `table` with these columns, in the format the body uses.
 pub fn insert_statement(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
+    format!(
+        "{} FORMAT RowBinaryWithNamesAndTypes",
+        insert_into(database, table, columns)
+    )
+}
+
+/// `INSERT INTO` `table` with these columns' names, without a source or format.
+pub(crate) fn insert_into(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
     let names: Vec<String> = columns
         .iter()
         .map(|(name, _)| format!("`{name}`"))
         .collect();
-    format!(
-        "INSERT INTO `{database}`.`{table}` ({}) FORMAT RowBinaryWithNamesAndTypes",
-        names.join(", ")
-    )
+    format!("INSERT INTO `{database}`.`{table}` ({})", names.join(", "))
 }
 
 // ---------------------------------------------------------------------------------------------

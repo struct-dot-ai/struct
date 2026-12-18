@@ -12,7 +12,7 @@ import run
 import status
 from source import prepare_source
 from test_review import Service, command
-from test_verdict import file, sample_result
+from test_verdict import file, finding, sample_result
 
 
 GUIDE = "docs/self-hosting/backups-and-upgrades.md"
@@ -81,13 +81,35 @@ class Workflow(unittest.TestCase):
             git("commit", "--allow-empty", "-qm", "queued advance")
             base = git("rev-parse", "HEAD")
             for case in ("fresh", "push", "lost-check", "cancel", "unrelated-cached",
-                         "unrelated-refreshed", "overlap", "rewrite", "incomplete"):
+                         "unrelated-refreshed", "overlap", "push-after-analysis"):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
-            # The guide depends on both the smoke test and the lock implementation.
-            # Check a second pair whose only shared consumer is a trusted
-            # engineering page. A site-only edit must remain independent.
+            # The GitHub PR diff can shrink when main incorporates an ancestor
+            # between checkout and file collection. The pinned diff still counts.
+            git("switch", "--detach", "-q", base)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("line\n" * 1000)
+            git("add", "cli")
+            git("commit", "-qm", "ancestor")
+            ancestor = git("rev-parse", "HEAD")
+            with path.open("a") as out:
+                out.write("new\n")
+            git("commit", "-qam", "one more line")
+            large = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/pr/head", large)
+            git("switch", "--detach", "-q", base)
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "smaller-live-diff", advance=ancestor)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "missing-live-path", advance=ancestor)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "missing-decision-path", advance=ancestor)
+
+            # Advance main across shared consumers, including engineering rules.
+            # Each fixture exercises both cached and refreshed GitHub base SHAs.
             for reviewed, changed in (
                 (GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE),
                 (PYTHON_GUIDE, POLLER), (POLLER, PYTHON_GUIDE), (POLLER, SITE), (SITE, POLLER),
@@ -137,6 +159,16 @@ class Workflow(unittest.TestCase):
         api.pr["head"]["sha"] = head
         api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
+        smaller = case in ("smaller-live-diff", "missing-live-path", "missing-decision-path")
+        if smaller:
+            api.pr["base"]["sha"] = advance
+        if case in ("missing-live-path", "missing-decision-path"):
+            api.rows["pulls/3/files"][0]["filename"] = "cli/different.ts"
+        if case == "missing-decision-path":
+            api.rows["pulls/3/reviews"].append(dict(
+                id=7, user=dict(login="example[bot]", type="Bot"), commit_id=head,
+                state="APPROVED", body="",
+            ))
         if RELEASE in (reviewed, changed):
             patch_text = subprocess.check_output(
                 ["git", "diff", f"{base}...{head}", "--", reviewed], cwd=root, text=True,
@@ -182,35 +214,41 @@ class Workflow(unittest.TestCase):
                 api.pr["head"]["sha"] = "f" * 40
             outcome = {}
             if case != "cancel":
-                settings = dict(STRUCT_REVIEW_MODE="feedback", APP_SLUG="example", REVIEW_BASE=base)
+                mode = "approve" if smaller else "feedback"
+                settings = dict(STRUCT_REVIEW_MODE=mode,
+                                APP_SLUG="example", REVIEW_BASE=base)
                 outcome = stage(run.entrypoint, "collect", REVIEW_HEAD=start["target"], **settings)
                 if outcome.get("eligible"):
                     prepare_source(root, tmp)
                     self.assertEqual(json.loads((tmp / "pr.json").read_text())["base_sha"], base)
-                    (tmp / "codex-output.json").write_text(json.dumps(sample_result(base, head)))
+                    result = sample_result(base, head)
+                    if case == "missing-live-path":
+                        result["findings"] = [finding("INFO", reviewed)]
+                    if case == "missing-decision-path":
+                        result["decisions"] = [dict(
+                            key="timeout", kind="product", title="Timeout",
+                            before="Fixed", after="Configurable", confirmation_comment_id=0,
+                            confirmation_quote="", path=reviewed, line=1,
+                        )]
+                        result["requirements"][0].update(change="changed", decision_key="timeout")
+                    (tmp / "codex-output.json").write_text(json.dumps(result))
                     stage(run.entrypoint, "validate", **settings)
                     if case != "fresh":
                         api.main = advance or "e" * 40
                         if case.endswith("-refreshed"):
                             api.pr["base"]["sha"] = api.main
-                        for sha in (base, api.main):
-                            api.bases[f"compare/{sha}...{head}?per_page=1"] = event_sha
-                        delta = changed or ("cli/other.ts" if case == "overlap" else "web/app.ts")
-                        api.deltas[f"compare/{base}...{api.main}?per_page=1"] = dict(
-                            status="diverged" if case == "rewrite" else "ahead",
-                            merge_base_commit={"sha": base},
-                            files=[] if case == "incomplete" else [dict(
-                                file(delta), status="added" if changed and RELEASE not in (reviewed, changed) else "modified",
-                            )],
-                        )
-                    publish.return_value = dict(id=8, commit_id=head, state="COMMENTED")
+                        if case == "push-after-analysis":
+                            api.pr["head"]["sha"] = "f" * 40
+                        api.rows.pop("pulls/3/files")
+                    state = "CHANGES_REQUESTED" if case == "missing-decision-path" else "COMMENTED"
+                    publish.return_value = dict(id=8, commit_id=head, state=state)
                     outcome = stage(run.entrypoint, "deliver", REVIEW_TOKEN="fixture",
                                     ISSUED_APP_SLUG="example", **settings)
             stage(status.main, "finish", TARGET=start["target"], COMMENT_ID="80",
                   CHECK_ID=check.get("check", ""), REACTION_ID=start["reaction"],
                   BEGIN_RESULT="success", JOB_RESULT="cancelled" if case == "cancel" else "success",
                   REVIEW_STATE=outcome.get("review_state", ""), SKIP_CODE=outcome.get("skip_code", ""))
-            delivered = case == "fresh" or case.startswith(("unrelated-", "site-"))
+            delivered = case not in ("push", "lost-check", "cancel")
             self.assertIn(("DELETE", "issues/comments/80/reactions/71", {}), calls)
             self.assertEqual([p for m, p, _ in calls if m == "PATCH"], ["check-runs/100"])
             self.assertEqual([v["conclusion"] for m, _, v in calls if m == "PATCH"],
@@ -218,15 +256,25 @@ class Workflow(unittest.TestCase):
             if delivered:
                 publish.assert_called_once()
                 fields = publish.call_args.args[-1]
-                self.assertEqual((fields["commit_id"], fields["event"]), (head, "COMMENT"))
+                expected = "REQUEST_CHANGES" if case == "missing-decision-path" else "COMMENT"
+                self.assertEqual((fields["commit_id"], fields["event"]), (head, expected))
+                if case == "missing-decision-path":
+                    self.assertIn("I confirm P1.", fields["body"])
+                    self.assertIn("| Behavior verified |", fields["body"])
+                    self.assertFalse(fields["comments"])
                 self.assertIn(base, fields["body"])
+                if case == "smaller-live-diff":
+                    self.assertIn("The PR snapshot is incomplete", fields["body"])
+                if case == "missing-live-path":
+                    self.assertIn(result["findings"][0]["body"], fields["body"])
+                    self.assertIn("cli/test.ts L1", fields["body"])
+                    self.assertFalse(fields["comments"])
+                self.assertEqual("The PR head changed" in fields["body"], case == "push-after-analysis")
                 self.assertEqual(calls[-1][2], {"content": "+1"})
             else:
-                if case.startswith("related-"):
-                    self.assertEqual(outcome.get("skip_code"), "base")
                 publish.assert_not_called()
                 self.assertEqual(calls[-1][:2], ("POST", "issues/3/comments"))
-                reason = "cancelled" if case == "cancel" else "head" if case in ("push", "lost-check") else "base"
+                reason = "cancelled" if case == "cancel" else "head"
                 for expected in (status.REASONS[reason], "#issuecomment-80", "actions/runs/100"):
                     self.assertIn(expected, calls[-1][2]["body"])
             print(f"Review rehearsal {case} {reviewed} vs {changed} delivered={delivered} check=100 eyes=cleared")

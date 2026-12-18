@@ -351,7 +351,12 @@ def enable(sdk: "StructSDK", options: Mapping[str, Mapping[str, Any]]) -> None:
     signals = frozenset(
         name for name, owned in (("traces", owns_traces), ("metrics", owns_metrics), ("logs", owns_logs)) if owned
     )
-    _instrument_libraries(tracer_provider, metrics.get_meter_provider(), options, signals)
+    meter_provider = metrics.get_meter_provider()
+    _after_ddtrace_patches(
+        lambda: _instrument_libraries(tracer_provider, meter_provider, options, signals),
+        site="auto.instrument",
+        cancelled=lambda: sdk._activation_cancelled,
+    )
     if owns_traces and _enabled(options, AZURE_SDK):
         _safe(_instrument_azure_sdk, site="auto.azure_sdk")
     if owns_logs and _enabled(options, LOGGING):
@@ -634,6 +639,28 @@ def _ddtrace_instrumented() -> set[str]:
         return {"*"} if "ddtrace.bootstrap.sitecustomize" in sys.modules else set()
 
 
+def _after_ddtrace_patches(run: Callable[[], None], *, site: str, cancelled: Callable[[], bool]) -> None:
+    """Run ``run``, which asks ddtrace what it patched, once ddtrace can answer.
+
+    ``ddtrace-run`` imports the next ``sitecustomize`` (``opentelemetry-instrument``'s, which
+    starts Struct's zero-code distro) before its post-preload step patches libraries, so until
+    that step ddtrace reports nothing patched. Inside that import ``run`` waits for the step,
+    which follows the import before any app code, and is skipped if ``cancelled()`` by then
+    (the app shut Struct down); everywhere else it runs now."""
+    bootstrap = sys.modules.get("ddtrace.bootstrap.sitecustomize")
+    register = getattr(sys.modules.get("ddtrace.bootstrap.preload"), "register_post_preload", None)
+    if bootstrap is not None and not hasattr(bootstrap, "loaded") and callable(register):
+
+        def deferred() -> None:
+            if not cancelled():
+                run()
+
+        # Inside ddtrace's bootstrap nothing may escape: not a BaseException, nor a failing log handler.
+        register(lambda: _contain_logged(deferred, site=site))
+    else:
+        _safe(run, site=site)
+
+
 def _ddtrace_otel_signals() -> tuple[str, ...]:
     """The signals whose global OpenTelemetry provider ddtrace installed (``DD_METRICS_OTEL_ENABLED``
     from ddtrace 3.16, ``DD_LOGS_OTEL_ENABLED`` from 3.13), read from ddtrace's own record of having
@@ -677,6 +704,9 @@ def _instrument_one(
     instrumentor = instrumentor_class.__new__(instrumentor_class)
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
+    if entry_point.name == "django" and _django_settings_missing():
+        logger.warning(_DJANGO_SETTINGS_MISSING)
+        return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())
     else:
@@ -695,6 +725,24 @@ def _instrument_one(
         _quiet_aws_instrumentor(instrumentor)
     logger.info("Auto-instrumented: %s", entry_point.name)
     return True
+
+
+_DJANGO_SETTINGS_MISSING = (
+    "Struct records no Django spans: DJANGO_SETTINGS_MODULE was not set when Struct started, and "
+    "turning on Django tracing then would replace the app's settings with empty ones. Set "
+    "DJANGO_SETTINGS_MODULE in the process environment before the app starts."
+)
+
+
+def _django_settings_missing() -> bool:
+    """Whether Django has no settings yet. OpenTelemetry's Django instrumentor reads them when it is
+    turned on and, without them, configures Django with empty settings, which the app's own then
+    can't replace. Django's generated manage.py and wsgi.py name the settings module only once the
+    app runs, after a zero-code start or an early init(). Django is never imported here."""
+    if os.environ.get("DJANGO_SETTINGS_MODULE"):
+        return False
+    conf = sys.modules.get("django.conf")
+    return conf is None or not conf.settings.configured
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:

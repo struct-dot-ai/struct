@@ -47,6 +47,8 @@ fn configured_scope(settings: &Settings) -> (EvaluatorConfig, struct_ql::scope::
 pub struct BuiltEvaluator {
     pub evaluator: Arc<Evaluator>,
     pub band_trainer: Arc<BandTrainer>,
+    /// The alert card's mute menu clicks, taken with the evaluator's own sender.
+    pub clicks: crate::delivery::clicks::CardClicks,
 }
 
 impl BuiltEvaluator {

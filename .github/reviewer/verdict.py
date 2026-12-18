@@ -516,9 +516,18 @@ def evaluate(result, context, *, run_id=0):
             else:
                 require(f["start_line"] == f["line"] == 0)
         validated = True
-        if not result["complete"] or context.get("summary_only"):
+        if not result["complete"]:
             return partial_review(result, context, previous, run_id)
-        names, reasons, lines_changed = eligibility(context)
+        if context.get("summary_only"):
+            # With a complete Git review but no live anchors, keep questions,
+            # findings and the matrix while withholding automated approval.
+            if not context.get("pinned_paths"):
+                return partial_review(result, context, previous, run_id)
+            names = set(context["pinned_paths"])
+            reasons = ["GitHub did not supply a complete file list for inline comments."]
+            lines_changed = 0
+        else:
+            names, reasons, lines_changed = eligibility(context)
         oversized = lines_changed > 1000
         # History supplies context and stable display labels. Only this pass
         # determines which behaviors changed and which findings still apply.
@@ -538,6 +547,10 @@ def evaluate(result, context, *, run_id=0):
         questions = list(warnings)
         rows = matrix(result, previous, state, updates)
         inline, notes = findings(result, state, names, updates)
+        if context.get("summary_only"):
+            for item in inline:
+                notes.append(f"{item['body']} · {md(item['path'])} L{item['line']}")
+            inline = []
         # Count every current finding before splitting inline and deferred feedback.
         blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
         verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons or oversized else "APPROVE"

@@ -1215,6 +1215,52 @@ def test_init_never_imports_litellm_and_patches_when_the_host_does(case: str) ->
     assert "WARNING" not in result.stderr
 
 
+_SHUTDOWN_INSIDE_DDTRACE_RUN_BOOTSTRAP = textwrap.dedent(
+    """
+    import sys, types
+    from struct_sdk.core import StructSDK
+
+    # ddtrace-run's bootstrap while it imports the next sitecustomize: nothing patched yet,
+    # and the post-preload steps still to run.
+    post_preload = []
+    ddtrace = types.ModuleType("ddtrace")
+    monkey = types.ModuleType("ddtrace._monkey")
+    monkey._get_patched_modules = lambda: set()
+    bootstrap = types.ModuleType("ddtrace.bootstrap.sitecustomize")
+    preload = types.ModuleType("ddtrace.bootstrap.preload")
+    preload.register_post_preload = post_preload.append
+    sys.modules.update({m.__name__: m for m in (ddtrace, monkey, bootstrap, preload)})
+
+    sdk = StructSDK()
+    sdk.init(ingest_key="pk-test", endpoint="http://127.0.0.1:9", shutdown_timeout_seconds=0.1)
+    later = []
+    preload.register_post_preload(lambda: later.append("ddtrace's next step"))
+    sdk.shutdown()
+    import litellm
+
+    bootstrap.loaded = True
+    for step in post_preload:
+        step()
+
+    assert not getattr(litellm.completion, "__struct_wrapped__", False)
+    assert not getattr(litellm.acompletion, "__struct_wrapped__", False)
+    assert later == ["ddtrace's next step"], later
+    print("ok")
+    """
+)
+
+
+def test_shutting_down_inside_ddtrace_run_bootstrap_leaves_litellm_unwrapped() -> None:
+    result = subprocess.run(
+        [sys.executable, "-c", _SHUTDOWN_INSIDE_DDTRACE_RUN_BOOTSTRAP],
+        capture_output=True, text=True, timeout=180,
+        env={**os.environ, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.strip().endswith("ok")
+    assert "WARNING" not in result.stderr
+
+
 _IMPORT_LIFECYCLE = textwrap.dedent(
     """
     import importlib.abc, importlib.util, sys, threading

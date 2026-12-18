@@ -47,6 +47,20 @@ class ReleaseOutcome(unittest.TestCase):
         self.outcome(1, event="workflow_dispatch", WRITERS="success:skipped:skipped")
         self.outcome(1, event="workflow_dispatch", VERIFIED="failure")
 
+    def test_npm_receives_a_local_archive_not_a_github_shorthand(self):
+        publish = next(line for line in WORKFLOW.splitlines() if line.strip().startswith("npm publish "))
+        for name in ("struct-ai-sdk-1.2.3.tgz", "struct-ai-cli-1.2.3.tgz"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                dist = Path(tmp) / "dist"
+                dist.mkdir()
+                (dist / name).touch()
+                argument = subprocess.check_output(
+                    ["bash", "-c", 'npm() { printf "%s" "$2"; }\n' + publish],
+                    cwd=tmp,
+                    text=True,
+                )
+                self.assertEqual(argument, f"./dist/{name}")
+
     def test_release_requires_one_correct_writer(self):
         # A published release always publishes; no writer is a blocked release.
         self.outcome(1)
