@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
@@ -9,6 +10,7 @@ import threading
 import unittest
 
 SCRIPT = Path(__file__).with_name("ci_push_base.py")
+ALL = ("cli", "docs", "licenses", "native", "parity", "rust", "sdk", "stores", "web")
 
 
 def git(repo, *args):
@@ -193,6 +195,113 @@ class CliGuardTests(ApiCase):
             Path(self.repo, path).parent.mkdir(parents=True, exist_ok=True)
             Path(self.repo, path).write_text("{}")
         self.assertEqual(self.guard(""), (0, "enabled=true\n"))
+
+
+def concurrency(event, attempt, run_id, pr=None):
+    """Evaluate ci.yml's concurrency group and cancel-in-progress for one run.
+
+    GitHub's && and || return one of their operands, left to right; the expression only
+    uses comparisons, string literals, format() and these context values.
+    """
+    workflow = (SCRIPT.parents[1] / "workflows/ci.yml").read_text()
+    found = re.search(r"group: >-\n\s+\$\{\{ github.workflow \}\}-\$\{\{ (.*?) \}\}\n"
+                      r"  cancel-in-progress: \$\{\{ (.*?) \}\}\n", workflow, re.S)
+    values = {
+        "github.run_attempt != '1'": attempt != 1,
+        "github.run_id": str(run_id),
+        "github.event_name == 'pull_request'": event == "pull_request",
+        "github.event_name == 'push'": event == "push",
+        "format('pr-{0}', github.event.pull_request.number)": f"pr-{pr}",
+        "'main'": "main",
+    }
+    group = None
+    for term in " ".join(found[1].split()).split(" || "):
+        value = None
+        for operand in term.split(" && "):
+            value = values[operand]
+            if not value:
+                break
+        if value:
+            group = value
+            break
+    return f"CI-{group}", values[found[2]]
+
+
+class QueueTests(ApiCase):
+    """Main pushes queue in one group; the next run selects what replaced and failed runs changed."""
+
+    def test_groups(self):
+        self.assertEqual(concurrency("push", 1, 101), ("CI-main", False))
+        self.assertEqual(concurrency("push", 1, 102), ("CI-main", False))
+        # A retry has its own group, so it neither waits behind nor replaces automatic main runs.
+        self.assertEqual(concurrency("push", 2, 101), ("CI-101", False))
+        self.assertEqual(concurrency("pull_request", 1, 103, pr=7), ("CI-pr-7", True))
+        self.assertEqual(concurrency("pull_request", 2, 103, pr=7), ("CI-103", True))
+        self.assertEqual(concurrency("merge_group", 1, 104), ("CI-104", False))
+
+    def queue(self, pushes):
+        """GitHub's rule for a group without cancel-in-progress: one run runs, one waits, and a
+        newer waiting run replaces the older one. Returns each run's state when the last arrives."""
+        states, running, waiting = {}, None, None
+        for run in pushes:
+            group, cancel = concurrency("push", 1, run)
+            self.assertEqual((group, cancel), ("CI-main", False))
+            if running is None:
+                running, states[run] = run, "running"
+            else:
+                if waiting is not None:
+                    states[waiting] = "cancelled"
+                waiting, states[run] = run, "waiting"
+        return states
+
+    def selection(self, base):
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT.with_name("ci_scope.py"))], cwd=self.repo, check=True,
+            capture_output=True, text=True, env=dict(os.environ, GITHUB_EVENT_NAME="push", BASE=base),
+        )
+        return {line.split("=")[0] for line in result.stdout.split()
+                if line.endswith("=true") and line.split("=")[0] in ALL}
+
+    def test_a_replaced_native_change_is_selected_by_the_next_run(self):
+        native = {"licenses", "sdk", "parity", "native"}
+        for case in ("A passes", "A fails", "API error", "no successful run", "unrelated ancestry"):
+            with self.subTest(case=case):
+                git(self.repo, "rm", "-rq", "--ignore-unmatch", ".")
+                commits = {}
+                for name, path in (("P", "README.md"), ("A", "docs/x.md"), ("B", "sdks/native/native/src/lib.rs"),
+                                   ("C", "engineering/x.md")):
+                    Path(self.repo, path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(self.repo, path).write_text(name + case)
+                    git(self.repo, "add", "-A")
+                    git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", name)
+                    commits[name] = git(self.repo, "rev-parse", "HEAD")
+                # A (run 10) is running, B (run 20) waits, then C (run 30) arrives.
+                states = self.queue([10, 20, 30])
+                self.assertEqual(states, {10: "running", 20: "cancelled", 30: "waiting"})
+                # A finishes, never cancelled; C then starts and picks its comparison commit.
+                a = "failure" if case == "A fails" else "success"
+                self.status = 503 if case == "API error" else 200
+                history = [(5, commits["P"], "success"), (10, commits["A"], a), (20, commits["B"], "cancelled")]
+                if case == "no successful run":
+                    history = [(10, commits["A"], "failure"), (20, commits["B"], "cancelled")]
+                if case == "unrelated ancestry":
+                    history = [(10, "1" * 40, "success"), (20, commits["B"], "cancelled")]
+                self.runs = [{"id": run, "head_sha": sha, "status": "completed", "conclusion": conclusion}
+                             for run, sha, conclusion in history]
+                base, log = self.run_script(run_id=30)
+                expected = {"A passes": commits["A"], "A fails": commits["P"]}.get(case, "")
+                self.assertEqual(base, expected, log)
+                selected = self.selection(base)
+                self.assertTrue(native <= selected, selected)
+                if case == "A passes":
+                    self.assertEqual(selected, native)
+                elif case == "A fails":
+                    self.assertEqual(selected, native | {"docs", "cli"})
+                else:
+                    self.assertEqual(selected, set(ALL))
+                    self.assertIn("running every suite", log)
+                # Comparing with the previous push alone, as before, would miss B entirely.
+                self.assertEqual(self.selection(commits["B"]), set())
 
 
 if __name__ == "__main__":
