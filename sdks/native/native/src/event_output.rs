@@ -104,7 +104,7 @@ const USER_AGENT: &str = "struct-sdk-python-native";
 const HEALTH_RECORDS: usize = 16_384;
 const HEALTH_BYTES: usize = 4 * 1024 * 1024;
 /// How long a health record waits for the rest of its reporter pass, which offers its records
-/// together, before its batch leaves. The ring's longer delay would make every report wait.
+/// together, before its batch is due. The ring's longer delay would make every report wait.
 const HEALTH_DELAY: Duration = Duration::from_millis(50);
 const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
 const MAX_LAYOUTS: usize = 20000;

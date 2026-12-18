@@ -1905,7 +1905,13 @@ impl EventQueue {
         let (_, published, _) = self.ring.published();
         leases.flush_through = leases.flush_through.max(published);
         // Under `leases`, so concurrent marks take their two snapshots in one order.
-        let token = self.mark_health(published);
+        let token = self.mark_health(published, |position| {
+            self.ring.published().0 >= position
+                && leases
+                    .in_flight
+                    .first_key_value()
+                    .is_none_or(|(first, _)| *first >= position)
+        });
         self.wake.notify_all();
         drop(leases);
         usize::try_from(token).ok()

@@ -147,7 +147,8 @@ Health batches have no send gate. A host's withdrawal, permit and first-write fe
 data only, so health still reports while the data it describes is withheld. The lane's refusals
 are counted in its own `health_*` counts and against the record's definition in the trailer, not
 in the ring's admission refusals a host reports on its configuration request. Delivery status
-counts the health sender's latest success or failure with the data senders'.
+counts the health sender's latest success or failure with the data senders', ordered by when each
+happened.
 
 See the test `a_health_batch_is_sent_while_the_data_sender_waits_on_a_hung_receiver`.
 

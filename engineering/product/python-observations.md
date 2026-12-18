@@ -110,8 +110,10 @@ Verified by: [test_observation_health.py](../../sdks/python/tests/test_observati
 
 Native delivery queues condition records in a health lane of their own, up to 16,384 records and
 4 MiB, and sends them from a sender of their own. A report never waits behind captured data or its
-retries, and a full capture allowance never refuses one. A record waits at most 50 ms, or the ring's
-batching delay when that is shorter, for the rest of its pass before its batch leaves. The lane
+retries, and a full capture allowance never refuses one. A health batch becomes due once its oldest
+record has waited 50 ms, or the ring's batching delay when that is shorter. The one health sender
+sends batches in turn, so a due batch can still wait for an earlier health delivery and its
+retries. The lane
 refuses at its own bounds and counts each refusal: in the lane's `health_*` counts, as a processor
 loss in self-metrics (SDK-PY-107) and against the record's definition in the next batch trailer.
 The configuration request's admission refusals remain the capture ring's; its delivery status

@@ -1943,6 +1943,46 @@ fn a_health_failure_after_a_data_success_is_the_latest_answer_in_the_status() {
 }
 
 #[test]
+fn a_delayed_read_of_the_health_lane_keeps_its_newer_failure_the_latest_answer() {
+    let matcher: Matcher = Arc::new(|body: &[u8]| {
+        Some(if health_body(body) {
+            Reply::Status(400, None)
+        } else {
+            Reply::Status(200, None)
+        })
+    });
+    let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));
+    let (delivery, data, health) = lanes(&receiver, fast(), 1, fast());
+    data.push(b"data-1", 1);
+    assert!(eventually(Duration::from_secs(5), || count(
+        &delivery, "accepted"
+    ) == 1));
+    std::thread::sleep(Duration::from_millis(20));
+    health.push(b"health-1", 1);
+    assert!(eventually(Duration::from_secs(5), || health_count(
+        &delivery, "rejected"
+    ) == 1));
+    // The data lane read now, the health lane 100 ms later: its failure's age then exceeds the
+    // success's, though the failure came after it.
+    let mut read = delivery.stats();
+    std::thread::sleep(Duration::from_millis(100));
+    read.health = delivery.stats().health;
+    let (ok_age, failure_age) = (
+        read.success_age.unwrap(),
+        read.health.as_ref().unwrap().failure_age.unwrap(),
+    );
+    assert!(
+        failure_age > ok_age,
+        "failure {failure_age} s, success {ok_age} s"
+    );
+    let senders = status::senders(&read, crate::event_queue::monotonic_nanos());
+    assert_eq!(senders.failure.as_deref(), Some("http_400"));
+    let (ok, failed) = (senders.ok_age.unwrap(), senders.failure_age.unwrap());
+    assert!(failed < ok, "failure {failed} s ago, success {ok} s ago");
+    shut_quietly(&delivery);
+}
+
+#[test]
 fn finish_is_true_only_when_the_health_sender_ended_too() {
     let matcher: Matcher = Arc::new(|body: &[u8]| health_body(body).then_some(Reply::Hang));
     let receiver = Receiver::start_matching(vec![], Reply::Status(200, None), Some(matcher));

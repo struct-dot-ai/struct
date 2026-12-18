@@ -641,6 +641,10 @@ pub struct Stats {
     /// Seconds since the last accepted batch, the last failure, and the probe's answer.
     pub success_age: Option<f64>,
     pub failure_age: Option<f64>,
+    /// When those two happened, on `monotonic_nanos`: lanes read one after the other compare
+    /// these, as their ages come from different clock readings.
+    pub success_at: Option<u64>,
+    pub failure_at: Option<u64>,
     pub probe: Option<Result<(), Reason>>,
     pub counters: [(&'static str, u64); 6],
     /// The health lane's sender, read the same way, when the lane is on.
@@ -809,6 +813,8 @@ impl Shared {
             acceptance_unknown,
             rejection_unknown,
             last_failure,
+            success_at,
+            failure_at,
             success_age,
             failure_age,
             probe,
@@ -831,12 +837,25 @@ impl Shared {
                     tally.acceptance_unknown,
                     tally.rejection_unknown,
                     tally.last_failure,
+                    (success_at > 0).then_some(success_at),
+                    tally.last_failure.map(|_| failure_at),
                     age(now, success_at),
                     tally.last_failure.and(age(now, failure_at)),
                     tally.probe,
                 )
             }
-            Err(_) => (Vec::new(), Vec::new(), 0, 0, None, None, None, None),
+            Err(_) => (
+                Vec::new(),
+                Vec::new(),
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let running = threads
             .lock()
@@ -851,6 +870,8 @@ impl Shared {
             last_success_ms: self.last_success_ms.load(Ordering::Relaxed),
             success_age,
             failure_age,
+            success_at,
+            failure_at,
             probe,
             counters: [
                 ("attempts", self.attempts.load(Ordering::Relaxed)),
@@ -1042,6 +1063,8 @@ impl Delivery {
                 last_success_ms: 0,
                 success_age: None,
                 failure_age: None,
+                success_at: None,
+                failure_at: None,
                 probe: None,
                 counters: [
                     ("attempts", 0),
