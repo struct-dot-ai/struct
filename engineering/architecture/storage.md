@@ -273,15 +273,23 @@ travel in the request body, as other large parameters do: the ClickHouse reader 
 large arrays of one request as one external table, an array to a column in its single row, so a
 request sends the same few form fields however many arrays it binds. ClickHouse accepts 1,000
 fields in a request's URL by default; with one table for each array and two URL settings for each
-table, a read of 32,768 encodings, which binds hundreds of large arrays, passed that limit. Catalogs of 4,096
+table, a read of 32,768 encodings, which binds hundreds of large arrays, passed that limit. The
+compiler splits a long array into pieces of at most 96 KiB joined by `arrayConcat`, as
+clickhouse-connect sends parameters as form fields of limited size; the reader sends a call that
+joins only moved pieces of one type as one column holding the whole array. ClickHouse folds a
+concatenation of constants while it analyzes a statement, holding each piece and the whole many
+times over: with the pieces, the reads of 16,384 encodings below planned in 260 to 500 MB, and an
+unfiltered read of 32,768 needed 641 MiB, past the reader's 500 MB `max_memory_usage`. Catalogs of 4,096
 encodings of nine fields shared by name, of strings or of mixed types, and of 16,384, 32,768 and
 65,537 encodings of strings, compile in statements of under 72 KB;
 before, a read of 4,096 such string encodings was a statement of 993,962 bytes. On ClickHouse, 4,096 event
 encodings of nine shared fields read raw and through each-new-row checks with exact attributes, in
 the same order as a read of two encodings, in statements of at most about 34 KB. On ClickHouse,
-16,384 event encodings of nine shared strings, each with one of the six severities, read raw with
+32,768 event encodings of nine shared strings, each with one of the six severities, read raw with
 every field and return each event's exact severity number and text; a count filtered on each
-severity number counts exactly that severity's events. ClickHouse's query log counts bound values
+severity number counts exactly that severity's events; a read filtered by `EXISTS` and
+each-new-row checks from a cursor return every event once with its exact attributes. Each read
+stays within the reader's memory limit, the largest at about 140 MB. ClickHouse's query log counts bound values
 in a statement's length, so it shows some reads longer than the text that was sent.
 
 The compiler keeps statements small by binding lists and parameters, and ClickHouse enforces its
@@ -324,7 +332,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
-`a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly`,
+`reads_and_checks_of_32_768_event_encodings_return_each_severity_exactly`,
 `encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists`,
 `encodings_sharing_a_number_merge_their_lists_by_first_carrier`,
 `span_field_states_exists_follows_the_last_encoding_sharing_a_number`,
@@ -333,6 +341,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
 `every_moved_array_shares_one_external_table_however_many_there_are`,
+`a_split_array_moves_as_the_one_array_its_pieces_make`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.

@@ -57,12 +57,14 @@
 //! from a cursor return the same names and values both ways: each name from the first encoding
 //! that carries it, the names only the second carries included, and each event once.
 //!
-//! 16,384 event encodings of nine shared string names, each with one of the six severities, and
-//! an event of every 31st and of the last, so each severity has events, at early and late
-//! positions of the bound lists. An unfiltered raw read binds the encodings' severity numbers with their
-//! IDs, as listing them would put the statement past 64 KiB, and returns every event once with its
-//! exact severity number, severity text and attributes; a count filtered on each severity number
-//! counts exactly that severity's events, each count above zero.
+//! 32,768 event encodings of nine shared string names, each with one of the six severities, and
+//! an event of every 61st and of the last, so each severity has events, at early and late
+//! positions of the bound lists. An unfiltered raw read binds the encodings' severity numbers with
+//! their IDs, as listing them would put the statement past 64 KiB, and returns every event once
+//! with its exact severity number, severity text and attributes; a count filtered on each severity
+//! number counts exactly that severity's events, each count above zero. A read filtered by
+//! `EXISTS` on a shared field, and each-new-row checks from a cursor, return every event once with
+//! its exact attributes. Each read stays within the reader's memory limit while ClickHouse plans it.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2262,8 +2264,8 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         .unwrap();
 }
 
-/// The encodings of [`a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly`].
-const SEVERITY_ENCODINGS: usize = 16_384;
+/// The encodings of [`reads_and_checks_of_32_768_event_encodings_return_each_severity_exactly`].
+const SEVERITY_ENCODINGS: usize = 32_768;
 /// Each encoding's severity, by its number modulo six, and the number it reads as.
 const SEVERITIES: [(&str, u8); 6] = [
     ("trace", 1),
@@ -2276,9 +2278,9 @@ const SEVERITIES: [(&str, u8); 6] = [
 
 #[tokio::test]
 #[ignore]
-async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
-    // 16,384 encodings of nine shared string names, each with a severity of its own, and one event
-    // of every 31st and of the last, so each of the six severities has events, stored a minute ago,
+async fn reads_and_checks_of_32_768_event_encodings_return_each_severity_exactly() {
+    // 32,768 encodings of nine shared string names, each with a severity of its own, and one event
+    // of every 61st and of the last, so each of the six severities has events, stored a minute ago,
     // each a millisecond apart: an unfiltered read of every
     // field binds the severity numbers with the encoding numbers, as a statement listing them would
     // be past 64 KiB.
@@ -2299,7 +2301,7 @@ async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
         })
         .collect();
     let stored: Vec<usize> = (0..SEVERITY_ENCODINGS)
-        .step_by(31)
+        .step_by(61)
         .chain([SEVERITY_ENCODINGS - 1])
         .collect();
     let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
@@ -2431,6 +2433,59 @@ async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
             .unwrap_or(0.0);
         assert_eq!(got, want as f64, "{text}: {page}");
     }
+
+    // A read filtered by `EXISTS` on a shared field returns every event once.
+    let page = answer(
+        &telemetry,
+        now,
+        json!({"result": "raw", "queries": [{"name": "rows", "signal": "logs", "limit": 1000,
+               "filter": "shared.f8 EXISTS", "select": ["log.event_name", "attributes"]}]}),
+    )
+    .await;
+    let mut named: Vec<usize> = page["result"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let name = row["fields"]["log.event_name"].as_str().unwrap_or_default();
+            let n: usize = name.strip_prefix("severity.").unwrap().parse().unwrap();
+            assert_eq!(
+                row["fields"]["attributes"]["shared.f8"],
+                json!(format!("event {n} field 8")),
+                "{row}"
+            );
+            n
+        })
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, stored, "{page}");
+
+    // Each-new-row checks from a cursor emit every event once, with its exact attributes.
+    let mut cursor = Some(RowCursor {
+        ingested_at: micros(now - TimeDelta::minutes(15)),
+        row_hash: None,
+    });
+    let mut emitted = std::collections::BTreeSet::new();
+    let mut at = now;
+    loop {
+        at += TimeDelta::seconds(60);
+        let result = check_new_rows(&telemetry, at, cursor.clone()).await;
+        assert_eq!(result.error, None);
+        let rows = result.new_rows.unwrap();
+        if rows.rows.is_empty() {
+            break;
+        }
+        for row in &rows.rows {
+            let attributes = row_attributes(row);
+            let refs = &attributes["struct.capture.refs"];
+            let from = refs.find("severity.obs.").unwrap() + "severity.obs.".len();
+            let n: usize = refs[from..].split('"').next().unwrap().parse().unwrap();
+            assert_eq!(attributes["shared.f8"], format!("event {n} field 8"));
+            assert!(emitted.insert(n), "event {n} twice");
+        }
+        cursor = rows.cursor.clone();
+    }
+    assert_eq!(emitted.into_iter().collect::<Vec<_>>(), stored);
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
