@@ -1090,8 +1090,8 @@ impl<B> Drop for Lanes<'_, B> {
     fn drop(&mut self) {
         if let Some(combiner) = self.typed.clickhouse.combiner() {
             for (&partition, lane) in &self.lanes {
-                if lane.full {
-                    combiner.window_full(partition, false);
+                if lane.told.0 {
+                    combiner.window_full(partition, false, false);
                 }
             }
         }
