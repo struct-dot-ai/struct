@@ -28,7 +28,7 @@ row per record the Observation consumer refused or batch it parked, written by t
 there is no queue to send dead letters to. The cloud's consumer sends them to a queue instead, so
 the cloud derives no table from this file.
 
-`migrations/0042_observation_ids_uncompressed.sql` stores `TraceId` and `SpanId` in
+`migrations/0043_observation_ids_uncompressed.sql` stores `TraceId` and `SpanId` in
 `observation_events` without compression. They are random, so ZSTD stored them no smaller and
 only cost CPU on every insert and merge. The change applies to parts written from then on; parts
 already stored keep ZSTD until a merge rewrites them, so the migration rewrites nothing.
@@ -110,7 +110,7 @@ does nothing, as 25.8 builds no such statistics. A table whose settings already 
 `auto_statistics_types` is left as it is, so an operator can choose otherwise.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 800,000 events a
-second: with both this and the uncompressed IDs of migration 0042, 6 of 12 runs took the whole
+second: with both this and the uncompressed IDs of migration 0043, 6 of 12 runs took the whole
 load, against 0 of 12 before, and a merge cost 1.4 to 1.9 µs of CPU per event against 1.7 to 2.2.
 The table stored 39.19 bytes per event after a final merge, against 39.20.
 
