@@ -1,0 +1,25 @@
+[package]
+name = "object-read"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Scratch: compaction, trace index and readers for Observation event Parquet files in object storage"
+
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+chrono = "0.4"
+datafusion = "56"
+futures = "0.3"
+libc = "0.2"
+object_store = { version = "0.14.3", features = ["azure"] }
+parquet = { version = "60", features = ["async", "object_store"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+
+[profile.release]
+debug = 1

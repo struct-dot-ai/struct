@@ -1,0 +1,142 @@
+[
+ {
+  "trace": "F5C748525118F6463A0B576C3A3E0F10",
+  "ts": "2026-12-17 08:08:40.123500000",
+  "svc": "svc-0",
+  "present": true
+ },
+ {
+  "trace": "EB7BCA6133479EC6DC7552D188AEDCB8",
+  "ts": "2026-12-17 09:21:17.123500000",
+  "svc": "svc-1",
+  "present": true
+ },
+ {
+  "trace": "4496F1E1111A4B9A68644F445D2D3C90",
+  "ts": "2026-12-17 10:33:55.123500000",
+  "svc": "svc-0",
+  "present": true
+ },
+ {
+  "trace": "11CB31CD730DDB32C74C35C64A21AB6F",
+  "ts": "2026-12-17 11:46:33.123500000",
+  "svc": "svc-6",
+  "present": true
+ },
+ {
+  "trace": "C3FE89191B396047FE3DE109A438FFF9",
+  "ts": "2026-12-17 12:59:11.123500000",
+  "svc": "svc-5",
+  "present": true
+ },
+ {
+  "trace": "7153D2B58809769F970B6D8D8AA5E27C",
+  "ts": "2026-12-17 14:11:49.123500000",
+  "svc": "svc-4",
+  "present": true
+ },
+ {
+  "trace": "FE215334BD9B47223D38B64ED520086A",
+  "ts": "2026-12-17 15:24:27.123500000",
+  "svc": "svc-3",
+  "present": true
+ },
+ {
+  "trace": "3051E2B9D606C52192D907950EA28F5C",
+  "ts": "2026-12-17 16:37:05.123500000",
+  "svc": "svc-2",
+  "present": true
+ },
+ {
+  "trace": "4255A05CCD58AF32680574EEF7577AE5",
+  "ts": "2026-12-17 17:49:43.123500000",
+  "svc": "svc-1",
+  "present": true
+ },
+ {
+  "trace": "D668116D0417D6CF87BF857384EE0AE2",
+  "ts": "2026-12-17 19:02:21.123500000",
+  "svc": "svc-0",
+  "present": true
+ },
+ {
+  "trace": "4B16EDDB42E5AD27A73E987AEFBAB5F0",
+  "ts": "2026-12-17 20:14:58.123500000",
+  "svc": "svc-1",
+  "present": true
+ },
+ {
+  "trace": "2B27927BB6751E78A5A943E4A285A660",
+  "ts": "2026-12-17 21:27:36.123500000",
+  "svc": "svc-0",
+  "present": true
+ },
+ {
+  "trace": "8545011DECD2DF634E8646A15B0E6C33",
+  "ts": "2026-12-17 22:40:14.123500000",
+  "svc": "svc-6",
+  "present": true
+ },
+ {
+  "trace": "4CFFAB54A1EDA8F3B2FB70B49378B412",
+  "ts": "2026-12-17 23:52:52.123500000",
+  "svc": "svc-5",
+  "present": true
+ },
+ {
+  "trace": "F28B4579AD5B192965BC61BB3BAAB158",
+  "ts": "2026-12-18 01:05:30.123500000",
+  "svc": "svc-4",
+  "present": true
+ },
+ {
+  "trace": "9DF753A8BAF581EA32176999EBA37D4E",
+  "ts": "2026-12-18 02:18:08.123500000",
+  "svc": "svc-3",
+  "present": true
+ },
+ {
+  "trace": "A04571D4F4F153B52BCF6A97D5A3A3A9",
+  "ts": "2026-12-18 03:30:46.123500000",
+  "svc": "svc-2",
+  "present": true
+ },
+ {
+  "trace": "5B66148C1A36444157B87040EA08A614",
+  "ts": "2026-12-18 04:43:24.123500000",
+  "svc": "svc-1",
+  "present": true
+ },
+ {
+  "trace": "F9419A2FDDCEA2893A2B1E6D2CEF29E2",
+  "ts": "2026-12-18 05:56:02.123500000",
+  "svc": "svc-0",
+  "present": true
+ },
+ {
+  "trace": "56017A9D42C5BF03D46042C714B46189",
+  "ts": "2026-12-18 07:08:40.123500000",
+  "svc": "svc-6",
+  "present": true
+ },
+ {
+  "trace": "BDD640FB06671AD11C80317FA3B1799D",
+  "present": false
+ },
+ {
+  "trace": "23B8C1E9392456DE3EB13B9046685257",
+  "present": false
+ },
+ {
+  "trace": "BD9C66B3AD3C2D6D1A3D1FA7BC8960A9",
+  "present": false
+ },
+ {
+  "trace": "972A846916419F828B9D2434E465E150",
+  "present": false
+ },
+ {
+  "trace": "17FC695A07A0CA6E0822E8F36C031199",
+  "present": false
+ }
+]

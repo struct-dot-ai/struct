@@ -24,8 +24,7 @@ fn row_at(out: &mut Vec<u8>, i: u64, ts: i64, rng: &mut u64) {
             }
             ("EncodingId", _) => out.extend_from_slice(&(1000 + i % 3).to_le_bytes()),
             ("BindingId", _) | ("ResourceId", _) => out.extend_from_slice(&(77u64).to_le_bytes()),
-            ("Timestamp", _) => out
-                .extend_from_slice(&(1_797_578_000_000_000_000i64 + i as i64 * 1000).to_le_bytes()),
+            ("Timestamp", _) => out.extend_from_slice(&ts.to_le_bytes()),
             ("TraceId", _) | ("BatchSeed", _) => {
                 out.extend_from_slice(&next().to_le_bytes());
                 out.extend_from_slice(&next().to_le_bytes());
@@ -67,9 +66,12 @@ fn dataset(args: &[String]) {
     let per_file: usize = args[4].parse().unwrap();
     let start: i64 = args[5].parse().unwrap();
     let span: i64 = args[6].parse().unwrap();
-    let mut rng = 0x2545f4914f6cdd1du64;
-    let mut i = 0u64;
-    for f in 0..files {
+    let from: usize = std::env::var("FILES_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let to: usize = std::env::var("FILES_TO").ok().and_then(|v| v.parse().ok()).unwrap_or(files);
+    let mut i = (from * per_file) as u64;
+    for f in from..to.min(files) {
+        let mut rng = 0x2545f4914f6cdd1du64 ^ ((f as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15));
+        if rng == 0 { rng = 1; }
         let base = start + f as i64 * span;
         let mut chunks = Vec::new();
         let mut left = per_file;
@@ -88,14 +90,29 @@ fn dataset(args: &[String]) {
         let bloom = std::env::var("BLOOM").as_deref() == Ok("1");
         let (body, _, min_ts, _) = encode(&refs, 1, bloom, 1 << 20).expect("encode");
         let secs = (min_ts / 1_000_000_000) as u64;
-        let hour = (secs % 86_400) / 3600;
+        let (y, m, d, hour) = civil(secs);
         let path = dir.join(format!(
-            "hour={hour:02}/{min_ts:020}-dataset-{f:08}.parquet"
+            "dt={y:04}-{m:02}-{d:02}/hour={hour:02}/{min_ts:020}-dataset-{f:08}.parquet"
         ));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &body).unwrap();
     }
     println!("rows {i}");
+}
+
+fn civil(secs: u64) -> (i64, u32, u32, u32) {
+    let days = (secs / 86_400) as i64;
+    let hour = ((secs % 86_400) / 3600) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d, hour)
 }
 
 fn main() {
