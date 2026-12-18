@@ -406,9 +406,12 @@ a ClickHouse lock left by a dead process stops a start with its holder, since wh
 that clears it, which clears it only for that holder; that an Observation published through the API
 is built into PostgreSQL, pulled with an ingest key and kept across a restart; and that monitors,
 notification groups and telemetry are served from the stores and kept across a restart; and that
-combined event groups of more than 65,536 rows go as one Native insert and store every row once
-through a lost acknowledgement, an insert cut after its first record day, batches sent again to
-the same and to a restarted writer, and a writer stopped mid-group.
+combined event groups of more than 65,536 varied rows go as one Native insert, sorted by the
+table's key as they arrive and equal column by column to the same rows sent as RowBinary; that
+every row is stored once through a lost acknowledgement, an insert cut after its first record day,
+batches sent again, and a writer stopped while its insert is held at ClickHouse's door, with the
+full budget and with too little room for Native workspace; and that every insert permit and byte
+of the writer's budget is free again afterwards.
 
 ### The end-to-end proof
 
