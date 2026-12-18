@@ -103,7 +103,7 @@ No log line shows a password or a key.
 
 Without Kafka, Struct groups whole event batches for up to one second, stopping before the next batch would exceed 64 MiB or one quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever is smaller. Groups have no row-count limit. A batch larger than that threshold goes alone. Struct sends each group directly to ClickHouse, so the two flush settings above apply only to buffered inserts.
 
-The threshold bounds what a group collects, not each part ClickHouse writes, and parts can be smaller: a group that spans several days is written as one part per day, a smaller `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` makes smaller groups, and when the writer has no room to join batches, each goes as its own insert.
+The threshold bounds what a group collects, not each part ClickHouse writes, and parts can be smaller: a group that spans several days is written as one part per day, and a smaller `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` makes smaller groups.
 
 With no backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add further delay. So new events are usually searchable within about a second while the writer keeps up, and later during a backlog or while ClickHouse is unavailable.
 

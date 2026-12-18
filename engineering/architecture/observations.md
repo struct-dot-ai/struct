@@ -313,17 +313,22 @@ The migrations set `non_replicated_deduplication_window` for block deduplication
 Send the group in ClickHouse's `Native` column format, sorted by the table's key
 `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`. Rows equal on all four
 keep their arrival order, so the same rows always produce the same block. ClickHouse then neither
-parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
-Keep the output charged through retries. When space is unavailable, a column type is unsupported
-or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
-straight to RowBinary without waiting for more batches.
+parses rows nor sorts the part. Each batch's events are written by column as they are decoded, so
+the block gathers values without parsing rows. A column at its type's default (zero or the empty
+string) in every row of the group is left out of the block and of the insert's column list, and
+ClickHouse fills it with that same default; the events table declares no other default for these
+columns. The sort key's columns are always sent. Reserve the output and sorting workspace before
+building a block. Keep the output charged through retries. When space is unavailable, a column type
+is unsupported or a time is past the sort key's range, send the group as RowBinary, written from the
+same columns while it is sent, with the same bytes on every attempt. A single batch above the
+grouping threshold goes straight to RowBinary without waiting for more batches.
 
 A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
 retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
-depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group
-spans, and a batch sent alone when there is no room to join it makes its own. Large parts keep
+depend on partitions and encoding: ClickHouse writes one part per record day a group spans. Large
+parts keep
 ClickHouse's merge work, and so its disk writes, low. A group's batches stay
 charged to `STRUCT_INGEST_UNPACKED_BYTES` until its insert is answered, and its body and Native
 workspace to `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` (OBS-READ-6). A group never waits for room
@@ -339,7 +344,9 @@ Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 
 See `rows_come_out_by_column_in_the_tables_order`, `pieces_give_the_block_their_joined_rows_give`,
-`rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+`rows_that_do_not_parse_are_refused`, `a_dictionary_past_256_values_takes_wider_indexes`,
+`columns_default_in_every_batch_are_left_out` and
+`the_rowbinary_body_streams_the_rows_with_their_exact_length`.
 
 Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 
