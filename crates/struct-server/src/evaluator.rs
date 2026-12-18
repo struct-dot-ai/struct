@@ -10,7 +10,8 @@
 //!   Its drain is cut to fit the server's stop budget. What it has not finished then is picked up
 //!   again by the next start, or by another copy, once its leases run out.
 //! - **The alert card's chart** reads the monitor's series as the API's monitor chart reads it
-//!   (`GET /monitors/{id}/timeseries`, [`struct_api::routes::chart_series`]): with the API's own
+//!   (`GET /monitors/{id}/timeseries`, [`struct_api::routes::chart_series`], and a roll-up card's
+//!   groups with [`struct_api::routes::group_chart_series`]): with the API's own
 //!   state where this process serves the API, and otherwise with that state built for it on the same
 //!   stores. A template monitor's card is worded with its template's display name from the API's
 //!   template catalog ([`template_names`]).
@@ -156,6 +157,20 @@ impl ChartSeries for ApiSeries {
             )
             .await
             .map_err(|status| format!("the monitor's chart answered HTTP {status}"))
+        })
+    }
+
+    fn read_groups(
+        &self,
+        monitor_id: &str,
+        end: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'static>> {
+        let app = self.0.clone();
+        let monitor_id = monitor_id.to_string();
+        Box::pin(async move {
+            struct_api::routes::group_chart_series(&app, &monitor_id, end)
+                .await
+                .map_err(|status| format!("the monitor's chart answered HTTP {status}"))
         })
     }
 }

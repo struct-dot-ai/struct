@@ -24,7 +24,8 @@ pub async fn build(
 /// have no chart, and a template monitor's alert is the plain message.
 #[derive(Default)]
 pub struct CardSources {
-    /// Where an A card's chart reads its series; with none, cards have no chart.
+    /// Where an A card's chart reads its series, and a roll-up card its groups'; with none, cards
+    /// have no chart, and a roll-up card is worded without its groups' series.
     pub series: Option<Arc<dyn ChartSeries>>,
     /// The display name of each template the installation offers, by its id: a template
     /// monitor's card is worded with it.
@@ -143,6 +144,9 @@ pub async fn build_with(
     ));
     let mut sender = NativeSender::new(work, &schema, notifier, settings.web_url.clone())
         .with_template_names(template_names);
+    if let Some(series) = &series {
+        sender = sender.with_series(series.clone());
+    }
     match series {
         Some(series) => match struct_alerts_png::Font::load(&settings.slack_chart_font) {
             Ok(font) => sender = sender.with_charts(Charts::new(font, series)),
