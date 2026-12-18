@@ -85,12 +85,15 @@ jobs:
         env:
           STRUCT_DJANGO_REQUIRED: '1'
         run: uv run --locked --no-default-groups --group django pytest -q tests/test_django_settings.py
-      - name: Test ddtrace request isolation and OpenTelemetry forwarding
+      - name: Test ddtrace request isolation, OpenTelemetry forwarding and a zero-code start
         env:
           STRUCT_DDTRACE_REQUIRED: '1'
         run: |
+          contrib=$(uv run --locked python -c 'from importlib.metadata import version; print(version("opentelemetry-instrumentation"))')
           for version in 3.19.9 4.15.0 4.17.2; do
             uv run --locked --with "ddtrace==$version" pytest -q tests/test_ddtrace_own_requests.py tests/test_ddtrace_otel_copy.py
+            uv run --locked --with "ddtrace==$version" --with flask --with "opentelemetry-instrumentation-flask==$contrib" \
+              pytest -q tests/test_ddtrace_zero_code_start.py
           done
 
   compiled-python:

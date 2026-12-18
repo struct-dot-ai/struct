@@ -882,9 +882,11 @@ struct_sdk.struct.init(ingest_key="pk-...")  # sees the reader and adds no secon
 
 ### Datadog ddtrace
 
-Under `ddtrace-run`, Struct leaves the libraries ddtrace patches to it, and
-`urllib3` beneath `requests` or `botocore`, to avoid duplicate spans and
-conflicting trace headers, and logs one INFO line listing them. AWS clients
+Under `ddtrace-run`, including a zero-code start in front of it
+(`opentelemetry-instrument ddtrace-run …`), Struct leaves the libraries
+ddtrace patches to it, and `urllib3` beneath `requests` or `botocore`, to
+avoid duplicate spans and conflicting trace headers, and logs one INFO line
+listing them. AWS clients
 are the exception: Struct still records every botocore and aiobotocore
 operation, and the AWS instrumentors it turns on propagate nothing (no trace
 header, nothing in SNS message attributes or Lambda payloads), so Datadog's
