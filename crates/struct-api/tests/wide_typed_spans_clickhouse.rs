@@ -40,6 +40,15 @@
 //! - The span rollups' source and the query route read the same name and the same eight rollup
 //!   dimensions of single and merged spans whose dimensions sit in every type of slot, in the head,
 //!   the tail and the last field, in every state, and as statics.
+//! - Two nine-field span encodings whose IDs share their first eight bytes, the first named by its
+//!   ninth field and the second by a literal: a span of one or two contributions with its ninth
+//!   field null returns the second's field states and refs, as span metadata takes the last
+//!   encoding with a number, and `EXISTS` and `NOT EXISTS` count it 1 and 0, in reads with an
+//!   expression a name and from lists.
+//! - A catalog of 65,537 span encodings, one of long names whose field states could pass 16 KiB:
+//!   spans of a fieldless creator and an update at the 65,535th, 65,536th or 65,537th place,
+//!   sending `short` missing, read `{"short":"missing"}`, and `EXISTS` and `NOT EXISTS` count each
+//!   1 and 0, every read within its memory and time limits.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -86,6 +95,9 @@ struct Encoding {
     literal: Option<&'static str>,
     /// Whether its ID makes a 20-digit `EncodingId`.
     long_id: bool,
+    /// The ID's last byte, when it differs from the usual one: the ID then shares its first eight
+    /// bytes, and so its `EncodingId`, with that of the encoding of the same seed.
+    last_byte: Option<u8>,
 }
 
 impl Encoding {
@@ -118,15 +130,21 @@ impl Encoding {
             statics: Vec::new(),
             literal: None,
             long_id: false,
+            last_byte: None,
         }
     }
 
     fn id(&self) -> (String, u64) {
-        if self.long_id {
+        let (mut id, number) = if self.long_id {
             long_encoding_id(self.seed as usize)
         } else {
             encoding_id(self.seed as usize)
+        };
+        if let Some(byte) = self.last_byte {
+            id.truncate(id.len() - 2);
+            id.push_str(&format!("{byte:02x}"));
         }
+        (id, number)
     }
 
     fn number(&self) -> u64 {
@@ -3194,6 +3212,272 @@ async fn the_rollup_source_reads_every_dimension_type_and_state_as_the_query_rou
     }
     // Most dimensions hold a value; the rest are unusable, empty or absent.
     assert!(captured > 4 * source.len(), "{captured}");
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn span_field_states_exists_follows_the_last_encoding_sharing_a_number() {
+    for merged in [false, true] {
+        spans_sharing_a_number(merged).await;
+    }
+}
+
+/// Two nine-field span encodings whose IDs share their first eight bytes, so their rows share one
+/// `EncodingId`: the first names its spans by its ninth field, the second by a literal and holds
+/// an ordinary attribute at its ninth. A span of that number, of one contribution or of two, has
+/// its ninth field null. Its metadata takes the field states and refs of the last of the two, so
+/// the field states name the second's ninth field, and `EXISTS` and `NOT EXISTS` agree, in reads
+/// with an expression a name (beside one encoding of long names) and from lists (beside six).
+async fn spans_sharing_a_number(merged: bool) {
+    let label = if merged { "merged" } else { "single" };
+    let database = format!("{DATABASE}_sharing_{label}");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    let named = Encoding::new(241, "shn", "span", 9, &[], Some(8));
+    let mut literal = Encoding::new(241, "shl", "span", 9, &[], None);
+    literal.literal = Some("shared literal");
+    literal.last_byte = Some(0x5b);
+    assert_eq!(named.number(), literal.number());
+    assert_ne!(named.id().0, literal.id().0);
+    let fillers: Vec<Encoding> = ["fa", "fb", "fc", "fd", "fe", "ff"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, label)| {
+            let mut filler = long_names(label, "span", 1, true);
+            filler.seed = 242 + index as u8;
+            filler
+        })
+        .collect();
+    // StatePack 0 and TailStates [2]: every head field captured and the ninth null.
+    let values = literal.values(&[("shl.f008", "", 2)]);
+    let contributions: u16 = if merged { 2 } else { 1 };
+    let spans: Vec<String> = (0..contributions)
+        .map(|index| {
+            span_row(
+                &literal,
+                at + TimeDelta::seconds(i64::from(index)),
+                0x0f01,
+                index as u8,
+                contributions,
+                1_000,
+                "complete",
+                &values,
+            )
+        })
+        .collect();
+    let mut stored: Vec<&Encoding> = vec![&named, &literal];
+    stored.extend(&fillers);
+    store(&admin, &database, &stored, &[], &spans).await;
+    let telemetry = |fillers_read: usize| {
+        let definitions: Vec<(String, String)> = [&named, &literal]
+            .into_iter()
+            .chain(fillers.iter().take(fillers_read))
+            .map(|e| (e.id().0, e.definition()))
+            .collect();
+        let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+        Telemetry::new(Arc::new(reader))
+            .with_encodings(Arc::new(StoredEncodings::new(1, definitions)))
+    };
+    let expected_states = states_text(&[("shl.f008", 2)]);
+
+    let mut reads = Vec::new();
+    for (fillers_read, lists) in [(1, false), (fillers.len(), true)] {
+        let telemetry = telemetry(fillers_read);
+        let since = server_now(&admin).await;
+        let rows = raw(&telemetry, at, "traces", "service.name = 'wide-shop'").await;
+        assert_eq!(rows.len(), 1, "{label}, {fillers_read}: {rows:?}");
+        let attributes = &rows[0].1;
+        assert_eq!(
+            attributes.get("struct.capture.field_states"),
+            Some(&expected_states),
+            "{label}, {fillers_read}"
+        );
+        let refs = &attributes["struct.capture.refs"];
+        assert!(
+            refs.contains("\"definition_id\":\"def_shl\"") && !refs.contains("def_shn"),
+            "{refs}"
+        );
+        for (test, want) in [("EXISTS", 1.0), ("NOT EXISTS", 0.0)] {
+            let filter = format!("struct.capture.field_states {test}");
+            assert_eq!(
+                count(&telemetry, at, "traces", &filter).await,
+                want,
+                "{label}, {fillers_read}: {filter}"
+            );
+            let found = raw(&telemetry, at, "traces", &filter).await;
+            assert_eq!(
+                found.len() as f64,
+                want,
+                "{label}, {fillers_read}: raw {filter}"
+            );
+        }
+        let logged = reads_since(&admin, &database, &since).await;
+        assert_within_limits(&logged);
+        let listed: Vec<Since> = admin
+            .rows(
+                &format!(
+                    "SELECT toString(count()) AS at FROM system.query_log \
+                     WHERE type = 'QueryFinish' AND has(databases, '{database}') \
+                     AND event_time_microseconds >= toDateTime64('{since}', 6) \
+                     AND position(query, 'arraySlice(') > 0"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            listed[0].at != "0",
+            lists,
+            "{label}, {fillers_read}: {logged:#?}"
+        );
+        reads.push(rows);
+    }
+    assert_eq!(reads[0], reads[1], "{label}");
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The catalog ordinals of the three boundary updates of
+/// [`span_field_states_read_past_65_536_encodings`].
+const BOUNDARY_ORDINALS: [usize; 3] = [65_535, 65_536, 65_537];
+const BOUNDARY_NAMES: [&str; 3] = ["boundary 65535", "boundary 65536", "boundary 65537"];
+
+/// A span encoding with no fields, named by a literal, whose ID is the `index`-th of its own.
+fn fieldless_definition(index: usize) -> (String, String) {
+    let mut bytes = [0u8; 32];
+    bytes[..4].copy_from_slice(&(index as u32).to_le_bytes());
+    bytes[4] = 0xf1;
+    bytes[31] = 0x77;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let definition = json!({
+        "definition_id": format!("def_fieldless_{index}"),
+        "fields": [],
+        "kind": "span",
+        "output_id": format!("out_fieldless_{index}"),
+        "span_kind": "internal",
+        "span_name": {"literal": format!("fieldless {index}")},
+        "static": [],
+        "version": 1,
+    });
+    (id, definition.to_string())
+}
+
+#[tokio::test]
+#[ignore]
+async fn span_field_states_read_past_65_536_encodings() {
+    // A catalog of 65,537 span encodings: an unused one of long names whose field states could
+    // pass 16 KiB, so a span of several contributions sizes its merged map, three fieldless
+    // creators named by literals, fieldless fillers, and three updates of one string field,
+    // `short`, at the 65,535th, 65,536th and 65,537th place. Each update's span sends `short`
+    // missing.
+    let database = format!("{DATABASE}_ordinals");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let at = minute_ago();
+    let mut long = long_names("lz", "span", 1, true);
+    long.seed = 246;
+    let creators: Vec<Encoding> = BOUNDARY_NAMES
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let mut creator = Encoding::new(247 + index as u8, "bc", "span", 0, &[], None);
+            creator.literal = Some(name);
+            creator
+        })
+        .collect();
+    let updates: Vec<Encoding> = (0..3)
+        .map(|index| Encoding::new(250 + index as u8, "bu", "span", 1, &[(0, "short")], None))
+        .collect();
+    let mut spans = Vec::new();
+    for (index, (creator, update)) in creators.iter().zip(&updates).enumerate() {
+        let span = 0x0d01 + index as u64;
+        spans.push(span_row(
+            creator,
+            at,
+            span,
+            0,
+            2,
+            1_000,
+            "complete",
+            &creator.values(&[]),
+        ));
+        spans.push(span_row(
+            update,
+            at,
+            span,
+            1,
+            2,
+            1_000,
+            "complete",
+            &update.values(&[("short", "", 1)]),
+        ));
+    }
+    let mut stored: Vec<&Encoding> = vec![&long];
+    stored.extend(&creators);
+    stored.extend(&updates);
+    store(&admin, &database, &stored, &[], &spans).await;
+    let mut definitions: Vec<(String, String)> = [&long]
+        .into_iter()
+        .chain(&creators)
+        .map(|e| (e.id().0, e.definition()))
+        .collect();
+    let fillers = BOUNDARY_ORDINALS[0] - 1 - definitions.len();
+    definitions.extend((0..fillers).map(fieldless_definition));
+    definitions.extend(updates.iter().map(|e| (e.id().0, e.definition())));
+    assert_eq!(definitions.len(), BOUNDARY_ORDINALS[2]);
+    for (update, ordinal) in updates.iter().zip(BOUNDARY_ORDINALS) {
+        let place = definitions
+            .iter()
+            .position(|(id, _)| *id == update.id().0)
+            .unwrap();
+        assert_eq!(place + 1, ordinal);
+    }
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, definitions)));
+    let missing = states_text(&[("short", 1)]);
+
+    let since = server_now(&admin).await;
+    for name in BOUNDARY_NAMES {
+        let filter = format!("span.name = '{name}'");
+        let rows = raw(&telemetry, at, "traces", &filter).await;
+        assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+        assert_eq!(
+            rows[0].1.get("struct.capture.field_states"),
+            Some(&missing),
+            "{name}"
+        );
+        for (test, want) in [("EXISTS", 1.0), ("NOT EXISTS", 0.0)] {
+            let both = format!("{filter} AND struct.capture.field_states {test}");
+            assert_eq!(count(&telemetry, at, "traces", &both).await, want, "{both}");
+            let found = raw(&telemetry, at, "traces", &both).await;
+            assert_eq!(found.len() as f64, want, "raw {both}");
+        }
+    }
+    // Every read finished within its memory and time limits; ClickHouse accepted each statement
+    // under its own `max_query_size`. The logged length counts the bound encoding numbers, so it
+    // isn't the statement's size.
+    let logged = reads_since(&admin, &database, &since).await;
+    assert!(logged.len() >= 12, "{logged:#?}");
+    for read in &logged {
+        assert_eq!(read.kind, "QueryFinish", "{read:?}");
+        assert!(read.limit > 0 && read.timeout > 0, "{read:?}");
+        assert!(read.memory < read.limit, "{read:?}");
+        assert!(read.duration_ms < read.timeout * 1_000, "{read:?}");
+    }
+    let largest = logged.iter().map(|r| r.duration_ms).max().unwrap();
+    let memory = logged.iter().map(|r| r.memory).max().unwrap();
+    eprintln!(
+        "{} reads, the slowest {largest} ms, the most memory {memory} bytes",
+        logged.len()
+    );
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
