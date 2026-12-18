@@ -115,10 +115,10 @@ record has waited 50 ms, or the ring's batching delay when that is shorter. The 
 sends batches in turn, so a due batch can still wait for an earlier health delivery and its
 retries. The lane
 refuses at its own bounds and counts each refusal in the lane's `health_*` counts, as a processor
-loss in self-metrics (SDK-PY-107) and against the record's definition in the next batch trailer. A
-record lost because its batch can't be built is counted in the lane's `health_*` counts and against
-its definition in the next batch trailer too; self-metrics count it as processed, with the exporter
-error `encode_failed`.
+loss in self-metrics (SDK-PY-107) and against the record's definition in a subsequent batch
+trailer, subject to the trailer's counter limit. A record lost because its batch can't be built is
+counted in the lane's `health_*` counts and against its definition in a subsequent batch trailer
+too; self-metrics count it as processed, with the exporter error `encode_failed`.
 The configuration request's admission refusals remain the capture ring's; its delivery status
 counts the health sender's answers with the data sender's.
 
