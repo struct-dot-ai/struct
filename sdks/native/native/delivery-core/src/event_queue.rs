@@ -1909,8 +1909,20 @@ impl EventQueue {
             .in_flight
             .first_key_value()
             .map_or(read, |(first, _)| read.min(*first));
+        // A ring position before which everything can settle at once: where a batch in flight
+        // starts, or what is not read yet. Batches read later start at `read` or after it.
+        let ring_next = |position: u64| {
+            if position > read {
+                return position;
+            }
+            leases
+                .in_flight
+                .range(position..)
+                .next()
+                .map_or(read, |(first, _)| (*first).min(read))
+        };
         // Under `leases`, so concurrent marks take their two snapshots in one order.
-        let token = self.mark_health(published, ring_settled);
+        let token = self.mark_health(published, ring_settled, ring_next);
         self.wake.notify_all();
         drop(leases);
         usize::try_from(token).ok()

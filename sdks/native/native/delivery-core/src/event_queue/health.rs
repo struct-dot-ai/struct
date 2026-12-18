@@ -77,17 +77,14 @@ struct Queued {
     body: Vec<u8>,
 }
 
-/// One `mark` snapshot: its token and its health part; the ring part is the rest.
+/// What `wait` needs for the `mark` tokens from `first` to `last`: everything in the ring before
+/// `ring`, and every health record numbered below `health`, settled.
 #[derive(Clone, Copy)]
-struct Snapshot {
-    token: u64,
+struct Targets {
+    first: u64,
+    last: u64,
+    ring: u64,
     health: u64,
-}
-
-impl Snapshot {
-    fn ring(self) -> u64 {
-        self.token.saturating_sub(self.health)
-    }
 }
 
 /// A batch being built, or built and not yet settled.
@@ -106,13 +103,12 @@ struct State {
     /// against the lane's bounds, since those the codec leaves out go back to the queue.
     leased_records: usize,
     leased_bytes: usize,
-    /// The `mark` snapshots not yet settled, oldest first, and the last settled one before them.
-    /// Both parts of a token only grow, so the snapshots lie on one path that steps up in ring
-    /// position or health count. Of three in a row with the same ring or health part, the middle
-    /// one is dropped: every token between the other two has that same part, so it is still
-    /// known exactly. What remains is bounded by the records still to settle in the ring and in
-    /// the lane, which their own bounds limit.
-    marks: VecDeque<Snapshot>,
+    /// What the `mark` tokens not yet settled wait for, oldest first. Each target is moved up to
+    /// the next point everything before which can settle at once: a batch still in flight
+    /// starts there, or it is the next record not yet taken. Neighbours that then wait for the
+    /// same are one entry. So what is kept is bounded by the batches in flight and the records
+    /// still queued, in the ring and in the lane.
+    marks: VecDeque<Targets>,
     /// Every token at or below this names a snapshot that has settled.
     settled_through: u64,
     /// The plan slots that records waiting or being framed name, with how many name each. The
@@ -731,9 +727,15 @@ impl EventQueue {
     /// `mark`'s token for the ring position `published`: with the lane on, a flush also covers
     /// every health record offered so far, and the token adds their count. Both parts only
     /// grow, so a token names one snapshot of both, which the lane keeps for `wait` until it
-    /// settles. `ring_settled` is the ring position everything before which has settled.
-    /// Without the lane, the ring position itself.
-    pub(super) fn mark_health(&self, published: u64, ring_settled: u64) -> u64 {
+    /// settles. `ring_settled` is the ring position everything before which has settled, and
+    /// `ring_next(position)` the next point at or after `position` everything before which can
+    /// settle at once. Without the lane, the ring position itself.
+    pub(super) fn mark_health(
+        &self,
+        published: u64,
+        ring_settled: u64,
+        ring_next: impl Fn(u64) -> u64,
+    ) -> u64 {
         let Some(lane) = self.health.get() else {
             return published;
         };
@@ -743,62 +745,62 @@ impl EventQueue {
         let health = state.next;
         state.flush_through = state.flush_through.max(health);
         let token = published.saturating_add(health);
-        let state = &mut *state;
-        let health_settled = state.pending_from();
-        let marks = &mut state.marks;
-        if marks.back().is_none_or(|last| last.token < token) {
-            marks.push_back(Snapshot { token, health });
-            let tail = marks.len();
-            if let (Some(a), Some(b), Some(c)) = (
-                tail.checked_sub(3).and_then(|at| marks.get(at)),
-                tail.checked_sub(2).and_then(|at| marks.get(at)),
-                marks.back(),
-            ) {
-                if (a.health == b.health && b.health == c.health)
-                    || (a.ring() == b.ring() && b.ring() == c.ring())
-                {
-                    marks.remove(tail.saturating_sub(2));
-                }
-            }
+        if state.marks.back().is_none_or(|last| last.last < token) {
+            state.marks.push_back(Targets {
+                first: token,
+                last: token,
+                ring: published,
+                health,
+            });
         }
-        // What has settled moves into `settled_through`, keeping the last settled snapshot so
-        // the step after it still reads exactly.
-        let settled = |snapshot: &Snapshot| {
-            snapshot.ring() <= ring_settled && snapshot.health <= health_settled
+        let marks = std::mem::take(&mut state.marks);
+        // Health records below `taken` are in batches whose records are fixed; a batch still
+        // being built may give some back, and queued ones may leave in any split.
+        let taken = state
+            .in_flight
+            .iter()
+            .filter(|(_, lease)| lease.framing)
+            .map(|(first, _)| *first)
+            .chain(state.queued.front().map(|record| record.number))
+            .fold(state.next, u64::min);
+        let health_next = |number: u64| {
+            if number > taken {
+                return number;
+            }
+            state
+                .in_flight
+                .range(number..)
+                .find(|(_, lease)| !lease.framing)
+                .map_or(taken, |(first, _)| (*first).min(taken))
         };
-        while let Some(first) = marks.front().copied().filter(|first| settled(first)) {
-            state.settled_through = state.settled_through.max(first.token);
-            match marks.get(1).copied() {
-                Some(next) if settled(&next) => {
-                    marks.pop_front();
+        let health_settled = state.pending_from();
+        let mut kept: VecDeque<Targets> = VecDeque::with_capacity(marks.len());
+        let mut settled_through = state.settled_through;
+        for mut targets in marks {
+            targets.ring = ring_next(targets.ring);
+            targets.health = health_next(targets.health);
+            if targets.ring <= ring_settled && targets.health <= health_settled {
+                settled_through = settled_through.max(targets.last);
+                continue;
+            }
+            match kept.back_mut() {
+                Some(before) if before.ring == targets.ring && before.health == targets.health => {
+                    before.last = targets.last;
                 }
-                Some(next) => {
-                    // Along a step of one ring or health part, a prefix may have settled.
-                    let through = if first.health == next.health {
-                        ring_settled.saturating_add(first.health)
-                    } else if first.ring() == next.ring() {
-                        first.ring().saturating_add(health_settled)
-                    } else {
-                        first.token
-                    };
-                    state.settled_through = state
-                        .settled_through
-                        .max(through.min(next.token.saturating_sub(1)));
-                    break;
-                }
-                None => break,
+                _ => kept.push_back(targets),
             }
         }
+        state.marks = kept;
+        state.settled_through = settled_through;
         lane.wake.notify_all();
         token
     }
 
     /// What `wait(token)` waits for: the ring position, and the health records numbered below
-    /// the second part. A token at or below `settled_through` waits for nothing; any other token
-    /// `mark` made is read exactly from the snapshots kept. A token between two kept snapshots
-    /// that differ in both parts was never made: it waits for no more than the later one. A token
-    /// above every mark was never made either: it is taken as a ring position, with every health
-    /// record offered so far.
+    /// the second part. A token at or below `settled_through` waits for nothing, and any other
+    /// token `mark` made for what its entry says. A token between two entries was never made:
+    /// it waits for no more than the later one. A token above every mark was never made either:
+    /// it is taken as a ring position, with every health record offered so far.
     pub(super) fn mark_targets(&self, token: u64) -> (u64, Option<u64>) {
         let Some(lane) = self.health.get() else {
             return (token, None);
@@ -809,25 +811,11 @@ impl EventQueue {
         if token <= state.settled_through {
             return (0, Some(0));
         }
-        let at = state
-            .marks
-            .partition_point(|snapshot| snapshot.token < token);
-        let Some(next) = state.marks.get(at).copied() else {
-            return (token, Some(state.next));
-        };
-        let before = at
-            .checked_sub(1)
-            .and_then(|at| state.marks.get(at))
-            .copied();
-        match before {
-            _ if next.token == token => (next.ring(), Some(next.health)),
-            Some(before) if before.health == next.health => {
-                (token.saturating_sub(next.health), Some(next.health))
-            }
-            Some(before) if before.ring() == next.ring() => {
-                (next.ring(), Some(token.saturating_sub(next.ring())))
-            }
-            _ => (next.ring().min(token), Some(next.health.min(token))),
+        let at = state.marks.partition_point(|targets| targets.last < token);
+        match state.marks.get(at) {
+            Some(targets) if targets.first <= token => (targets.ring, Some(targets.health)),
+            Some(targets) => (targets.ring.min(token), Some(targets.health.min(token))),
+            None => (token, Some(state.next)),
         }
     }
 
@@ -912,6 +900,15 @@ impl EventQueue {
             .moved
             .wait_timeout_while(at, timeout, |at| !at.1)
             .is_ok_and(|(at, _)| at.1)
+    }
+
+    /// Test surface: how many entries the lane keeps for `mark` tokens not yet settled.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
+    pub fn marks_kept(&self) -> usize {
+        self.health
+            .get()
+            .and_then(|lane| lane.state.lock().ok().map(|state| state.marks.len()))
+            .unwrap_or(0)
     }
 
     /// Test surface: settles a batch taken with `take_health` as delivered.
@@ -1367,26 +1364,19 @@ mod tests {
         }
     }
 
+    fn kept(queue: &Arc<EventQueue>) -> usize {
+        queue.marks_kept()
+    }
+
     #[test]
-    fn the_lane_keeps_few_snapshots_while_one_part_stands_still_or_everything_settles() {
+    fn what_the_lane_keeps_for_marks_is_bounded_by_the_work_still_pending() {
         let limits = HealthLimits {
             records: 4096,
             bytes: 1 << 22,
             delay: Duration::ZERO,
         };
         let (queue, slot, event) = lane(16, 1, limits);
-        let kept = |queue: &Arc<EventQueue>| {
-            queue
-                .health
-                .get()
-                .unwrap()
-                .state
-                .lock()
-                .unwrap()
-                .marks
-                .len()
-        };
-        // Settled as they go: only the last settled snapshot is kept.
+        // Settled as they go: nothing is kept.
         for count in 0..MANY {
             assert!(capture(&queue, &event, count));
             queue.mark().unwrap();
@@ -1396,8 +1386,9 @@ mod tests {
                 .finish();
         }
         queue.mark().unwrap();
-        assert!(kept(&queue) <= 2, "{}", kept(&queue));
-        // Health held, the ring standing still: one step of one ring part.
+        assert!(kept(&queue) <= 1, "{}", kept(&queue));
+        // Health held and queued behind it: at most an entry per queued record, and the marks
+        // waiting on the held batch alone are one.
         assert!(queue.offer_health(&slot, &condition(&slot, 0)));
         let held = take(&queue);
         let first = queue.mark().unwrap();
@@ -1405,10 +1396,51 @@ mod tests {
             assert!(queue.offer_health(&slot, &condition(&slot, sequence)));
             queue.mark().unwrap();
         }
-        assert!(kept(&queue) <= 4, "{}", kept(&queue));
+        let queued = queue.stats()["health_queued_records"];
+        assert!(kept(&queue) <= queued + 2, "{} for {queued}", kept(&queue));
         assert!(!queue.wait(first, Duration::ZERO));
         EventQueue::finish_health(&held);
         assert!(queue.wait(first, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_held_first_batch_keeps_a_fixed_few_marks_however_long_later_work_settles() {
+        let limits = HealthLimits {
+            records: 4,
+            bytes: 1 << 16,
+            delay: Duration::ZERO,
+        };
+        // Room for two captured records: the held batch and one more.
+        let (queue, slot, event) = lane(2, 1, limits);
+        assert!(capture(&queue, &event, 0));
+        let held = queue.take(Duration::from_secs(5)).expect("batch A");
+        let first = queue.mark().unwrap();
+        let mut middle = None;
+        for cycle in 0..MANY * 2 {
+            assert!(capture(&queue, &event, cycle + 1));
+            queue.mark().unwrap();
+            queue
+                .take(Duration::from_secs(5))
+                .expect("a later batch")
+                .finish();
+            assert!(queue.offer_health(&slot, &condition(&slot, cycle)));
+            let mark = queue.mark().unwrap();
+            EventQueue::finish_health(&take(&queue));
+            if cycle == MANY {
+                middle = Some(mark);
+            }
+            assert!(kept(&queue) <= 4, "cycle {cycle}: {}", kept(&queue));
+        }
+        let middle = middle.unwrap();
+        assert!(!queue.wait(first, Duration::ZERO));
+        assert!(!queue.wait(middle, Duration::ZERO));
+        // Only A was ever pending: once it settles, every old wait does.
+        held.finish();
+        assert!(queue.wait(first, Duration::ZERO));
+        assert!(queue.wait(middle, Duration::ZERO));
+        let last = queue.mark().unwrap();
+        assert!(queue.wait(last, Duration::ZERO));
+        assert!(kept(&queue) <= 1, "{}", kept(&queue));
     }
 
     #[test]
