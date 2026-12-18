@@ -1000,6 +1000,59 @@ fn hex_decode(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
+/// Rewrites each 10 s file with one row group per service and page statistics, to separate what
+/// the sort-aware layout gains from what merging files into hours gains.
+async fn cmd_rewrite(store: Arc<Counting>, mpath: &str, out_prefix: &str, out_manifest: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let m = Manifest::load(mpath);
+    let inputs: Vec<Entry> = m.files.iter().filter(|e| e.kind == "10s").cloned().collect();
+    let (cpu0, _) = rusage();
+    let out: Vec<Entry> = futures::stream::iter(inputs.into_iter().map(|e| {
+        let store = store.clone();
+        let out_prefix = out_prefix.to_string();
+        async move {
+            let body = store.get(&Path::from(e.path.as_str())).await?.bytes().await?;
+            let (bytes, rows) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64), String> {
+                let rd = ParquetRecordBatchReaderBuilder::try_new(body).map_err(|x| x.to_string())?.with_batch_size(1 << 20).build().map_err(|x| x.to_string())?;
+                let batches: Vec<RecordBatch> = rd.collect::<Result<_, _>>().map_err(|x| x.to_string())?;
+                let sch = batches[0].schema();
+                let props = hour_props(1 << 20, 8192, &sch);
+                let mut w = ArrowWriter::try_new(Vec::new(), sch.clone(), Some(props)).map_err(|x| x.to_string())?;
+                let si = sch.index_of("ServiceName").map_err(|x| x.to_string())?;
+                let mut rows = 0u64;
+                for b in &batches {
+                    let svc = b.column(si).as_string::<i32>();
+                    let mut start = 0;
+                    for i in 1..=b.num_rows() {
+                        if i == b.num_rows() || svc.value(i) != svc.value(start) {
+                            w.write(&b.slice(start, i - start)).map_err(|x| x.to_string())?;
+                            w.flush().map_err(|x| x.to_string())?;
+                            start = i;
+                        }
+                    }
+                    rows += b.num_rows() as u64;
+                }
+                Ok((w.into_inner().map_err(|x| x.to_string())?, rows))
+            })
+            .await??;
+            let path = format!("{}/{}", out_prefix.trim_matches('/'), e.path.splitn(2, '/').nth(1).unwrap());
+            let size = bytes.len() as u64;
+            store.put(&Path::from(path.as_str()), PutPayload::from(bytes)).await?;
+            Ok::<_, Box<dyn std::error::Error>>(Entry { path, size, rows, ..e })
+        }
+    }))
+    .buffer_unordered(16)
+    .try_collect()
+    .await?;
+    let mut nm = Manifest { files: out };
+    nm.files.sort_by_key(|e| e.start);
+    let bytes: u64 = nm.files.iter().map(|e| e.size).sum();
+    let rows: u64 = nm.files.iter().map(|e| e.rows).sum();
+    println!("{}", serde_json::json!({"files": nm.files.len(), "bytes": bytes, "rows": rows, "cpu_s": rusage().0 - cpu0}));
+    nm.save(out_manifest);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().collect();
@@ -1010,6 +1063,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "manifest" => cmd_manifest(inner, &a[3], &a[4]).await,
         "compact" => cmd_compact(store, &a[2], &a[3], a[4].parse()?, &a[5]).await,
         "query" => cmd_query(store, &a[2], &a[3], &a[4]).await,
+        "rewrite" => cmd_rewrite(store, &a[3], &a[4], &a[5]).await,
         x => Err(format!("unknown command {x}").into()),
     }
 }

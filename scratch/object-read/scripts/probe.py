@@ -138,7 +138,7 @@ def q(engine, name, container, window, trace=None):
     if name == "q4":
         big = f"countIf({I1} > 90000)" if engine.startswith("ch") else f"count(*) FILTER (WHERE {I1} > 90000)"
         return f"SELECT {S}, {cnt} AS c, {big} AS big FROM {src} {where} GROUP BY {S} ORDER BY {S}"
-    if name == "q5":
+    if name in ("q5", "q5full"):
         if engine.startswith("ch"):
             m, p = f"toStartOfMinute({T})", f"quantileExactInclusive(0.95)({I2})"
         elif engine.startswith("duck"):
@@ -163,12 +163,16 @@ def jobs(engine, name, container):
     elif name == "q5":
         for r in range(6):
             out.append(dict(name=name, rep=r, window=[now - 3600 * 10**9, now]))
+    elif name == "q5full":
+        h = now // (3600 * 10**9) * 3600 * 10**9
+        for r in range(6):
+            out.append(dict(name=name, rep=r, window=[h - 3600 * 10**9, h]))
     elif name == "q4":
         for r in range(18):
             n = now - 170 * 10**9 + r * 10 * 10**9
             out.append(dict(name=name, rep=r, window=[n - 300 * 10**9, n], sleep_ms=0 if r == 0 else 10000))
     elif name == "q2":
-        ids = json.load(open(os.path.join(WORK, "traceids.json")))
+        ids = json.load(open(os.environ.get("TRACEIDS", os.path.join(HERE, "traceids.json"))))
         limit = int(os.environ.get("Q2_LOOKUPS", "25"))
         pick = ids if limit >= len(ids) else ids[: limit - 2] + ids[-2:]
         for r, t in enumerate(pick):

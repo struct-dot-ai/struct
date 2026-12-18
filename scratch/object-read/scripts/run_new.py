@@ -27,6 +27,9 @@ def jobs(engine, name):
         out = [dict(rep=r, window=[h - 3600 * S, h], service="svc-3") for r in range(6)]
     elif name == "q5":
         out = [dict(rep=r, window=[now - 3600 * S, now]) for r in range(6)]
+    elif name == "q5full":
+        h = now // (3600 * S) * 3600 * S
+        out = [dict(rep=r, window=[h - 3600 * S, h]) for r in range(6)]
     elif name == "q4":
         for r in range(18):
             n = now - 170 * S + r * 10 * S
@@ -55,6 +58,7 @@ def main():
     ap.add_argument("--container", required=True)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--out", default="results/raw.jsonl")
+    ap.add_argument("--label", default=None, help="engine name recorded in the results")
     a = ap.parse_args()
     js = jobs(a.engine, a.query)
     probe.drop_caches("df")
@@ -74,7 +78,7 @@ def main():
     with open(a.out, "a") as f:
         for j, r in zip(js, res):
             r["peak_mem"] = r.pop("peak_rss_kb") * 1024
-            rec = dict(engine=a.engine, query=a.query, container=a.container, rep=j["rep"], window=j["window"],
+            rec = dict(engine=a.label or a.engine, query=a.query, container=a.container, rep=j["rep"], window=j["window"],
                        trace=j.get("trace"), present=j.get("present"), sql=j["sql"], at=stamp,
                        **{k: v for k, v in r.items() if k not in ("name", "rep")})
             f.write(json.dumps(rec) + "\n")
