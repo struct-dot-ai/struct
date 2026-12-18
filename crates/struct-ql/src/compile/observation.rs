@@ -68,10 +68,7 @@ const HEAD_FIELDS: usize = 8;
 /// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
 /// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
 /// it well below.
-const LIST_STATEMENT_BYTES: usize = MAX_QUERY_SIZE / 4;
-/// ClickHouse's default `max_query_size`: a statement longer than this is refused before it is
-/// sent, with what to change.
-const MAX_QUERY_SIZE: usize = 256 * 1024;
+const LIST_STATEMENT_BYTES: usize = 256 * 1024 / 4;
 /// The grouped column a wide map's merged entries travel in, by rank.
 const WIDE_COLUMN: &str = "__wide";
 /// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
@@ -2420,18 +2417,6 @@ impl<'c> TypedRead<'c> {
             params.truncate(bound);
             self.lists.set(true);
             statement = sql.replace(&self.token, &format!("({})", build()?));
-        }
-        // A walk's estimate sends it after `EXPLAIN ESTIMATE `.
-        if statement.len() + "EXPLAIN ESTIMATE ".len() > MAX_QUERY_SIZE {
-            return Err(ConditionError::new(
-                format!(
-                    "This read of Observation records would be a statement of {} bytes, past the \
-                     {MAX_QUERY_SIZE} bytes ClickHouse accepts",
-                    statement.len()
-                ),
-                "Filter the query to fewer Observation events or spans, or select fewer attributes.",
-            )
-            .into());
         }
         Ok(statement)
     }

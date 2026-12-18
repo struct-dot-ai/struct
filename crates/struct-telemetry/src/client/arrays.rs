@@ -24,16 +24,27 @@ fn fits(pairs: &[(&str, &str)]) -> bool {
     size + 2 * escaped <= INLINE_BYTES
 }
 
-pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -> RequestBuilder {
+/// The statement as [`post`] sends `sql` with `pairs`, with the type of each pair it moves into an
+/// external table; None when it sends `sql` as it is, its parameters in the URL.
+fn moved<'a>(sql: &'a str, pairs: &[(&str, &str)]) -> Option<(String, Vec<Option<&'a str>>)> {
     if fits(pairs) {
-        return request.query(pairs).body(sql.to_owned());
+        return None;
     }
-
     let mut types = vec![None; pairs.len()];
     let statement = rewrite(sql, pairs, &mut types);
-    if types.iter().all(Option::is_none) {
+    (!types.iter().all(Option::is_none)).then_some((statement, types))
+}
+
+/// The bytes of the statement [`post`] sends for `sql` with `pairs`: what ClickHouse's
+/// `max_query_size` counts.
+pub(super) fn statement_bytes(sql: &str, pairs: &[(&str, &str)]) -> usize {
+    moved(sql, pairs).map_or(sql.len(), |(statement, _)| statement.len())
+}
+
+pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -> RequestBuilder {
+    let Some((statement, types)) = moved(sql, pairs) else {
         return request.query(pairs).body(sql.to_owned());
-    }
+    };
 
     let mut form = Form::new();
     for chunk in statement.as_bytes().chunks(QUERY_BYTES) {
@@ -130,6 +141,19 @@ fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], types: &mut [Option<&'a str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body() {
+        let sql = "SELECT 1 WHERE has({xs:Array(UInt64)}, number)";
+        let small = "[1,2,3]".to_string();
+        assert_eq!(statement_bytes(sql, &[("param_xs", &small)]), sql.len());
+        let items: Vec<String> = (0..20_000).map(|n| n.to_string()).collect();
+        let large = format!("[{}]", items.join(","));
+        let moved = "SELECT 1 WHERE has(identity((SELECT items FROM _struct_array_0)), number)";
+        assert_eq!(statement_bytes(sql, &[("param_xs", &large)]), moved.len());
+        // A large parameter no placeholder names stays in the URL, and the statement as it is.
+        assert_eq!(statement_bytes("SELECT 1", &[("param_xs", &large)]), 8);
+    }
 
     #[test]
     fn the_url_budget_counts_all_parameters_after_percent_encoding() {
