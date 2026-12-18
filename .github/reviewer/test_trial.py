@@ -106,7 +106,13 @@ class Trial(unittest.TestCase):
         for review in first, second:
             self.assertEqual(set(review), {"commit_id", "body", "comments"})
             summary, details = review["body"].split("<details>")
-            self.assertEqual(summary.strip(), "Shutdown now accepts a timeout override.")
+            lead, reason = summary.strip().split("\n\n----\n\n")
+            self.assertEqual(lead.strip(), "Shutdown now accepts a timeout override.")
+            if review is first:
+                self.assertIn("A maintainer must confirm P1.", reason)
+                self.assertIn("missing evidence", reason)
+            else:
+                self.assertEqual(reason, "Automated approvals are disabled for this review.")
             self.assertIn("| Requirement |", details.split("</details>")[0])
             self.assertIn("<!-- struct-review-v1:", details.split("</details>")[1])
 
