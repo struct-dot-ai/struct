@@ -166,6 +166,9 @@ pub struct ClickHouse {
     kib: Arc<Semaphore>,
     kib_total: u32,
     flush: Flush,
+    /// Milliseconds added to this process's clock when setting an attempt's deadline: 0 except in
+    /// tests of clock differences ([`ClickHouse::skewing_deadlines`]).
+    deadline_skew_ms: i64,
     /// The combined event writer, started on first use: one installation's server without Kafka.
     combine: Option<(Combine, Arc<Combining>)>,
 }
@@ -215,6 +218,7 @@ impl ClickHouse {
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
+            deadline_skew_ms: 0,
             combine: None,
         })
     }
@@ -231,6 +235,15 @@ impl ClickHouse {
     /// shared with its clones.
     pub fn flushing(mut self, flush: Flush) -> Self {
         self.flush = flush;
+        self
+    }
+
+    /// This client, setting its events insert attempts' deadlines as if its clock were `skew_ms`
+    /// milliseconds ahead (behind when negative): for tests of a writer whose clock differs from
+    /// ClickHouse's.
+    #[doc(hidden)]
+    pub fn skewing_deadlines(mut self, skew_ms: i64) -> Self {
+        self.deadline_skew_ms = skew_ms;
         self
     }
 
@@ -442,7 +455,9 @@ impl ClickHouse {
                 .unwrap_or_default()
                 .saturating_add(self.settings.timeout)
                 .as_millis();
-            let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
+            let deadline = u64::try_from(deadline)
+                .unwrap_or(u64::MAX)
+                .saturating_add_signed(self.deadline_skew_ms);
             attempt.sending(deadline);
             fenced_query = query
                 .iter()
@@ -463,8 +478,14 @@ impl ClickHouse {
             .send()
             .await
             .map_err(|error| format!("insert into {table}: {error}"))?;
+        // Only ClickHouse names the query it answers: a proxy's own error, such as a 504 while it
+        // still holds the request, leaves the attempt unanswered, so the writer waits for its
+        // deadline.
         if let Some(attempt) = attempt {
-            attempt.answered();
+            let named = response.headers().get("x-clickhouse-query-id");
+            if named.is_some_and(|id| id.as_bytes() == attempt.query_id.as_bytes()) {
+                attempt.answered();
+            }
         }
         let status = response.status();
         let exception = response

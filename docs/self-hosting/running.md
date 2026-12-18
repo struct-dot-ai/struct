@@ -61,6 +61,12 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
   `STRUCT_CLICKHOUSE_DATABASE`. It creates that database too if it is missing. The login must be
   allowed to do this, and to read and write the tables.
 - The image is tested with ClickHouse 26.6.8.7, the version it carries inside.
+- Keep the clocks of the Struct host and the ClickHouse host synchronized, for example with NTP.
+  Each Observation events insert carries a deadline set by Struct's clock, the send time plus the
+  30 s insert timeout, and ClickHouse refuses an insert it starts after that deadline by its own
+  clock. With ClickHouse ahead by more than the insert timeout, every such insert is refused (code
+  395 in Struct's logs). With Struct ahead, a batch whose insert got no answer waits that much
+  longer before it is checked and written again.
 - The ClickHouse inside the image allows 4000 queries at once (`max_concurrent_queries`), not
   ClickHouse's default of 1000. Buffered inserts stay open through their flush, up to
   `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Without Kafka, Struct groups Observation

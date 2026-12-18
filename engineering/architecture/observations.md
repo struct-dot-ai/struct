@@ -157,7 +157,10 @@ Verified by: [typed_reads.rs](../../crates/struct-api/tests/typed_reads.rs)
 ## OBS-READ-5 — Let ClickHouse flush the server's inserts adaptively
 
 The server uses ClickHouse's asynchronous insert buffer and adaptive timer for individual inserts.
-Combined event groups bypass that buffer (OBS-READ-8). The buffer is written as a part within
+The combined writer's events inserts bypass that buffer: its groups, its repairs and the batches
+it writes outside a group are direct inserts, each refused by ClickHouse once past its deadline
+(OBS-READ-8). An asynchronous insert cannot read its rows through `input()`, which the deadline
+needs. The buffer is written as a part within
 `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` (1 s by default, 1 to 10,000 ms), or as soon as it holds
 `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` (64 MiB by default, 16 MiB to 1 GiB). The timer writes sooner when
 inserts are sparse. Other callers of the shared writer keep the fixed 3 s window unless they choose a
@@ -243,8 +246,11 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   positions: a later partition can still be committing, and a request held up on its way can
   still arrive, but stores nothing once refused. After an answer from ClickHouse, wait only for
   the attempt to leave. Other inserts into the table, this writer's or another's, do not hold the
-  wait up. A difference between the writer's and ClickHouse's clocks larger than the insert
-  timeout makes every attempt refused, which shows as repeated code 395 errors.
+  wait up. Only a response naming the attempt's query ID (`X-ClickHouse-Query-Id`) counts as
+  ClickHouse's answer; any other, such as a proxy's 502 or 504, waits for the deadline. The
+  deadline is set by the writer's clock and enforced by ClickHouse's: ClickHouse ahead by more
+  than the insert timeout refuses attempts (repeated code 395 errors); the writer ahead extends
+  uncertain-attempt waits. Keep both clocks synchronized.
   If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
   When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
@@ -319,7 +325,9 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_only_the_gap`,
 `a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
 `a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
-`a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse` and
+`a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse`,
+`a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
+`a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

@@ -256,6 +256,13 @@ async fn serve(listener: TcpListener, stand: Stand) {
                 stream.read_exact(&mut body).await.unwrap();
                 let request = Request { target, body };
                 let key = request.key();
+                // ClickHouse names the query it answers, as the writer checks.
+                let query_id = request
+                    .target
+                    .split(['?', '&'])
+                    .find_map(|part| part.strip_prefix("query_id="))
+                    .map(|id| format!("x-clickhouse-query-id: {id}\r\n"))
+                    .unwrap_or_default();
                 let repair = key == "observation_events"
                     && request.target.contains("FORMAT RowBinaryWithNamesAndTypes")
                     && stand.holds("repair");
@@ -321,7 +328,7 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     ("503 Service Unavailable", String::new())
                 };
                 let answer = format!(
-                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n{text}",
+                    "HTTP/1.1 {status}\r\n{query_id}content-length: {}\r\n\r\n{text}",
                     text.len()
                 );
                 if stream.get_mut().write_all(answer.as_bytes()).await.is_err() {
@@ -3736,6 +3743,11 @@ struct Relay {
     held: Arc<Mutex<Vec<oneshot::Sender<bool>>>>,
     /// Event inserts to pass before holding requests, and requests to hold.
     requests: Arc<Mutex<(usize, usize)>>,
+    /// Answer a held request at once with a gateway timeout, as a proxy can while it keeps the
+    /// request to send on.
+    gateway_timeout: Arc<std::sync::atomic::AtomicBool>,
+    /// The request targets (percent-decoded) of the requests held so far.
+    held_targets: Arc<Mutex<Vec<String>>>,
 }
 
 impl Relay {
@@ -3757,6 +3769,12 @@ impl Relay {
     /// reach ClickHouse: [`Relay::release`] sends them on (`true`) or drops them (`false`).
     fn hold_requests(&self, skip: usize, count: usize) {
         *self.requests.lock().unwrap() = (skip, count);
+    }
+
+    /// [`Relay::hold_requests`], answering each held request at once with `504 Gateway Timeout`.
+    fn hold_requests_answering_504(&self, skip: usize, count: usize) {
+        self.gateway_timeout.store(true, Ordering::SeqCst);
+        self.hold_requests(skip, count);
     }
 
     /// Hold the answers to the next `count` event inserts.
@@ -3822,8 +3840,18 @@ impl Relay {
             }
         };
         if hold_request {
+            self.held_targets.lock().unwrap().push(target.clone());
             let (tx, rx) = oneshot::channel();
             self.held.lock().unwrap().push(tx);
+            if self.gateway_timeout.load(Ordering::SeqCst) {
+                let _ = client
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = client.get_mut().shutdown().await;
+            }
             if !rx.await.unwrap_or(false) {
                 return;
             }
@@ -4862,6 +4890,305 @@ async fn a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse(
         .unwrap();
 }
 
+/// A proxy answers writer A's repair upload at once with `504 Gateway Timeout` while it keeps the
+/// request, and A's caller is cancelled with A's runtime still running. The 504 names no
+/// ClickHouse query, so A's attempt keeps its seed until ClickHouse's clock passes the deadline;
+/// B, given the batch with a definition A lacked (so its body would differ from A's), waits. The proxy then sends A's request on
+/// before the deadline and ClickHouse stores it; B then writes only what is missing, and every
+/// position is stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline() {
+    let direct = store_settings("proxy_error");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const BYTES: usize = 64 << 20;
+    const ONE: &[&str] = &[ONE_INT];
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = |settings: Settings| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings, 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let a = writer(Settings {
+        endpoint,
+        timeout: TIMEOUT,
+        ..direct.clone()
+    });
+    let b = writer(direct.clone());
+    within(store_typed(a.clone(), with_a_later_definition(74), BOTH)).await;
+    within(store_typed(b.clone(), with_a_later_definition(75), BOTH)).await;
+
+    // Another writer was done with seed 80, so A repairs it: without the later definition, its
+    // first insert holds positions 0 and 2 to 100.
+    let batch = with_a_later_definition(80);
+    shared.done.lock().unwrap().insert([80; 16]);
+    relay.hold_requests_answering_504(0, 1);
+    let repair = tokio::spawn(store_typed(a.clone(), batch.clone(), ONE));
+    until(|| relay.holding() == 1).await;
+    let held = Instant::now();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    let resend = tokio::spawn(store_typed(b.clone(), batch, BOTH));
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        shared.writing.lock().unwrap().contains(&[80; 16]),
+        "A keeps the seed after the proxy's 504"
+    );
+    assert!(!resend.is_finished(), "B waits for A's attempt");
+    assert_eq!(stored_rows(&admin, 80).await, "", "B wrote nothing yet");
+    let forwarded = held.elapsed();
+    relay.release(true);
+    within(resend).await.unwrap();
+    let acknowledged = held.elapsed();
+    assert!(
+        acknowledged >= TIMEOUT,
+        "B acknowledged {acknowledged:?} after the hold, before A's deadline"
+    );
+    assert_eq!(stored_rows(&admin, 80).await, once_each(102));
+    assert!(shared.writing.lock().unwrap().is_empty());
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let a_insert = admin
+        .select(&format!(
+            "SELECT query_id, written_rows FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND query_id LIKE 'struct-observations-%' \
+             AND has(databases, '{db}') AND written_rows = 100 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        a_insert.lines().count(),
+        1,
+        "A's request was stored: {a_insert}"
+    );
+    for writer in [&a, &b] {
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "proxy error: A's request answered 504 and held; sent on {} ms after the hold and stored \
+         ({}); B acknowledged {} ms after the hold, after A's deadline; 102 rows = 102 positions, \
+         no seed held, byte bounds free",
+        forwarded.as_millis(),
+        a_insert.trim(),
+        acknowledged.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// The deadline in an insert statement sent through the relay or logged by ClickHouse:
+/// milliseconds since the Unix epoch.
+fn deadline_in(statement: &str) -> u64 {
+    let rest = &statement[statement.find("now64(3)) > ").expect(statement) + 12..];
+    rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap()]
+        .parse()
+        .unwrap()
+}
+
+/// ClickHouse's clock: milliseconds since the Unix epoch.
+async fn server_millis(admin: &ClickHouse) -> u64 {
+    admin
+        .select("SELECT toUnixTimestamp64Milli(now64(3))")
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Writers whose clocks are 3 s off ClickHouse's, with a 2 s insert timeout, for a grouped
+/// (`Native`) batch and one written separately (RowBinary). With ClickHouse ahead, every attempt
+/// starts past its deadline: ClickHouse refuses it with code 395 and stores no row. With the
+/// writer ahead, a request held before ClickHouse makes the attempt wait until ClickHouse's clock
+/// passes the deadline, 5 s after sending rather than 2 s; the seed is given back only after that,
+/// and every position is stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock() {
+    let direct = store_settings("skewed_clock");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const SKEW_MS: i64 = 3_000;
+    const ONE: &[&str] = &[ONE_INT];
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = |endpoint: String, skew: i64| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_inserts(
+                Settings {
+                    endpoint,
+                    timeout: TIMEOUT,
+                    ..direct.clone()
+                },
+                64,
+            )
+            .unwrap()
+            .skewing_deadlines(skew)
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let (behind, ahead) = (
+        writer(direct.endpoint.clone(), -SKEW_MS),
+        writer(endpoint, SKEW_MS),
+    );
+    within(store_typed(
+        ahead.clone(),
+        with_a_later_definition(70),
+        BOTH,
+    ))
+    .await;
+    within(store_typed(ahead.clone(), seeded(71, &[1]), ONE)).await;
+
+    // ClickHouse ahead: each attempt reaches it after its deadline.
+    let since = now_micros();
+    let grouped = tokio::spawn(store_typed(behind.clone(), seeded(90, &[1, 2]), ONE));
+    let separate = tokio::spawn(store_typed(
+        behind.clone(),
+        with_a_later_definition(91),
+        BOTH,
+    ));
+    let mut refused = String::new();
+    for _ in 0..100 {
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        refused = admin
+            .select(&format!(
+                "SELECT if(position(query, 'FORMAT Native') > 0, 'Native', 'RowBinary') AS format, \
+                 any(exception_code), count(), sum(written_rows), \
+                 min(toInt64(toUnixTimestamp64Milli(query_start_time_microseconds)) - \
+                 toInt64(extract(query, 'now64\\\\(3\\\\)\\\\) > ([0-9]+)'))), \
+                 any(toUInt64(extract(query, 'now64\\\\(3\\\\)\\\\) > ([0-9]+)'))) \
+                 FROM system.query_log WHERE type = 'ExceptionWhileProcessing' \
+                 AND query_id LIKE 'struct-observations-%' AND has(databases, '{db}') \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} \
+                 GROUP BY format ORDER BY format FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        if refused.lines().count() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    grouped.abort();
+    separate.abort();
+    let rows: Vec<Vec<&str>> = refused.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(
+        rows.iter().map(|row| row[0]).collect::<Vec<_>>(),
+        ["Native", "RowBinary"],
+        "both formats refused: {refused}"
+    );
+    for row in &rows {
+        assert_eq!(row[1], "395", "{refused}");
+        assert_eq!(row[3], "0", "a refused attempt writes no row: {refused}");
+        let late: i64 = row[4].parse().unwrap();
+        assert!(late > 0, "started after the deadline: {refused}");
+    }
+    for seed in [90, 91] {
+        assert_eq!(stored_rows(&admin, seed).await, "", "seed {seed}");
+    }
+
+    // The writer ahead: a request held before ClickHouse waits for ClickHouse's clock.
+    let mut waited = Vec::new();
+    for (seed, batch, known, format) in [
+        (92, seeded(92, &[1, 2]), ONE, "Native"),
+        (93, with_a_later_definition(93), BOTH, "RowBinary"),
+    ] {
+        relay.hold_requests(0, 1);
+        let since = now_micros();
+        let store = tokio::spawn(store_typed(ahead.clone(), batch, known));
+        until(|| relay.holding() == 1).await;
+        let held = Instant::now();
+        let target = relay.held_targets.lock().unwrap().last().unwrap().clone();
+        assert!(target.contains(&format!("FORMAT {format}")), "{target}");
+        let deadline = deadline_in(&target);
+        let sent = server_millis(&admin).await;
+        assert!(
+            deadline > sent + 4_000,
+            "the deadline is ClickHouse's now plus the timeout and the skew: {deadline} vs {sent}"
+        );
+        let given_back = loop {
+            let released = shared.released.lock().unwrap().contains(&[seed; 16]);
+            let now = server_millis(&admin).await;
+            if released {
+                assert!(
+                    now > deadline,
+                    "seed {seed} given back at {now}, before the deadline {deadline}"
+                );
+                break held.elapsed();
+            }
+            assert!(
+                held.elapsed() < Duration::from_secs(20),
+                "seed {seed} never given back"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        within(store).await.unwrap();
+        relay.release(false);
+        assert_eq!(
+            stored_rows(&admin, seed).await,
+            once_each(if format == "Native" { 2 } else { 102 })
+        );
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        let starts = admin
+            .select(&format!(
+                "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) \
+                 FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+                 AND written_rows > 0 AND query_id LIKE 'struct-observations-%' \
+                 AND has(databases, '{db}') \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since}"
+            ))
+            .await
+            .unwrap();
+        let first: u64 = starts.trim().parse().unwrap();
+        assert!(
+            first > deadline,
+            "no events insert started before the deadline: {first} vs {deadline}"
+        );
+        waited.push((
+            format,
+            deadline - sent,
+            given_back.as_millis(),
+            first - deadline,
+        ));
+    }
+    assert!(shared
+        .writing
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|seed| seed[0] == 90 || seed[0] == 91));
+    writeln!(
+        std::io::stdout().lock(),
+        "clock 3 s off, 2 s timeout. ClickHouse ahead (format, code, refusals, rows, ms past the \
+         deadline at start, deadline): {refused}Writer ahead (format, deadline ms after \
+         ClickHouse's clock at the hold, seed given back ms after the hold, retry started ms \
+         after the deadline): {waited:?}"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 /// `sharing` on a client while a clone starts the combined writer: either the writer asks the
 /// shared seeds, or `sharing` is refused; never a writer that silently ignores them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4918,8 +5245,8 @@ async fn sharing_and_a_clones_first_use_never_leave_the_seeds_unasked() {
 }
 
 /// ClickHouse keeps working on an events insert after the writer stopped waiting for its answer:
-/// a view on the table takes seconds per block. For a combined insert (direct) and a repair's
-/// (asynchronous, waiting for its flush), the writer reads no stored positions until ClickHouse
+/// a view on the table takes seconds per block. For a combined insert (`Native`) and a repair's
+/// (RowBinary), both direct inserts, the writer reads no stored positions until ClickHouse
 /// has finished that insert, found by its own query ID, and then stores every position once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
@@ -4928,7 +5255,7 @@ async fn an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes
     let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
     let db = direct.database.clone();
     observation_tables(&admin).await;
-    // The writers stop waiting for an answer after 4 s, past the held inserts' 3 s flush window.
+    // The writers stop waiting for an answer after 4 s, while ClickHouse is still on the insert.
     let impatient = Settings {
         timeout: Duration::from_secs(4),
         ..direct.clone()
