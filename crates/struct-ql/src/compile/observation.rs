@@ -1089,7 +1089,8 @@ impl EncodingArrays<'_> {
 }
 
 /// `observation.by_encoding`: the value of `cases` (encoding number, SQL) for a typed row's
-/// encoding, else `default`.
+/// encoding, else `default`. Encodings whose IDs share their first 8 bytes share a number: the
+/// first case for a number is its value.
 fn by_encoding(
     cases: &[(u64, String)],
     default: &str,
@@ -1099,8 +1100,14 @@ fn by_encoding(
     if cases.is_empty() {
         return default.to_string();
     }
+    let mut seen = BTreeSet::new();
+    let cases: Vec<&(u64, String)> = cases.iter().filter(|(n, _)| seen.insert(*n)).collect();
     let column = format!("{row}.o_EncodingId");
-    let constants: Vec<&(u64, String)> = cases.iter().filter(|(_, v)| is_constant(v)).collect();
+    let constants: Vec<&(u64, String)> = cases
+        .iter()
+        .copied()
+        .filter(|(_, v)| is_constant(v))
+        .collect();
     let mut shared: Vec<(String, Vec<u64>)> = Vec::new();
     for (n, v) in cases {
         if !is_constant(v) {
@@ -1130,7 +1137,7 @@ fn by_encoding(
 }
 
 /// Where a [`Wide`] entry's text comes from: a slot of the row, or the encoding's static value.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
     Int = 1,
     Float = 2,
@@ -1244,20 +1251,42 @@ fn gather_sql(
     at: &str,
     arrays: &mut EncodingArrays,
 ) -> String {
+    // An element picked more than once, as when encodings sharing a number read one slot under
+    // two names, is picked from another copy of the values each time.
+    let copies = picks
+        .iter()
+        .flat_map(|pick| {
+            let mut times: BTreeMap<usize, usize> = BTreeMap::new();
+            for j in pick {
+                *times.entry(*j).or_default() += 1;
+            }
+            times.into_values()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let keys: Vec<Vec<usize>> = lens
         .iter()
         .zip(picks)
         .map(|(len, pick)| {
-            let mut keys: Vec<usize> = (0..*len).map(|j| GATHER_UNPICKED + j).collect();
+            let mut keys: Vec<usize> = (0..len * copies).map(|j| GATHER_UNPICKED + j).collect();
+            let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
             for (i, j) in pick.iter().enumerate() {
-                if let Some(key) = keys.get_mut(*j) {
+                let copy = taken.entry(*j).or_default();
+                if let Some(key) = keys.get_mut(*copy * len + j) {
                     *key = i;
                 }
+                *copy += 1;
             }
             keys
         })
         .collect();
     let counts: Vec<usize> = picks.iter().map(Vec::len).collect();
+    let values = if copies == 1 {
+        values.to_string()
+    } else {
+        format!("arrayFlatten(arrayWithConstant({copies}, {values}))")
+    };
     format!(
         "arraySlice(arraySort((v, k) -> k, {values}, {}), 1, {})",
         encoding_lists(&keys, "UInt32", at, arrays),
@@ -2066,8 +2095,15 @@ impl<'c> TypedRead<'c> {
         let mut literals = Vec::new();
         let mut texts: Vec<(u64, String)> = Vec::new();
         let mut sets: Vec<(u64, String)> = Vec::new();
+        // Encodings sharing a number: the first to carry the name supplies it.
+        let mut carried = BTreeSet::new();
         for e in &self.encodings {
             if allowed.is_some_and(|ids| !ids.contains(&e.number)) {
+                continue;
+            }
+            if (e.captured(name).is_some() || e.static_value(name).is_some())
+                && !carried.insert(e.number)
+            {
                 continue;
             }
             if let Some(f) = e.captured(name) {
@@ -2813,25 +2849,46 @@ impl<'c> TypedRead<'c> {
         }
         let names: Vec<(&String, bool)> =
             names.iter().map(|n| (n, self.plain_attribute(n))).collect();
-        let (mut encodings, mut statics) = (Vec::new(), Vec::new());
+        // One list per number: encodings whose IDs share their first 8 bytes merge, each name
+        // from the first of them that carries it, as `row_value` reads it.
+        type Carried<'a> = BTreeMap<usize, (Source, usize, usize, &'a str)>;
+        let mut numbers: Vec<(u64, Carried)> = Vec::new();
+        let mut places: BTreeMap<u64, usize> = BTreeMap::new();
         for e in &self.encodings {
             if allowed.is_some_and(|ids| !ids.contains(&e.number)) {
                 continue;
             }
-            let mut entries = Vec::new();
+            let place = *places.entry(e.number).or_insert_with(|| {
+                numbers.push((e.number, BTreeMap::new()));
+                numbers.len() - 1
+            });
+            let Some((_, carried)) = numbers.get_mut(place) else {
+                continue;
+            };
             for (rank, (name, plain)) in names.iter().enumerate() {
-                if !plain {
+                if !plain || carried.contains_key(&rank) {
                     continue;
                 }
                 if let Some(f) = e.captured(name) {
                     let (source, index) = slot_source(&f.slot)?;
-                    entries.push((rank, source, index, f.position));
+                    carried.insert(rank, (source, index, f.position, ""));
                 } else if let Some(text) = e.static_value(name) {
-                    statics.push(text.to_string());
-                    entries.push((rank, Source::Static, statics.len(), NO_FIELD));
+                    carried.insert(rank, (Source::Static, 0, NO_FIELD, text));
                 }
             }
-            encodings.push((e.number, entries));
+        }
+        let (mut encodings, mut statics) = (Vec::new(), Vec::new());
+        for (number, carried) in numbers {
+            let mut entries = Vec::new();
+            for (rank, (source, index, position, text)) in carried {
+                if source == Source::Static {
+                    statics.push(text.to_string());
+                    entries.push((rank, source, statics.len(), position));
+                } else {
+                    entries.push((rank, source, index, position));
+                }
+            }
+            encodings.push((number, entries));
         }
         Some(Wide { encodings, statics })
     }
@@ -4171,6 +4228,86 @@ mod tests {
         assert_eq!(carriers(&["tier", "http.status_code"]), [9, 1]);
         assert!(carriers(&[SPAN_NAME_FIELD, "missing"]).is_empty());
         assert!(carriers(&[]).is_empty());
+    }
+
+    #[test]
+    fn encodings_sharing_a_number_merge_their_lists_by_first_carrier() {
+        let strings = |names: &[&str]| -> Vec<EncodedField> {
+            let fields: Vec<(String, String)> = names
+                .iter()
+                .map(|n| (n.to_string(), "string".to_string()))
+                .collect();
+            assign_slots(&fields).unwrap()
+        };
+        let mut first = ObservationEncoding::blank(5, Signal::Logs);
+        first.fields = strings(&["a0", "a1", "a2", "a3", "a4", "a5", "a6", "shared"]);
+        let mut second = ObservationEncoding::blank(5, Signal::Logs);
+        second.fields = strings(&["shared", "b1", "b2", "b3", "b4", "b5", "b6", "b7"]);
+        second.statics = vec![("a0".into(), "later".into()), ("b8".into(), "kept".into())];
+        let mut other = ObservationEncoding::blank(6, Signal::Logs);
+        other.fields = strings(&["c0", "shared"]);
+        let catalog = ObservationCatalog {
+            version: 1,
+            encodings: std::sync::Arc::new(vec![first, other, second]),
+            stamp: None,
+        };
+        let typed = TypedRead::new(
+            Signal::Logs,
+            &catalog,
+            None,
+            None,
+            vec![],
+            vec![],
+            &[],
+            vec![],
+            None,
+        )
+        .unwrap();
+        typed.lists.set(true);
+        let names = typed.map_names();
+        let wide = typed.wide(&names, None).unwrap();
+        assert_eq!(
+            wide.encodings.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            [5, 6]
+        );
+        let (_, entries) = wide.encodings.first().unwrap();
+        let rank = |name: &str| names.iter().position(|n| n == name).unwrap();
+        let carried: BTreeMap<&str, (Source, usize)> = names
+            .iter()
+            .filter_map(|n| {
+                let e = entries.iter().find(|e| e.0 == rank(n))?;
+                Some((n.as_str(), (e.1, e.2)))
+            })
+            .collect();
+        let expected: BTreeMap<&str, (Source, usize)> = (0..7)
+            .map(|i| {
+                (
+                    ["a0", "a1", "a2", "a3", "a4", "a5", "a6"][i],
+                    (Source::Str, i + 1),
+                )
+            })
+            .chain([("shared", (Source::Str, 8))])
+            .chain((1..8).map(|i| {
+                (
+                    ["", "b1", "b2", "b3", "b4", "b5", "b6", "b7"][i],
+                    (Source::Str, i + 1),
+                )
+            }))
+            .chain([("b8", (Source::Static, 1))])
+            .collect();
+        assert_eq!(carried, expected);
+        assert_eq!(wide.statics, ["kept"]);
+        assert!(entries.is_sorted_by_key(|e| e.0));
+
+        let cases = [
+            (6, "r.o_Str2".to_string()),
+            (5, "r.o_Str8".to_string()),
+            (5, "r.o_Str2".to_string()),
+        ];
+        assert_eq!(
+            by_encoding(&cases, "''", "r", &mut EncodingArrays::default()),
+            "multiIf(has(CAST([6], 'Array(UInt64)'), r.o_EncodingId), r.o_Str2, has(CAST([5], 'Array(UInt64)'), r.o_EncodingId), r.o_Str8, '')"
+        );
     }
 
     #[test]

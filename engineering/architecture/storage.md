@@ -232,6 +232,16 @@ limits, with names as long as a definition allows, 20-digit encoding numbers, 12
 types, shared and disjoint names, span creators with updates and mixes of events, compile every
 read shape in statements of at most about 72 KB.
 
+An encoding ID has 32 bytes, but a row stores only its first 8 as the row's encoding number, so
+two encodings whose IDs share those 8 bytes share the number. A row with that number reads each
+name from the first of those encodings in catalog order that carries it, captured or static, and
+also reads the names that only a later one carries. Reads with an expression for each name and
+reads from lists do the same: the lists hold one merged entry for each number, and a slot that two
+names read is taken twice. The row's refs and field states are those of the first encoding with the
+number. On ClickHouse, two encodings of eight strings whose IDs share their first 8 bytes, next to
+20 more whose names take the read past 64 KiB, return the same names and values from lists as a
+read with an expression for each name, raw and through each-new-row checks from a cursor, each event once.
+
 Lists that would grow with the number of encodings are bound once. Each encoding's list starts and
 lengths, and the numbers the read indexes by encoding, are bound parameters that the statement
 names wherever it uses them. A set of more than 64 encoding numbers is a bound parameter too. Large
@@ -279,6 +289,8 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
+`encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists`,
+`encodings_sharing_a_number_merge_their_lists_by_first_carrier`,
 `a_statement_past_the_login_s_query_size_fails_with_what_to_change`,
 `only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
@@ -291,5 +303,6 @@ Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide
 Verified by: [typed_statement_sizes.rs](../../crates/struct-api/tests/typed_statement_sizes.rs)
 Verified by: [statement_limit_clickhouse.rs](../../crates/struct-api/tests/statement_limit_clickhouse.rs)
 Verified by: [clickhouse.rs](../../crates/struct-api/src/store/telemetry/clickhouse.rs)
+Verified by: [observation.rs](../../crates/struct-ql/src/compile/observation.rs)
 Verified by: [arrays.rs](../../crates/struct-telemetry/src/client/arrays.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
