@@ -217,6 +217,10 @@ fn rust_capture_limits_round_trip_through_stored_artifacts() {
         let problems = prepare_definition(relabelled.as_bytes()).unwrap_err();
         assert_eq!(problems[0].code, Code::UnsupportedOnRuntime, "{id}");
 
+        let moved = artifact.replacen(r#""action_path":"/"#, r#""action_path":"/moved/"#, 1);
+        assert_ne!(moved, artifact, "{id}");
+        assert!(compile_artifact(moved.as_bytes()).is_err(), "{id}");
+
         assert!(prepare_definition(artifact.as_bytes()).is_ok(), "{id}");
     }
 }

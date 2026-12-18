@@ -89,10 +89,12 @@ An `unwind` rule reads start captures and durations. Captures declare `int`, `fl
 holds, testing `None` with `is_null`. Conditions, several captures, events, metrics, spans and span
 updates follow the same rules and limits as Python and Node.
 
-Refuse `locals`, `exception`, `args` after `enter`, key and index steps, and the `location`, `before`,
-`after` and `except` points as `unsupported_on_runtime` at the read or point. This applies inside
-both branches of a conditional read, `present` and `is_null` paths, a definition's `when` and an
-output's `when`. A 5-step read fails the shared path limit first. Compilation checks only the rule's
+Refuse `locals`, `exception`, `args` after `enter`, a map-key step after the argument name or on
+`result` (`args['job']['owner']`, `result['count']`), and the `location`, `before`, `after` and
+`except` points as `unsupported_on_runtime` at the read or point. This applies inside both branches
+of a conditional read, `present` and `is_null` paths, a definition's `when` and an output's `when`.
+The shared read grammar answers first where it already refuses a read: a numeric index such as
+`args['job'][0]` keeps `literal_string_key_required`, and a 5-step read keeps `path_limit`. Compilation checks only the rule's
 shape. A prepared build must still show that each value exists with its declared type, and an accepted
 rule shows neither runtime capture nor delivery. A stored Rust artifact prepares for publication,
 which still refuses it as `rust_not_enrolled`.

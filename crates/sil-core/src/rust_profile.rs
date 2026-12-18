@@ -398,6 +398,54 @@ mod tests {
     }
 
     #[test]
+    fn span_creators_conflict_only_on_the_same_cargo_target() {
+        let definition = |cargo_target: &str| {
+            format!(
+                r#"{{"target":{{"cargo_target":"{cargo_target}","module":"acme_jobs::worker","symbol":"run"}},
+                   "start":{{"at":{ENTER}}},"end":{{"events":["return","unwind"]}},
+                   "emit":{{"span":{{"name":"acme.run","kind":"internal","parent":"current"}}}}}}"#
+            )
+        };
+        let document = |first: &str, second: &str| {
+            format!(
+                r#"{{"version":"0.1.0","runtime":"rust","observations":[
+                   {{"id":"one","description":"d","versions":[{{"definition":{}}}]}},
+                   {{"id":"two","description":"d","versions":[{{"definition":{}}}]}}]}}"#,
+                definition(first),
+                definition(second)
+            )
+        };
+        let compiles = |text: String| crate::compile_document(text.as_bytes(), |_| {});
+        assert_eq!(compiles(document("lib:acme_jobs", "bin:acme_jobs")), Ok(2));
+        let problems = compiles(document("lib:acme_jobs", "lib:acme_jobs")).unwrap_err();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0].code, Code::SpanConflict);
+        assert_eq!(
+            problems[0].path.as_deref(),
+            Some("/observations/1/versions/0/definition/target")
+        );
+
+        let prepared = |cargo_target: &str| {
+            let compiled = compile_definition(
+                &parse(definition(cargo_target).as_bytes()).unwrap(),
+                Runtime::Rust,
+            )
+            .unwrap();
+            let artifact = compiled.new_artifact().unwrap().to_value().to_json();
+            crate::prepare_definition(artifact.as_bytes()).unwrap()
+        };
+        let (lib, bin) = (prepared("lib:acme_jobs"), prepared("bin:acme_jobs"));
+        let mut index = crate::ConfigurationIndex::default();
+        index.check_observation("lib", true, &[&lib]).unwrap();
+        index.check_observation("bin", true, &[&bin]).unwrap();
+        let errors = index
+            .check_observation("lib again", true, &[&lib])
+            .unwrap_err();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, Code::SpanConflict);
+    }
+
+    #[test]
     fn keeps_the_shared_phase_guards() {
         refuse_as(
             &one_read("enter", "result", "string"),
@@ -432,6 +480,12 @@ mod tests {
             compiled.output_paths,
             ["/emit/span", "/on/0/emit/span_update"]
         );
+        let artifact = compiled.new_artifact().unwrap().to_value().to_json();
+        assert_eq!(
+            crate::compile_artifact(artifact.as_bytes()).unwrap(),
+            compiled
+        );
+        crate::prepare_definition(artifact.as_bytes()).unwrap();
         let creator =
             r#""emit":{"span":{"name":"acme.task","kind":"internal","parent":"current"}},"#;
         assert!(input.contains(creator));

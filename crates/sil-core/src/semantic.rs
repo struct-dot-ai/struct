@@ -1759,8 +1759,12 @@ impl SpanSignature {
         let target = definition.get("target").and_then(object)?;
         let part = |key| target.get(key).and_then(text).unwrap_or("");
         let (module, symbol) = (part("module"), part("symbol"));
+        let target = match target.get("cargo_target").and_then(text) {
+            Some(cargo_target) => fingerprint(&[module, symbol, cargo_target]),
+            None => fingerprint(&[module, symbol]),
+        };
         Some(Self {
-            target: fingerprint(&[module, symbol]),
+            target,
             module: excerpt(module),
             symbol: excerpt(symbol),
         })
