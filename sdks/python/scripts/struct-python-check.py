@@ -414,7 +414,8 @@ def marker_applies(marker: str, environment: Dict[str, str]) -> Optional[bool]:
         if found is None or found.end() == position:
             return None
         kind = ("string", "op", "paren", "word")[next(i for i, part in enumerate(found.groups()) if part is not None)]
-        tokens.append((kind, re.sub(r"\s+", " ", found.group(found.lastindex or 0))))
+        value = found.group(found.lastindex or 0)
+        tokens.append((kind, re.sub(r"\s+", " ", value) if kind == "op" else value))
         position = found.end()
     if not tokens or len(marker) > 1000:
         return None
@@ -584,7 +585,7 @@ def _identity(value: Optional[str]) -> Optional[str]:
     """A service name or environment as reported: one plain token, never key-shaped, else "unreadable"."""
     if not value:
         return None
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,99}", value) and not re.match(r"(?:pk|sk)-", value):
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@+-]{0,99}", value) and not re.match(r"(?:pk|sk|ak)-", value):
         return value
     return UNREADABLE
 
@@ -937,6 +938,12 @@ def _upgrade(facts: Dict[str, Any]) -> str:
     )
 
 
+# Creates a key that sends telemetry and reads only the named pair, on Struct Cloud and on self-hosted
+# Struct in either key issuance mode (an API key from the default legacy mode can't send telemetry).
+SDK_KEY_COMMAND = (
+    'struct keys ingest create --name "<service>-<environment>-sdk" --grant <service>:<environment>'
+)
+
 # A process restates an unresolved condition every four minutes, so a five-minute window that starts
 # after a restart holds the running processes' conditions and none from the processes it stopped.
 CONFIRM = (
@@ -1179,17 +1186,16 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             "permission_denied", "confirmed", reported or "administrator_key",
             "STRUCT_INGEST_KEY is the administrator key. Struct accepts neither telemetry nor Observation "
             "configuration reads from it, so 'struct observations verify' can show only no_data_yet.",
-            "Create an SDK key for this service: 'struct keys api create --preset sdk --grant "
-            "<service>:<environment>', store it as STRUCT_INGEST_KEY in place of the administrator key, "
-            "then restart the service. " + CONFIRM,
+            "Create an SDK key for this service: '%s', store it as STRUCT_INGEST_KEY in place of the "
+            "administrator key, then restart the service. %s" % (SDK_KEY_COMMAND, CONFIRM),
         )
     if key == "telemetry_only_ingest" and reported in (None, "no_data_yet", "configuration_forbidden"):
         return _result(
             "permission_denied", "confirmed", reported or "ingest_only_key",
             "STRUCT_INGEST_KEY is an ingest key made before signing: it sends telemetry but never reads "
             "Observation configuration, so the SDK does not ask for it.",
-            "Create an SDK key for this service: 'struct keys api create --preset sdk --grant "
-            "<service>:<environment>', store it as STRUCT_INGEST_KEY, then restart the service.",
+            "Create an SDK key for this service: '%s', store it as STRUCT_INGEST_KEY, then restart the "
+            "service." % SDK_KEY_COMMAND,
         )
     if reported == "configuration_forbidden":
         return _result(
@@ -1203,13 +1209,12 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             "client_not_approved means Struct refused this SDK version, not the key.",
             "Read the code after configuration_forbidden/ in 'struct observations verify'. For http_401, "
             "key_revoked or api_key_scope_required, create an SDK key, which has only the scopes the SDK "
-            "needs ('struct keys api create --preset sdk --grant <service>:<environment>'), and store it as "
-            "STRUCT_INGEST_KEY. For observation_configuration_not_permitted, replace an administrator key "
+            "needs ('%s'), and store it as STRUCT_INGEST_KEY. For observation_configuration_not_permitted, replace an administrator key "
             "(ak-) with such an SDK key; for any other key, add this service and environment as a selected "
             "pair on it in Settings → API Keys if it lacks them, or create an SDK key if it already has them. "
             "For http_403, add the selected pair the same way. For client_not_approved, run this checker "
             "again with --reported client_not_approved. Don't switch to an every-service key. Then restart "
-            "the service. " + CONFIRM,
+            "the service. %s" % (SDK_KEY_COMMAND, CONFIRM),
         )
     old_plans = native is not None and older(native, PLAN_NATIVE) is True
     if reported == "invalid_plan" or (old_plans and reported is None):

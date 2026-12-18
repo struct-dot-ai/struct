@@ -296,7 +296,7 @@ def test_client_not_approved_is_a_version_check_not_a_grant():
 def test_a_telemetry_only_key_never_reads_configuration():
     found = check.diagnose(facts(WORKING, key="telemetry_only_ingest"))
     assert (found["verdict"], found["reason"]) == ("permission_denied", "ingest_only_key")
-    assert "--preset sdk" in found["recovery"]
+    assert check.SDK_KEY_COMMAND in found["recovery"]
     reported = check.diagnose(facts(WORKING, key="telemetry_only_ingest"), reported="configuration_forbidden")
     assert (reported["verdict"], reported["reason"]) == ("permission_denied", "configuration_forbidden")
     assert "before signing" in reported["why"]
@@ -309,7 +309,7 @@ def test_the_administrator_key_is_named_whatever_verify_shows():
         found = check.diagnose(facts(WORKING, key="administrator_key"), reported=reported, service_telemetry="absent")
         assert (found["verdict"], found["certainty"], found["reason"]) == (
             "permission_denied", "confirmed", reported or "administrator_key")
-        assert "--preset sdk" in found["recovery"] and "in place of the administrator key" in found["recovery"]
+        assert check.SDK_KEY_COMMAND in found["recovery"] and "in place of the administrator key" in found["recovery"]
     assert check.diagnose(facts(WORKING, key="administrator_key"), reported="invalid_plan")["verdict"] == "plan_incompatible"
 
 
@@ -394,6 +394,35 @@ def test_shell_settings_reach_the_report_only_as_plain_tokens():
     assert check.collect(run_probe=False, environ={"STRUCT_OBSERVATIONS": " False "})["observations_env"] == "off"
     plain = {"OTEL_RESOURCE_ATTRIBUTES": "service.name=checkout-api,deployment.environment.name=staging"}
     assert check.collect(run_probe=False, environ=plain)["service"] == {"name": "checkout-api", "environment": "staging"}
+
+
+ADMIN_SHAPED = "ak-" + "S" * 43
+
+
+@pytest.mark.parametrize("environ", [
+    {"OTEL_SERVICE_NAME": ADMIN_SHAPED},
+    {"OTEL_RESOURCE_ATTRIBUTES": "service.name=" + ADMIN_SHAPED},
+    {"OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=" + ADMIN_SHAPED},
+    {"OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=" + ADMIN_SHAPED},
+])
+@pytest.mark.parametrize("mode", [(), ("--json",)])
+def test_an_administrator_key_in_an_identity_field_is_never_shown(healthy_site, environ, mode):
+    site, project = healthy_site
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("STRUCT_", "OTEL_"))}
+    env.update(environ, PYTHONPATH=str(site), STRUCT_INGEST_KEY="pk-v2.synthetic")
+    done = subprocess.run([sys.executable, str(CHECKER), *mode, "--reported", "no_data_yet"], cwd=project,
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1 and ADMIN_SHAPED[3:] not in done.stdout + done.stderr
+    assert ("is a signed ingest key" if not mode else '"key": "signed_ingest"') in done.stdout
+
+
+def test_the_sdk_key_command_names_the_key_and_exactly_one_pair():
+    assert check.SDK_KEY_COMMAND == (
+        'struct keys ingest create --name "<service>-<environment>-sdk" --grant <service>:<environment>')
+    for key, reported in (("telemetry_only_ingest", None), ("administrator_key", None),
+                          ("api_key", "configuration_forbidden")):
+        recovery = check.diagnose(facts(WORKING, key=key), reported=reported)["recovery"]
+        assert "'%s'" % check.SDK_KEY_COMMAND in recovery and "keys api create" not in recovery
 
 
 def test_a_pair_installed_out_of_step_is_an_import_incompatibility():
@@ -543,6 +572,17 @@ LINUX_312 = {"python_version": "3.12", "python_full_version": "3.12.8", "os_name
 ])
 def test_environment_markers_are_evaluated_for_this_interpreter(requirement, parsed):
     assert check.parse_requirement(requirement, LINUX_312) == parsed
+
+
+@pytest.mark.parametrize(("requirement", "parsed"), [
+    ("wrapt>=99; platform_version == '#1  SMP\tPREEMPT'", ("wrapt", ">=99")),
+    ("wrapt>=99; platform_version == '#1 SMP PREEMPT'", None),
+    ("wrapt>=99; platform_version not   in '#1  SMP\tPREEMPT'", None),
+    ("wrapt>=99; '#1  SMP'   in platform_version", ("wrapt", ">=99")),
+])
+def test_a_quoted_marker_value_keeps_its_whitespace(requirement, parsed):
+    environment = dict(LINUX_312, platform_version="#1  SMP\tPREEMPT")
+    assert check.parse_requirement(requirement, environment) == parsed
 
 
 # --- The script itself, against fake installed distributions --------------------------------
@@ -1025,6 +1065,30 @@ def test_a_requirement_with_a_marker_or_reference_is_checked_by_the_script(healt
 
 
 THIS_PYTHON = "%d.%d" % sys.version_info[:2]
+
+# Runs the checker with platform.version() returning argv[1].
+_WITH_PLATFORM_VERSION = r'''
+import platform, runpy, sys
+version = sys.argv[1]
+platform.version = lambda: version
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+@needs_capture
+@pytest.mark.parametrize(("literal", "applies"), [("#1  SMP  PREEMPT", True), ("#1 SMP PREEMPT", False)])
+def test_a_marker_literal_keeps_its_own_spacing(healthy_site, literal, applies):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: wrapt>=99; platform_version == '%s'\n" % literal)
+    _dist(site, "wrapt", "2.5.2")
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("STRUCT_", "OTEL_"))}
+    env.update(PYTHONPATH=str(site))
+    done = subprocess.run([sys.executable, "-c", _WITH_PLATFORM_VERSION, "#1  SMP  PREEMPT", str(CHECKER), "--json"],
+                          cwd=project, env=env, capture_output=True, text=True, timeout=120)
+    found = json.loads(done.stdout)
+    assert (found["verdict"], done.returncode) == (("import_incompatible", 1) if applies else ("ready", 0))
 
 
 @needs_capture
