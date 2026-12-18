@@ -466,8 +466,8 @@ fn documents(catalog: &Catalog) -> Vec<Value> {
     out
 }
 
-#[tokio::test]
-async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size() {
+/// Every catalog the tests measure, from one seed.
+fn catalogs() -> Vec<Catalog> {
     let mut rng = Seeded(0x005e_ed0f_57a7_e3e7);
     let mut catalogs = vec![
         float_spans(&mut rng),
@@ -481,6 +481,39 @@ async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_
     }
     catalogs.push(many_events(&mut rng, 32_768, false));
     catalogs.push(many_events(&mut rng, 65_537, false));
+    catalogs
+}
+
+// The largest catalogs are measured in tests of their own, which run beside the others.
+
+#[tokio::test]
+async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings < 16_384).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_16_384_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 16_384).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_32_768_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 32_768).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_65_537_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 65_537).await;
+}
+
+/// Every typed statement of the catalogs whose encoding counts `measured` selects stays under the
+/// documented size, and every large parameter is one the reader moves into the request body.
+async fn measure(measured: impl Fn(usize) -> bool) {
+    let catalogs: Vec<Catalog> = catalogs()
+        .into_iter()
+        .filter(|catalog| measured(catalog.definitions.len()))
+        .collect();
+    assert!(!catalogs.is_empty());
     let at = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
