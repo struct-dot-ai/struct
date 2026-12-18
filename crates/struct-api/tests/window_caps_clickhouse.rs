@@ -30,6 +30,12 @@
 //! the first minute, and 20 seconds of budget. The first minute's time gives no rate, so the rest
 //! is not read at once, which would take 30.1 seconds: the second window is at most four minutes,
 //! and both reads finish before their deadline with the reference's rows and cursor.
+//!
+//! No rate at a whole window's time: the same hour, planning 0.1 seconds and a minute's rows 7.9
+//! seconds, and an estimate that takes 6 seconds, with a minute's budget. The first minute's time
+//! gives no rate while the next window may take exactly 6 seconds; it is held to a minute, as four
+//! would take 31.7 seconds. The reader stops each statement at its `max_execution_time`, as
+//! ClickHouse does, and in every case no statement reaches it or the 30 seconds one may take.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -51,7 +57,7 @@ use struct_api::store::telemetry::{
 };
 use struct_api::time::FixedClock;
 use struct_ql::scope::ReadScope;
-use struct_ql::{Json, ReadRequest, ReadSummary, Row};
+use struct_ql::{Json, ReadRequest, ReadSummary, Row, SettingValue};
 use struct_telemetry::ClickHouse;
 use tokio::time::Instant;
 use wide_support::{connection, encoding_id, slot_values, Spec, SLOT_COLUMNS};
@@ -106,6 +112,9 @@ struct Paced {
     estimates: Mutex<Vec<(f64, f64)>>,
     /// Time spent before the next read is sent, once: how a call arrives near its deadline.
     head_start: Mutex<Option<Duration>>,
+    /// The statements that would have taken longer than their `max_execution_time`: what each
+    /// would have taken and the limit it was sent with.
+    timed_out: Mutex<Vec<(f64, f64)>>,
 }
 
 impl Paced {
@@ -117,6 +126,7 @@ impl Paced {
             sent: Mutex::new(Vec::new()),
             estimates: Mutex::new(Vec::new()),
             head_start: Mutex::new(None),
+            timed_out: Mutex::new(Vec::new()),
         }
     }
 }
@@ -171,6 +181,28 @@ impl TelemetryReader for Paced {
                 said.read_rows * self.cost.row_bytes,
             )
         };
+        // ClickHouse stops a statement at its `max_execution_time` (code 159).
+        let limit = request
+            .settings
+            .iter()
+            .find(|(name, _)| name == "max_execution_time")
+            .and_then(|(_, value)| match value {
+                SettingValue::Int(seconds) => Some(*seconds as f64),
+                SettingValue::Float(seconds) => Some(*seconds),
+                SettingValue::Str(text) => text.parse().ok(),
+            });
+        if let Some(limit) = limit.filter(|limit| seconds.as_secs_f64() > *limit) {
+            tokio::time::sleep_until(started + Duration::from_secs_f64(limit)).await;
+            self.timed_out
+                .lock()
+                .unwrap()
+                .push((seconds.as_secs_f64(), limit));
+            return Err(QueryReadError::server(
+                Some(159),
+                "Code: 159. DB::Exception: Timeout exceeded: elapsed past the limit. \
+                 (TIMEOUT_EXCEEDED)",
+            ));
+        }
         tokio::time::sleep_until(started + seconds).await;
         if estimate {
             self.estimates
@@ -526,6 +558,9 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
 
 const SHORT_DATABASE: &str = "struct_api_window_caps_short";
 const SLOW_ESTIMATE_DATABASE: &str = "struct_api_window_caps_slow_estimate";
+const NO_RATE_DATABASE: &str = "struct_api_window_caps_no_rate";
+/// The seconds ClickHouse lets one statement of a query document take.
+const STATEMENT_SECONDS: f64 = 30.0;
 /// The budget of a call that has little left: its first minute and the estimate of the rest leave
 /// 1.5 seconds of it.
 const SHORT_SECONDS: f64 = 3.2;
@@ -619,6 +654,24 @@ async fn an_estimate_slower_than_the_first_window_leaves_the_rest_in_bounded_win
     walk_on_a_budget(SLOW_ESTIMATE_DATABASE, 20.0, cost).await;
 }
 
+#[tokio::test]
+#[ignore]
+async fn a_first_minute_that_gives_no_rate_holds_the_next_window_under_the_statement_limit() {
+    // Planning takes 0.1 s and a minute's 100,000 rows, 100 bytes each, 7.9 s more: the first
+    // minute reads 10 MB in about 8 s. The estimate of the rest counts 5.9 million rows and takes
+    // 6 s, so the minute's time past it is within its variation and gives no rate. With a minute's
+    // budget, the next window may take exactly 6 s: four minutes would take 31.7 s, past the 30 s
+    // a statement may take, and the minute's whole time per microsecond holds it to a minute.
+    let cost = Cost {
+        plan: Duration::from_millis(100),
+        estimate: Duration::from_secs(6),
+        row: Duration::from_micros(79),
+        row_bytes: 100,
+        estimate_said: true,
+    };
+    walk_on_a_budget(NO_RATE_DATABASE, BUDGET_SECONDS, cost).await;
+}
+
 /// An hour of [`store_hour`]'s logs in `database`, read through a reader that costs what `cost`
 /// says, by a verification's run with `seconds` of budget and by the query route's call reaching
 /// its first read with `seconds` of its 60 left. Each reads its second window no wider than four
@@ -653,6 +706,13 @@ async fn walk_on_a_budget(database: &str, seconds: f64, cost: Cost) {
         let width = at(&second[1]) - at(&second[0]);
         assert!(width <= TimeDelta::minutes(4), "{what}: {second:?}");
         assert_eq!(paced.estimates.lock().unwrap().len(), 1, "{what}");
+        let timed_out = paced.timed_out.lock().unwrap();
+        assert!(timed_out.is_empty(), "{what}: {timed_out:?}");
+        let sent = paced.sent.lock().unwrap();
+        assert!(
+            sent.iter().all(|s| s.seconds <= STATEMENT_SECONDS),
+            "{what}: {sent:?}"
+        );
     };
 
     // The reference: ClickHouse's own summaries and a whole budget.
