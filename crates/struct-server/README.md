@@ -132,8 +132,9 @@ through it too, and survive the process ([Kafka](#kafka)).
 
 Without Kafka, the server groups whole event batches for up to one second or until the next
 batch would exceed 64 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever
-comes first. A group has no row limit. It inserts these groups directly, so new events become
-searchable about one second after they arrive. The ClickHouse flush settings apply only to buffered inserts.
+comes first. A group has no row limit. It inserts these groups directly. With no backlog and
+healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add
+further delay. The ClickHouse flush settings apply only to buffered inserts.
 A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations
@@ -404,7 +405,10 @@ published in PostgreSQL, lands in `observation_events` as typed rows with no dea
 a ClickHouse lock left by a dead process stops a start with its holder, since when and the command
 that clears it, which clears it only for that holder; that an Observation published through the API
 is built into PostgreSQL, pulled with an ingest key and kept across a restart; and that monitors,
-notification groups and telemetry are served from the stores and kept across a restart.
+notification groups and telemetry are served from the stores and kept across a restart; and that
+combined event groups of more than 65,536 rows go as one Native insert and store every row once
+through a lost acknowledgement, an insert cut after its first record day, batches sent again to
+the same and to a restarted writer, and a writer stopped mid-group.
 
 ### The end-to-end proof
 

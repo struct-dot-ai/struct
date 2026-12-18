@@ -65,9 +65,10 @@ pub struct Combine {
 
 /// How long an open-source group waits for more batches after its first.
 pub const GROUP_WAIT: Duration = Duration::from_secs(1);
-/// An open-source group's most bytes. A group closes on this or on [`GROUP_WAIT`], whichever comes
-/// first, never on a row count: at high rates its size closes it, so each insert, and so each part,
-/// holds about this much.
+/// An open-source group's most input bytes, before [`Combine::within`] caps them at a quarter of
+/// the writer's budget. A group closes on this or on [`GROUP_WAIT`], whichever comes first, never
+/// on a row count. It bounds what a group collects, not each part ClickHouse writes: a group
+/// spanning several record days makes one part per day.
 pub const GROUP_MAX_BYTES: usize = 64 << 20;
 
 impl Combine {

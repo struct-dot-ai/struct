@@ -306,10 +306,13 @@ Keep the output charged through retries. When space is unavailable, a column typ
 or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
 straight to RowBinary without waiting for more batches.
 
-A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. New
-events become searchable about 1 s after they are accepted at low rates. At high rates groups close
-on their size, so each insert, and the part ClickHouse writes from it, holds about 64 MiB of rows.
-Large parts keep ClickHouse's merge work, and so its disk writes, low. A group's batches stay
+A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
+backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
+retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
+`STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
+depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group
+spans, and a batch sent alone when there is no room to join it makes its own. Large parts keep
+ClickHouse's merge work, and so its disk writes, low. A group's batches stay
 charged to `STRUCT_INGEST_UNPACKED_BYTES` until its insert is answered, and its body and Native
 workspace to `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` (OBS-READ-6). A group never waits for room
 to grow: when no more batches fit those bounds, it closes on its wait.
