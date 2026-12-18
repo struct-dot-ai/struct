@@ -43,8 +43,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # A waiting main run replaced by a newer push never runs, so compare with the last
-      # main commit whose run finished, not just the previous push.
+      # A waiting main run replaced by a newer push never runs, and a failed one did not
+      # pass, so compare with the last main commit whose run succeeded.
       - id: push
         if: github.event_name == 'push'
         env:

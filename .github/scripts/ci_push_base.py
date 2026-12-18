@@ -2,8 +2,9 @@
 
 Pushes to main share one concurrency group. A newer push replaces an older run that
 is still waiting, so that commit never runs. Compare with the newest earlier push
-whose run finished, so the replaced commits' changes are selected too. Print an
-empty base, which runs every suite, when that commit cannot be found.
+whose run succeeded, so the changes of replaced and failed commits are selected
+again until a run passes them. Print an empty base, which runs every suite, when
+that commit cannot be found.
 """
 
 import json
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import urllib.request
 
-FINISHED = {"success", "failure"}
+PASSED = "success"
 
 
 def fetch_runs(api, repository, workflow, token):
@@ -32,7 +33,7 @@ def base(runs, run_id, ancestor=is_ancestor):
     for run in sorted(runs, key=lambda run: run["id"], reverse=True):
         if run["id"] >= run_id:
             continue
-        if run["status"] == "completed" and run["conclusion"] in FINISHED:
+        if run["status"] == "completed" and run["conclusion"] == PASSED:
             sha = run["head_sha"]
             return (sha, run) if ancestor(sha) else (None, run)
         print(f"Run {run['id']} for {run['head_sha']} ended {run['conclusion']}; looking further back",
@@ -51,13 +52,13 @@ def main():
         return
     sha, run = base(runs, int(os.environ["GITHUB_RUN_ID"]))
     if sha:
-        print(f"Comparing with {sha}, the newest earlier push whose run finished (run {run['id']})",
+        print(f"Comparing with {sha}, the newest earlier push whose run succeeded (run {run['id']})",
               file=sys.stderr)
     elif run:
         print(f"::warning::{run['head_sha']} is not an ancestor of this commit; running every suite",
               file=sys.stderr)
     else:
-        print("::warning::No earlier finished push run; running every suite", file=sys.stderr)
+        print("::warning::No earlier successful push run; running every suite", file=sys.stderr)
     print(f"base={sha or ''}")
 
 

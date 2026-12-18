@@ -74,9 +74,12 @@ class PushBaseTests(unittest.TestCase):
             "Bearer test-token",
         )])
 
-    def test_a_failed_run_still_tested_its_commit(self):
+    def test_a_failed_run_is_selected_again(self):
+        self.run_record(10, 0, "success")
         self.run_record(30, 2, "failure")
-        self.assertEqual(self.run_script()[0], self.commits[2])
+        base, log = self.run_script()
+        self.assertEqual(base, self.commits[0])
+        self.assertIn("ended failure; looking further back", log)
 
     def test_replaced_and_unfinished_runs_widen_the_comparison(self):
         self.run_record(10, 0, "success")
