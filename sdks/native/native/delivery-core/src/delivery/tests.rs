@@ -2093,15 +2093,19 @@ fn a_delayed_read_of_the_health_lane_keeps_its_newer_failure_the_latest_answer()
     assert!(eventually(Duration::from_secs(5), || health_count(
         &delivery, "rejected"
     ) == 1));
-    // The data lane read now, the health lane 100 ms later: its failure's age then exceeds the
-    // success's, though the failure came after it.
+    // The data lane read now, the health lane once its failure's age exceeds the success's in
+    // that read, though the failure came after it.
     let mut read = delivery.stats();
-    std::thread::sleep(Duration::from_millis(100));
-    read.health = delivery.stats().health;
-    let (ok_age, failure_age) = (
-        read.success_age.unwrap(),
-        read.health.as_ref().unwrap().failure_age.unwrap(),
-    );
+    let ok_age = read.success_age.unwrap();
+    let older = || {
+        delivery
+            .stats()
+            .health
+            .filter(|health| health.failure_age.is_some_and(|age| age > ok_age))
+    };
+    assert!(eventually(Duration::from_secs(5), || older().is_some()));
+    read.health = older();
+    let failure_age = read.health.as_ref().unwrap().failure_age.unwrap();
     assert!(
         failure_age > ok_age,
         "failure {failure_age} s, success {ok_age} s"
