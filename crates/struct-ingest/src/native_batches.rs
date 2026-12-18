@@ -139,7 +139,7 @@ impl Waiting {
 /// permits until it ends, even after its sender hangs up, so cancelled requests cannot pile up
 /// checks (and their batches, up to 1 MiB each) beyond this. A check takes well under a
 /// millisecond, so more are rarely needed; past it a batch gets a retryable `503`.
-pub const BLOCKING_CHECKS: usize = 4;
+pub const BLOCKING_CHECKS: usize = 12;
 
 /// Holds blocking checks until opened. Tests only, to observe checks still running after their
 /// senders hang up; never set when deployed.
