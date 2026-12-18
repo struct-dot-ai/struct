@@ -130,25 +130,63 @@ impl Consumer {
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(
             async move {
+                let extra: usize = std::env::var("STRUCT_SCRATCH_CONSUMERS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1) - 1;
+                if extra == 0 {
                 let consume = async {
-                    let mut counts = InstallationCounts::default();
-                    let stopped = async {
-                        let _ = stopped.await;
+                        let mut counts = InstallationCounts::default();
+                        let stopped = async {
+                            let _ = stopped.await;
+                        };
+                        run::run_window(
+                            &source,
+                            &installation,
+                            &collector,
+                            &dead_letters,
+                            &mut counts,
+                            &typed,
+                            run::Window::UNBOUNDED,
+                            unpacked_bytes,
+                            stopped,
+                        )
+                        .await;
                     };
-                    run::run_window(
-                        &source,
-                        &installation,
-                        &collector,
-                        &dead_letters,
-                        &mut counts,
-                        &typed,
-                        run::Window::UNBOUNDED,
-                        unpacked_bytes,
-                        stopped,
-                    )
-                    .await;
-                };
-                tokio::join!(bridge(records, sender), struct_observations::diag::Timed(Box::pin(consume)));
+                    tokio::join!(bridge(records, sender), struct_observations::diag::Timed(Box::pin(consume)));
+                } else {
+                    let shared = std::sync::Arc::new((source, installation, collector, dead_letters, typed));
+                    let (stop_all, stopping) = tokio::sync::watch::channel(false);
+                    let mut loops = Vec::new();
+                    for _ in 0..=extra {
+                        let shared = shared.clone();
+                        let mut stopping = stopping.clone();
+                        loops.push(tokio::spawn(struct_observations::diag::Timed(Box::pin(async move {
+                            let (source, installation, collector, dead_letters, typed) = &*shared;
+                            let mut counts = InstallationCounts::default();
+                            run::run_window(
+                                source,
+                                installation,
+                                collector,
+                                dead_letters,
+                                &mut counts,
+                                typed,
+                                run::Window::UNBOUNDED,
+                                unpacked_bytes,
+                                async move {
+                                    let _ = stopping.wait_for(|stop| *stop).await;
+                                },
+                            )
+                            .await;
+                        })).in_current_span()));
+                    }
+                    let relay = async move {
+                        let _ = stopped.await;
+                        let _ = stop_all.send(true);
+                    };
+                    tokio::join!(bridge(records, sender), relay, async move {
+                        for l in loops {
+                            let _ = l.await;
+                        }
+                    });
+                }
                 tracing::info!("the Observation consumer wrote what was queued and stopped");
             }
             .instrument(LogRole::Observations.span()),
