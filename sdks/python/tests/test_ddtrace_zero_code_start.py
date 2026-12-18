@@ -1,11 +1,13 @@
-"""Struct's zero-code start in front of a real ddtrace-run.
+"""Struct beside a real ddtrace-run.
 
 `opentelemetry-instrument ddtrace-run app` starts Struct inside ddtrace's bootstrap, before ddtrace
 patches libraries. Struct waits for that step, so it leaves Flask and requests to ddtrace: Datadog
 gets the same spans as without Struct (no spans for OpenTelemetry's Flask hooks) and the downstream
-`traceparent` names ddtrace's span. A failure in Struct's deferred step, even a `SystemExit` with a
-failing log handler, stays out of ddtrace's bootstrap, and an OpenAI call is Struct's only when
-ddtrace doesn't patch openai. Skips without ddtrace or Flask; `STRUCT_DDTRACE_REQUIRED=1` (CI,
+`traceparent` names ddtrace's span. The app's log records reach Struct with the IDs of the ddtrace
+span they were written in, with that zero-code start and with `struct.init()` in the app. A failure
+in Struct's deferred step, even a `SystemExit` with a failing log handler, stays out of ddtrace's
+bootstrap, and an OpenAI call is Struct's only when ddtrace doesn't patch openai. Skips without
+ddtrace or Flask; `STRUCT_DDTRACE_REQUIRED=1` (CI,
 with ddtrace 3.19.9, 4.15.0 and 4.17.2) turns the skip into a failure. Everything runs on local
 ports; nothing leaves the machine.
 """
@@ -23,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 
 from ._loopback import LoopbackServer
 
@@ -88,8 +91,9 @@ def servers() -> Iterator[dict[str, LoopbackServer]]:
 
 
 def _run(
-    servers: dict[str, LoopbackServer], struct: bool, tmp_path: Path, app: Path = APP, **extra: str
+    servers: dict[str, LoopbackServer], struct: str, tmp_path: Path, app: Path = APP, **extra: str
 ) -> dict[str, Any]:
+    """Run the app under ddtrace-run with Struct "off", "zero-code" or "in-code"."""
     for server in servers.values():
         server.clear()
     out = tmp_path / f"out-{struct}.json"
@@ -107,7 +111,9 @@ def _run(
         **extra,
     }
     command = [sys.executable, "-c", DDTRACE_RUN, sys.executable, str(app)]
-    if struct:
+    if struct == "in-code":
+        env.update(STRUCT_IN_CODE="1", STRUCT_INGEST_URL=servers["struct"].url)
+    elif struct == "zero-code":
         env.update(
             OTEL_PYTHON_DISTRO="struct",
             OTEL_SERVICE_NAME="checkout",
@@ -135,6 +141,21 @@ def _datadog_view(spans: list[dict[str, Any]]) -> collections.Counter[tuple[Any,
     return collections.Counter((s["name"], s["resource"], s["service"], s["root"]) for s in spans)
 
 
+def _log_ids(servers: dict[str, LoopbackServer]) -> dict[str, list[tuple[str, str]]]:
+    """The trace and span IDs of each app record Struct received, by body."""
+    ids: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+    for path, body in servers["struct"].bodies:
+        if path != "/v1/logs":
+            continue
+        for resource_logs in ExportLogsServiceRequest.FromString(body).resource_logs:
+            for scope_logs in resource_logs.scope_logs:
+                if scope_logs.scope.name != "app":
+                    continue
+                for record in scope_logs.log_records:
+                    ids[record.body.string_value].append((record.trace_id.hex(), record.span_id.hex()))
+    return dict(ids)
+
+
 def _downstream_parents(servers: dict[str, LoopbackServer], spans: list[dict[str, Any]]) -> list[str]:
     """The name of the ddtrace span each downstream request's traceparent names, or "not ddtrace's"."""
     by_id = {(s["trace_id"], s["span_id"]): s["name"] for s in spans}
@@ -145,22 +166,30 @@ def _downstream_parents(servers: dict[str, LoopbackServer], spans: list[dict[str
     return named
 
 
-def test_zero_code_start_leaves_datadogs_flask_and_requests_traces_as_without_struct(
-    servers: dict[str, LoopbackServer], tmp_path: Path
+@pytest.mark.parametrize("start", ["zero-code", "in-code"])
+def test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them(
+    servers: dict[str, LoopbackServer], tmp_path: Path, start: str
 ) -> None:
     _require("ddtrace", "flask")
 
-    alone = _run(servers, struct=False, tmp_path=tmp_path)
+    alone = _run(servers, struct="off", tmp_path=tmp_path)
     assert servers["struct"].requests == []
     assert len([s for s in alone["spans"] if s["name"] == "flask.request"]) == 5
     assert _downstream_parents(servers, alone["spans"]) == ["requests.request"] * 5
 
-    with_struct = _run(servers, struct=True, tmp_path=tmp_path)
+    with_struct = _run(servers, struct=start, tmp_path=tmp_path)
     assert _datadog_view(with_struct["spans"]) == _datadog_view(alone["spans"])
     assert _downstream_parents(servers, with_struct["spans"]) == ["requests.request"] * 5
-    # Struct ran and exported the app's logs, but turned on neither instrumentor ddtrace patches.
-    assert "/v1/logs" in [path for path, _ in servers["struct"].requests]
+    # Struct turned on neither instrumentor ddtrace patches, and each of the app's log records names
+    # the ddtrace span of the view that wrote it.
     assert with_struct["instrumented"] == {"flask": False, "requests": False}
+    # Joined by request number, not export order: each record names its own request's view span,
+    # and the record in a continued context names that context.
+    views = {s["request"]: (s["trace_id"], s["span_id"]) for s in with_struct["spans"] if s["name"] == "__main__.work"}
+    assert _log_ids(servers) == {
+        **{f"work done {n}": [views[str(n)]] for n in range(5)},
+        "continued": [tuple(with_struct["continued"])],
+    }
 
 
 @pytest.mark.parametrize("fault", ["RuntimeError", "SystemExit", "KeyboardInterrupt"])
@@ -168,7 +197,7 @@ def test_a_failure_in_structs_deferred_step_leaves_ddtrace_and_the_app_running(
     servers: dict[str, LoopbackServer], tmp_path: Path, fault: str
 ) -> None:
     _require("ddtrace", "flask")
-    alone = _run(servers, struct=False, tmp_path=tmp_path)
+    alone = _run(servers, struct="off", tmp_path=tmp_path)
     probe = tmp_path / "probe"
     dist = probe / "struct_fault_probe-0.0.0.dist-info"
     dist.mkdir(parents=True)
@@ -179,7 +208,7 @@ def test_a_failure_in_structs_deferred_step_leaves_ddtrace_and_the_app_running(
     marker = tmp_path / "marker"
 
     with_struct = _run(
-        servers, struct=True, tmp_path=tmp_path, PYTHONPATH=str(probe), STRUCT_FAULT=fault, MARKER=str(marker)
+        servers, struct="zero-code", tmp_path=tmp_path, PYTHONPATH=str(probe), STRUCT_FAULT=fault, MARKER=str(marker)
     )
 
     # ddtrace's next step ran and its bootstrap finished; the app served its requests as without Struct.
@@ -197,7 +226,7 @@ def test_an_openai_call_is_structs_only_when_ddtrace_does_not_patch_openai(
     _require("ddtrace", "openai")
     extra = {} if ddtrace_patches_openai else {"DD_TRACE_OPENAI_ENABLED": "false"}
 
-    result = _run(servers, struct=True, tmp_path=tmp_path, app=GENAI_APP, **extra)
+    result = _run(servers, struct="zero-code", tmp_path=tmp_path, app=GENAI_APP, **extra)
 
     assert result["reply"] == "pong"
     assert len(servers["openai"].requests) == 1
