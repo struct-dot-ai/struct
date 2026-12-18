@@ -254,14 +254,23 @@ pub struct Stats {
 }
 
 struct Piece {
-    chunk: Chunk,
+    id: u64,
+    chunk: Arc<Chunk>,
     _permit: OwnedSemaphorePermit,
     done: Option<oneshot::Sender<()>>,
 }
 
 /// The object writer's handle: hand it chunks.
+/// Rows held and not yet stored, by piece, for the recent-rows endpoint.
+#[derive(Default)]
+pub struct Recent {
+    held: std::sync::Mutex<std::collections::HashMap<u64, Arc<Chunk>>>,
+    next: AtomicU64,
+}
+
 pub struct ObjectWriter {
     pieces: mpsc::UnboundedSender<Piece>,
+    recent: Arc<Recent>,
     room: Arc<Semaphore>,
     kib_total: u32,
     ack_after_upload: bool,
@@ -275,9 +284,14 @@ impl ObjectWriter {
         let room = Arc::new(Semaphore::new(kib_total as usize));
         let stats = Arc::new(Stats::default());
         let ack_after_upload = settings.ack_after_upload;
-        tokio::spawn(serve(settings, receiver, stats.clone()));
+        let recent = Arc::new(Recent::default());
+        if let Some(addr) = env("STRUCT_SCRATCH_OBJECT_RECENT_ADDR") {
+            tokio::spawn(serve_recent(addr, recent.clone()));
+        }
+        tokio::spawn(serve(settings, receiver, stats.clone(), recent.clone()));
         Self {
             pieces,
+            recent,
             room,
             kib_total,
             ack_after_upload,
@@ -300,8 +314,16 @@ impl ObjectWriter {
         } else {
             (None, None)
         };
+        let chunk = Arc::new(chunk);
+        let id = self.recent.next.fetch_add(1, Ordering::Relaxed);
+        self.recent
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, chunk.clone());
         self.pieces
             .send(Piece {
+                id,
                 chunk,
                 _permit: permit,
                 done,
@@ -317,6 +339,7 @@ async fn serve(
     settings: ObjectSettings,
     mut pieces: mpsc::UnboundedReceiver<Piece>,
     stats: Arc<Stats>,
+    recent: Arc<Recent>,
 ) {
     let client = reqwest::Client::builder()
         .pool_max_idle_per_host(16)
@@ -373,6 +396,7 @@ async fn serve(
         seq += 1;
         let permit = uploads.clone().acquire_owned().await.expect("uploads open");
         let (client, settings, stats) = (client.clone(), settings.clone(), stats.clone());
+        let recent = recent.clone();
         let name_seq = seq;
         let writer_id = writer_id.clone();
         let opened_ms = started.elapsed().as_millis() as u64;
@@ -383,7 +407,7 @@ async fn serve(
             let bloom = settings.bloom;
             let rg = settings.row_group_rows;
             let (group, encoded) = tokio::task::spawn_blocking(move || {
-                let chunks: Vec<&Chunk> = group.iter().map(|p| &p.chunk).collect();
+                let chunks: Vec<&Chunk> = group.iter().map(|p| p.chunk.as_ref()).collect();
                 let encoded = encode(&chunks, level, bloom, rg);
                 (group, encoded)
             })
@@ -455,6 +479,15 @@ async fn serve(
                 opened_ms,
                 "scratch object writer: file stored"
             );
+            {
+                let mut held = recent
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for piece in &group {
+                    held.remove(&piece.id);
+                }
+            }
             for piece in group {
                 if let Some(done) = piece.done {
                     let _ = done.send(());
@@ -574,9 +607,11 @@ pub fn encode(
     );
     let schema = Arc::new(parse_message_type(&schema_text).map_err(|e| e.to_string())?);
     let mut props = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(
-            ZstdLevel::try_new(level).map_err(|e| e.to_string())?,
-        ))
+        .set_compression(if level == 0 {
+            Compression::UNCOMPRESSED
+        } else {
+            Compression::ZSTD(ZstdLevel::try_new(level).map_err(|e| e.to_string())?)
+        })
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_max_row_group_row_count(Some(row_group_rows))
         .set_data_page_row_count_limit(64 * 1024)
@@ -715,4 +750,180 @@ pub fn encode(
         writer.close().map_err(|e| e.to_string())?;
     }
     Ok((Bytes::from(out), total, min_ts, max_ts))
+}
+
+impl Chunk {
+    /// The rows at or after `since` (unix ns), or `None` when there are none.
+    fn since(&self, since: i64) -> Option<Chunk> {
+        let ts = self.names.iter().position(|n| *n == "Timestamp")?;
+        let keep: Vec<usize> = (0..self.rows)
+            .filter(|&r| self.i64_at(ts, r) >= since)
+            .collect();
+        if keep.is_empty() {
+            return None;
+        }
+        if keep.len() == self.rows {
+            return Some(Chunk {
+                names: self.names.clone(),
+                types: self.types.clone(),
+                cols: self.cols.iter().map(Col::clone_all).collect(),
+                rows: self.rows,
+            });
+        }
+        let cols = self
+            .cols
+            .iter()
+            .map(|c| match c {
+                Col::I64(v) => Col::I64(keep.iter().map(|&r| v[r]).collect()),
+                Col::I32(v) => Col::I32(keep.iter().map(|&r| v[r]).collect()),
+                Col::F64(v) => Col::F64(keep.iter().map(|&r| v[r]).collect()),
+                Col::Fixed(w, v) => Col::Fixed(
+                    *w,
+                    keep.iter()
+                        .flat_map(|&r| v[r * w..(r + 1) * w].iter().copied())
+                        .collect(),
+                ),
+                Col::Str(e, d) => {
+                    let (mut ends, mut data) = (Vec::with_capacity(keep.len()), Vec::new());
+                    for &r in &keep {
+                        let start = if r == 0 { 0 } else { e[r - 1] as usize };
+                        data.extend_from_slice(&d[start..e[r] as usize]);
+                        ends.push(data.len() as u32);
+                    }
+                    Col::Str(ends, data)
+                }
+            })
+            .collect();
+        Some(Chunk {
+            names: self.names.clone(),
+            types: self.types.clone(),
+            cols,
+            rows: keep.len(),
+        })
+    }
+}
+
+impl Col {
+    fn clone_all(&self) -> Col {
+        match self {
+            Col::I64(v) => Col::I64(v.clone()),
+            Col::I32(v) => Col::I32(v.clone()),
+            Col::F64(v) => Col::F64(v.clone()),
+            Col::Fixed(w, v) => Col::Fixed(*w, v.clone()),
+            Col::Str(e, d) => Col::Str(e.clone(), d.clone()),
+        }
+    }
+}
+
+/// Answer the rows held and not yet stored, at or after `since_ns`, as one uncompressed Parquet
+/// file (`GET /recent?since_ns=N`), or only their count and newest time as JSON (`&agg=count`).
+/// Scratch: plain HTTP/1.1, one request per connection.
+async fn serve_recent(addr: String, recent: Arc<Recent>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(error) => {
+            tracing::error!(%error, addr, "scratch recent-rows endpoint: bind failed");
+            return;
+        }
+    };
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            continue;
+        };
+        let recent = recent.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = socket.read(&mut buf).await else {
+                return;
+            };
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+            let param = |k: &str| {
+                query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix(&format!("{k}=")).map(str::to_string))
+            };
+            let since: i64 = param("since_ns").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let agg = param("agg").unwrap_or_default();
+            let count_only = agg == "count";
+            let base: i64 = param("base_ns").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let width: i64 = param("width_ns")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .max(1);
+            let started = Instant::now();
+            let chunks: Vec<Arc<Chunk>> = recent
+                .held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect();
+            let (status, ctype, body) = tokio::task::spawn_blocking(move || {
+                if agg == "buckets" {
+                    let mut counts: std::collections::BTreeMap<i64, u64> = Default::default();
+                    for c in &chunks {
+                        if let Some(ts) = c.names.iter().position(|n| *n == "Timestamp") {
+                            for r in 0..c.rows {
+                                let t = c.i64_at(ts, r);
+                                if t >= since {
+                                    *counts.entry((t - base).div_euclid(width)).or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                    let body = counts
+                        .iter()
+                        .map(|(b, n)| format!("{b}\t{n}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return ("200 OK", "text/tab-separated-values", body.into_bytes());
+                }
+                if count_only {
+                    let (mut rows, mut newest) = (0u64, i64::MIN);
+                    for c in &chunks {
+                        if let Some(ts) = c.names.iter().position(|n| *n == "Timestamp") {
+                            for r in 0..c.rows {
+                                let t = c.i64_at(ts, r);
+                                if t >= since {
+                                    rows += 1;
+                                    newest = newest.max(t);
+                                }
+                            }
+                        }
+                    }
+                    let body = format!(
+                        "{{\"rows\":{rows},\"newest_ns\":{newest},\"chunks\":{}}}",
+                        chunks.len()
+                    );
+                    return ("200 OK", "application/json", body.into_bytes());
+                }
+                let kept: Vec<Chunk> = chunks.iter().filter_map(|c| c.since(since)).collect();
+                if kept.is_empty() {
+                    return (
+                        "204 No Content",
+                        "application/vnd.apache.parquet",
+                        Vec::new(),
+                    );
+                }
+                let refs: Vec<&Chunk> = kept.iter().collect();
+                match encode(&refs, 0, false, 1 << 20) {
+                    Ok((body, ..)) => ("200 OK", "application/vnd.apache.parquet", body.to_vec()),
+                    Err(e) => ("500 Internal Server Error", "text/plain", e.into_bytes()),
+                }
+            })
+            .await
+            .unwrap_or(("500 Internal Server Error", "text/plain", Vec::new()));
+            let header = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nX-Elapsed-Us: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                started.elapsed().as_micros()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+            let _ = socket.shutdown().await;
+        });
+    }
 }
