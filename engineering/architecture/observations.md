@@ -461,9 +461,9 @@ See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 
-A writer without a combiner, the one the consumer on Kafka runs, sends a batch with the tail as one
-whole insert, and sends a refused or unanswered insert again in the same bytes, so ClickHouse
-stores each position once. The batch is acknowledged only once the insert is stored. A batch whose
+A writer without a combiner, the one the consumer on Kafka runs, keeps the planned inserts' limits of
+16 MiB, 65,536 rows and 100 record days. The writer sends each planned insert whole and retries that
+insert with the same bytes; it acknowledges the batch after all its inserts are stored. A batch whose
 narrow events an earlier version stored in the head layout is a different insert, so those events
 are stored again, as [the upgrade guide](../../docs/self-hosting/backups-and-upgrades.md) says.
 
