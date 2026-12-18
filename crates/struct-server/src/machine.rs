@@ -4,19 +4,23 @@
 //! memory the process may use, and never fall below the fixed values earlier versions shipped.
 //! Each limit's memory share stays small, so the sum fits beside ClickHouse on the same machine:
 //!
-//! | Limit | Per core | At most | At least |
-//! |---|---|---|---|
-//! | Queue of Observation batches | 32 MiB | 1/32 of memory | 64 MiB |
-//! | Requests in flight | 32 | 1/32 of memory at 2 MiB (the largest body read) each | 64 |
-//! | Gzip bodies at once | 4 | 1/16 of memory at 34 MiB each | 8 |
+//! | Limit | Per core | At least, by memory | At most | At least |
+//! |---|---|---|---|---|
+//! | Queue of Observation batches | 32 MiB | 1/64 of memory | 1/32 of memory | 64 MiB |
+//! | Requests in flight | 32 | | 1/32 of memory at 2 MiB (the largest body read) each | 64 |
+//! | Gzip bodies at once | 4 | | 1/16 of memory at 34 MiB each | 8 |
 //!
-//! On 8 cores and 32 GiB that is a 256 MiB queue, 256 requests and 32 gzip bodies. On 2 cores
-//! and 8 GiB it is 64 MiB, 64 and 8, the earlier values.
+//! On 8 cores and 32 GiB that is a 512 MiB queue, 256 requests and 32 gzip bodies. On 2 cores
+//! and 8 GiB it is 128 MiB, 64 and 8.
 //!
-//! The queue rides out a stall of the writer: a full queue answers `503`, and holds about seven
-//! seconds of what 8 cores write at 32 MiB a core. Requests in flight only need to cover bodies
-//! being read and checked once the queue has room. A gzip body may hold up to 34 MiB while it is
-//! decoded ([`struct_ingest::limits::GZIP_PERMIT_BYTES`]).
+//! The queue rides out a stall of the writer: a full queue answers `503`, and the queue only
+//! empties as batches are written, so it must hold every batch from its arrival until ClickHouse
+//! stores it. At about 73 bytes an event packed, the 90% that admission allows is about 2.5
+//! seconds of 1 million events a second at 192 MiB, and about 6.5 seconds at 512 MiB. A machine
+//! that shares its cores with ClickHouse writes more per core than the cores alone suggest, so the
+//! queue also takes 1/64 of memory when that is more than the cores give. Requests in flight only
+//! need to cover bodies being read and checked once the queue has room. A gzip body may hold up to
+//! 34 MiB while it is decoded ([`struct_ingest::limits::GZIP_PERMIT_BYTES`]).
 //!
 //! Without a setting, the bound on the Observation consumer's unpacked batches
 //! (`STRUCT_INGEST_UNPACKED_BYTES`) grows the same way: 256 MiB a core, at most 1/16 of memory, at
@@ -87,6 +91,7 @@ impl Machine {
     /// What the in-process queue of Observation batches holds by default.
     pub fn ingest_queue_bytes(&self) -> u64 {
         (QUEUE_BYTES_PER_CORE.saturating_mul(self.cores))
+            .max(self.memory_bytes / 64)
             .min(self.memory_bytes / 32)
             .max(MIN_SIZED_QUEUE_BYTES)
             .min(u64::from(u32::MAX))
@@ -305,21 +310,22 @@ mod tests {
     }
 
     #[test]
-    fn eight_cores_and_32_gib_get_a_256_mib_queue_256_requests_and_32_gzip_bodies() {
+    fn eight_cores_and_32_gib_get_a_512_mib_queue_256_requests_and_32_gzip_bodies() {
         let m = machine(8, 32);
-        assert_eq!(m.ingest_queue_bytes(), 256 * MIB);
+        assert_eq!(m.ingest_queue_bytes(), 512 * MIB);
         assert_eq!(m.ingest_max_in_flight(), 256);
         assert_eq!(m.ingest_gzip_bodies(), 32);
     }
 
     #[test]
     fn each_limit_grows_with_the_cores_at_4_gib_a_core() {
-        // (cores, queue MiB, requests in flight, gzip bodies)
+        // (cores, queue MiB, requests in flight, gzip bodies): 1/64 of memory, 64 MiB a core, is
+        // more than the cores give.
         for (cores, queue_mib, in_flight, gzip) in [
             (1, 64, 64, 8),
-            (2, 64, 64, 8),
-            (6, 192, 192, 24),
-            (8, 256, 256, 32),
+            (2, 128, 64, 8),
+            (6, 384, 192, 24),
+            (8, 512, 256, 32),
         ] {
             let m = machine(cores, 4 * cores);
             assert_eq!(m.ingest_queue_bytes(), queue_mib * MIB, "{m:?}");
@@ -332,7 +338,7 @@ mod tests {
     fn a_small_machine_keeps_the_earlier_fixed_limits() {
         for m in [
             machine(1, 1),
-            machine(2, 8),
+            machine(1, 2),
             Machine {
                 cores: 4,
                 memory_bytes: 0,
@@ -342,6 +348,18 @@ mod tests {
             assert_eq!(m.ingest_max_in_flight(), 64, "{m:?}");
             assert_eq!(m.ingest_gzip_bodies(), 8, "{m:?}");
         }
+    }
+
+    #[test]
+    fn the_queue_takes_a_sixty_fourth_of_memory_when_the_cores_give_less() {
+        // Six cores give 192 MiB; 32 GiB gives 512.
+        assert_eq!(machine(6, 32).ingest_queue_bytes(), 512 * MIB);
+        // 16 cores give 512 MiB, as much as 32 GiB does.
+        assert_eq!(machine(16, 32).ingest_queue_bytes(), 512 * MIB);
+        // 24 cores give 768 MiB, more than 1/64 of 32 GiB and less than 1/32.
+        assert_eq!(machine(24, 32).ingest_queue_bytes(), 768 * MIB);
+        // Two cores on 8 GiB: 128 MiB, where the cores alone gave 64.
+        assert_eq!(machine(2, 8).ingest_queue_bytes(), 128 * MIB);
     }
 
     #[test]
