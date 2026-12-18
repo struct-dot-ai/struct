@@ -2771,6 +2771,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "http-body",
  "moka",
  "opentelemetry-proto",
  "prost",

@@ -657,8 +657,12 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         .event_rows()
         .unwrap();
         assert_eq!(input.count, rows);
-        let bytes = input.rows.len();
-        let header = input.header.len();
+        let bytes = input.bytes;
+        let header = struct_observations::typed::names_and_types(
+            &[],
+            &struct_observations::typed::EVENT_COLUMNS,
+        )
+        .len();
         drop(input);
         let limit = Combine::OPEN_SOURCE.within(budget).max_bytes;
         assert!(header + bytes * fit <= limit);
@@ -1215,8 +1219,8 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
                     &definitions,
                     struct_observation_codec::MAX_OTLP_BYTES,
                 );
-                let rows = processed.event_rows().unwrap();
-                [rows.header.as_slice(), rows.rows.as_slice()].concat()
+                assert_eq!(processed.event_insert_count(), 1);
+                processed.event_insert(0)
             })
             .collect();
         let db = db.clone();
@@ -1349,8 +1353,8 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
                     &definitions,
                     struct_observation_codec::MAX_OTLP_BYTES,
                 );
-                let rows = processed.event_rows().unwrap();
-                rows.header.len() + rows.rows.len()
+                assert_eq!(processed.event_insert_count(), 1);
+                processed.event_insert_bytes(0)
             })
             .sum();
         assert!(input < 64 << 20, "{input}");

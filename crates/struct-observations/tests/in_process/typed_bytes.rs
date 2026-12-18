@@ -185,6 +185,48 @@ fn v2_full_repaired_and_catalog_bodies_match_fixed_vectors() {
     );
 }
 
+/// The columns the combined writer takes hold the rows the RowBinary insert writes, byte for
+/// byte: every binding, the empty and refused definitions, truncated and missing values, two
+/// record days, with and without a deployment's leading columns.
+#[test]
+fn event_columns_hold_the_rows_the_rowbinary_insert_writes() {
+    let bytes = fixture();
+    let definitions: HashMap<_, _> = [MIXED, EMPTY, &wide(), START, UPDATE]
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    let tenant = Prefix {
+        columns: &[("Tenant", "String"), ("Region", "UInt16")],
+        values: [
+            typed::rowbinary_string("tenant-a"),
+            7u16.to_le_bytes().to_vec(),
+        ]
+        .concat(),
+    };
+    for prefix in [Prefix::none(), tenant] {
+        let columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
+        let batch = process::process(
+            &bytes,
+            Origin::default(),
+            prefix,
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        );
+        let insert = batch.event_insert(0);
+        let header = typed::names_and_types(&[], &columns);
+        assert!(insert.starts_with(&header));
+        let rows = batch.event_rows().unwrap();
+        assert_eq!(rows.count, 13);
+        assert_eq!(rows.bytes, insert.len() - header.len());
+        assert_eq!(rows.events.rowbinary_len(&columns), Some(rows.bytes));
+        assert_eq!(rows.events.to_rowbinary(&columns), insert[header.len()..]);
+        assert!(rows.events.heap_bytes() <= insert.len());
+    }
+}
+
 async fn create_tables(db: &ClickHouse) {
     let name = db.database();
     db.select(&format!("CREATE DATABASE {name}")).await.unwrap();

@@ -2775,7 +2775,11 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         let events = checked_with(&batch, &[ONE_INT]);
         let held = writer.reserve(events.event_insert_bytes(0)).await.unwrap();
         let mut rows = events.event_rows().unwrap();
-        assert_eq!(rows.rows.capacity(), events.event_insert_bytes(0));
+        assert_eq!(
+            rows.bytes + events_header_len(),
+            events.event_insert_bytes(0)
+        );
+        assert!(rows.events.heap_bytes() <= events.event_insert_bytes(0));
         rows.held = Some(held);
         let combiner = writer.combiner().unwrap();
         within(combiner.write(&EVENT_COLUMNS, rows)).await
@@ -2924,7 +2928,8 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
 /// Service cardinalities straddle both dictionary index width changes. The
 /// default empty entry also takes a slot in the Native dictionary.
 fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::combine::Rows {
-    use struct_observations::typed::{names_and_types, rowbinary_string, EVENT_COLUMNS};
+    use struct_observations::native::EventColumns;
+    use struct_observations::typed::{rowbinary_string, EVENT_COLUMNS};
 
     let seed = [seed; 16];
     let mut rows = Vec::new();
@@ -2967,10 +2972,17 @@ fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::com
         count,
         positions,
         days: [BASE / 86_400_000_000_000].into_iter().collect(),
-        header: names_and_types(&[], &EVENT_COLUMNS),
-        rows,
+        bytes: rows.len(),
+        events: EventColumns::from_rowbinary(&EVENT_COLUMNS, &rows).unwrap(),
         held: None,
     }
+}
+
+/// The events insert's `RowBinaryWithNamesAndTypes` header's length.
+fn events_header_len() -> usize {
+    use struct_observations::typed::{names_and_types, EVENT_COLUMNS};
+
+    names_and_types(&[], &EVENT_COLUMNS).len()
 }
 
 #[tokio::test]
@@ -3025,12 +3037,13 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
     let counts = [255, 256, 65_535, 65_536, 512];
     for (index, count) in counts.into_iter().enumerate() {
         let mut input = mixed_events(index as u8 + 1, count, 0);
-        let reference = [input.header.as_slice(), &input.rows].concat();
+        let header = struct_observations::typed::names_and_types(&[], &EVENT_COLUMNS);
+        let reference = [header, input.events.to_rowbinary(&EVENT_COLUMNS)].concat();
         writer
             .insert_direct("reference_events", &EVENT_COLUMNS, false, reference.into())
             .await
             .unwrap();
-        let bytes = input.rows.capacity() + input.header.capacity();
+        let bytes = input.bytes + events_header_len();
         input.held = Some(writer.reserve(bytes).await.unwrap());
         let started = Instant::now();
         let write = writer.combiner().unwrap().write(&EVENT_COLUMNS, input);
@@ -3094,8 +3107,8 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
         .unwrap()
         .combining(Combine::OPEN_SOURCE.within(16 << 20));
     let mut wide = mixed_events(10, 2, 4 << 20);
-    assert!(wide.rows.len() > 4 << 20);
-    let bytes = wide.rows.capacity() + wide.header.capacity();
+    assert!(wide.bytes > 4 << 20);
+    let bytes = wide.bytes + events_header_len();
     wide.held = Some(limited.reserve(bytes).await.unwrap());
     let combiner = limited.combiner().unwrap();
     let result = within(combiner.write(&EVENT_COLUMNS, wide)).await;
@@ -3225,13 +3238,11 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     if !saturate {
         stand.fail_next("observation_events", 1);
     }
-    // Distinct names need two-byte indexes. Match event_rows' allocation
-    // so excess Vec capacity cannot hide a larger output charge.
+    // Distinct names need two-byte indexes. Charge what run.rs reserves for the batch: its
+    // rows' RowBinary length with the header.
     let rows = if wide == 0 { 4096 } else { 512 };
     let mut input = mixed_events(61, rows, wide);
-    input.rows.shrink_to_fit();
-    input.rows.reserve_exact(input.header.len());
-    let bytes = input.rows.capacity();
+    let bytes = input.bytes + events_header_len();
     input.held = Some(writer.reserve(bytes).await.unwrap());
     let input_kib = bytes.div_ceil(1024);
     let worker = writer.clone();
@@ -3252,15 +3263,13 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
         // the workspace returned when the first Native build finishes.
         // Measure with a four-byte length prefix, as in each queued string.
         let sample = mixed_events(62, 512, 3 << 20);
-        let overhead = sample.rows.len() + sample.header.len() - (3 << 20);
+        let overhead = sample.bytes + events_header_len() - (3 << 20);
         drop(sample);
         let mut remaining = building;
         for seed in 62u8..66 {
             let kib = remaining / usize::from(66 - seed);
             let mut batch = mixed_events(seed, 512, kib * 1024 - overhead);
-            batch.rows.shrink_to_fit();
-            batch.rows.reserve_exact(batch.header.len());
-            assert_eq!(batch.rows.capacity(), kib * 1024);
+            assert_eq!(batch.bytes + events_header_len(), kib * 1024);
             batch.held = Some(writer.reserve(kib * 1024).await.unwrap());
             let mut write = Box::pin(combiner.write(&EVENT_COLUMNS, batch));
             assert!(futures::poll!(&mut write).is_pending());
