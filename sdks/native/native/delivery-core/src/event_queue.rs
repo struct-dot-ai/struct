@@ -37,6 +37,9 @@ use crate::event_compact::{
 use crate::event_ring::{footprint, Refusal, Ring, RingReader, MAX_RECORD};
 use crate::guard;
 
+mod health;
+pub use health::{HealthBatch, HealthLimits, HealthSource, HEALTH_COUNTS, HEALTH_STAT_KEYS};
+
 /// The refusals at admission: a capture's record never entered the ring.
 pub const ADMISSION_CAUSES: [&str; 8] = [
     "queue_full",
@@ -255,6 +258,8 @@ pub struct EventQueue {
     permit_until: AtomicU64,
     /// The host's own check before each event batch's first write, once it turns it on.
     fence: Fence,
+    /// Health records, apart from the ring, once the host turns the lane on (`attach_health`).
+    health: OnceLock<health::HealthLane>,
 }
 
 /// How long a sender waits for the host's answer before an event batch's first write. One that
@@ -575,6 +580,7 @@ impl EventQueue {
             withdrawn: AtomicU64::new(0),
             permit_until: AtomicU64::new(u64::MAX),
             fence: Fence::default(),
+            health: OnceLock::new(),
         }))
     }
 
@@ -1668,7 +1674,7 @@ impl EventQueue {
             compact.plans.try_lock().ok()
         };
         if let Some(table) = table {
-            Self::free_retired_in(compact, table, read);
+            self.free_retired_in(table, read);
         }
     }
 
@@ -1682,14 +1688,11 @@ impl EventQueue {
         let Ok(table) = compact.plans.lock() else {
             return;
         };
-        Self::free_retired_in(compact, table, read);
+        self.free_retired_in(table, read);
     }
 
-    fn free_retired_in(
-        compact: &Compact,
-        mut table: std::sync::MutexGuard<'_, PlanTable>,
-        read: u64,
-    ) {
+    fn free_retired_in(&self, mut table: std::sync::MutexGuard<'_, PlanTable>, read: u64) {
+        let compact = &self.compact;
         if compact.retiring.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1700,18 +1703,32 @@ impl EventQueue {
             retired,
             ..
         } = &mut *table;
+        let due: Vec<usize> = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.as_ref().is_some_and(|plan| plan.retired_by(read)))
+            .map(|(index, _)| index)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        // Read after the retirements above: a health record offered under a slot before its
+        // binding let it go is seen here, and the slot stays until that record is framed.
+        let pinned = self.health_pinned_slots();
         let mut retired_plans: Vec<Arc<CompactPlan>> = Vec::new();
         let mut freed = 0_usize;
-        for (index, entry) in slots.iter_mut().enumerate() {
-            if entry.as_ref().is_some_and(|plan| plan.retired_by(read)) {
-                if let Some(plan) = entry.take() {
-                    retired_plans.push(plan);
-                }
-                if let Ok(index) = u32::try_from(index) {
-                    free.push(index);
-                }
-                freed = freed.saturating_add(1);
+        for index in due {
+            let Ok(slot) = u32::try_from(index) else {
+                continue;
+            };
+            if pinned.contains(&slot) {
+                continue;
             }
+            if let Some(plan) = slots.get_mut(index).and_then(Option::take) {
+                retired_plans.push(plan);
+            }
+            free.push(slot);
+            freed = freed.saturating_add(1);
         }
         for plan in &retired_plans {
             Self::release_counters(counters, retired, plan.encoding_id());
@@ -1878,15 +1895,37 @@ impl EventQueue {
         self.wait(target, timeout)
     }
 
+    /// A token for `wait`: the ring's position now and, with the health lane on, the health
+    /// records offered so far.
     pub fn mark(&self) -> Option<usize> {
         if self.armed != crate::fork::generation() {
             return None;
         }
         let mut leases = self.leases.lock().ok()?;
-        let (_, published, _) = self.ring.published();
+        let (read, published, _) = self.ring.published();
         leases.flush_through = leases.flush_through.max(published);
+        // Everything before this has settled: what `wait` looks at.
+        let ring_settled = leases
+            .in_flight
+            .first_key_value()
+            .map_or(read, |(first, _)| read.min(*first));
+        // A ring position before which everything can settle at once: where a batch in flight
+        // starts, or what is not read yet. Batches read later start at `read` or after it.
+        let ring_next = |position: u64| {
+            if position > read {
+                return position;
+            }
+            leases
+                .in_flight
+                .range(position..)
+                .next()
+                .map_or(read, |(first, _)| (*first).min(read))
+        };
+        // Under `leases`, so concurrent marks take their two snapshots in one order.
+        let token = self.mark_health(published, ring_settled, ring_next);
         self.wake.notify_all();
-        usize::try_from(published).ok()
+        drop(leases);
+        usize::try_from(token).ok()
     }
 
     pub fn wait(&self, target: usize, timeout: Duration) -> bool {
@@ -1896,6 +1935,7 @@ impl EventQueue {
         let Ok(target) = u64::try_from(target) else {
             return false;
         };
+        let (target, health) = self.mark_targets(target);
         let Some(until) = Instant::now().checked_add(timeout) else {
             return false;
         };
@@ -1909,6 +1949,7 @@ impl EventQueue {
                     .in_flight
                     .first_key_value()
                     .is_none_or(|(position, _)| *position >= target)
+                && self.health_flushed(health)
             {
                 return true;
             }
@@ -2061,6 +2102,7 @@ impl EventQueue {
         if self.armed == crate::fork::generation() {
             self.closed.store(true, Ordering::Release);
             self.ring.stop();
+            self.close_health();
             // Under `leases`, which a waiting reader checks `closed` under: none sleeps past it.
             let leases = self.leases.lock();
             self.wake.notify_all();
@@ -2082,6 +2124,7 @@ impl EventQueue {
         self.fence.asked.notify_all();
         self.fence.answered.notify_all();
         self.abandoning.store(true, Ordering::Release);
+        self.abandon_health();
         // Pairs with the fence a reader runs after letting `taker` go (see `detach`).
         fence(Ordering::SeqCst);
         let Ok(mut taker) = self.taker.try_lock() else {
@@ -2204,6 +2247,7 @@ impl EventQueue {
         } else {
             result.insert("faults".into(), 1);
         }
+        self.health_stats(&mut result);
         result
     }
 }

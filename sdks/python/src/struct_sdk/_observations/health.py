@@ -6,7 +6,7 @@ key, coarse reason, detailed code, process sequence, overflow count) and one rec
 representative Observation ID (condition key, process sequence, Observation ID).
 
 They go through the sink the runtime attaches, the native event owner's ``offer_health``, which
-queues them in the compact ring. The consumer adds the batch's stream ID, which names this SDK
+queues them in the compact queue's health lane, sent by a health-only sender. The consumer adds the batch's stream ID, which names this SDK
 start, and derives severity from the reason. Before the native sink first accepts a pass, a pass
 without a working sink goes through the SDK's OTel logs path with this reporter's own stream ID.
 No network, provider lifecycle, global provider mutation, or host logging occurs here.

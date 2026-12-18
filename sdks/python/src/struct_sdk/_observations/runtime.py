@@ -2,8 +2,8 @@
 
 Network polling, discovery and installation run off the application path. Received config,
 installed generations and export outcomes remain separate facts. The compact ring holds events,
-spans, span updates and health records. Metric tables use a separate handoff to the same Rust
-senders. Health uses Struct's OTel logs path only until the native sink first accepts a pass.
+spans and span updates; health records wait in its health lane for a sender of their own. Metric
+tables use a separate handoff to the data sender. Health uses Struct's OTel logs path only until the native sink first accepts a pass.
 """
 
 from __future__ import annotations
@@ -674,7 +674,7 @@ class ObservationRuntime:
         # Held from now on, so shutdown closes it whatever happens below.
         self._native_events = native_owner
         if native_owner is not None:
-            # Health records travel in the compact ring under the codec's built-ins.
+            # Health records travel in the compact queue's health lane under the codec's built-ins.
             self.health.attach(native_owner.native.offer_health)
             # Rust delivers the compact ring; the poller re-resolves its proxy and trust.
             if native_owner.start_rust_delivery(sdk._endpoint, headers):

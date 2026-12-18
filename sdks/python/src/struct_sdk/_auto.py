@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 from opentelemetry import context, metrics, trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
 from opentelemetry.propagators.textmap import TextMapPropagator
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 
@@ -351,7 +352,12 @@ def enable(sdk: "StructSDK", options: Mapping[str, Mapping[str, Any]]) -> None:
     signals = frozenset(
         name for name, owned in (("traces", owns_traces), ("metrics", owns_metrics), ("logs", owns_logs)) if owned
     )
-    _instrument_libraries(tracer_provider, metrics.get_meter_provider(), options, signals)
+    meter_provider = metrics.get_meter_provider()
+    _after_ddtrace_patches(
+        lambda: _instrument_libraries(tracer_provider, meter_provider, options, signals),
+        site="auto.instrument",
+        cancelled=lambda: sdk._activation_cancelled,
+    )
     if owns_traces and _enabled(options, AZURE_SDK):
         _safe(_instrument_azure_sdk, site="auto.azure_sdk")
     if owns_logs and _enabled(options, LOGGING):
@@ -634,6 +640,28 @@ def _ddtrace_instrumented() -> set[str]:
         return {"*"} if "ddtrace.bootstrap.sitecustomize" in sys.modules else set()
 
 
+def _after_ddtrace_patches(run: Callable[[], None], *, site: str, cancelled: Callable[[], bool]) -> None:
+    """Run ``run``, which asks ddtrace what it patched, once ddtrace can answer.
+
+    ``ddtrace-run`` imports the next ``sitecustomize`` (``opentelemetry-instrument``'s, which
+    starts Struct's zero-code distro) before its post-preload step patches libraries, so until
+    that step ddtrace reports nothing patched. Inside that import ``run`` waits for the step,
+    which follows the import before any app code, and is skipped if ``cancelled()`` by then
+    (the app shut Struct down); everywhere else it runs now."""
+    bootstrap = sys.modules.get("ddtrace.bootstrap.sitecustomize")
+    register = getattr(sys.modules.get("ddtrace.bootstrap.preload"), "register_post_preload", None)
+    if bootstrap is not None and not hasattr(bootstrap, "loaded") and callable(register):
+
+        def deferred() -> None:
+            if not cancelled():
+                run()
+
+        # Inside ddtrace's bootstrap nothing may escape: not a BaseException, nor a failing log handler.
+        register(lambda: _contain_logged(deferred, site=site))
+    else:
+        _safe(run, site=site)
+
+
 def _ddtrace_otel_signals() -> tuple[str, ...]:
     """The signals whose global OpenTelemetry provider ddtrace installed (``DD_METRICS_OTEL_ENABLED``
     from ddtrace 3.16, ``DD_LOGS_OTEL_ENABLED`` from 3.13), read from ddtrace's own record of having
@@ -846,6 +874,11 @@ class _GuardedLogHandler(logging.Handler):
         super().__init__()
         self._inner = inner
         self.addFilter(_ExportPathFilter())
+        from struct_sdk._observations.native_events import ddtrace_reader
+
+        # A request ddtrace traces has no OpenTelemetry span when Struct left its framework to
+        # ddtrace; its records carry ddtrace's IDs, read as Observation events read them.
+        self._ddtrace_ids = ddtrace_reader()
 
     def createLock(self) -> None:
         # emit only enqueues. A Temporal async interrupt must not strand the
@@ -863,10 +896,39 @@ class _GuardedLogHandler(logging.Handler):
         return rv
 
     def emit(self, record: logging.LogRecord) -> None:
-        _contain_logged(
-            lambda: self._inner.emit(_with_attribute_safe_extras(record)),
-            site="auto.logging.emit",
-        )
+        _contain_logged(lambda: self._emit(_with_attribute_safe_extras(record)), site="auto.logging.emit")
+
+    def _emit(self, record: logging.LogRecord) -> None:
+        ddtrace_context = self._ddtrace_context()
+        if ddtrace_context is None:
+            self._inner.emit(record)
+            return
+        # Attached and detached within this call, so the translation reads it as the ambient span.
+        token = context.attach(ddtrace_context)
+        try:
+            self._inner.emit(record)
+        finally:
+            context.detach(token)
+
+    def _ddtrace_context(self) -> Optional[Context]:
+        """ddtrace's current span, or the context it continued, as an OpenTelemetry context, when no
+        OpenTelemetry span is current."""
+        read = self._ddtrace_ids
+        if read is None or trace.get_current_span().get_span_context().is_valid:
+            return None
+        try:
+            trace_id, span_id, flags = read()
+        except Exception:
+            # The record still goes out, without IDs, even if a diagnostic handler fails too.
+            try:
+                _suppressed("auto.logging.ddtrace_ids")
+            except BaseException:  # noqa: BLE001
+                pass
+            return None
+        if not trace_id or not span_id:
+            return None
+        span_context = SpanContext(trace_id, span_id, is_remote=False, trace_flags=TraceFlags(flags))
+        return trace.set_span_in_context(NonRecordingSpan(span_context))
 
     def flush(self) -> None:
         # logging.shutdown() also runs during dictConfig/fileConfig. The SDK's
