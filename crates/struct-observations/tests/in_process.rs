@@ -1662,7 +1662,7 @@ impl struct_observations::source::Batch for SpreadBatch {
     }
 
     fn origin(&self) -> Origin {
-        self.origin.clone()
+        self.origin
     }
 
     fn context(&self) -> &() {
@@ -8024,8 +8024,9 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
         .await
         .unwrap();
     assert_eq!(queued.trim(), "1", "queued before the writer starts");
+    // The writer is made now, while the entry is still queued.
+    let made = server_millis(&admin).await;
     let writer = leased_writer(direct.clone(), Duration::from_millis(20));
-    // The writer starts now, reading ClickHouse's clock while the entry is still queued.
     let started = Instant::now();
     writer.clickhouse.combiner().unwrap();
     let both =
@@ -8053,11 +8054,6 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
         "query_kind = 'AsyncInsertFlush' AND has(tables, '{db}.observation_events')"
     ))
     .await;
-    let clock = times(
-        "query LIKE 'SELECT toUnixTimestamp64Milli(now64(3))%' \
-         AND event_time_microseconds > now64(6) - INTERVAL 5 MINUTE",
-    )
-    .await;
     let reads = times(&format!(
         "query LIKE 'SELECT hex(BatchSeed), count()%' AND has(databases, '{db}')"
     ))
@@ -8073,11 +8069,10 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
             .unwrap()
     };
     let (flush_start, flush_end) = (column(&flush, 0, 1), column(&flush, 0, 2));
-    let clock_read = column(&clock, clock.lines().count() - 1, 2);
     let first_read = column(&reads, 0, 1);
     assert!(
-        flush_start > clock_read,
-        "the flush began after the writer's start: flush {flush} clock {clock} reads {reads}"
+        flush_start > made,
+        "the flush began after the writer was made: flush {flush} made {made} reads {reads}"
     );
     assert!(
         first_read >= flush_end,
@@ -8085,7 +8080,7 @@ async fn a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started
     );
     writeln!(
         std::io::stdout().lock(),
-        "late flush: entry queued before the start; startup clock read at {clock_read}; flush {} \
+        "late flush: entry queued before the start; writer made at {made}; flush {} \
          from {flush_start} to {flush_end} ({} ms); first seed read at {first_read}; both batches \
          written {} ms after the start; 190 and 191 once each",
         flush.lines().next().unwrap().split('\t').next().unwrap(),

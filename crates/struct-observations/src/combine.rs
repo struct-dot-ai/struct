@@ -1291,8 +1291,8 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 /// The query counting what may still store events an earlier run of this writer sent: 1 while
 /// ClickHouse's clock has not passed `fence` (milliseconds since the Unix epoch), plus each insert
 /// into this database's events table that ClickHouse holds, queued or running, and started before
-/// `fence`. The fence is the writer's start plus its insert timeout: an earlier run's attempt
-/// carries a deadline no later than that, which ClickHouse checks when the query starts
+/// `fence`. The fence is when the writer's client was made plus its insert timeout
+/// ([`ClickHouse::fence`]): an earlier run's attempt carries a deadline no later than that, which ClickHouse checks when the query starts
 /// ([`ClickHouse::insert_direct`]), so a request a proxy still held when that run ended either
 /// starts before the fence or stores nothing. Other writers' direct inserts that start after it do
 /// not count, so a busy table holds up the start only as long as its inserts from before.
@@ -1323,16 +1323,6 @@ fn fence_query(fence: u64) -> String {
         "SELECT greatest(0, toInt64({fence}) - toInt64(toUnixTimestamp64Milli(now64(3)))) \
          FORMAT TSV"
     )
-}
-
-/// ClickHouse's clock: milliseconds since the Unix epoch.
-async fn clickhouse_now(clickhouse: &ClickHouse) -> Result<u64, String> {
-    let now = clickhouse
-        .select("SELECT toUnixTimestamp64Milli(now64(3)) FORMAT TSV")
-        .await?;
-    now.trim()
-        .parse()
-        .map_err(|_| format!("ClickHouse's clock: not a time: {now}"))
 }
 
 /// Bound the startup response even after a burst of single-event batches.
@@ -1366,8 +1356,8 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
 ///
-/// Alone, the writer first waits until ClickHouse's clock is past its start plus its insert timeout,
-/// and ClickHouse holds no insert into the events table that started before then
+/// Alone, the writer first waits until ClickHouse's clock is past its client's making plus its insert
+/// timeout, and ClickHouse holds no insert into the events table that started before then
 /// ([`busy_query`]), so the read sees every row an earlier run of this process sent, a request
 /// still held on its way when that run ended included. Inserts that start after, another copy's on
 /// a queue whose partitions move between copies, do not hold it up: such a copy lets a partition go only once its inserts for it have settled
@@ -1380,19 +1370,10 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sha
     let recent = seeds_query(&database, Some(combine.retain), limit + 1);
     let floor = seeds_query(&database, None, combine.keep);
     let started = Instant::now();
-    let since = std::sync::OnceLock::new();
     let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
             if !sharing {
-                let start = match since.get() {
-                    Some(start) => *start,
-                    None => {
-                        let now = clickhouse_now(clickhouse).await?;
-                        *since.get_or_init(|| now)
-                    }
-                };
-                let timeout = u64::try_from(clickhouse.timeout().as_millis()).unwrap_or(u64::MAX);
-                let fence = start.saturating_add(timeout);
+                let fence = clickhouse.fence();
                 let left = clickhouse.select(&fence_query(fence)).await?;
                 let left: u64 = left
                     .trim()

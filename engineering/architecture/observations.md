@@ -265,8 +265,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
-- On first use, a writer without `SharedSeeds` waits until ClickHouse's clock passes the writer's
-  start plus its insert timeout (the fence), then until ClickHouse holds no insert into this
+- On first use, a writer without `SharedSeeds` waits until ClickHouse's clock passes the moment
+  its ClickHouse client was made, at the process's start, plus its insert timeout (the fence), then until ClickHouse holds no insert into this
   database's events table that started before the fence, and for every queued asynchronous insert
   and asynchronous flush into it, whenever they arrived or started. An earlier run's attempt
   carries a deadline no later than the fence, which ClickHouse checks when the query starts, so a

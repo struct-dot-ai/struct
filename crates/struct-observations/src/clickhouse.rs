@@ -175,6 +175,8 @@ pub struct ClickHouse {
     /// Milliseconds added to this process's clock when setting an attempt's deadline: 0 except in
     /// tests of clock differences ([`ClickHouse::skewing_deadlines`]).
     deadline_skew_ms: i64,
+    /// When the client was made: milliseconds since the Unix epoch, by this process's clock.
+    created_ms: u64,
     /// The combined event writer, started on first use: one installation's server without Kafka.
     combine: Option<(Combine, Arc<Combining>)>,
 }
@@ -225,6 +227,7 @@ impl ClickHouse {
             kib_total,
             flush: Flush::FixedWindow,
             deadline_skew_ms: 0,
+            created_ms: unix_ms(SystemTime::now()),
             combine: None,
         })
     }
@@ -320,10 +323,12 @@ impl ClickHouse {
     }
 
     /// The database inserts go to.
-    /// How long one insert attempt may take, and so how far past its start an events attempt's
-    /// deadline lies.
-    pub(crate) fn timeout(&self) -> Duration {
-        self.settings.timeout
+    /// The latest deadline an events attempt sent before this client was made can carry
+    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus the insert
+    /// timeout. An earlier run of the process, with the same timeout, sent every attempt before.
+    pub(crate) fn fence(&self) -> u64 {
+        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + self.settings.timeout)
+            .saturating_add_signed(self.deadline_skew_ms)
     }
 
     pub fn database(&self) -> &str {
@@ -482,13 +487,7 @@ impl ClickHouse {
         };
         let mut deadline = None;
         if let Some(attempt) = attempt {
-            let millis = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .saturating_add(self.settings.timeout)
-                .as_millis();
-            let at = u64::try_from(millis)
-                .unwrap_or(u64::MAX)
+            let at = unix_ms(SystemTime::now() + self.settings.timeout)
                 .saturating_add_signed(self.deadline_skew_ms);
             attempt.sending(at);
             deadline = Some(at);
@@ -539,6 +538,15 @@ impl ClickHouse {
             text.trim()
         ))
     }
+}
+
+/// `time` in milliseconds since the Unix epoch.
+fn unix_ms(time: SystemTime) -> u64 {
+    let millis = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// A direct insert of `columns` into `table`: a `Native` block when `native`, else RowBinary rows
