@@ -138,7 +138,7 @@ async function installedSdkVersion(): Promise<string | undefined> {
       const stat = await file.stat();
       if (!stat.isFile() || stat.size > limit) return;
       const buffer = Buffer.alloc(stat.size + 1);
-      const { bytesRead } = await file.read(buffer);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
       if (bytesRead !== stat.size) return;
       const pkg: unknown = JSON.parse(buffer.subarray(0, bytesRead).toString('utf8'));
       if (
