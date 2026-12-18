@@ -12,8 +12,16 @@
 //!   [`struct_notify::SlackSender::update_message`]) with the receiver's bot token, each answer
 //!   classified as a plain message's is.
 //! - **Which firings get a card** ([`takes_card`]): the hosted service's rule ([`cards::handles`]),
-//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A) on a monitor
-//!   whose cards don't roll up into one per channel. A monitor made from a template is in the
+//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A, and a value
+//!   unusual for its time, C, an anomaly monitor's). A monitor
+//!   whose cards roll up into one per channel (`rollup.rolls_up`: a threshold or template monitor
+//!   that groups) posts one card
+//!   for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's several-groups card from the
+//!   second), whose episode the card machine runs: this host answers its reads of the monitor's
+//!   firings from the installation's tables, and of its groups' series from
+//!   [`ChartSeries::read_groups`] (`GET /monitors/{id}/timeseries` with `end`). Its join events are
+//!   logged, and it spaces and records its own reminders, so the ledger's check for a reminder
+//!   already replied with is left to it. A monitor made from a template is in the
 //!   threshold family when the sender knows its template's display name
 //!   ([`NativeSender::with_template_names`], the installation's template catalog), which its card
 //!   is worded with, as the hosted card is; a template not there keeps the plain message. Every
@@ -29,9 +37,15 @@
 //!   it, all within [`cards::CHART_BUDGET_SECONDS`]. A card gets no chart, and reads as it did
 //!   before charts, when the chart font couldn't be loaded, when no series source is given, or when
 //!   the receiver's bot token lacks `files:write` or `files:read` ([`CHART_SCOPES`]); each is
-//!   logged once. The chart a family's own card asks to upload is answered "nothing drawn". The
-//!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are taken out of every post and
-//!   edit, as the hosted service draws a card it doesn't offer mutes on. Without a web address
+//!   logged once. B's several-groups chart is drawn and uploaded the same way, under the same
+//!   conditions; without them its upload is answered "nothing drawn". So is C's chart, the value
+//!   against its learned band, from the evidence the card reads under the same conditions
+//!   ([`ChartSeries::read_band`]): once when the card opens, within [`EVIDENCE_WAIT`], and again for
+//!   a redraw. The
+//!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are shown only to a destination
+//!   that holds its Slack app's signing secret ([`offers_mutes`]), whose clicks Struct takes
+//!   ([`super::clicks`]); every other destination's posts and edits leave them out, as the hosted
+//!   service draws a card it doesn't offer mutes on. Without a web address
 //!   (`STRUCT_WEB_URL`), Open in Struct is taken out too, since it would link nowhere; an actions
 //!   block left with no button is left out.
 //! - **No metric or model catalog, no time zone.** The card names a metric by its own name, says
@@ -48,11 +62,12 @@ use sqlx::postgres::PgRow;
 use sqlx::Row;
 use struct_alerts::cards::{
     self, Action, Buckets, CardEvent, CardFiring, CardMonitor, CardState, ChartImage, Context,
-    Dispatch, EvidenceRead, Facts, OpenFiring, SeriesRead,
+    Dispatch, EvidenceRead, Facts, OpenFiring, SeriesRead, StoredFiring,
 };
+use struct_alerts::cards_bgh::{self, BCard};
 use struct_alerts::chart_layout::{Ink, Measure};
 use struct_alerts::render::{FiringButtonValues, CARD_ACTIONS, OPEN_ACTION_ID};
-use struct_alerts::rollup::{self, RollupMonitor};
+use struct_alerts::rollup::{self, GroupSeries, GroupSeriesRead, RollupMonitor};
 use struct_alerts::shared::{self, MonitorSource};
 use struct_alerts::{py, seams};
 use struct_alerts_png::Font;
@@ -64,12 +79,16 @@ use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
 
-/// The families whose card this release posts: the threshold family's.
-pub const CARD_FAMILIES: [&str; 1] = ["A"];
+/// The families whose card this release posts: the threshold family's and the anomaly's.
+pub const CARD_FAMILIES: [&str; 2] = ["A", "C"];
+/// The families whose card this release posts on a monitor whose cards roll up: the threshold
+/// family's while one group fires, and from the second the several-groups card (B).
+pub const ROLLUP_FAMILIES: [&str; 2] = ["A", "B"];
 /// How often a held lease is tried again while a claim waits (Python's `LEASE_POLL_SECONDS`).
 const LEASE_POLL: Duration = Duration::from_millis(500);
-/// The zone a mute until tomorrow would fall back to: none is offered here.
-const DEFAULT_ZONE: &str = "UTC";
+/// The zone of a mute until tomorrow 9 AM: the hosted service's for a workspace without a zone of
+/// its own (`DEFAULT_TIME_ZONE`), since an installation has none.
+pub(super) const DEFAULT_ZONE: &str = "America/Los_Angeles";
 const RETRY_AFTER_KEY: &str = "retry_after_until";
 
 /// The scopes a bot token needs for the card's chart: to upload it and to see when Slack can show
@@ -85,6 +104,10 @@ const DELETE_WAIT: Duration = Duration::from_secs(5);
 /// `wait_for_image_file` default), and how often it asks.
 const IMAGE_WAIT_SECONDS: f64 = 12.0;
 const IMAGE_POLL: Duration = Duration::from_millis(400);
+/// How long a roll-up card's series per group may take (Python's `READ_BUDGET_SECONDS`).
+const GROUP_SERIES_WAIT: Duration = Duration::from_secs(8);
+/// How long a family's evidence may take when its card opens (Python's `EVIDENCE_BUDGET_SECONDS`).
+pub const EVIDENCE_WAIT: Duration = Duration::from_secs(3);
 
 /// Where an A card's chart reads its series: the monitor's live chart, as the API's
 /// `GET /monitors/{monitor_id}/timeseries` answers it with `window_seconds` and `bucket_seconds`
@@ -96,6 +119,27 @@ pub trait ChartSeries: Send + Sync {
         monitor_id: &str,
         window_seconds: i64,
         bucket_seconds: i64,
+    ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
+
+    /// The monitor's live chart per group, as the same route answers it with `end` alone (none:
+    /// neither `start` nor `end`), which a roll-up card's groups are read from: the same JSON.
+    fn read_groups(
+        &self,
+        monitor_id: &str,
+        end: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
+
+    /// What an anomaly card's chart is drawn from, read for the firing's `group`, opened at
+    /// `started_at`, up to `end`, within `budget_seconds`: the anomaly's points over the chart's
+    /// window and the group's learned bands, as the card keeps them (`kind`, `window`, `series`,
+    /// `bands`, `model`); an empty object for a monitor that isn't one anomaly.
+    fn read_band(
+        &self,
+        monitor_id: &str,
+        group: &[(String, serde_json::Value)],
+        started_at: DateTime<Utc>,
+        end: DateTime<Utc>,
+        budget_seconds: f64,
     ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
 }
 
@@ -171,6 +215,31 @@ pub fn series_read(answer: &serde_json::Value) -> SeriesRead {
     SeriesRead {
         buckets: buckets(answer.get("buckets")),
         groups,
+    }
+}
+
+/// The answer of [`ChartSeries::read_groups`] as a roll-up card reads it: each group's dimensions
+/// and buckets as [`series_read`] reads them, how many groups the read left out, and the unit it
+/// names.
+pub fn group_series_read(answer: &serde_json::Value) -> GroupSeriesRead {
+    let groups = series_read(answer)
+        .groups
+        .into_iter()
+        .map(|(group_dimensions, buckets)| GroupSeries {
+            group_dimensions,
+            buckets,
+        })
+        .collect();
+    GroupSeriesRead {
+        groups,
+        groups_truncated: answer
+            .get("groupsTruncated")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0),
+        unit_label: answer
+            .get("unitLabel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
     }
 }
 
@@ -384,7 +453,7 @@ fn template_name(source: &MonitorSource, names: &BTreeMap<String, String>) -> Op
 
 /// Whether a monitor's cards roll up into one per channel (`rollup.rolls_up`); `None` where that
 /// can't be told.
-fn rolls_up(monitor: &CardMonitor, parser: &TextParser) -> Option<bool> {
+pub(super) fn rolls_up(monitor: &CardMonitor, parser: &TextParser) -> Option<bool> {
     let monitor = RollupMonitor {
         name: monitor.name.clone(),
         severity: monitor.severity.clone(),
@@ -476,9 +545,10 @@ fn waiting_for_slack(receiver: &Receiver, wait: Duration) -> Sent {
 }
 
 /// Whether the receiver of `channel` gets this delivery as the card: one the firing has already
-/// stays; a page the firing posted as the plain message (`plain_thread`) stays that; otherwise the
-/// hosted service's rule, for the families this release posts, on a monitor whose cards don't roll
-/// up. Anything that can't be told keeps the plain message.
+/// stays (a firing that joined a roll-up card points at it); a page the firing posted as the plain
+/// message (`plain_thread`) stays that; otherwise the hosted service's rule, for the families this
+/// release posts ([`CARD_FAMILIES`], or [`ROLLUP_FAMILIES`] on a monitor whose cards roll up, B
+/// only as its several-groups card). Anything that can't be told keeps the plain message.
 pub(super) fn takes_card(
     facts: &Facts,
     channel: &str,
@@ -489,7 +559,10 @@ pub(super) fn takes_card(
     if has_card(&facts.firing, channel) {
         return true;
     }
-    if plain_thread || rolls_up(&facts.monitor, setting.parser) != Some(false) {
+    let Some(rolls) = rolls_up(&facts.monitor, setting.parser) else {
+        return false;
+    };
+    if plain_thread {
         return false;
     }
     let nouns = BTreeMap::new();
@@ -497,8 +570,15 @@ pub(super) fn takes_card(
     if cards::handles(facts, channel, action, &ctx) != Some(true) {
         return false;
     }
-    cards::family(facts, setting.parser)
-        .is_some_and(|family| CARD_FAMILIES.contains(&family.letter.as_str()))
+    cards::family(facts, setting.parser).is_some_and(|family| {
+        let letter = family.letter.as_str();
+        if rolls {
+            ROLLUP_FAMILIES.contains(&letter)
+                && (letter != "B" || cards_bgh::b_card(&family) == BCard::SeveralGroups)
+        } else {
+            CARD_FAMILIES.contains(&letter)
+        }
+    })
 }
 
 /// Where each receiver of a delivery goes ([`route`]).
@@ -584,9 +664,9 @@ pub(super) fn refused(delivery: &Delivery, receiver: &Receiver, why: &str) -> Se
 }
 
 /// What the card shows of `blocks` (or of attachments, whose own blocks are looked into): the mute
-/// menu's entries taken out, and Open in Struct without a web address (`open` false). An actions
-/// block left with no element is left out.
-pub fn shown(blocks: &[Json], open: bool) -> Vec<Json> {
+/// menu's entries taken out unless the destination offers it (`mutes`), and Open in Struct without
+/// a web address (`open` false). An actions block left with no element is left out.
+pub fn shown(blocks: &[Json], open: bool, mutes: bool) -> Vec<Json> {
     blocks
         .iter()
         .filter_map(|block| {
@@ -597,14 +677,15 @@ pub fn shown(blocks: &[Json], open: bool) -> Vec<Json> {
             let mut kept = Vec::with_capacity(fields.len());
             for (key, value) in fields {
                 let value = match (key.as_str(), value) {
-                    ("blocks", Json::Array(inner)) => Json::Array(shown(inner, open)),
+                    ("blocks", Json::Array(inner)) => Json::Array(shown(inner, open, mutes)),
                     ("elements", Json::Array(elements)) if actions => {
                         let elements: Vec<Json> = elements
                             .iter()
                             .filter(|element| {
                                 let id = element.get("action_id").and_then(Json::as_str);
                                 !id.is_some_and(|id| {
-                                    CARD_ACTIONS.contains(&id) || (!open && id == OPEN_ACTION_ID)
+                                    (!mutes && CARD_ACTIONS.contains(&id))
+                                        || (!open && id == OPEN_ACTION_ID)
                                 })
                             })
                             .cloned()
@@ -695,6 +776,8 @@ pub(super) struct Host<'a> {
     pub sender: &'a NativeSender,
     pub until: DateTime<Utc>,
     pub token: Secret,
+    /// Whether the destination offers the mute menu: it holds its Slack app's signing secret.
+    pub mutes: bool,
 }
 
 impl Host<'_> {
@@ -719,6 +802,7 @@ impl Host<'_> {
         let mut event = start;
         let mut ended = Ended::default();
         let open = !setting.site.trim().is_empty();
+        let mut firing = facts.firing.clone();
         loop {
             let step = {
                 let ctx = setting.context(&nouns);
@@ -733,8 +817,11 @@ impl Host<'_> {
             for (index, action) in step.actions.iter().enumerate() {
                 let asks = index + 1 == count && step.outcome == cards::Outcome::Waiting;
                 let answer = self
-                    .perform(action, open, &mut ended, facts, &mut chart_until)
+                    .perform(action, open, &mut ended, facts, &firing, &mut chart_until)
                     .await;
+                if let Some(CardEvent::Claimed(claimed)) = &answer {
+                    firing = claimed.clone();
+                }
                 if refresh {
                     self.keep_slack_wait(action, answer.as_ref(), &ended, &mut claimed)
                         .await;
@@ -762,6 +849,7 @@ impl Host<'_> {
         open: bool,
         ended: &mut Ended,
         facts: &Facts,
+        firing: &CardFiring,
         chart_until: &mut Option<Instant>,
     ) -> Option<CardEvent> {
         let slack = self.sender.notifier.slack();
@@ -805,8 +893,8 @@ impl Host<'_> {
                 let post = Post {
                     channel: channel.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
-                    attachments: values(&shown(attachments, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
+                    attachments: values(&shown(attachments, open, self.mutes)),
                     thread_ts: None,
                     reply_broadcast: false,
                     metadata: Some(value(metadata)),
@@ -833,8 +921,8 @@ impl Host<'_> {
                     channel: channel.clone(),
                     ts: ts.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
-                    attachments: values(&shown(attachments, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
+                    attachments: values(&shown(attachments, open, self.mutes)),
                     metadata: Some(value(metadata)),
                 };
                 Some(self.done(slack.update_message(&self.token, &update).await, ended))
@@ -850,7 +938,7 @@ impl Host<'_> {
                 let post = Post {
                     channel: channel.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
                     attachments: Vec::new(),
                     thread_ts: Some(ts.clone()),
                     reply_broadcast: *broadcast,
@@ -866,18 +954,26 @@ impl Host<'_> {
                 self.read_series(&facts.monitor.id, *window_seconds, *bucket_seconds, chart_until)
                     .await,
             ),
+            // A family's evidence is read only for C, and only where the card may have a chart.
+            Action::Read(EvidenceRead::Gather { family }) if family.letter == "C" && facts.series => {
+                Some(self.read_band(&facts.monitor.id, firing, EVIDENCE_WAIT).await)
+            }
+            Action::Read(EvidenceRead::Redraw { family, .. })
+                if family.letter == "C" && facts.series =>
+            {
+                let wait = Duration::from_secs_f64(cards::CHART_BUDGET_SECONDS);
+                Some(self.read_band(&facts.monitor.id, firing, wait).await)
+            }
             Action::Read(EvidenceRead::Gather { .. } | EvidenceRead::Redraw { .. }) => {
                 Some(CardEvent::Evidence(None))
             }
-            Action::Read(EvidenceRead::GroupSeries { .. }) => Some(CardEvent::GroupSeries(None)),
+            Action::Read(EvidenceRead::GroupSeries { end }) => {
+                Some(self.read_groups(&facts.monitor.id, *end).await)
+            }
+            // A chart is drawn only where the card may have one: a roll-up card's asks either way.
             Action::Upload {
-                filename,
-                chart: ChartImage::Trend(args),
-                ..
-            } => Some(
-                self.upload(filename, ChartImage::Trend(args.clone()), chart_until)
-                    .await,
-            ),
+                filename, chart, ..
+            } if facts.series => Some(self.upload(filename, chart.clone(), chart_until).await),
             Action::Upload { .. } => Some(CardEvent::Uploaded(None)),
             Action::WaitForImage {
                 file,
@@ -897,12 +993,31 @@ impl Host<'_> {
                 }
                 None
             }
-            // A roll-up card's reads: no monitor's cards roll up in this release.
-            Action::OpenFirings | Action::Firing { .. } | Action::Firings { .. } => {
-                Some(CardEvent::Failed)
-            }
+            Action::OpenFirings => Some(
+                self.firings(Firings::Open(&facts.monitor.id), ended)
+                    .await
+                    .map_or(CardEvent::Failed, CardEvent::Firings),
+            ),
+            Action::Firing { firing_id } => Some(
+                self.firings(Firings::Ids(std::slice::from_ref(firing_id)), ended)
+                    .await
+                    .map_or(CardEvent::Failed, |found| {
+                        CardEvent::Firing(found.into_iter().next())
+                    }),
+            ),
+            Action::Firings { ids } => Some(
+                self.firings(Firings::Ids(ids), ended)
+                    .await
+                    .map_or(CardEvent::Failed, CardEvent::Firings),
+            ),
             Action::AppEvent { name, fields } => {
-                tracing::info!(event = %name, fields = %value(fields), "alert card");
+                let failed = fields.get("stage").and_then(Json::as_str) == Some("failed");
+                match ended.failure.as_ref().filter(|_| failed) {
+                    Some(error) => {
+                        tracing::info!(event = %name, fields = %value(fields), ?error, "alert card")
+                    }
+                    None => tracing::info!(event = %name, fields = %value(fields), "alert card"),
+                }
                 None
             }
         }
@@ -981,6 +1096,78 @@ impl Host<'_> {
             Err(_) => {
                 tracing::warn!(monitor = %monitor_id, "the alert card's chart series wasn't read in time");
                 CardEvent::TimedOut
+            }
+        }
+    }
+
+    /// A roll-up card's series per group (Python's `read_group_series`), ending at `end`, within
+    /// [`GROUP_SERIES_WAIT`]: none without a series source, or when the read fails or runs out of
+    /// time.
+    async fn read_groups(&self, monitor_id: &str, end: Option<DateTime<Utc>>) -> CardEvent {
+        let Some(series) = self.sender.series.as_deref() else {
+            return CardEvent::GroupSeries(None);
+        };
+        match tokio::time::timeout(GROUP_SERIES_WAIT, series.read_groups(monitor_id, end)).await {
+            Ok(Ok(answer)) => CardEvent::GroupSeries(Some(group_series_read(&answer))),
+            Ok(Err(error)) => {
+                tracing::warn!(monitor = %monitor_id, "the alert card's group series weren't read: {error}");
+                CardEvent::GroupSeries(None)
+            }
+            Err(_) => {
+                tracing::warn!(monitor = %monitor_id, "the alert card's group series weren't read in time");
+                CardEvent::GroupSeries(None)
+            }
+        }
+    }
+
+    /// An anomaly card's evidence for `firing`, read up to its end or now, within `wait`: `None`
+    /// without a reader, when it fails or runs out of time, or when it isn't JSON the card keeps.
+    async fn read_band(&self, monitor_id: &str, firing: &CardFiring, wait: Duration) -> CardEvent {
+        let Some(series) = self.sender.series.as_deref() else {
+            return CardEvent::Evidence(None);
+        };
+        let end = firing.ended_at.unwrap_or_else(|| (self.sender.clock)());
+        let group: Vec<(String, serde_json::Value)> = firing
+            .group
+            .iter()
+            .map(|(key, item)| (key.clone(), value(item)))
+            .collect();
+        let read = series.read_band(
+            monitor_id,
+            &group,
+            firing.started_at,
+            end,
+            wait.as_secs_f64(),
+        );
+        match tokio::time::timeout(wait, read).await {
+            Ok(Ok(answer)) => match Json::parse(&answer.to_string()) {
+                Ok(evidence) => CardEvent::Evidence(Some(evidence)),
+                Err(error) => {
+                    tracing::warn!(firing = %firing.id, "the alert card's evidence isn't JSON it keeps: {error}");
+                    CardEvent::Evidence(None)
+                }
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(firing = %firing.id, "the alert card's evidence wasn't read: {error}");
+                CardEvent::Evidence(None)
+            }
+            Err(_) => {
+                tracing::warn!(firing = %firing.id, "the alert card's evidence wasn't read in time");
+                CardEvent::Evidence(None)
+            }
+        }
+    }
+
+    /// The firings a roll-up card reads, as stored now; a failed read is the operation's last
+    /// failure.
+    async fn firings(&self, which: Firings<'_>, ended: &mut Ended) -> Option<Vec<StoredFiring>> {
+        match self.sender.stored_firings(which, self.until).await {
+            Ok(found) => Some(found),
+            Err(error) => {
+                let error = format!("the alert card's firings weren't read: {error}");
+                tracing::warn!("{error}");
+                ended.failure = Some(Failure::State(error));
+                None
             }
         }
     }
@@ -1248,17 +1435,15 @@ pub(super) struct Jobs<'a> {
 
 impl NativeSender {
     /// The facts a delivery's card operations start from: the monitor's open firings are read for
-    /// a monitor that groups and whose cards don't roll up, and when that read fails the family
-    /// can't be told, which keeps the plain message.
+    /// a monitor that groups, whose groups firing tell its family (two or more is B), and when that
+    /// read fails the family can't be told, which keeps the plain message.
     pub(super) async fn card_facts(&self, read: &CardRead, until: DateTime<Utc>) -> Facts {
         let own = OpenFiring {
             id: read.firing.id.clone(),
             state: read.firing.state.clone(),
             evaluation_details: read.firing.evaluation_details.clone(),
         };
-        let open = if read.monitor.group_by_keys.is_empty()
-            || rolls_up(&read.monitor, &self.parser) != Some(false)
-        {
+        let open = if read.monitor.group_by_keys.is_empty() {
             Some(vec![own])
         } else {
             match self.open_firings(&read.monitor.id, until).await {
@@ -1290,6 +1475,7 @@ impl NativeSender {
                 Destination::Slack(slack) => slack.token.clone(),
                 _ => Secret::new(""),
             };
+            let mutes = offers_mutes(receiver);
             async move {
                 if Instant::now() + per_send > jobs.deadline {
                     return Err("deferred: too little time was left to send before the deadline");
@@ -1298,6 +1484,7 @@ impl NativeSender {
                     sender: self,
                     until: jobs.until,
                     token,
+                    mutes,
                 };
                 tokio::time::timeout(per_send, host.operate(start, facts, jobs.setting))
                     .await
@@ -1397,6 +1584,44 @@ impl NativeSender {
         sent
     }
 
+    /// The firings `which` names as a roll-up card reads them, as stored now; a row whose JSON
+    /// doesn't read fails the read, as nothing can be done from it.
+    pub(super) async fn stored_firings(
+        &self,
+        which: Firings<'_>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<StoredFiring>, String> {
+        let s = &self.schema;
+        let columns = "id, state, started_at, ended_at, query_value, \
+             evaluation_details::text AS details, group_dimensions::text AS grouped";
+        let sql = match which {
+            Firings::Open(_) => format!(
+                "SELECT {columns} FROM {s}.monitor_firings WHERE monitor_id = $1 AND ended_at IS NULL \
+                 AND state <> 'unhealthy' ORDER BY started_at, id"
+            ),
+            Firings::Ids(_) => {
+                format!("SELECT {columns} FROM {s}.monitor_firings WHERE id = ANY($1) ORDER BY id")
+            }
+        };
+        let statement = match which {
+            Firings::Open(monitor_id) => q(&sql).bind(monitor_id.to_string()),
+            Firings::Ids(ids) => q(&sql).bind(ids.to_vec()),
+        };
+        let mut tx = self.begin_until(until).await?;
+        let rows = statement.fetch_all(&mut *tx).await;
+        let _ = tx.rollback().await;
+        rows.map_err(|e| e.to_string())?
+            .iter()
+            .map(|row| match card_firing(row, "id").map_err(|e| e.to_string())? {
+                (firing, None) => Ok(StoredFiring {
+                    firing,
+                    deprecation: Vec::new(),
+                }),
+                (_, Some(why)) => Err(why),
+            })
+            .collect()
+    }
+
     /// `get_active_firings`: the monitor's open firings that can still alert, oldest first.
     pub(super) async fn open_firings(
         &self,
@@ -1421,6 +1646,24 @@ impl NativeSender {
                 })
             })
             .collect()
+    }
+}
+
+/// The firings a roll-up card reads.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Firings<'a> {
+    /// The monitor's open firings, the earliest first (`get_active_firings`).
+    Open(&'a str),
+    /// The firings of these ids that are stored (`get_by_id`, `get_many_by_ids`).
+    Ids(&'a [String]),
+}
+
+/// Whether a Slack receiver's card offers the mute menu: its destination holds its Slack app's
+/// signing secret, with which Struct takes the app's clicks ([`super::clicks`]).
+pub(super) fn offers_mutes(receiver: &Receiver) -> bool {
+    match &receiver.destination {
+        Destination::Slack(slack) => slack.signing_secret.as_ref().is_some_and(|s| !s.is_empty()),
+        _ => false,
     }
 }
 
@@ -1544,7 +1787,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let with_site = shown(std::slice::from_ref(&attachment), true);
+        let with_site = shown(std::slice::from_ref(&attachment), true, false);
         assert_eq!(
             with_site,
             vec![object(vec![
@@ -1561,7 +1804,7 @@ mod tests {
                 ),
             ])]
         );
-        let without_site = shown(std::slice::from_ref(&attachment), false);
+        let without_site = shown(std::slice::from_ref(&attachment), false, false);
         assert_eq!(
             without_site[0].get("blocks"),
             Some(&Json::Array(vec![
@@ -1571,7 +1814,35 @@ mod tests {
         );
         // Nothing left to click: the actions block goes.
         let bare = actions(vec![button("view_in_struct")]);
-        assert_eq!(shown(&[section.clone(), bare], false), vec![section]);
+        assert_eq!(shown(&[section.clone(), bare], false, false), vec![section]);
+    }
+
+    #[test]
+    fn a_destination_with_its_signing_secret_keeps_the_mute_menu() {
+        let overflow = object(vec![
+            ("type", Json::Str("overflow".into())),
+            ("action_id", Json::Str("struct_alert_mute".into())),
+        ]);
+        let card = actions(vec![
+            button("view_in_struct"),
+            button("struct_alert_unmute"),
+            overflow.clone(),
+        ]);
+        assert_eq!(shown(std::slice::from_ref(&card), true, true), vec![card.clone()]);
+        assert_eq!(
+            shown(std::slice::from_ref(&card), false, true),
+            vec![actions(vec![button("struct_alert_unmute"), overflow])]
+        );
+        let mut slack = receiver("slack:C1");
+        assert!(!offers_mutes(&slack));
+        if let Destination::Slack(destination) = &mut slack.destination {
+            destination.signing_secret = Some(Secret::new(""));
+        }
+        assert!(!offers_mutes(&slack));
+        if let Destination::Slack(destination) = &mut slack.destination {
+            destination.signing_secret = Some(Secret::new("example-signing-secret"));
+        }
+        assert!(offers_mutes(&slack));
     }
 
     #[test]
@@ -1622,6 +1893,7 @@ mod tests {
             destination: Destination::Slack(struct_notify::Slack {
                 channel: channel.into(),
                 token: Secret::new("xoxb-not-a-real-token"),
+                signing_secret: None,
             }),
         }
     }
@@ -1848,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn an_anomaly_or_a_forecast_the_hosted_rule_would_card_keeps_the_plain_message() {
+    fn an_anomaly_takes_the_card_and_a_forecast_the_hosted_rule_would_card_keeps_the_plain_message() {
         let anomaly = serde_json::json!({
             "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
             "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
@@ -1872,7 +2144,7 @@ mod tests {
             site: "",
             parser: &parser,
         };
-        for (letter, condition) in [("C", anomaly), ("D", forecast)] {
+        for (letter, condition, carded) in [("C", anomaly, true), ("D", forecast, false)] {
             let read = CardRead {
                 monitor: monitor(condition),
                 firing: CardFiring {
@@ -1895,11 +2167,137 @@ mod tests {
                 Some(true),
                 "the hosted rule cards family {letter}"
             );
-            assert!(
-                !takes_card(&facts, "C0A", Dispatch::Firing, false, &setting),
-                "family {letter} keeps the plain message here"
+            assert_eq!(
+                takes_card(&facts, "C0A", Dispatch::Firing, false, &setting),
+                carded,
+                "family {letter} takes the card here: {carded}"
             );
         }
+    }
+
+    #[test]
+    fn the_api_s_chart_per_group_reads_as_a_roll_up_card_s_groups() {
+        let answer = serde_json::json!({
+            "buckets": [],
+            "groups": [
+                {"groupDimensions": {"http.route": "/cart"}, "buckets": [
+                    {"at": "2026-03-09T15:00:00Z", "value": 18.2},
+                    {"at": "2026-03-09T15:05:00Z", "value": null},
+                ]},
+                {"groupDimensions": {"http.route": 404}, "buckets": []},
+            ],
+            "groupsTruncated": 7,
+            "unitLabel": "%",
+        });
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc);
+        let read = group_series_read(&answer);
+        assert_eq!(read.groups_truncated, 7);
+        assert_eq!(read.unit_label.as_deref(), Some("%"));
+        assert_eq!(read.groups.len(), 2);
+        assert_eq!(
+            read.groups[0].group_dimensions,
+            vec![("http.route".to_string(), Json::Str("/cart".into()))]
+        );
+        assert_eq!(
+            read.groups[0].buckets,
+            vec![
+                (at("2026-03-09T15:00:00Z"), Some(18.2)),
+                (at("2026-03-09T15:05:00Z"), None)
+            ]
+        );
+        assert_eq!(
+            read.groups[1].group_dimensions,
+            vec![("http.route".to_string(), Json::Int(404))]
+        );
+        let empty = group_series_read(&serde_json::json!({
+            "queryError": "no", "unitLabel": null, "groups": [], "groupsTruncated": 0
+        }));
+        assert!(empty.groups.is_empty() && empty.unit_label.is_none(), "{empty:?}");
+    }
+
+    #[test]
+    fn a_monitor_whose_cards_roll_up_gets_one_card_a_then_b() {
+        let parser = TextParser::new();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-13T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let setting = Setting {
+            now,
+            site: "",
+            parser: &parser,
+        };
+        let condition = serde_json::json!({
+            "cadence": "1m", "kind": "monitor", "window": "15m",
+            "detect": {"kind": "threshold", "on": "F", "op": ">", "value": 5},
+            "formulas": [{"expression": "A / B * 100", "name": "F", "unit": "%"}],
+            "queries": [
+                {"aggregation": "count()", "name": "A", "signal": "traces", "groupBy": ["http.route"],
+                 "filter": "service.name = 'checkout-api' AND http.status_code >= 500"},
+                {"aggregation": "count()", "name": "B", "signal": "traces", "groupBy": ["http.route"],
+                 "filter": "service.name = 'checkout-api'"}
+            ]
+        });
+        let grouped = CardMonitor {
+            group_by_keys: vec!["http.route".into()],
+            threshold: json(r#"{"value": 5, "comparator": "gt"}"#),
+            ..monitor(condition.clone())
+        };
+        assert_eq!(rolls_up(&grouped, &parser), Some(true));
+        let firing = |id: &str, route: &str| CardFiring {
+            id: id.into(),
+            state: "firing".into(),
+            started_at: now - TimeDelta::minutes(3),
+            ended_at: None,
+            query_value: Some(5.8),
+            evaluation_details: json(r#"{"facts": {"current": 5.8, "version": 1}}"#),
+            group: vec![("http.route".into(), Json::Str(route.into()))],
+        };
+        let open = |firing: &CardFiring| OpenFiring {
+            id: firing.id.clone(),
+            state: firing.state.clone(),
+            evaluation_details: firing.evaluation_details.clone(),
+        };
+        let first = firing("f_1", "/cart");
+        let second = firing("f_2", "/pay");
+        let card = |own: &CardFiring, open_firings: Option<Vec<OpenFiring>>| {
+            let read = CardRead {
+                monitor: grouped.clone(),
+                firing: own.clone(),
+                unreadable: None,
+            };
+            let facts = facts(&read, open_firings);
+            let letter = cards::family(&facts, &parser).map(|family| family.letter);
+            let takes = takes_card(&facts, "C0A", Dispatch::Firing, false, &setting);
+            (letter, takes)
+        };
+        // One group firing: the threshold family's card, which opens the episode.
+        assert_eq!(
+            card(&first, Some(vec![open(&first)])),
+            (Some("A".to_string()), true)
+        );
+        // A second group firing: B's several-groups card, which joins it.
+        assert_eq!(
+            card(&second, Some(vec![open(&first), open(&second)])),
+            (Some("B".to_string()), true)
+        );
+        // Open firings that couldn't be read: the family can't be told, the plain message.
+        assert_eq!(card(&second, None), (Some("?".to_string()), false));
+        // A page that went out as the plain message keeps it.
+        let read = CardRead {
+            monitor: grouped.clone(),
+            firing: first.clone(),
+            unreadable: None,
+        };
+        let facts = facts(&read, Some(vec![open(&first)]));
+        assert!(!takes_card(&facts, "C0A", Dispatch::Firing, true, &setting));
+        // A firing that joined an episode's card points at it, and keeps it.
+        let joined = CardFiring {
+            evaluation_details: json(
+                r#"{"slack_cards": {"C0A": {"ts": "1.2", "anchor": "f_1", "channel_id": "C0A"}}}"#,
+            ),
+            ..second.clone()
+        };
+        assert!(card(&joined, None).1);
     }
 
     #[test]

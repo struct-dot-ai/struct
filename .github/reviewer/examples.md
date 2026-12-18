@@ -4,11 +4,13 @@ Synthetic input and output. The accounts, paths, links, measurements and commits
 
 Shutdown now accepts a timeout override.
 
+- ⚠️ **WARNING** Verify the installed SDK with a delayed receiver.
+
 ----
 
-A maintainer must confirm P1. Check the missing evidence or unclear requirements in Verification.
+Resolve the WARNING or ERROR findings. A maintainer must confirm P1.
 
-<details><summary>Verification · check evidence</summary>
+<details><summary>Verification</summary>
 
 Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`.
 
@@ -16,12 +18,9 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 | --- | --- | --- | --- |
 | P1 · Timeout | Fixed at five seconds | Configurable timeout, default 5 seconds | Pending |
 
-| Requirement | Product docs | Architecture docs | Code | Tests | Live evidence |
+| Behavior verified | Product docs | Architecture docs | Code | Tests | Live evidence |
 | --- | --- | --- | --- | --- | --- |
 | Bound shutdown by the default deadline (P1) · changed | Updated · The shutdown guide documents the override and default. | N/A · No change to deadline ownership. | Covered · src/task.py uses the supplied timeout when set. | Pass · test\_shutdown\_deadline asserts the elapsed time. | ⚠️ Missing · Install this SDK and delay the receiver for ten seconds. Check that shutdown without an override returns within five seconds. |
-
-**Evidence to check**
-- ⚠️ **WARNING** Bound shutdown by the default deadline (P1) · The reviewer reported missing or failed evidence for live. See Verification.
 
 </details>
 
@@ -43,7 +42,7 @@ Reviewed `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb` against `aaaaaaaaaaaaaaaaaaa
 | --- | --- | --- | --- |
 | P1 · Timeout | Fixed at five seconds | Configurable timeout, default 5 seconds | [Confirmed by owner](https://example.org/pull/3#discussion_r31) |
 
-| Requirement | Product docs | Architecture docs | Code | Tests | Live evidence |
+| Behavior verified | Product docs | Architecture docs | Code | Tests | Live evidence |
 | --- | --- | --- | --- | --- | --- |
 | Bound shutdown by the default deadline (P1) · changed | Updated · The shutdown guide documents the override and default. | N/A · No change to deadline ownership. | Covered · src/task.py uses the supplied timeout when set. | Pass · test\_shutdown\_deadline asserts the elapsed time. | Pass · Source: description &#124; Head: bbbbbbbbbbbb &#124; Scenario: Installed SDK shutdown with a delayed receiver &#124; Expected: shutdown within five seconds &#124; Observed: Shutdown took 4.99 seconds and the receiver recorded one flush. |
 

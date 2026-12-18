@@ -767,7 +767,8 @@ Full-app mode is the default since 0.3.0: `struct.init()` adds APM-style
 telemetry for the whole service, like an OpenTelemetry distro: HTTP servers and
 clients, databases, caches, queues, app logs and process metrics, built on the
 OpenTelemetry contrib instrumentors. Every supported library you have installed
-is instrumented; turn individual ones off below. To keep the 0.2 behavior
+is instrumented, Django once its settings exist (see below); turn individual ones
+off below. To keep the 0.2 behavior
 (AI libraries only, isolated providers), pass `auto_instrument=False`.
 
 ```bash
@@ -792,6 +793,16 @@ above `struct.init()` keeps the original class. Import framework classes after
 before `init()`, call the contrib instrumentor directly (for example
 `FastAPIInstrumentor.instrument_app(app)`). In pre-fork servers, run
 `init()` in each worker, as described above.
+
+Django's instrumentor reads the app's settings when `init()` turns it on. Set
+`DJANGO_SETTINGS_MODULE` in the process environment before the app starts, for
+example `DJANGO_SETTINGS_MODULE=mysite.settings python manage.py runserver`, or
+call `django.conf.settings.configure()` before `init()`. Django's generated
+`manage.py` and `wsgi.py` set the variable only once they run, after an `init()`
+placed above that line or a zero-code start. With neither, Struct leaves Django
+untraced so the app keeps its own settings, and logs one warning on the
+`struct_sdk.auto` logger. Setting the variable after `init()` does not turn
+Django tracing on; restart the process with it set.
 
 | Signal | Coverage |
 |---|---|

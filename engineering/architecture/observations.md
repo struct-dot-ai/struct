@@ -127,6 +127,18 @@ In the in-process path, write the catalog entries needed to interpret the data b
 metric rows. A failed insert must be retried before acknowledgement. Rejected records also count as
 outstanding work while their dead letters await a successful write.
 
+Without a queue, the dead-letter table groups the letters waiting when an insert can start into one
+insert of up to 16 MiB of rows, or one larger row alone, with at most 32 inserts in flight. The table
+owns each group's retries: a failed insert is sent again with the same bytes, so ClickHouse drops it
+if an earlier attempt was stored, and each sleep is a random half to all of a wait that doubles from
+one second to thirty. Failures are logged at WARN, and at ERROR once the group's oldest letter has
+waited five minutes. A batch waiting on its OTLP requests or dead letters past five minutes from the start of its
+writing is logged at ERROR too, at most every 30 seconds, on one clock across both.
+Retries consume no additional per-minute dead-letter allowance: they resend rows already counted. A
+refused letter submitted after its admission minute, because it waited for queue space, also counts
+against the minute it is submitted in. Stopping the table stops its inserts, and their letters
+resolve as not acknowledged.
+
 See `native_batches_reach_clickhouse_with_no_queue` and
 `dead_letters_wait_their_turn_and_the_batch_waits_for_them`.
 

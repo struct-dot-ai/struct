@@ -81,6 +81,10 @@ jobs:
         env:
           STRUCT_SDK_OPENAI2_SUITES: '1'
         run: uv run --locked --no-default-groups --group openai2 pytest -q tests/test_litellm.py tests/test_llamaindex.py
+      - name: Test Django settings handling in full-app mode
+        env:
+          STRUCT_DJANGO_REQUIRED: '1'
+        run: uv run --locked --no-default-groups --group django pytest -q tests/test_django_settings.py
       - name: Test ddtrace request isolation, OpenTelemetry forwarding and a zero-code start
         env:
           STRUCT_DDTRACE_REQUIRED: '1'

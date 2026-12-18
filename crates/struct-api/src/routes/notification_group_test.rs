@@ -383,6 +383,7 @@ pub(crate) async fn sent(
             let slack = Slack {
                 channel,
                 token: Secret::new(receiver.text("bot_token")),
+                signing_secret: None,
             };
             tests.sender.slack(&slack, message).await
         }
