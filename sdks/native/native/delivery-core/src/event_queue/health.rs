@@ -393,7 +393,8 @@ impl EventQueue {
         true
     }
 
-    /// A health refusal against its built-in definition's counter, which the trailer carries.
+    /// A health refusal or loss against its built-in definition's counter, which the trailer
+    /// carries.
     /// Not in the ring's admission counts.
     fn count_for(&self, plan: &CompactPlan, cause: &str) {
         if let (Some(reason), Some(counters)) = (
@@ -548,19 +549,25 @@ impl EventQueue {
         };
         let mut rest = records;
         let kept: Vec<Queued> = rest.drain(..count.min(rest.len())).collect();
+        #[cfg(any(test, feature = "adapter-test-surface"))]
+        lane.pause.reach("compress");
+        // Compressed before the lane's lock, so a loss is known while its records still pin their
+        // plans: each lost record counts against its definition in a later batch's trailer.
+        let built = framed.and_then(|(body, carried)| gzip(&body).map(|body| (body, carried)));
+        let lost_plans = if built.is_none() {
+            self.plans_of(&kept)
+        } else {
+            Vec::new()
+        };
         let mut state = lane.state.lock().ok()?;
         state.leased_records = state.leased_records.saturating_sub(leased);
         state.leased_bytes = state.leased_bytes.saturating_sub(leased_bytes);
-        // Framed or lost, these records no longer need their slots.
-        for record in &kept {
-            unpin(&mut state, record.slot);
-        }
         // Shutdown gave up on the lane while the batch was built. Its deadline ended the lease
         // and counted every record (`abandon_claimed_health`); otherwise the lease is still here
         // and its records are counted now, once.
         let lease = state.in_flight.remove(&first);
         if lease.is_none() || state.abandoned {
-            for record in &rest {
+            for record in kept.iter().chain(&rest) {
                 unpin(&mut state, record.slot);
             }
             drop(state);
@@ -573,13 +580,25 @@ impl EventQueue {
             state.queued_bytes = state.queued_bytes.saturating_add(record.body.len());
             state.queued.push_front(record);
         }
-        let Some((body, carried)) = framed else {
+        let Some((body, carried)) = built else {
+            // Counted against their definitions while their slots are still pinned, so the
+            // counters are live and no retirement has taken them yet.
+            for plan in &lost_plans {
+                self.count_for(plan, "encode_failed");
+            }
+            for record in &kept {
+                unpin(&mut state, record.slot);
+            }
             lane.wake.notify_all();
             drop(state);
             lane.count("encode_failed", kept.len());
             return None;
         };
-        // Still the lane's while it is compressed: `claim_health` hands it to the sender.
+        // Framed, these records no longer need their slots.
+        for record in &kept {
+            unpin(&mut state, record.slot);
+        }
+        // Still the lane's until `claim_health` hands it to the sender.
         state.in_flight.insert(
             first,
             Lease {
@@ -589,27 +608,30 @@ impl EventQueue {
         );
         lane.wake.notify_all();
         drop(state);
-        let mut batch = HealthBatch {
+        Some(HealthBatch {
             queue: Arc::clone(self),
             first,
             count: kept.len(),
-            body: Vec::new(),
+            body,
             carried,
+        })
+    }
+
+    /// The plans `records` name, from the plan table: those their pinned slots still hold.
+    fn plans_of(&self, records: &[Queued]) -> Vec<Arc<CompactPlan>> {
+        let Ok(table) = self.compact.plans.lock() else {
+            return Vec::new();
         };
-        #[cfg(any(test, feature = "adapter-test-surface"))]
-        lane.pause.reach("compress");
-        match gzip(&body) {
-            Some(body) => {
-                batch.body = body;
-                Some(batch)
-            }
-            None => {
-                if batch.settle(true) {
-                    lane.count("encode_failed", batch.count);
-                }
-                None
-            }
-        }
+        records
+            .iter()
+            .filter_map(|record| {
+                usize::try_from(record.slot)
+                    .ok()
+                    .and_then(|slot| table.slots.get(slot))
+                    .and_then(Option::as_ref)
+                    .map(Arc::clone)
+            })
+            .collect()
     }
 
     /// Hands a built and compressed batch to its sender, as the ring's `claim` does: under the
@@ -1140,6 +1162,41 @@ mod tests {
             .unwrap();
         assert_eq!(counted[full], 1);
         assert_eq!(bytes.stats()["health_queue_bytes_full"], 1);
+    }
+
+    #[test]
+    fn a_record_lost_to_an_unbuildable_batch_counts_against_its_definition_in_the_trailer() {
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        // No random bytes for the batch seed: the record's batch can't be built, and it is lost.
+        queue.compact.no_seed.store(true, Ordering::Relaxed);
+        assert!(queue.take_health(Duration::ZERO).is_none());
+        queue.compact.no_seed.store(false, Ordering::Relaxed);
+        assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats["health_encode_failed"],
+                stats["health_queued_records"]
+            ),
+            (1, 1)
+        );
+        // The ring's own counts, which the configuration request reports, stay the ring's.
+        assert_eq!(stats["encode_failed"], 0);
+        let batch = take(&queue);
+        let rows = decode(batch.body()).2;
+        assert_eq!(rows.iter().map(|row| row.1).collect::<Vec<_>>(), [2]);
+        let body = raw(batch.body());
+        let parsed = struct_observation_codec::format2::parse(&body).unwrap();
+        let header = &parsed.header;
+        let id = slot.plan().encoding_id();
+        let lost: Vec<(String, u64)> = header
+            .refusal_counters()
+            .filter(|counter| counter.encoding_id == id)
+            .map(|counter| (counter.reason.to_string(), counter.count))
+            .collect();
+        assert_eq!(lost, [("encode_failed".to_string(), 1)]);
+        EventQueue::finish_health(&batch);
     }
 
     #[test]

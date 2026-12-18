@@ -114,8 +114,9 @@ retries, and a full capture allowance never refuses one. A health batch becomes 
 record has waited 50 ms, or the ring's batching delay when that is shorter. The one health sender
 sends batches in turn, so a due batch can still wait for an earlier health delivery and its
 retries. The lane
-refuses at its own bounds and counts each refusal: in the lane's `health_*` counts, as a processor
-loss in self-metrics (SDK-PY-107) and against the record's definition in the next batch trailer.
+refuses at its own bounds and counts each refusal, and each record lost because its batch can't be
+built: in the lane's `health_*` counts, as a processor loss in self-metrics (SDK-PY-107) and against
+the record's definition in the next batch trailer.
 The configuration request's admission refusals remain the capture ring's; its delivery status
 counts the health sender's answers with the data sender's.
 
