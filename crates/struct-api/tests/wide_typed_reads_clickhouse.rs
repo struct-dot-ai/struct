@@ -56,6 +56,12 @@
 //! its map with an expression a name; beside 20 more, from lists. Raw reads and each-new-row checks
 //! from a cursor return the same names and values both ways: each name from the first encoding
 //! that carries it, the names only the second carries included, and each event once.
+//!
+//! 16,384 event encodings of nine shared string names, each with one of the six severities, and
+//! an event of every 33rd. An unfiltered raw read binds the encodings' severity numbers with their
+//! IDs, as listing them would put the statement past 64 KiB, and returns every event once with its
+//! exact severity number, severity text and attributes; a count filtered on each severity number
+//! counts exactly that severity's events.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2249,6 +2255,176 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         .collect();
     assert_eq!(all, named_raw);
     assert!(second.values().all(|a| *a == expected(1)));
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The encodings of [`a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly`].
+const SEVERITY_ENCODINGS: usize = 16_384;
+/// Each encoding's severity, by its number modulo six, and the number it reads as.
+const SEVERITIES: [(&str, u8); 6] = [
+    ("trace", 1),
+    ("debug", 5),
+    ("info", 9),
+    ("warn", 13),
+    ("error", 17),
+    ("fatal", 21),
+];
+
+#[tokio::test]
+#[ignore]
+async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
+    // 16,384 encodings of nine shared string names, each with a severity of its own, and one event
+    // of every 33rd, stored a minute ago, each a millisecond apart: an unfiltered read of every
+    // field binds the severity numbers with the encoding numbers, as a statement listing them would
+    // be past 64 KiB.
+    let database = format!("{DATABASE}_severity");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let ids: Vec<(String, u64)> = (0..SEVERITY_ENCODINGS)
+        .map(|n| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (n % 256) as u8;
+            bytes[1] = (n / 256) as u8;
+            bytes[2] = 0x5e;
+            bytes[31] = 0x5a;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut first = [0u8; 8];
+            first.copy_from_slice(&bytes[..8]);
+            (hex, u64::from_le_bytes(first))
+        })
+        .collect();
+    let stored: Vec<usize> = (0..SEVERITY_ENCODINGS).step_by(33).collect();
+    let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
+    let fields = |n: usize| -> Vec<Spec> {
+        (0..9)
+            .map(|i| Spec {
+                kind: "string",
+                text: format!("event {n} field {i}"),
+                state: 0,
+            })
+            .collect()
+    };
+    let rows: Vec<String> = stored
+        .iter()
+        .map(|&n| {
+            let number = ids[n].1;
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {n}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (ingested(n) - TimeDelta::seconds(1)).timestamp_micros(),
+                slot_values(&fields(n)),
+                ingested(n).timestamp_micros(),
+            )
+        })
+        .collect();
+    let bindings: Vec<String> = stored
+        .iter()
+        .map(|&n| {
+            let number = ids[n].1;
+            format!("({number}, {number}, 'severity.obs.{n}', '', 1, NULL, NULL, NULL, now())")
+        })
+        .collect();
+    for statement in [
+        format!(
+            "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+             ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+            rows.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_bindings VALUES {}",
+            bindings.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_resources VALUES \
+             (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+        ),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let encodings: Vec<(String, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| {
+            let fields: Vec<Value> = (0..9)
+                .map(|i| json!({"name": format!("shared.f{i}"), "type": "string"}))
+                .collect();
+            let definition = json!({
+                "definition_id": format!("def_severity_{n}"),
+                "event_name": format!("severity.{n}"),
+                "fields": fields,
+                "kind": "event",
+                "output_id": format!("out_severity_{n}"),
+                "severity": SEVERITIES[n % SEVERITIES.len()].0,
+                "static": [],
+                "version": 1,
+            });
+            (id.clone(), definition.to_string())
+        })
+        .collect();
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, encodings)));
+
+    let page = answer(
+        &telemetry,
+        now,
+        json!({"result": "raw", "queries": [{"name": "rows", "signal": "logs", "limit": 1000,
+                                             "select": ["*"]}]}),
+    )
+    .await;
+    let rows = page["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), stored.len(), "{page}");
+    let mut seen = std::collections::BTreeSet::new();
+    for row in rows {
+        let fields = &row["fields"];
+        let n: usize = fields["EventName"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("severity."))
+            .unwrap_or_else(|| panic!("{row}"))
+            .parse()
+            .unwrap();
+        let (text, number) = SEVERITIES[n % SEVERITIES.len()];
+        let read = match &fields["SeverityNumber"] {
+            Value::String(text) => text.parse::<f64>().unwrap(),
+            other => other.as_f64().unwrap(),
+        };
+        assert_eq!(read, f64::from(number), "event {n}: {row}");
+        assert_eq!(
+            fields["SeverityText"],
+            json!(text.to_uppercase()),
+            "event {n}"
+        );
+        assert_eq!(
+            fields["LogAttributes"]["shared.f8"],
+            json!(format!("event {n} field 8")),
+            "event {n}"
+        );
+        assert!(seen.insert(n), "event {n} twice");
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), stored);
+
+    // A filter on the severity number counts the events of that severity.
+    for (text, number) in SEVERITIES {
+        let page = answer(
+            &telemetry,
+            now,
+            json!({"result": "table", "queries": [{"name": "q", "signal": "logs",
+                   "aggregation": "count()", "filter": format!("severity_number = {number}")}]}),
+        )
+        .await;
+        let want = stored
+            .iter()
+            .filter(|n| SEVERITIES[*n % SEVERITIES.len()].1 == number)
+            .count();
+        let got = page["result"]["rows"][0]["values"]["q"]
+            .as_f64()
+            .unwrap_or(0.0);
+        assert_eq!(got, want as f64, "{text}: {page}");
+    }
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await

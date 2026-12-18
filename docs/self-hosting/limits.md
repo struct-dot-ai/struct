@@ -186,8 +186,12 @@ or reads a named set.
 
 ### Long statements
 
-Each query reads with one or more ClickHouse statements. Struct keeps them short: a query over
-thousands of Observation event or span definitions still makes statements of under 72 KB.
+Each query reads with one or more ClickHouse statements. Struct keeps them short: in the tested
+catalogs of up to 65,537 Observation event or span definitions, including reads of every field,
+statements stayed below 72 KB (the largest was 71,606 bytes). Reads of up to 16,384 definitions
+were checked against a real ClickHouse. Larger catalogs and other query shapes can produce longer
+statements; ClickHouse enforces the login's `max_query_size`. Reads over much larger catalogs can
+also pass the read's memory limit while ClickHouse plans the query.
 ClickHouse refuses a statement longer than the `max_query_size` setting of the user that sends it,
 262,144 bytes by default. If Struct's ClickHouse login (`STRUCT_CLICKHOUSE_USER`) has a smaller
 `max_query_size`, in its user settings or its settings profile, ClickHouse can refuse a
