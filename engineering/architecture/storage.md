@@ -139,8 +139,18 @@ read. A typed read of wide encodings can spend most of a second on that, and cou
 would hold every window near a minute, so an hour of 100 large spans took more than the query
 route's 60 seconds. The estimate plans the same statements and reads no data, so the time
 ClickHouse says it took is taken off each window's time before its rate per row is worked out.
-Planning time varies by about its own size between statements, so a window whose remaining time
-is no more than the planning time gives no rate, and the next window grows as if none were known.
+Planning time varies by about its own size between statements, so if a window's elapsed time after
+subtracting planning time is no greater than that planning time, its timing sample is ignored and
+the next window grows as if no rate were known. When every sample so far is ignored and less than a
+window's 6 seconds is left, the next window is also no wider than the time left allows at the pace
+the timed windows took, planning included. A fixture on ClickHouse reads an hour of 100,000 logs a
+minute, 100 bytes each, through a reader that takes 0.6 seconds to plan a statement and half a
+second for a minute's rows. The newest minute holds no match and the next minute holds four. With a
+3.2 second budget, the first minute and the estimate leave 1.5 seconds. The next window is a minute
+and the run finishes in 2.86 seconds; without the cap it was four minutes, modeled at 2.6 seconds,
+and the run failed at its budget. Through the query route, arriving with 3.2 of its 60 seconds
+left, it answers in 59.8 seconds. Both return the rows and cursor of a reader with ClickHouse's own
+summaries.
 
 When the estimate does not say how long it took, the planning cannot be taken off. A rate per
 microsecond of range measured over wide windows spreads that planning thin, so a narrower window,
@@ -158,6 +168,8 @@ See `a_time_ordered_raw_read_walks_in_two_windows_after_one_estimate`,
 `a_window_s_planning_time_is_not_counted_per_row`,
 `a_window_whose_time_past_the_plan_is_within_its_variation_gives_no_rate`,
 `with_planning_time_dense_windows_stay_within_the_time_and_byte_caps`,
+`short_of_time_a_window_all_planning_still_bounds_the_next`,
+`a_window_whose_timing_is_all_planning_still_fits_a_short_budget`,
 `dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse_s_own_summaries_do` and
 `field_states_exists_reads_the_most_contributions_of_the_most_long_null_fields`.
 
@@ -209,7 +221,19 @@ from the lists as from their own columns: zero, false, NaN and both infinities a
 writes them, and a null or missing value left out. Catalogs made by a fixed seed at the definition
 limits, with names as long as a definition allows, 20-digit encoding numbers, 121 fields of mixed
 types, shared and disjoint names, span creators with updates and mixes of events, compile every
-read shape in statements of at most about 64 KB. ClickHouse's query log counts bound values in a
+read shape in statements of at most about 72 KB.
+
+Lists that would grow with the number of encodings are bound once. Each encoding's list starts and
+lengths, and the numbers the read indexes by encoding, are bound parameters that the statement
+names wherever it uses them. A set of more than 64 encoding numbers is a bound parameter too. Large
+bound arrays travel in the request body, as other large parameters do. The last check is on the
+statement that will be sent, rebuilt or not: one past ClickHouse's 256 KiB limit is refused with
+the reason and a suggestion to filter to fewer events or spans or select fewer attributes, before
+ClickHouse is asked. Catalogs of 4,096 encodings of nine fields shared by name, of strings or of
+mixed types, and of 16,384 encodings of strings, compile in statements of at most about 72 KB;
+before, a read of 4,096 such string encodings was a statement of 993,962 bytes. On ClickHouse, 4,096 event
+encodings of nine shared fields read raw and through each-new-row checks with exact attributes, in
+the same order as a read of two encodings, in statements of at most about 34 KB. ClickHouse's query log counts bound values in a
 statement's length, so it shows some reads longer than the text that was sent.
 
 The span rollups' source reads each contribution's fields once, in one projection that its spans
@@ -233,6 +257,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `field_states_of_spans_of_disjoint_names_and_mixed_states_follow_the_codec_merge`,
 `a_creator_and_updates_of_121_long_float_names_read_exactly_under_the_query_size`,
 `events_whose_only_field_is_the_stamp_read_and_check_with_the_stamp`,
+`thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.

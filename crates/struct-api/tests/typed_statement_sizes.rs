@@ -2,7 +2,8 @@
 //! `max_query_size`, over catalogs at the definition limits: up to 121 fields of every type,
 //! names as long as a 64 KiB definition allows, 20-digit encoding numbers, disjoint and shared
 //! names, span creators with updates and mixes of events, some with statics and some read through
-//! a scope that stamps a field every encoding captures. A fixed seed makes the catalogs.
+//! a scope that stamps a field every encoding captures, and 4,096 and 16,384 events of nine shared
+//! names. A fixed seed makes the catalogs.
 //!
 //! The reader answers nothing and keeps every statement. The query route reads raw spans and
 //! events, unfiltered, by event name and by `EXISTS`; counts filtered and grouped by attributes and
@@ -253,6 +254,40 @@ fn stamped_events(rng: &mut Seeded) -> Catalog {
     }
 }
 
+/// `count` events of nine fields each, every one with the same short names: of strings only, or of
+/// kinds from `rng`, so the same name sits in different slots.
+fn many_events(rng: &mut Seeded, count: usize, mixed: bool) -> Catalog {
+    let definitions = (0..count)
+        .map(|n| {
+            let label = format!("m{n}");
+            let kind = (!mixed).then_some("string");
+            let fields = fields(rng, 9, kind, &|i| format!("shared.f{i}"));
+            definition(
+                rng,
+                Shape {
+                    kind: "event",
+                    label: &label,
+                    fields,
+                    statics: Vec::new(),
+                    span_name: None,
+                },
+            )
+        })
+        .collect();
+    Catalog {
+        what: format!(
+            "{count} events of nine shared {} fields",
+            if mixed { "mixed" } else { "string" }
+        ),
+        definitions,
+        update_name: None,
+        span_name: None,
+        event: Some("m7.event".into()),
+        event_field: Some("shared.f8".into()),
+        stamp: None,
+    }
+}
+
 /// A catalog from `rng`: span creators with updates and events, each of up to 121 fields of mixed
 /// kinds, names disjoint or shared and as long as the definition allows, some statics.
 fn generated(rng: &mut Seeded, n: usize) -> Catalog {
@@ -415,7 +450,13 @@ fn documents(catalog: &Catalog) -> Vec<Value> {
 #[tokio::test]
 async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size() {
     let mut rng = Seeded(0x005e_ed0f_57a7_e3e7);
-    let mut catalogs = vec![float_spans(&mut rng), stamped_events(&mut rng)];
+    let mut catalogs = vec![
+        float_spans(&mut rng),
+        stamped_events(&mut rng),
+        many_events(&mut rng, 4_096, false),
+        many_events(&mut rng, 4_096, true),
+        many_events(&mut rng, 16_384, false),
+    ];
     for n in 0..24 {
         catalogs.push(generated(&mut rng, n));
     }
