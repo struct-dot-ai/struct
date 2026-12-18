@@ -63,15 +63,22 @@ pub struct Combine {
     pub keep: usize,
 }
 
+/// How long an open-source group waits for more batches after its first.
+pub const GROUP_WAIT: Duration = Duration::from_secs(1);
+/// An open-source group's most bytes. A group closes on this or on [`GROUP_WAIT`], whichever comes
+/// first, never on a row count: at high rates its size closes it, so each insert, and so each part,
+/// holds about this much.
+pub const GROUP_MAX_BYTES: usize = 64 << 20;
+
 impl Combine {
-    /// The open-source server's: 1 s, 128 MiB, sorted `Native` blocks, 300 s and the newest
-    /// 10,000 seeds. At high rates a group closes on its size before its wait. 10,000 is the
-    /// inserts a table's own deduplication remembers (`non_replicated_deduplication_window`, set by
-    /// the migrations), which drops a batch resent as its own insert: one insert per batch without
-    /// combining. Combined, a batch is still recognised among as many batches.
+    /// The open-source server's: [`GROUP_WAIT`], [`GROUP_MAX_BYTES`], sorted `Native` blocks,
+    /// 300 s and the newest 10,000 seeds. 10,000 is the inserts a table's own deduplication
+    /// remembers (`non_replicated_deduplication_window`, set by the migrations), which drops a
+    /// batch resent as its own insert: one insert per batch without combining. Combined, a batch is
+    /// still recognised among as many batches.
     pub const OPEN_SOURCE: Combine = Combine {
-        wait: Duration::from_secs(1),
-        max_bytes: 128 << 20,
+        wait: GROUP_WAIT,
+        max_bytes: GROUP_MAX_BYTES,
         native: true,
         retain: Duration::from_secs(300),
         keep: 10_000,
@@ -508,10 +515,6 @@ async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: 
     *jobs = fresh;
 }
 
-fn fits_rows(current: usize, next: usize) -> bool {
-    next <= typed::MAX_INSERT_ROWS.saturating_sub(current)
-}
-
 async fn serve(
     clickhouse: ClickHouse,
     mut jobs: mpsc::UnboundedReceiver<Job>,
@@ -532,19 +535,16 @@ async fn serve(
         };
         let deadline = tokio::time::Instant::now() + combine.wait;
         let mut bytes = first.rows.header.len() + first.rows.rows.len();
-        let mut count = first.rows.count;
         let mut days = first.rows.days.clone();
         let mut group = vec![first];
-        while bytes < combine.max_bytes && count < typed::MAX_INSERT_ROWS {
+        while bytes < combine.max_bytes {
             match tokio::time::timeout_at(deadline, jobs.recv()).await {
                 Ok(Some(job))
                     if job.rows.header == group[0].rows.header
                         && bytes + job.rows.rows.len() <= combine.max_bytes
-                        && fits_rows(count, job.rows.count)
                         && typed::try_add_days(&mut days, &job.rows.days) =>
                 {
                     bytes += job.rows.rows.len();
-                    count += job.rows.count;
                     group.push(job);
                 }
                 Ok(Some(job)) => {
@@ -1008,10 +1008,11 @@ mod tests {
     }
 
     #[test]
-    fn complete_batches_respect_the_row_limit() {
-        assert!(fits_rows(15 * 4096, 4096));
-        assert!(!fits_rows(16 * 4096, 4096));
-        assert!(!fits_rows(typed::MAX_INSERT_ROWS - 1, 2));
+    fn the_open_source_group_closes_after_a_second_or_64_mib() {
+        assert_eq!(Combine::OPEN_SOURCE.wait, Duration::from_secs(1));
+        assert_eq!(Combine::OPEN_SOURCE.max_bytes, 64 << 20);
+        assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 64 << 20);
+        assert_eq!(Combine::OPEN_SOURCE.within(64 << 20).max_bytes, 16 << 20);
     }
 
     #[test]

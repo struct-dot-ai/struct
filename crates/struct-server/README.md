@@ -131,8 +131,9 @@ collector accepted and had not yet written is when there is no Kafka. With Kafka
 through it too, and survive the process ([Kafka](#kafka)).
 
 Without Kafka, the server groups whole event batches for up to one second or until the next
-batch would exceed 128 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`.
-It inserts these groups directly. The ClickHouse flush settings apply only to buffered inserts.
+batch would exceed 64 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever
+comes first. A group has no row limit. It inserts these groups directly, so new events become
+searchable about one second after they arrive. The ClickHouse flush settings apply only to buffered inserts.
 A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations

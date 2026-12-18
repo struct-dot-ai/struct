@@ -1420,6 +1420,153 @@ async fn an_oversized_singleton_does_not_wait_or_allocate_a_native_block() {
     within(consumer).await.unwrap();
 }
 
+/// `count` events under their own `seed`.
+fn seeded_many(seed: u8, count: usize) -> Vec<u8> {
+    let statuses: Vec<i64> = (0..count as i64).collect();
+    seeded(seed, &statuses)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_closes_on_its_bytes_and_never_on_a_row_count() {
+    // A batch's most records, and enough such batches for more rows than one batch's insert holds.
+    const ROWS: usize = struct_observation_codec::MAX_RECORDS;
+    const BATCHES: u8 = 20;
+    let (stand, endpoint) = stand().await;
+    // One batch alone, as RowBinary, gives the header's and one row's bytes.
+    let (sender, source) = channel(64 << 20);
+    let measure = consume_combined(
+        &endpoint,
+        source,
+        combining(
+            &endpoint,
+            Combine {
+                native: false,
+                ..waiting(Duration::from_millis(20))
+            },
+        ),
+    );
+    let alone = sender
+        .send(seeded_many(60, ROWS), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(alone).await, Ok(()));
+    drop(sender);
+    within(measure).await.unwrap();
+    let body = stand.inserts_into("observation_events")[0].body.clone();
+    let header_bytes = header_len(&body);
+    let row_bytes = (body.len() - header_bytes) / ROWS;
+    assert_eq!((body.len() - header_bytes) % ROWS, 0);
+    // 20 batches of 4,096 rows: 81,920 rows, more than one batch's insert may hold. The group's
+    // wait is far off, so only its bytes can close it.
+    let (sender, source) = channel(64 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(
+            &endpoint,
+            Combine {
+                wait: Duration::from_secs(600),
+                max_bytes: header_bytes + usize::from(BATCHES) * ROWS * row_bytes,
+                native: false,
+                ..Combine::OPEN_SOURCE
+            },
+        ),
+    );
+    let mut written = Vec::new();
+    for seed in 1..=BATCHES {
+        written.push(tokio::spawn(
+            sender
+                .send(seeded_many(seed, ROWS), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(
+        inserts.len(),
+        2,
+        "the batch alone, then 20 batches in one group"
+    );
+    let rows = (inserts[1].body.len() - header_bytes) / row_bytes;
+    assert_eq!(rows, usize::from(BATCHES) * ROWS);
+    assert!(
+        rows > struct_observations::typed::MAX_INSERT_ROWS,
+        "{rows} rows in one group"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_closes_after_the_open_source_wait() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, Combine::OPEN_SOURCE),
+    );
+    let warm = sender
+        .send(seeded(70, &[270]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    let start = tokio::time::Instant::now();
+    let sent = sender
+        .send(seeded(71, &[271]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(sent).await, Ok(()));
+    let waited = start.elapsed();
+    assert!(
+        waited >= struct_observations::combine::GROUP_WAIT,
+        "{waited:?}"
+    );
+    assert!(
+        waited < struct_observations::combine::GROUP_WAIT * 5,
+        "{waited:?}"
+    );
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 2, "each lone batch closes its own group");
+    assert!(inserts[1].target.contains("FORMAT Native&"));
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_unpacked_room_for_one_batch_each_group_closes_on_its_wait() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    // Room for less than one batch: each runs alone, holding the whole bound, so a group never
+    // gets a second batch and must close on its wait rather than wait for room.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        1,
+        combining(&endpoint, waiting(Duration::from_millis(200))),
+        std::future::pending(),
+    );
+    let mut written = Vec::new();
+    for seed in 80..=82 {
+        written.push(tokio::spawn(
+            sender
+                .send(seeded(seed, &[i64::from(seed)]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    assert_eq!(stand.inserts_into("observation_events").len(), 3);
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn combined_rows_are_built_only_within_the_writers_byte_bound() {
     let (stand, endpoint) = stand().await;
@@ -3052,7 +3199,7 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     const KIB: usize = BUDGET / 1024;
     let options = Combine::OPEN_SOURCE.within(BUDGET);
     assert_eq!(options.max_bytes, 4 << 20);
-    assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 128 << 20);
+    assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 64 << 20);
     let (stand, endpoint) = stand().await;
     let writer = ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
         .unwrap()
