@@ -33,7 +33,7 @@ c_libraries() {
   for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
     cargo tree --locked --offline --edges normal,build --target "$target" \
       --package struct-server --package struct-supervisor --prefix none --format '{p}'
-  done | awk '$1 ~ /^(rdkafka-sys|openssl-src|zstd-sys)$/ { printf "%s\t%s\n", $1, substr($2, 2) }' \
+  done | awk '$1 ~ /^(rdkafka-sys|openssl-src|zstd-sys|libmimalloc-sys)$/ { printf "%s\t%s\n", $1, substr($2, 2) }' \
     | LC_ALL=C sort -u
 }
 
@@ -68,8 +68,8 @@ texts() {
       cat "$file"
     done <<< "$files"
   done
-  # librdkafka with the licences of the code it bundles, OpenSSL, and zstd's BSD licence (zstd is
-  # BSD or GPLv2; the crate takes the BSD one).
+  # librdkafka with the licences of the code it bundles, OpenSSL, zstd's BSD licence (zstd is
+  # BSD or GPLv2; the crate takes the BSD one), and mimalloc's MIT licence.
   printf '\n%s\nThe C libraries those crates build from source\n' "$rule"
   local pattern
   c_libraries | while IFS=$'\t' read -r name version; do
@@ -77,6 +77,7 @@ texts() {
       rdkafka-sys) pattern='librdkafka/LICENSE*' ;;
       openssl-src) pattern='openssl/LICENSE.txt' ;;
       zstd-sys) pattern='zstd/LICENSE' ;;
+      libmimalloc-sys) pattern='c_src/mimalloc/v3/LICENSE' ;;
     esac
     package="$sources/$name-$version"
     files=$(compgen -G "$package/$pattern" | LC_ALL=C sort) \

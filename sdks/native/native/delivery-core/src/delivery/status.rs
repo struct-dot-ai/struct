@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::Delivery;
+use super::{Delivery, Stats};
 use crate::event_queue::{monotonic_nanos, EventQueue, ADMISSION_CAUSES};
 use crate::guard;
 use crate::metrics::owner::Metrics;
@@ -52,15 +52,7 @@ pub fn status(
         .map(|swap| now.saturating_sub(swap) as f64 / 1e9);
     let senders = delivery
         .and_then(|delivery| guard::contain(|| delivery.stats()).ok())
-        .map(|read| Senders {
-            ok_age: read.success_age,
-            failure: read.last_failure.map(super::http::Reason::code),
-            failure_age: read.failure_age,
-            probe: read.probe.map(|answer| match answer {
-                Ok(()) => "ok".to_owned(),
-                Err(reason) => reason.code(),
-            }),
-        });
+        .map(|read| senders(&read, monotonic_nanos()));
     let mut refused = Vec::new();
     if let Some(queue) = queue {
         if let Ok(stats) = guard::contain(|| queue.stats()) {
@@ -76,5 +68,26 @@ pub fn status(
         swap_age,
         senders,
         refused,
+    }
+}
+
+/// The senders' side from `read`, with ages at `now`, read after it. With a health lane, its
+/// sender's answers count as the data senders' do: the most recent success and the most recent
+/// failure of either, compared by when they happened.
+pub(super) fn senders(read: &Stats, now: u64) -> Senders {
+    let lanes = || std::iter::once(read).chain(read.health.as_deref());
+    let age = |at: u64| now.saturating_sub(at) as f64 / 1e9;
+    let ok_at = lanes().filter_map(|lane| lane.success_at).max();
+    let failed = lanes()
+        .filter_map(|lane| Some((lane.failure_at?, lane.last_failure?)))
+        .max_by_key(|(at, _)| *at);
+    Senders {
+        ok_age: ok_at.map(age),
+        failure: failed.map(|(_, reason)| reason.code()),
+        failure_age: failed.map(|(at, _)| age(at)),
+        probe: read.probe.map(|answer| match answer {
+            Ok(()) => "ok".to_owned(),
+            Err(reason) => reason.code(),
+        }),
     }
 }

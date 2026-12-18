@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 from opentelemetry import context, metrics, trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY, Context
 from opentelemetry.propagators.textmap import TextMapPropagator
+from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
 
@@ -873,6 +874,11 @@ class _GuardedLogHandler(logging.Handler):
         super().__init__()
         self._inner = inner
         self.addFilter(_ExportPathFilter())
+        from struct_sdk._observations.native_events import ddtrace_reader
+
+        # A request ddtrace traces has no OpenTelemetry span when Struct left its framework to
+        # ddtrace; its records carry ddtrace's IDs, read as Observation events read them.
+        self._ddtrace_ids = ddtrace_reader()
 
     def createLock(self) -> None:
         # emit only enqueues. A Temporal async interrupt must not strand the
@@ -890,10 +896,39 @@ class _GuardedLogHandler(logging.Handler):
         return rv
 
     def emit(self, record: logging.LogRecord) -> None:
-        _contain_logged(
-            lambda: self._inner.emit(_with_attribute_safe_extras(record)),
-            site="auto.logging.emit",
-        )
+        _contain_logged(lambda: self._emit(_with_attribute_safe_extras(record)), site="auto.logging.emit")
+
+    def _emit(self, record: logging.LogRecord) -> None:
+        ddtrace_context = self._ddtrace_context()
+        if ddtrace_context is None:
+            self._inner.emit(record)
+            return
+        # Attached and detached within this call, so the translation reads it as the ambient span.
+        token = context.attach(ddtrace_context)
+        try:
+            self._inner.emit(record)
+        finally:
+            context.detach(token)
+
+    def _ddtrace_context(self) -> Optional[Context]:
+        """ddtrace's current span, or the context it continued, as an OpenTelemetry context, when no
+        OpenTelemetry span is current."""
+        read = self._ddtrace_ids
+        if read is None or trace.get_current_span().get_span_context().is_valid:
+            return None
+        try:
+            trace_id, span_id, flags = read()
+        except Exception:
+            # The record still goes out, without IDs, even if a diagnostic handler fails too.
+            try:
+                _suppressed("auto.logging.ddtrace_ids")
+            except BaseException:  # noqa: BLE001
+                pass
+            return None
+        if not trace_id or not span_id:
+            return None
+        span_context = SpanContext(trace_id, span_id, is_remote=False, trace_flags=TraceFlags(flags))
+        return trace.set_span_in_context(NonRecordingSpan(span_context))
 
     def flush(self) -> None:
         # logging.shutdown() also runs during dictConfig/fileConfig. The SDK's
