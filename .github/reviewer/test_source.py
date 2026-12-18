@@ -212,13 +212,18 @@ class GitReview(unittest.TestCase):
             self.assertFalse(git("status", "--porcelain"))
 
             # Exercise all workflow stages with real Git objects and synthetic
-            # provider output. Only the delivery stage may request GitHub hunks.
+            # provider output. Keep the original hunks when the PR moves.
             api = Service()
             api.base = api.main = base
             api.pr["base"]["sha"] = base
             api.pr["head"]["sha"] = head
             api.pr["changed_files"] = 2
-            api.rows.pop("pulls/3/files")
+            api.rows["pulls/3/files"] = [
+                dict(filename=path, status="added", additions=50001, deletions=0,
+                     patch="@@ -0,0 +1,50001 @@\n" + "+contents\n" * 50000 + "+last line"),
+                dict(filename="engineering/product/task.md", status="removed",
+                     additions=0, deletions=6, patch=None),
+            ]
             event = directory / "event.json"
             event.write_text(json.dumps(command(head=head)))
             output = directory / "out"
@@ -245,12 +250,6 @@ class GitReview(unittest.TestCase):
                 (directory / "codex-output.json").write_text(json.dumps(result))
                 run.main("validate")
                 send.assert_not_called()
-                api.rows["pulls/3/files"] = [
-                    dict(filename=path, status="added", additions=50001, deletions=0,
-                         patch="@@ -0,0 +1,50001 @@\n" + "+contents\n" * 50000 + "+last line"),
-                    dict(filename="engineering/product/task.md", status="removed",
-                         additions=0, deletions=6, patch=None),
-                ]
                 send.return_value = dict(id=30, state="COMMENTED", commit_id=head)
                 os.environ["REVIEW_TOKEN"] = "synthetic"
                 original = api.pr["body"]
@@ -259,10 +258,16 @@ class GitReview(unittest.TestCase):
                     run.main("deliver")
                 api.pr["body"] = original
                 api.pr["head"]["sha"] = base
-                with self.assertRaises(run.Skip):
-                    run.main("deliver")
-                api.pr["head"]["sha"] = head
                 send.assert_not_called()
+                run.main("deliver")
+                stale = send.call_args.args[-1]
+                self.assertEqual((stale["event"], stale["commit_id"]), ("COMMENT", head))
+                self.assertFalse(stale["comments"])
+                self.assertIn("The PR head changed", stale["body"])
+                self.assertIn("L50001", stale["body"])
+                self.assertIn("I confirm P1.", stale["body"])
+                send.reset_mock()
+                api.pr["head"]["sha"] = head
                 run.main("deliver")
                 send.assert_called_once()
                 fields = send.call_args.args[-1]

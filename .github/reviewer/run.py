@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from context import Skip, current_pr, delivery_files, digest, review_context, trigger_id
-from findings import prepare
+from findings import Revision, prepare
 from source import moved_lines, verified_prose
 from transport import GitHub, HTTPFailure, publish, read_metadata, read_result, write_inputs
 from verdict import decision_hash, evaluate, md, prose_paths
@@ -24,7 +24,7 @@ def fingerprint(metadata, result=None):
     return digest({**metadata, "checks": cited})
 
 
-def payload(revision, current, metadata, result, event_id, *, approvals=False, appendix=None):
+def payload(revision, current, metadata, result, event_id, *, approvals=False, appendix=None, outdated=False):
     result = json.loads(json.dumps(result))
     anchors = {}
     for decision in result.get("decisions", []):
@@ -102,6 +102,12 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
                 )
                 comments.extend(inline["comments"])
                 body = body.replace(question, "", 1)
+    if outdated:
+        # The new diff may no longer have these anchors. Keep the original
+        # locations in the body and never change approval state on a push.
+        approve = adverse = False
+        unplaced.extend(comments)
+        comments.clear()
     notes = []
     for f in unplaced:
         start, end = f.get("start_line", f["line"]), f["line"]
@@ -128,7 +134,11 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
     if separator:
         verification = separator + verification
     reason = recommendation.get("explanation", "")
-    if not approvals and recommendation["verdict"] == "APPROVE":
+    if outdated:
+        reason = (f"Feedback on `{revision.head}` only. The PR head changed. "
+                  "Request a fresh review with `/review` for the new commit.")
+        summary = summary.rstrip() + "\n\n----\n\n" + reason
+    elif not approvals and recommendation["verdict"] == "APPROVE":
         reason = "Automated approvals are disabled for this review."
         summary = summary.rstrip() + "\n\n----\n\n" + reason
     body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
@@ -153,11 +163,35 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
     return fields, approve, adverse
 
 
-def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=None):
-    revision, metadata = review_context(api, event, bot)
-    if fingerprint(metadata, bundle["result"]) != bundle["fingerprint"]:
+def capture(api, revision, metadata):
+    """Keep GitHub's original hunks separate from the model's input files."""
+    data = delivery_files(api, revision, metadata)
+    pr = current_pr(api, revision.number)
+    if revision != Revision.from_pr(pr):
+        raise Skip("The PR changed during collection", "head")
+    return {
+        "pr": {
+            "state": pr["state"], "number": revision.number,
+            "base": {"repo": {"id": revision.repository_id}, "sha": revision.base},
+            "head": {"sha": revision.head}, "changed_files": metadata.get("changed_files", pr["changed_files"]),
+        },
+        "placement": {k: data[k] for k in ("files", "incomplete", "summary_only") if k in data},
+    }
+
+
+def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=None, snapshot=None):
+    if snapshot is None:
+        revision, metadata = review_context(api, event, bot)
+        snapshot = capture(api, revision, metadata), metadata
+    captured, metadata = snapshot
+    current = captured["pr"]
+    revision = Revision.from_pr(current)
+    if (revision.number != event["issue"]["number"]
+            or revision.repository_id != event["repository"]["id"]
+            or revision.head != metadata["head_sha"] or revision.base != metadata["base_sha"]
+            or fingerprint(metadata, bundle["result"]) != bundle["fingerprint"]):
         raise Skip("Review inputs changed before delivery")
-    metadata = delivery_files(api, revision, metadata)
+    metadata = {**metadata, **captured["placement"]}
     files = metadata["files"]
     moves = [f for f in files if "previous_filename" in f]
     if moves or sum(f["additions"] + f["deletions"] for f in files) > 1000:
@@ -167,17 +201,24 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
         moves = [f for f in moves if f["filename"] not in metadata.get("prose_files", ())]
         if moves:
             metadata["moved_lines"] = moved_lines(Path.cwd(), revision.base, revision.head, moves)
-    current = current_pr(api, revision.number)
+    # Keep authorization, replay protection and the current evidence check.
+    # The reviewed file count belongs to the original three-dot diff.
+    final_revision, latest = review_context(api, event, bot, reviewed_head=revision.head)
+    live = Revision.from_pr(current_pr(api, revision.number))
+    if any(r.repository_id != revision.repository_id or r.number != revision.number
+           or r.base != revision.base for r in (final_revision, live)):
+        raise Skip("The review target changed")
+    outdated = revision.head != final_revision.head or revision.head != live.head
+    if not outdated:
+        if "changed_files" in metadata:
+            latest = dict(latest, changed_files=metadata["changed_files"])
+        if fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
+            raise Skip("Review inputs changed before submission")
     appendix = []
     fields, approve, adverse = payload(
         revision, current, metadata, bundle["result"], trigger_id(event),
-        approvals=approvals, appendix=appendix,
+        approvals=approvals, appendix=appendix, outdated=outdated,
     )
-    # Pagination can outlive a confirmation or cited check.
-    final_revision, latest = review_context(api, event, bot)
-    if final_revision != revision or fingerprint(latest, bundle["result"]) != bundle["fingerprint"]:
-        raise Skip("Review inputs changed before submission")
-    revision.check_current(current_pr(api, revision.number))
     if appendix:
         details = "".join(appendix)
         if len(details.encode()) > 1024 * 1024:
@@ -200,7 +241,7 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
         latest = current_pr(api, revision.number)
     except Skip as exc:
         raise Skip(f"Feedback was delivered. {exc}", "posted") from exc
-    if revision != type(revision).from_pr(latest):
+    if not outdated and revision != Revision.from_pr(latest):
         raise Skip(
             "Feedback was delivered on a superseded commit. Review the new head.", "posted"
         )
@@ -225,9 +266,10 @@ def main(stage):
     directory = Path(env["RUNNER_TEMP"])
     result_file = directory / "review.json"
     if stage == "collect":
-        _, metadata = review_context(api, event, bot)
+        revision, metadata = review_context(api, event, bot)
         if env.get("REVIEW_HEAD", metadata["head_sha"]) != metadata["head_sha"]:
             raise Skip("The PR changed since authorization", "head")
+        (directory / "review-placement.json").write_text(json.dumps(capture(api, revision, metadata)))
         write_inputs(metadata, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
@@ -247,6 +289,7 @@ def main(stage):
         review_id = deliver(
             api, event, bot, json.loads(result_file.read_text()),
             approvals=env["STRUCT_REVIEW_MODE"] == "approve", receipt=record,
+            snapshot=(json.loads((directory / "review-placement.json").read_text()), read_metadata(directory)),
         )
         print(f"Delivered review {int(review_id)}")
     else:

@@ -81,13 +81,12 @@ class Workflow(unittest.TestCase):
             git("commit", "--allow-empty", "-qm", "queued advance")
             base = git("rev-parse", "HEAD")
             for case in ("fresh", "push", "lost-check", "cancel", "unrelated-cached",
-                         "unrelated-refreshed", "overlap", "rewrite", "incomplete"):
+                         "unrelated-refreshed", "overlap", "push-after-analysis"):
                 with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                     self.rehearse(Path(tmp), root, event_sha, base, head, case)
 
-            # The guide depends on both the smoke test and the lock implementation.
-            # Check a second pair whose only shared consumer is a trusted
-            # engineering page. A site-only edit must remain independent.
+            # Advance main across shared consumers, including engineering rules.
+            # Each fixture exercises both cached and refreshed GitHub base SHAs.
             for reviewed, changed in (
                 (GUIDE, SMOKE), (SMOKE, GUIDE), (GUIDE, LOCK), (LOCK, GUIDE),
                 (PYTHON_GUIDE, POLLER), (POLLER, PYTHON_GUIDE), (POLLER, SITE), (SITE, POLLER),
@@ -193,16 +192,9 @@ class Workflow(unittest.TestCase):
                         api.main = advance or "e" * 40
                         if case.endswith("-refreshed"):
                             api.pr["base"]["sha"] = api.main
-                        for sha in (base, api.main):
-                            api.bases[f"compare/{sha}...{head}?per_page=1"] = event_sha
-                        delta = changed or ("cli/other.ts" if case == "overlap" else "web/app.ts")
-                        api.deltas[f"compare/{base}...{api.main}?per_page=1"] = dict(
-                            status="diverged" if case == "rewrite" else "ahead",
-                            merge_base_commit={"sha": base},
-                            files=[] if case == "incomplete" else [dict(
-                                file(delta), status="added" if changed and RELEASE not in (reviewed, changed) else "modified",
-                            )],
-                        )
+                        if case == "push-after-analysis":
+                            api.pr["head"]["sha"] = "f" * 40
+                        api.rows.pop("pulls/3/files")
                     publish.return_value = dict(id=8, commit_id=head, state="COMMENTED")
                     outcome = stage(run.entrypoint, "deliver", REVIEW_TOKEN="fixture",
                                     ISSUED_APP_SLUG="example", **settings)
@@ -210,7 +202,7 @@ class Workflow(unittest.TestCase):
                   CHECK_ID=check.get("check", ""), REACTION_ID=start["reaction"],
                   BEGIN_RESULT="success", JOB_RESULT="cancelled" if case == "cancel" else "success",
                   REVIEW_STATE=outcome.get("review_state", ""), SKIP_CODE=outcome.get("skip_code", ""))
-            delivered = case == "fresh" or case.startswith(("unrelated-", "site-"))
+            delivered = case not in ("push", "lost-check", "cancel")
             self.assertIn(("DELETE", "issues/comments/80/reactions/71", {}), calls)
             self.assertEqual([p for m, p, _ in calls if m == "PATCH"], ["check-runs/100"])
             self.assertEqual([v["conclusion"] for m, _, v in calls if m == "PATCH"],
@@ -220,13 +212,12 @@ class Workflow(unittest.TestCase):
                 fields = publish.call_args.args[-1]
                 self.assertEqual((fields["commit_id"], fields["event"]), (head, "COMMENT"))
                 self.assertIn(base, fields["body"])
+                self.assertEqual("The PR head changed" in fields["body"], case == "push-after-analysis")
                 self.assertEqual(calls[-1][2], {"content": "+1"})
             else:
-                if case.startswith("related-"):
-                    self.assertEqual(outcome.get("skip_code"), "base")
                 publish.assert_not_called()
                 self.assertEqual(calls[-1][:2], ("POST", "issues/3/comments"))
-                reason = "cancelled" if case == "cancel" else "head" if case in ("push", "lost-check") else "base"
+                reason = "cancelled" if case == "cancel" else "head"
                 for expected in (status.REASONS[reason], "#issuecomment-80", "actions/runs/100"):
                     self.assertIn(expected, calls[-1][2]["body"])
             print(f"Review rehearsal {case} {reviewed} vs {changed} delivered={delivered} check=100 eyes=cleared")

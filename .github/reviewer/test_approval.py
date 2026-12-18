@@ -167,7 +167,7 @@ class Delivery(unittest.TestCase):
         packet = dict(result=result, files=[file("cli/tests/routes.test.mjs")])
         self.assertIs(self.submit(**packet, prior_approval=True), True)
 
-    def test_head_change_before_approval_prevents_write(self):
+    def test_head_change_before_approval_only_comments_on_the_old_commit(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
                                           "url": "", "conclusion": "success"},
                                          {"name": "sdk / native-and-python", "app_id": 15368,
@@ -178,9 +178,14 @@ class Delivery(unittest.TestCase):
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
         with patch("run.delivery_files", return_value=packet), \
                 patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
-                patch("run.current_pr", side_effect=[PR, newer]), \
-                patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
-            run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
+                patch("run.current_pr", side_effect=[PR, newer, newer]), \
+                patch("run.GitHub") as api:
+            def send(number, fields):
+                self.assertEqual(fields["commit_id"], HEAD)
+                self.assertIn("The PR head changed", fields["body"])
+                return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+            self.assertEqual(run.deliver(api, command(), BOT, bundle, send, approvals=True), 7)
 
     def test_clean_review_can_precede_ci_and_thread_resolution(self):
         from test_verdict import cell
