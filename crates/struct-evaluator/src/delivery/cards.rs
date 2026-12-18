@@ -42,8 +42,10 @@
 //!   against its learned band, from the evidence the card reads under the same conditions
 //!   ([`ChartSeries::read_band`]): once when the card opens, within [`EVIDENCE_WAIT`], and again for
 //!   a redraw. The
-//!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are taken out of every post and
-//!   edit, as the hosted service draws a card it doesn't offer mutes on. Without a web address
+//!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are shown only to a destination
+//!   that holds its Slack app's signing secret ([`offers_mutes`]), whose clicks Struct takes
+//!   ([`super::clicks`]); every other destination's posts and edits leave them out, as the hosted
+//!   service draws a card it doesn't offer mutes on. Without a web address
 //!   (`STRUCT_WEB_URL`), Open in Struct is taken out too, since it would link nowhere; an actions
 //!   block left with no button is left out.
 //! - **No metric or model catalog, no time zone.** The card names a metric by its own name, says
@@ -84,8 +86,9 @@ pub const CARD_FAMILIES: [&str; 2] = ["A", "C"];
 pub const ROLLUP_FAMILIES: [&str; 2] = ["A", "B"];
 /// How often a held lease is tried again while a claim waits (Python's `LEASE_POLL_SECONDS`).
 const LEASE_POLL: Duration = Duration::from_millis(500);
-/// The zone a mute until tomorrow would fall back to: none is offered here.
-const DEFAULT_ZONE: &str = "UTC";
+/// The zone of a mute until tomorrow 9 AM: the hosted service's for a workspace without a zone of
+/// its own (`DEFAULT_TIME_ZONE`), since an installation has none.
+pub(super) const DEFAULT_ZONE: &str = "America/Los_Angeles";
 const RETRY_AFTER_KEY: &str = "retry_after_until";
 
 /// The scopes a bot token needs for the card's chart: to upload it and to see when Slack can show
@@ -661,9 +664,9 @@ pub(super) fn refused(delivery: &Delivery, receiver: &Receiver, why: &str) -> Se
 }
 
 /// What the card shows of `blocks` (or of attachments, whose own blocks are looked into): the mute
-/// menu's entries taken out, and Open in Struct without a web address (`open` false). An actions
-/// block left with no element is left out.
-pub fn shown(blocks: &[Json], open: bool) -> Vec<Json> {
+/// menu's entries taken out unless the destination offers it (`mutes`), and Open in Struct without
+/// a web address (`open` false). An actions block left with no element is left out.
+pub fn shown(blocks: &[Json], open: bool, mutes: bool) -> Vec<Json> {
     blocks
         .iter()
         .filter_map(|block| {
@@ -674,14 +677,15 @@ pub fn shown(blocks: &[Json], open: bool) -> Vec<Json> {
             let mut kept = Vec::with_capacity(fields.len());
             for (key, value) in fields {
                 let value = match (key.as_str(), value) {
-                    ("blocks", Json::Array(inner)) => Json::Array(shown(inner, open)),
+                    ("blocks", Json::Array(inner)) => Json::Array(shown(inner, open, mutes)),
                     ("elements", Json::Array(elements)) if actions => {
                         let elements: Vec<Json> = elements
                             .iter()
                             .filter(|element| {
                                 let id = element.get("action_id").and_then(Json::as_str);
                                 !id.is_some_and(|id| {
-                                    CARD_ACTIONS.contains(&id) || (!open && id == OPEN_ACTION_ID)
+                                    (!mutes && CARD_ACTIONS.contains(&id))
+                                        || (!open && id == OPEN_ACTION_ID)
                                 })
                             })
                             .cloned()
@@ -772,6 +776,8 @@ pub(super) struct Host<'a> {
     pub sender: &'a NativeSender,
     pub until: DateTime<Utc>,
     pub token: Secret,
+    /// Whether the destination offers the mute menu: it holds its Slack app's signing secret.
+    pub mutes: bool,
 }
 
 impl Host<'_> {
@@ -887,8 +893,8 @@ impl Host<'_> {
                 let post = Post {
                     channel: channel.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
-                    attachments: values(&shown(attachments, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
+                    attachments: values(&shown(attachments, open, self.mutes)),
                     thread_ts: None,
                     reply_broadcast: false,
                     metadata: Some(value(metadata)),
@@ -915,8 +921,8 @@ impl Host<'_> {
                     channel: channel.clone(),
                     ts: ts.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
-                    attachments: values(&shown(attachments, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
+                    attachments: values(&shown(attachments, open, self.mutes)),
                     metadata: Some(value(metadata)),
                 };
                 Some(self.done(slack.update_message(&self.token, &update).await, ended))
@@ -932,7 +938,7 @@ impl Host<'_> {
                 let post = Post {
                     channel: channel.clone(),
                     text: text.clone(),
-                    blocks: values(&shown(blocks, open)),
+                    blocks: values(&shown(blocks, open, self.mutes)),
                     attachments: Vec::new(),
                     thread_ts: Some(ts.clone()),
                     reply_broadcast: *broadcast,
@@ -1469,6 +1475,7 @@ impl NativeSender {
                 Destination::Slack(slack) => slack.token.clone(),
                 _ => Secret::new(""),
             };
+            let mutes = offers_mutes(receiver);
             async move {
                 if Instant::now() + per_send > jobs.deadline {
                     return Err("deferred: too little time was left to send before the deadline");
@@ -1477,6 +1484,7 @@ impl NativeSender {
                     sender: self,
                     until: jobs.until,
                     token,
+                    mutes,
                 };
                 tokio::time::timeout(per_send, host.operate(start, facts, jobs.setting))
                     .await
@@ -1650,6 +1658,15 @@ pub(super) enum Firings<'a> {
     Ids(&'a [String]),
 }
 
+/// Whether a Slack receiver's card offers the mute menu: its destination holds its Slack app's
+/// signing secret, with which Struct takes the app's clicks ([`super::clicks`]).
+pub(super) fn offers_mutes(receiver: &Receiver) -> bool {
+    match &receiver.destination {
+        Destination::Slack(slack) => slack.signing_secret.as_ref().is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
+}
+
 /// The channel a Slack receiver names, which keys its card's state and is where it posts.
 fn channel_of(receiver: &Receiver) -> String {
     match &receiver.destination {
@@ -1770,7 +1787,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let with_site = shown(std::slice::from_ref(&attachment), true);
+        let with_site = shown(std::slice::from_ref(&attachment), true, false);
         assert_eq!(
             with_site,
             vec![object(vec![
@@ -1787,7 +1804,7 @@ mod tests {
                 ),
             ])]
         );
-        let without_site = shown(std::slice::from_ref(&attachment), false);
+        let without_site = shown(std::slice::from_ref(&attachment), false, false);
         assert_eq!(
             without_site[0].get("blocks"),
             Some(&Json::Array(vec![
@@ -1797,7 +1814,35 @@ mod tests {
         );
         // Nothing left to click: the actions block goes.
         let bare = actions(vec![button("view_in_struct")]);
-        assert_eq!(shown(&[section.clone(), bare], false), vec![section]);
+        assert_eq!(shown(&[section.clone(), bare], false, false), vec![section]);
+    }
+
+    #[test]
+    fn a_destination_with_its_signing_secret_keeps_the_mute_menu() {
+        let overflow = object(vec![
+            ("type", Json::Str("overflow".into())),
+            ("action_id", Json::Str("struct_alert_mute".into())),
+        ]);
+        let card = actions(vec![
+            button("view_in_struct"),
+            button("struct_alert_unmute"),
+            overflow.clone(),
+        ]);
+        assert_eq!(shown(std::slice::from_ref(&card), true, true), vec![card.clone()]);
+        assert_eq!(
+            shown(std::slice::from_ref(&card), false, true),
+            vec![actions(vec![button("struct_alert_unmute"), overflow])]
+        );
+        let mut slack = receiver("slack:C1");
+        assert!(!offers_mutes(&slack));
+        if let Destination::Slack(destination) = &mut slack.destination {
+            destination.signing_secret = Some(Secret::new(""));
+        }
+        assert!(!offers_mutes(&slack));
+        if let Destination::Slack(destination) = &mut slack.destination {
+            destination.signing_secret = Some(Secret::new("example-signing-secret"));
+        }
+        assert!(offers_mutes(&slack));
     }
 
     #[test]
@@ -1848,6 +1893,7 @@ mod tests {
             destination: Destination::Slack(struct_notify::Slack {
                 channel: channel.into(),
                 token: Secret::new("xoxb-not-a-real-token"),
+                signing_secret: None,
             }),
         }
     }

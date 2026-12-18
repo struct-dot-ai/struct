@@ -61,6 +61,7 @@ use crate::logging::LogRole;
 use crate::metrics::OtlpMetricWriter;
 use crate::observations::PgEncodings;
 use crate::readiness::{Readiness, RoleState};
+use crate::slack;
 use crate::stores::{StartError, Stopping, Stores};
 use crate::web::{self, WebApp};
 use crate::{api, evaluator, scrape, synthetic};
@@ -241,7 +242,9 @@ pub async fn start(
         }
         _ => None,
     };
-    // The evaluator runs on the stores' PostgreSQL; fake stores have none to give it.
+    // The evaluator runs on the stores' PostgreSQL; fake stores have none to give it. Slack's clicks
+    // on its alert cards come where it runs.
+    let clicks = slack::Clicks::default();
     let schedule = match (&evaluator_settings, &postgres.pool) {
         (Some(_), Some(pool)) => {
             Some(synthetic::start(config, pool, schedule_producer).map_err(StartError::Other)?)
@@ -259,7 +262,12 @@ pub async fn start(
                 series,
                 template_names,
             };
-            Some(evaluator::start(settings, readiness.clone(), sources))
+            Some(evaluator::start(
+                settings,
+                readiness.clone(),
+                sources,
+                clicks.clone(),
+            ))
         }
         (Some(_), None) if role == Role::Evaluator => {
             return Err(StartError::NothingToRun(
@@ -302,6 +310,9 @@ pub async fn start(
     }
     if let Some(api) = api_router {
         main = main.merge(api);
+    }
+    if evaluator.is_some() {
+        main = main.merge(slack::router(clicks));
     }
     let addresses = Addresses {
         main: local_address(&main_listener)?,

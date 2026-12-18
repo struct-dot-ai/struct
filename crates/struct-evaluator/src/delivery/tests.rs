@@ -28,6 +28,7 @@ fn receivers_are_read_from_the_monitors_entries_each_once() {
         Destination::Slack(Slack {
             channel: "C0123".into(),
             token: Secret::new("example-not-a-real-token"),
+            signing_secret: None,
         })
     );
     // A destination without a token is still a receiver: its sender refuses it, so the alert says
@@ -412,6 +413,7 @@ fn an_alert_cards_reminder_follows_its_interval_and_is_counted_on_the_card() {
         destination: Destination::Slack(Slack {
             channel: channel.into(),
             token: Secret::new("xoxb-not-a-real-token"),
+            signing_secret: None,
         }),
     };
     let ledger = BTreeMap::from([
