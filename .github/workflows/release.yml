@@ -375,7 +375,7 @@ jobs:
           name=$(jq -r .name manifest.json)
           version=$(jq -r .version manifest.json)
           latest=$(npm view "$name" dist-tags --json --prefer-online | jq -r '.latest // ""')
-          npm publish dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
+          npm publish ./dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
           for _ in {1..12}; do
             if [[ "$(npm view "$spec" dist.integrity --prefer-online)" == "$integrity" ]] &&
                 npm view "$name" dist-tags --json --prefer-online | jq -e --arg latest "$latest" --arg v "$version" \
