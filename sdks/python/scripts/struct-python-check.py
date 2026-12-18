@@ -387,6 +387,12 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
     return normalize(match.group(1)), specifier if readable else UNREADABLE
 
 
+def _marker_holds(text: str) -> bool:
+    """Whether a requirement's environment marker certainly holds here (no marker holds)."""
+    _, has_marker, marker = text.partition(";")
+    return not has_marker or marker_applies(marker, _marker_environment()) is True
+
+
 def _marker_environment() -> Dict[str, str]:
     """PEP 508 marker variables for this interpreter, with no extra requested."""
     implementation = sys.implementation
@@ -836,7 +842,11 @@ def collect(run_probe: bool = True, environ: Optional[Dict[str, str]] = None,
     }
     # OpenTelemetry's own packages pin each other exactly; their requirements are checked too.
     otel_requires: Dict[str, Optional[List[str]]] = {}
-    pending = [parsed[0] for parsed in requires or [] if parsed and parsed[0].startswith("opentelemetry-")]
+    # Which OpenTelemetry packages each one reaches, and whether that requirement's marker holds.
+    edges: Dict[str, List[Tuple[str, bool]]] = {"struct-sdk": [
+        (parsed[0], _marker_holds(text)) for text, parsed in zip(raw or [], requires or [])
+        if parsed and parsed[0].startswith("opentelemetry-")]}
+    pending = [name for name, _ in edges["struct-sdk"]]
     while pending:
         name = pending.pop()
         if name in otel_requires:
@@ -846,15 +856,26 @@ def collect(run_probe: bool = True, environ: Optional[Dict[str, str]] = None,
         if (packages.get(name) if name in packages else dependencies.get(name)) is None:
             continue
         raw_otel = _requires(name, errors, texts)
-        parsed_otel = None if raw_otel is None else [p for p in map(parse_requirement, raw_otel) if p]
-        otel_requires[name] = None if parsed_otel is None else [requirement_text(p) for p in parsed_otel]
-        for required, _ in parsed_otel or []:
-            if not required:
+        pairs = [] if raw_otel is None else [(text, parse_requirement(text)) for text in raw_otel]
+        otel_requires[name] = None if raw_otel is None else [requirement_text(p) for _, p in pairs if p]
+        edges[name] = []
+        for text, parsed in pairs:
+            if not parsed or not parsed[0]:
                 continue
+            required = parsed[0]
             if required not in packages and required not in dependencies:
                 dependencies[required] = _installed(required, errors, texts)
             if required.startswith("opentelemetry-"):
+                edges[name].append((required, _marker_holds(text)))
                 pending.append(required)
+    # A package counts as used only along requirements whose markers hold. One reached only through
+    # a marker that can't be evaluated may not be used at all, so what it requires proves nothing.
+    applies, frontier = set(), ["struct-sdk"]
+    while frontier:
+        for required, holds in edges.get(frontier.pop(), []):
+            if holds and required not in applies:
+                applies.add(required)
+                frontier.append(required)
     return {
         "python": {
             "implementation": sys.implementation.name,
@@ -872,6 +893,7 @@ def collect(run_probe: bool = True, environ: Optional[Dict[str, str]] = None,
         "sdk_requires": None if requires is None else [requirement_text(parsed) for parsed in requires if parsed],
         "dependencies": dependencies,
         "otel_requires": otel_requires,
+        "otel_uncertain": sorted(set(otel_requires) - applies),
         "import_finders": _import_finders(),
         "native_wheel_tags": _wheel_tags("struct-sdk-native"),
         "probe": {"ran": False, "category": "skipped", "error": "skipped (--metadata-only)"} if not run_probe else (
@@ -1024,9 +1046,12 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
         if owned is None:
             unchecked.append("%s's requirements (its metadata could not be read)" % owner)
         owners.append((owner, owned))
+    uncertain = set(facts.get("otel_uncertain") or [])
     for owner, owned in owners:
         owner_version = packages.get(owner) if owner in packages else dependencies.get(owner)
         by = "" if owner == "struct-sdk" else ", required by %s %s" % (owner, owner_version)
+        if owner in uncertain:
+            by += ", which may not apply"
         for requirement in owned or []:
             parsed = parse_requirement(requirement)
             if parsed is None:
@@ -1046,7 +1071,9 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
                 unchecked.append("%s %s%s (not installed)" % (name, specifier, by))
                 continue
             met = None if installed is None else satisfies(installed, specifier)
-            if installed is None or met is False:
+            if owner in uncertain and (installed is None or met is False):
+                unchecked.append("%s %s%s (installed: %s)" % (name, specifier or "(any version)", by, installed or "missing"))
+            elif installed is None or met is False:
                 unmet.append("%s %s%s (installed: %s)" % (name, specifier or "(any version)", by, installed or "missing"))
             elif met is None:
                 unchecked.append("%s %s%s" % (name, specifier or "(any version)", by))

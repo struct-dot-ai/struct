@@ -1164,6 +1164,28 @@ def test_an_undefined_comparison_is_unreadable_whether_or_not_installed(healthy_
     assert (json.loads(done.stdout)["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
 
 
+@needs_capture
+@pytest.mark.parametrize(("requirement", "verdict"), [
+    ("opentelemetry-example>=1; unknown_variable == '1'", "undetermined"),
+    ("opentelemetry-example>=1; python_version >= '3.0'", "import_incompatible"),
+    ("opentelemetry-example>=1; python_version < '3.0'", "ready"),
+    ("opentelemetry-example>=1.0+local", "import_incompatible"),
+])
+def test_a_reached_package_counts_only_when_every_marker_on_its_path_holds(healthy_site, requirement, verdict):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: %s\n" % requirement)
+    _dist(site, "opentelemetry-example", "1.0", ("example-helper>=1",))
+    done = _check(project, str(site), "--json")
+    found = json.loads(done.stdout)
+    assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
+    assert ("opentelemetry-example" in found["facts"]["otel_uncertain"]) == (verdict == "undetermined")
+    if verdict == "undetermined":
+        assert "example-helper >=1, required by opentelemetry-example 1.0, which may not apply" in found["reason"]
+    if verdict == "import_incompatible":
+        assert "example-helper >=1, required by opentelemetry-example 1.0 (installed: missing)" in found["why"]
+
+
 def test_zero_spans_check_the_opt_out_before_the_identity():
     found = check.diagnose(facts(WORKING, key="api_key"), reported="no_data_yet", service_telemetry="absent")
     assert "passes observations=False" in found["why"]
