@@ -302,6 +302,10 @@ impl TelemetryReader for FullAfterFirstWindow {
         &self,
         request: &struct_ql::ReadRequest,
     ) -> Result<(Vec<Row>, Option<struct_ql::ReadSummary>), QueryReadError> {
+        // The walk's estimate is no window.
+        if request.sql.starts_with("EXPLAIN ESTIMATE ") {
+            return self.query(request).await.map(|rows| (rows, None));
+        }
         if self.windows.fetch_add(1, Ordering::SeqCst) == 0 {
             let summary = struct_ql::ReadSummary {
                 read_rows: 60_000,

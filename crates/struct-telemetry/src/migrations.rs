@@ -27,6 +27,10 @@ const FILES: &[(&str, &str)] = &[
         "0041_observation_batch_seed.sql",
         include_str!("../migrations/0041_observation_batch_seed.sql"),
     ),
+    (
+        "0042_observation_tail_fields.sql",
+        include_str!("../migrations/0042_observation_tail_fields.sql"),
+    ),
 ];
 
 /// One migration file.
