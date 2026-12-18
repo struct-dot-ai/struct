@@ -1475,6 +1475,7 @@ async fn after_a_handover_a_batch_another_writer_stored_is_not_inserted_again() 
                 &mut InstallationCounts::default(),
                 &typed,
                 run::Window::default(),
+                usize::MAX,
                 std::future::pending(),
             )
             .await;
