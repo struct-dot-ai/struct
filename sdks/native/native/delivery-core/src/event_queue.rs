@@ -31,7 +31,7 @@ use struct_observation_core::span_record::SpanView;
 
 use crate::event_budget::Budget;
 use crate::event_compact::{
-    encode_batch, BatchRecord, CompactPlan, CompactRecord, CompactResource, Encoded, RecordView,
+    encode_batch, BatchRecord, CompactPlan, CompactResource, Encoded, RecordView, RingRecord,
     REFUSAL_REASONS,
 };
 use crate::event_ring::{footprint, Refusal, Ring, RingReader, MAX_RECORD};
@@ -787,7 +787,7 @@ impl EventQueue {
     pub fn offer_compact_as<W: OneWriter>(
         &self,
         writer: W,
-        record: &CompactRecord,
+        record: &impl RingRecord,
         slot: u32,
         plan: &CompactPlan,
     ) -> Offered {
@@ -798,7 +798,11 @@ impl EventQueue {
             self.refuse_for(plan, "after_shutdown");
             return Offered::Handled;
         }
-        let size = record.encoded_len();
+        // A host's own record type may fail while sizing itself: refused, nothing charged.
+        let Ok(size) = guard::contain(|| record.encoded_len()) else {
+            self.refuse_for(plan, "snapshot_failed");
+            return Offered::Handled;
+        };
         let charge = charge_of(size);
         let largest = usize::try_from(MAX_RECORD).unwrap_or(usize::MAX);
         if charge > self.limits.record_bytes.min(largest) {
@@ -2447,6 +2451,7 @@ mod tests {
     use crate::event_compact::tests::{
         big_record, plan, record, record_at, resource, wide_record, ENCODING,
     };
+    use crate::event_compact::CompactRecord;
     use crate::testing::Held as _;
     use flate2::read::GzDecoder;
     use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -2505,6 +2510,242 @@ mod tests {
     /// What one small record charges: its footprint in the ring.
     fn small_charge() -> usize {
         charge_of(record(&plan(), 1, 1).encoded_len())
+    }
+
+    /// The ring bytes of a delivered batch, decompressed.
+    fn unzipped(batch: &NativeEventBatch) -> Vec<u8> {
+        let mut raw = Vec::new();
+        GzDecoder::new(batch.body.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        raw
+    }
+
+    /// A host's record type whose sizing panics is refused once and charged nothing, and the
+    /// next record is admitted and delivered.
+    #[test]
+    fn a_record_whose_size_panics_is_refused_and_the_next_is_admitted() {
+        struct Panicking;
+        impl RingRecord for Panicking {
+            fn encoded_len(&self) -> usize {
+                panic!("the host's record could not size itself")
+            }
+            fn write(&self, _slot: u32, _out: &mut [u8]) -> bool {
+                false
+            }
+        }
+        let _panics = struct_observation_core::guard::panicking_test();
+        let (queue, slot) = queue();
+        assert!(matches!(
+            queue.offer_compact(&Panicking, slot.slot(), slot.plan()),
+            Offered::Handled
+        ));
+        assert_eq!(queue.stats()["snapshot_failed"], 1);
+        assert_eq!(queue.stats()["admitted"], 0);
+        assert!(queue.budget.refusal(2, 16384).is_none(), "nothing charged");
+        put(&queue, &slot, &small(&slot, 1));
+        assert_eq!(queue.stats()["admitted"], 1);
+        let batch = queue.take(Duration::ZERO).expect("the next record's batch");
+        assert_eq!(batch.count, 1);
+        batch.finish();
+        assert!(queue.budget.refusal(2, 16384).is_none());
+    }
+
+    /// Owned and borrowed records of one-field plans, interleaved, publish in order and decode
+    /// alike: values, states, overlay, revision and time, with no trace context or enclosing
+    /// span on a borrowed one. A borrowed record's sources can go as soon as its offer returns,
+    /// and offering one allocates nothing once the queue is set up.
+    #[test]
+    fn owned_and_borrowed_records_publish_in_order_and_decode_alike() {
+        use crate::event_compact::tests::one_field;
+        use crate::event_compact::FieldRef;
+        use crate::testing::allocations_in;
+        use struct_capture_core::SafeValue;
+        use struct_observation_codec::format2::{self, FieldValue, Value};
+        let (queue, _) = queue_with(
+            4096,
+            4 << 20,
+            Limits {
+                record_bytes: 8192,
+                batch_records: 512,
+                batch_bytes: 1 << 20,
+                delay: Duration::ZERO,
+            },
+        );
+        let strings = queue.register_plan(one_field("string")).unwrap();
+        let ints = queue.register_plan(one_field("int")).unwrap();
+        let text = SafeValue::Str("owned".into());
+        let owned_text = strings
+            .plan()
+            .capture("def_1", Some("ovl_1"), 4, (0, 0, 0), |_| Some(Ok(&text)))
+            .unwrap()
+            .with_capture_time(1_000);
+        put(&queue, &strings, &owned_text);
+        {
+            let (value, overlay) = (String::from("borrowed"), String::from("ovl_2"));
+            let record = strings
+                .plan()
+                .single("def_1", Some(&overlay), 5, 1_001, FieldRef::Str(&value))
+                .unwrap();
+            queue.offer_compact(&record, strings.slot(), strings.plan());
+        }
+        {
+            let kept = String::from("kept start");
+            let record = strings
+                .plan()
+                .single("def_1", None, 5, 1_002, FieldRef::Truncated(&kept))
+                .unwrap();
+            queue.offer_compact(&record, strings.slot(), strings.plan());
+        }
+        let count = SafeValue::Int(42);
+        let owned_int = ints
+            .plan()
+            .capture("def_1", None, 6, (0, 0, 0), |_| Some(Ok(&count)))
+            .unwrap()
+            .with_capture_time(1_003);
+        put(&queue, &ints, &owned_int);
+        let borrowed_int = ints
+            .plan()
+            .single("def_1", None, 6, 1_004, FieldRef::Int(-7))
+            .unwrap();
+        queue.offer_compact(&borrowed_int, ints.slot(), ints.plan());
+        assert_eq!(queue.stats()["admitted"], 5);
+
+        let batch = queue.take(Duration::ZERO).expect("a batch");
+        let raw = unzipped(&batch);
+        let parsed = format2::parse(&raw).unwrap();
+        let decoded: Vec<_> = parsed
+            .records
+            .iter()
+            .map(|frame| {
+                let event = format2::decode_event(&parsed, frame.body).unwrap();
+                let binding = parsed.entries[event.slot as usize].binding;
+                (
+                    binding.overlay_id.map(str::to_owned),
+                    binding.publication_revision,
+                    event.time_unix_nano,
+                    event.trace.is_none() && event.enclosing_span_id.is_none(),
+                    event.fields,
+                )
+            })
+            .collect();
+        let expected = [
+            (
+                Some("ovl_1"),
+                4,
+                1_000,
+                FieldValue::Value(Value::Str("owned")),
+            ),
+            (
+                Some("ovl_2"),
+                5,
+                1_001,
+                FieldValue::Value(Value::Str("borrowed")),
+            ),
+            (None, 5, 1_002, FieldValue::Truncated("kept start")),
+            (None, 6, 1_003, FieldValue::Value(Value::Int(42))),
+            (None, 6, 1_004, FieldValue::Value(Value::Int(-7))),
+        ];
+        assert_eq!(decoded.len(), expected.len());
+        for (
+            (overlay, revision, time, plain, fields),
+            (want_overlay, want_revision, want_time, want),
+        ) in decoded.iter().zip(expected)
+        {
+            assert_eq!(overlay.as_deref(), want_overlay);
+            assert_eq!((*revision, *time), (want_revision, want_time));
+            assert!(plain, "no trace context or enclosing span");
+            assert_eq!(fields.as_slice(), [want]);
+        }
+        batch.finish();
+
+        let allocations = allocations_in(|| {
+            for n in 0..1_000 {
+                let record = ints
+                    .plan()
+                    .single("def_1", None, 6, 2_000 + n, FieldRef::Int(n as i64))
+                    .unwrap();
+                queue.offer_compact(&record, ints.slot(), ints.plan());
+            }
+        });
+        assert_eq!(allocations, 0, "a borrowed offer allocated");
+        assert_eq!(queue.stats()["admitted"], 1_005);
+    }
+
+    /// Every way a borrowed offer can fail is refused at once and counted, keeps no charge, and
+    /// leaves the queue taking the next valid record: a write that fails or panics, a full
+    /// budget, and shutdown.
+    #[test]
+    fn a_refused_borrowed_offer_leaves_the_queue_taking_the_next() {
+        use crate::event_compact::tests::one_field;
+        use crate::event_compact::FieldRef;
+        struct Failing {
+            panics: bool,
+        }
+        impl RingRecord for Failing {
+            fn encoded_len(&self) -> usize {
+                16
+            }
+            fn write(&self, _slot: u32, _out: &mut [u8]) -> bool {
+                assert!(!self.panics, "the host's record could not write itself");
+                false
+            }
+        }
+        let _panics = struct_observation_core::guard::panicking_test();
+        let (queue, _) = queue_with(
+            1,
+            16384,
+            Limits {
+                record_bytes: 8192,
+                batch_records: 8,
+                batch_bytes: 16384,
+                delay: Duration::ZERO,
+            },
+        );
+        let ints = queue.register_plan(one_field("int")).unwrap();
+        let offer = |value: i64| {
+            let record = ints
+                .plan()
+                .single("def_1", None, 1, 1, FieldRef::Int(value))
+                .unwrap();
+            queue.offer_compact(&record, ints.slot(), ints.plan())
+        };
+        for panics in [false, true] {
+            assert!(matches!(
+                queue.offer_compact(&Failing { panics }, ints.slot(), ints.plan()),
+                Offered::Handled
+            ));
+        }
+        assert_eq!(queue.stats()["snapshot_failed"], 2);
+        assert!(
+            queue.budget.refusal(1, 16384).is_none(),
+            "both charges came back"
+        );
+        assert!(
+            queue.take(Duration::ZERO).is_none(),
+            "nothing was published"
+        );
+
+        // One record fills the budget; the next is refused until it is delivered.
+        offer(1);
+        offer(2);
+        assert_eq!(queue.stats()["queue_full"], 1);
+        let batch = queue.take(Duration::ZERO).expect("the admitted record");
+        assert_eq!(batch.count, 1);
+        batch.finish();
+        offer(3);
+        assert_eq!(queue.stats()["admitted"], 2);
+        let batch = queue
+            .take(Duration::ZERO)
+            .expect("the record after the refusal");
+        assert_eq!(batch.count, 1);
+        batch.finish();
+
+        queue.close();
+        offer(4);
+        assert_eq!(queue.stats()["after_shutdown"], 1);
+        assert_eq!(queue.stats()["admitted"], 2);
+        assert!(queue.budget.refusal(1, 16384).is_none());
     }
 
     /// A clock read that fails between `SuspendAwareClock::new` and the deadline permits
