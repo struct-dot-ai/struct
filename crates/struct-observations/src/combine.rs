@@ -844,9 +844,10 @@ async fn serve(
     }
 }
 
-/// Collect a group after `first`: the batches that arrive until [`Combine::wait`] after `first`
-/// did, so time spent on the previous group, such as asking the writers sharing the table about
-/// its seeds, counts against the wait, and the group closes at once if `first` waited that long.
+/// Collect a group after `first`: the batches that arrive until [`Combine::wait`] after the
+/// earliest of them reached the writer, so time spent on the previous group, such as asking the
+/// writers sharing the table about its seeds, counts against the wait, and the group closes at
+/// once if one of its batches waited that long (one put back after another writer was writing it).
 /// It closes sooner on its bytes, on one partition's share ([`fills_partition`]), on a batch it
 /// cannot hold (kept in `carry` for the next group), or once `full` names one of its partitions.
 /// Its batches and their bytes, header included.
@@ -857,7 +858,7 @@ async fn form(
     combine: &Combine,
     full: &mut watch::Receiver<HashSet<u64>>,
 ) -> (Vec<Job>, usize) {
-    let deadline = first.arrived + combine.wait;
+    let mut deadline = first.arrived + combine.wait;
     let mut bytes = first.rows.header.len() + first.rows.rows.len();
     let mut days = first.rows.days.clone();
     let mut partitions = HashMap::new();
@@ -888,6 +889,7 @@ async fn form(
             {
                 bytes += job.rows.rows.len();
                 share = fills_partition(&mut partitions, &job.rows, combine);
+                deadline = deadline.min(job.arrived + combine.wait);
                 group.push(job);
             }
             Ok(Some(job)) => {
@@ -1281,18 +1283,24 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 
 /// The query counting the inserts into this database's events table that ClickHouse still holds,
 /// queued or running, from before `started` (milliseconds since the Unix epoch, by ClickHouse's
-/// clock): those an earlier run of this writer may have sent. Other writers' later inserts do not
-/// count, so a busy table holds up the start only as long as its inserts from before.
-/// An asynchronous flush has its own query kind and ClickHouse may format
-/// its identifiers without the backticks used by the original request.
+/// clock): those an earlier run of this writer may have sent. Other writers' later direct inserts
+/// do not count, so a busy table holds up the start only as long as its inserts from before.
+///
+/// Every entry in ClickHouse's asynchronous insert queue counts, and every asynchronous flush,
+/// whenever they arrived or started: ClickHouse records no arrival time for a queued entry (its
+/// `first_update` is when its flush is due), and entries queued before `started` leave the queue
+/// when their flush begins and are not visible until it ends. The combined writers insert events
+/// directly, so only a writer that still inserts them asynchronously (a version before combining)
+/// keeps the queue busy. An asynchronous flush has its own query kind and ClickHouse
+/// may format its identifiers without the backticks used by the original request.
 fn busy_query(database: &str, started: u64) -> String {
     let table = typed::EVENTS;
     format!(
         "SELECT (SELECT count() FROM system.asynchronous_inserts WHERE database = '{database}' \
-         AND table = '{table}' AND toUnixTimestamp64Milli(first_update) < {started}) + \
+         AND table = '{table}') + \
          (SELECT count() FROM system.processes \
-         WHERE query_kind IN ('Insert', 'AsyncInsertFlush') \
-         AND toUnixTimestamp64Milli(now64(3)) - elapsed * 1000 < {started} \
+         WHERE (query_kind = 'AsyncInsertFlush' \
+         OR (query_kind = 'Insert' AND toUnixTimestamp64Milli(now64(3)) - elapsed * 1000 < {started})) \
          AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0)"
     )
 }
@@ -1537,6 +1545,29 @@ mod tests {
         assert_eq!((seeds, closed), (vec![8], at(66_500)));
     }
 
+    /// A batch put back behind a fresher one joins its group and closes it at once: neither waits
+    /// longer than the wait after it arrived.
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_batch_joining_a_group_brings_its_close_forward() {
+        let (send, mut jobs) = mpsc::unbounded_channel();
+        let (_flush, mut flush) = watch::channel(HashSet::new());
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let fresh = tokio::time::Instant::now();
+        send.send(job(1, 0, fresh)).unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            send.send(job(2, 0, start)).unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let first = jobs.recv().await.unwrap();
+        let (seeds, closed) = formed(first, &mut jobs, &mut flush).await;
+        assert_eq!(
+            (seeds, closed - fresh),
+            (vec![1, 2], Duration::from_millis(200))
+        );
+    }
+
     /// A seed another writer is writing goes back to the queue after its backoff, and keeps the
     /// time it first arrived: it waits no second full wait, and is stored once it is this writer's.
     #[tokio::test(start_paused = true)]
@@ -1719,9 +1750,8 @@ mod tests {
     fn only_this_databases_inserts_from_before_the_start_hold_it() {
         let query = busy_query("installation_a", 1_800_000_000_000);
         assert!(query.contains("elapsed * 1000 < 1800000000000"));
-        assert!(query.contains("toUnixTimestamp64Milli(first_update) < 1800000000000"));
         assert!(query.contains("database = 'installation_a'"));
-        assert!(query.contains("'Insert', 'AsyncInsertFlush'"));
+        assert!(query.contains("query_kind = 'AsyncInsertFlush' OR (query_kind = 'Insert'"));
         assert!(query.contains("replaceAll(query, '`', '')"));
         assert!(query.contains("INSERT INTO installation_a.observation_events"));
     }

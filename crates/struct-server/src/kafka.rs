@@ -10,8 +10,9 @@
 //!   is.
 //! - **The producer** ([`KafkaQueue`]). A record counts as written once every in-sync replica has
 //!   it (`acks=all`, idempotent), and only then does ingest answer its sender, or the consumer
-//!   acknowledge the batch the record came from. Records have no key, and spread over the
-//!   partitions.
+//!   acknowledge the batch the record came from. An Observation batch's record is keyed by its
+//!   batch seed, so a batch sent again goes to the same partition; other records have no key, and
+//!   spread over the partitions.
 //! - **The Observation consumer's source** ([`KafkaSource`]). The batch topic, read as one consumer
 //!   group the copies share: a batch's offset is committed once everything it produced is
 //!   acknowledged. Its health records and metric points go to ingest's protobuf topics for logs and
@@ -418,7 +419,7 @@ impl KafkaQueue {
             .set("enable.idempotence", "true")
             .set("compression.type", "zstd")
             .set("linger.ms", "5")
-            // Records have no key: without this, each burst would go to one partition, which the
+            // Records without a key: without this, each burst would go to one partition, which the
             // collector reads one record at a time.
             .set("sticky.partitioning.linger.ms", "0")
             .set("message.max.bytes", MAX_RECORD_BYTES.to_string())

@@ -171,7 +171,8 @@ Struct delivers telemetry **at least once, with repeats dropped**:
    a batch by its seed, 16 random bytes the SDK draws once per batch and sends unchanged on every
    retry. Each copy remembers the seeds it stored for at least 5 minutes, and reads the newest back
    from ClickHouse when it starts. Ingest keys each batch's record by its seed, so a batch sent
-   again lands on the partition that read it first. For 5 minutes after partitions move to a copy,
+   again lands on the partition that read it first, as long as the topic's partition count stays
+   the same. For 5 minutes after partitions move to a copy,
    that copy checks ClickHouse for the seeds it has not seen before it writes them. Before
    partitions move away from a running copy, it starts no new events insert for their batches and
    waits until the ones it sent have ended, so the copy that takes them over finds those batches
@@ -184,15 +185,23 @@ What this means for you:
   moment later. It is stored once, except in the Observation event cases below.
 - An Observation batch's events are stored once with one copy of Struct, also across restarts,
   and with several copies across clean restarts and partitions moving between them. With several
-  copies they can be stored twice in three cases: a copy dies while it is still writing the batch,
-  and the copy that takes its partition over reads it again; an SDK sends the batch again more
-  than 5 minutes after its partition moved to a copy that has not seen it; or, while you upgrade
-  from a version whose ingest wrote batches without a key, an older copy took the batch and its
-  retry reached a newer one. The older record and the retry can then sit on two partitions, read
-  by two copies. To rule this out, stop every older copy, start one copy of the new version, and
-  start the others 5 minutes later: one copy reads every partition, and an SDK's retries of a
-  batch end well within 5 minutes. Records the older version wrote stay in Kafka and are read as
-  usual.
+  copies they can be stored twice in these cases:
+  - A copy dies while it is still writing the batch, and the copy that takes its partition over
+    reads it again.
+  - An SDK sends the batch again more than 5 minutes after its partition moved to a copy that has
+    not seen it.
+  - While you upgrade from a version whose ingest wrote batches without a key, an older copy took
+    the batch and its retry reached a newer one. The older record and the retry can then sit on two
+    partitions, read by two copies. To rule this out, stop every older copy, run one copy of the
+    new version, and start the others only once that copy has read everything: for
+    `struct-observation-batches`, the `struct-observations` group's committed offset equals the end
+    offset on every partition (`rpk group describe struct-observations` shows a lag of 0), after
+    SDKs have stopped retrying what the older copies accepted. Until you can see that, the
+    duplicate is possible. Records the older version wrote stay in Kafka and are read as usual.
+  - The topic `struct-observation-batches` gained partitions while batches were still being sent
+    again: a batch's key then maps to another partition, and a retry can reach a copy that never
+    saw it. Exactness needs a fixed partition count. To add partitions, run one copy of Struct,
+    add them, and start the other copies only once that copy has read everything, as above.
 - A `503` means Struct does not know whether the data was written: a broker that was only slow may
   still store it. Senders try a `503` again, and a repeat of data that was stored is dropped. The
   one exception is an Observation batch that was stored and is sent again: its dead letters (the

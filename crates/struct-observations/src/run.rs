@@ -624,12 +624,22 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
 
 /// [`write_typed`] for a batch with a claim to its partition ([`crate::source::Batch::lease`]): no
 /// events insert of it starts once the partition is taken from this consumer.
+///
+/// # Panics
+///
+/// With a lease, if `writer` does not combine: only the combined writer's events inserts carry the
+/// deadline and settlement a partition's revocation waits for, so no other writer may write a
+/// leased batch. Nothing is written then.
 pub async fn write_typed_leased(
     writer: &TypedWriter,
     processed: &Processed<'_>,
     started: Instant,
     lease: Option<&crate::fence::Lease>,
 ) {
+    assert!(
+        lease.is_none() || writer.clickhouse.combiner().is_some(),
+        "a batch whose partition can move to another consumer is written only by the combined writer"
+    );
     // A batch with no typed rows (unreadable, or refused whole) has no prefix and nothing to write.
     let Some(prefix) = processed.prefix() else {
         return;
@@ -986,6 +996,8 @@ struct Lane<B> {
     batches: VecDeque<(u64, Option<B>)>,
     bytes: usize,
     parked: Option<B>,
+    /// Whether the event writer was last told this partition's window is full.
+    full: bool,
 }
 
 impl<B> Default for Lane<B> {
@@ -994,6 +1006,7 @@ impl<B> Default for Lane<B> {
             batches: VecDeque::new(),
             bytes: 0,
             parked: None,
+            full: false,
         }
     }
 }
@@ -1017,6 +1030,21 @@ impl<B: Batch> Lane<B> {
     fn start(&mut self, batch: &B, id: u64) {
         self.bytes += batch.payload().len();
         self.batches.push_back((id, None));
+    }
+
+    /// Tell the event writer whether `partition`'s window is full: its batches in flight reach the
+    /// window's count or bytes, or a batch waits for room. While it is, a group holding one of its
+    /// batches is inserted at once, since nothing later of the partition is acknowledged before.
+    fn report(&mut self, partition: u64, window: Window, typed: &TypedWriter) {
+        let full = self.parked.is_some()
+            || self.batches.len() >= window.per_partition
+            || self.bytes >= window.bytes_per_partition;
+        if full != self.full {
+            self.full = full;
+            if let Some(combiner) = typed.clickhouse.combiner() {
+                combiner.window_full(partition, full);
+            }
+        }
     }
 }
 
@@ -1099,9 +1127,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                     ));
                     taken += 1;
                     source.resume(partition);
-                    if let Some(combiner) = typed.clickhouse.combiner() {
-                        combiner.window_full(partition, false);
-                    }
+                    lane.report(partition, window, typed);
                 }
             }
             if let Some(batch) = waiting.take() {
@@ -1122,16 +1148,12 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         (partition, taken),
                     ));
                     taken += 1;
+                    lane.report(partition, window, typed);
                 } else {
                     // Its partition is full: set it aside and read the other partitions meanwhile.
-                    // Batches of it the event writer holds for a group are inserted now: until
-                    // they are, none after them is acknowledged, and the partition would wait out
-                    // the group's wait.
                     lane.parked = Some(batch);
                     source.pause(partition);
-                    if let Some(combiner) = typed.clickhouse.combiner() {
-                        combiner.window_full(partition, true);
-                    }
+                    lane.report(partition, window, typed);
                 }
             }
         }
@@ -1176,6 +1198,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         }
                     }
                 }
+                lane.report(partition, window, typed);
                 if lane.batches.is_empty() && lane.parked.is_none() {
                     lanes.remove(&partition);
                 }

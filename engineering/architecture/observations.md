@@ -267,8 +267,12 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   is dropped. One resent later than both may be stored twice.
 - On first use, a writer without `SharedSeeds` waits until ClickHouse holds no insert into this
   database's events table that ClickHouse received before the writer started, by ClickHouse's
-  clock. Later inserts, another Kafka consumer's, do not hold it up: a consumer lets a partition go
-  only once its inserts for it settled. A writer with one does not wait, because other writers' inserts may never
+  clock, and for every queued asynchronous insert and asynchronous flush into it, whenever they
+  arrived or started: ClickHouse records no arrival time for a queued entry, and entries queued
+  before the cutoff leave the queue when their flush begins. Later direct inserts, another Kafka
+  consumer's, do not hold it up: a consumer lets a partition go only once its inserts for it
+  settled, and combined writers never insert events asynchronously. A writer with one does not
+  wait, because other writers' inserts may never
   stop; the hook holds any seed whose insert may still be in ClickHouse, an earlier run's included.
   It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
@@ -321,12 +325,13 @@ parts. A group still waiting when its partition's window fills anyway, as when o
 events is followed by batches without any, closes at once: no later batch of that partition is
 acknowledged before it, so the partition would otherwise wait out the group's wait.
 
-With or without Kafka, a group's wait counts from when its first batch reached the writer, not from
-when the loop that builds the groups took it. Time that loop spends on the group before, such as a
-[`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed) check, comes out of the
-wait, and a batch that waited a whole wait meanwhile closes its group at once with what is already
-queued. A batch put back after another writer was writing its seed keeps that time, so after its
-backoff it is grouped without waiting again.
+With or without Kafka, a group closes at most its wait after the earliest of its batches reached
+the writer, not after the loop that builds the groups took the first. Time that loop spends on the
+group before, such as a [`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed)
+check, comes out of the wait, and a batch that waited a whole wait meanwhile closes its group at
+once with what is already queued. A batch put back after another writer was writing its seed keeps
+that time, so after its backoff it is grouped without waiting again, and closes at once a group a
+fresher batch started. A batch arriving after an idle spell gets the whole wait.
 
 Ingest keys each batch's record by its seed, so a batch sent again lands on the partition that read
 it first. When partitions are assigned to a consumer, after a restart, a scale change or another
@@ -341,7 +346,9 @@ outage therefore holds the rebalance for as long as the outage lasts, up to `max
 A batch is then stored once across graceful restarts and handovers. It can still be stored twice
 when it reaches the new consumer while the consumer that had the partition is still writing it (one
 that died mid-insert), when it is sent again more than 300 s after the handover, or when a version
-before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade).
+before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade), or when
+the topic gained partitions so that its key maps elsewhere. Exactness needs a fixed partition
+count; the Kafka guide gives the drain to wait for before more copies read again.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table: several copies store a
@@ -403,13 +410,21 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider`,
 `after_a_handover_a_batch_another_writer_stored_is_not_inserted_again`,
 `a_group_closes_once_one_partitions_share_is_full`,
-`a_partition_window_filled_by_batches_without_events_inserts_the_group_at_once`,
+`a_window_filled_exactly_by_count_inserts_the_group_at_once`,
+`a_window_filled_exactly_by_bytes_inserts_the_group_at_once`,
 `a_group_closes_its_wait_after_its_first_batch_arrived_whatever_came_before`,
 `a_requeued_batch_is_grouped_after_its_backoff_without_another_full_wait`,
+`an_earlier_batch_joining_a_group_brings_its_close_forward`,
 `a_group_holding_a_batch_of_a_full_window_closes_at_once`,
 `a_revoked_partition_refuses_new_inserts_and_waits_for_those_sent` and, against ClickHouse,
 `a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settled`,
 `a_starting_writer_waits_only_for_the_inserts_from_before_it_started`,
+`a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started`,
+`a_partition_taken_during_an_uncertain_repair_moves_once_the_attempt_cannot_commit`,
+`a_queued_group_with_a_revoked_partition_writes_only_the_other_partitions_batches`,
+`a_groups_wait_counts_from_its_first_batchs_arrival_through_a_delayed_provider`,
+`a_batch_whose_partition_is_taken_is_never_acknowledged_and_its_insert_settles_first`,
+`a_writer_that_does_not_combine_refuses_a_leased_batch_and_sends_nothing`,
 `a_batch_resent_to_another_writer_after_a_handover_is_stored_once`,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
 `a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse`,
