@@ -266,16 +266,17 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
 - On first use, a writer without `SharedSeeds` waits until ClickHouse's clock passes the moment
-  its ClickHouse client was made, at the process's start, plus its insert timeout (the fence), then until ClickHouse holds no insert into this
+  its ClickHouse client was made, at the process's start, plus `MAX_ATTEMPT_DEADLINE` (30 s)
+  whatever its insert timeout (the fence), then until ClickHouse holds no insert into this
   database's events table that started before the fence, and for every queued asynchronous insert
   and asynchronous flush into it, whenever they arrived or started. An earlier run's attempt
   carries a deadline no later than the fence, which ClickHouse checks when the query starts, so a
   request still on its way when that run ended is stored or refused before the read. The fence
   uses `MAX_ATTEMPT_DEADLINE` (30 s), the furthest any attempt's deadline lies after its sending
   whatever the insert timeout, so a restart with a shorter timeout still covers an earlier run's
-  attempts. Initial event writes wait until ClickHouse's clock passes client creation plus the
-  insert timeout (30 seconds on the server), and longer while earlier inserts or asynchronous work
-  remain unsettled. ClickHouse records no arrival time for
+  attempts. Initial event writes wait until ClickHouse's clock passes client creation plus
+  `MAX_ATTEMPT_DEADLINE` (30 seconds), regardless of the configured insert timeout, and longer
+  while earlier inserts or asynchronous work remain unsettled. ClickHouse records no arrival time for
   a queued asynchronous entry, and entries queued before the fence leave the queue when their
   flush begins. Later direct inserts, another Kafka
   consumer's, do not hold it up: a consumer lets a partition go only once its inserts for it
@@ -314,7 +315,7 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   running after its answer timed out counts against the writer's insert bound. Only a response naming the attempt's query ID (`X-ClickHouse-Query-Id`) counts as
   ClickHouse's answer; any other, such as a proxy's 502 or 504, waits for the deadline. The
   deadline is set by the writer's clock and enforced by ClickHouse's: ClickHouse ahead by more
-  than the insert timeout refuses attempts (repeated code 395 errors); the writer ahead extends
+  than the insert timeout or `MAX_ATTEMPT_DEADLINE` (30 s), whichever is shorter, refuses attempts (repeated code 395 errors); the writer ahead extends
   uncertain-attempt waits. Keep both clocks synchronized.
   If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
@@ -351,14 +352,18 @@ it first. When partitions are assigned to a consumer, after a restart, a scale c
 consumer's death, batches another consumer stored can reach this one. For the 300 s retention
 interval after each assignment, its writer checks each group's seeds it does not remember against
 the table before combining them, as once its memory overflows. Nothing is checked until an
-assignment. Before a rebalance takes partitions from a consumer, that consumer starts no events
-insert for their batches, ends the batches' writing without acknowledging them, and holds the
-rebalance until every insert it already sent for them has settled. Kafka gives the partitions to
-another consumer only then, so that consumer's check finds what the first stored. A ClickHouse
+assignment. In an ordinary revocation, before a rebalance takes partitions from a consumer, that
+consumer starts no events insert for their batches, ends the batches' writing without
+acknowledging them, and holds the rebalance until every insert it already sent for them has
+settled. Kafka gives the partitions to another consumer only then, so that consumer's check finds
+what the first stored. A ClickHouse
 outage therefore holds the rebalance for as long as the outage lasts, up to `max.poll.interval.ms`.
 A batch is then stored once across graceful restarts and handovers. It can still be stored twice
-when it reaches the new consumer while the consumer that had the partition is still writing it (one
-that died mid-insert), when it is sent again more than 300 s after the handover, or when a version
+when it reaches the new consumer while the consumer that had the partition is still writing it:
+one that died mid-insert, or a running consumer that Kafka removed from the group while its insert
+was unsettled, because it exceeded `max.poll.interval.ms` or lost its broker session for longer
+than the session timeout. Kafka then moves its partitions without waiting for that insert. It can
+also be stored twice when it is sent again more than 300 s after the handover, or when a version
 before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade), or when
 the topic gained partitions so that its key maps elsewhere. Exactness needs a fixed partition
 count; the Kafka guide gives the drain to wait for before more copies read again.

@@ -4905,6 +4905,9 @@ struct Relay {
     /// Send a held request's head and the first half of its body to ClickHouse at once, so its
     /// query starts there, and hold the rest of the body instead of the whole request.
     half_body: Arc<std::sync::atomic::AtomicBool>,
+    /// While a held body waits, send one more of its bytes this often, so ClickHouse keeps
+    /// receiving inside its 30 s `http_receive_timeout`.
+    pace: Arc<Mutex<Option<Duration>>>,
     /// The request targets (percent-decoded) of the requests held so far.
     held_targets: Arc<Mutex<Vec<String>>>,
     /// Each event insert sent on to ClickHouse.
@@ -4953,6 +4956,12 @@ impl Relay {
     fn hold_bodies(&self, skip: usize, count: usize) {
         self.half_body.store(true, Ordering::SeqCst);
         self.hold_requests(skip, count);
+    }
+
+    /// [`Relay::hold_bodies`], sending one more byte of each held body every `pace`.
+    fn hold_bodies_paced(&self, skip: usize, count: usize, pace: Duration) {
+        *self.pace.lock().unwrap() = Some(pace);
+        self.hold_bodies(skip, count);
     }
 
     /// [`Relay::hold_bodies`], answering each held request at once with `504 Gateway Timeout`: the
@@ -5054,15 +5063,30 @@ impl Relay {
                 &format!("&max_query_size={} HTTP/1.1\r\n", statement.len() + 1),
                 1,
             );
-            let half = body.len() / 2;
+            let mut half = body.len() / 2;
             if server.write_all(request.as_bytes()).await.is_err()
                 || server.write_all(&body[..half]).await.is_err()
             {
                 return;
             }
-            let (tx, rx) = oneshot::channel();
+            let (tx, mut rx) = oneshot::channel();
             self.held.lock().unwrap().push(tx);
-            if !rx.await.unwrap_or(false) {
+            let pace = *self.pace.lock().unwrap();
+            let released = loop {
+                let Some(pace) = pace.filter(|_| half + 1 < body.len()) else {
+                    break (&mut rx).await.unwrap_or(false);
+                };
+                tokio::select! {
+                    answer = &mut rx => break answer.unwrap_or(false),
+                    () = tokio::time::sleep(pace) => {
+                        if server.write_all(&body[half..half + 1]).await.is_err() {
+                            return;
+                        }
+                        half += 1;
+                    }
+                }
+            };
+            if !released {
                 return;
             }
             self.sent.lock().unwrap().push(Sent {
@@ -6224,6 +6248,198 @@ async fn a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse(
         (acknowledged - held) / 1_000,
         refused.trim(),
         gave_back.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// A writer configured with a 60 s insert timeout still gives each events attempt a deadline 30 s
+/// after its sending (`MAX_ATTEMPT_DEADLINE`), with no test cap. A relay holds a grouped `Native`
+/// insert, then a RowBinary repair, before ClickHouse for 35 s while the writer's HTTP request stays
+/// open, then sends each on: ClickHouse refuses it with code 395 and stores no row from it, and the
+/// writer's retry stores each position once. A control starts its query at once and holds the
+/// rest of its body until 40 s after the sending, past the cap and inside the timeout: it commits
+/// once, as the cap limits when a query starts, not how long it runs. Its body receives a byte every
+/// 10 s meanwhile, as ClickHouse ends a request whose body pauses for 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_sixty_second_timeout_still_refuses_an_attempt_that_starts_thirty_seconds_after_its_sending(
+) {
+    use struct_observations::clickhouse::MAX_ATTEMPT_DEADLINE;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let direct = store_settings("sixty_seconds");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let a = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                endpoint,
+                timeout: Duration::from_secs(60),
+                ..direct.clone()
+            },
+            64,
+            LEASED_BYTES,
+        )
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)))
+        .sharing(shared.clone()),
+        catalogs: CatalogCache::default(),
+    });
+    within(store_typed(a.clone(), seeded(129, &[1]), &[ONE_INT])).await;
+    let refusals = |since: u64| {
+        let admin = admin.clone();
+        let db = db.clone();
+        async move {
+            let mut text = String::new();
+            for _ in 0..50 {
+                admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+                text = admin
+                    .select(&format!(
+                        "SELECT query_id, exception_code, written_rows FROM system.query_log \
+                         WHERE type != 'QueryStart' AND query_id LIKE 'struct-observations-%' \
+                         AND position(exception, 'started after its deadline') > 0 \
+                         AND toUnixTimestamp64Milli(query_start_time_microseconds) >= {since} \
+                         AND position(query, '{db}') > 0 FORMAT TSV"
+                    ))
+                    .await
+                    .unwrap();
+                if !text.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            text
+        }
+    };
+    let mut lines = Vec::new();
+
+    // Each held attempt: its deadline lies 30 s after its sending, ClickHouse refuses it when
+    // it arrives 35 s after, and the writer's retry stores the batch.
+    let refused_after_35_s = |format: &'static str, store: JoinHandle<()>| {
+        let relay = relay.clone();
+        let admin = admin.clone();
+        async move {
+            until(|| relay.holding() == 1).await;
+            let held = Instant::now();
+            let sent = server_millis(&admin).await;
+            let target = relay.held_targets.lock().unwrap().last().unwrap().clone();
+            assert!(target.contains(format), "{target}");
+            let deadline = deadline_in(&target);
+            let after = deadline.saturating_sub(sent);
+            assert!(
+                (MAX_ATTEMPT_DEADLINE.as_millis() as u64 - 1_000
+                    ..=MAX_ATTEMPT_DEADLINE.as_millis() as u64)
+                    .contains(&after),
+                "deadline {after} ms after the sending"
+            );
+            tokio::time::sleep_until((held + Duration::from_secs(35)).into()).await;
+            assert!(
+                !store.is_finished(),
+                "the writer still waits for its answer"
+            );
+            let forwarded = server_millis(&admin).await;
+            relay.release(true);
+            within_long(store).await.unwrap();
+            let refused = refusals(forwarded).await;
+            let rows: Vec<Vec<&str>> = refused
+                .lines()
+                .map(|line| line.split('\t').collect())
+                .collect();
+            assert_eq!(
+                rows.len(),
+                1,
+                "ClickHouse refused the held attempt: {refused}"
+            );
+            assert_eq!(rows[0][1], "395", "{refused}");
+            assert_eq!(
+                rows[0][2], "0",
+                "the refused attempt wrote no row: {refused}"
+            );
+            format!(
+                "{format}: deadline {after} ms after the sending, forwarded {} ms after, refused \
+                 ({}, code 395, 0 rows written)",
+                forwarded - sent,
+                rows[0][0]
+            )
+        }
+    };
+
+    // A grouped Native insert.
+    relay.hold_requests(0, 1);
+    let store = tokio::spawn(store_typed(a.clone(), seeded(130, &[1, 2, 3]), &[ONE_INT]));
+    lines.push(refused_after_35_s("FORMAT Native&", store).await);
+    assert_eq!(stored_rows(&admin, 130).await, once_each(3));
+
+    // A RowBinary repair: positions 0 and 1 are stored, so the repair holds positions 2 to 100.
+    let batch = with_a_later_definition(131);
+    let rows = checked_with(&batch, BOTH)
+        .missing_event_rows(&(2..=101).collect())
+        .unwrap();
+    admin
+        .insert_direct("observation_events", &EVENT_COLUMNS, false, rows.into())
+        .await
+        .unwrap();
+    shared.done.lock().unwrap().insert([131; 16]);
+    relay.hold_requests(0, 1);
+    let store = tokio::spawn(store_typed(a.clone(), batch, BOTH));
+    lines.push(refused_after_35_s("FORMAT RowBinaryWithNamesAndTypes", store).await);
+    assert_eq!(stored_rows(&admin, 131).await, once_each(102));
+
+    // Control: the query starts at once and runs past the cap with half its body, which receives
+    // a byte every 10 s.
+    relay.hold_bodies_paced(0, 1, Duration::from_secs(10));
+    let store = tokio::spawn(store_typed(a.clone(), seeded(132, &[1, 2, 3]), &[ONE_INT]));
+    until(|| relay.holding() == 1).await;
+    let held = Instant::now();
+    let sent = server_millis(&admin).await;
+    tokio::time::sleep_until((held + Duration::from_secs(40)).into()).await;
+    assert!(!store.is_finished());
+    relay.release(true);
+    within_long(store).await.unwrap();
+    assert_eq!(stored_rows(&admin, 132).await, once_each(3));
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let ran = admin
+        .select(&format!(
+            "SELECT type, query_duration_ms, written_rows FROM system.query_log \
+             WHERE type != 'QueryStart' AND query_id LIKE 'struct-observations-%' \
+             AND query_kind = 'Insert' AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 \
+             AND position(query, 'FORMAT Native') > 0 \
+             AND toUnixTimestamp64Milli(query_start_time_microseconds) >= {} FORMAT TSV",
+            sent - 1_000
+        ))
+        .await
+        .unwrap();
+    let fields: Vec<&str> = ran.trim().split('\t').collect();
+    assert_eq!(
+        fields.len(),
+        3,
+        "one Native events insert since the control was sent: {ran}"
+    );
+    assert_eq!(fields[0], "QueryFinish", "{ran}");
+    let duration: u64 = fields[1].parse().unwrap();
+    assert!(
+        duration > MAX_ATTEMPT_DEADLINE.as_millis() as u64,
+        "the control ran past the cap: {ran}"
+    );
+    lines.push(format!(
+        "control: started at once, ran {duration} ms with half its body, committed {} rows",
+        fields[2]
+    ));
+    assert!(shared.writing.lock().unwrap().is_empty());
+    all_free(&a).await;
+    writeln!(
+        std::io::stdout().lock(),
+        "60 s timeout, 30 s cap: {}; 130 and 132 three positions once each, 131 102 once each; \
+         no seed held, permits and bytes free",
+        lines.join("; ")
     )
     .unwrap();
     admin
