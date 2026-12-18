@@ -56,9 +56,11 @@ checks on other PRs and merge queue entries.
 
 Pushes to `main` run one at a time and never cancel a running build. While one runs,
 only the newest push waits; a newer push replaces an older waiting run, which then shows
-as cancelled. The next run compares with the last `main` commit whose run finished, so
-it selects the suites for every change it covers. A replaced commit has no CI result of
-its own. Release a newer commit, or rerun that commit's CI if it must be released.
+as cancelled. The next run compares with the last `main` commit whose run succeeded,
+so it selects the suites for every change since then, including those of replaced and
+failed runs. A green `main` run therefore means every suite those changes select has
+passed. A replaced commit has no CI result of its own. Release a newer commit, or rerun
+that commit's CI if it must be released.
 
 ## Try the codec example
 
