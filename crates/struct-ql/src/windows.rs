@@ -40,8 +40,8 @@
 //! rate does, under the byte cap. When no window gave a rate, the next is also no wider than the
 //! seconds it may take ([`WINDOW_SECONDS`], or half the time left when that is less) allow at the
 //! time the timed windows took a microsecond of range, planning included, or the last one's if more.
-//! The rest read at once because its rows are few is held to that only when less than
-//! [`WINDOW_SECONDS`] is left.
+//! When no timing sample gives a rate, a remainder chosen by row count uses the same fallback target
+//! as every other window.
 //!
 //! When the estimate doesn't say how long it took, the walk can't take the planning off: a rate per
 //! microsecond of range, measured over wide windows, spreads it thin, and a narrower window would

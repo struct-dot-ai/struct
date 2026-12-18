@@ -144,8 +144,8 @@ subtracting planning time is no greater than that planning time, its timing samp
 the next window grows as if no rate were known. When every sample so far is ignored, the next window
 is also no wider than the time it may take allows at the pace the timed windows took, planning
 included: 6 seconds, or half the time left when that is less. That holds at exactly 6 seconds too.
-The rest of the range read at once because its rows are few is held to that pace only when less than
-6 seconds is left. A fixture on ClickHouse reads an hour of 100,000 logs a
+When no timing sample gives a rate, a remainder chosen by row count uses the same fallback target as
+every other window. The one-minute minimum and the remainder slack still apply. A fixture on ClickHouse reads an hour of 100,000 logs a
 minute, 100 bytes each, through a reader that takes 0.6 seconds to plan a statement and half a
 second for a minute's rows. The newest minute holds no match and the next minute holds four. With a
 3.2 second budget, the first minute and the estimate leave 1.5 seconds. The next window is a minute
