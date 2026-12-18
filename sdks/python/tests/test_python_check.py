@@ -595,6 +595,12 @@ def test_a_quoted_marker_value_keeps_its_whitespace(requirement, parsed):
     ("wrapt ( >= 1.0 , < 2 )", ("wrapt", ">=1.0,<2")),
     ("wrapt[extra] (>=1.0)", ("wrapt", ">=1.0")),
     ("wrapt", ("wrapt", "")),
+    ("wrapt[>=99]>=1.0", ("wrapt", "unreadable")),
+    ("wrapt[extra>=1.0", ("wrapt", "unreadable")),
+    ("wrapt[a,]>=1.0", ("wrapt", "unreadable")),
+    ("wrapt[a b]>=1.0", ("wrapt", "unreadable")),
+    ("wrapt[ extra , other_2 ]>=1.0", ("wrapt", ">=1.0")),
+    ("wrapt[]>=1.0", ("wrapt", ">=1.0")),
 ])
 def test_a_malformed_specifier_is_unreadable_never_rewritten(requirement, parsed):
     assert check.parse_requirement(requirement, LINUX_312) == parsed
@@ -1089,6 +1095,49 @@ def test_a_malformed_specifier_is_checked_by_the_script(healthy_site, requiremen
     _dist(site, "wrapt", "2.5.2")
     done = _check(project, str(site), "--json")
     assert (json.loads(done.stdout)["verdict"], done.returncode) == (verdict, 1)
+
+
+@needs_capture
+@pytest.mark.parametrize("requirement", ["wrapt[>=99]>=1.0", "wrapt[extra]>=1.0"])
+def test_malformed_extras_are_checked_by_the_script(healthy_site, requirement):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: %s\n" % requirement)
+    _dist(site, "wrapt", "2.5.2")
+    done = _check(project, str(site), "--json")
+    expected = ("ready", 0) if requirement == "wrapt[extra]>=1.0" else ("undetermined", 1)
+    assert (json.loads(done.stdout)["verdict"], done.returncode) == expected
+
+
+@needs_capture
+@pytest.mark.parametrize("owner", ["struct-sdk", "opentelemetry-api"])
+@pytest.mark.parametrize(("marker", "verdict"), [
+    ("unknown_variable == '1'", "undetermined"),
+    ("python_version >= '3.0'", "import_incompatible"),
+    ("python_version < '3.0'", "ready"),
+])
+def test_an_absent_dependency_counts_only_when_its_marker_holds(healthy_site, owner, marker, verdict):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: opentelemetry-api>=1.0\n")
+    _dist(site, "opentelemetry-api", "1.46.1")
+    owned = site / ("struct_sdk-0.5.32.dist-info" if owner == "struct-sdk" else "opentelemetry_api-1.46.1.dist-info")
+    (owned / "METADATA").write_text((owned / "METADATA").read_text() + "Requires-Dist: example-helper>=1; %s\n" % marker)
+    done = _check(project, str(site), "--json")
+    found = json.loads(done.stdout)
+    assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
+    if verdict == "undetermined":
+        assert "example-helper unreadable" in found["reason"] and "not installed" in found["reason"]
+
+
+def test_spans_seen_do_not_confirm_a_current_matching_process():
+    env = facts(WORKING, service={"name": "checkout-api", "environment": "production"})
+    found = check.diagnose(env, reported="no_data_yet", service_telemetry="seen")
+    assert (found["verdict"], found["certainty"]) == ("absent_traffic", "possible")
+    assert "a current matching process is not confirmed" in found["why"]
+    assert "service.name=checkout-api, deployment.environment.name=production" in found["why"]
+    recovery = found["recovery"]
+    assert recovery.index("exact service name and environment") < recovery.index("observations=False")
 
 
 THIS_PYTHON = "%d.%d" % sys.version_info[:2]

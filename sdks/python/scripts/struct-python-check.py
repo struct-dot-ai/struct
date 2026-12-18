@@ -374,7 +374,7 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
         return "", UNREADABLE
     if "@" in requirement or active is None:
         return normalize(name.group(1)), UNREADABLE
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?(.*)$", requirement)
+    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[\s*(?:%s\s*(?:,\s*%s\s*)*)?\])?(.*)$" % (_NAME, _NAME), requirement)
     if match is None:
         return normalize(name.group(1)), UNREADABLE
     rest = match.group(2).strip()
@@ -408,6 +408,7 @@ def _marker_environment() -> Dict[str, str]:
     }
 
 
+_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 _MARKER_TOKEN = re.compile(r"\s*(?:('[^']*'|\"[^\"]*\")|(===|==|!=|<=|>=|~=|<|>|not\s+in\b|in\b)|([()])|([A-Za-z_][A-Za-z0-9_.]*))")
 
 
@@ -1038,6 +1039,10 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             if installed is None and any(e.startswith(name + ":") for e in facts.get("metadata_errors") or []):
                 unchecked.append("%s %s%s (its metadata could not be read)" % (name, specifier or "(any version)", by))
                 continue
+            if installed is None and specifier == UNREADABLE:
+                # Its marker or constraint can't be read, so it may not apply: absence proves nothing.
+                unchecked.append("%s %s%s (not installed)" % (name, specifier, by))
+                continue
             met = None if installed is None else satisfies(installed, specifier)
             if installed is None or met is False:
                 unmet.append("%s %s%s (installed: %s)" % (name, specifier or "(any version)", by, installed or "missing"))
@@ -1275,12 +1280,16 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
         if service_telemetry == "seen":
             return _result(
                 "absent_traffic", "possible", reported,
-                "Telemetry from the scope's exact service and environment arrives, so a process matches. "
-                "Either the observed code has not run since that process fetched the configuration, or "
-                "the process doesn't fetch it because its code passes observations=False to struct.init().",
+                "Spans from the scope's exact service and environment were seen, but a current matching "
+                "process is not confirmed: they may come from a process that has since stopped. Either the "
+                "observed code has not run since a matching process fetched the configuration, its code "
+                "passes observations=False to struct.init() so it doesn't fetch it, or the running "
+                "deployment reports another service name or environment. From this shell's settings the "
+                "process reports %s." % identity,
                 "Send one new request that runs the observed function, then re-run "
-                "'struct observations verify <scope-id> --since 15m'. If it still shows no_data_yet, "
-                "check the service's struct.init() call for observations=False.",
+                "'struct observations verify <scope-id> --since 15m'. If it still shows no_data_yet, check "
+                "that the running deployment reports the scope's exact service name and environment, then "
+                "check its struct.init() call for observations=False.",
             )
         return _result(
             "undetermined", "possible", reported,
