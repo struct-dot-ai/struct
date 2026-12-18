@@ -12,7 +12,8 @@
 //!   [`struct_notify::SlackSender::update_message`]) with the receiver's bot token, each answer
 //!   classified as a plain message's is.
 //! - **Which firings get a card** ([`takes_card`]): the hosted service's rule ([`cards::handles`]),
-//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A). A monitor
+//!   for the families this release posts ([`CARD_FAMILIES`]: the threshold family, A, and a value
+//!   unusual for its time, C, an anomaly monitor's). A monitor
 //!   whose cards roll up into one per channel (`rollup.rolls_up`: a threshold or template monitor
 //!   that groups) posts one card
 //!   for its groups ([`ROLLUP_FAMILIES`]: A while one group fires, B's several-groups card from the
@@ -37,7 +38,10 @@
 //!   before charts, when the chart font couldn't be loaded, when no series source is given, or when
 //!   the receiver's bot token lacks `files:write` or `files:read` ([`CHART_SCOPES`]); each is
 //!   logged once. B's several-groups chart is drawn and uploaded the same way, under the same
-//!   conditions; without them its upload is answered "nothing drawn". The
+//!   conditions; without them its upload is answered "nothing drawn". So is C's chart, the value
+//!   against its learned band, from the evidence the card reads under the same conditions
+//!   ([`ChartSeries::read_band`]): once when the card opens, within [`EVIDENCE_WAIT`], and again for
+//!   a redraw. The
 //!   mute menu's entries (Unmute and the menu, [`CARD_ACTIONS`]) are taken out of every post and
 //!   edit, as the hosted service draws a card it doesn't offer mutes on. Without a web address
 //!   (`STRUCT_WEB_URL`), Open in Struct is taken out too, since it would link nowhere; an actions
@@ -73,8 +77,8 @@ use tokio::time::Instant;
 
 use super::{q, NativeSender, Planned};
 
-/// The families whose card this release posts: the threshold family's.
-pub const CARD_FAMILIES: [&str; 1] = ["A"];
+/// The families whose card this release posts: the threshold family's and the anomaly's.
+pub const CARD_FAMILIES: [&str; 2] = ["A", "C"];
 /// The families whose card this release posts on a monitor whose cards roll up: the threshold
 /// family's while one group fires, and from the second the several-groups card (B).
 pub const ROLLUP_FAMILIES: [&str; 2] = ["A", "B"];
@@ -99,6 +103,8 @@ const IMAGE_WAIT_SECONDS: f64 = 12.0;
 const IMAGE_POLL: Duration = Duration::from_millis(400);
 /// How long a roll-up card's series per group may take (Python's `READ_BUDGET_SECONDS`).
 const GROUP_SERIES_WAIT: Duration = Duration::from_secs(8);
+/// How long a family's evidence may take when its card opens (Python's `EVIDENCE_BUDGET_SECONDS`).
+pub const EVIDENCE_WAIT: Duration = Duration::from_secs(3);
 
 /// Where an A card's chart reads its series: the monitor's live chart, as the API's
 /// `GET /monitors/{monitor_id}/timeseries` answers it with `window_seconds` and `bucket_seconds`
@@ -118,6 +124,19 @@ pub trait ChartSeries: Send + Sync {
         &self,
         monitor_id: &str,
         end: Option<DateTime<Utc>>,
+    ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
+
+    /// What an anomaly card's chart is drawn from, read for the firing's `group`, opened at
+    /// `started_at`, up to `end`, within `budget_seconds`: the anomaly's points over the chart's
+    /// window and the group's learned bands, as the card keeps them (`kind`, `window`, `series`,
+    /// `bands`, `model`); an empty object for a monitor that isn't one anomaly.
+    fn read_band(
+        &self,
+        monitor_id: &str,
+        group: &[(String, serde_json::Value)],
+        started_at: DateTime<Utc>,
+        end: DateTime<Utc>,
+        budget_seconds: f64,
     ) -> BoxFuture<'static, Result<serde_json::Value, String>>;
 }
 
@@ -777,6 +796,7 @@ impl Host<'_> {
         let mut event = start;
         let mut ended = Ended::default();
         let open = !setting.site.trim().is_empty();
+        let mut firing = facts.firing.clone();
         loop {
             let step = {
                 let ctx = setting.context(&nouns);
@@ -791,8 +811,11 @@ impl Host<'_> {
             for (index, action) in step.actions.iter().enumerate() {
                 let asks = index + 1 == count && step.outcome == cards::Outcome::Waiting;
                 let answer = self
-                    .perform(action, open, &mut ended, facts, &mut chart_until)
+                    .perform(action, open, &mut ended, facts, &firing, &mut chart_until)
                     .await;
+                if let Some(CardEvent::Claimed(claimed)) = &answer {
+                    firing = claimed.clone();
+                }
                 if refresh {
                     self.keep_slack_wait(action, answer.as_ref(), &ended, &mut claimed)
                         .await;
@@ -820,6 +843,7 @@ impl Host<'_> {
         open: bool,
         ended: &mut Ended,
         facts: &Facts,
+        firing: &CardFiring,
         chart_until: &mut Option<Instant>,
     ) -> Option<CardEvent> {
         let slack = self.sender.notifier.slack();
@@ -924,6 +948,16 @@ impl Host<'_> {
                 self.read_series(&facts.monitor.id, *window_seconds, *bucket_seconds, chart_until)
                     .await,
             ),
+            // A family's evidence is read only for C, and only where the card may have a chart.
+            Action::Read(EvidenceRead::Gather { family }) if family.letter == "C" && facts.series => {
+                Some(self.read_band(&facts.monitor.id, firing, EVIDENCE_WAIT).await)
+            }
+            Action::Read(EvidenceRead::Redraw { family, .. })
+                if family.letter == "C" && facts.series =>
+            {
+                let wait = Duration::from_secs_f64(cards::CHART_BUDGET_SECONDS);
+                Some(self.read_band(&facts.monitor.id, firing, wait).await)
+            }
             Action::Read(EvidenceRead::Gather { .. } | EvidenceRead::Redraw { .. }) => {
                 Some(CardEvent::Evidence(None))
             }
@@ -1076,6 +1110,44 @@ impl Host<'_> {
             Err(_) => {
                 tracing::warn!(monitor = %monitor_id, "the alert card's group series weren't read in time");
                 CardEvent::GroupSeries(None)
+            }
+        }
+    }
+
+    /// An anomaly card's evidence for `firing`, read up to its end or now, within `wait`: `None`
+    /// without a reader, when it fails or runs out of time, or when it isn't JSON the card keeps.
+    async fn read_band(&self, monitor_id: &str, firing: &CardFiring, wait: Duration) -> CardEvent {
+        let Some(series) = self.sender.series.as_deref() else {
+            return CardEvent::Evidence(None);
+        };
+        let end = firing.ended_at.unwrap_or_else(|| (self.sender.clock)());
+        let group: Vec<(String, serde_json::Value)> = firing
+            .group
+            .iter()
+            .map(|(key, item)| (key.clone(), value(item)))
+            .collect();
+        let read = series.read_band(
+            monitor_id,
+            &group,
+            firing.started_at,
+            end,
+            wait.as_secs_f64(),
+        );
+        match tokio::time::timeout(wait, read).await {
+            Ok(Ok(answer)) => match Json::parse(&answer.to_string()) {
+                Ok(evidence) => CardEvent::Evidence(Some(evidence)),
+                Err(error) => {
+                    tracing::warn!(firing = %firing.id, "the alert card's evidence isn't JSON it keeps: {error}");
+                    CardEvent::Evidence(None)
+                }
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(firing = %firing.id, "the alert card's evidence wasn't read: {error}");
+                CardEvent::Evidence(None)
+            }
+            Err(_) => {
+                tracing::warn!(firing = %firing.id, "the alert card's evidence wasn't read in time");
+                CardEvent::Evidence(None)
             }
         }
     }
@@ -2002,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn an_anomaly_or_a_forecast_the_hosted_rule_would_card_keeps_the_plain_message() {
+    fn an_anomaly_takes_the_card_and_a_forecast_the_hosted_rule_would_card_keeps_the_plain_message() {
         let anomaly = serde_json::json!({
             "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
             "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
@@ -2026,7 +2098,7 @@ mod tests {
             site: "",
             parser: &parser,
         };
-        for (letter, condition) in [("C", anomaly), ("D", forecast)] {
+        for (letter, condition, carded) in [("C", anomaly, true), ("D", forecast, false)] {
             let read = CardRead {
                 monitor: monitor(condition),
                 firing: CardFiring {
@@ -2049,9 +2121,10 @@ mod tests {
                 Some(true),
                 "the hosted rule cards family {letter}"
             );
-            assert!(
-                !takes_card(&facts, "C0A", Dispatch::Firing, false, &setting),
-                "family {letter} keeps the plain message here"
+            assert_eq!(
+                takes_card(&facts, "C0A", Dispatch::Firing, false, &setting),
+                carded,
+                "family {letter} takes the card here: {carded}"
             );
         }
     }
