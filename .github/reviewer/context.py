@@ -3,9 +3,12 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 import re
+import runpy
 
 from findings import Revision, SHA
+from mapper import map_changes
 
 REPOSITORY = "struct-dot-ai/struct"
 MAINTAINERS = {"admin", "maintain"}
@@ -16,6 +19,10 @@ COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 
 class Skip(Exception):
     """A legitimate event for which no paid review is needed."""
+
+    def __init__(self, message, code="inputs"):
+        super().__init__(message)
+        self.code = code
 
 
 def digest(value):
@@ -31,32 +38,105 @@ def trigger_id(event):
     return f"command-{event['repository']['id']}-{event['issue']['number']}-{int(event['comment']['id'])}"
 
 
+def ready_pr(api, number):
+    pr = api.get(f"pulls/{number}")
+    if (pr["base"]["ref"] != "main" or pr["number"] != number
+            or pr["draft"] or pr["state"] != "open"):
+        raise Skip("Not an open, ready PR to main", "inactive")
+    return pr
+
+
+def unchanged_scope(api, pr, current):
+    """Only accept a verified fast-forward outside the reviewed components."""
+    delta = api.get(f"compare/{api.base}...{current}?per_page=1")
+    files = delta.get("files", [])
+    # The compare API truncates at 300. An absent or ambiguous list proves nothing.
+    if (delta.get("status") != "ahead" or delta["merge_base_commit"]["sha"] != api.base
+            or not 0 < len(files) < 300 or not 0 < pr["changed_files"] < 3000):
+        return False
+    proposed = api.pages(f"pulls/{pr['number']}/files")
+    if len(proposed) != pr["changed_files"]:
+        return False
+
+    def paths(changes):
+        result = set()
+        for row in changes:
+            if row.get("status") not in {"added", "modified", "removed", "renamed", "copied"}:
+                return set()
+            if row["status"] in {"renamed", "copied"} and not row.get("previous_filename"):
+                return set()
+            for name in (row["filename"], row.get("previous_filename", row["filename"])):
+                root, _, rest = name.partition("/")
+                if not root or not rest:
+                    return set()
+                result.add(name)
+        return result
+
+    changed, reviewed = paths(files), paths(proposed)
+    # Unknown roots, shared contracts, policy and engineering docs need a fresh pass.
+    if not changed or not reviewed or not all(name.startswith((
+        "cli/", "sdks/", "crates/", "web/", "docs/", "docs-tests/", "image/",
+    )) for name in changed):
+        return False
+    # A proposed engineering page can add or remove mappings. We cannot
+    # establish independence from the trusted checkout alone in that case.
+    if any(name.startswith("engineering/") for name in reviewed):
+        return False
+    if {name.split("/")[0] for name in changed} & {name.split("/")[0] for name in reviewed}:
+        return False
+    # Match CI's cross-directory dependencies, including offline CLI topics
+    # and the Rust API. Load only the helper from the pinned trusted checkout.
+    root = Path(__file__).resolve().parents[2]
+    scope = runpy.run_path(str(root / ".github/scripts/ci_scope.py"))["scope"]
+
+    # The FAQ documents CLI signup and workspace activation. Even though
+    # CI treats it as site content, it is independent only of SDK work.
+    faq = "docs/help/faq.mdx"
+
+    def consumers(names):
+        jobs = set(scope(names))
+        if faq in names:
+            jobs.update(("cli", "standalone-image"))
+        # Self-hosting guides describe the image, its embedded web app and
+        # Rust services. For example, the recovery SQL depends on the lock
+        # table in struct-telemetry and is checked by the image smoke test.
+        if any(name.startswith(("web/", "image/", "crates/", "docs/self-hosting/")) for name in names):
+            jobs.add("standalone-image")
+        return jobs
+
+    if not consumers(changed).isdisjoint(consumers(reviewed)):
+        return False
+    # A guide and its implementation can share a rule without sharing a
+    # build. Only use mappings from the pinned trusted checkout, including
+    # explicit links and both sides of moves. Never read proposed files.
+    pages = map_changes(root, sorted(changed | reviewed))
+    # Missing documentation mappings do not demonstrate independence.
+    # Changelogs and guides can specify defaults that their build skips.
+    for name, rules in pages.items():
+        if name.startswith("docs/") and not rules:
+            other = changed if name in reviewed else reviewed
+            if name != faq or not all(path.startswith("sdks/") for path in other):
+                return False
+    main_rules = {page for name in changed for page in pages[name]}
+    return all(main_rules.isdisjoint(pages[name]) for name in reviewed)
+
+
 def current_pr(api, number):
-    """Bind the PR diff to the workflow checkout even when GitHub caches base.sha."""
-    def ready():
-        pr = api.get(f"pulls/{number}")
-        if (
-            pr["base"]["ref"] != "main"
-            or pr["number"] != number
-            or pr["draft"]
-            or pr["state"] != "open"
-        ):
-            raise Skip("Not an open, ready PR to main")
-        return pr
-
+    """Keep the reviewed checkout pinned, including when GitHub caches base.sha."""
     def live_main():
-        current = api.get("git/ref/heads/main")["object"]["sha"]
-        if current != api.base or not SHA.fullmatch(current):
-            raise Skip("Main changed. Request another review on the current base.")
-        return current
+        sha = api.get("git/ref/heads/main")["object"]["sha"]
+        if not SHA.fullmatch(sha):
+            raise ValueError("Invalid main revision")
+        return sha
 
-    pr = ready()
+    pr = ready_pr(api, number)
     revision = Revision.from_pr(pr)
     current = live_main()
-    if revision.base == current:
+    if revision.base == current == api.base:
         return pr
-    # The PR file list is a three-dot comparison. Only use it with newer policy
-    # and docs if both comparisons still start at the same commit.
+    if current != api.base and not unchanged_scope(api, pr, current):
+        raise Skip("Main changed in shared or reviewed files.", "base")
+
     def merge_base(base):
         result = api.get(f"compare/{base}...{revision.head}?per_page=1")
         commit = result["merge_base_commit"]["sha"]
@@ -64,17 +144,15 @@ def current_pr(api, number):
             raise ValueError("Invalid comparison merge base")
         return commit
 
-    if merge_base(revision.base) != merge_base(current):
-        raise Skip("The PR diff changed. Update the branch and request another review.")
-    # A comparison can take longer than the final readiness check.
-    pr = ready()
-    if revision != Revision.from_pr(pr):
-        raise Skip("The PR changed during comparison")
-    live_main()
-    return {**pr, "base": {**pr["base"], "sha": current}}
+    if len({merge_base(base) for base in {revision.base, current, api.base}}) != 1:
+        raise Skip("The PR diff changed. Update the branch and request another review.", "diff")
+    pr = ready_pr(api, number)
+    if revision != Revision.from_pr(pr) or live_main() != current:
+        raise Skip("The PR or main changed during comparison", "inputs")
+    return {**pr, "base": {**pr["base"], "sha": api.base}}
 
 
-def authorize(api, event):
+def requester(api, event):
     repo = event["repository"]
     if repo["full_name"] != REPOSITORY or repo["default_branch"] != "main":
         raise Skip("Unsupported repository or default branch")
@@ -94,12 +172,6 @@ def authorize(api, event):
     requested_head = request[1]
     if type(number) is not int or number <= 0:
         raise ValueError("Invalid pull request number")
-    pr = current_pr(api, number)
-    revision = Revision.from_pr(pr)
-    if revision.repository_id != repo["id"]:
-        raise Skip("Unexpected repository")
-    if requested_head is not None and requested_head != revision.head:
-        raise Skip("The event is stale")
 
     roles = {}
 
@@ -118,7 +190,18 @@ def authorize(api, event):
     # GitHub records the client App even when it acts as a user.
     # Check the attributed user and current role for each operation.
     if role(event["sender"]) not in MAINTAINERS:
-        raise Skip("Only a maintainer may request a paid review")
+        raise Skip("Only a maintainer may request a paid review", "authority")
+    return number, requested_head, role
+
+
+def authorize(api, event, *, progress=False):
+    number, requested_head, role = requester(api, event)
+    pr = ready_pr(api, number) if progress else current_pr(api, number)
+    revision = Revision.from_pr(pr)
+    if revision.repository_id != event["repository"]["id"]:
+        raise Skip("Unexpected repository")
+    if requested_head is not None and requested_head != revision.head:
+        raise Skip("The event is stale", "head")
     return pr, revision, role
 
 
@@ -172,6 +255,8 @@ def review_context(api, event, bot):
             not user
             or user["login"] == bot
             or not note["body"]
+            or (user["login"] == "github-actions[bot]" and user["type"] == "Bot"
+                and note["body"].endswith("<!-- struct-review-status -->"))
             or note["body"].strip() == "/review"
             or COMMAND.fullmatch(note["body"].strip())
         ):

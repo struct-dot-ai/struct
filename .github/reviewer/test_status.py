@@ -25,15 +25,19 @@ class Progress(unittest.TestCase):
     @patch("status.change")
     def test_only_authorized_requests_create_checks(self, change):
         api = Service()
-        for request in (command(AUTHOR), command(head="c" * 40)):
+        for request in (command(AUTHOR), command(AUTHOR, head="c" * 40)):
             self.assertEqual(status.begin(api, request, "url"), {})
         change.assert_not_called()
-        change.side_effect = [{"id": 6}, {"id": 7}]
+        self.assertEqual(status.begin(api, command(head="c" * 40), "url"), {})
+        change.assert_called_once()
+        self.assertEqual(change.call_args.args, ("POST", "issues/3/comments"))
+        self.assertIn("no longer the PR head", change.call_args.kwargs["body"])
+        change.reset_mock()
+        api.main = "d" * 40  # Unrelated pushes before startup require no extra runner.
+        change.side_effect = [{"id": 7}]
         self.assertEqual(status.begin(api, command(), "url"),
-                         {"head": HEAD, "check": 6, "reaction": 7})
+                         {"head": HEAD, "reaction": 7})
         change.assert_has_calls([
-            call("POST", "check-runs", name="PR Review", head_sha=HEAD,
-                 status="in_progress", details_url="url"),
             call("POST", "issues/comments/80/reactions", content="eyes"),
         ])
 
@@ -62,7 +66,57 @@ class Progress(unittest.TestCase):
                 self.assertEqual(call("POST", "issues/comments/80/reactions", content="+1") in calls,
                                  expected == "success")
                 self.assertEqual(any(c.args[1] == "issues/3/comments" for c in calls),
-                                 expected == "failure")
+                                 expected != "success")
+
+    @patch("status.change")
+    def test_denied_eyes_links_the_run_without_stopping_analysis(self, change):
+        for fallback in ({}, RuntimeError("HTTP 403")):
+            change.reset_mock()
+            change.side_effect = [RuntimeError("HTTP 403"), fallback]
+            self.assertEqual(status.begin(Service(), command(), "run-url"), {"head": HEAD})
+            self.assertEqual(change.call_args.args, ("POST", "issues/3/comments"))
+            body = change.call_args.kwargs["body"]
+            for item in ("#issuecomment-80", HEAD[:12], "run-url", "<!-- struct-review-status -->"):
+                self.assertIn(item, body)
+
+    @patch("status.change")
+    def test_denied_thumbs_up_cannot_undo_delivery(self, change):
+        change.side_effect = [{}, {}, RuntimeError("HTTP 403")]
+        status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
+                                     REVIEW_STATE="COMMENTED", JOB_RESULT="success"))
+        change.assert_has_calls([
+            call("PATCH", "check-runs/6", status="completed", conclusion="success"),
+            call("DELETE", "issues/comments/80/reactions/7"),
+            call("POST", "issues/comments/80/reactions", content="+1"),
+        ])
+
+    @patch("status.change")
+    def test_skip_links_request_and_never_echoes_inputs(self, change):
+        for code in (*status.REASONS, "untrusted text"):
+            with self.subTest(code=code):
+                change.reset_mock()
+                status.finish(3, "url", dict(CHECK_ID="6", COMMENT_ID="80", REACTION_ID="7",
+                                            REVIEW_STATE="", JOB_RESULT="success", SKIP_CODE=code))
+                post = change.call_args
+                self.assertEqual(post.args, ("POST", "issues/3/comments"))
+                body = post.kwargs["body"]
+                self.assertIn("#issuecomment-80", body)
+                self.assertIn(status.REASONS.get(code, "No review receipt"), body)
+                self.assertNotIn("untrusted text", body)
+
+    @patch("status.change")
+    def test_three_requests_finalize_their_own_check_and_reaction(self, change):
+        for comment, result in ((81, "cancelled"), (80, "success"), (82, "success")):
+            change.reset_mock()
+            status.finish(3, "url", dict(CHECK_ID=str(comment), COMMENT_ID=str(comment),
+                                        REACTION_ID="7", JOB_RESULT=result,
+                                        REVIEW_STATE="COMMENTED" if result == "success" else ""))
+            change.assert_any_call("PATCH", f"check-runs/{comment}", status="completed", conclusion=result)
+            change.assert_any_call("DELETE", f"issues/comments/{comment}/reactions/7")
+            if result == "cancelled":
+                self.assertIn("superseded", change.call_args.kwargs["body"])
+            else:
+                change.assert_any_call("POST", f"issues/comments/{comment}/reactions", content="+1")
 
 
 class ProcessTrial(unittest.TestCase):
@@ -106,8 +160,22 @@ else:
             # Run the real entry point and gh subprocess. Stub reads only.
             driver = """
 from test_review import Service
-import runpy, transport
-transport.GitHub = lambda *args: Service()
+import os, runpy, sys, transport
+def service(*args):
+    api = Service()
+    if os.environ.get("PERMISSION_ERROR"):
+        def unavailable(path):
+            assert path == "collaborators/owner/permission"
+            if os.environ["PERMISSION_ERROR"] == "timeout":
+                raise TimeoutError("permission read timeout")
+            raise transport.HTTPFailure(int(os.environ["PERMISSION_ERROR"]))
+        api.get = unavailable
+    if os.environ.get("REVOKED"):
+        api.roles["owner"] = "read"
+    if sys.argv[1] == "finish":
+        api.pr["head"]["sha"] = "c" * 40
+    return api
+transport.GitHub = service
 runpy.run_module("status", run_name="__main__")
 """
 
@@ -116,24 +184,48 @@ runpy.run_module("status", run_name="__main__")
                                env={**env, **values}, cwd=Path(__file__).parent, check=True,
                                stderr=subprocess.PIPE)
 
-            for request in (command(AUTHOR), command(head="c" * 40)):
-                event.write_text(json.dumps(request))
-                run("authorize")
-                self.assertFalse(output.exists() or calls.exists())
-            event.write_text(json.dumps(command()))
-            run("authorize")
-            run("begin", TARGET="c" * 40)
-            self.assertFalse(calls.exists())
-            run("finish", TARGET=HEAD, CHECK_ID="", REACTION_ID="", BEGIN_RESULT="success",
-                JOB_RESULT="skipped", REVIEW_STATE="", RECOVERY="missing")
-            self.assertFalse(any(json.loads(line)[0] in ("POST", "PATCH")
-                                 for line in calls.read_text().splitlines()))
-            # Failed allocation leaves only the authorization target. A failed
-            # lookup must also report the startup failure and propagate its error.
+            event.write_text(json.dumps(command(AUTHOR)))
+            run("begin")
+            self.assertFalse(output.exists() or calls.exists())
+            event.write_text(json.dumps(command(head="c" * 40)))
+            run("begin")
+            self.assertFalse(output.exists())
+            notice, = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertIn("Review skipped", notice[2]["body"])
+            bare = command()
+            bare["comment"]["body"] = "/review"
+            event.write_text(json.dumps(bare))
+            calls.write_text("")
+            run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                JOB_RESULT="skipped", REVIEW_STATE="")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE", "POST"])
+            self.assertIn("superseded", writes[-1][2]["body"])
+            calls.write_text("")
+            run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                JOB_RESULT="skipped", REVIEW_STATE="", REVOKED="yes")
+            writes = [json.loads(line) for line in calls.read_text().splitlines()]
+            self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE"])
+            self.assertTrue(writes[-1][1].endswith("issues/comments/80/reactions/71"))
+            print("Cancelled startup after access loss removed only the owned reaction")
+            for error in ("403", "503", "timeout"):
+                calls.write_text("")
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    run("finish", TARGET="", CHECK_ID="", REACTION_ID="", BEGIN_RESULT="cancelled",
+                        JOB_RESULT="skipped", REVIEW_STATE="", PERMISSION_ERROR=error)
+                self.assertIn(error, failure.exception.stderr.decode())
+                writes = [json.loads(line) for line in calls.read_text().splitlines()]
+                self.assertEqual([m for m, _, _ in writes], ["GET", "DELETE"])
+                self.assertTrue(writes[-1][1].endswith("issues/comments/80/reactions/71"))
+                print(f"Permission read {error} propagated after owned reaction cleanup only")
+            # The first runner persists the original target before check allocation.
+            run("begin")
+            recorded = output.read_text().splitlines()
+            self.assertEqual(recorded, ["target=" + HEAD, "reaction=71"])
             calls.write_text("")
             with self.assertRaises(subprocess.CalledProcessError):
-                run("begin", TARGET=HEAD, FAIL_CREATE="yes")
-            self.assertEqual(output.read_text().splitlines(), ["target=" + HEAD])
+                run("progress", TARGET=HEAD, FAIL_CREATE="yes")
+            self.assertEqual(output.read_text().splitlines(), recorded)
             create, = [json.loads(line) for line in calls.read_text().splitlines()]
             self.assertEqual(create[:2], ["POST", "repos/struct-dot-ai/struct/check-runs"])
             for recovery in ("missing", "error"):
@@ -152,20 +244,19 @@ runpy.run_module("status", run_name="__main__")
                     self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))
                     self.assertTrue(writes[3][1].endswith("/issues/3/comments"))
                     self.assertIn("review failed", writes[3][2]["body"])
+                    self.assertTrue(writes[3][2]["body"].endswith("<!-- struct-review-status -->"))
                     self.assertIn("actions/runs/100", writes[3][2]["body"])
 
-            run("begin", TARGET=HEAD)
+            run("progress", TARGET=HEAD)
             lines = output.read_text().splitlines()
-            self.assertEqual(lines[:2], ["target=" + HEAD, "check=100"])
-            self.assertEqual(lines[2:], ["head=" + HEAD, "reaction=71"])
+            self.assertEqual(lines, recorded + ["check=100"])
             for saved, result, receipt in (
-                (1, "cancelled", ""), (2, "cancelled", ""), (4, "failure", ""),
-                (4, "success", "APPROVED"), (4, "success", "COMMENTED"),
-                (4, "success", "CHANGES_REQUESTED"),
+                (1, "cancelled", ""), (2, "cancelled", ""), (3, "failure", ""),
+                (3, "success", "APPROVED"), (3, "success", "COMMENTED"),
+                (3, "success", "CHANGES_REQUESTED"),
             ):
-                # Only the prior authorization job survives full runner loss.
-                # Simulate the output visible when startup dies immediately
-                # after allocation or before receiving the reaction receipt.
+                # Losing the check runner's outputs cannot lose the original
+                # bare request target, even after another push.
                 step = dict(line.split("=", 1) for line in lines[:saved])
                 calls.write_text("")
                 run("finish", TARGET=step["target"], CHECK_ID=step.get("check", ""),
@@ -173,6 +264,8 @@ runpy.run_module("status", run_name="__main__")
                 writes = [json.loads(line) for line in calls.read_text().splitlines()]
                 patches = [(p, data["conclusion"]) for m, p, data in writes if m == "PATCH"]
                 expected = "success" if receipt else "failure" if result == "failure" else "cancelled"
+                if saved < 3:
+                    self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
                 self.assertEqual(patches, [("repos/struct-dot-ai/struct/check-runs/100", expected)])
                 self.assertEqual([p.split("issues/")[-1] for m, p, _ in writes if m == "DELETE"],
                                  ["comments/80/reactions/71"])
@@ -195,7 +288,7 @@ runpy.run_module("status", run_name="__main__")
                 ["POST", reactions, {"content": "+1"}],
             ])
 
-            # Feedback skips when begin never hands off a head. Recover only this run.
+            # A skipped review can recover only the check associated with its run.
             for startup in ("failure", "cancelled", "success"):
                 with self.subTest(startup=startup):
                     calls.write_text("")
@@ -203,8 +296,7 @@ runpy.run_module("status", run_name="__main__")
                         JOB_RESULT="skipped", REVIEW_STATE="")
                     writes = [json.loads(line) for line in calls.read_text().splitlines()]
                     methods = [m for m, _, _ in writes]
-                    self.assertEqual(methods, ["GET", "PATCH", "GET", "DELETE"]
-                                     + (["POST"] if startup == "failure" else []))
+                    self.assertEqual(methods, ["GET", "PATCH", "GET", "DELETE", "POST"])
                     self.assertTrue(writes[1][1].endswith("/check-runs/100"))
                     self.assertEqual(writes[1][2]["conclusion"],
                                      "failure" if startup == "failure" else "cancelled")
@@ -224,7 +316,12 @@ runpy.run_module("status", run_name="__main__")
                     else:
                         run("finish", **params)
                     writes = [json.loads(line) for line in calls.read_text().splitlines()]
-                    self.assertEqual([m for m, _, _ in writes], ["GET", "GET", "DELETE"])
+                    expected = ["GET", "GET", "DELETE"]
+                    if recovery == "missing":
+                        # A verified delivery still counts if progress was never allocated.
+                        expected.extend(["POST", "POST", "POST"])
+                        self.assertEqual(writes[-1][2], {"content": "+1"})
+                    self.assertEqual([m for m, _, _ in writes], expected)
                     self.assertIn(f"commits/{HEAD}/check-runs", writes[0][1])
                     self.assertIn("comments/80/reactions?content=eyes", writes[1][1])
                     self.assertTrue(writes[2][1].endswith("/comments/80/reactions/71"))

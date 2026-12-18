@@ -1,3 +1,4 @@
+import { seriesFill } from '../charts/chartDesign';
 import type { DesignChartColors } from './chartColors';
 import { DESIGN_AREA_OPACITY } from './chartProfile';
 import { formatUtcTime, type TimeWindow } from './timeWords';
@@ -133,13 +134,29 @@ export function rangeChartSpec({
     { field: 'time', title: 'Time (UTC)' },
     { field: 'value', type: 'quantitative' as const, title: 'Value' },
   ];
-  const seriesMark = SERIES_MARKS[kind];
+  // One series that is not a status is filled with its colour fading down, and is not stacked.
+  const singleFill = names.length === 1 && !status && kind !== 'line';
+  let seriesMark: object = SERIES_MARKS[kind];
+  if (singleFill && kind === 'bar') {
+    seriesMark = { type: 'bar', cornerRadiusEnd: 2, fill: seriesFill(range[0], kind) };
+  } else if (singleFill && kind === 'area') {
+    seriesMark = {
+      type: 'area',
+      line: { stroke: range[0] },
+      fill: seriesFill(range[0], kind),
+      fillOpacity: DESIGN_AREA_OPACITY,
+    };
+  }
   const layer: object[] = [
     {
       data: { values: rows },
       // Rows can fall outside the window, and an explicit domain does not clip them.
       mark: { ...seriesMark, clip: true },
-      encoding: { x, y, color, tooltip },
+      encoding: {
+        x,
+        ...(singleFill ? { y: { ...y, stack: null } } : { y, color }),
+        tooltip,
+      },
     },
   ];
   if (compared.length) {
