@@ -101,7 +101,11 @@ No log line shows a password or a key.
 | `STRUCT_CLICKHOUSE_HTTP_PORT` | `8123` | The HTTP port of the ClickHouse inside the image. Refused with `STRUCT_CLICKHOUSE_URL` |
 | `STRUCT_CLICKHOUSE_TCP_PORT` | `9000` | The native port of the ClickHouse inside the image, which `clickhouse client` uses. Refused with `STRUCT_CLICKHOUSE_URL` |
 
-The two flush settings apply to buffered inserts. Without Kafka, Struct sends combined event groups directly to ClickHouse. A group collects batches for up to one second, or until their rows reach 64 MiB or one quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever is smaller. It has no row limit. A batch larger than that threshold goes alone. The threshold bounds what a group collects, not each part ClickHouse writes, and parts can be smaller: a group that spans several days is written as one part per day, a smaller `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` makes smaller groups, and when the writer has no room to join batches, each goes as its own insert. With no backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add further delay. So new events are usually searchable within about a second while the writer keeps up, and later during a backlog or while ClickHouse is unavailable.
+Without Kafka, Struct groups whole event batches for up to one second, stopping before the next batch would exceed 64 MiB or one quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever is smaller. Groups have no row-count limit. A batch larger than that threshold goes alone. Struct sends each group directly to ClickHouse, so the two flush settings above apply only to buffered inserts.
+
+The threshold bounds what a group collects, not each part ClickHouse writes, and parts can be smaller: a group that spans several days is written as one part per day, a smaller `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` makes smaller groups, and when the writer has no room to join batches, each goes as its own insert.
+
+With no backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add further delay. So new events are usually searchable within about a second while the writer keeps up, and later during a backlog or while ClickHouse is unavailable.
 
 ### Memory
 
