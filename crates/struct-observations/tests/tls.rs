@@ -180,3 +180,35 @@ async fn the_dead_letter_table_trusts_the_authority_too() {
         .unwrap();
     table.write_once(&(), &letter).await.unwrap();
 }
+
+#[tokio::test]
+async fn letters_submitted_before_and_after_the_table_trusts_the_authority_are_written() {
+    let authority = Authority::new("a stand-in authority");
+    let endpoint = stand_in(&authority).await;
+    let letter = |offset| DeadLetter {
+        reason: "unreadable_batch",
+        origin: Origin {
+            partition: 0,
+            offset,
+            arrival_time_unix_ms: 1_800_000_000_000,
+        },
+        kept: Kept::Batch(b"not a batch"),
+    };
+    let table = ClickHouseDeadLetters::new(settings(endpoint)).unwrap();
+    // Submitted before: its insert is refused, and retried.
+    let mut before = DeadLetterSink::<()>::submit(&table, &(), &letter(1)).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        futures::FutureExt::now_or_never(&mut before).is_none(),
+        "not written while the authority is not trusted"
+    );
+    let table = table.trusting(&authority.roots()).unwrap();
+    let after = DeadLetterSink::<()>::submit(&table, &(), &letter(2)).unwrap();
+    let written = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(before, after),
+    )
+    .await
+    .expect("both letters are written once the table trusts the authority");
+    assert_eq!(written, (true, true));
+}
