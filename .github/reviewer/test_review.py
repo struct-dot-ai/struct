@@ -1105,6 +1105,15 @@ class Flow(unittest.TestCase):
         packet["previous"] = context.history(first["body"])["state"]
         again, _, _ = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
+        # A reclassification has its own label even when the wording is unchanged.
+        architecture = dict(
+            result, decisions=[dict(choice, kind="architecture")],
+            requirements=[dict(result["requirements"][0], change="architecture")],
+        )
+        corrected, _, _ = run.payload(revision, PR, packet, architecture, "5")
+        self.assertEqual(len(corrected["comments"]), 1)
+        self.assertIn("I confirm A1.", corrected["comments"][0]["body"])
+        self.assertNotIn("I confirm A1.", corrected["body"])
         self.api.rows["pulls/3/comments"] = [
             dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
             dict(
