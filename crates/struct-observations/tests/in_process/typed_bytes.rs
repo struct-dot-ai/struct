@@ -300,6 +300,166 @@ async fn clickhouse_stores_the_columns_native_block_as_the_rowbinary_insert() {
         .unwrap();
 }
 
+/// Event times at the edge of what a sorted Native block may hold, through the combined writer.
+/// The table's sort key buckets `Timestamp` by `toStartOfInterval(Timestamp, 10 s)`, whose
+/// seconds are UInt32: a batch inside the last such bucket goes as Native, one past it, at the end
+/// of DateTime64(9) (i64::MAX ns) or past it goes as RowBinary, and a time past the type is stored
+/// at its end. Every case holds the same RowBinary bytes as columns and stores the rows its own
+/// RowBinary insert stores, at the same positions, and the writer's room comes back.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn times_at_the_bucket_edge_and_past_the_type_store_as_the_rowbinary_insert() {
+    use struct_observations::combine::Written;
+
+    const SECOND: u64 = 1_000_000_000;
+    let last_bucket = u64::from(u32::MAX) / 10 * 10 * SECOND;
+    let next_bucket = last_bucket + 10 * SECOND;
+    let end = i64::MAX as u64;
+    // Name, the batch's base time, its three event times, and whether it goes as Native.
+    let cases = [
+        (
+            "last bucket",
+            last_bucket - SECOND,
+            [last_bucket, next_bucket - 1, last_bucket - 1],
+            true,
+        ),
+        (
+            "next bucket",
+            next_bucket - SECOND,
+            [next_bucket, next_bucket - 1, next_bucket + SECOND],
+            false,
+        ),
+        (
+            "type end",
+            end - SECOND,
+            [end, end - 1, end - SECOND],
+            false,
+        ),
+        ("past the type", end + 1, [end + 1, u64::MAX, end], false),
+    ];
+    let settings = store_settings("edges");
+    let db = ClickHouse::with_inserts(settings, 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)));
+    create_tables(&db).await;
+    let name = db.database();
+    db.select(&format!(
+        "CREATE TABLE {name}.reference AS {name}.{}",
+        typed::EVENTS
+    ))
+    .await
+    .unwrap();
+    let full = db.free();
+    let columns = &typed::EVENT_COLUMNS;
+    let header_len = typed::names_and_types(&[], columns).len();
+    let definition = EncodingDefinition::from_json(ONE_INT.as_bytes()).unwrap();
+    for (seed, (case, base, times, _)) in cases.iter().enumerate() {
+        let header = BatchHeader {
+            seed: [seed as u8 + 1; 16],
+            base_time_ns: *base,
+            ..header()
+        };
+        let mut encoder = BatchEncoder::new(&header).unwrap();
+        let slot = encoder
+            .add_event_definition(&definition, &binding("obs_one"))
+            .unwrap();
+        for (status, time) in times.iter().enumerate() {
+            let fields = [FieldValue::Value(Value::Int(status as i64))];
+            encoder
+                .add_event(&Event {
+                    slot,
+                    time_unix_nano: *time,
+                    trace: None,
+                    enclosing_span_id: None,
+                    fields: &fields,
+                })
+                .unwrap();
+        }
+        let bytes = encoder.finish(&Trailer::default()).unwrap();
+        let batch = checked_with(&bytes, &[ONE_INT]);
+        assert_eq!(batch.event_insert_count(), 1, "{case}");
+        let insert = batch.event_insert(0);
+        let mut rows = batch.event_rows().unwrap();
+        assert_eq!(rows.positions, [0, 1, 2], "{case}");
+        assert_eq!(
+            rows.events.to_rowbinary(columns),
+            insert[header_len..],
+            "{case}"
+        );
+        db.insert_direct("reference", columns, false, insert.into())
+            .await
+            .unwrap();
+        rows.held = Some(db.reserve(batch.event_insert_bytes(0)).await.unwrap());
+        let written = within(db.combiner().unwrap().write(columns, rows)).await;
+        assert!(matches!(written, Written::Stored), "{case}");
+    }
+
+    let all = columns
+        .iter()
+        .map(|(column, _)| format!("`{column}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let events = format!("{name}.{}", typed::EVENTS);
+    let reference = format!("{name}.reference");
+    for (from, to) in [(&events, &reference), (&reference, &events)] {
+        let missing = db
+            .select(&format!(
+                "SELECT count() FROM (SELECT {all} FROM {from} EXCEPT ALL SELECT {all} FROM {to}) \
+                 FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing.trim(), "0", "rows in {from} and not in {to}");
+    }
+    let stored = db
+        .select(&format!(
+            "SELECT BatchSeed, groupArray(Position), groupArray(toUnixTimestamp64Nano(Timestamp)) \
+             FROM (SELECT * FROM {events} ORDER BY Position) GROUP BY BatchSeed \
+             ORDER BY BatchSeed FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let stored: Vec<&str> = stored.lines().collect();
+    assert_eq!(stored.len(), cases.len(), "{stored:?}");
+    for ((case, _, times, _), line) in cases.iter().zip(&stored) {
+        let clipped = times
+            .iter()
+            .map(|time| (*time).min(end).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(
+            line.ends_with(&format!("\t[0,1,2]\t[{clipped}]")),
+            "{case}: {line}"
+        );
+    }
+    let counts = db
+        .select(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {events} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(counts.trim(), "12\t12");
+    db.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let sent = db
+        .select(&format!(
+            "SELECT if(position(query, 'FORMAT Native') > 0, 'Native', 'RowBinary') \
+             FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+             AND position(query, '`{name}`.`{}`') > 0 ORDER BY event_time_microseconds FORMAT TSV",
+            typed::EVENTS
+        ))
+        .await
+        .unwrap();
+    let expected: Vec<&str> = cases
+        .iter()
+        .map(|(_, _, _, native)| if *native { "Native" } else { "RowBinary" })
+        .collect();
+    assert_eq!(sent.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(db.free(), full, "every insert permit and its room are back");
+    db.select(&format!("DROP DATABASE {name} SYNC"))
+        .await
+        .unwrap();
+}
+
 async fn create_tables(db: &ClickHouse) {
     let name = db.database();
     db.select(&format!("CREATE DATABASE {name}")).await.unwrap();
