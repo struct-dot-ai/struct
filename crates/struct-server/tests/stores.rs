@@ -624,6 +624,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
     use struct_ingest::in_process;
     use struct_ingest::queue::RecordQueue;
     use struct_observation_codec::Definition;
+    use struct_observations::combine::Combine;
     use struct_observations::process::{process, Origin};
     use struct_observations::store::MemoryEncodings;
     use struct_observations::typed::Prefix;
@@ -631,7 +632,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
     use tokio::time::{sleep, timeout, Instant};
 
     let service = "\u{10000}".repeat(4_000);
-    for (budget, rows, fit) in [(1 << 30, 1024, 8), (16 << 20, 128, 2)] {
+    for (budget, rows, fit) in [(1 << 30, 1024, 4), (16 << 20, 128, 2)] {
         let fresh = Fresh::new("struct_server_groups").await;
         let (url, _received) = collector().await;
         let mut config = fresh.config("one", &url);
@@ -659,7 +660,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         let bytes = input.rows.len();
         let header = input.header.len();
         drop(input);
-        let limit = (128 << 20).min(budget / 4);
+        let limit = Combine::OPEN_SOURCE.within(budget).max_bytes;
         assert!(header + bytes * fit <= limit);
         assert!(header + bytes * (fit + 1) > limit);
 
