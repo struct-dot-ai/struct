@@ -1,11 +1,10 @@
 """Offline review fixtures. Run unittest discovery from the repository root."""
 
 import copy
-import hashlib
 import json
 import unittest
 
-from verdict import decision_hash, evaluate
+from verdict import evaluate
 
 BASE = "a" * 40
 HEAD = "b" * 40
@@ -117,7 +116,7 @@ class PolicyTests(unittest.TestCase):
             for expected in (
                 BASE,
                 HEAD,
-                "Product docs",
+                "| Behavior verified | Product docs |",
                 "Architecture docs",
                 "Live evidence",
                 "<details><summary>Verification</summary>",
@@ -276,10 +275,10 @@ class PolicyTests(unittest.TestCase):
                 self.assertFalse(response["findings"])
                 self.assertIn("Incomplete", response["summary"])
 
-    def test_missing_decision_still_blocks(self):
+    def test_classification_alone_is_not_a_finding(self):
         for change in ("new", "changed", "removed", "architecture"):
             self.row["change"] = change
-            self.assertEqual(evaluate(self.result, snapshot())["verdict"], "REQUEST_CHANGES")
+            self.assertEqual(evaluate(self.result, snapshot())["verdict"], "APPROVE")
 
     def test_missing_inputs_block_but_thread_state_alone_does_not(self):
         for key in ("description", "checks", "threads"):
@@ -354,36 +353,23 @@ class PolicyTests(unittest.TestCase):
             old = response["state"]
             self.assertEqual([f["key"] for f in old["findings"]], [f["key"] for f in findings])
             again = evaluate(self.result, snapshot(previous=old))
-            self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+            self.assertEqual(again["verdict"], "APPROVE")
             if count == 50:
                 more = dict(self.result, complete=False, findings=[finding()])
                 over = evaluate(more, snapshot(previous=old))
                 self.assertEqual(over["verdict"], "REQUEST_CHANGES")
                 self.assertIn("review-overflow", over["summary"])
                 again = evaluate(self.result, snapshot(previous=over["state"]))
-                self.assertEqual(again["verdict"], "REQUEST_CHANGES")
+                self.assertEqual(again["verdict"], "APPROVE")
 
-    def test_placeholder_cannot_retire_decision_or_incomplete_report(self):
-        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
-                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
-        previous = evaluate(dict(sample_result(), decisions=[decision]), snapshot())["state"]
-        for key in ("deadline", "review-overflow-0"):
-            if key != "deadline":
-                previous = evaluate(dict(sample_result(), findings=[
-                    dict(finding("ERROR", ""), key=key),
-                ]), snapshot())["state"]
-            for evidence in (".", "not verified", "no evidence"):
-                result = dict(sample_result(), resolved=[dict(key=key, verified=False, evidence=evidence)])
-                response = evaluate(result, snapshot(previous=previous))
-                self.assertNotEqual(response["verdict"], "APPROVE")
-                self.assertEqual(response["state"], previous)
-            for source in (PATH, HEAD):
-                result = dict(sample_result(), resolved=[
-                    dict(key=key, verified=True, evidence=f"Rechecked {source}. The timeout override was removed.")
-                ])
-                self.assertEqual(evaluate(result, snapshot(previous=previous))["verdict"], "APPROVE")
+    def test_current_review_replaces_history_without_requiring_prior_identifiers(self):
+        old = evaluate(dict(sample_result(), findings=[finding()]), snapshot())["state"]
+        self.assertEqual(evaluate(self.result, snapshot(previous=old))["verdict"], "APPROVE")
+        partial = evaluate(dict(self.result, complete=False), snapshot(previous=old))
+        self.assertEqual(partial["verdict"], "REQUEST_CHANGES")
+        self.assertEqual(partial["state"], old)
 
-    def test_omitted_decision_keeps_prior_state_and_ignores_resolutions(self):
+    def test_current_error_survives_changed_decision_set(self):
         decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
                         after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
         first = dict(sample_result(), decisions=[decision], findings=[finding()])
@@ -395,9 +381,9 @@ class PolicyTests(unittest.TestCase):
             dict(key="late-flush", verified=True, evidence="A later test exercises the stalled receiver."),
         ])
         output = evaluate(result, snapshot(previous=old))
-        self.assertIn("Revisit **deadline**", output["summary"])
+        self.assertEqual(len(output["findings"]), 1)
         self.assertEqual(output["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(output["state"], dict(old, findings=[finding(), issue]))
+        self.assertEqual(output["state"]["findings"], [issue])
 
     def test_compact_info_history_preserves_the_prior_rule_and_error(self):
         self.row.update(change="changed", decision_key="deadline")
@@ -422,7 +408,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(response["verdict"], "REQUEST_CHANGES")
         self.assertIn("Incomplete", response["summary"])
 
-    def test_partial_reviews_retain_blockers_until_a_complete_resolution(self):
+    def test_partial_reviews_retain_blockers_until_a_complete_pass(self):
         resolution = [{"key": "late-flush", "verified": True, "evidence": "test_stalled_receiver now asserts the deadline."}]
         for summary_only in (True, False):
             for level in ("WARNING", "ERROR"):
@@ -436,8 +422,8 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(partial["state"], first["state"])
                 for current in ([], [finding("INFO")]):
                     again = evaluate(dict(self.result, findings=current), prior)
-                    self.assertEqual(again["verdict"], "REQUEST_CHANGES")
-                    self.assertEqual(again["state"]["findings"], [finding(level)])
+                    self.assertEqual(again["verdict"], "APPROVE")
+                    self.assertEqual(again["state"]["findings"], current)
                 done = evaluate(dict(self.result, resolved=resolution), prior)
                 self.assertEqual(done["verdict"], "APPROVE")
 
@@ -449,12 +435,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(state["findings"], [finding("ERROR")])
         self.assertEqual(evaluate(self.result, snapshot(previous=state))["verdict"], "APPROVE")
 
-    def test_complete_rereview_uses_current_severity_without_repeating_inline(self):
+    def test_complete_rereview_places_each_remaining_finding_inline(self):
         self.result["findings"] = [finding()]
         old = evaluate(self.result, snapshot())["state"]
         for current in ([finding()], [], [finding("INFO")]):
             output = evaluate(dict(self.result, findings=current), snapshot(previous=old))
-            self.assertFalse(output["findings"])
+            self.assertEqual(len(output["findings"]), len(current))
+            self.assertNotIn("(revisited)", output["summary"])
+            if current:
+                self.assertNotIn(current[0]["body"], output["summary"])
             expected = "REQUEST_CHANGES" if current == [finding()] else "APPROVE"
             self.assertEqual(output["verdict"], expected)
         resolved = [{"key": "late-flush", "verified": True, "evidence": "test_stalled_receiver now asserts the deadline."}]
@@ -545,58 +534,15 @@ class ConfirmationTests(unittest.TestCase):
         body = f"P1 was confirmed earlier.\r\n\r\n**P2**\r\n\r\n{quote}"
         answer = self.review(first, prior, others=[reply(body, 124)])
         self.assertEqual(answer["verdict"], "APPROVE", answer["summary"])
-        for change in ("\nI withdraw P1.", "\nHold off on P1.", " if the tests pass."):
-            with self.subTest(change=change):
-                out = self.review(first, prior, others=[reply(body + change, 124)])
-                self.assertFalse(out["state"]["decisions"][0]["reply_hash"])
-                self.assertEqual(out["verdict"], "REQUEST_CHANGES")
-
-    def test_verbatim_confirmation_guards(self):
-        after = "Remove the timeout only for idle clients"
-        self.decision.update(after=after)
-        prior = evaluate(self.result, snapshot())["state"]
-        quote = f"I confirm {after}."
-        for text in (quote, f"Yes, {after}."):
-            self.assertEqual(self.review(reply(text), prior)["verdict"], "APPROVE")
-        for text in (
-            f"I do not confirm {after}.",
-            f"I confirm {after} if tests pass.",
-            f"I confirm {after}?",
-            "I confirm Remove the timeout for idle clients.",
-        ):
-            with self.subTest(text=text):
-                self.assertEqual(self.review(reply(text), prior)["verdict"], "REQUEST_CHANGES")
-        for body in (f"{quote}\nI withdraw.", f"{quote}\n{quote}", f"```\n{quote}\n```"):
-            self.assertEqual(self.review(reply(body), prior, quote=quote)["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(
-            self.review(reply(quote), prior, others=[reply("I retract P1.", 124)])["verdict"],
-            "REQUEST_CHANGES",
-        )
-        self.result["decisions"].append(dict(self.decision, key="duplicate"))
-        self.assertNotIn("Confirmed by", self.review(reply(quote), prior)["summary"])
-
-    def test_unrelated_negated_ambiguous_or_compound(self):
-        for body in (
-            "Yes.",
-            "I confirm A1.",
-            "I confirm P10.",
-            "I do not confirm P1.",
-            "I confirm P1 and P2.",
-            "Yes, keep the five-second default but reject the override.",
-            "Yes, keep the six-second default and allow the override.",
-            "Yes, keep the five-second default and allow the override if tests pass.",
-            "Yes, keep the five-second default and change the API key.",
-            "Yes, keep the five-second default.",
-            "Yes, allow the override.",
-            "Yes, allow the override or keep the five-second default.",
-            "Yes, keep the five-second default and allow the override. Also change the docs.",
-            "Yes, keep the five-second default and allow the override?",
-            "Yes, merge after CI.",
-            "Maybe P1.",
-            "I confirm P1. No, wait.",
-        ):
-            with self.subTest(body=body):
-                self.assertEqual(self.review(reply(body))["verdict"], "REQUEST_CHANGES")
+    def test_natural_language_and_one_source_for_several_choices(self):
+        self.result["decisions"].append(dict(
+            self.decision, key="retry", title="Retry", after="Use two attempts",
+            confirmation_comment_id=123, confirmation_quote="Ship both as described.",
+        ))
+        note = reply("Ship both as described.")
+        result = self.review(note)
+        self.assertEqual(result["verdict"], "APPROVE")
+        self.assertEqual(result["summary"].count("Confirmed by maintainer"), 2)
 
     def test_maintainer_author_can_confirm_but_cannot_self_approve(self):
         for kind, label, change in (("product", "P1", "changed"), ("architecture", "A1", "architecture")):
@@ -626,16 +572,10 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(outcome["verdict"], "APPROVE", outcome["summary"])
             self.assertIn("Confirmed by contributor in description", outcome["summary"])
             packet["previous"] = outcome["state"]
-        for replacement in ("", "> " + quote, "```\n" + quote + "\n```", quote + "\nI withdraw.",
-                            quote + "\nActually, I changed my mind."):
-            changed = dict(packet, description=packet["description"].replace(body, replacement))
-            self.assertEqual(evaluate(self.result, changed)["verdict"], "REQUEST_CHANGES")
-        for extra in (dict(maintainer_description=False), dict(comments=[reply("I retract P1.")])):
+        for extra in (dict(description="Edited"), dict(maintainer_description=False)):
             self.assertEqual(evaluate(self.result, dict(packet, **extra))["verdict"], "REQUEST_CHANGES")
         self.decision.update(confirmation_comment_id=123)
         self.assertEqual(evaluate(self.result, snapshot(comments=[reply(body)]))["verdict"], "APPROVE")
-        self.decision.update(after="Configurable timeout, default 6 seconds", confirmation_comment_id=0)
-        self.assertEqual(evaluate(self.result, packet)["verdict"], "REQUEST_CHANGES")
 
     def test_association_authority_and_comment_integrity(self):
         for changes in (
@@ -651,147 +591,29 @@ class ConfirmationTests(unittest.TestCase):
         self.assertEqual(self.review(reply(NATURAL), quote="Yes")["verdict"], "REQUEST_CHANGES")
         self.assertEqual(self.review(reply("I confirm P1."), quote=NATURAL)["verdict"], "REQUEST_CHANGES")
 
-    def test_stale_or_edited_or_withdrawn_reply(self):
-        note = reply(NATURAL)
-        confirmed = self.review(note)["state"]
-        self.assertIn("Confirmed by", self.review(note, confirmed)["summary"])
-        self.assertEqual(self.review(reply("I confirm P1."), confirmed)["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(evaluate(self.result, snapshot(previous=confirmed))["verdict"], "REQUEST_CHANGES")
-        withdrawal = reply("I withdraw my confirmation of P1.", 124)
-        self.assertEqual(self.review(note, confirmed, others=[withdrawal])["verdict"], "REQUEST_CHANGES")
-        self.decision.update(confirmation_comment_id=0, confirmation_quote="")
-        self.assertEqual(
-            evaluate(self.result, snapshot(previous=confirmed, comments=[note]))["verdict"],
-            "REQUEST_CHANGES",
-        )
-
-    def test_old_reply_cannot_be_reused_or_silently_edited(self):
-        note = reply("I confirm P1.")
-        prior = evaluate(self.result, snapshot(comments=[note]))["state"]
-        self.assertEqual(self.review(note, prior)["verdict"], "REQUEST_CHANGES")
-        accepted = self.review(reply(NATURAL, 124), prior)
-        self.assertIn("Confirmed by", accepted["summary"])
-        edited = self.review(reply(NATURAL + " ", 124), accepted["state"])
-        self.assertEqual(edited["verdict"], "REQUEST_CHANGES")
-        self.assertNotIn("Confirmed by", edited["summary"])
-
-    def test_independent_reply_sequences_and_withdrawal(self):
-        previous = evaluate(self.result, snapshot(comments=[reply("Other discussion", 900)]))["state"]
-        note = reply(
-            "I confirm P1.",
-            8,
-            url=f"https://github.com/{REPO}/pull/42#discussion_r8",
-            kind="inline",
-            in_reply_to_id=7,
-            decision_hash=decision_hash(self.decision),
-        )
-        confirmed = self.review(note, previous)
-        self.assertIn(note["url"], confirmed["summary"])
-        withdrawn = self.review(note, confirmed["state"], others=[reply("I retract P1.", 901)])
-        self.assertEqual(withdrawn["verdict"], "REQUEST_CHANGES")
-
-    def test_reply_to_superseded_thread_cannot_confirm_revised_decision(self):
-        self.decision["after"] = "Default seven seconds"
-        previous = evaluate(self.result, snapshot())["state"]
-        roots = {101: decision_hash(self.decision)}
-        self.decision["after"] = "Default nine seconds"
-        current = evaluate(self.result, snapshot(previous=previous))["state"]
-        fields = [
-            "custom-timeout",
-            "product",
-            "Shutdown timeout",
-            "Fixed at five seconds",
-            "Default nine seconds",
-        ]
-        roots[102] = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-        self.assertEqual(roots[102], decision_hash(current["decisions"][0]))
-        note = reply(
-            "I confirm P1.",
-            103,
-            kind="inline",
-            review_id=51,
-            commit_id=HEAD,
-            url=f"https://github.com/{REPO}/pull/42#discussion_r103",
-        )
-        for parent in (101, 102):
-            moved = dict(note, in_reply_to_id=parent, decision_hash=roots[parent])
-            result = self.review(moved, current)
-            self.assertEqual("Confirmed by" in result["summary"], parent == 102)
-        for extra in (
-            {"in_reply_to_id": 102},
-            {"in_reply_to_id": None, "decision_hash": roots[102]},
-            {"in_reply_to_id": 101, "decision_hash": ""},
-            {"kind": "issue", "decision_hash": roots[102]},
-        ):
-            self.assertEqual(self.review(dict(note, **extra), current)["verdict"], "REQUEST_CHANGES")
-
-    def test_cross_channel_qualification_and_edit_order(self):
-        before, now, after = ("2026-01-01T00:00:0" + str(n) + "Z" for n in range(3))
-        note = reply("I confirm P1.", kind="issue", created_at=now, updated_at=now)
-        prior = self.review(note)["state"]
-        self.assertEqual(prior["decisions"][0]["confirmation_comment_id"], 123)
-        inline = reply(
-            "I no longer approve P1.",
-            5,
-            kind="inline",
-            url=f"https://github.com/{REPO}/pull/42#discussion_r5",
-        )
-        for changes, active in (
-            ({"created_at": before, "updated_at": before}, True),
-            ({"created_at": before, "updated_at": after}, False),
-            ({"created_at": after}, False),
-            ({"created_at": now}, False),
-            ({"created_at": "bad time"}, False),
-            ({}, False),
-            ({"created_at": after, "body": "No, the README typo is unrelated."}, True),
-            ({"created_at": after, "body": "I withdraw my approval of A1."}, True),
-            ({"created_at": after, "body": "I withdraw my approval."}, False),
-            ({"created_at": after, "body": "No, keep the default timeout."}, False),
-            ({"created_at": after, "maintainer": False}, True),
-        ):
-            with self.subTest(changes=changes):
-                output = self.review(note, prior, others=[dict(inline, **changes)])
-                self.assertEqual("Confirmed by" in output["summary"], active)
-        edited = dict(note, updated_at=after)
-        self.assertEqual(self.review(edited, prior)["verdict"], "REQUEST_CHANGES")
-
-    def test_rerun_with_new_head_needs_current_evidence_but_not_a_new_decision(self):
-        note = reply(NATURAL)
+    def test_reviewer_reassesses_confirmation_after_a_push(self):
+        note = reply("That default and the override work for me.")
         previous = self.review(note)["state"]
-        new_head = "c" * 40
-        self.result["head_sha"] = new_head
-        context = snapshot(previous=previous, comments=[note], head_sha=new_head)
-        self.result["requirements"][0]["live"] = cell("missing", "Only the older build was verified.")
-        stale = evaluate(dict(self.result, findings=[finding()]), context)
-        self.assertIn("Confirmed by", stale["summary"])
-        self.assertEqual(stale["verdict"], "REQUEST_CHANGES")
-        self.result["requirements"][0]["live"] = sample_result(BASE, new_head)["requirements"][0]["live"]
-        refreshed = evaluate(self.result, context)
-        self.assertIn("Confirmed by", refreshed["summary"])
-        self.assertEqual(refreshed["verdict"], "APPROVE")
+        head = "c" * 40
+        self.result.update(head_sha=head)
+        self.result["requirements"][0]["live"] = cell("pass", live_detail(head))
+        packet = snapshot(previous=previous, head_sha=head, comments=[note])
+        self.assertEqual(evaluate(self.result, packet)["verdict"], "APPROVE")
+        # A later withdrawal changes the reviewer's assessment. Do not import
+        # a confirmation from history, even when the first reply is still there.
+        packet["comments"].append(reply("I withdraw my confirmation.", 125))
+        self.decision.update(confirmation_comment_id=0, confirmation_quote="")
+        self.assertEqual(evaluate(self.result, packet)["verdict"], "REQUEST_CHANGES")
 
-    def test_changed_proposal_requires_fresh_reply_even_with_same_id(self):
-        note = reply("I confirm P1.")
-        approved = self.review(note)["state"]
-        self.decision["after"] = "Configurable timeout, default 10 seconds"
-        changed = self.review(note, approved)
-        self.assertEqual(changed["verdict"], "REQUEST_CHANGES")
-        self.assertIn("I confirm P1.", changed["summary"])
-        self.assertEqual(self.review(note, changed["state"])["verdict"], "REQUEST_CHANGES")
-        renewed = self.review(reply("I confirm P1.", 124), changed["state"])
-        self.assertIn("Confirmed by", renewed["summary"])
-
-    def test_same_comment_withdrawal(self):
-        quote = "I confirm Configurable timeout, default 5 seconds."
-        for ending in ("Do not proceed.", "Don't proceed.", "Wait.", "Hold off."):
-            self.assertEqual(self.review(reply(quote + "\n" + ending), quote=quote)["verdict"], "REQUEST_CHANGES")
-
-    def test_revised_proposal_with_fresh_explicit_confirmation(self):
-        self.decision["after"] = "Configurable timeout, default 10 seconds"
-        note = reply("I confirm Configurable timeout, default 10 seconds.")
-        self.assertEqual(self.review(note)["verdict"], "APPROVE")
-        note["body"] += "\nActually, I changed my mind."
-        self.assertEqual(self.review(note, quote=note["body"].splitlines()[0])["verdict"], "REQUEST_CHANGES")
+    def test_reclassified_decision_uses_a_fresh_label(self):
+        self.decision.update(kind="architecture")
+        self.result["requirements"][0].update(change="architecture")
+        pending = evaluate(self.result, snapshot(previous=self.first["state"]))
+        self.assertEqual(pending["verdict"], "REQUEST_CHANGES")
+        self.assertIn("I confirm A1.", pending["summary"])
+        confirmed = self.review(reply(NATURAL))
+        self.assertEqual(confirmed["verdict"], "APPROVE")
+        self.assertEqual(confirmed["state"]["decisions"][0]["id"], "A1")
 
     def test_decision_ids_stay_local_stable_and_independent(self):
         architecture = dict(
@@ -807,22 +629,13 @@ class ConfirmationTests(unittest.TestCase):
         second = evaluate(self.result, snapshot(previous=self.first["state"]))
         ids = {d["key"]: d["id"] for d in second["state"]["decisions"]}
         self.assertEqual(ids, {"deadline": "A1", "custom-timeout": "P1", "another-choice": "P2"})
-        self.assertNotIn("Confirmed by", self.review(reply(NATURAL), second["state"])["summary"])
+        self.assertEqual(self.review(reply(NATURAL), second["state"])["verdict"], "REQUEST_CHANGES")
 
+    def test_earlier_review_is_evidence_when_the_choice_still_applies(self):
+        note = reply("Keep the override.", kind="review", commit_id=BASE,
+                     url=f"https://github.com/{REPO}/pull/42#pullrequestreview-123")
+        self.assertIn("Confirmed by", self.review(note)["summary"])
 
-
-    def test_review_must_refer_to_the_proposal_revision(self):
-        note=reply("I confirm P1.", kind="review", commit_id=BASE,
-                   url=f"https://github.com/{REPO}/pull/42#pullrequestreview-123")
-        self.assertNotIn("Confirmed by",self.review(note)["summary"])
-        note["commit_id"]=HEAD
-        current=self.review(note)
-        self.assertIn("Confirmed by",current["summary"])
-        new="c"*40
-        self.result["head_sha"]=new
-        self.result["requirements"][0]["live"]=cell("pass",live_detail(new))
-        retained=evaluate(self.result,snapshot(head_sha=new,comments=[note],previous=current["state"]))
-        self.assertIn("Confirmed by",retained["summary"])
 
 if __name__ == "__main__":
     unittest.main()

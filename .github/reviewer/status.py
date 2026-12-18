@@ -28,9 +28,7 @@ def change(method, path, **data):
 REASONS = {
     "head": "The requested commit is no longer the PR head.",
     "inactive": "The PR is closed, a draft, or no longer targets main.",
-    "base": "Main changed in a related area or the comparison was incomplete.",
     "workflow": "The workflow changed or main was rewritten.",
-    "diff": "The comparison changed. Update the PR branch first.",
     "authority": "The requester no longer has maintainer access.",
     "inputs": "The PR or its review inputs changed.",
     "disabled": "Review is disabled.",

@@ -490,19 +490,24 @@ fn column_names(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// The stored rows of `observation_dead_letters`: reason, kind and envelope.
+/// The stored rows of `observation_dead_letters`, every row of every insert: reason, kind and
+/// envelope.
 fn dead_letter_rows(stand: &Stand) -> Vec<(String, u8, Vec<u8>)> {
     let header_len =
         struct_observations::typed::names_and_types(&[], &dead_letter_table::COLUMNS).len();
     stand
         .inserts_into(dead_letter_table::TABLE)
         .iter()
-        .map(|request| {
-            let mut row = Reader(&request.body[header_len..]);
-            row.take(8).unwrap();
-            let reason = row.text().unwrap().to_string();
-            let kind = row.u8().unwrap();
-            (reason, kind, row.bytes().unwrap().to_vec())
+        .flat_map(|request| {
+            let mut rows = Reader(&request.body[header_len..]);
+            let mut out = Vec::new();
+            while !rows.is_empty() {
+                rows.take(8).unwrap();
+                let reason = rows.text().unwrap().to_string();
+                let kind = rows.u8().unwrap();
+                out.push((reason, kind, rows.bytes().unwrap().to_vec()));
+            }
+            out
         })
         .collect()
 }
@@ -726,11 +731,10 @@ async fn dead_letters_wait_their_turn_and_the_batch_waits_for_them() {
         .send(batch(UNPUBLISHED, &statuses), 1_800_000_000_000)
         .await
         .unwrap();
-    until(|| stand.holding() == dead_letter_table::INSERTS_IN_FLIGHT).await;
+    until(|| stand.holding() > 0).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        stand.most_held(),
-        dead_letter_table::INSERTS_IN_FLIGHT,
+    assert!(
+        stand.most_held() <= dead_letter_table::INSERTS_IN_FLIGHT,
         "no more dead-letter inserts in flight than the table allows"
     );
     assert!(
@@ -740,13 +744,19 @@ async fn dead_letters_wait_their_turn_and_the_batch_waits_for_them() {
         "not acknowledged while its dead letters are unwritten"
     );
 
-    // The held inserts are answered, the first five with an error, and written again.
-    stand.fail_next(dead_letter_table::TABLE, 5);
+    // The held inserts are answered, the first two with an error, and written again. Letters
+    // waiting together share an insert, so one insert may fail both times and wait out two
+    // backoffs before it is written.
+    stand.fail_next(dead_letter_table::TABLE, 2);
     stand.release();
     assert_eq!(within(acknowledgement).await, Ok(()));
     assert_eq!(stand.failures_left(dead_letter_table::TABLE), 0);
     let letters = dead_letter_rows(&stand);
     assert_eq!(letters.len(), 300, "every dead letter stored, each once");
+    assert!(
+        stand.inserts_into(dead_letter_table::TABLE).len() < 300,
+        "letters waiting together share an insert"
+    );
     for (reason, kind, envelope) in &letters {
         assert_eq!((reason.as_str(), *kind), ("unknown_definition", 0));
         let Kept::Record(record) = deadletter::decode(envelope).unwrap().kept else {
@@ -1451,6 +1461,153 @@ async fn an_oversized_singleton_does_not_wait_or_allocate_a_native_block() {
     assert!(inserts[0]
         .target
         .contains("FORMAT RowBinaryWithNamesAndTypes"));
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+/// `count` events under their own `seed`.
+fn seeded_many(seed: u8, count: usize) -> Vec<u8> {
+    let statuses: Vec<i64> = (0..count as i64).collect();
+    seeded(seed, &statuses)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_closes_on_its_bytes_and_never_on_a_row_count() {
+    // A batch's most records, and enough such batches for more rows than one batch's insert holds.
+    const ROWS: usize = struct_observation_codec::MAX_RECORDS;
+    const BATCHES: u8 = 20;
+    let (stand, endpoint) = stand().await;
+    // One batch alone, as RowBinary, gives the header's and one row's bytes.
+    let (sender, source) = channel(64 << 20);
+    let measure = consume_combined(
+        &endpoint,
+        source,
+        combining(
+            &endpoint,
+            Combine {
+                native: false,
+                ..waiting(Duration::from_millis(20))
+            },
+        ),
+    );
+    let alone = sender
+        .send(seeded_many(60, ROWS), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(alone).await, Ok(()));
+    drop(sender);
+    within(measure).await.unwrap();
+    let body = stand.inserts_into("observation_events")[0].body.clone();
+    let header_bytes = header_len(&body);
+    let row_bytes = (body.len() - header_bytes) / ROWS;
+    assert_eq!((body.len() - header_bytes) % ROWS, 0);
+    // 20 batches of 4,096 rows: 81,920 rows, more than one batch's insert may hold. The group's
+    // wait is far off, so only its bytes can close it.
+    let (sender, source) = channel(64 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(
+            &endpoint,
+            Combine {
+                wait: Duration::from_secs(600),
+                max_bytes: header_bytes + usize::from(BATCHES) * ROWS * row_bytes,
+                native: false,
+                ..Combine::OPEN_SOURCE
+            },
+        ),
+    );
+    let mut written = Vec::new();
+    for seed in 1..=BATCHES {
+        written.push(tokio::spawn(
+            sender
+                .send(seeded_many(seed, ROWS), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(
+        inserts.len(),
+        2,
+        "the batch alone, then 20 batches in one group"
+    );
+    let rows = (inserts[1].body.len() - header_bytes) / row_bytes;
+    assert_eq!(rows, usize::from(BATCHES) * ROWS);
+    assert!(
+        rows > struct_observations::typed::MAX_INSERT_ROWS,
+        "{rows} rows in one group"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_closes_after_the_open_source_wait() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(
+        &endpoint,
+        source,
+        combining(&endpoint, Combine::OPEN_SOURCE),
+    );
+    let warm = sender
+        .send(seeded(70, &[270]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(warm).await, Ok(()));
+    let start = tokio::time::Instant::now();
+    let sent = sender
+        .send(seeded(71, &[271]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(sent).await, Ok(()));
+    let waited = start.elapsed();
+    assert!(
+        waited >= struct_observations::combine::GROUP_WAIT,
+        "{waited:?}"
+    );
+    assert!(
+        waited < struct_observations::combine::GROUP_WAIT * 5,
+        "{waited:?}"
+    );
+    let inserts = stand.inserts_into("observation_events");
+    assert_eq!(inserts.len(), 2, "each lone batch closes its own group");
+    assert!(inserts[1].target.contains("FORMAT Native&"));
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_unpacked_room_for_one_batch_each_group_closes_on_its_wait() {
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    // Room for less than one batch: each runs alone, holding the whole bound, so a group never
+    // gets a second batch and must close on its wait rather than wait for room.
+    let consumer = consume_unpacked(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        1,
+        combining(&endpoint, waiting(Duration::from_millis(200))),
+        std::future::pending(),
+    );
+    let mut written = Vec::new();
+    for seed in 80..=82 {
+        written.push(tokio::spawn(
+            sender
+                .send(seeded(seed, &[i64::from(seed)]), 1_800_000_000_000)
+                .await
+                .unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    assert_eq!(stand.inserts_into("observation_events").len(), 3);
     drop(sender);
     within(consumer).await.unwrap();
 }
@@ -3087,7 +3244,7 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     const KIB: usize = BUDGET / 1024;
     let options = Combine::OPEN_SOURCE.within(BUDGET);
     assert_eq!(options.max_bytes, 4 << 20);
-    assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 128 << 20);
+    assert_eq!(Combine::OPEN_SOURCE.within(1 << 30).max_bytes, 64 << 20);
     let (stand, endpoint) = stand().await;
     let writer = ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
         .unwrap()

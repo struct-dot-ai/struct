@@ -64,7 +64,7 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
 - The ClickHouse inside the image allows 4000 queries at once (`max_concurrent_queries`), not
   ClickHouse's default of 1000. Buffered inserts stay open through their flush, up to
   `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Without Kafka, Struct groups Observation
-  events for up to one second by default and inserts each group directly. The ClickHouse flush
+  events for up to one second or 64 MiB by default and inserts each group directly. The ClickHouse flush
   setting applies only to buffered inserts. Several copies of Struct and other clients sharing
   ClickHouse can together have more than 1000 queries open. ClickHouse refuses the
   rest, and Struct sends its refused inserts again. For an outside ClickHouse that takes

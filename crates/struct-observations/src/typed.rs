@@ -32,7 +32,9 @@ use struct_observation_codec::{
 /// fields after the eighth in the tail columns; a batch whose records have at most eight fields
 /// writes the same bytes as at 2.
 pub const SERIALISER_VERSION: u32 = 3;
-/// One insert's cap: whichever binds first.
+/// One batch's insert cap, whichever binds first: a batch's rows are split into inserts of at
+/// most these. A combined group of whole batches is bounded by its bytes and wait instead
+/// ([`crate::combine::Combine`]).
 pub const MAX_INSERT_BYTES: usize = 16 << 20;
 pub const MAX_INSERT_ROWS: usize = 65_536;
 /// Most record days (partitions of a typed table, `PARTITION BY toDate(Timestamp)`) one

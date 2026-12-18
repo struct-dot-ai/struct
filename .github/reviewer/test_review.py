@@ -44,8 +44,6 @@ class Service:
 
     def __init__(self):
         self.main = BASE
-        self.bases = {}
-        self.deltas = {}
         self.pr = copy.deepcopy(PR)
         self.rows = {
             "pulls/3/reviews": [],
@@ -58,12 +56,8 @@ class Service:
     def get(self, path):
         if path == "pulls/3":
             return self.pr
-        if path == "git/ref/heads/main":
-            return {"object": {"sha": self.main}}
-        if path.startswith("compare/"):
-            if path not in self.bases:
-                return self.deltas.get(path, {})
-            return {"merge_base_commit": {"sha": self.bases[path]}}
+        if path == "git/ref/heads/main" or path.startswith("compare/"):
+            raise AssertionError("Delivery must use the pinned comparison")
         login = path.split("/")[1]
         return {
             "role_name": self.roles[login],
@@ -149,19 +143,11 @@ class Flow(unittest.TestCase):
     def collect(self, event=None):
         return context.review_context(self.api, event or self.event, BOT)
 
-    def advance_main(self, *files):
-        self.api.main = "e" * 40
-        for base in (BASE, self.api.main):
-            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = "d" * 40
-        delta = dict(status="ahead", merge_base_commit={"sha": BASE}, files=list(files))
-        self.api.deltas[f"compare/{BASE}...{self.api.main}?per_page=1"] = delta
-        return delta
-
     def test_unrelated_merge_keeps_review_and_ignores_previous_skip_notice(self):
         self.api.rows["pulls/3/files"][0]["filename"] = ".github/reviewer/status.py"
         _, packet = self.collect()
         bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
-        self.advance_main(dict(filename="crates/sil-core/tests/contract_fixtures.rs", status="modified"))
+        self.api.main = "e" * 40
         self.api.rows["issues/3/comments"].append(dict(
             user=dict(login="github-actions[bot]", type="Bot"),
             body="Review skipped.\n\n<!-- struct-review-status -->",
@@ -176,94 +162,68 @@ class Flow(unittest.TestCase):
                 self.api.pr["base"]["sha"] = base
                 self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, lambda *_: receipt), 9)
 
-    def test_cli_review_stops_on_changes_to_cross_directory_inputs(self):
-        self.api.rows["pulls/3/files"][0]["filename"] = "cli/src/main.ts"
-        for name in ("crates/struct-api/src/lib.rs", "docs/reference/cli.mdx", "docs/help/faq.mdx",
-                     "crates/sil-core/src/lib.rs"):
-            with self.subTest(path=name), self.assertRaisesRegex(context.Skip, "Main changed"):
-                self.advance_main(dict(filename=name, status="modified"))
-                self.collect()
+    def test_shared_ci_change_survives_each_main_advance(self):
+        from test_verdict import sample_result
 
-    def test_image_and_embedded_web_changes_overlap_in_both_directions(self):
-        for reviewed, changed in (("web/app/main.ts", "image/Dockerfile"),
-                                  ("image/Dockerfile", "web/app/main.ts")):
-            self.api.rows["pulls/3/files"][0]["filename"] = reviewed
-            with self.subTest(path=changed), self.assertRaisesRegex(context.Skip, "Main changed"):
-                self.advance_main(dict(filename=changed, status="modified"))
-                self.collect()
+        # The CI selector affects every component. CLI and both alert card
+        # merges previously discarded three completed passes on this PR.
+        self.api.rows["pulls/3/files"][0]["filename"] = ".github/scripts/ci_scope.py"
+        revision, packet = self.collect()
+        captured = run.capture(self.api, revision, packet)
+        result = sample_result()
+        bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
 
-    def test_related_incomplete_or_rewritten_base_drops_delivery(self):
-        self.api.rows["pulls/3/files"][0]["filename"] = "docs/guide.md"
-        other = dict(filename="crates/lib.rs", status="modified")
-        for files in ([], [other] * 300, [dict(other, filename="docs/index.md")],
-                      [dict(other, filename="docs-tests/test.py")],
-                      [dict(other, filename=".github/reviewer/run.py")],
-                      [dict(other, filename="engineering/rule.md")],
-                      [dict(other, filename="Cargo.lock")],
-                      [dict(other, status="renamed", previous_filename="docs/old.md")],
-                      [dict(other, status="renamed")]):
-            self.advance_main(*files)
-            with self.assertRaisesRegex(context.Skip, "Main changed"):
-                self.collect()
-        delta = self.advance_main(other)
-        delta["status"] = "diverged"
-        with self.assertRaisesRegex(context.Skip, "Main changed"):
-            self.collect()
-        # Select independent inputs so we reach the changed merge-base check.
-        self.api.rows["pulls/3/files"][0]["filename"] = ".github/reviewer/status.py"
-        self.advance_main(other)
-        self.api.bases[f"compare/{self.api.main}...{HEAD}?per_page=1"] = "c" * 40
-        with self.assertRaisesRegex(context.Skip, "diff changed"):
-            self.collect()
+        def send(number, fields, *, approve=False):
+            self.assertTrue(approve)
+            self.assertEqual(fields["commit_id"], HEAD)
+            self.assertIn(BASE, fields["body"])
+            return dict(id=9, commit_id=HEAD, state="APPROVED")
 
-    def test_cached_base_with_same_diff_uses_current_policy_through_delivery(self):
-        old = "d" * 40
-        self.api.pr["base"]["sha"] = old
-        for base in (BASE, old):
-            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = old
-        revision, packet = self.collect(command())
-        self.assertEqual((revision.base, packet["base_sha"]), (BASE, BASE))
-        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
-        receipt = {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
-        self.assertEqual(run.deliver(self.api, command(), BOT, bundle, lambda *_: receipt), 9)
-        self.assertEqual(self.api.pr["base"]["sha"], old)
+        self.api.rows.pop("pulls/3/files")
+        for merge in ("9f86d38", "3e05213", "35a5bfa"):
+            with self.subTest(merge=merge):
+                self.api.pr["base"]["sha"] = merge.ljust(40, "0")
+                self.api.pr["changed_files"] = 2
+                self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send,
+                                            approvals=True, snapshot=(captured, packet)), 9)
 
-    def test_cached_base_with_changed_or_unknown_diff_requires_update(self):
-        old = "d" * 40
-        self.api.pr["base"]["sha"] = old
-        self.api.bases[f"compare/{old}...{HEAD}?per_page=1"] = old
-        path = f"compare/{BASE}...{HEAD}?per_page=1"
-        self.api.bases[path] = "e" * 40
-        with self.assertRaisesRegex(context.Skip, "diff changed"):
-            self.collect()
-        self.api.bases[path] = "?"
-        with self.assertRaises(ValueError):
-            self.collect()
+    def test_relocated_inline_comment_preserves_delivery_but_edits_invalidate_it(self):
+        from test_verdict import sample_result
 
-    def test_live_main_moves_while_pr_base_stays_cached(self):
-        _, packet = self.collect()
-        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
-        self.api.main = "e" * 40
-        with self.assertRaisesRegex(context.Skip, "Main changed"):
-            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+        note = dict(id=350, user=AUTHOR, body="This still applies.", commit_id=HEAD,
+                    original_commit_id=HEAD, updated_at="2026-01-01T00:00:00Z")
+        self.api.rows["pulls/3/comments"].append(note)
+        thread = dict(isResolved=False, isOutdated=False, path="src/task.py", line=6)
+        self.api.discussion = lambda number: ([thread.copy()], {})
+        rev, packet = self.collect()
+        saved = run.capture(self.api, rev, packet), packet
+        result = sample_result()
+        bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
+        self.api.pr["head"]["sha"] = "c" * 40
+        note.update(commit_id="c" * 40, updated_at="2026-01-02T00:00:00Z")
+        thread.update(isOutdated=True, line=None)
 
-    def test_main_advances_at_final_delivery_check(self):
-        _, packet = self.collect()
-        bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
-        get = self.api.get
-        reads = 0
+        def send(number, fields):
+            self.assertEqual(fields["commit_id"], HEAD)
+            self.assertIn("The PR head changed", fields["body"])
+            return dict(id=7, state="COMMENTED", commit_id=HEAD)
 
-        def advance(path):
-            nonlocal reads
-            if path == "git/ref/heads/main":
-                reads += 1
-                if reads == 3:
-                    self.api.main = "e" * 40
-            return get(path)
+        self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send,
+                                     approvals=True, snapshot=saved), 7)
+        note["body"] = "I withdraw this."
+        with self.assertRaisesRegex(context.Skip, "inputs changed"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail, approvals=True, snapshot=saved)
 
-        self.api.get = advance
-        with self.assertRaisesRegex(context.Skip, "Main changed"):
-            run.deliver(self.api, self.event, BOT, bundle, self.fail)
+    def test_retargeting_does_not_deliver_a_pinned_review(self):
+        revision, packet = self.collect()
+        captured = run.capture(self.api, revision, packet)
+        bundle = dict(result={}, fingerprint=run.fingerprint(packet))
+        for change in (dict(state="closed"), dict(draft=True),
+                       dict(base=dict(PR["base"], ref="release"))):
+            self.api.pr = dict(PR, **change)
+            with self.subTest(change=change), self.assertRaises(context.Skip):
+                run.deliver(self.api, self.event, BOT, bundle, self.fail,
+                            snapshot=(captured, packet))
 
     def test_inactive_pr_skips_before_comparison(self):
         self.api.pr["base"]["sha"] = "c" * 40
@@ -272,39 +232,15 @@ class Flow(unittest.TestCase):
             with self.assertRaisesRegex(context.Skip, "ready PR"):
                 self.collect()
 
-    def test_compare_races_stop_feedback(self):
-        old = "d" * 40
-        self.api.pr["base"]["sha"] = old
-        for base in (BASE, old):
-            self.api.bases[f"compare/{base}...{HEAD}?per_page=1"] = old
-        get = self.api.get
-        for target in ("main", "head"):
-            self.api.main = BASE
-            self.api.pr["head"]["sha"] = HEAD
-
-            def advance(path):
-                result = get(path)
-                if path == f"compare/{BASE}...{HEAD}?per_page=1":
-                    if target == "main":
-                        self.api.main = "e" * 40
-                    else:
-                        self.api.pr["head"]["sha"] = "f" * 40
-                return result
-
-            self.api.get = advance
-            with self.assertRaisesRegex(context.Skip, "changed"):
-                context.current_pr(self.api, 3)
-
     def test_main_moves_at_post_reports_delivery(self):
         _, packet = self.collect()
         bundle = {"fingerprint": run.fingerprint(packet), "result": {}}
 
         def send(number, fields):
-            self.api.main = "e" * 40
+            self.api.pr["base"]["sha"] = "e" * 40
             return {"id": 9, "commit_id": HEAD, "state": "COMMENTED"}
 
-        with self.assertRaisesRegex(context.Skip, "delivered.*Main changed"):
-            run.deliver(self.api, self.event, BOT, bundle, send)
+        self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send), 9)
 
     def test_fork_needs_independent_authorization(self):
         self.api.pr["head"]["repo"] = {"id": 100}
@@ -676,8 +612,8 @@ class Flow(unittest.TestCase):
 
         prior = snapshot(number=3, previous=state)
         again = run.evaluate(sample_result(), prior)
-        self.assertEqual(again["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(again["state"]["findings"], [hold])
+        self.assertEqual(again["verdict"], "APPROVE")
+        self.assertEqual(again["state"]["findings"], [])
         resolved = dict(sample_result(), resolved=[dict(
             key=hold["key"], verified=True, evidence="All proposed changes were withdrawn and verified.",
         )])
@@ -914,9 +850,10 @@ class Flow(unittest.TestCase):
                     rev, PR, packet, sample_result(), "4", approvals=True, appendix=appendix,
                 )
             self.assertFalse(appendix)
-            self.assertEqual(context.history(fields["body"])["state"]["findings"], state["findings"])
-            self.assertFalse(approved)
-            self.assertTrue(adverse)
+            # A later complete pass evaluates the current revision independently.
+            self.assertFalse(context.history(fields["body"])["state"]["findings"])
+            self.assertTrue(approved)
+            self.assertFalse(adverse)
 
     def test_withdrawal_during_file_download_blocks_delivery(self):
         from test_verdict import sample_result
@@ -1059,6 +996,25 @@ class Flow(unittest.TestCase):
         self.assertFalse(approved)
         self.assertIn("Missing", check["body"])
 
+    def test_repeated_info_stays_inline_even_when_the_review_can_approve(self):
+        from test_verdict import finding, sample_result
+
+        revision, metadata = self.collect()
+        packet = context.delivery_files(self.api, revision, metadata)
+        note = dict(finding("INFO", FILE["filename"]), start_line=6, line=6)
+        result = dict(sample_result(), findings=[note])
+        for request in ("first", "next"):
+            fields, approved, adverse = run.payload(
+                revision, PR, packet, result, request, approvals=True,
+            )
+            self.assertTrue(approved)
+            self.assertFalse(adverse)
+            comment, = fields["comments"]
+            self.assertEqual(comment["line"], 6)
+            self.assertIn(note["body"], comment["body"])
+            self.assertNotIn(note["body"], fields["body"])
+            packet["previous"] = context.history(fields["body"])["state"]
+
     def test_confirmed_decision_gets_one_review_thread(self):
         from test_verdict import sample_result
 
@@ -1085,6 +1041,15 @@ class Flow(unittest.TestCase):
         packet["previous"] = context.history(first["body"])["state"]
         again, _, _ = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
+        # A reclassification has its own label even when the wording is unchanged.
+        architecture = dict(
+            result, decisions=[dict(choice, kind="architecture")],
+            requirements=[dict(result["requirements"][0], change="architecture")],
+        )
+        corrected, _, _ = run.payload(revision, PR, packet, architecture, "5")
+        self.assertEqual(len(corrected["comments"]), 1)
+        self.assertIn("I confirm A1.", corrected["comments"][0]["body"])
+        self.assertNotIn("I confirm A1.", corrected["body"])
         self.api.rows["pulls/3/comments"] = [
             dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
             dict(
@@ -1096,12 +1061,19 @@ class Flow(unittest.TestCase):
         revision, packet = self.collect()
         packet = context.delivery_files(self.api, revision, packet)
         packet["previous"] = context.history(first["body"])["state"]
+        question, answer = packet["comments"]
+        self.assertEqual(question["id"], answer["in_reply_to_id"])
+        self.assertIn("Should Timeout", question["body"])
+        self.assertFalse(question["maintainer"])
+        self.assertTrue(answer["maintainer"])
         choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
         done, _, _ = run.payload(revision, PR, packet, result, "3")
         self.assertIn("Confirmed by owner", done["body"])
         self.assertFalse(done["comments"])
         packet["previous"] = context.history(done["body"])["state"]
-        choice["after"] = "Configurable timeout, default 10 seconds"
+        # The reviewer marks the changed default as unconfirmed on this pass.
+        choice.update(after="Configurable timeout, default 10 seconds",
+                      confirmation_quote="", confirmation_comment_id=0)
         changed, _, _ = run.payload(revision, PR, packet, result, "4")
         self.assertNotIn("Confirmed by owner", changed["body"])
         self.assertEqual(len(changed["comments"]), 1)

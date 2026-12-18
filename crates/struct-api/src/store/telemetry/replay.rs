@@ -23,9 +23,12 @@
 //!
 //! A compound (`all`/`any`) detect, a failed or capacity-refused read, or a run past the budget
 //! becomes [`AnomalyReplay::error`] — never failing the preview itself.
+//!
+//! The same read of points gives an anomaly monitor's alert card its chart: one group's points
+//! over the chart's window ([`group_points`]).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{self, AtomicBool};
 use std::sync::{Arc, OnceLock};
@@ -303,6 +306,7 @@ async fn run_replay(
         start,
         aligned_end,
         only_groups,
+        BTreeSet::new(),
         routing,
         named_sets,
         parser,
@@ -644,6 +648,7 @@ async fn read_anomaly_series(
     start: Timestamp,
     end: Timestamp,
     only_groups: Option<Vec<String>>,
+    groups: BTreeSet<String>,
     routing: Routing,
     named_sets: HashMap<String, Vec<String>>,
     parser: Arc<dyn Parser>,
@@ -657,6 +662,7 @@ async fn read_anomaly_series(
             start,
             end,
             only_groups,
+            groups,
             routing,
             named_sets,
             Observations::NoSource,
@@ -685,6 +691,7 @@ async fn read_anomaly_series(
             start,
             end,
             only_groups.clone(),
+            groups.clone(),
             routing.clone(),
             named_sets.clone(),
             Observations::Catalog(catalog.clone()),
@@ -729,6 +736,7 @@ async fn attempt_anomaly_series(
     start: Timestamp,
     end: Timestamp,
     only_groups: Option<Vec<String>>,
+    groups: BTreeSet<String>,
     routing: Routing,
     named_sets: HashMap<String, Vec<String>>,
     observations: Observations,
@@ -737,6 +745,7 @@ async fn attempt_anomaly_series(
     budget_seconds: f64,
 ) -> Result<AnomalySeries, ReplayStop> {
     let options = AnomalySeriesOptions {
+        groups,
         only_groups,
         named_sets,
         rollups: Some(routing),
@@ -783,6 +792,58 @@ async fn attempt_anomaly_series(
                 return Err(ReplayStop::Error(refusal.to_string()));
             }
         };
+    }
+}
+
+/// One group's per-minute points of the anomaly's `on` over the complete minutes in `(start, end]`,
+/// as an alert card's chart reads them (the hosted card's `anomaly_points`, under one deadline of
+/// `budget_seconds`): a `banded` group reads 0 in its quiet minutes, as a known group does, and the
+/// read is narrowed to the group unless it is the ungrouped `""`. The error says why there are none.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn group_points(
+    telemetry: &Telemetry,
+    doc: &Monitor,
+    start: Timestamp,
+    end: Timestamp,
+    group: &str,
+    banded: bool,
+    routing: Routing,
+    named_sets: HashMap<String, Vec<String>>,
+    parser: Arc<dyn Parser>,
+    budget_seconds: f64,
+) -> Result<Vec<(Timestamp, f64)>, String> {
+    let deadline = Instant::now() + Duration::from_secs_f64(budget_seconds.max(0.0));
+    let groups = if banded {
+        BTreeSet::from([group.to_owned()])
+    } else {
+        BTreeSet::new()
+    };
+    let only_groups = (!group.is_empty()).then(|| vec![group.to_owned()]);
+    let series = read_anomaly_series(
+        telemetry,
+        doc,
+        start,
+        end,
+        only_groups,
+        groups,
+        routing,
+        named_sets,
+        parser,
+        deadline,
+        budget_seconds,
+    )
+    .await;
+    match series {
+        Ok(series) => Ok(series
+            .points
+            .get(&group.to_owned())
+            .cloned()
+            .unwrap_or_default()),
+        Err(ReplayStop::Timeout) => Err(format!(
+            "the points weren't read within {} s",
+            format_g(budget_seconds)
+        )),
+        Err(ReplayStop::Error(message)) => Err(message),
     }
 }
 
