@@ -6,7 +6,8 @@
 //! preview's counter points in `metrics_sum`, and the SDK health records in `logs`. Each is the
 //! hosted statement with the scope's database where it names `default`, with no setting that names
 //! a share of the tables (a reader whose scope has a share sends its setting with every read), and
-//! with the same parameters and `max_execution_time`.
+//! with the same parameters and `max_execution_time`, and `readonly` 2, which the hosted client
+//! sends with a read that sets none.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration as StdDuration;
@@ -226,10 +227,14 @@ async fn read_both(
     };
     let reader = telemetry.reader.as_ref();
     let scope = telemetry.scope();
-    let settings = vec![(
-        "max_execution_time".to_owned(),
-        SettingValue::Int(QUERY_SECONDS),
-    )];
+    let settings = vec![
+        (
+            "max_execution_time".to_owned(),
+            SettingValue::Int(QUERY_SECONDS),
+        ),
+        // ClickHouse stops a read whose connection closes only when the read is read-only.
+        ("readonly".to_owned(), SettingValue::Int(2)),
+    ];
     let counts = ReadRequest {
         sql: counts_sql(scope),
         parameters: parameters.clone(),
