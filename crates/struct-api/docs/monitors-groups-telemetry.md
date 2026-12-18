@@ -564,8 +564,10 @@ minute, and the last takes the rest when that is at most half as wide again, so 
 3 GB. The time ClickHouse says the estimate took, planning the same statements without reading
 data, is that planning time. Subtract the estimate's planning time before calculating time per row.
 If the window's elapsed time after subtracting planning time is no greater than that planning time, ignore its timing sample.
-When every sample so far is ignored and less than a window's 6 seconds is left, the next window is
-still no wider than the time left allows at the pace the timed windows took, planning included.
+When every timing sample is ignored, ordinary windows still use elapsed time, including planning, to
+target 6 seconds or half the remaining budget, whichever is less. A rest-of-range read chosen
+because its estimated row count is small uses this fallback only when that target is below 6
+seconds. The minute floor and remainder slack still apply.
 An estimate ClickHouse doesn't give leaves the walk sizing from the summaries alone. Without the
 estimate's time, a window narrower than the last, as when the time left runs down, is sized by a
 fixed cost and a rate drawn through the narrowest and widest windows the walk timed, so the
