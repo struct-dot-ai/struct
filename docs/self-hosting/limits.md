@@ -192,34 +192,27 @@ or reads a named set.
 
 ### Long statements
 
-Each query reads with one or more ClickHouse statements. A query over many Observation event or
-span definitions, or one that selects many attributes, can make a long statement. ClickHouse
-refuses a statement longer than its `max_query_size` setting, 262,144 bytes by default, so Struct
-checks each statement's length before it sends it. Struct also keeps 17 bytes free, so that it can
-ask ClickHouse to estimate the same statement.
-
-The limit is the `max_query_size` that ClickHouse applies to Struct's ClickHouse login
-(`STRUCT_CLICKHOUSE_USER`), including a value from that user's settings or settings profile. The first time a statement is
-longer than 262,144 bytes, Struct asks ClickHouse for that value and keeps it until Struct
-restarts. If Struct can't ask, it uses 262,144 bytes and asks again a minute later.
-
-A statement that is too long is not sent. The query fails with an `error` like this one:
+Each query reads with one or more ClickHouse statements. Struct keeps them short: a query over
+thousands of Observation event or span definitions still makes statements of under 72 KB.
+ClickHouse refuses a statement longer than the `max_query_size` setting of the user that sends it,
+262,144 bytes by default. If Struct's ClickHouse login (`STRUCT_CLICKHOUSE_USER`) has a smaller
+`max_query_size`, in its user settings or its settings profile, ClickHouse can refuse a
+statement. The query then fails with this `error`:
 
 ```text
-a query failed: the statement for this read would be 262200 bytes, past the 262144 bytes
-ClickHouse accepts (max_query_size) with the 17 bytes its estimate adds; filter the query to
-fewer Observation events or spans, select fewer attributes, or raise the max_query_size
-ClickHouse applies to the telemetry reader's login
+a query failed: ClickHouse refused this read's statement as longer than the max_query_size it
+applies to the telemetry reader's login; filter the query to fewer Observation events or spans,
+select fewer attributes, or raise max_query_size for that login
 ```
 
 A monitor check fails in the same way. An each-new-row check returns no rows, and its cursor does
-not move, so it reads the same rows when the query is short enough. To fix it, do one of these:
+not move, so it reads the same rows once the statement is accepted. To fix it, do one of these:
 
+- Raise `max_query_size` for Struct's ClickHouse login, in its settings or its settings profile.
+  For a login named `struct`: `ALTER USER struct SETTINGS max_query_size = 262144`. ClickHouse
+  applies the new value to the next query.
 - Filter the query to fewer Observation events or spans, for example by event name.
 - Select fewer attributes.
-- Raise `max_query_size` for Struct's ClickHouse login, in its settings or its settings profile.
-  For a login named `struct`: `ALTER USER struct SETTINGS max_query_size = 1000000`. Then restart
-  Struct so that it reads the new value.
 
 ## Routes not built yet
 

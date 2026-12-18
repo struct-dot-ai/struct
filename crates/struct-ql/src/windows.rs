@@ -21,7 +21,8 @@
 //! the last window's. Once the walk goes on after its first window, ClickHouse's estimate of the rest
 //! of the range (`EXPLAIN ESTIMATE`, asked once, [`TimeWalk::estimated`]) decides whether windows pay
 //! off: when the rest reads at most four times what the first window read, or would take at most a
-//! quarter second at its time a row, the next window is the rest; else no later window is narrower
+//! quarter second at its time a row past planning (a first window whose time gives no rate, below,
+//! says nothing of that), the next window is the rest; else no later window is narrower
 //! than the time whose rows cost what the first window read, and a window's read is predicted per row
 //! of the estimate. A reader that sends no summaries (the recorded corpus's) gets the growth alone, and
 //! no estimate is asked for; a read without window estimates asks for none and sizes its windows from
@@ -288,10 +289,12 @@ impl TimeWalk {
             return Ok(());
         }
         let density = true_div(rest_rows, rest)?;
-        // `rest_rows * first.seconds / first.read_rows`: the int times a float, over an int.
+        // `rest_rows * first.seconds / first.read_rows`: the int times a float, over an int. A first
+        // window whose time gives no rate leaves the rest's time unknown.
         let seconds = first
             .seconds
-            .map(|s| rest_rows as f64 * self.work(s) / first_rows as f64);
+            .and_then(|s| self.measured(s))
+            .map(|work| rest_rows as f64 * work / first_rows as f64);
         let rows_bound = first_rows
             .checked_mul(REST_ROWS_FACTOR)
             .ok_or_else(|| Refusal::invalid("a window's rows past 128 bits"))?;
@@ -1176,16 +1179,22 @@ mod tests {
 
     #[test]
     fn a_window_s_planning_time_is_not_counted_per_row() {
-        // Statements that take 0.6 s to plan, then read 9 rows of boundary granules and 400 rows a
-        // minute at a microsecond each. Counted per row, the planning holds the walk to windows
-        // growing fourfold from a minute; with the estimate's 0.6 s taken off, an hour's rest is
-        // one window.
-        let mut model = Transport::new(9, 400, 1_000, 0.000_001);
+        // Statements that take 0.6 s to plan, then read 9 rows of boundary granules and 300,000
+        // rows a minute at 3 microseconds each: 0.9 s a minute. Counted per row, the planning holds
+        // the walk to narrower windows; with the estimate's 0.6 s taken off, each window is sized
+        // for its rows' time alone, and an hour takes one window fewer.
+        let mut model = Transport::new(9, 300_000, 1_000, 0.000_003);
         model.plan_seconds = 0.6;
         let walked = model.walk(HOUR, true, true).rounded();
-        assert_eq!(walked, [1.0, 4.0, 16.0, 39.0]);
+        assert_eq!(
+            walked,
+            [1.0, 3.0, 4.0, 4.33, 4.48, 4.56, 4.62, 4.65, 4.68, 4.7, 4.71, 4.73, 4.74, 5.8]
+        );
         model.plan_said = true;
-        assert_eq!(model.walk(HOUR, true, true).rounded(), [1.0, 59.0]);
+        assert_eq!(
+            model.walk(HOUR, true, true).rounded(),
+            [1.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0]
+        );
     }
 
     #[test]
@@ -1203,6 +1212,22 @@ mod tests {
             model.walk(HOUR, true, true).rounded(),
             [1.0, 4.0, 16.0, 39.0]
         );
+    }
+
+    #[test]
+    fn an_estimate_slower_than_the_first_window_does_not_make_the_rest_cheap() {
+        // An hour of 100,000 rows a minute at 100 bytes: the first minute took 1.1 s and the
+        // estimate of the rest 1.2 s, so the minute's time past planning is nothing and gives no
+        // rate. The rest is not read at once on that; with 17.7 s left, quiet windows grow
+        // fourfold. An estimate of rows within four times the first's still reads the rest.
+        for (rest_rows, minutes) in [(5_900_000, 4.0), (400_000, 59.0)] {
+            let mut walk = TimeWalk::start(Span::window(at(T), HOUR).unwrap(), true, None);
+            walk.next(0, 3, Some(20.0)).unwrap().unwrap();
+            walk.record(Some(100_000), Some(10_000_000), Some(1.1));
+            walk.estimated(Some(rest_rows), Some(1.2)).unwrap();
+            let next = walk.next(0, 3, Some(17.7)).unwrap().unwrap();
+            assert_eq!(minutes_of(&next), minutes, "{rest_rows} rows");
+        }
     }
 
     #[test]

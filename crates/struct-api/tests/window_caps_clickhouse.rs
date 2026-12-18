@@ -25,6 +25,11 @@
 //! next holds four. A verification's run with 3.2 seconds, and the query route's call reaching its
 //! first read with 3.2 of its 60 seconds left, each read the second minute alone, finish before
 //! their deadline and return the reference's rows and cursor.
+//!
+//! A slow estimate: the same hour and costs with an estimate that takes 1.2 seconds, longer than
+//! the first minute, and 20 seconds of budget. The first minute's time gives no rate, so the rest
+//! is not read at once, which would take 30.1 seconds: the second window is at most four minutes,
+//! and both reads finish before their deadline with the reference's rows and cursor.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -74,6 +79,8 @@ struct Cost {
     /// Each row it read, in time and in bytes.
     row: Duration,
     row_bytes: u64,
+    /// How long the estimate of the rest of the range takes: planning the same statements.
+    estimate: Duration,
     /// Whether the estimate of the rest of the range says how long it took.
     estimate_said: bool,
 }
@@ -157,7 +164,7 @@ impl TelemetryReader for Paced {
             return Ok((rows, None));
         };
         let (seconds, bytes) = if estimate {
-            (self.cost.plan, 0)
+            (self.cost.estimate, 0)
         } else {
             (
                 self.cost.plan + self.cost.row * said.read_rows as u32,
@@ -411,6 +418,7 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
             "time",
             Cost {
                 plan: ms(300),
+                estimate: ms(300),
                 row: us(10),
                 row_bytes: 100,
                 estimate_said: true,
@@ -420,6 +428,7 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
             "bytes",
             Cost {
                 plan: ms(300),
+                estimate: ms(300),
                 row: us(1),
                 row_bytes: 5_000,
                 estimate_said: true,
@@ -429,6 +438,7 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
             "time, no estimate summary",
             Cost {
                 plan: ms(300),
+                estimate: ms(300),
                 row: us(10),
                 row_bytes: 100,
                 estimate_said: false,
@@ -515,18 +525,19 @@ async fn dense_windows_stay_within_the_time_and_byte_caps_and_page_as_clickhouse
 }
 
 const SHORT_DATABASE: &str = "struct_api_window_caps_short";
+const SLOW_ESTIMATE_DATABASE: &str = "struct_api_window_caps_slow_estimate";
 /// The budget of a call that has little left: its first minute and the estimate of the rest leave
 /// 1.5 seconds of it.
 const SHORT_SECONDS: f64 = 3.2;
 
-/// An hour to `end` of logs, 100,000 a minute, none of which match, and four that do between 90
+/// An hour to `end` of logs in `database`, 100,000 a minute, none of which match, and four that do between 90
 /// and 110 seconds before `end`: the second minute the walk reads.
-async fn store_hour(admin: &ClickHouse, end: DateTime<Utc>) {
+async fn store_hour(admin: &ClickHouse, database: &str, end: DateTime<Utc>) {
     let start = (end - TimeDelta::hours(1)).timestamp_micros();
     admin
         .execute(
             &format!(
-                "INSERT INTO {SHORT_DATABASE}.otel_logs (Timestamp, ServiceName, Body, \
+                "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, Body, \
                  LogAttributes) SELECT fromUnixTimestamp64Micro({start} + number * 600, 'UTC'), \
                  'caps', 'noise', map('hit', 'no') FROM numbers(6000000)"
             ),
@@ -539,7 +550,7 @@ async fn store_hour(admin: &ClickHouse, end: DateTime<Utc>) {
         admin
             .execute(
                 &format!(
-                    "INSERT INTO {SHORT_DATABASE}.otel_logs (Timestamp, ServiceName, Body, \
+                    "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, Body, \
                      LogAttributes) VALUES (fromUnixTimestamp64Micro({at}, 'UTC'), 'caps', \
                      'hit {i}', map('hit', 'yes'))"
                 ),
@@ -579,24 +590,48 @@ fn report(what: &str, paced: &Paced) {
 #[tokio::test]
 #[ignore]
 async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
-    let admin = clickhouse_support::fresh(&connection(), SHORT_DATABASE, true).await;
-    let end = Utc::now().duration_trunc(TimeDelta::minutes(1)).unwrap() - TimeDelta::minutes(5);
-    store_hour(&admin, end).await;
-    admin
-        .execute(
-            &format!("OPTIMIZE TABLE {SHORT_DATABASE}.otel_logs FINAL"),
-            &[],
-        )
-        .await
-        .unwrap();
     // Planning takes 0.6 s, and a minute's 100,000 rows, 100 bytes each, half a second more: the
-    // first minute's 1.1 s is within planning's variation of it and gives no rate.
+    // first minute's 1.1 s is within planning's variation of it and gives no rate. 3.2 seconds
+    // leave 1.5 after the first minute and the estimate.
     let cost = Cost {
         plan: Duration::from_millis(600),
+        estimate: Duration::from_millis(600),
         row: Duration::from_micros(5),
         row_bytes: 100,
         estimate_said: true,
     };
+    walk_on_a_budget(SHORT_DATABASE, SHORT_SECONDS, cost).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn an_estimate_slower_than_the_first_window_leaves_the_rest_in_bounded_windows() {
+    // The same costs, with an estimate that takes 1.2 s, more than the whole first minute: its
+    // time past planning is nothing and gives no rate, so the rest's time is unknown, not cheap.
+    // Read at once, the 59 minutes would take 30.1 s of a 20 s budget.
+    let cost = Cost {
+        plan: Duration::from_millis(600),
+        estimate: Duration::from_millis(1_200),
+        row: Duration::from_micros(5),
+        row_bytes: 100,
+        estimate_said: true,
+    };
+    walk_on_a_budget(SLOW_ESTIMATE_DATABASE, 20.0, cost).await;
+}
+
+/// An hour of [`store_hour`]'s logs in `database`, read through a reader that costs what `cost`
+/// says, by a verification's run with `seconds` of budget and by the query route's call reaching
+/// its first read with `seconds` of its 60 left. Each reads its second window no wider than four
+/// minutes, returns the rows and cursor of a reader with ClickHouse's own summaries, and finishes
+/// before its deadline.
+async fn walk_on_a_budget(database: &str, seconds: f64, cost: Cost) {
+    let admin = clickhouse_support::fresh(&connection(), database, true).await;
+    let end = Utc::now().duration_trunc(TimeDelta::minutes(1)).unwrap() - TimeDelta::minutes(5);
+    store_hour(&admin, database, end).await;
+    admin
+        .execute(&format!("OPTIMIZE TABLE {database}.otel_logs FINAL"), &[])
+        .await
+        .unwrap();
     let document = hour_document(end);
     let now = struct_ql::Timestamp::from_unix_micros(end.timestamp_micros()).unwrap();
     let clock: Arc<dyn struct_api::time::Clock> = Arc::new(FixedClock::new(end));
@@ -605,14 +640,25 @@ async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
         telemetry,
         encodings: &encodings,
         installation: "caps",
-        scope: ReadScope::single(SHORT_DATABASE),
+        scope: ReadScope::single(database),
         routing: None,
+    };
+    let bounded = |what: &str, paced: &Paced| {
+        let walked = windows(&paced.sent.lock().unwrap());
+        assert!(walked.len() >= 2, "{what}: {walked:?}");
+        let at = |text: &str| {
+            chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()
+        };
+        let second = &walked[1].0;
+        let width = at(&second[1]) - at(&second[0]);
+        assert!(width <= TimeDelta::minutes(4), "{what}: {second:?}");
+        assert_eq!(paced.estimates.lock().unwrap().len(), 1, "{what}");
     };
 
     // The reference: ClickHouse's own summaries and a whole budget.
     let reference = Telemetry::new(Arc::new(ClickHouseTelemetry::new(
         ClickHouse::new(connection()).unwrap(),
-        SHORT_DATABASE,
+        database,
     )));
     let expected = reads_of(&reference)
         .run(&document, now, Duration::from_secs(60))
@@ -628,10 +674,10 @@ async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
         "{rows:?}"
     );
 
-    // A verification's run with 3.2 seconds left of its budget.
-    let paced = Arc::new(Paced::new(SHORT_DATABASE, cost));
+    // A verification's run with `seconds` of budget.
+    let paced = Arc::new(Paced::new(database, cost));
     let telemetry = Telemetry::new(paced.clone());
-    let budget = Duration::from_secs_f64(SHORT_SECONDS);
+    let budget = Duration::from_secs_f64(seconds);
     let started = Instant::now();
     *paced.deadline.lock().unwrap() = Some(started + budget);
     let ran = reads_of(&telemetry)
@@ -643,10 +689,9 @@ async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
     println!("verification: {took:?} of {budget:?}");
     assert_eq!(ran, expected);
     assert!(took < budget, "{took:?}");
-    assert!(windows(&paced.sent.lock().unwrap()).len() >= 2);
-    assert_eq!(paced.estimates.lock().unwrap().len(), 1);
+    bounded("verification", &paced);
 
-    // The query route's call, arriving at its first read with 3.2 of its 60 seconds left.
+    // The query route's call, arriving at its first read with `seconds` of its 60 left.
     let route = |telemetry: &Telemetry| {
         let telemetry = telemetry.clone();
         let clock = clock.clone();
@@ -661,24 +706,21 @@ async fn a_window_whose_timing_is_all_planning_still_fits_a_short_budget() {
         }
     };
     let expected = route(&reference).await;
-    let paced = Arc::new(Paced::new(SHORT_DATABASE, cost));
+    let paced = Arc::new(Paced::new(database, cost));
     let telemetry = Telemetry::new(paced.clone());
     let budget = Duration::from_secs_f64(BUDGET_SECONDS);
     let started = Instant::now();
     *paced.deadline.lock().unwrap() = Some(started + budget);
-    *paced.head_start.lock().unwrap() = Some(budget - Duration::from_secs_f64(SHORT_SECONDS));
+    *paced.head_start.lock().unwrap() = Some(budget - Duration::from_secs_f64(seconds));
     let answered = route(&telemetry).await;
     let took = started.elapsed();
     report("route", &paced);
     println!("route: {took:?} of {budget:?}");
     assert_eq!(answered, expected);
     assert!(took < budget, "{took:?}");
-    assert!(windows(&paced.sent.lock().unwrap()).len() >= 2);
+    bounded("route", &paced);
     admin
-        .execute(
-            &format!("DROP DATABASE IF EXISTS {SHORT_DATABASE} SYNC"),
-            &[],
-        )
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
         .unwrap();
 }
