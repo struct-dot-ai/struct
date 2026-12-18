@@ -4,7 +4,7 @@ import type {
   ExploreTransport,
   SavedQueriesApi,
 } from 'struct-web-ui/explore';
-import { apiRequest, withParams } from '../api';
+import { ApiError, apiRequest, withParams } from '../api';
 
 /**
  * The telemetry routes Explore reads, as the signed-in person. Each answers `{ data }`, the shape
@@ -32,9 +32,21 @@ export function exploreApi(csrf: string): ExploreApi {
 }
 
 /**
+ * A refusal as the Saved menu reads it: the same `ApiError`, with the answer's JSON also as `data`,
+ * where the menu finds the server's `detail.message` (a full installation's 409, a 422 for a query
+ * that can't run).
+ */
+function withAnswer(error: unknown): unknown {
+  if (error instanceof ApiError && !('data' in error)) {
+    Object.defineProperty(error, 'data', { value: error.body, enumerable: true });
+  }
+  return error;
+}
+
+/**
  * Explore's saved queries, as the signed-in person: their session, and its CSRF token on a write.
- * Each answers `{ data }`; a refusal rejects with the app's `ApiError`, and a delete's
- * `204 No Content` answers `{ data: undefined }`.
+ * Each answers `{ data }`; a refusal rejects with the app's `ApiError`, its answer's JSON also as
+ * `data`, and a delete's `204 No Content` answers `{ data: undefined }`.
  */
 export function exploreSavedQueries(csrf: string): SavedQueriesApi {
   const ask = async <T>(
@@ -42,9 +54,13 @@ export function exploreSavedQueries(csrf: string): SavedQueriesApi {
     path: string,
     request: ExploreRequest | undefined,
     body?: unknown
-  ): Promise<{ data: T }> => ({
-    data: await apiRequest<T>(csrf, path, { method, body, signal: request?.signal }),
-  });
+  ): Promise<{ data: T }> => {
+    try {
+      return { data: await apiRequest<T>(csrf, path, { method, body, signal: request?.signal }) };
+    } catch (error) {
+      throw withAnswer(error);
+    }
+  };
   const one = (id: string) => `/explore/saved-queries/${encodeURIComponent(id)}`;
   return {
     listSavedQueries: (params, request) =>

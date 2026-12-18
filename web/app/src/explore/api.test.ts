@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ExploreDocument } from 'struct-web-ui/explore';
+import { failedResponse, type ExploreDocument } from 'struct-web-ui/explore';
 import { ApiError } from '../api';
 import { json, stubServer } from '../test/server';
 import { exploreApi, exploreSavedQueries, exploreTransport } from './api';
@@ -106,17 +106,38 @@ describe('exploreSavedQueries', () => {
     }
   });
 
-  it('rejects a refusal with its status and code', async () => {
-    stubServer(() =>
-      json(409, { detail: { code: 'saved_queries_full', message: 'Delete one first.' } })
-    );
+  it('rejects a refusal as the same ApiError, its answer readable where the Saved menu reads it', async () => {
+    const answer = { detail: { code: 'saved_queries_full', message: 'Delete one first.' } };
+    stubServer(() => json(409, answer));
     const refused = exploreSavedQueries(CSRF).createSavedQuery({
       name: 'One too many',
       signal: 'logs',
       document,
     });
     await expect(refused).rejects.toBeInstanceOf(ApiError);
-    await expect(refused).rejects.toMatchObject({ status: 409, code: 'saved_queries_full' });
+    await expect(refused).rejects.toMatchObject({
+      status: 409,
+      code: 'saved_queries_full',
+      message: 'Delete one first.',
+      retryAfter: 0,
+      body: answer,
+    });
+    expect(failedResponse(await refused.catch((error: unknown) => error))).toEqual({
+      status: 409,
+      data: answer,
+      retryAfter: 0,
+    });
+
+    stubServer(
+      () =>
+        new Response(JSON.stringify({ detail: { code: 'busy', message: 'Busy.' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '7' },
+        })
+    );
+    const busy = exploreSavedQueries(CSRF).listSavedQueries({ signal: 'traces' });
+    await expect(busy).rejects.toBeInstanceOf(ApiError);
+    await expect(busy).rejects.toMatchObject({ status: 503, code: 'busy', retryAfter: 7 });
   });
 });
 
