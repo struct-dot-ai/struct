@@ -13,7 +13,9 @@ const INLINE_BYTES: usize = 48 * 1024;
 /// Stay below the HTTP form parser's field limit. ClickHouse concatenates repeated query fields.
 const QUERY_BYTES: usize = 64 * 1024;
 /// The external table that carries the moved arrays.
-const TABLE: &str = "_struct_arrays";
+pub const TABLE: &str = "_struct_arrays";
+/// The file name its form part carries, which makes the part an external table.
+pub const TABLE_FILE: &str = "arrays.tsv";
 
 /// Bound percent encoding (one to three bytes per byte) without first allocating a huge URL.
 fn fits(pairs: &[(&str, &str)]) -> bool {
@@ -32,42 +34,82 @@ fn fits(pairs: &[(&str, &str)]) -> bool {
 /// One column of [`TABLE`]: the pairs whose arrays it holds, in order, and their type.
 type Column<'a> = (Vec<usize>, &'a str);
 
-/// The statement as [`post`] sends `sql` with `pairs`, and the columns of [`TABLE`] it reads;
-/// None when it sends `sql` as it is, its parameters in the URL.
-fn moved<'a>(sql: &'a str, pairs: &[(&str, &str)]) -> Option<(String, Vec<Column<'a>>)> {
+/// A request's array parameters as one external table, [`TABLE`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct External {
+    /// The statement, reading each moved array from its column.
+    pub statement: String,
+    /// Whether each pair moved into the table; the others go as they did.
+    pub moved: Vec<bool>,
+    /// The table's format and structure, for the request's URL.
+    pub settings: Vec<(String, String)>,
+    /// The table's one row, the form part named [`TABLE`] with the file name [`TABLE_FILE`].
+    pub row: String,
+    /// Whether a column holds an array the statement joined from pieces with `arrayConcat`.
+    pub joins_pieces: bool,
+}
+
+/// `sql` with `pairs` once its generated array placeholders read [`TABLE`]; None when it names
+/// none. Every array of a known type moves, however large.
+pub fn external(sql: &str, pairs: &[(&str, &str)]) -> Option<External> {
+    let mut columns = Vec::new();
+    let statement = rewrite(sql, pairs, &mut columns);
+    if columns.is_empty() {
+        return None;
+    }
+    let (moved, settings, row) = table(pairs, &columns);
+    Some(External {
+        statement,
+        moved,
+        settings,
+        row,
+        joins_pieces: columns.iter().any(|(indexes, _)| indexes.len() > 1),
+    })
+}
+
+/// [`external`], when `pairs` would not fit in the URL; None when [`post`] sends `sql` as it is,
+/// its parameters in the URL.
+fn moved(sql: &str, pairs: &[(&str, &str)]) -> Option<External> {
     if fits(pairs) {
         return None;
     }
-    let mut columns = Vec::new();
-    let statement = rewrite(sql, pairs, &mut columns);
-    (!columns.is_empty()).then_some((statement, columns))
+    external(sql, pairs)
 }
 
 /// The bytes of the statement [`post`] sends for `sql` with `pairs`: what ClickHouse's
 /// `max_query_size` counts.
 pub(super) fn statement_bytes(sql: &str, pairs: &[(&str, &str)]) -> usize {
-    moved(sql, pairs).map_or(sql.len(), |(statement, _)| statement.len())
+    moved(sql, pairs).map_or(sql.len(), |moved| moved.statement.len())
 }
 
 pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -> RequestBuilder {
-    let Some((statement, columns)) = moved(sql, pairs) else {
+    let Some(moved) = moved(sql, pairs) else {
         return request.query(pairs).body(sql.to_owned());
     };
 
     let mut form = Form::new();
-    for chunk in statement.as_bytes().chunks(QUERY_BYTES) {
+    for chunk in moved.statement.as_bytes().chunks(QUERY_BYTES) {
         form = form.part("query", Part::bytes(chunk.to_vec()));
     }
-    let (settings, row) = external(pairs, &columns);
-    form = form.part(TABLE, Part::text(row).file_name("arrays.tsv"));
+    form = form.part(TABLE, Part::text(moved.row).file_name(TABLE_FILE));
+    let settings: Vec<(&str, &str)> = pairs
+        .iter()
+        .zip(&moved.moved)
+        .filter(|(_, moved)| !**moved)
+        .map(|(pair, _)| *pair)
+        .chain(moved.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .collect();
     request.query(&settings).multipart(form)
 }
 
-/// The URL settings of a request whose arrays move into [`TABLE`]'s `columns`, and that table's
-/// one row. Each column keeps its arrays' escaped TabSeparated spelling, the same as the bound
-/// parameters', so a tab or newline inside a string never ends it; a column of several arrays
-/// holds their items in order, in one array.
-fn external(pairs: &[(&str, &str)], columns: &[Column<'_>]) -> (Vec<(String, String)>, String) {
+/// Which pairs move into [`TABLE`]'s `columns`, the table's settings and its one row. Each column
+/// keeps its arrays' escaped TabSeparated spelling, the same as the bound parameters', so a tab or
+/// newline inside a string never ends it; a column of several arrays holds their items in order,
+/// in one array.
+fn table(
+    pairs: &[(&str, &str)],
+    columns: &[Column<'_>],
+) -> (Vec<bool>, Vec<(String, String)>, String) {
     let mut moved = vec![false; pairs.len()];
     let mut structure = Vec::new();
     let mut row = Vec::new();
@@ -86,15 +128,11 @@ fn external(pairs: &[(&str, &str)], columns: &[Column<'_>]) -> (Vec<(String, Str
             .collect();
         row.push(format!("[{}]", items.join(",")));
     }
-    let mut settings: Vec<(String, String)> = pairs
-        .iter()
-        .zip(&moved)
-        .filter(|(_, moved)| !**moved)
-        .map(|((key, value), _)| ((*key).to_owned(), (*value).to_owned()))
-        .collect();
-    settings.push((format!("{TABLE}_format"), "TabSeparated".to_owned()));
-    settings.push((format!("{TABLE}_structure"), structure.join(", ")));
-    (settings, row.join("\t"))
+    let settings = vec![
+        (format!("{TABLE}_format"), "TabSeparated".to_owned()),
+        (format!("{TABLE}_structure"), structure.join(", ")),
+    ];
+    (moved, settings, row.join("\t"))
 }
 
 /// The pair and type of a generated array placeholder `{name:Type}` at the start of `text`, and
@@ -267,11 +305,12 @@ mod tests {
         let columns: Vec<Column<'_>> = (1..pairs.len())
             .map(|index| (vec![index], "Array(String)"))
             .collect();
-        let (settings, row) = external(&pairs, &columns);
-        assert_eq!(settings.len(), 3);
-        assert_eq!(settings[0], ("database".to_owned(), "telemetry".to_owned()));
-        assert_eq!(settings[1].0, "_struct_arrays_format");
-        let structure = &settings[2].1;
+        let (moved, settings, row) = table(&pairs, &columns);
+        assert_eq!(moved.iter().filter(|moved| !**moved).count(), 1);
+        assert!(!moved[0]);
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].0, "_struct_arrays_format");
+        let structure = &settings[1].1;
         assert!(structure.starts_with("a0 Array(String), a1 Array(String), "));
         assert!(structure.ends_with(", a1999 Array(String)"));
         assert_eq!(row.split("']\t['").count(), 2_000);
@@ -312,12 +351,17 @@ mod tests {
                 (vec![4], "Array(String)"),
             ]
         );
-        let (settings, row) = external(&pairs, &columns);
-        assert_eq!(settings[0], ("param_n".to_owned(), "7".to_owned()));
+        let moved = external(sql, &pairs).unwrap();
+        assert_eq!(moved.statement, actual);
+        assert_eq!(moved.moved, [true, true, true, true, true, false]);
         assert_eq!(
-            settings[2].1,
+            moved.settings[1].1,
             "a0 Array(UInt64), a1 Array(String), a2 Array(UInt64), a3 Array(String)"
         );
-        assert_eq!(row, "[1,2,3]\t['a\\\tb','c']\t[3]\t['c']");
+        assert_eq!(moved.row, "[1,2,3]\t['a\\\tb','c']\t[3]\t['c']");
+        assert!(moved.joins_pieces);
+        let single = external("SELECT has({p3:Array(String)}, x)", &pairs).unwrap();
+        assert!(!single.joins_pieces);
+        assert_eq!(external("SELECT {n:UInt64}", &pairs), None);
     }
 }

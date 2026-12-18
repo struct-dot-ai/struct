@@ -2627,6 +2627,7 @@ dependencies = [
  "struct-monitors-postgres-core",
  "struct-monitors-test-store",
  "struct-ql",
+ "struct-telemetry",
  "tokio",
  "tower",
  "tracing",
