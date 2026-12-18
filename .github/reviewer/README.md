@@ -131,8 +131,11 @@ The reviewer keeps additional findings and questions with their locations in
 the review body or the linked Actions run summary. Placement alone does not affect
 severity. If the rendered report exceeds 32,000 bytes, the reviewer links the
 full report in the run summary and withholds approval. A complete review evaluates
-earlier findings again. Omitting an earlier decision without explaining its
-withdrawal makes the review incomplete. Incomplete reviews preserve earlier
+earlier findings again and places current findings inline, including repeats.
+The reviewer reads original questions, replies and prior reviews. It interprets
+natural language. Delivery verifies the cited text, account and current role.
+The **Behavior verified** table explains coverage. Report material gaps as
+findings. Incomplete reviews preserve earlier
 decisions and record new blockers. Oversized incomplete reports preserve
 all finding text and locations in the run summary, including informational notes.
 If a complete review exceeds the history budget, the report preserves informational
