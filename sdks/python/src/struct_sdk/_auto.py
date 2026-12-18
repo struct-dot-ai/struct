@@ -677,6 +677,9 @@ def _instrument_one(
     instrumentor = instrumentor_class.__new__(instrumentor_class)
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
+    if entry_point.name == "django" and _django_settings_missing():
+        logger.warning(_DJANGO_SETTINGS_MISSING)
+        return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())
     else:
@@ -695,6 +698,24 @@ def _instrument_one(
         _quiet_aws_instrumentor(instrumentor)
     logger.info("Auto-instrumented: %s", entry_point.name)
     return True
+
+
+_DJANGO_SETTINGS_MISSING = (
+    "Struct records no Django spans: DJANGO_SETTINGS_MODULE was not set when Struct started, and "
+    "turning on Django tracing then would replace the app's settings with empty ones. Set "
+    "DJANGO_SETTINGS_MODULE in the process environment before the app starts."
+)
+
+
+def _django_settings_missing() -> bool:
+    """Whether Django has no settings yet. OpenTelemetry's Django instrumentor reads them when it is
+    turned on and, without them, configures Django with empty settings, which the app's own then
+    can't replace. Django's generated manage.py and wsgi.py name the settings module only once the
+    app runs, after a zero-code start or an early init(). Django is never imported here."""
+    if os.environ.get("DJANGO_SETTINGS_MODULE"):
+        return False
+    conf = sys.modules.get("django.conf")
+    return conf is None or not conf.settings.configured
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:

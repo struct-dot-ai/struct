@@ -207,6 +207,7 @@ pub fn start(
     settings: struct_evaluator::Settings,
     readiness: Readiness,
     sources: struct_evaluator::CardSources,
+    clicks: crate::slack::Clicks,
 ) -> Evaluator {
     let stop = Arc::new(Event::new());
     let running = stop.clone();
@@ -232,6 +233,7 @@ pub fn start(
                 band_training_interval_seconds = settings.band_training_interval_seconds,
                 "struct_evaluator.started"
             );
+            clicks.set(built.clicks.clone());
             let first_round = built.evaluator.clone();
             // Ends with this task, however it ends: run's return, or the runtime dropping it.
             let _serving = AbortOnDrop(tokio::spawn(async move {

@@ -320,6 +320,16 @@ that drain, cut to the stop budget, `/readyz` can still answer 200 for up to abo
 the defaults. An evaluator that refuses to start never counts as serving, so `/readyz` never
 answers 200, and its refusal stops the server with exit code 1.
 
+## Slack's clicks
+
+Where the evaluator runs (`all` or `evaluator`), `POST /webhook/slack/interactivity` on
+`STRUCT_PORT` takes the clicks on an alert card's mute menu, which a Slack destination offers when
+it holds its Slack app's signing secret (`signingSecret`). It answers `404` while no Slack
+destination holds one and `503` until the evaluator has started. A request must carry Slack's
+signature, made with one of those secrets and a timestamp within five minutes either way, or it is
+refused with `401`; a signed request is answered `200` at once, and a click is carried out after
+the answer. See [Muting an alert card from Slack](../../docs/self-hosting/monitors-and-alerts.md#muting-an-alert-card-from-slack).
+
 ## Stop
 
 On SIGTERM or SIGINT the process has exited within `STRUCT_SHUTDOWN_TIMEOUT_SECONDS`: the roles

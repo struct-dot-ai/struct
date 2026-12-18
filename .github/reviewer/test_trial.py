@@ -42,6 +42,11 @@ def trial():
         ),
     )
 
+    row["findings"] = [dict(
+        key="missing-install", severity="WARNING", path="", start_line=0, line=0,
+        body="Verify the installed SDK with a delayed receiver.",
+    )]
+
     def send(number, fields):
         results.append(fields)
         review = {
@@ -87,6 +92,7 @@ def trial():
     )
     choice.update(confirmation_comment_id=31, confirmation_quote=NATURAL)
     requirement["live"] = cell("pass", live_detail())
+    row["findings"] = []
     deliver(command())
     return results
 
@@ -95,7 +101,7 @@ class Trial(unittest.TestCase):
     def test_round_trip(self):
         first, second = trial()
         self.assertEqual(len(first["comments"]), 1)
-        self.assertIn("Evidence to check", first["body"])
+        self.assertIn("Missing · Install this SDK", first["body"])
         self.assertNotIn("Changes requested", first["body"])
         self.assertIn("I confirm P1.", first["comments"][0]["body"])
         self.assertNotIn("I confirm P1.", first["body"])
@@ -107,13 +113,14 @@ class Trial(unittest.TestCase):
             self.assertEqual(set(review), {"commit_id", "body", "comments"})
             summary, details = review["body"].split("<details>")
             lead, reason = summary.strip().split("\n\n----\n\n")
-            self.assertEqual(lead.strip(), "Shutdown now accepts a timeout override.")
+            self.assertTrue(lead.startswith("Shutdown now accepts a timeout override."))
+            self.assertEqual("Verify the installed SDK" in lead, review is first)
             if review is first:
                 self.assertIn("A maintainer must confirm P1.", reason)
-                self.assertIn("missing evidence", reason)
+                self.assertIn("Resolve the WARNING or ERROR findings.", reason)
             else:
                 self.assertEqual(reason, "Automated approvals are disabled for this review.")
-            self.assertIn("| Requirement |", details.split("</details>")[0])
+            self.assertIn("| Behavior verified |", details.split("</details>")[0])
             self.assertIn("<!-- struct-review-v1:", details.split("</details>")[1])
 
 

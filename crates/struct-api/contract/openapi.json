@@ -16029,6 +16029,29 @@
           "observations"
         ]
       },
+      "ObservationPreviewCoverage": {
+        "properties": {
+          "counted": {
+            "type": "integer"
+          },
+          "reportedZero": {
+            "type": "integer"
+          },
+          "unknown": {
+            "type": "integer"
+          },
+          "unavailable": {
+            "type": "integer"
+          }
+        },
+        "type": "object",
+        "required": [
+          "counted",
+          "reportedZero",
+          "unknown",
+          "unavailable"
+        ]
+      },
       "ObservationPreviewList": {
         "properties": {
           "previews": {
@@ -16089,6 +16112,17 @@
           "lastCollectionAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "calls": {
+            "type": "integer"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "counted",
+              "reported_zero",
+              "unknown"
+            ]
           }
         },
         "type": "object",
@@ -16098,7 +16132,9 @@
           "matches",
           "matchesPerSecond",
           "windowSeconds",
-          "lastCollectionAt"
+          "lastCollectionAt",
+          "calls",
+          "coverage"
         ]
       },
       "ObservationPreviewRate": {
@@ -16201,6 +16237,9 @@
             },
             "type": "array"
           },
+          "coverage": {
+            "$ref": "#/components/schemas/ObservationPreviewCoverage"
+          },
           "unavailable": {
             "items": {
               "$ref": "#/components/schemas/ObservationPreviewUnavailable"
@@ -16228,6 +16267,7 @@
           "processesReporting",
           "outputs",
           "processes",
+          "coverage",
           "unavailable",
           "notes"
         ]
