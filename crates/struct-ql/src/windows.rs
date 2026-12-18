@@ -36,7 +36,9 @@
 //! planning time varies by about its own size from one statement to the next, so a window whose time
 //! past it is no more than it again gives no rate: its rows are too few to tell from the variation.
 //! Such a window took at most twice the fixed cost, and the next grows from it as a window with no
-//! rate does, under the byte cap.
+//! rate does, under the byte cap. When no window gave a rate and less than a window's
+//! [`WINDOW_SECONDS`] is left, the next is also no wider than the seconds it may take allow at the
+//! time the timed windows took a microsecond of range, planning included, or the last one's if more.
 //!
 //! When the estimate doesn't say how long it took, the walk can't take the planning off: a rate per
 //! microsecond of range, measured over wide windows, spreads it thin, and a narrower window would
@@ -369,6 +371,7 @@ impl TimeWalk {
     /// per microsecond of range.
     fn caps(&self, seconds: f64) -> Result<Vec<i128>, Fail> {
         let mut out = Vec::with_capacity(2);
+        let total = seconds;
         // `WINDOW_BYTES` is an int below 2^53: as a float it is exact, as Python's division takes it.
         let seconds = self.work(seconds);
         for (what, allowed) in [(What::Bytes, WINDOW_BYTES as f64), (What::Seconds, seconds)] {
@@ -400,7 +403,37 @@ impl TimeWalk {
                 out.push(width);
             }
         }
+        // Short of time, with every window's time no more than planning: the time each took, its
+        // planning included, still bounds what a window of its range costs.
+        if total < WINDOW_SECONDS && self.rate(What::Seconds, Per::Microsecond)?.is_none() {
+            if let Some(per_us) = self.whole_rate()? {
+                out.push(whole(total / per_us, f64::floor)?);
+            }
+        }
         Ok(out)
+    }
+
+    /// The seconds per microsecond of range the walk's windows took, planning included: the
+    /// higher of all of theirs and the last one's; None when none was timed.
+    fn whole_rate(&self) -> Result<Option<f64>, Fail> {
+        let (mut seconds, mut units) = (Vec::new(), 0i128);
+        for read in &self.reads {
+            if let Some(s) = read.seconds.filter(|s| *s > 0.0) {
+                seconds.push(s);
+                units = units.checked_add(read.width).ok_or_else(too_large)?;
+            }
+        }
+        if seconds.is_empty() || units == 0 {
+            return Ok(None);
+        }
+        let overall = crate::pyfmt::py_sum(seconds) / units as f64;
+        let latest = self
+            .reads
+            .last()
+            .and_then(|last| last.seconds.map(|s| s / last.width.max(1) as f64));
+        Ok(Some(
+            latest.map_or(overall, |latest| py_max(overall, latest)),
+        ))
     }
 
     /// When the time cap would make the next window narrower than the last and the estimate didn't
@@ -1170,6 +1203,26 @@ mod tests {
             model.walk(HOUR, true, true).rounded(),
             [1.0, 4.0, 16.0, 39.0]
         );
+    }
+
+    #[test]
+    fn short_of_time_a_window_all_planning_still_bounds_the_next() {
+        // An hour of 100,000 rows a minute at 100 bytes: a window plans for 0.6 s and its rows take
+        // 0.5 s a minute. The first minute, 1.1 s, is within its variation of the planning, so it
+        // gives no rate per row. With 1.5 s left after it and the estimate, the next window may
+        // take 0.75 s: no more than the first minute, the narrowest window. With a minute's
+        // budget, quiet windows still grow fourfold.
+        for (left, minutes) in [(1.5, 1.0), (57.7, 4.0)] {
+            let mut walk = TimeWalk::start(Span::window(at(T), HOUR).unwrap(), true, None);
+            assert_eq!(
+                minutes_of(&walk.next(0, 3, Some(3.2)).unwrap().unwrap()),
+                1.0
+            );
+            walk.record(Some(100_000), Some(10_000_000), Some(1.1));
+            walk.estimated(Some(5_900_000), Some(0.6)).unwrap();
+            let next = walk.next(0, 3, Some(left)).unwrap().unwrap();
+            assert_eq!(minutes_of(&next), minutes, "{left} s left");
+        }
     }
 
     #[test]

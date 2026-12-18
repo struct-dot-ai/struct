@@ -1761,3 +1761,238 @@ async fn read_stamped(events: usize) {
         .await
         .unwrap();
 }
+
+/// Event encodings of [`many_fields`], the most the catalog holds in its tests.
+const MANY_EVENTS: usize = 4_096;
+
+/// The nine fields of the `n`-th of many event encodings: the same names in every one, each a
+/// kind that turns with `n`, so each name sits in other slots of other encodings.
+fn many_fields(n: usize) -> Vec<(String, &'static str, String)> {
+    (0..9)
+        .map(|i| {
+            let kind = KINDS[(i + n) % KINDS.len()];
+            let text = match kind {
+                "string" => format!("event {n} field {i}"),
+                "int" => (n as i64 * 10 - i as i64).to_string(),
+                "float" => format!("{n}.25"),
+                _ => (n + i).is_multiple_of(2).to_string(),
+            };
+            (format!("shared.f{i}"), kind, text)
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore]
+async fn thousands_of_event_encodings_read_and_check_within_the_statement_limit() {
+    let database = format!("{DATABASE}_many");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    // 4,096 encodings of the same nine names, one event of each, stored a minute ago, each a
+    // millisecond apart.
+    let ids: Vec<(String, u64)> = (0..MANY_EVENTS)
+        .map(|n| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (n % 256) as u8;
+            bytes[1] = (n / 256) as u8;
+            bytes[2] = 0x6d;
+            bytes[31] = 0x5a;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut first = [0u8; 8];
+            first.copy_from_slice(&bytes[..8]);
+            (hex, u64::from_le_bytes(first))
+        })
+        .collect();
+    let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
+    let rows: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (_, number))| {
+            let fields: Vec<Spec> = many_fields(n)
+                .into_iter()
+                .map(|(_, kind, text)| Spec {
+                    kind,
+                    text,
+                    state: 0,
+                })
+                .collect();
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (ingested(n) - TimeDelta::seconds(1)).timestamp_micros(),
+                n % 60_000,
+                slot_values(&fields),
+                ingested(n).timestamp_micros(),
+            )
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+                 ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+                rows.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let bindings: Vec<String> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (_, number))| {
+            format!("({number}, {number}, 'many.obs.{n}', '', 1, NULL, NULL, NULL, now())")
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_bindings VALUES {}",
+                bindings.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_resources VALUES \
+                 (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let encodings: Vec<(String, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| {
+            let fields: Vec<Value> = many_fields(n)
+                .into_iter()
+                .map(|(name, kind, _)| json!({"name": name, "type": kind}))
+                .collect();
+            let definition = json!({
+                "definition_id": format!("def_many_{n}"),
+                "event_name": format!("many.{n}"),
+                "fields": fields,
+                "kind": "event",
+                "output_id": format!("out_many_{n}"),
+                "severity": "info",
+                "static": [],
+                "version": 1,
+            });
+            (id.clone(), definition.to_string())
+        })
+        .collect();
+    let telemetry_of = |encodings: Vec<(String, String)>| {
+        let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+        Telemetry::new(Arc::new(reader))
+            .with_encodings(Arc::new(StoredEncodings::new(1, encodings)))
+    };
+    let telemetry = telemetry_of(encodings.clone());
+    let since: Vec<ServerNow> = admin
+        .rows("SELECT toString(now64(6)) AS at", &[])
+        .await
+        .unwrap();
+    let since = &since[0].at;
+
+    let expected = |n: usize| -> BTreeMap<String, String> {
+        let mut map: BTreeMap<String, String> = many_fields(n)
+            .into_iter()
+            .map(|(name, _, text)| (name, text))
+            .collect();
+        map.insert("struct.capture.metadata_version".into(), "1".into());
+        map.insert(
+            "struct.capture.refs".into(),
+            format!(
+                r#"[{{"definition_id":"def_many_{n}","observation_id":"many.obs.{n}","output_id":"out_many_{n}","owner":{{"kind":"baseline"}},"publication_revision":1}}]"#
+            ),
+        );
+        map
+    };
+    let event_of = |name: &str| -> usize { name.strip_prefix("many.").unwrap().parse().unwrap() };
+
+    // Raw reads: the newest thousand, and one event by name.
+    for filter in [None, Some("log.event_name = 'many.17'")] {
+        let mut query = json!({"name": "rows", "signal": "logs", "limit": 1000,
+                               "select": ["log.event_name", "attributes"]});
+        if let Some(filter) = filter {
+            query["filter"] = json!(filter);
+        }
+        let page = answer(
+            &telemetry,
+            now,
+            json!({"result": "raw", "queries": [query]}),
+        )
+        .await;
+        let rows = page["result"]["rows"].as_array().unwrap();
+        assert_eq!(
+            rows.len(),
+            if filter.is_some() { 1 } else { 1000 },
+            "{filter:?}"
+        );
+        for row in rows {
+            let n = event_of(row["fields"]["log.event_name"].as_str().unwrap());
+            let mut attributes: BTreeMap<String, String> =
+                serde_json::from_value(row["fields"]["attributes"].clone()).unwrap();
+            attributes.remove("log.record.uid").unwrap();
+            assert_eq!(attributes, expected(n), "event {n}");
+        }
+    }
+
+    // Each new row from a cursor 15 minutes back until a check finds none: every event once, its
+    // attributes exact and in the order a read of two encodings, name by name, gives them.
+    let small = telemetry_of(encodings[..2].to_vec());
+    let from = RowCursor {
+        ingested_at: micros(now - TimeDelta::minutes(15)),
+        row_hash: None,
+    };
+    let order = |row: &RawRow| -> Vec<String> {
+        let RowValue::Map(items) = row_field(row, "attributes") else {
+            panic!("a row without attributes: {row:?}");
+        };
+        items.iter().map(|(k, _)| k.clone()).collect()
+    };
+    let narrow = check_new_rows(&small, now + TimeDelta::seconds(60), Some(from.clone())).await;
+    let narrow = narrow.new_rows.unwrap();
+    let first = narrow.rows.first().unwrap();
+    let observed = |attributes: &BTreeMap<String, String>| -> usize {
+        let refs = &attributes["struct.capture.refs"];
+        let at = refs.find("many.obs.").unwrap() + "many.obs.".len();
+        refs[at..].split('"').next().unwrap().parse().unwrap()
+    };
+    let first_n = observed(&row_attributes(first));
+    let mut cursor = Some(from);
+    let mut emitted = BTreeMap::new();
+    let mut at = now;
+    for _ in 0..MANY_EVENTS {
+        at += TimeDelta::seconds(60);
+        let result = check_new_rows(&telemetry, at, cursor.clone()).await;
+        assert_eq!(result.error, None);
+        let rows = result.new_rows.unwrap();
+        if rows.rows.is_empty() {
+            break;
+        }
+        for row in &rows.rows {
+            let mut attributes = row_attributes(row);
+            let uid = attributes.remove("log.record.uid").unwrap();
+            let n = observed(&attributes);
+            assert_eq!(attributes, expected(n), "event {n}");
+            if n == first_n {
+                assert_eq!(order(row), order(first), "event {n}");
+            }
+            assert!(emitted.insert(n, uid).is_none(), "event {n} twice");
+        }
+        cursor = rows.cursor.clone();
+    }
+    assert_eq!(emitted.len(), MANY_EVENTS);
+
+    let sent = assert_statements_fit(&admin, &database, since).await;
+    assert!(sent.iter().any(|s| s.lists == 1), "{sent:#?}");
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}

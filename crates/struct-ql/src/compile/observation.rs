@@ -68,7 +68,10 @@ const HEAD_FIELDS: usize = 8;
 /// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
 /// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
 /// it well below.
-const LIST_STATEMENT_BYTES: usize = 64 * 1024;
+const LIST_STATEMENT_BYTES: usize = MAX_QUERY_SIZE / 4;
+/// ClickHouse's default `max_query_size`: a statement longer than this is refused before it is
+/// sent, with what to change.
+const MAX_QUERY_SIZE: usize = 256 * 1024;
 /// The grouped column a wide map's merged entries travel in, by rank.
 const WIDE_COLUMN: &str = "__wide";
 /// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
@@ -1040,6 +1043,16 @@ impl EncodingArrays<'_> {
         format!("CAST([{}], 'Array(UInt64)')", list.join(", "))
     }
 
+    /// `values` as an `Array(UInt64)`: bound once when the read binds its arrays.
+    fn numbers(&mut self, values: &[usize]) -> String {
+        if let Some(params) = self.params {
+            let values = values.iter().map(|n| ParamValue::Int(*n as i128)).collect();
+            return self.bind(params, values, "Array(UInt64)");
+        }
+        let items: Vec<String> = values.iter().map(usize::to_string).collect();
+        format!("CAST([{}], 'Array(UInt64)')", items.join(", "))
+    }
+
     fn strings(&mut self, texts: impl Iterator<Item = impl AsRef<str>>) -> String {
         if let Some(params) = self.params {
             let values = texts.map(|text| ParamValue::str(text.as_ref())).collect();
@@ -1197,17 +1210,15 @@ fn encoding_lists(lists: &[Vec<usize>], ty: &str, at: &str, arrays: &mut Encodin
     };
     let (mut starts, mut lens, mut flat) = (Vec::new(), Vec::new(), Vec::new());
     for list in lists {
-        starts.push((flat.len() + 1).to_string());
-        lens.push(list.len().to_string());
+        starts.push(flat.len() + 1);
+        lens.push(list.len());
         flat.extend(list.iter().map(|n| ParamValue::Int(*n as i128)));
     }
     // Bound as `Array(UInt64)`, which the client sends as request-local data when it is large.
     let flat = arrays.bind(params, flat, "Array(UInt64)");
-    format!(
-        "CAST(arraySlice({flat}, [{}][{at}], [{}][{at}]), 'Array({ty})')",
-        starts.join(", "),
-        lens.join(", ")
-    )
+    let starts = arrays.numbers(&starts);
+    let lens = arrays.numbers(&lens);
+    format!("CAST(arraySlice({flat}, {starts}[{at}], {lens}[{at}]), 'Array({ty})')")
 }
 
 /// `numbers` as a constant `Array(UInt32)`.
@@ -1217,12 +1228,11 @@ fn uint32_list(numbers: &[usize]) -> String {
 }
 
 /// One number per encoding, for the row's encoding at place `at` (0 for none).
-fn encoding_numbers(values: &[usize], at: &str) -> String {
+fn encoding_numbers(values: &[usize], at: &str, arrays: &mut EncodingArrays) -> String {
     if values.iter().all(|v| *v == 0) {
         return "0".into();
     }
-    let items: Vec<String> = values.iter().map(usize::to_string).collect();
-    format!("[{}][{at}]", items.join(", "))
+    format!("{}[{at}]", arrays.numbers(values))
 }
 
 /// The elements of a row's array `values` in the order each encoding's `picks` give, `values`
@@ -1254,7 +1264,7 @@ fn gather_sql(
     format!(
         "arraySlice(arraySort((v, k) -> k, {values}, {}), 1, {})",
         encoding_lists(&keys, "UInt32", at, arrays),
-        encoding_numbers(&counts, at)
+        encoding_numbers(&counts, at, arrays)
     )
 }
 
@@ -1309,15 +1319,38 @@ fn states_at_sql(
     let values = format!(
         "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({row}.o_TailStates, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
         head.join(", "),
-        encoding_numbers(&heads, at),
-        encoding_numbers(&tails, at),
-        encoding_numbers(&zeros, at)
+        encoding_numbers(&heads, at, arrays),
+        encoding_numbers(&tails, at, arrays),
+        encoding_numbers(&zeros, at, arrays)
     );
     gather_sql(&values, &lens, &picks, at, arrays)
 }
 
-/// A row's encoding's place among `numbers` (1-based), else 0.
+/// The right side of `EncodingId IN` for `ids`: a list of the numbers, or past [`LISTED_IDS`] of
+/// them a bound array, so a statement doesn't grow with the encodings it keeps.
+fn id_set(ids: impl Iterator<Item = u64>, params: &Params) -> String {
+    let ids: Vec<u64> = ids.collect();
+    if ids.len() <= LISTED_IDS {
+        let list: Vec<String> = ids.iter().map(u64::to_string).collect();
+        return format!("({})", list.join(", "));
+    }
+    let values = ids
+        .into_iter()
+        .map(|n| ParamValue::Int(i128::from(n)))
+        .collect();
+    params.add(ParamValue::Array(values), "Array(UInt64)")
+}
+
+/// The most encoding numbers an `EncodingId IN` lists in the statement.
+const LISTED_IDS: usize = 64;
+
+/// A row's encoding's place among `numbers` (1-based), else 0: its index in the bound list of
+/// numbers when the read binds its arrays.
 fn encoding_places(numbers: &[u64], row: &str, arrays: &mut EncodingArrays) -> String {
+    if arrays.params.is_some() {
+        let ids = arrays.ids(numbers.iter().copied());
+        return format!("indexOf({ids}, {row}.o_EncodingId)");
+    }
     let cases: Vec<(u64, String)> = numbers
         .iter()
         .enumerate()
@@ -1412,7 +1445,8 @@ impl Wide {
                     .iter()
                     .map(|(_, entries)| if entries.is_empty() { 0 } else { heads })
                     .collect::<Vec<_>>(),
-                &at
+                &at,
+                arrays
             )
         )];
         for (source, column, text) in &tails {
@@ -1422,7 +1456,7 @@ impl Wide {
             }
             let values = format!(
                 "arrayResize({row}.o_{column}, {})",
-                encoding_numbers(&lens, &at)
+                encoding_numbers(&lens, &at, arrays)
             );
             blocks.push(if text == "x" {
                 values
@@ -1451,8 +1485,8 @@ impl Wide {
             blocks.push(format!(
                 "arraySlice({}, {}, {})",
                 arrays.strings(self.statics.iter()),
-                encoding_numbers(&starts, &at),
-                encoding_numbers(&statics, &at)
+                encoding_numbers(&starts, &at, arrays),
+                encoding_numbers(&statics, &at, arrays)
             ));
         }
         let (mut lens, mut picks) = (Vec::new(), Vec::new());
@@ -1891,8 +1925,10 @@ impl<'c> TypedRead<'c> {
         let mut joins = String::new();
         for (i, candidate) in self.span_candidates.iter().enumerate() {
             let mut predicates = bounds.to_vec();
-            let ids: Vec<String> = candidate.encodings.iter().map(u64::to_string).collect();
-            predicates.push(format!("EncodingId IN ({})", ids.join(", ")));
+            predicates.push(format!(
+                "EncodingId IN {}",
+                id_set(candidate.encodings.iter().copied(), params)
+            ));
             let rows = self.inner(
                 "obs_spans",
                 &["TraceId", "SpanId", "EncodingId", "StatePack", "TailStates"],
@@ -2377,15 +2413,27 @@ impl<'c> TypedRead<'c> {
             self.catalogs_joined.borrow().clone(),
             params.len(),
         );
-        let statement = sql.replace(&self.token, &format!("({})", build()?));
-        if statement.len() <= LIST_STATEMENT_BYTES || self.lists.get() || !self.can_list() {
-            return Ok(statement);
+        let mut statement = sql.replace(&self.token, &format!("({})", build()?));
+        if statement.len() > LIST_STATEMENT_BYTES && !self.lists.get() && self.can_list() {
+            self.names.borrow_mut().truncate(names);
+            *self.catalogs_joined.borrow_mut() = joined;
+            params.truncate(bound);
+            self.lists.set(true);
+            statement = sql.replace(&self.token, &format!("({})", build()?));
         }
-        self.names.borrow_mut().truncate(names);
-        *self.catalogs_joined.borrow_mut() = joined;
-        params.truncate(bound);
-        self.lists.set(true);
-        Ok(sql.replace(&self.token, &format!("({})", build()?)))
+        // A walk's estimate sends it after `EXPLAIN ESTIMATE `.
+        if statement.len() + "EXPLAIN ESTIMATE ".len() > MAX_QUERY_SIZE {
+            return Err(ConditionError::new(
+                format!(
+                    "This read of Observation records would be a statement of {} bytes, past the \
+                     {MAX_QUERY_SIZE} bytes ClickHouse accepts",
+                    statement.len()
+                ),
+                "Filter the query to fewer Observation events or spans, or select fewer attributes.",
+            )
+            .into());
+        }
+        Ok(statement)
     }
 
     fn relation(
@@ -2840,21 +2888,18 @@ impl<'c> TypedRead<'c> {
         (read.len() < self.catalog.of(self.signal).len()).then_some(read)
     }
 
-    fn prune_where(&self) -> Option<String> {
+    fn prune_where(&self, params: &Params) -> Option<String> {
         self.prune.as_ref().map(|prune| {
-            let list: Vec<String> = prune.iter().map(|n| n.to_string()).collect();
-            let list = if list.is_empty() {
-                "NULL".to_string()
-            } else {
-                list.join(", ")
-            };
-            format!("EncodingId IN ({list})")
+            if prune.is_empty() {
+                return "EncodingId IN (NULL)".to_string();
+            }
+            format!("EncodingId IN {}", id_set(prune.iter().copied(), params))
         })
     }
 
     fn events(&self, needed: &mut BTreeSet<String>, params: &Params) -> String {
         let mut where_ = self.where_(params);
-        where_.extend(self.prune_where());
+        where_.extend(self.prune_where(params));
         let inner = self.inner("obs_events", &RAW_EVENT_COLUMNS, &where_);
         let map_names = if needed.contains("LogAttributes") {
             self.map_names()
@@ -3134,7 +3179,7 @@ impl<'c> TypedRead<'c> {
             }
             .into(),
         );
-        single_where.extend(self.prune_where());
+        single_where.extend(self.prune_where(params));
         multi_where.push("Contributions > 1".into());
         // In a large catalog even unused names and kinds repeat the whole encoding
         // ID list. Aggregates and discovery name the columns they need. Keep small,
