@@ -234,13 +234,23 @@ read shape in statements of at most about 72 KB.
 
 An encoding ID has 32 bytes, but a row stores only its first 8 as the row's encoding number, so
 two encodings whose IDs share those 8 bytes share the number. A row with that number reads each
-name from the first of those encodings in catalog order that carries it, captured or static, and
-also reads the names that only a later one carries. Reads with an expression for each name and
-reads from lists do the same: the lists hold one merged entry for each number, and a slot that two
-names read is taken twice. The row's refs and field states are those of the first encoding with the
-number. On ClickHouse, two encodings of eight strings whose IDs share their first 8 bytes, next to
-20 more whose names take the read past 64 KiB, return the same names and values from lists as a
-read with an expression for each name, raw and through each-new-row checks from a cursor, each event once.
+name from the first of those encodings in catalog order that captures it, else from the first that
+holds it static, and also reads the names that only a later one carries. A span's name comes from
+the first that names spans by a field, else from the first encoding's literal. Reads with an
+expression for each name and reads from lists do the same: the lists hold one merged entry for
+each number, and a slot that two names read is taken twice. Event refs and field states use the
+first encoding with the number; span refs and field states use the last. `EXISTS` and `NOT EXISTS`
+on `struct.capture.field_states` read the same encoding as the metadata, for spans of one
+contribution and of several. On ClickHouse, two encodings of eight strings whose IDs share their
+first 8 bytes, next to 20 more whose names take the read past 64 KiB, return the same names and
+values from lists as a read with an expression for each name, raw and through each-new-row checks
+from a cursor, each event once. Two nine-field span encodings sharing a number, the first named by
+its ninth field and the second by a literal with an ordinary ninth field, return the second's field
+states for a span whose ninth field is null, and `EXISTS` and `NOT EXISTS` count it 1 and 0, in
+both kinds of read. The list path numbers an encoding's place in the catalog with 32 bits, as
+neither catalog loader limits how many encodings there are: in a catalog of 65,537 span encodings,
+spans whose updates sit at the 65,535th, 65,536th and 65,537th place return their field states,
+and `EXISTS` and `NOT EXISTS` count each 1 and 0.
 
 Lists that would grow with the number of encodings are bound once. Each encoding's list starts and
 lengths, and the numbers the read indexes by encoding, are bound parameters that the statement
@@ -291,6 +301,8 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `thousands_of_event_encodings_read_and_check_within_the_statement_limit`,
 `encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists`,
 `encodings_sharing_a_number_merge_their_lists_by_first_carrier`,
+`span_field_states_exists_follows_the_last_encoding_sharing_a_number`,
+`span_field_states_read_past_65_536_encodings`,
 `a_statement_past_the_login_s_query_size_fails_with_what_to_change`,
 `only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
