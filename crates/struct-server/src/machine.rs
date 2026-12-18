@@ -1,4 +1,4 @@
-//! The machine the server runs on, and the ingest limits sized from it.
+//! The machine the server runs on, and the ingest limits and Observation bound sized from it.
 //!
 //! Without a setting, ingest's queue, requests in flight and gzip bodies grow with the cores and
 //! memory the process may use, and never fall below the fixed values earlier versions shipped.
@@ -17,6 +17,17 @@
 //! seconds of what 8 cores write at 32 MiB a core. Requests in flight only need to cover bodies
 //! being read and checked once the queue has room. A gzip body may hold up to 34 MiB while it is
 //! decoded ([`struct_ingest::limits::GZIP_PERMIT_BYTES`]).
+//!
+//! Without a setting, the bound on the Observation consumer's unpacked batches
+//! (`STRUCT_INGEST_UNPACKED_BYTES`) grows the same way: 256 MiB a core, at most 1/16 of memory, at
+//! least 256 MiB. That is 2 GiB on 8 cores and 32 GiB, and 512 MiB on 2 cores and 8 GiB.
+//!
+//! The queue holds batches packed. A batch being written holds about twelve times its packed size,
+//! or more for many small records (its decoded events and the rows built from them), until
+//! ClickHouse answers, so the queue alone does not bound it: while ClickHouse is slow, every queued
+//! batch would be unpacked at once. The bound leaves room for what a core writes at full speed: a
+//! batch is held about a second while its group fills, so 128 MiB a core held writing back, and
+//! 256 MiB a core does not.
 
 use struct_ingest::limits::{
     GZIP_PERMIT_BYTES, MAX_CONCURRENT_GZIP_BODIES, MAX_IN_FLIGHT, WIRE_BODY_LIMIT,
@@ -34,6 +45,10 @@ pub const MIN_SIZED_QUEUE_BYTES: u64 = 64 * MIB;
 pub const IN_FLIGHT_PER_CORE: u64 = 32;
 /// Gzip bodies each core adds.
 pub const GZIP_BODIES_PER_CORE: u64 = 4;
+/// Unpacked copies of Observation batches each core adds.
+pub const UNPACKED_BYTES_PER_CORE: u64 = 256 * MIB;
+/// The smallest bound on unpacked copies a size gives.
+pub const MIN_SIZED_UNPACKED_BYTES: u64 = 256 * MIB;
 
 /// The cores and memory this process may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +104,13 @@ impl Machine {
         (GZIP_BODIES_PER_CORE.saturating_mul(self.cores))
             .min(self.memory_bytes / 16 / GZIP_PERMIT_BYTES as u64)
             .max(MAX_CONCURRENT_GZIP_BODIES as u64)
+    }
+
+    /// What the Observation consumer's unpacked copies of batches being written hold by default.
+    pub fn observation_unpacked_bytes(&self) -> u64 {
+        (UNPACKED_BYTES_PER_CORE.saturating_mul(self.cores))
+            .min(self.memory_bytes / 16)
+            .max(MIN_SIZED_UNPACKED_BYTES)
     }
 }
 
@@ -319,6 +341,29 @@ mod tests {
             assert_eq!(m.ingest_queue_bytes(), 64 * MIB, "{m:?}");
             assert_eq!(m.ingest_max_in_flight(), 64, "{m:?}");
             assert_eq!(m.ingest_gzip_bodies(), 8, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn the_unpacked_bound_grows_with_the_cores_within_a_sixteenth_of_memory() {
+        assert_eq!(machine(8, 32).observation_unpacked_bytes(), 2 * GIB);
+        // Six cores, as a machine sharing two with ClickHouse gives Struct.
+        assert_eq!(machine(6, 32).observation_unpacked_bytes(), 1536 * MIB);
+        assert_eq!(machine(2, 8).observation_unpacked_bytes(), 512 * MIB);
+        // 64 cores ask for 16 GiB; 32 GiB of memory allows 2.
+        assert_eq!(machine(64, 32).observation_unpacked_bytes(), 2 * GIB);
+    }
+
+    #[test]
+    fn a_small_machine_or_unknown_memory_keeps_the_unpacked_floor() {
+        for m in [
+            machine(1, 1),
+            Machine {
+                cores: 4,
+                memory_bytes: 0,
+            },
+        ] {
+            assert_eq!(m.observation_unpacked_bytes(), 256 * MIB, "{m:?}");
         }
     }
 

@@ -4,13 +4,27 @@
 
 use struct_monitor_evaluator::postgres::InstalledControl;
 
+use crate::delivery::cards::{ChartSeries, Charts};
+
 include!("shared.rs");
 
 /// The evaluator, built on what `settings` name and connected to ClickHouse, sending through
-/// `notifier`; refused when it can't run.
+/// `notifier`; refused when it can't run. Its alert cards have no chart: [`build_charted`] gives
+/// them one.
 pub async fn build(
     settings: &Settings,
     notifier: struct_notify::Notifier,
+) -> Result<BuiltEvaluator, String> {
+    build_charted(settings, notifier, None).await
+}
+
+/// [`build`], with the alert card's chart read from `series` and drawn in the font
+/// `STRUCT_SLACK_CHART_FONT` names. Without a series source, or when the font can't be loaded
+/// (said once, here), cards have no chart.
+pub async fn build_charted(
+    settings: &Settings,
+    notifier: struct_notify::Notifier,
+    series: Option<Arc<dyn ChartSeries>>,
 ) -> Result<BuiltEvaluator, String> {
     let (config, scope) = configured_scope(settings);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
@@ -109,12 +123,21 @@ pub async fn build(
             Duration::from_secs_f64(settings.band_training_interval_seconds),
         ),
     ));
-    let sender = Arc::new(NativeSender::new(
-        work,
-        &schema,
-        notifier,
-        settings.web_url.clone(),
-    ));
+    let mut sender = NativeSender::new(work, &schema, notifier, settings.web_url.clone());
+    match series {
+        Some(series) => match struct_alerts_png::Font::load(&settings.slack_chart_font) {
+            Ok(font) => sender = sender.with_charts(Charts::new(font, series)),
+            Err(error) => tracing::warn!(
+                "struct_evaluator.no_card_charts: alert cards have no chart, since the chart font \
+                 couldn't be loaded ({error}); STRUCT_SLACK_CHART_FONT names it"
+            ),
+        },
+        None => tracing::info!(
+            "struct_evaluator.no_card_charts: alert cards have no chart, since this evaluator has \
+             no series to draw them from"
+        ),
+    }
+    let sender = Arc::new(sender);
     let parts = Parts {
         schema: schema.name().to_owned(),
         repository,

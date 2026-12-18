@@ -52,6 +52,8 @@ pub struct NativeSender {
     clock: Clock,
     /// How the alert card reads a monitor's conditions.
     parser: TextParser,
+    /// What the alert card's chart is drawn and read with; none draws no chart.
+    charts: Option<std::sync::Arc<cards::Charts>>,
 }
 
 /// A statement sent unnamed, so nothing of it outlives its transaction (PgBouncer in transaction
