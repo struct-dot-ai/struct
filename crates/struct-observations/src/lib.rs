@@ -38,6 +38,7 @@ pub mod native;
 pub mod process;
 pub mod run;
 pub mod settings;
+pub mod shared;
 pub mod sink;
 pub mod source;
 pub mod store;
