@@ -22,7 +22,7 @@ use struct_api::store::monitoring::{MemoryMonitorStore, MonitorStore, Monitoring
 use struct_api::store::MemoryStore;
 use struct_api::synthetic::alert::OWNER_LABEL;
 use struct_api::synthetic::store::{MemorySyntheticStore, SyntheticStore};
-use struct_api::synthetic::{Synthetics, MASK, MAX_MONITORS};
+use struct_api::synthetic::{HeaderSealer, Refusal, Synthetics, Wording, MASK, MAX_MONITORS};
 use struct_api::time::FixedClock;
 use struct_api::{router, ApiConfig, App, AppParts, InstallationKeys, Limits};
 use struct_credentials::Credentials;
@@ -57,6 +57,13 @@ async fn endpoint() -> String {
 }
 
 async fn server_with(credentials: Credentials) -> Server {
+    server_given(credentials, |synthetics| synthetics).await
+}
+
+async fn server_given(
+    credentials: Credentials,
+    given: impl FnOnce(Synthetics) -> Synthetics,
+) -> Server {
     let store = Arc::new(MemoryStore::new());
     let clock = Arc::new(FixedClock::new(now()));
     let key = struct_api::auth::keys::new_admin_key();
@@ -71,10 +78,10 @@ async fn server_with(credentials: Credentials) -> Server {
     let monitors = Arc::new(MemoryMonitorStore::new());
     let synthetic = Arc::new(MemorySyntheticStore::new());
     let http = JobHttp::new(vec!["127.0.0.1".parse::<Network>().unwrap()], None).unwrap();
-    let synthetics = Synthetics {
+    let synthetics = given(Synthetics {
         retry_pause: Duration::ZERO,
         ..Synthetics::new(synthetic.clone(), http, credentials)
-    };
+    });
     let app = App::new(AppParts {
         store,
         clock,
@@ -351,4 +358,80 @@ async fn headers_need_the_servers_key_and_a_definition_without_them_does_not() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{text}");
+}
+
+/// A host's sealer: the synthetic monitor's id and its headers as JSON, reversed. What it stores
+/// is what it opens, for that synthetic monitor only.
+struct Reversed;
+
+impl HeaderSealer for Reversed {
+    fn seal(&self, id: &str, headers: &[(String, String)]) -> Result<String, Refusal> {
+        Ok(serde_json::to_string(&(id, headers))
+            .unwrap()
+            .chars()
+            .rev()
+            .collect())
+    }
+
+    fn open(&self, id: &str, sealed: &str) -> Result<Vec<(String, String)>, String> {
+        let text: String = sealed.chars().rev().collect();
+        let (owner, headers): (String, Vec<(String, String)>) =
+            serde_json::from_str(&text).map_err(|_| "unreadable".to_owned())?;
+        if owner == id {
+            Ok(headers)
+        } else {
+            Err("sealed for another synthetic monitor".to_owned())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_host_gives_its_own_sealer_location_and_words() {
+    let words = "A workspace can have 50 synthetic monitors.";
+    let server = server_given(Credentials::default(), |synthetics| {
+        synthetics
+            .with_header_sealer(Arc::new(Reversed))
+            .with_location("region-a")
+            .with_wording(Wording {
+                limit_reached: words.to_owned(),
+            })
+    })
+    .await;
+    let mut definition = server.definition("first", "/ok");
+    definition["alert"] = json!(false);
+    let (status, body) = server
+        .json("POST", "/synthetic-monitors", Some(definition))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["headers"], json!({"X-Api-Key": MASK}));
+    assert_eq!(body["locations"], json!(["region-a"]));
+    let stored = server.synthetic.list(false).await.unwrap().remove(0);
+    let sealed = stored.headers.clone().unwrap();
+    assert!(Reversed.open(&stored.id, &sealed).unwrap()[0].1 == SECRET);
+    assert_eq!(stored.locations, vec!["region-a".to_owned()]);
+
+    let (status, body) = server
+        .json(
+            "POST",
+            &format!("/synthetic-monitors/{}/run", stored.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["passed"], json!(true), "{body}");
+
+    for i in 1..MAX_MONITORS {
+        let quiet = json!({"name": format!("check-{i}"), "url": format!("{}/ok", server.base), "alert": false});
+        let (status, body) = server
+            .json("POST", "/synthetic-monitors", Some(quiet))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    let quiet = json!({"name": "one-more", "url": format!("{}/ok", server.base), "alert": false});
+    let (status, text) = server
+        .send("POST", "/synthetic-monitors", Some(quiet))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains(words), "{text}");
+    assert!(!text.contains(SECRET));
 }

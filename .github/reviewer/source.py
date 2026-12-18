@@ -143,6 +143,8 @@ if __name__ == "__main__":
         prepare_source(Path.cwd(), Path(os.environ["RUNNER_TEMP"]))
     except StaleRevision as stale:
         print(stale)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("skip_code=head", file=output)
     else:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("current=true", file=output)

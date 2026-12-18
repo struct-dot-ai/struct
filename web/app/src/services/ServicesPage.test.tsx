@@ -178,6 +178,19 @@ describe('ServicesPage', () => {
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 
+  it("says a read that got no answer failed in Explore's words, not the browser's", async () => {
+    stubServer(({ url }) =>
+      url === '/api/telemetry/query'
+        ? Promise.reject(new TypeError('Failed to fetch'))
+        : struct({ url, init: {}, body: undefined })
+    );
+    renderSignedIn(<ServicesPage />);
+    expect(await screen.findByText('Could not load services')).toBeInTheDocument();
+    expect(screen.getByText('Explore could not run the query. Try again.')).toBeInTheDocument();
+    expect(screen.queryByText(/Failed to fetch/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+  });
+
   it('says so when no service sent telemetry', async () => {
     stubServer(({ url }) => {
       if (url === '/api/telemetry/query') {

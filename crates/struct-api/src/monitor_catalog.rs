@@ -9,6 +9,7 @@
 //! with a template the catalog doesn't list keeps its row, and its checks run the language's
 //! condition for it as before, failing, saying so, when the server can't check it.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
@@ -54,6 +55,18 @@ impl MonitorCatalog {
     pub(crate) fn template(&self, id: &str) -> Option<&Value> {
         listed(self.templates(), "templates")
             .find(|template| template.get("id").and_then(Value::as_str) == Some(id))
+    }
+
+    /// Each template's id and display name (`displayName`), for the words of a template monitor's
+    /// alert card.
+    pub fn template_names(&self) -> BTreeMap<String, String> {
+        listed(self.templates(), "templates")
+            .filter_map(|template| {
+                let id = template.get("id")?.as_str()?;
+                let name = template.get("displayName")?.as_str()?;
+                Some((id.to_string(), name.to_string()))
+            })
+            .collect()
     }
 
     /// Whether the catalog offers a template of this id.
@@ -122,4 +135,33 @@ fn listed<'a>(body: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
         .map(|items| items.iter())
         .into_iter()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MonitorCatalog;
+
+    #[test]
+    fn each_template_is_named_by_its_display_name() {
+        let names = MonitorCatalog::default().template_names();
+        assert_eq!(
+            names.get("llm_latency").map(String::as_str),
+            Some("LLM latency")
+        );
+        let listed = MonitorCatalog::default().templates()["templates"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert_eq!(names.len(), listed);
+        let partial = MonitorCatalog::from_json(
+            r#"{"templates": {"templates": [{"id": "a", "displayName": "A"}, {"id": "b"}, {"displayName": "C"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.template_names().into_iter().collect::<Vec<_>>(),
+            vec![("a".to_string(), "A".to_string())]
+        );
+        assert!(MonitorCatalog::offering_nothing()
+            .template_names()
+            .is_empty());
+    }
 }

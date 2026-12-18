@@ -1,6 +1,8 @@
 import { useCallback } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useParams } from 'react-router-dom';
 import { monitorHref, type Monitor } from 'struct-web-ui/monitors';
+import { sloRoutes } from 'struct-web-ui/slos';
 import {
   MonitorBacktestPanel,
   MonitorFormPage as Form,
@@ -121,6 +123,7 @@ function formSource(csrf: string): MonitorFormSource {
   return {
     ...monitorReads(csrf),
     monitorHref,
+    extraPreset: { href: sloRoutes.create(), label: 'SLO' },
     useSave,
     Preview,
     ValueCombobox,
@@ -168,9 +171,35 @@ function formSource(csrf: string): MonitorFormSource {
   };
 }
 
+const READ_ONLY = 'You can see monitors but not change them.';
+
+/**
+ * The form as a person without the admin role sees it: read only, and without the reads only an
+ * admin may make (presets, their expansion, notification groups).
+ */
+function readOnlySource(csrf: string): MonitorFormSource {
+  const source = formSource(csrf);
+  return {
+    ...source,
+    readOnly: () => READ_ONLY,
+    extraPreset: undefined,
+    usePresets: () => source.usePresets(false),
+    usePresetExpansion: () => source.usePresetExpansion(null),
+    useNotificationGroups: () => ({
+      data: undefined,
+      isPending: false,
+      isError: false,
+      isSuccess: false,
+      isFetching: false,
+      refetch: () => undefined,
+    }),
+  };
+}
+
 export function MonitorFormPage() {
   const { csrf, me } = useSession();
-  if (me.permission !== 'admin') {
+  const { monitorId } = useParams();
+  if (me.permission !== 'admin' && !monitorId) {
     return (
       <div className="flex w-full flex-col">
         <PageHeader title="Monitor" back={{ label: 'Monitors', to: '/monitors' }} />
@@ -178,5 +207,5 @@ export function MonitorFormPage() {
       </div>
     );
   }
-  return <Form adapter={formSource(csrf)} />;
+  return <Form adapter={me.permission === 'admin' ? formSource(csrf) : readOnlySource(csrf)} />;
 }

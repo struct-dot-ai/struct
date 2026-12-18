@@ -132,15 +132,15 @@ def prose_paths(file):
 def eligibility(c):
     reasons = []
     if not c["trusted"]:
-        reasons.append("independent contributor review")
+        reasons.append("External contributions require independent human review.")
     for key in ("draft", "incomplete"):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
-            reasons.append(key + " pull request snapshot")
+            reasons.append("The PR is a draft." if key == "draft" else "The PR snapshot is incomplete.")
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
-        reasons.append("possibly incomplete file list")
+        reasons.append("GitHub may have returned an incomplete file list.")
     names = set()
     lines = 0
     for file in files:
@@ -149,7 +149,7 @@ def eligibility(c):
         require(name not in names)
         names.add(name)
         if file.get("status") not in {"added", "removed", "modified", "renamed", "copied"}:
-            reasons.append("unknown file status")
+            reasons.append("A changed file has an unknown status.")
         if "previous_filename" in file or file.get("status") in {"renamed", "copied"}:
             path_ok(file["previous_filename"])
         counts = file["additions"], file["deletions"]
@@ -157,7 +157,7 @@ def eligibility(c):
         patch = file.get("patch") or ""
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
-            reasons.append("missing or incomplete diff")
+            reasons.append("A file diff is missing or incomplete.")
         # Only verified prose is exempt. Count a rename or copy once if
         # either path or either Git object fails to qualify.
         if not prose_paths(file) or name not in c.get("prose_files", ()):
@@ -165,13 +165,11 @@ def eligibility(c):
             if "previous_filename" in file:
                 footprint = c.get("moved_lines", {}).get(name)
                 if type(footprint) is not int or footprint < 0:
-                    reasons.append("unverified moved file size")
+                    reasons.append("The size of a moved file could not be verified.")
                 else:
                     charge = max(charge, footprint)
             lines += charge
-    if lines > 1000:
-        reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
-    return names, list(dict.fromkeys(reasons))
+    return names, list(dict.fromkeys(reasons)), lines
 
 
 def index(items):
@@ -712,7 +710,7 @@ def overflow_review(previous, context, result, run_id):
     problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
     return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
             "details": finding_details(result, context["repository"]),
-            "summary": "## Struct Review · Incomplete\n\nHuman review required. "
+            "summary": "## Struct Review · Incomplete\n\n----\n\nHuman review required. "
                        "Review history could not retain each new blocker. "
                        f"Resolve {key} with evidence for all prior and current blockers"
                        + (": " + ", ".join(problems) if problems else ".")}
@@ -724,7 +722,7 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
               if context.get("summary_only") else "Review coverage is incomplete.")
     if omitted:
         reason = f"Revisit **{omitted}** on `{context['head_sha']}` or explain its withdrawal with evidence."
-    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
+    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "", "----", "",
              reason + " Human review required."]
     # An incomplete pass cannot certify, retract or downgrade anything.
     # Keep prior decision IDs, requirement gaps and confirmation watermarks.
@@ -775,7 +773,7 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
     summary = "\n".join(lines)
     if len(summary.encode()) > 32000:
         details = finding_details(result, context["repository"])
-        summary = (f"## Struct Review · Incomplete\n\n{reason} Human review required. "
+        summary = (f"## Struct Review · Incomplete\n\n----\n\n{reason} Human review required. "
                    "Findings exceed the comment size limit.")
         if adverse:
             summary += " Open blockers: " + ", ".join(
@@ -803,7 +801,8 @@ def evaluate(result, context, *, run_id=0):
         validated = True
         if not result["complete"] or context.get("summary_only"):
             return partial_review(result, context, previous, run_id)
-        names, reasons = eligibility(context)
+        names, reasons, lines_changed = eligibility(context)
+        oversized = lines_changed > 1000
         old, new = {}, {}
         for section in ("decisions", "requirements", "findings"):
             for source, keys in ((previous, old), (result, new)):
@@ -837,7 +836,7 @@ def evaluate(result, context, *, run_id=0):
         inline, notes = findings(result, previous, state, names, updates)
         # Count every current finding before splitting inline and deferred feedback.
         blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
-        verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
+        verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons or oversized else "APPROVE"
         # Preserve the full report even when INFO text cannot fit in the marker.
         compact = any(f["severity"] == "INFO" for f in state["findings"]) and (
             len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
@@ -850,6 +849,26 @@ def evaluate(result, context, *, run_id=0):
         if notes or questions:
             lines.extend(["", *[f"- {note}" for note in notes],
                           *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
+        # Explain the decision above the collapsed evidence. Only typed policy
+        # inputs select the verdict. The model cannot supply an approval reason.
+        explanation = []
+        if blocked or reasons or oversized:
+            if any(f["severity"] != "INFO" for f in state["findings"]):
+                explanation.append("Resolve the WARNING or ERROR findings.")
+            pending = [d["id"] for d in state["decisions"] if not d.get("reply_hash")]
+            if pending:
+                explanation.append("A maintainer must confirm " + ", ".join(pending) + ".")
+            if evidence_warnings:
+                explanation.append("Check the missing evidence or unclear requirements in Verification.")
+            if oversized:
+                prefix = "" if blocked or reasons else "No blocking findings, but "
+                explanation.append(f"{prefix}{lines_changed} changed lines is above the 1000-line "
+                                   "limit for automated approval.")
+            explanation.extend(reasons)
+            if reasons or oversized:
+                explanation.append("A human reviewer must approve this PR.")
+            lines.extend(["", "----", "", " ".join(explanation)])
+
         caption = "Verification · check evidence" if evidence_warnings else "Verification"
         lines.extend([
             "",
@@ -857,8 +876,6 @@ def evaluate(result, context, *, run_id=0):
             "",
             f"Reviewed `{state['head_sha']}` against `{state['base_sha']}`.",
         ])
-        if reasons:
-            lines += ["", "**Human review required** · " + ", ".join(reasons) + "."]
         if choices:
             lines += [
                 "",
@@ -899,8 +916,10 @@ def evaluate(result, context, *, run_id=0):
         if compact or len(summary.encode()) > 32000:
             # Keep the complete rendered evidence, findings and resolution history.
             # Never upgrade an oversized result to an approval.
-            preview = [md(result["summary"]), "", "Human review required. "
-                       "The full verification table is linked below."]
+            preview = [md(result["summary"]), "", "----", "", "Human review required. "
+                       "The full review exceeds the comment or history limit. See the linked report."]
+            if explanation:
+                preview.append(" ".join(explanation))
             for question in warnings:
                 entry = f"- {LEVELS['WARNING']} {question}"
                 if len("\n".join([*preview, entry]).encode()) > 30000:
@@ -908,8 +927,9 @@ def evaluate(result, context, *, run_id=0):
                 preview.append(entry)
             return {"summary": "\n".join(preview), "details": summary,
                     "verdict": "REQUEST_CHANGES" if blocked else "COMMENT",
-                    "findings": inline, "state": state}
-        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
+                    "findings": inline, "state": state, "explanation": " ".join(explanation)}
+        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state,
+                "explanation": " ".join(explanation)}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         if validated and (
             any(f["severity"] != "INFO" for f in result["findings"])
@@ -929,7 +949,7 @@ def evaluate(result, context, *, run_id=0):
                 # with a previous decision cannot be encoded safely.
                 return overflow_review(previous, context, result, run_id)
         return {
-            "summary": "## Struct Review · Incomplete\n\nThe review data could not be verified. "
+            "summary": "## Struct Review · Incomplete\n\n----\n\nThe review data could not be verified. "
             "Please request a fresh review. Human review is required.",
             "verdict": "COMMENT",
             "findings": [],
