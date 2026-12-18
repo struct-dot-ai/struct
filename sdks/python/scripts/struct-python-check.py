@@ -369,19 +369,19 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
     active = marker_applies(marker, _marker_environment() if environment is None else environment) if has_marker else True
     if active is False:
         return None
-    name = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
+    name = re.match(r"^[ \t]*(%s)" % _NAME, requirement)
     if name is None:
         return "", UNREADABLE
     if "@" in requirement or active is None:
         return normalize(name.group(1)), UNREADABLE
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[\s*(?:%s\s*(?:,\s*%s\s*)*)?\])?(.*)$" % (_NAME, _NAME), requirement)
+    match = re.match(r"^[ \t]*(%s)[ \t]*(?:\[[ \t]*(?:%s[ \t]*(?:,[ \t]*%s[ \t]*)*)?\])?(.*)$" % (_NAME, _NAME, _NAME), requirement)
     if match is None:
         return normalize(name.group(1)), UNREADABLE
-    rest = match.group(2).strip()
+    rest = match.group(2).strip(" \t")
     if rest.startswith("(") != rest.endswith(")"):
         return normalize(match.group(1)), UNREADABLE
-    rest = rest[1:-1].strip() if rest.startswith("(") else rest
-    clauses = [re.fullmatch(r"\s*(===|~=|==|!=|<=|>=|<|>)\s*(\S+)\s*", clause) for clause in rest.split(",")] if rest else []
+    rest = rest[1:-1].strip(" \t") if rest.startswith("(") else rest
+    clauses = [re.fullmatch(r"[ \t]*(===|~=|==|!=|<=|>=|<|>)[ \t]*([^ \t]+)[ \t]*", clause) for clause in rest.split(",")] if rest else []
     specifier = ",".join(clause.group(1) + clause.group(2) for clause in clauses if clause)
     readable = all(clauses) and all(map(_readable_clause, specifier.split(",") if specifier else []))
     return normalize(match.group(1)), specifier if readable else UNREADABLE
@@ -409,20 +409,20 @@ def _marker_environment() -> Dict[str, str]:
 
 
 _NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-_MARKER_TOKEN = re.compile(r"\s*(?:('[^']*'|\"[^\"]*\")|(===|==|!=|<=|>=|~=|<|>|not\s+in\b|in\b)|([()])|([A-Za-z_][A-Za-z0-9_.]*))")
+_MARKER_TOKEN = re.compile(r"[ \t]*(?:('[^']*'|\"[^\"]*\")|(===|==|!=|<=|>=|~=|<|>|not[ \t]+in\b|in\b)|([()])|([A-Za-z_][A-Za-z0-9_.]*))")
 
 
 def marker_applies(marker: str, environment: Dict[str, str]) -> Optional[bool]:
     """Whether a PEP 508 environment marker holds: True, False, or None when it can't be evaluated."""
     tokens: List[Tuple[str, str]] = []
-    position, marker = 0, marker.strip()
+    position, marker = 0, marker.strip(" \t")
     while position < len(marker) and len(marker) <= 1000:
         found = _MARKER_TOKEN.match(marker, position)
         if found is None or found.end() == position:
             return None
         kind = ("string", "op", "paren", "word")[next(i for i, part in enumerate(found.groups()) if part is not None)]
         value = found.group(found.lastindex or 0)
-        tokens.append((kind, re.sub(r"\s+", " ", value) if kind == "op" else value))
+        tokens.append((kind, re.sub(r"[ \t]+", " ", value) if kind == "op" else value))
         position = found.end()
     if not tokens or len(marker) > 1000:
         return None
@@ -482,9 +482,11 @@ def _readable_clause(clause: str) -> bool:
     if match is None:
         return False
     op, bound = match.groups()
-    if bound.endswith(".*"):
-        return op in ("==", "!=") and re.fullmatch(r"(?:\d+!)?\d+(?:\.\d+)*", bound[:-2]) is not None
-    return _command_safe(bound)
+    if (op == "===" or not bound.endswith(".*")) and not _command_safe(bound):
+        return False
+    # Readable only when the comparison is defined for this operator and bound: not ~= with a
+    # one-part version, nor a local version with anything but == or !=.
+    return satisfies("0", clause) is not None
 
 
 def requirement_text(parsed: Tuple[str, str]) -> str:
@@ -1269,13 +1271,16 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
             return _result(
                 "no_matching_process", "possible", reported,
                 "No spans arrived from the scope's exact service and environment. Either no running process "
-                "matches it, or a matching process has been idle or sends only logs, which fetches the "
-                "configuration without sending spans. From this shell's settings the process reports %s." % identity,
+                "matches it, a matching process has been idle or sends only logs, which fetches the "
+                "configuration without sending spans, or a matching process's code passes observations=False "
+                "to struct.init(), so it never fetches it. From this shell's settings the process reports %s."
+                % identity,
                 "Send one new request that runs the observed function, then re-run 'struct observations "
                 "verify <scope-id> --since 15m'. If it still shows no_data_yet and no spans arrive from that "
                 "service and environment, check that the service's STRUCT_INGEST_KEY is a key this Struct "
-                "issued (Struct drops telemetry sent with any other key), then make the service report the "
-                "scope's exact service name and environment and restart it.",
+                "issued (Struct drops telemetry sent with any other key) and that its struct.init() call "
+                "doesn't pass observations=False. Only then make the service report the scope's exact "
+                "service name and environment, and restart it.",
             )
         if service_telemetry == "seen":
             return _result(

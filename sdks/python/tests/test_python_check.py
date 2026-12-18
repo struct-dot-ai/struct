@@ -601,6 +601,14 @@ def test_a_quoted_marker_value_keeps_its_whitespace(requirement, parsed):
     ("wrapt[a b]>=1.0", ("wrapt", "unreadable")),
     ("wrapt[ extra , other_2 ]>=1.0", ("wrapt", ">=1.0")),
     ("wrapt[]>=1.0", ("wrapt", ">=1.0")),
+    ("wrapt~=1", ("wrapt", "unreadable")),
+    ("wrapt>=1.0+local", ("wrapt", "unreadable")),
+    ("wrapt<=1.*", ("wrapt", "unreadable")),
+    ("wrapt~=1.0", ("wrapt", "~=1.0")),
+    ("wrapt==1.0+local", ("wrapt", "==1.0+local")),
+    ("wrapt!=1.0+local", ("wrapt", "!=1.0+local")),
+    ("wrapt.>=99", ("wrapt", "unreadable")),
+    ("wrapt>=\u00a099", ("wrapt", "unreadable")),
 ])
 def test_a_malformed_specifier_is_unreadable_never_rewritten(requirement, parsed):
     assert check.parse_requirement(requirement, LINUX_312) == parsed
@@ -1128,6 +1136,40 @@ def test_an_absent_dependency_counts_only_when_its_marker_holds(healthy_site, ow
     assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
     if verdict == "undetermined":
         assert "example-helper unreadable" in found["reason"] and "not installed" in found["reason"]
+
+
+@needs_capture
+@pytest.mark.parametrize("owner", ["struct-sdk", "opentelemetry-api"])
+@pytest.mark.parametrize(("requirement", "installed", "verdict"), [
+    ("example-helper~=1", None, "undetermined"),
+    ("example-helper>=1.0+local", None, "undetermined"),
+    ("example-helper~=1.0", None, "import_incompatible"),
+    ("example-helper>=1.0", None, "import_incompatible"),
+    ("example-helper==1.0+local", None, "import_incompatible"),
+    ("example-helper~=1", "1.2", "undetermined"),
+    ("example-helper~=1.0", "1.2", "ready"),
+    ("example-helper>=1.0", "1.2", "ready"),
+    ("example-helper==1.0+local", "1.0+local", "ready"),
+])
+def test_an_undefined_comparison_is_unreadable_whether_or_not_installed(healthy_site, owner, requirement, installed, verdict):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: opentelemetry-api>=1.0\n")
+    _dist(site, "opentelemetry-api", "1.46.1")
+    if installed:
+        _dist(site, "example-helper", installed)
+    owned = site / ("struct_sdk-0.5.32.dist-info" if owner == "struct-sdk" else "opentelemetry_api-1.46.1.dist-info")
+    (owned / "METADATA").write_text((owned / "METADATA").read_text() + "Requires-Dist: %s\n" % requirement)
+    done = _check(project, str(site), "--json")
+    assert (json.loads(done.stdout)["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
+
+
+def test_zero_spans_check_the_opt_out_before_the_identity():
+    found = check.diagnose(facts(WORKING, key="api_key"), reported="no_data_yet", service_telemetry="absent")
+    assert "passes observations=False" in found["why"]
+    recovery = found["recovery"]
+    assert recovery.startswith("Send one new request")
+    assert recovery.index("observations=False") < recovery.index("exact service name and environment")
 
 
 def test_spans_seen_do_not_confirm_a_current_matching_process():
