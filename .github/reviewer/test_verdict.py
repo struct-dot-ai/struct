@@ -195,7 +195,7 @@ class PolicyTests(unittest.TestCase):
             move.update(additions=501, deletions=500,
                         patch="@@ -1,500 +1,501 @@\n" + "-old\n" * 500 + "+new\n" * 501)
             data = snapshot(files=[move], moved_lines={move["filename"]: 900})
-            self.assertIn("1,001 changed lines", evaluate(self.result, data)["summary"])
+            self.assertIn("1001 changed lines", evaluate(self.result, data)["summary"])
 
     def test_mixed_paths_exclude_verified_prose_only(self):
         for lines, expected in ((999, "APPROVE"), (1000, "COMMENT")):
