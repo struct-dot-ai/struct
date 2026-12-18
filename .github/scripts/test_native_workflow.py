@@ -42,22 +42,51 @@ class NativeWorkflowTests(unittest.TestCase):
                 self.assertEqual(JOBS[job]["if"], f"toJSON(inputs.{family}) != 'false'")
         for job in ("verify", "verify-musl"):
             self.assertCountEqual(JOBS[job]["needs"], ["fallback", "native"])
-        self.assertCountEqual(JOBS["check-dist"]["needs"], ["fallback", "native", "native-macos"])
-        self.assertCountEqual(JOBS["verify-gems"]["needs"], ["generic", "cross"])
-        self.assertEqual(LOCKS["needs"], "verify-gems-macos")
         self.assertCountEqual(
-            JOBS["receipt"]["needs"], ["ruby-tests", "verify-gems", "verify-gems-macos", "lockfile"]
+            JOBS["check-dist"]["needs"], ["fallback", "native", "native-macos", "native-macos-intel"]
         )
+        self.assertCountEqual(JOBS["verify-gems"]["needs"], ["generic", "cross"])
+        self.assertCountEqual(LOCKS["needs"], ["verify-gems-macos", "verify-gems-macos-intel"])
+        self.assertCountEqual(
+            JOBS["receipt"]["needs"],
+            ["ruby-tests", "verify-gems", "verify-gems-macos", "verify-gems-macos-intel", "lockfile"],
+        )
+        # These also run after a skipped Intel job, but never after a failure or a skipped arm64 job.
+        for job, required in (("check-dist", "native-macos"), ("lockfile", "verify-gems-macos"),
+                              ("receipt", "lockfile")):
+            self.assertEqual(
+                JOBS[job]["if"],
+                f"${{{{ !cancelled() && !failure() && needs.{required}.result == 'success' }}}}",
+            )
+
+    def test_pull_requests_skip_the_intel_mac(self):
+        self.assertEqual(CONFIG["env"]["INTEL_MAC"], "${{ github.event_name != 'pull_request' }}")
+        intel = {job: config for job, config in JOBS.items() if "macos-15-intel" in str(config.get("strategy"))}
+        self.assertEqual(sorted(intel), ["native-macos-intel", "qualify-macos-intel", "verify-gems-macos-intel"])
+        for job, config in intel.items():
+            self.assertTrue(job.endswith("-intel"))
+            self.assertTrue(config["if"].endswith("github.event_name != 'pull_request'"), job)
+        self.assertIn('[ "$INTEL_MAC" = true ] || skip=(--skip-platform macosx_11_0_x86_64)',
+                      step("check-dist", "Require the exact wheel set")["run"])
+        self.assertIn('[ "$INTEL_MAC" = true ] || unchecked=(x86_64-darwin)',
+                      step("receipt", "Write the receipt")["run"])
 
     def test_macs_start_after_the_same_work_passes_on_linux(self):
         for linux, mac, needs in (
             ("native", "native-macos", ["fallback", "native"]),
-            ("qualify", "qualify-macos", "qualify"),
+            ("native", "native-macos-intel", ["fallback", "native"]),
+            ("qualify", "qualify-macos-intel", "qualify"),
             ("verify-gems", "verify-gems-macos", "verify-gems"),
+            ("verify-gems", "verify-gems-macos-intel", "verify-gems"),
         ):
             with self.subTest(job=mac):
                 self.assertEqual(JOBS[mac]["needs"], needs)
-                self.assertEqual(JOBS[mac].get("if"), JOBS[linux].get("if"))
+                event = "github.event_name != 'pull_request'"
+                self.assertEqual(
+                    JOBS[mac].get("if"),
+                    " && ".join(filter(None, (JOBS[linux].get("if"), event))) if mac.endswith("-intel")
+                    else JOBS[linux].get("if"),
+                )
                 self.assertEqual(JOBS[mac].get("env"), JOBS[linux].get("env"))
                 self.assertEqual(JOBS[mac]["timeout-minutes"], JOBS[linux]["timeout-minutes"])
                 self.assertIs(JOBS[mac]["steps"], JOBS[linux]["steps"])
@@ -65,9 +94,9 @@ class NativeWorkflowTests(unittest.TestCase):
                 runners = [entry.get("runner") or entry["target"]["runner"] for entry in matrix["include"]]
                 self.assertTrue(runners and all(runner.startswith("macos-") for runner in runners), runners)
         for job, config in JOBS.items():
-            if job.endswith("-macos"):
+            if job.endswith(("-macos", "-macos-intel")):
                 continue
-            self.assertNotIn("macos-", str({key: value for key, value in config.items() if key != "steps"}), job)
+            self.assertNotIn("macos-", str((config["runs-on"], config.get("strategy"))), job)
 
     def test_both_locks_for_every_linux_target_and_minor(self):
         matrix = LOCKS["strategy"]["matrix"]
@@ -85,11 +114,16 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(download["path"], "locks")
 
     def test_frozen_installs(self):
-        cases = [("", "")]
+        cases = [(True, "", "")]
         for failure in ("missing", "remote", "checksum", "install"):
-            cases.extend((failure, mac) for mac in MACS)
-        for failure, broken in cases:
-            with self.subTest(failure=failure, mac=broken), tempfile.TemporaryDirectory() as tmp:
+            cases.extend((True, failure, mac) for mac in MACS)
+        # Without the Intel Mac, only the arm64 lockfile is checked.
+        cases += [(False, "", ""), (False, "missing", "x86_64-darwin"), (False, "install", "x86_64-darwin"),
+                  (False, "missing", "arm64-darwin")]
+        for intel, failure, broken in cases:
+            checked = MACS if intel else ("arm64-darwin",)
+            fails = bool(failure) and broken in checked
+            with self.subTest(intel=intel, failure=failure, mac=broken), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 gems = root / "repo/gems"
                 gems.mkdir(parents=True)
@@ -107,7 +141,7 @@ class NativeWorkflowTests(unittest.TestCase):
                     (lock / "Gemfile.lock").write_text(
                         f"  remote: {remote}\nCHECKSUMS\n  {name} (1)\n"
                     )
-                    if problem in ("", "install"):
+                    if problem in ("", "install") and mac in checked:
                         installs[mac] = lock
 
                 # Record each invocation and simulate failure on either container.
@@ -123,14 +157,15 @@ esac
                     ["bash", "-e", "-c", LOCKS["steps"][-1]["run"]],
                     cwd=root, capture_output=True, text=True,
                     env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", IMAGE="ruby:3.4-alpine",
-                             RUBY_MINOR="3.4", GEM_DIR="ruby", FAIL_MAC=broken if failure == "install" else ""),
+                             RUBY_MINOR="3.4", GEM_DIR="ruby", INTEL_MAC=str(intel).lower(),
+                             FAIL_MAC=broken if failure == "install" else ""),
                 )
-                self.assertEqual(run.returncode == 0, not failure, run.stderr)
+                self.assertEqual(run.returncode == 0, not fails, run.stderr)
                 for mac in MACS:
-                    self.assertIn(f"Checking {mac} on ", run.stdout)
-                if broken:
+                    (self.assertIn if mac in checked else self.assertNotIn)(f"Checking {mac} on ", run.stdout)
+                if fails:
                     self.assertIn(f"failed for {broken} on ", run.stdout)
-                calls = (root / "calls").read_text()
+                calls = (root / "calls").read_text() if (root / "calls").exists() else ""
                 self.assertEqual(calls.count("run --rm"), len(installs))
                 self.assertEqual(calls.count("BUNDLE_FROZEN=true"), len(installs))
                 self.assertEqual(calls.count("bundle exec ruby /check.rb --expect native"), len(installs))
@@ -142,7 +177,8 @@ esac
 
     def test_each_mac_installs_its_own_wheels_on_every_supported_python(self):
         native = JOBS["native-macos"]
-        macs = [entry["runner"] for entry in native["strategy"]["matrix"]["include"]]
+        macs = [entry["runner"] for job in ("native-macos", "native-macos-intel")
+                for entry in JOBS[job]["strategy"]["matrix"]["include"]]
         self.assertEqual(macs, ["macos-15", "macos-15-intel"])
         built = native["steps"][1]["with"]["python-version"].split()
         install = step("native", "Install from the macOS and fallback wheels and check the wheel each Python picked")
@@ -160,7 +196,8 @@ esac
         self.assertEqual(matrix["ruby"], MINORS)
         self.assertFalse([target for target in matrix["target"] if "darwin" in target["name"]])
         self.assertEqual(
-            [(entry["ruby"], entry["target"]["name"]) for entry in MAC_GEMS["strategy"]["matrix"]["include"]],
+            [(entry["ruby"], entry["target"]["name"]) for job in ("verify-gems-macos", "verify-gems-macos-intel")
+             for entry in JOBS[job]["strategy"]["matrix"]["include"]],
             [("all", mac) for mac in MACS],
         )
         rubies = [s for s in GEMS["steps"] if s.get("uses", "").startswith("ruby/setup-ruby@")]

@@ -47,4 +47,9 @@ alongside the pure-Python fallback wheel, in a fresh environment for each suppor
 Python. Each Python must pick the compiled wheel. One gem job per Mac checks every
 supported Ruby minor in turn, each Ruby with its own gems and Bundler. It keeps going
 after a failure, so one run reports every minor that fails. Linux installs keep one job
-per interpreter or Ruby minor.
+per interpreter or Ruby minor. Pull requests skip the Intel Mac: its wheel build and
+install checks, Intel native qualification and the Intel gem checks. The wheel set check
+and the gem receipt then accept the set without them, and the receipt lists
+`x86_64-darwin` under `unchecked_platforms`. Pushes to main, merge groups, releases and
+manual runs include the Intel Mac, so every commit that can be released has passed on
+it.
