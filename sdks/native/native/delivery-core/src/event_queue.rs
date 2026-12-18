@@ -1902,16 +1902,15 @@ impl EventQueue {
             return None;
         }
         let mut leases = self.leases.lock().ok()?;
-        let (_, published, _) = self.ring.published();
+        let (read, published, _) = self.ring.published();
         leases.flush_through = leases.flush_through.max(published);
+        // Everything before this has settled: what `wait` looks at.
+        let ring_settled = leases
+            .in_flight
+            .first_key_value()
+            .map_or(read, |(first, _)| read.min(*first));
         // Under `leases`, so concurrent marks take their two snapshots in one order.
-        let token = self.mark_health(published, |position| {
-            self.ring.published().0 >= position
-                && leases
-                    .in_flight
-                    .first_key_value()
-                    .is_none_or(|(first, _)| *first >= position)
-        });
+        let token = self.mark_health(published, ring_settled);
         self.wake.notify_all();
         drop(leases);
         usize::try_from(token).ok()

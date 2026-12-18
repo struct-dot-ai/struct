@@ -82,6 +82,7 @@ const MARKS: usize = 1024;
 
 /// `mark` tokens made while the lane's offered count was `health`, from `first` to `last`.
 /// Both parts of a token only grow, so every token in that range has this health part.
+#[derive(Clone, Copy)]
 struct Run {
     first: u64,
     last: u64,
@@ -91,7 +92,8 @@ struct Run {
 /// A batch being built, or built and not yet settled.
 struct Lease {
     count: usize,
-    /// Still being framed: no sender holds it yet, so its records are the lane's to count.
+    /// Still being framed or compressed: no sender holds it yet, so its records are the lane's
+    /// to count.
     framing: bool,
 }
 
@@ -105,10 +107,10 @@ struct State {
     leased_bytes: usize,
     /// Recent `mark` tokens, oldest first, in runs of equal health parts.
     marks: VecDeque<Run>,
-    /// Every token at or below this had its whole snapshot settled when its run was forgotten.
+    /// Every token at or below this names a snapshot that has settled.
     settled_through: u64,
-    /// The last token and health part of the newest run forgotten before it settled.
-    forgotten: Option<(u64, u64)>,
+    /// The newest run forgotten before all of it settled.
+    forgotten: Option<Run>,
     /// The plan slots that records waiting or being framed name, with how many name each. The
     /// plan table frees none of them, even once their binding is gone.
     pinned: BTreeMap<u32, usize>,
@@ -403,7 +405,10 @@ impl EventQueue {
                     if due {
                         let records = self.lease_health(&mut state);
                         drop(state);
-                        if let Some(batch) = self.build_health(lane, records) {
+                        if let Some(batch) = self
+                            .build_health(lane, records)
+                            .and_then(|batch| Self::claim_health(lane, batch))
+                        {
                             return Some(batch);
                         }
                         continue;
@@ -537,11 +542,12 @@ impl EventQueue {
             lane.count("encode_failed", kept.len());
             return None;
         };
+        // Still the lane's while it is compressed: `claim_health` hands it to the sender.
         state.in_flight.insert(
             first,
             Lease {
                 count: kept.len(),
-                framing: false,
+                framing: true,
             },
         );
         lane.wake.notify_all();
@@ -562,6 +568,32 @@ impl EventQueue {
                 if batch.settle(true) {
                     lane.count("encode_failed", batch.count);
                 }
+                None
+            }
+        }
+    }
+
+    /// Hands a built and compressed batch to its sender, as the ring's `claim` does: under the
+    /// lane's lock, only while its lease survives and shutdown has not given up on the lane.
+    /// The deadline counted a lease it ended; one shutdown left in place is counted here, once.
+    fn claim_health(lane: &HealthLane, batch: HealthBatch) -> Option<HealthBatch> {
+        let mut state = lane.state.lock().ok()?;
+        let abandoned = state.abandoned;
+        match state.in_flight.get_mut(&batch.first) {
+            Some(lease) if !abandoned => {
+                lease.framing = false;
+                drop(state);
+                Some(batch)
+            }
+            Some(_) => {
+                state.in_flight.remove(&batch.first);
+                lane.wake.notify_all();
+                drop(state);
+                lane.count("shutdown_abandoned", batch.count);
+                None
+            }
+            None => {
+                drop(state);
                 None
             }
         }
@@ -625,8 +657,8 @@ impl EventQueue {
         lane.count("shutdown_abandoned", queued);
     }
 
-    /// At the shutdown deadline: also ends every health lease. A batch still being framed never
-    /// reached a sender, so the lane counts its records `shutdown_abandoned`. Returns the records
+    /// At the shutdown deadline: also ends every health lease. A batch still being framed or
+    /// compressed never reached a sender, so the lane counts its records `shutdown_abandoned`. Returns the records
     /// of the batches senders hold, which delivery counts `shutdown_abandoned`. Neither the
     /// framing nor the sender, when it returns, counts them again.
     pub fn abandon_claimed_health(&self) -> usize {
@@ -656,9 +688,9 @@ impl EventQueue {
     /// `mark`'s token for the ring position `published`: with the lane on, a flush also covers
     /// every health record offered so far, and the token adds their count. Both parts only
     /// grow, so a token names one snapshot of both, which the lane remembers for `wait`.
-    /// `ring_settled(position)` tells whether the ring has settled everything before
-    /// `position`, for a run the lane forgets. Without the lane, the ring position itself.
-    pub(super) fn mark_health(&self, published: u64, ring_settled: impl Fn(u64) -> bool) -> u64 {
+    /// `ring_settled` is the ring position everything before which has settled. Without the
+    /// lane, the ring position itself.
+    pub(super) fn mark_health(&self, published: u64, ring_settled: u64) -> u64 {
         let Some(lane) = self.health.get() else {
             return published;
         };
@@ -673,13 +705,17 @@ impl EventQueue {
             _ => {
                 if state.marks.len() >= MARKS {
                     if let Some(oldest) = state.marks.pop_front() {
-                        let settled = ring_settled(oldest.last.saturating_sub(oldest.health))
-                            && state.pending_from() >= oldest.health;
-                        if settled {
-                            state.settled_through = state.settled_through.max(oldest.last);
-                        } else {
-                            state.forgotten = Some((oldest.last, oldest.health));
+                        // What has settled of the run forgotten before and of this one stays
+                        // settled; the rest of this one is remembered in their place.
+                        let health_settled = state.pending_from();
+                        for run in state.forgotten.take().into_iter().chain([oldest]) {
+                            let ring_through = ring_settled.saturating_add(run.health);
+                            if health_settled >= run.health && ring_through >= run.first {
+                                state.settled_through =
+                                    state.settled_through.max(run.last.min(ring_through));
+                            }
                         }
+                        state.forgotten = (oldest.last > state.settled_through).then_some(oldest);
                     }
                 }
                 state.marks.push_back(Run {
@@ -694,10 +730,11 @@ impl EventQueue {
     }
 
     /// What `wait(token)` waits for: the ring position, and the health records numbered below
-    /// the second part. A remembered token's parts are exact. A forgotten one waits for nothing
-    /// when its run had settled; otherwise for no more than a later snapshot's parts, each at
-    /// most the token. A token above every mark was never made: it is taken as a ring position,
-    /// with every health record offered so far.
+    /// the second part. A token in a remembered run, or in the run last forgotten, is exact. A
+    /// token at or below `settled_through` waits for nothing. Any other forgotten token waits
+    /// for no more than the snapshot that begins the next run it knows, each part at most the
+    /// token. A token above every mark was never made: it is taken as a ring position, with
+    /// every health record offered so far.
     pub(super) fn mark_targets(&self, token: u64) -> (u64, Option<u64>) {
         let Some(lane) = self.health.get() else {
             return (token, None);
@@ -709,18 +746,16 @@ impl EventQueue {
             return (0, Some(0));
         }
         let at = state.marks.partition_point(|run| run.last < token);
-        match state.marks.get(at) {
+        let run = state
+            .forgotten
+            .filter(|run| token <= run.last)
+            .or_else(|| state.marks.get(at).copied());
+        match run {
             Some(run) if run.first <= token => (token.saturating_sub(run.health), Some(run.health)),
-            Some(run) => {
-                let (last, health) = match state.forgotten {
-                    Some((last, health)) if token <= last => (last, health),
-                    _ => (run.first, run.health),
-                };
-                (
-                    last.saturating_sub(health).min(token),
-                    Some(health.min(token)),
-                )
-            }
+            Some(run) => (
+                run.first.saturating_sub(run.health).min(token),
+                Some(run.health.min(token)),
+            ),
             None => (token, Some(state.next)),
         }
     }
@@ -1170,6 +1205,75 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_that_succeeded_keeps_succeeding_as_more_runs_are_forgotten() {
+        let limits = HealthLimits {
+            records: 4096,
+            bytes: 1 << 22,
+            delay: Duration::ZERO,
+        };
+        let (queue, slot, event) = lane(16, 1, limits);
+        assert!(capture(&queue, &event, 1));
+        queue
+            .take(Duration::from_secs(5))
+            .expect("the ring's batch")
+            .finish();
+        // Health record #0 held by its sender; T covers it.
+        assert!(queue.offer_health(&slot, &condition(&slot, 0)));
+        let held = take(&queue);
+        let t = queue.mark().unwrap();
+        // A run per health record and mark, until T's run is forgotten while #0 is held.
+        for sequence in 1..=i64::try_from(MARKS).unwrap() {
+            assert!(queue.offer_health(&slot, &condition(&slot, sequence)));
+            queue.mark().unwrap();
+        }
+        assert!(!queue.wait(t, Duration::ZERO));
+        EventQueue::finish_health(&held);
+        assert!(queue.wait(t, Duration::ZERO));
+        // Later runs are forgotten with their records still queued; T stays settled.
+        for sequence in 0..3 {
+            assert!(queue.offer_health(&slot, &condition(&slot, 2000 + sequence)));
+            queue.mark().unwrap();
+            assert!(queue.wait(t, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn the_settled_start_of_a_forgotten_run_stays_settled_while_its_later_data_waits() {
+        let limits = HealthLimits {
+            records: 4096,
+            bytes: 1 << 22,
+            delay: Duration::ZERO,
+        };
+        let (queue, slot, event) = lane(16, 1, limits);
+        let settle_ring = |queue: &Arc<EventQueue>| {
+            queue
+                .take(Duration::from_secs(5))
+                .expect("the ring's batch")
+                .finish();
+        };
+        // One run, no health: a settled mark, then a mark over a record still queued.
+        assert!(capture(&queue, &event, 1));
+        let early = queue.mark().unwrap();
+        settle_ring(&queue);
+        assert!(capture(&queue, &event, 2));
+        let late = queue.mark().unwrap();
+        // Enough runs after it that it is forgotten; their health records stay queued.
+        for sequence in 1..=i64::try_from(MARKS).unwrap() {
+            assert!(queue.offer_health(&slot, &condition(&slot, sequence)));
+            queue.mark().unwrap();
+        }
+        assert!(queue.wait(early, Duration::ZERO));
+        assert!(!queue.wait(late, Duration::ZERO));
+        settle_ring(&queue);
+        assert!(queue.wait(late, Duration::ZERO));
+        // The next run forgotten replaces it; both of its marks stay settled.
+        assert!(queue.offer_health(&slot, &condition(&slot, 5000)));
+        queue.mark().unwrap();
+        assert!(queue.wait(early, Duration::ZERO));
+        assert!(queue.wait(late, Duration::ZERO));
+    }
+
+    #[test]
     fn a_queued_health_record_keeps_its_slot_after_the_binding_lets_it_go() {
         let (queue, _, _) = lane(16, 512, LANE);
         let plan =
@@ -1304,6 +1408,48 @@ mod tests {
             );
             assert!(queue.health_pinned_slots().is_empty());
         }
+    }
+
+    #[test]
+    fn a_batch_built_but_not_yet_claimed_is_the_lanes_to_count_at_shutdown() {
+        for deadline in [true, false] {
+            let (queue, slot, _) = lane(16, 512, LANE);
+            assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+            let health = queue.health.get().unwrap();
+            // Framed and compressed, not yet handed to the sender: the state the batch is in
+            // while `gzip` runs and until `claim_health` takes the lane's lock.
+            let records = queue.lease_health(&mut health.state.lock().unwrap());
+            let built = queue.build_health(health, records).expect("built");
+            assert!(!built.body().is_empty());
+            if deadline {
+                // No sender holds it: delivery has nothing to count, the lane counts it.
+                assert_eq!(queue.abandon_claimed_health(), 0);
+            } else {
+                queue.abandon_health();
+            }
+            assert!(EventQueue::claim_health(health, built).is_none());
+            if !deadline {
+                assert_eq!(queue.abandon_claimed_health(), 0);
+            }
+            let stats = queue.stats();
+            assert_eq!(
+                (
+                    stats["health_shutdown_abandoned"],
+                    stats["health_queued_records"],
+                    stats["health_in_flight_records"],
+                    stats["abandoned_leases"],
+                ),
+                (1, 0, 0, 0),
+                "deadline: {deadline}"
+            );
+        }
+        // Claimed, it is the sender's: the deadline returns its records to delivery.
+        let (queue, slot, _) = lane(16, 512, LANE);
+        assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+        let held = take(&queue);
+        assert_eq!(queue.abandon_claimed_health(), 1);
+        assert_eq!(queue.stats()["health_shutdown_abandoned"], 0);
+        assert!(!held.settle(true));
     }
 
     #[test]
