@@ -144,9 +144,10 @@ carry its trailer like any other batch. A host that does not turn the lane on ke
 senders and no health sender.
 
 Health batches have no send gate. A host's withdrawal, permit and first-write fence govern captured
-data only, so health still reports while the data it describes is withheld. The lane's refusals
-are counted in its own `health_*` counts and against the record's definition in the trailer, not
-in the ring's admission refusals a host reports on its configuration request. Delivery status
+data only, so health still reports while the data it describes is withheld. The lane's refusals,
+and any record lost because its batch can't be built (`encode_failed`), are counted in its own
+`health_*` counts and against the record's definition in the trailer, not in the ring's admission
+refusals a host reports on its configuration request. Delivery status
 counts the health sender's latest success or failure with the data senders', ordered by when each
 happened.
 

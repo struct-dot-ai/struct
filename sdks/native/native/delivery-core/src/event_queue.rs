@@ -375,14 +375,15 @@ struct Compact {
     metrics: std::sync::OnceLock<Arc<crate::metrics::owner::Metrics>>,
     /// Only the batcher touches it, holding `taker`. Boxed: most queues never carry metrics.
     metric_batching: Box<Mutex<MetricBatching>>,
-    #[cfg(test)]
+    /// Test surface: no OS random bytes for a batch seed while set.
+    #[cfg(any(test, feature = "adapter-test-surface"))]
     no_seed: AtomicBool,
 }
 
 impl Compact {
     /// Sixteen bytes from the OS for one batch's seed.
     fn seed(&self) -> Option<[u8; 16]> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "adapter-test-surface"))]
         if self.no_seed.load(Ordering::Relaxed) {
             return None;
         }
@@ -553,7 +554,7 @@ impl EventQueue {
                 rotation: AtomicUsize::new(0),
                 metrics: std::sync::OnceLock::new(),
                 metric_batching: Box::default(),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "adapter-test-surface"))]
                 no_seed: AtomicBool::new(false),
             },
             ring,
