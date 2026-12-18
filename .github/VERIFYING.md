@@ -114,7 +114,8 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   qualification too, so a release commit has passed it. For a PR only under
   `sdks/native/ruby/` the selector requests only gems. The native workflow runs both
   wheels and gems otherwise.
-- Server crates run Rust, database and license checks. Shared codec, language, toolchain
-  and CI inputs run the full suite.
+- Server crates and the root `Cargo.lock` run Rust, database and license checks. The native
+  SDK keeps its own lock in `sdks/native/native`. Shared codec, language, toolchain and CI
+  inputs run the full suite. `CODEOWNERS` changes run only the scope checks.
 
 A selected job must succeed. CI Status also checks that every other job was skipped.
