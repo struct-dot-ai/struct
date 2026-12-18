@@ -996,8 +996,10 @@ struct Lane<B> {
     batches: VecDeque<(u64, Option<B>)>,
     bytes: usize,
     parked: Option<B>,
-    /// Whether the event writer was last told this partition's window is full.
-    full: bool,
+    /// Whether the newest batch started was queued more than [`settings::BEHIND_AFTER`] before.
+    behind: bool,
+    /// What the event writer was last told: whether this partition's window is full, and behind.
+    told: (bool, bool),
 }
 
 impl<B> Default for Lane<B> {
@@ -1006,7 +1008,8 @@ impl<B> Default for Lane<B> {
             batches: VecDeque::new(),
             bytes: 0,
             parked: None,
-            full: false,
+            behind: false,
+            told: (false, false),
         }
     }
 }
@@ -1028,21 +1031,28 @@ impl<B: Batch> Lane<B> {
 
     /// Count `batch` in flight as the loop's `id`th.
     fn start(&mut self, batch: &B, id: u64) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| u64::try_from(now.as_millis()).unwrap_or(u64::MAX));
+        let queued = batch.origin().arrival_time_unix_ms;
+        self.behind = queued > 0
+            && u128::from(now.saturating_sub(queued)) > settings::BEHIND_AFTER.as_millis();
         self.bytes += batch.payload().len();
         self.batches.push_back((id, None));
     }
 
     /// Tell the event writer whether `partition`'s window is full: its batches in flight reach the
-    /// window's count or bytes, or a batch waits for room. While it is, a group holding one of its
-    /// batches is inserted at once, since nothing later of the partition is acknowledged before.
+    /// window's count or bytes, or a batch waits for room; and whether the partition is behind
+    /// ([`crate::combine::Combiner::window_full`]).
     fn report(&mut self, partition: u64, window: Window, typed: &TypedWriter) {
         let full = self.parked.is_some()
             || self.batches.len() >= window.per_partition
             || self.bytes >= window.bytes_per_partition;
-        if full != self.full {
-            self.full = full;
+        let told = (full, full && self.behind);
+        if told != self.told {
+            self.told = told;
             if let Some(combiner) = typed.clickhouse.combiner() {
-                combiner.window_full(partition, full);
+                combiner.window_full(partition, full, told.1);
             }
         }
     }

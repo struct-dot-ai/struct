@@ -16,6 +16,11 @@ pub const ALERT_AFTER: Duration = Duration::from_secs(300);
 pub const DEAD_LETTERS_PER_MINUTE: u32 = 1_000;
 /// How often the totals line is logged.
 pub const TOTALS_INTERVAL: Duration = Duration::from_secs(60);
+/// A partition is behind while its newest batch started was queued more than this before: the
+/// source holds a backlog, and the combined writer stops closing its groups early
+/// ([`crate::combine::Combiner::window_full`]).
+pub const BEHIND_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Batches of one partition in flight at once, and their bytes (always at least one batch): the
 /// collector's `partition_processing.max_in_flight`. What a restart reads
 /// again behind a batch that fails on every try is at most this.
