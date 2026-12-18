@@ -7464,8 +7464,8 @@ async fn a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settl
 }
 
 /// A copy starting alone (no seeds shared) on a table another copy keeps busy, as a consumer joining
-/// a Kafka group does: its first write waits for its fence (its start plus its 6 s timeout) and
-/// the events inserts that started before it, and not for the other copy's inserts that keep
+/// a Kafka group does: its first write waits for its fence (its making plus the tests' 10 s cap on
+/// attempt deadlines) and the events inserts that started before it, and not for the other copy's inserts that keep
 /// starting after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
@@ -7546,7 +7546,7 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
         still.trim().parse::<u32>().unwrap() > 0,
         "the other copy's inserts still run"
     );
-    // The fence (6 s), then the inserts started before it (each about 3 s).
+    // The fence (10 s), then the inserts started before it (each about 3 s).
     assert!(wrote < Duration::from_secs(20), "{wrote:?}");
     assert_eq!(stored_rows(&admin, 130).await, once_each(2));
     stop.store(true, Ordering::SeqCst);
