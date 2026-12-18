@@ -144,8 +144,10 @@ subtracting planning time is no greater than that planning time, its timing samp
 the next window grows as if no rate were known. When every sample so far is ignored, the next window
 is also no wider than the time it may take allows at the pace the timed windows took, planning
 included: 6 seconds, or half the time left when that is less. That holds at exactly 6 seconds too.
-The rest of the range read at once because its rows are few is held to that pace only when less than
-6 seconds is left. A fixture on ClickHouse reads an hour of 100,000 logs a
+When no timing sample gives a rate, a remainder chosen by row count is read at once only if the
+estimate's planning time plus the first window's time past planning, scaled to the rest's rows, fits
+the window's target; otherwise it uses the same fallback target as every other window. The
+one-minute minimum and the remainder slack still apply. A fixture on ClickHouse reads an hour of 100,000 logs a
 minute, 100 bytes each, through a reader that takes 0.6 seconds to plan a statement and half a
 second for a minute's rows. The newest minute holds no match and the next minute holds four. With a
 3.2 second budget, the first minute and the estimate leave 1.5 seconds. The next window is a minute
@@ -155,8 +157,21 @@ left, it answers in 59.8 seconds. Both return the rows and cursor of a reader wi
 summaries.
 
 An ignored sample also says nothing of what the rest of the range costs, so it never makes the
-rest cheap enough to read at once; only an estimate of at most four times the first window's rows
-does. The same fixture with an estimate that takes 1.2 seconds, longer than the first minute, and
+rest cheap enough to read at once by itself. An estimate of at most four times the first window's
+rows reads the rest at once only when planning plus the first window's time past planning, scaled
+to the rest's rows, fits the time target. A quiet read whose windows are all planning still reads
+its rest at once: the 65,537-encoding span read with ClickHouse held to half a CPU takes 43 reads,
+the slowest 1.06 seconds, where holding every remainder to the fallback took one read past the
+route's 60 seconds (`span_field_states_read_past_65_536_encodings`). A first minute of 100,000
+rows read in 16 seconds, with an estimate of 400,000 rows more that took 9 seconds and 35 seconds left, keeps the next window to the one-minute minimum, about 16
+seconds: 9 seconds of planning and 4 times its 7 seconds of work don't fit, and read at once the
+59 minutes would take about 37 seconds, past the 30 second statement limit
+(`a_remainder_of_few_rows_is_still_bounded_by_the_time_the_first_window_took`). Read from
+ClickHouse through a reader paced at 9 seconds of planning and 70 microseconds a row, over an hour
+whose newest two minutes hold 100,000 logs each and the 58 before them 300,000, a verification's run
+and the query route each read the second minute in 16.8 seconds and finish in 41.9 of their 60 with
+the reference's rows and cursor; with the rest read at once, the run failed at its deadline
+(`a_remainder_of_few_rows_still_keeps_its_window_under_the_statement_limit`). The same fixture with an estimate that takes 1.2 seconds, longer than the first minute, and
 a 20 second budget reads a four-minute second window in 2.64 seconds and finishes in 4.96 seconds,
 through the query route too, with the reference's rows and cursor. Taken as cheap, the remaining
 59 minutes were one window modeled at 30.1 seconds, and the run failed at its budget.
@@ -257,7 +272,11 @@ on `struct.capture.field_states` read the same encoding as the metadata, for spa
 contribution and of several. On ClickHouse, two encodings of eight strings whose IDs share their
 first 8 bytes, next to 20 more whose names take the read past 64 KiB, return the same names and
 values from lists as a read with an expression for each name, raw and through each-new-row checks
-from a cursor, each event once. Two nine-field span encodings sharing a number, the first named by
+from a cursor, each event once. There the first holds a name static that the second captures, and
+both hold another static that none captures, the first with empty text: the captured slot supplies
+the first name, truncated text included, and a null or missing slot leaves it out rather than read
+the static; the other name is the first's empty static. `EXISTS` and `NOT EXISTS` counts on those
+names and on the shared captured name agree in both reads. Two nine-field span encodings sharing a number, the first named by
 its ninth field and the second by a literal with an ordinary ninth field, return the second's field
 states for a span whose ninth field is null, and `EXISTS` and `NOT EXISTS` count it 1 and 0, in
 both kinds of read. The list path numbers an encoding's place in the catalog with 32 bits, as
@@ -352,7 +371,10 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `a_split_array_moves_as_the_one_array_its_pieces_make`,
 `a_split_array_goes_whole_in_one_external_table_and_other_form_reads_as_before`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
-`typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size` and
+`typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size`,
+`typed_reads_of_16_384_event_encodings_stay_under_clickhouse_s_query_size`,
+`typed_reads_of_32_768_event_encodings_stay_under_clickhouse_s_query_size`,
+`typed_reads_of_65_537_event_encodings_stay_under_clickhouse_s_query_size` and
 `typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
 
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)

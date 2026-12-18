@@ -40,8 +40,9 @@
 //! rate does, under the byte cap. When no window gave a rate, the next is also no wider than the
 //! seconds it may take ([`WINDOW_SECONDS`], or half the time left when that is less) allow at the
 //! time the timed windows took a microsecond of range, planning included, or the last one's if more.
-//! The rest read at once because its rows are few is held to that only when less than
-//! [`WINDOW_SECONDS`] is left.
+//! When no timing sample gives a rate, a remainder chosen by row count is read at once only if the
+//! fixed cost and the first window's work past it, scaled to the rest's rows, fit the window's
+//! target; otherwise it uses the same fallback target as every other window.
 //!
 //! When the estimate doesn't say how long it took, the walk can't take the planning off: a rate per
 //! microsecond of range, measured over wide windows, spreads it thin, and a narrower window would
@@ -114,6 +115,9 @@ pub(crate) struct TimeWalk {
     density: Option<f64>,
     fixed_seconds: Option<f64>,
     rest_at_once: bool,
+    /// What reading the rest at once would take: the fixed cost and the first window's work past
+    /// it for each of the rest's rows.
+    rest_seconds: Option<f64>,
 }
 
 impl TimeWalk {
@@ -136,6 +140,7 @@ impl TimeWalk {
             density: None,
             fixed_seconds: None,
             rest_at_once: false,
+            rest_seconds: None,
         }
     }
 
@@ -300,6 +305,9 @@ impl TimeWalk {
         let rows_bound = first_rows
             .checked_mul(REST_ROWS_FACTOR)
             .ok_or_else(|| Refusal::invalid("a window's rows past 128 bits"))?;
+        self.rest_seconds = first.seconds.map(|s| {
+            self.fixed_seconds.unwrap_or(0.0) + self.work(s) * rest_rows as f64 / first_rows as f64
+        });
         self.fixed_rows = Some(first_rows);
         self.density = Some(density);
         self.rest_at_once =
@@ -409,10 +417,10 @@ impl TimeWalk {
             }
         }
         // With every window's time no more than planning: the time each took, its planning
-        // included, still bounds what a window of its range costs. The rest read at once is
-        // bounded by its rows instead, unless time is short.
-        let bounded = total < WINDOW_SECONDS || !self.rest_at_once;
-        if bounded && self.rate(What::Seconds, Per::Microsecond)?.is_none() {
+        // included, still bounds what a window of its range costs. The rest read at once is held
+        // to it too unless the fixed cost and its rows' work at the first window's pace fit.
+        let cheap_rest = self.rest_at_once && self.rest_seconds.is_some_and(|s| s <= total);
+        if !cheap_rest && self.rate(What::Seconds, Per::Microsecond)?.is_none() {
             if let Some(per_us) = self.whole_rate()? {
                 out.push(whole(total / per_us, f64::floor)?);
             }
@@ -1223,7 +1231,8 @@ mod tests {
         // An hour of 100,000 rows a minute at 100 bytes: the first minute took 1.1 s and the
         // estimate of the rest 1.2 s, so the minute's time past planning is nothing and gives no
         // rate. The rest is not read at once on that; with 17.7 s left, quiet windows grow
-        // fourfold. An estimate of rows within four times the first's still reads the rest.
+        // fourfold. An estimate of rows within four times the first's still reads the rest: the
+        // estimate's 1.2 s of planning and no work past it fit the 6 s target.
         for (rest_rows, minutes) in [(5_900_000, 4.0), (400_000, 59.0)] {
             let mut walk = TimeWalk::start(Span::window(at(T), HOUR).unwrap(), true, None);
             walk.next(0, 3, Some(20.0)).unwrap().unwrap();
@@ -1232,6 +1241,25 @@ mod tests {
             let next = walk.next(0, 3, Some(17.7)).unwrap().unwrap();
             assert_eq!(minutes_of(&next), minutes, "{rest_rows} rows");
         }
+    }
+
+    #[test]
+    fn a_remainder_of_few_rows_is_still_bounded_by_the_time_the_first_window_took() {
+        // An hour whose first minute read 100,000 rows and 10 MB in 16 s, and whose estimate of
+        // the rest, 400,000 rows, took 9 s: the minute's time past planning is within its
+        // variation, so it gives no rate. Read at once, 59 such minutes would take about 37 s,
+        // past a statement's 30 s. With 35 s left, the rest is held to the 6 s target at the
+        // 16 s a minute took, as its 9 s of planning and 7 s of work for each 100,000 rows, 37 s,
+        // don't fit it; the next window is the one-minute minimum: 16 s, and the page
+        // can still finish within the call's 60 s.
+        let mut walk = TimeWalk::start(Span::window(at(T), HOUR).unwrap(), true, None);
+        walk.next(0, 3, Some(60.0)).unwrap().unwrap();
+        walk.record(Some(100_000), Some(10_000_000), Some(16.0));
+        walk.estimated(Some(400_000), Some(9.0)).unwrap();
+        let next = walk.next(0, 3, Some(35.0)).unwrap().unwrap();
+        assert_eq!(minutes_of(&next), 1.0);
+        assert!(16.0 * minutes_of(&next) <= 30.0);
+        assert!(16.0 + 9.0 + 16.0 * minutes_of(&next) < 60.0);
     }
 
     #[test]

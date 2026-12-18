@@ -2031,7 +2031,8 @@ fn pair_id(suffix: usize) -> (String, u64) {
 }
 
 /// The eight string fields of the first pair encoding, the second's, and filler `n`'s. The pair
-/// share `pair.shared`, the first's eighth field and the second's first.
+/// share `pair.shared`, the first's eighth field and the second's first. The second's eighth,
+/// `pair.captured`, the first holds static.
 fn pair_names(suffix: usize) -> Vec<String> {
     match suffix {
         1 => (0..7)
@@ -2040,7 +2041,8 @@ fn pair_names(suffix: usize) -> Vec<String> {
             .collect(),
         2 => ["pair.shared".to_string()]
             .into_iter()
-            .chain((1..8).map(|i| format!("pair.second.{i}")))
+            .chain((1..7).map(|i| format!("pair.second.{i}")))
+            .chain(["pair.captured".to_string()])
             .collect(),
         n => (0..8)
             .map(|i| {
@@ -2051,10 +2053,27 @@ fn pair_names(suffix: usize) -> Vec<String> {
     }
 }
 
+/// The static values of pair encoding `suffix`: the first holds `pair.captured`, which the second
+/// captures, and both hold `pair.static`, which none captures, the first with empty text.
+fn pair_statics(suffix: usize) -> Vec<(&'static str, &'static str)> {
+    match suffix {
+        1 => vec![
+            ("pair.captured", "static of the first"),
+            ("pair.static", ""),
+        ],
+        2 => vec![("pair.static", "static of the second")],
+        _ => Vec::new(),
+    }
+}
+
 fn pair_definition(suffix: usize) -> String {
     let fields: Vec<Value> = pair_names(suffix)
         .into_iter()
         .map(|name| json!({"name": name, "type": "string"}))
+        .collect();
+    let statics: Vec<Value> = pair_statics(suffix)
+        .into_iter()
+        .map(|(name, value)| json!({"name": name, "type": "string", "value": value}))
         .collect();
     json!({
         "definition_id": format!("def_pair_{suffix}"),
@@ -2063,7 +2082,7 @@ fn pair_definition(suffix: usize) -> String {
         "kind": "event",
         "output_id": format!("out_pair_{suffix}"),
         "severity": "info",
-        "static": [],
+        "static": statics,
         "version": 1,
     })
     .to_string()
@@ -2076,7 +2095,8 @@ const FILLERS: usize = 20;
 async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists() {
     // Two encodings of eight string fields whose IDs differ only past the eighth byte, so their
     // rows share one `EncodingId`, and 20 more whose 160 names of 150 bytes take a read's
-    // statement past 64 KiB.
+    // statement past 64 KiB. The first holds `pair.captured` static and the second captures it in
+    // its eighth slot; both hold `pair.static`, which none captures, the first with empty text.
     let database = format!("{DATABASE}_sharing");
     let admin = clickhouse_support::fresh(&connection(), &database, true).await;
     let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -2084,19 +2104,28 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
     let (_, number) = pair_id(1);
     assert_eq!(pair_id(2).1, number);
     assert_ne!(pair_id(1).0, pair_id(2).0);
-    // Rows of the shared number, one stored 5 minutes ago and one 5 seconds ago, and one of the
-    // third encoding. Each holds `value(row, slot)` in its eight string slots.
+    // Rows of the shared number, one stored 5 minutes ago and one 5 seconds ago, one of the third
+    // encoding, and three more of the shared number stored 5 minutes ago whose eighth slot is
+    // null, missing and truncated. Each holds `value(row, slot)` in its eight string slots, the
+    // eighth with the state given.
     let value = |row: usize, slot: usize| format!("row {row} slot {slot}");
-    let stored: [(u64, i64); 3] = [(number, 300), (number, 5), (pair_id(3).1, 300)];
+    let stored: [(u64, i64, u8); 6] = [
+        (number, 300, 0),
+        (number, 5, 0),
+        (pair_id(3).1, 300, 0),
+        (number, 300, 2),
+        (number, 300, 1),
+        (number, 300, 8),
+    ];
     let rows: Vec<String> = stored
         .iter()
         .enumerate()
-        .map(|(row, (number, seconds))| {
+        .map(|(row, (number, seconds, eighth))| {
             let specs: Vec<Spec> = (1..=8)
                 .map(|slot| Spec {
                     kind: "string",
                     text: value(row, slot),
-                    state: 0,
+                    state: if slot == 8 { *eighth } else { 0 },
                 })
                 .collect();
             let at = ago(*seconds - row as i64);
@@ -2110,7 +2139,7 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             )
         })
         .collect();
-    let numbers: std::collections::BTreeSet<u64> = stored.iter().map(|(n, _)| *n).collect();
+    let numbers: std::collections::BTreeSet<u64> = stored.iter().map(|(n, ..)| *n).collect();
     let bindings: Vec<String> = numbers
         .iter()
         .map(|n| format!("({n}, {n}, 'pair.obs.{n}', '', 1, NULL, NULL, NULL, now())"))
@@ -2133,19 +2162,34 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         admin.execute(&statement, &[]).await.unwrap();
     }
 
-    // Each name of the shared number reads the slot of the first encoding that carries it: the
-    // first's seven own names and `pair.shared` its eight slots, the second's seven own names its
-    // last seven.
-    let expected = |row: usize| -> BTreeMap<String, String> {
-        let mut attributes: BTreeMap<String, String> = (1..=8)
+    // Each name of the shared number reads the slot of the first encoding that captures it: the
+    // first's seven own names and `pair.shared` its eight slots, the second's six own names and
+    // `pair.captured` its last seven, over the first's static `pair.captured`. A null or missing
+    // eighth slot leaves both eighth names out, never the static; a truncated one keeps its
+    // text. `pair.static`, which none captures, is the first's static, empty.
+    let expected = |row: usize, eighth: u8| -> BTreeMap<String, String> {
+        let mut attributes: BTreeMap<String, String> = (1..=7)
             .map(|slot| (pair_names(1)[slot - 1].clone(), value(row, slot)))
-            .chain((2..=8).map(|slot| (pair_names(2)[slot - 1].clone(), value(row, slot))))
+            .chain((2..=7).map(|slot| (pair_names(2)[slot - 1].clone(), value(row, slot))))
             .collect();
+        if matches!(eighth, 0 | 8) {
+            attributes.insert("pair.shared".into(), value(row, 8));
+            attributes.insert("pair.captured".into(), value(row, 8));
+        }
+        attributes.insert("pair.static".into(), String::new());
         attributes.insert("struct.capture.metadata_version".into(), "1".into());
+        if eighth != 0 {
+            attributes.insert(
+                "struct.capture.field_states".into(),
+                json!({"pair.shared": state_name(eighth)}).to_string(),
+            );
+        }
         attributes
     };
-    assert_eq!(expected(0)["pair.shared"], value(0, 8));
-    assert_eq!(expected(0)["pair.second.1"], value(0, 2));
+    assert_eq!(expected(0, 0)["pair.shared"], value(0, 8));
+    assert_eq!(expected(0, 0)["pair.second.1"], value(0, 2));
+    assert_eq!(expected(0, 0)["pair.captured"], value(0, 8));
+    assert!(!expected(3, 2).contains_key("pair.captured"));
 
     // A read of the pair and one filler builds its map a name at a time; one of every filler
     // builds it from lists.
@@ -2204,7 +2248,14 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             emitted.push(by_uid(rows.rows.iter().map(row_attributes).collect()));
             cursor = rows.cursor;
         }
-        (raw, emitted)
+        let mut counts = Vec::new();
+        for name in ["pair.captured", "pair.shared", "pair.static"] {
+            for filter in [format!("{name} EXISTS"), format!("{name} NOT EXISTS")] {
+                let n = count(&telemetry, now, &filter).await;
+                counts.push((filter, n));
+            }
+        }
+        (raw, emitted, counts)
     };
 
     let since = |rows: Vec<ServerNow>| rows[0].at.clone();
@@ -2214,7 +2265,7 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             .await
             .unwrap(),
     );
-    let (named_raw, named_emitted) = reads(telemetry(1)).await;
+    let (named_raw, named_emitted, named_counts) = reads(telemetry(1)).await;
     let named_sent = assert_statements_fit(&admin, &database, &named_since).await;
     assert!(named_sent.iter().all(|s| s.lists == 0), "{named_sent:#?}");
     let listed_since = since(
@@ -2223,33 +2274,51 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             .await
             .unwrap(),
     );
-    let (listed_raw, listed_emitted) = reads(telemetry(FILLERS)).await;
+    let (listed_raw, listed_emitted, listed_counts) = reads(telemetry(FILLERS)).await;
     let listed_sent = assert_statements_fit(&admin, &database, &listed_since).await;
     assert!(listed_sent.iter().any(|s| s.lists == 1), "{listed_sent:#?}");
 
     assert_eq!(listed_raw, named_raw);
     assert_eq!(listed_emitted, named_emitted);
-    assert_eq!(named_raw.len(), 3);
+    assert_eq!(listed_counts, named_counts);
+    assert_eq!(named_raw.len(), 6);
     let pair_rows: Vec<&BTreeMap<String, String>> = named_raw
         .values()
-        .filter(|a| a.contains_key("pair.shared"))
+        .filter(|a| a.contains_key("pair.first.0"))
         .collect();
     let mut seen: Vec<usize> = pair_rows
         .iter()
         .map(|a| {
-            let row = (0..2)
+            let row = [0, 1, 3, 4, 5]
+                .into_iter()
                 .find(|row| a["pair.first.0"] == value(*row, 1))
                 .unwrap();
-            assert_eq!(**a, expected(row));
+            assert_eq!(**a, expected(row, stored[row].2), "row {row}");
             row
         })
         .collect();
     seen.sort();
-    assert_eq!(seen, [0, 1]);
+    assert_eq!(seen, [0, 1, 3, 4, 5]);
+    // Captured in rows 0, 1 and 5 (truncated), null in 3, missing in 4; every row of the shared
+    // number holds `pair.static`; the third encoding's row holds none of them.
+    let want: Vec<(String, f64)> = [
+        ("pair.captured", 3.0),
+        ("pair.shared", 3.0),
+        ("pair.static", 5.0),
+    ]
+    .into_iter()
+    .flat_map(|(name, n)| {
+        [
+            (format!("{name} EXISTS"), n),
+            (format!("{name} NOT EXISTS"), 6.0 - n),
+        ]
+    })
+    .collect();
+    assert_eq!(named_counts, want);
     let [first, second] = named_emitted.as_slice() else {
         panic!("{named_emitted:?}");
     };
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 5);
     assert_eq!(second.len(), 1);
     let all: BTreeMap<String, BTreeMap<String, String>> = first
         .iter()
@@ -2257,7 +2326,7 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(all, named_raw);
-    assert!(second.values().all(|a| *a == expected(1)));
+    assert!(second.values().all(|a| *a == expected(1, 0)));
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await
