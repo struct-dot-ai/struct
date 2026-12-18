@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use sil_core::{
-    canonical_bytes, check_document, compile_definition, compile_document, parse, validate_schema,
-    Code, Object, Runtime, Severity, Stage, Value,
+    canonical_bytes, check_document, compile_artifact, compile_definition, compile_document, parse,
+    prepare_definition, validate_schema, Code, Object, Runtime, Severity, Stage, Value,
 };
 
 #[test]
@@ -161,6 +161,7 @@ fn compiled_identities_match_the_published_bytes() {
         let runtime = match string(&row, "runtime") {
             "python" => Runtime::Python,
             "node" => Runtime::Node,
+            "rust" => Runtime::Rust,
             _ => continue,
         };
         let name = string(&row, "name");
@@ -181,4 +182,45 @@ fn compiled_identities_match_the_published_bytes() {
         }
     }
     assert!(seen > 0);
+}
+
+#[test]
+fn rust_capture_limits_round_trip_through_stored_artifacts() {
+    let bytes =
+        fs::read(contracts().join("examples/compiler-only/rust-capture-limits.json")).unwrap();
+    let mut compiled = Vec::new();
+    let count = compile_document(&bytes, |observation| {
+        for version in observation.versions {
+            compiled.push((observation.id.clone(), version.definition));
+        }
+    })
+    .unwrap();
+    assert_eq!(count, 5);
+    assert_eq!(compiled.len(), 5);
+    for (id, definition) in &compiled {
+        assert_eq!(definition.runtime, Runtime::Rust, "{id}");
+        let artifact = definition.new_artifact().unwrap().to_value().to_json();
+        assert_eq!(
+            &compile_artifact(artifact.as_bytes()).unwrap(),
+            definition,
+            "{id}"
+        );
+        prepare_definition(artifact.as_bytes()).unwrap();
+
+        let renamed = artifact.replacen(r#""name":"acme.retry."#, r#""name":"acme.renamed."#, 1);
+        assert_ne!(renamed, artifact, "{id}");
+        let problems = prepare_definition(renamed.as_bytes()).unwrap_err();
+        assert_eq!(problems[0].code, Code::InvalidDefinitionArtifact, "{id}");
+
+        let relabelled = artifact.replace(r#""runtime":"rust""#, r#""runtime":"python""#);
+        assert_ne!(relabelled, artifact, "{id}");
+        let problems = prepare_definition(relabelled.as_bytes()).unwrap_err();
+        assert_eq!(problems[0].code, Code::UnsupportedOnRuntime, "{id}");
+
+        let moved = artifact.replacen(r#""action_path":"/"#, r#""action_path":"/moved/"#, 1);
+        assert_ne!(moved, artifact, "{id}");
+        assert!(compile_artifact(moved.as_bytes()).is_err(), "{id}");
+
+        assert!(prepare_definition(artifact.as_bytes()).is_ok(), "{id}");
+    }
 }
