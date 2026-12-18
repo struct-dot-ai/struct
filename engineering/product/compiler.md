@@ -77,3 +77,30 @@ Reporting the name alone leaves the author guessing which candidate to repair.
 See `prepared_metrics_compare_full_names_and_units_with_the_original_diagnostic_paths`.
 
 Verified by: [publication.rs](../../crates/sil-core/tests/publication.rs)
+
+## SIL-CHECK-6 — Accept Rust rules only at a prepared function's boundaries
+
+A `rust` definition names a Cargo target, a module or a type's path, and a function or method. It may
+capture at `enter`, `return` and `unwind`, and a tracked operation starts at `enter` and ends at
+`return` and `unwind`. Arguments are read only at `enter`, as `args['name']`, and the returned value only
+at `return`, as `result`. Each may follow up to 4 named fields, such as `args['self'].config.limit`.
+An `unwind` rule reads start captures and durations. Captures declare `int`, `float`, `bool` or
+`string`: declare an enum as `string` to compare its variant name, and an `Option` as the type it
+holds, testing `None` with `is_null`. Conditions, several captures, events, metrics, spans and span
+updates follow the same rules and limits as Python and Node.
+
+Refuse `locals`, `exception`, `args` after `enter`, key and index steps, and the `location`, `before`,
+`after` and `except` points as `unsupported_on_runtime` at the read or point. This applies inside
+both branches of a conditional read, `present` and `is_null` paths, a definition's `when` and an
+output's `when`. A 5-step read fails the shared path limit first. Compilation checks only the rule's
+shape. A prepared build must still show that each value exists with its declared type, and an accepted
+rule shows neither runtime capture nor delivery. A stored Rust artifact prepares for publication,
+which still refuses it as `rust_not_enrolled`.
+
+See `checks_reads_inside_branches_conditions_and_output_conditions`, `keeps_the_shared_phase_guards`,
+`a_span_update_needs_the_span_its_definition_creates` and
+`accepts_enum_variant_names_as_strings_and_none_as_null`.
+
+Verified by: [rust_profile.rs](../../crates/sil-core/src/rust_profile.rs)
+Verified by: [contract_fixtures.rs](../../crates/sil-core/tests/contract_fixtures.rs#rust_capture_limits_round_trip_through_stored_artifacts)
+Verified by: [compiler.rs](../../crates/struct-api/src/observations/compiler.rs#compiles_and_prepares_every_rust_capture_limits_definition)

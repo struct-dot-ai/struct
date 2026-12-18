@@ -335,6 +335,114 @@ mod tests {
     }
 
     #[test]
+    fn checks_reads_inside_branches_conditions_and_output_conditions() {
+        let read_at = |at: &str, read: &str, when: &str| {
+            format!(
+                r#"{{"target":{METHOD},"at":{{"event":"{at}"}},
+                   "capture":{{"value":{{"read":{read},"type":"string"}}}}{when},
+                   "emit":{{"event":{{"name":"acme.task.read","attributes":{{"task.value":{{"field":"value"}}}}}}}}}}"#
+            )
+        };
+        for (at, read, when, path) in [
+            (
+                "enter",
+                r#"{"if":{"present":{"path":"locals['x']"}},"then":{"literal":"a"},"else":{"literal":"b"}}"#,
+                "",
+                "/capture/value/read/if/present/path",
+            ),
+            (
+                "enter",
+                r#"{"if":{"eq":[1,1]},"then":"args['a']","else":"exception.type"}"#,
+                "",
+                "/capture/value/read/else",
+            ),
+            (
+                "return",
+                r#"{"if":{"is_null":{"path":"args['a']"}},"then":{"literal":"a"},"else":"result"}"#,
+                "",
+                "/capture/value/read/if/is_null/path",
+            ),
+            (
+                "enter",
+                r#""args['a']""#,
+                r#","when":{"is_null":{"path":"args['job']['owner']"}}"#,
+                "/when/is_null/path",
+            ),
+        ] {
+            refuse(&read_at(at, read, when), path);
+        }
+        accept(&read_at(
+            "return",
+            r#"{"if":{"is_null":{"path":"result.status"}},"then":{"literal":"a"},"else":"result.status"}"#,
+            r#","when":{"present":{"path":"result.status"}}"#,
+        ));
+        let counter = |path: &str| {
+            format!(
+                r#"{{"target":{METHOD},"at":{ENTER},"capture":{{"n":{{"read":"args['n']","type":"int"}}}},
+                   "emit":{{"metrics":[{{"type":"counter","name":"acme.task.calls","unit":"{{{{call}}}}","value":1,
+                                       "when":{{"present":{{"path":"{path}"}}}}}}]}}}}"#
+            )
+        };
+        refuse(&counter("locals['x']"), "/emit/metrics/0/when/present/path");
+        accept(&counter("args['n'].count"));
+    }
+
+    fn spanned(event: &str, read: &str) -> String {
+        format!(
+            r#"{{"target":{METHOD},"start":{{"at":{ENTER},"capture":{{"s":{{"read":"args['s']","type":"int"}}}}}},
+               "end":{{"events":["return","unwind"]}},
+               "emit":{{"span":{{"name":"acme.task","kind":"internal","parent":"current"}}}},
+               "on":[{{"at":{{"event":"{event}"}},"capture":{{"v":{{"read":"{read}","type":"int"}}}},
+                      "emit":{{"span_update":{{"target":"observation","attributes":{{"task.v":{{"field":"v"}}}}}}}}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn keeps_the_shared_phase_guards() {
+        refuse_as(
+            &one_read("enter", "result", "string"),
+            Code::ResultUnavailableInPhase,
+            "/capture/value/read",
+        );
+        refuse_as(
+            &one_read("return", "duration_ns", "int"),
+            Code::DurationUnavailableInPhase,
+            "/capture/value/read",
+        );
+        refuse_as(
+            &spanned("unwind", "result"),
+            Code::ResultUnavailableInPhase,
+            "/on/0/capture/v/read",
+        );
+        refuse_as(
+            &spanned("return", "start['missing']"),
+            Code::UnknownStartCapture,
+            "/on/0/capture/v/read",
+        );
+        accept(&spanned("unwind", "start['s']"));
+        accept(&spanned("return", "duration_ns"));
+    }
+
+    #[test]
+    fn a_span_update_needs_the_span_its_definition_creates() {
+        let input = spanned("return", "duration_ns");
+        let compiled =
+            compile_definition(&parse(input.as_bytes()).unwrap(), Runtime::Rust).unwrap();
+        assert_eq!(
+            compiled.output_paths,
+            ["/emit/span", "/on/0/emit/span_update"]
+        );
+        let creator =
+            r#""emit":{"span":{"name":"acme.task","kind":"internal","parent":"current"}},"#;
+        assert!(input.contains(creator));
+        refuse_as(
+            &input.replace(creator, ""),
+            Code::NoOwnedSpan,
+            "/on/0/emit/span_update/target",
+        );
+    }
+
+    #[test]
     fn accepts_a_tracked_operation_from_enter_to_return_and_unwind() {
         accept(&tracked(r#"["return","unwind"]"#, ENDS));
     }
