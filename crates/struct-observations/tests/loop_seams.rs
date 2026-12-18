@@ -800,6 +800,171 @@ async fn one_stall_clock_covers_requests_and_dead_letters_with_no_window() {
     one_stall_clock_covers_requests_and_dead_letters(true).await;
 }
 
+/// Admits the batch's first `initial` letters, then refuses every admission until `from`, on the
+/// runtime's clock, recording when each was asked and the answer.
+struct AdmitFrom {
+    initial: usize,
+    from: tokio::time::Instant,
+    start: tokio::time::Instant,
+    asked: Arc<Mutex<Vec<(u64, bool)>>>,
+}
+
+impl Counts<()> for AdmitFrom {
+    fn admit(&mut self, _: u64, _: &(), _: &'static str) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut asked = self.asked.lock().unwrap();
+        let admitted = asked.len() < self.initial || now >= self.from;
+        asked.push((now.duration_since(self.start).as_secs(), admitted));
+        admitted
+    }
+
+    fn charge(&mut self, _: u64, _: &(), _: &'static str) {}
+
+    fn add(&mut self, _: &(), _: &Processed<'_>) {}
+
+    fn dropped(&mut self, _: &()) {}
+
+    fn log_and_clear(&mut self) {}
+}
+
+/// A batch whose logs request is held until 310 s and whose first dead letter's delivery fails, so
+/// the consumer writes it again itself, waiting for the per-minute allowance, which is refused
+/// until 340 s. One stall clock covers the OTLP wait, the dead letters and the allowance wait:
+/// alerts at 300 and 330 s and then every 30 s, none when the dead letters start, no write while
+/// the allowance is refused, and the batch acknowledged once the letter is written.
+async fn the_allowance_wait_alerts_on_the_batch_stall_clock(unbounded: bool) {
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let stalled = || {
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        text.lines()
+            .filter(|line| line.contains("ERROR") && line.contains("Observation consumer stalled"))
+            .count()
+    };
+    let log: Log = Arc::default();
+    let (release_logs, logs_held) = oneshot::channel();
+    let otlp = FakeOtlp(Script::new(vec![Plan::Hold(logs_held)], 0, &log));
+    let dead_letters = FakeDeadLetters(Script::new(vec![Plan::Answer(false)], 0, &log));
+    let source = FiniteSource {
+        queued: Mutex::new(VecDeque::from([FakeBatch {
+            payload: batch(),
+            partition: 0,
+            offset: 0,
+            skipped: false,
+        }])),
+        log: log.clone(),
+    };
+    let start = tokio::time::Instant::now();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let mut counts = AdmitFrom {
+        initial: 3,
+        from: start + Duration::from_secs(340),
+        start,
+        asked: asked.clone(),
+    };
+    let typed = typed();
+    let looping = async {
+        if unbounded {
+            run::run_window(
+                &source,
+                &NothingPublished,
+                &otlp,
+                &dead_letters,
+                &mut counts,
+                &typed,
+                Window::UNBOUNDED,
+                16 << 20,
+                std::future::pending(),
+            )
+            .await;
+        } else {
+            run::run(
+                &source,
+                &NothingPublished,
+                &otlp,
+                &dead_letters,
+                &mut counts,
+                &typed,
+                std::future::pending(),
+            )
+            .await;
+        }
+    };
+    let written = || {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome,
+                    Outcome::Attempt {
+                        to: "dead letters",
+                        how: "written",
+                        ..
+                    }
+                )
+            })
+            .count()
+    };
+    let sleep_until_second =
+        |second: u64| tokio::time::sleep_until(start + Duration::from_secs(second));
+    let checks = async {
+        for (at, expected) in [(299, 0), (301, 1), (309, 1)] {
+            sleep_until_second(at).await;
+            assert_eq!(stalled(), expected, "alerts by {at} s");
+        }
+        sleep_until_second(310).await;
+        release_logs.send(true).unwrap();
+        for (at, expected) in [(311, 1), (329, 1), (331, 2), (339, 2)] {
+            sleep_until_second(at).await;
+            assert_eq!(stalled(), expected, "alerts by {at} s");
+            assert_eq!(written(), 0, "no write while the allowance is refused");
+            assert!(acknowledged(&log).is_empty());
+        }
+    };
+    futures::future::join(looping, checks).await;
+    let asked = asked.lock().unwrap().clone();
+    let (admitted_at, _) = *asked
+        .iter()
+        .skip(3)
+        .find(|(_, admitted)| *admitted)
+        .expect("the refused letter is admitted again");
+    assert!(asked
+        .iter()
+        .skip(3)
+        .take_while(|(_, admitted)| !admitted)
+        .all(|(at, _)| *at < 340));
+    assert!(admitted_at >= 340, "admitted at {admitted_at} s: {asked:?}");
+    // One alert at 300 and 330 s, then one every 30 s while the allowance was refused.
+    let later = (1..)
+        .map(|n| 330 + 30 * n)
+        .take_while(|at| *at < admitted_at)
+        .count();
+    assert_eq!(stalled(), 2 + later, "admissions asked {asked:?}");
+    assert_eq!(
+        written(),
+        1,
+        "the refused letter written once it was admitted"
+    );
+    assert_eq!(acknowledged(&log), [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_allowance_wait_alerts_on_the_batch_stall_clock_in_the_default_window() {
+    the_allowance_wait_alerts_on_the_batch_stall_clock(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_allowance_wait_alerts_on_the_batch_stall_clock_with_no_window() {
+    the_allowance_wait_alerts_on_the_batch_stall_clock(true).await;
+}
+
 #[tokio::test]
 async fn with_a_finite_bound_dead_letters_wait_until_every_otlp_request_is_acknowledged() {
     let log: Log = Arc::default();
