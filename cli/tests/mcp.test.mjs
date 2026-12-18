@@ -104,6 +104,21 @@ for (const [client, expected] of [
   });
 }
 
+test('Claude install checks execute permission without fs/promises.constants', async () => {
+  const preload = path.join(home, 'legacy-fs.mjs');
+  await writeFile(preload, "import fs from 'node:fs/promises'; delete fs.constants;\n");
+  const env = { PATH: bin, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+  const install = () => json(['mcp', 'install', '--client', 'claude'], env);
+  await fakeClient('claude');
+  await chmod(path.join(bin, 'claude'), 0o600);
+  assert.equal((await install()).data.installed, false);
+  await chmod(path.join(bin, 'claude'), 0o700);
+  const { code, data } = await install();
+  assert.equal(code, 0);
+  assert.equal(data.installed, true);
+  assert.ok((await readFile(path.join(home, 'claude-args'), 'utf8')).includes(MCP_URL));
+});
+
 test('mcp install --client claude accepts its own entry, reports a different one and a failing client', async () => {
   const PATH = `${bin}:${process.env.PATH}`;
   await fakeClient('claude', {
