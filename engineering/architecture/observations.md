@@ -157,7 +157,10 @@ Verified by: [typed_reads.rs](../../crates/struct-api/tests/typed_reads.rs)
 ## OBS-READ-5 — Let ClickHouse flush the server's inserts adaptively
 
 The server uses ClickHouse's asynchronous insert buffer and adaptive timer for individual inserts.
-Combined event groups bypass that buffer (OBS-READ-8). The buffer is written as a part within
+The combined writer's events inserts bypass that buffer: its groups, its repairs and the batches
+it writes outside a group are direct inserts, each refused by ClickHouse once past its deadline
+(OBS-READ-8). An asynchronous insert cannot read its rows through `input()`, which the deadline
+needs. The buffer is written as a part within
 `STRUCT_CLICKHOUSE_FLUSH_MAX_MS` (1 s by default, 1 to 10,000 ms), or as soon as it holds
 `STRUCT_CLICKHOUSE_FLUSH_MAX_BYTES` (64 MiB by default, 16 MiB to 1 GiB). The timer writes sooner when
 inserts are sparse. Other callers of the shared writer keep the fixed 3 s window unless they choose a
@@ -219,7 +222,9 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
-- On first use, the writer waits until ClickHouse holds no insert into this database's events table.
+- On first use, a writer without `SharedSeeds` waits until ClickHouse holds no insert into this
+  database's events table. A writer with one does not wait, because other writers' inserts may never
+  stop; the hook holds any seed whose insert may still be in ClickHouse, an earlier run's included.
   It loads up to 50,000 recent seeds and checks uncached seeds on demand during the retention
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
@@ -232,10 +237,22 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
-- Each events insert attempt carries a `query_id` of its own. On a lost acknowledgement, wait
-  until ClickHouse holds that attempt neither running (`system.processes`) nor queued
-  (`system.asynchronous_inserts`) before checking stored positions: a later partition can still be
-  committing. Other inserts into the table, this writer's or another's, do not hold the wait up.
+- Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
+  and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
+  statement built from its parts with the deadline written only into that condition, so
+  ClickHouse refuses the whole request (code 395) if it starts the query after the deadline, the
+  send time plus the insert timeout. On a result ClickHouse did not give (a timeout or a lost
+  connection), wait until ClickHouse's clock is past the deadline and it holds the attempt neither
+  running (`system.processes`) nor queued (`system.asynchronous_inserts`) before checking stored
+  positions: a later partition can still be committing, and a request held up on its way can
+  still arrive, but stores nothing once refused. After an answer from ClickHouse, wait only for
+  the attempt to leave. Other inserts into the table, this writer's or another's, do not hold the
+  wait up. The attempt keeps its insert permit until it has settled, so a query ClickHouse is still
+  running after its answer timed out counts against the writer's insert bound. Only a response naming the attempt's query ID (`X-ClickHouse-Query-Id`) counts as
+  ClickHouse's answer; any other, such as a proxy's 502 or 504, waits for the deadline. The
+  deadline is set by the writer's clock and enforced by ClickHouse's: ClickHouse ahead by more
+  than the insert timeout refuses attempts (repeated code 395 errors); the writer ahead extends
+  uncertain-attempt waits. Keep both clocks synchronized.
   If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
   When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
@@ -281,10 +298,17 @@ A seed answered `New` or `MaybeStored` belongs to the writer until its insert or
 the writer calls `done`. An answer for a different number of seeds is not used: the writer calls
 `done` for each seed it was given in it, and asks again later, as for `Writing`. Each insert
 attempt of a repair runs to its end in a task of its own, holding the seed and its bytes, so a
-repair whose caller is cancelled gives its seed back only once that attempt has ended. Set
+repair whose caller is cancelled gives its seed back only once that attempt has ended. If an
+insert attempt is dropped after its request may have reached ClickHouse and before its end is
+known, as when the writer's runtime shuts down, the writer does not call `done` for its seeds: the
+hold is the provider's to keep as a stopped writer's. A seed whose grant no attempt has sent yet is
+still given back. Set
 `ClickHouse::sharing` after `combining` and before the writer's first use; it applies to every
 clone. Setting it and starting the writer take one lock, so a clone's first use either starts a
-writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice.
+writer that asks, or makes `sharing` refuse. How the writers agree is the implementation's choice,
+with two duties: a seed it took for a call that failed or was cancelled is its own to release, and
+a hold given to a writer that stopped without calling `done` lasts until that writer's inserts can
+no longer be in ClickHouse.
 
 Without `SharedSeeds`, the same holds within one process: a repair's insert attempt keeps the
 writer's own claim on the seed until the attempt ends, even when the repair is cancelled. A resend
@@ -306,14 +330,33 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `writers_sharing_nothing_store_a_batch_sent_to_both_at_least_once`,
 `an_answer_for_the_wrong_number_of_seeds_gives_back_the_seeds_it_gave`,
 `a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends`,
+`a_seed_taken_alone_gives_back_what_failed_or_miscounted_answers_gave`,
+`a_repair_cancelled_while_taking_its_seed_leaves_the_other_writers_hold`,
+`a_cold_shared_writer_starts_while_other_inserts_keep_the_table_busy`,
+`a_seed_being_marked_done_is_never_granted_as_new`,
+`a_grouped_seed_sent_again_while_its_writer_is_done_with_it_is_stored_once`,
 `sharing_set_on_a_client_applies_to_its_clones`,
 `sharing_and_a_clones_first_use_never_leave_the_seeds_unasked`,
+`sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider`,
 `after_a_handover_a_batch_another_writer_stored_is_not_inserted_again`,
 `a_group_closes_once_one_partitions_share_is_full` and, against ClickHouse,
 `a_batch_resent_to_another_writer_after_a_handover_is_stored_once`,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
-`a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse` and
-`a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`.
+`a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse`,
+`a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`,
+`a_shared_repair_cancelled_between_its_inserts_hands_over_only_once_its_attempt_ends`,
+`a_cold_shared_writer_starts_while_another_insert_is_queued_in_clickhouse`,
+`a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_in_clickhouse`,
+`a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_only_the_gap`,
+`a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
+`a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
+`a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse`,
+`a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
+`a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
+`a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,
+`leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse`,
+`leading_columns_named_like_statement_parts_are_stored_in_clickhouse` and
+`an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [combine.rs](../../crates/struct-observations/src/combine.rs)

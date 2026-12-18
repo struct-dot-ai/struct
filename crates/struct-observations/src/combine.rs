@@ -19,9 +19,11 @@
 //!   the [`Combine::keep`] most recently stored seeds are remembered whatever their age. A batch
 //!   resent after both, more than 300 s after it was stored and behind 10,000 newer batches, can be
 //!   stored again.
-//! - On first use it waits until ClickHouse holds no insert into this database's table, in its
-//!   queue or in progress, then reloads a bounded set of recent seeds and the newest seeds
-//!   regardless of age. On overflow, misses are checked against storage during the retention
+//! - On first use without a [`SharedSeeds`], it waits until ClickHouse holds no insert into this
+//!   database's table, in its queue or in progress, before loading seeds. With one, it loads
+//!   without waiting for the table to go idle: the [`SharedSeeds`] must keep each seed whose
+//!   insert an earlier writer may still commit until that insert can no longer commit. It then
+//!   reloads a bounded set of recent seeds and the newest seeds regardless of age. On overflow, misses are checked against storage during the retention
 //!   window. The writer checks positions for a reloaded seed or a changed set of accepted
 //!   records. One copy inserts any missing rows while the others wait.
 //!   Its original byte reservation covers the entire recovery, including retries.
@@ -256,6 +258,13 @@ pub(crate) struct Keep {
     _hold: Arc<Hold>,
     _taken: Option<Arc<Taken>>,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Keep {
+    /// The seed as the writers sharing the table gave it, if they did.
+    pub(crate) fn taken(&self) -> Option<&Taken> {
+        self._taken.as_deref()
+    }
 }
 
 impl std::fmt::Debug for Recovery {
@@ -759,7 +768,7 @@ async fn serve(
     combine: Combine,
     shared: Option<(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
 ) {
-    load(&clickhouse, &seen, combine).await;
+    load(&clickhouse, &seen, combine, shared.is_some()).await;
     let _ = loaded.send(true);
     let mut carry: Option<Job> = None;
     // How long the last shared check took: it runs before each insert, in this loop, so it comes
@@ -963,20 +972,81 @@ async fn assemble(
     }
 }
 
-/// One events insert attempt, sent by `send` with the query ID it is given. A timeout can leave
-/// later partitions of a block committing after the first are already visible, so after an
-/// uncertain result this waits until ClickHouse no longer holds that attempt, queued or running,
-/// before anything reads its positions. Other inserts into the table, this process's or another
-/// writer's, do not hold it up.
-pub(crate) async fn send_events<F, Fut>(clickhouse: &ClickHouse, send: F) -> Result<(), String>
+/// One events insert attempt: its own query ID, its deadline, and whether its request may be in
+/// ClickHouse. It is marked sent once it holds an insert permit and its request can leave, with a
+/// deadline ClickHouse enforces when the query starts ([`ClickHouse::insert_direct`]), and settled
+/// once its end is known. While it is sent and not settled, the seeds it holds are not given back
+/// ([`Taken`]), so dropping it there, as a runtime shutting down does, leaves them held.
+pub(crate) struct Attempt {
+    pub(crate) query_id: String,
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds since the Unix epoch, by ClickHouse's clock, after which the query is refused.
+    deadline: std::sync::atomic::AtomicU64,
+    /// ClickHouse answered, so the query has ended there.
+    answered: std::sync::atomic::AtomicBool,
+    /// The insert permit the attempt was sent under, held until the attempt has settled: a query
+    /// still running after its answer timed out keeps its slot.
+    permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl Attempt {
+    pub(crate) fn sending(&self, deadline: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.deadline.store(deadline, SeqCst);
+        self.answered.store(false, SeqCst);
+        self.sent.store(true, SeqCst);
+    }
+
+    pub(crate) fn answered(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Keep `permit` until the attempt has settled ([`send_events`]).
+    pub(crate) fn hold(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        *self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permit);
+    }
+}
+
+/// One events insert attempt of the seeds in `taken`, sent by `send`. A timeout can leave later
+/// partitions of a block committing after the first are already visible, and a request held up on
+/// its way can still reach ClickHouse. So after a result ClickHouse did not give, this waits until
+/// ClickHouse's clock is past the attempt's deadline, after which it refuses the request, and it no
+/// longer holds the attempt, queued or running, before anything reads its positions. After an
+/// answer from ClickHouse it waits only for the attempt to leave. Other inserts into the table,
+/// this process's or another writer's, do not hold it up.
+pub(crate) async fn send_events<'t, F, Fut>(
+    clickhouse: &ClickHouse,
+    taken: impl IntoIterator<Item = &'t Taken>,
+    send: F,
+) -> Result<(), String>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Arc<Attempt>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
-    let query_id = attempt_id();
-    let result = send(query_id.clone()).await;
-    if result.is_err() {
-        let sql = attempt_query(&query_id);
+    let attempt = Arc::new(Attempt {
+        query_id: attempt_id(),
+        sent: Arc::default(),
+        deadline: Default::default(),
+        answered: Default::default(),
+        permit: Default::default(),
+    });
+    for taken in taken {
+        taken.follow(&attempt.sent);
+    }
+    let query_id = attempt.query_id.clone();
+    let result = send(attempt.clone()).await;
+    let sent = attempt.sent.load(std::sync::atomic::Ordering::SeqCst);
+    if result.is_err() && sent {
+        let fence = if attempt.answered.load(std::sync::atomic::Ordering::SeqCst) {
+            0
+        } else {
+            attempt.deadline.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let sql = attempt_query(&query_id, fence);
         crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
             let held = clickhouse.select(&sql).await?;
             if held.trim() == "0" {
@@ -987,6 +1057,14 @@ where
         })
         .await;
     }
+    attempt
+        .permit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    attempt
+        .sent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     result
 }
 
@@ -999,11 +1077,13 @@ fn attempt_id() -> String {
     format!("struct-observations-{process:016x}-{count}")
 }
 
-/// Whether ClickHouse still holds the insert `query_id`: running, or queued for an asynchronous
-/// flush.
-fn attempt_query(query_id: &str) -> String {
+/// How many reasons the insert `query_id` may still store rows: 1 while ClickHouse's clock has not
+/// passed `deadline` (milliseconds since the Unix epoch), plus each place ClickHouse holds it,
+/// running or queued for an asynchronous flush. 0 once it can store nothing more.
+fn attempt_query(query_id: &str, deadline: u64) -> String {
     format!(
-        "SELECT (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
+        "SELECT (toUnixTimestamp64Milli(now64(3)) <= {deadline}) + \
+         (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
          (SELECT count() FROM system.asynchronous_inserts WHERE has(entries.query_id, '{query_id}'))"
     )
 }
@@ -1032,12 +1112,13 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         "insert into observation_events (combined)",
         || async move {
             let attempt: reqwest::Body = payload.clone().into();
-            let send = |query_id: String| async move {
+            let send = |sending: Arc<Attempt>| async move {
                 clickhouse
-                    .insert_direct_as(Some(&query_id), typed::EVENTS, columns, native, attempt)
+                    .insert_direct_as(Some(&sending), typed::EVENTS, columns, native, attempt)
                     .await
             };
-            match send_events(clickhouse, send).await {
+            let taken = jobs.iter().filter_map(|job| job.taken.as_ref());
+            match send_events(clickhouse, taken, send).await {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
                     // block cache. Never replay before checking the records.
@@ -1082,11 +1163,16 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         return;
     };
     let now = Instant::now();
+    let mut taken = Vec::with_capacity(group.len());
     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     for job in group {
         seen.acknowledge(job.rows.seed, job.signature, recent.then_some(now));
         let _ = job.claim.send(Some(job.signature));
+        taken.extend(job.taken);
     }
+    drop(seen);
+    // Each seed goes back to the writers sharing the table with the seed cache unlocked.
+    drop(taken);
 }
 
 /// ClickHouse's answer to an asynchronous insert whose every row it dropped as already stored
@@ -1172,7 +1258,13 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
-async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
+///
+/// Alone, the writer first waits until ClickHouse holds no insert into the events table, so the
+/// read sees every row an earlier run of this process sent. With writers sharing the table it
+/// does not: their inserts never stop, and any seed whose insert may still be in ClickHouse, an
+/// earlier run's included, is held by the [`SharedSeeds`] until that insert ends, so the writer
+/// is told to wait for it or to check its stored positions.
+async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sharing: bool) {
     let database = clickhouse.database().to_string();
     let busy = busy_query(&database);
     let limit = RECENT_LIMIT.max(combine.keep);
@@ -1181,12 +1273,14 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine) {
     let started = Instant::now();
     let (mut reloaded, overflow, rebuilding) =
         crate::run::until_ok_since(started, "combined writer: read stored seeds", || async {
-            let busy = clickhouse.select(&busy).await?;
-            if busy.trim() != "0" {
-                return Err(format!(
-                    "{} inserts into the events table still in ClickHouse",
-                    busy.trim()
-                ));
+            if !sharing {
+                let busy = clickhouse.select(&busy).await?;
+                if busy.trim() != "0" {
+                    return Err(format!(
+                        "{} inserts into the events table still in ClickHouse",
+                        busy.trim()
+                    ));
+                }
             }
             // A dense table may exceed the bounded aggregation. Keep
             // malformed responses retryable, but fall back to exact lookups

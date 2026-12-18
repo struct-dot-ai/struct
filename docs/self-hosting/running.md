@@ -61,14 +61,20 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
   `STRUCT_CLICKHOUSE_DATABASE`. It creates that database too if it is missing. The login must be
   allowed to do this, and to read and write the tables.
 - The image is tested with ClickHouse 26.6.8.7, the version it carries inside.
+- Keep the clocks of the Struct host and the ClickHouse host synchronized, for example with NTP.
+  Each Observation events insert, with or without Kafka, carries a deadline set by Struct's clock,
+  the send time plus the 30 s insert timeout, and ClickHouse refuses an insert it starts after that
+  deadline by its own clock. With ClickHouse ahead by more than the insert timeout, every such
+  insert is refused (code 395 in Struct's logs). With Struct ahead, a batch whose insert got no
+  answer waits that much longer before it is checked and written again.
 - The ClickHouse inside the image allows 4000 queries at once (`max_concurrent_queries`), not
   ClickHouse's default of 1000. Buffered inserts stay open through their flush, up to
-  `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Without Kafka, Struct groups Observation
-  events for up to one second by default and inserts each group directly. The ClickHouse flush
-  setting applies only to buffered inserts. Several copies of Struct and other clients sharing
-  ClickHouse can together have more than 1000 queries open. ClickHouse refuses the
-  rest, and Struct sends its refused inserts again. For an outside ClickHouse that takes
-  high rates, set the same in its server configuration, such as a file in
+  `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Struct groups Observation events, for up to
+  one second by default without Kafka and three with it, and inserts each group directly. The
+  ClickHouse flush setting applies only to buffered inserts. Several copies of Struct and other
+  clients sharing ClickHouse can together have more than 1000 queries open. ClickHouse refuses the
+  rest, and Struct sends its refused inserts again. For an outside ClickHouse that takes high rates,
+  set the same in its server configuration, such as a file in
   `/etc/clickhouse-server/config.d/` holding
   `<clickhouse><max_concurrent_queries>4000</max_concurrent_queries></clickhouse>`.
 
@@ -200,11 +206,15 @@ There were six monitors, and failed spans went to each copy in turn for seven mi
 - One copy updated the tables. The others waited for it, then found them up to date.
 - A key made through one copy worked on the others.
 - Every span a copy answered with `200` was stored once, with the one exception below.
-- An Observation batch is stored at least once. A batch an SDK sends again to a different copy,
-  for example after a timeout, can be stored twice: each copy remembers only the batches it
-  stored itself. A batch sent again to the same copy is stored once if it comes within 300 seconds
-  of being stored, or while it is among that copy's 10,000 most recently stored batches. Outside
-  both, it can be stored again.
+- An Observation batch's events are stored at least once. Each copy keeps its own list of batch
+  seeds: the batches it stored, and the newest seeds it read from ClickHouse when it started. A
+  batch an SDK sends again to a different copy, for example after a timeout, can have its events
+  stored twice. A batch sent again to the same copy has its events stored once if it comes within
+  300 seconds of being stored, or while it is among that copy's 10,000 most recently stored
+  batches. Outside both, they can be stored again.
+- An Observation batch's spans are written as inserts of their own, whichever copy writes them.
+  ClickHouse drops a span insert sent again while it is among the span table's last 10,000
+  inserts. Once 10,000 other span inserts have come since, it can be stored again.
 - Each monitor was checked once a minute by one copy, never by two. Each alert was sent once: one
   `firing` alert for each monitor, and one `resolved` alert for each monitor whose failed spans
   stopped.
