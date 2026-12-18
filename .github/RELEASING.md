@@ -42,6 +42,21 @@ receipt. Then rehearse Python against that public dependency.
 
 A stable npm version published with the candidate tag is publicly installable and can satisfy
 version ranges immediately. Verify the candidate tag, integrity and unchanged latest tag.
+Metadata can appear before the archive is downloadable. After npm accepts an upload, the
+workflow checks the exact version up to 40 times, 15 seconds apart, for at most ten minutes.
+It waits for `candidate` and the public archive. Unexpected integrity, archive URL, `latest`
+or downloaded bytes fail verification. A timeout does not mean the version is free.
+
+**Verify npm without publishing again.** Never rerun the publishing job to repeat readback.
+In a clean temporary directory without credentials, verify the original release attempt's
+artifact ID, receipt, checksums, revision, tag and single expected archive as above.
+Set `RUNNER_TEMP` to a new empty directory and save the `latest_before_publish` JSON from
+the job summary as `$RUNNER_TEMP/before.json`. Never use the current tag as the baseline.
+On Linux, run only the reviewed **Verify the public npm candidate without publishing again**
+shell block from `release.yml` with a ten-minute timeout. Record the result separately
+from the original run. If evidence is missing or readback still fails, stop promotion and
+reconcile with npm. Verify provenance and a clean exact-version install before promotion.
+
 For images, verify the OCI archive and boot both architectures before either registry receives
 a copy. Check both destinations before the first write. Two registries cannot update atomically.
 If only one upload succeeds, keep the original archive, manifest, checksums and receipt together.
