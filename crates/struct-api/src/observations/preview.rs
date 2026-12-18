@@ -1988,6 +1988,113 @@ mod tests {
         }
     }
 
+    fn padded(padding: usize) -> String {
+        format!(
+            r#"{{"artifact_format": "sil-definition/1", "requirements": {{"runtime": "python"}},
+                "outputs": [{{"action_path": "/emit/event"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "g"}}, "at": {{"event": "enter"}},
+                    "capture": {{"pad": {{"read": {{"literal": "{}"}}, "type": "string"}}}},
+                    "emit": {{"event": {{"name": "e"}}}}}}}}"#,
+            "x".repeat(padding)
+        )
+    }
+
+    #[test]
+    fn a_call_counter_the_compiler_refuses_is_left_out_and_the_copy_still_counts() {
+        // The compiler refuses a definition over 32 KiB of compact JSON. The call counter is its
+        // copy's definition with the 26-character `observation_preview.calls.` label, so a copy of
+        // exactly 32 KiB fits and its call counter doesn't.
+        let definition = |padding: usize| {
+            member(&Json::parse(&padded(padding)).unwrap(), "definition")
+                .cloned()
+                .unwrap()
+        };
+        let compact = |value: &Json| serde_json::to_string(&value.to_value()).unwrap().len();
+        let copy_size = |padding: usize| {
+            compact(
+                &counter_definition(
+                    &definition(padding),
+                    &["/emit/event".to_owned()],
+                    "preview-d-1",
+                    "big",
+                )
+                .unwrap(),
+            )
+        };
+        let padding = 32 * 1024 - copy_size(0);
+        let call = calls_definition(
+            &definition(padding),
+            "preview-d-1",
+            &preview_calls_label("big"),
+        )
+        .unwrap();
+        assert_eq!(
+            (copy_size(padding), compact(&call)),
+            (32 * 1024, 32 * 1024 + 26)
+        );
+        let document = Json::Object(vec![
+            ("version".to_owned(), text("0.1.0")),
+            ("runtime".to_owned(), text("python")),
+            (
+                "observations".to_owned(),
+                Json::Array(vec![copy_item(
+                    &preview_calls_id("d", 1, "big"),
+                    "Calls of big".to_owned(),
+                    vec![Json::Object(vec![("definition".to_owned(), call)])],
+                )]),
+            ),
+        ]);
+        let refused =
+            super::super::compiler::validate(python_dumps(&document).as_bytes()).unwrap_err();
+        assert_eq!(
+            refused
+                .iter()
+                .map(|problem| problem.code.as_str())
+                .collect::<Vec<_>>(),
+            ["definition_too_large"]
+        );
+        let artifacts: HashMap<String, String> = [
+            ("def_big".to_owned(), padded(padding)),
+            ("def_g".to_owned(), padded(0)),
+        ]
+        .into();
+        let (copy, summary, slots) = built(
+            &[
+                one_change("big", &["def_big"]),
+                one_change("plain", &["def_g"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.big",
+                "observation_preview.d.1.plain",
+                "observation_preview.d.1.observation_preview.calls.plain"
+            ]
+        );
+        assert_eq!(
+            slots, 3,
+            "two counters and the plain Observation's call counter"
+        );
+        assert_eq!(
+            summary
+                .iter()
+                .map(|item| item.preview_observation_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.big",
+                "observation_preview.d.1.plain"
+            ]
+        );
+        for (_, document) in &copy.documents {
+            assert!(super::super::compiler::validate(document.as_bytes()).is_ok());
+        }
+    }
+
     #[test]
     fn call_counters_count_toward_the_document_limit() {
         // One stored definition with a 30 KB capture, shared by many Observations: the copy and its

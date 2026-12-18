@@ -708,3 +708,219 @@ async fn stored_call_and_match_points_give_each_process_its_coverage() {
             .unwrap();
     }
 }
+
+/// `filler` processes with one match each, then process `z` whose call row for `zeta` sorts
+/// before its match row, as the counts read orders them.
+fn rows_across_the_cut(filler: usize) -> Vec<Row> {
+    let mut rows: Vec<Row> = (0..filler)
+        .map(|index| count(&format!("i-{index:05}"), "job.done", 1, at(60)))
+        .collect();
+    rows.push(count("z", "observation_preview.calls.zeta", 5, at(120)));
+    rows.push(count("z", "zeta", 2, at(120)));
+    rows
+}
+
+#[tokio::test]
+async fn call_rows_share_the_row_limit_and_a_cut_read_is_neither_complete_nor_final() {
+    // Read after the grace deadline: 10,000 rows are complete and final.
+    let reads = |rows: Vec<Row>| {
+        Arc::new(Reads {
+            counts: rows,
+            health: Vec::new(),
+            asked: Mutex::new(Vec::new()),
+        })
+    };
+    let (code, answer) = status(at(700), reads(rows_across_the_cut(9_998))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(true), &json!(true))
+    );
+    let z = process(&answer, "z");
+    assert_eq!(
+        (&z["coverage"], &z["matches"], &z["calls"]),
+        (&json!("counted"), &json!(2), &json!(5))
+    );
+    assert_eq!(
+        answer["coverage"],
+        json!({"counted": 9_999, "reportedZero": 0, "unknown": 0, "unavailable": 0})
+    );
+    let totals: Vec<(&str, i64)> = answer["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|output| {
+            (
+                output["observationId"].as_str().unwrap(),
+                output["matches"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(totals, [("job.done", 9_998), ("zeta", 2)]);
+    assert!(!answer["notes"].to_string().contains("exceeded 10,000 rows"));
+
+    // 10,001 rows: the cut keeps `z`'s calls and drops its matches. The read says it is partial,
+    // and never becomes final; the summary counts what was kept, and calls stay out of the totals.
+    let (code, answer) = status(at(700), reads(rows_across_the_cut(9_999))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(answer["notes"].to_string().contains("exceeded 10,000 rows"));
+    let z = process(&answer, "z");
+    assert_eq!(
+        (&z["coverage"], &z["matches"], &z["calls"]),
+        (&json!("reported_zero"), &json!(0), &json!(5))
+    );
+    assert_eq!(
+        answer["coverage"],
+        json!({"counted": 9_999, "reportedZero": 1, "unknown": 0, "unavailable": 0})
+    );
+    let totals: Vec<(&str, i64)> = answer["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|output| {
+            (
+                output["observationId"].as_str().unwrap(),
+                output["matches"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(totals, [("job.done", 9_999)]);
+
+    // A later read within the limit is complete again.
+    let (code, answer) = status(at(700), reads(rows_across_the_cut(0))).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(true), &json!(true))
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a ClickHouse: STRUCT_API_TEST_CLICKHOUSE"]
+async fn stored_call_rows_share_the_row_limit_with_match_rows() {
+    let database = format!("struct_api_preview_limit_{}", std::process::id());
+    let client = clickhouse_support::fresh(&connection(), &database, true).await;
+    let insert = |instances: std::ops::Range<usize>, extra: Vec<Value>| {
+        let mut lines: Vec<String> = instances
+            .map(|index| {
+                point(
+                    &format!("i-{index:05}"),
+                    "job.done",
+                    1.0,
+                    at(60),
+                    PREVIEW,
+                    "checkout",
+                )
+                .to_string()
+            })
+            .collect();
+        lines.extend(extra.iter().map(Value::to_string));
+        format!(
+            "INSERT INTO {database}.otel_metrics_sum SETTINGS insert_deduplicate = 0 FORMAT JSONEachRow\n{}",
+            lines.join("\n")
+        )
+    };
+    // 9,998 processes with one match each, and `z` with a call row and a match row: 10,000 grouped
+    // rows, `z`'s calls sorting before its matches.
+    client
+        .execute(
+            &insert(
+                0..9_998,
+                vec![
+                    point(
+                        "z",
+                        "observation_preview.calls.zeta",
+                        5.0,
+                        at(120),
+                        PREVIEW,
+                        "checkout",
+                    ),
+                    point("z", "zeta", 2.0, at(120), PREVIEW, "checkout"),
+                ],
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let reader = Arc::new(ClickHouseTelemetry::new(
+        ClickHouse::new(connection()).unwrap(),
+        &database,
+    ));
+    // Read after the grace deadline.
+    let (code, answer) = status(at(700), reader.clone()).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(answer["processesReporting"], 9_999);
+    let z = process(&answer, "z");
+    assert_eq!(
+        (&z["coverage"], &z["matches"], &z["calls"]),
+        (&json!("counted"), &json!(2), &json!(5))
+    );
+    println!(
+        "10,000 rows: complete {} final {} coverage {}",
+        answer["complete"], answer["final"], answer["coverage"]
+    );
+
+    // One more process: 10,001 grouped rows. The limit cuts `z`'s match row and keeps its calls.
+    client
+        .execute(&insert(9_998..9_999, Vec::new()), &[])
+        .await
+        .unwrap();
+    let (code, answer) = status(at(700), reader.clone()).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(answer["notes"].to_string().contains("exceeded 10,000 rows"));
+    let z = process(&answer, "z");
+    assert_eq!(
+        (&z["coverage"], &z["matches"], &z["calls"]),
+        (&json!("reported_zero"), &json!(0), &json!(5))
+    );
+    assert_eq!(
+        answer["coverage"],
+        json!({"counted": 9_999, "reportedZero": 1, "unknown": 0, "unavailable": 0})
+    );
+    assert_eq!(
+        answer["outputs"],
+        json!([{"observationId": "job.done", "output": "/emit/event",
+        "record": answer["outputs"][0]["record"], "matches": 9_999,
+        "matchesPerSecond": answer["outputs"][0]["matchesPerSecond"], "processes": 9_999}])
+    );
+    println!(
+        "10,001 rows: complete {} final {} coverage {} z {}",
+        answer["complete"], answer["final"], answer["coverage"], z
+    );
+
+    // Back within the limit, the next read is complete and final again.
+    client
+        .execute(
+            &format!(
+                "DELETE FROM {database}.otel_metrics_sum WHERE ResourceAttributes['service.instance.id'] LIKE 'i-%'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let (code, answer) = status(at(700), reader).await;
+    assert_eq!(code, 200, "{answer}");
+    assert_eq!(
+        (&answer["complete"], &answer["final"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(process(&answer, "z")["coverage"], "counted");
+    if std::env::var("STRUCT_API_TEST_KEEP").is_err() {
+        client
+            .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+            .await
+            .unwrap();
+    }
+}

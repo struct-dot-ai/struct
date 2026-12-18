@@ -953,3 +953,137 @@ async fn a_condition_reading_an_argument_no_capture_reads_publishes_no_call_coun
     assert_eq!(ids, expected);
     db.finish().await;
 }
+
+/// The stored normalized definition whose artifact holds `marker`.
+async fn stored_definition(
+    db: &TestDb,
+    marker: &str,
+) -> struct_api::observations::definitions::Json {
+    let artifact: String = sqlx::query_scalar(
+        "SELECT artifact_json FROM struct.observation_definitions WHERE artifact_json LIKE $1 \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(format!("%{marker}%"))
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    struct_api::observations::definitions::Json::parse(&artifact)
+        .unwrap()
+        .get("definition")
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_call_counter_the_compiler_refuses_is_left_out_and_the_copy_publishes() {
+    use struct_api::observations::definitions::Json;
+    use struct_api::observations::preview::{
+        calls_definition, counter_definition, preview_calls_label,
+    };
+
+    let db = TestDb::create("obs_preview_refused_calls").await;
+    let store = store(&db).await;
+    let observations = over(&store, None);
+    let padded = |id: &str, marker: &str, padding: usize| {
+        json!({"id": id, "description": "An Observation of a preview test", "versions": [{"definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"}, "at": {"event": "enter"},
+            "capture": {"pad": {"read": {"literal": format!("{marker}{}", "x".repeat(padding))}, "type": "string"}},
+            "emit": {"event": {"name": "done"}}}}]})
+    };
+    let draft = |service: &str, added: Vec<Value>| {
+        let ids: Vec<Value> = added
+            .iter()
+            .map(|o| json!({"kind": "addObservation", "observationId": o["id"]}))
+            .collect();
+        create_draft(Some(&json!({
+            "serviceName": service, "environment": "production", "target": {"kind": "baseline"},
+            "expectedTargetRevision": 0, "document": document(added), "operations": ids,
+        })))
+        .unwrap()
+    };
+    let actor = ObservationActor::key("admin");
+    let compact = |value: &Json| serde_json::to_string(&value.to_value()).unwrap().len();
+    // The compiler refuses a definition over 32 KiB of compact JSON; a call counter is its copy's
+    // definition with the 26-character `observation_preview.calls.` label. Size a copy to exactly
+    // 32 KiB from one with a known padding: a draft ID is a UUID, so every preview ID has the same
+    // length.
+    let preview_id = format!("preview-{}-1", "0".repeat(36));
+    observations
+        .create_draft(
+            &actor,
+            &draft("measured", vec![padded("big", "measure", 1000)]),
+        )
+        .await
+        .unwrap();
+    let copy_size = |definition: &Json| {
+        compact(
+            &counter_definition(definition, &["/emit/event".to_owned()], &preview_id, "big")
+                .unwrap(),
+        )
+    };
+    let measured = copy_size(&stored_definition(&db, "measure").await);
+    let padding = 32 * 1024 - (measured - 1000);
+    let source = observations
+        .create_draft(
+            &actor,
+            &draft(
+                "refused",
+                vec![
+                    padded("big", "refused", padding),
+                    observation("plain", json!({"event": {"name": "done"}})),
+                ],
+            ),
+        )
+        .await
+        .unwrap()
+        .id;
+    let big = stored_definition(&db, "refused").await;
+    let call = calls_definition(&big, &preview_id, &preview_calls_label("big")).unwrap();
+    assert_eq!(
+        (copy_size(&big), compact(&call)),
+        (32 * 1024, 32 * 1024 + 26)
+    );
+    let checked = struct_api::observations::compiler::validate(
+        json!({"version": "0.1.0", "runtime": "python", "observations": [
+            {"id": "observation_preview.calls.big", "description": "Calls of big",
+             "versions": [{"definition": call.to_value()}]}]})
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        checked
+            .iter()
+            .map(|problem| problem.code.as_str())
+            .collect::<Vec<_>>(),
+        ["definition_too_large"]
+    );
+
+    let started = observations
+        .start_preview(&admin(), &source, 120, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        started
+            .observations
+            .iter()
+            .map(|item| item.preview_observation_id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            format!("observation_preview.{source}.1.big").as_str(),
+            format!("observation_preview.{source}.1.plain").as_str()
+        ]
+    );
+    let mut ids = copied_ids(&db, &started.preview_id).await;
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            format!("observation_preview.{source}.1.big"),
+            format!("observation_preview.{source}.1.observation_preview.calls.plain"),
+            format!("observation_preview.{source}.1.plain"),
+        ]
+    );
+    db.finish().await;
+}

@@ -127,7 +127,9 @@ The preview leaves the call counter out, and the copy counts as before, when:
   (`args['name']`, `locals['name']`) that none of its captures reads. An SDK installs a version
   only on a function that has every argument and local the version reads, and otherwise selects
   the next version, so a call counter without the condition could bind a function the copy skips;
-- the compiler refuses it.
+- the compiler refuses it. A definition may be at most 32 KiB of compact JSON, and the call
+  counter's Observation label is 26 characters longer than the copy's, so a copy within 26 bytes
+  of that limit gets no call counter.
 
 Without a call counter, a process's positive match counts still give `counted`, match points that
 total zero give `unknown`, and a process that sends no points is not listed.
@@ -148,7 +150,9 @@ extend the window its match rates are averaged over: a delta counter sends no po
 with no match. A health record that names a call counter, directly or as a whole-slice condition's
 representative, is listed under the source Observation, once per stream, reason and code.
 
-A `reported_zero` can be false. Match points can be lost while call points arrive, and a counting
+A `reported_zero` can be false. A counts read past 10,000 grouped rows is cut there, and the cut
+can keep a process's call row while dropping its match row; such a read is never `complete` or
+`final` and says it is partial. Match points can be lost while call points arrive, and a counting
 copy can fail to install while its call counter installs. The health records list such a copy as
 unavailable. A process that never ran a previewed hook sends nothing and is not listed. A process
 whose call counter was left out and that saw no match is not listed either.
