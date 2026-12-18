@@ -562,13 +562,9 @@ impl EventQueue {
         };
         let mut rest = records;
         let kept: Vec<Queued> = rest.drain(..count.min(rest.len())).collect();
-        #[cfg(any(test, feature = "adapter-test-surface"))]
-        lane.pause.reach("compress");
-        // Compressed before the lane's lock, so a loss is known while its records still pin their
-        // plans: each lost record counts against its definition in a later batch's trailer.
-        let built =
-            framed.and_then(|(body, carried)| lane.compress(&body).map(|body| (body, carried)));
-        let lost_plans = if built.is_none() {
+        // Lost records count against their definitions while they still pin their plans, so the
+        // counters are live and no retirement has taken them before the loss.
+        let lost_plans = if framed.is_none() {
             self.plans_of(&kept)
         } else {
             Vec::new()
@@ -594,9 +590,7 @@ impl EventQueue {
             state.queued_bytes = state.queued_bytes.saturating_add(record.body.len());
             state.queued.push_front(record);
         }
-        let Some((body, carried)) = built else {
-            // Counted against their definitions while their slots are still pinned, so the
-            // counters are live and no retirement has taken them yet.
+        let Some((body, carried)) = framed else {
             for plan in &lost_plans {
                 self.count_for(plan, "encode_failed");
             }
@@ -608,11 +602,8 @@ impl EventQueue {
             lane.count("encode_failed", kept.len());
             return None;
         };
-        // Framed, these records no longer need their slots.
-        for record in &kept {
-            unpin(&mut state, record.slot);
-        }
-        // Still the lane's until `claim_health` hands it to the sender.
+        // Still the lane's while it is compressed: `claim_health` hands it to the sender. Its
+        // records no longer hold the lane's room, but keep their slots until it is compressed.
         state.in_flight.insert(
             first,
             Lease {
@@ -622,11 +613,35 @@ impl EventQueue {
         );
         lane.wake.notify_all();
         drop(state);
+        #[cfg(any(test, feature = "adapter-test-surface"))]
+        lane.pause.reach("compress");
+        let compressed = lane.compress(&body);
+        let lost_plans = if compressed.is_none() {
+            self.plans_of(&kept)
+        } else {
+            Vec::new()
+        };
+        let mut state = lane.state.lock().ok()?;
+        // Unless shutdown's deadline has ended the lease and counted its records.
+        let lost = compressed.is_none() && state.in_flight.remove(&first).is_some();
+        if lost {
+            for plan in &lost_plans {
+                self.count_for(plan, "encode_failed");
+            }
+            lane.wake.notify_all();
+        }
+        for record in &kept {
+            unpin(&mut state, record.slot);
+        }
+        drop(state);
+        if lost {
+            lane.count("encode_failed", kept.len());
+        }
         Some(HealthBatch {
             queue: Arc::clone(self),
             first,
             count: kept.len(),
-            body,
+            body: compressed?,
             carried,
         })
     }
@@ -1286,6 +1301,9 @@ mod tests {
             std::thread::spawn(move || queue.take_health(Duration::from_secs(5)))
         };
         assert!(queue.health_paused(Duration::from_secs(5)));
+        // The framed records no longer hold the lane's room while they are compressed.
+        assert!(queue.offer_health(&slot, &large(offered)));
+        offered += 1;
         // The binding lets go while the batch is compressed: its records still pin the plan.
         drop(slot);
         queue.collect_retired_plans(true);
@@ -1326,6 +1344,78 @@ mod tests {
             .expect("the ring's batch");
         assert_eq!(failed(ring.body()), [lost as u64]);
         ring.finish();
+    }
+
+    #[test]
+    fn a_batch_being_compressed_leaves_the_lanes_room_to_the_next_record() {
+        let one = {
+            let (_queue, slot, _) = lane(16, 512, LANE);
+            condition(&slot, 1).encoded_len()
+        };
+        let by_records = HealthLimits { records: 1, ..LANE };
+        let by_bytes = HealthLimits { bytes: one, ..LANE };
+        for (limits, fails) in [
+            (by_records, false),
+            (by_records, true),
+            (by_bytes, false),
+            (by_bytes, true),
+        ] {
+            let (queue, slot, _) = lane(16, 512, limits);
+            let id = slot.plan().encoding_id();
+            assert!(queue.offer_health(&slot, &condition(&slot, 1)));
+            // The lane is full until its record is framed.
+            assert!(!queue.offer_health(&slot, &condition(&slot, 9)));
+            queue.pause_health_at(Some("compress"));
+            let taking = {
+                let queue = Arc::clone(&queue);
+                std::thread::spawn(move || queue.take_health(Duration::from_secs(5)))
+            };
+            assert!(queue.health_paused(Duration::from_secs(5)));
+            // Framed: the next record fits while the first is compressed.
+            assert!(queue.offer_health(&slot, &condition(&slot, 2)));
+            assert!(!queue.offer_health(&slot, &condition(&slot, 9)));
+            let refused =
+                queue.stats()["health_queue_full"] + queue.stats()["health_queue_bytes_full"];
+            assert_eq!(refused, 2, "fails: {fails}");
+            if fails {
+                queue.fail_next_health_compression();
+            }
+            queue.pause_health_at(None);
+            let mut seen = Vec::new();
+            let mut lost = Vec::new();
+            let mut batch = taking.join().unwrap();
+            while let Some(held) = batch {
+                seen.extend(decode(held.body()).2.into_iter().map(|(_, n)| n));
+                lost.push(
+                    definition_counters(held.body(), id)
+                        .into_iter()
+                        .filter(|(reason, _)| reason == "encode_failed")
+                        .map(|(_, count)| count)
+                        .sum::<u64>(),
+                );
+                EventQueue::finish_health(&held);
+                batch = queue.take_health(Duration::from_millis(50));
+            }
+            if fails {
+                assert_eq!((seen, lost), (vec![2], vec![1]));
+            } else {
+                assert_eq!((seen, lost), (vec![1, 2], vec![0, 0]));
+            }
+            // The room comes back once the batches settle.
+            assert!(queue.offer_health(&slot, &condition(&slot, 3)));
+            EventQueue::finish_health(&take(&queue));
+            let stats = queue.stats();
+            assert_eq!(
+                (
+                    stats["health_encode_failed"],
+                    stats["health_queued_records"],
+                    stats["health_in_flight_records"],
+                    stats["encode_failed"],
+                ),
+                (usize::from(fails), 0, 0, 0)
+            );
+            assert!(queue.health_pinned_slots().is_empty());
+        }
     }
 
     #[test]
