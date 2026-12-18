@@ -148,7 +148,7 @@ impl Consumer {
                     )
                     .await;
                 };
-                tokio::join!(bridge(records, sender), consume);
+                tokio::join!(bridge(records, sender), struct_observations::diag::Timed(Box::pin(consume)));
                 tracing::info!("the Observation consumer wrote what was queued and stopped");
             }
             .instrument(LogRole::Observations.span()),

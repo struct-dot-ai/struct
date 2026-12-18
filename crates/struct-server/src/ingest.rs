@@ -156,6 +156,7 @@ impl IngestRole {
                         obj_wait_us = d::OBJ_WAIT_MAX_US.swap(0, Relaxed),
                         obj_free = d::OBJ_FREE_KIB.load(Relaxed),
                         cpu_ticks = cpu,
+                        loop_us = d::LOOP_POLL_US.load(Relaxed),
                         "diag sample"
                     );
                 }
