@@ -187,6 +187,33 @@ class Flow(unittest.TestCase):
                 self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send,
                                             approvals=True, snapshot=(captured, packet)), 9)
 
+    def test_relocated_inline_comment_preserves_delivery_but_edits_invalidate_it(self):
+        from test_verdict import sample_result
+
+        note = dict(id=350, user=AUTHOR, body="This still applies.", commit_id=HEAD,
+                    original_commit_id=HEAD, updated_at="2026-01-01T00:00:00Z")
+        self.api.rows["pulls/3/comments"].append(note)
+        thread = dict(isResolved=False, isOutdated=False, path="src/task.py", line=6)
+        self.api.discussion = lambda number: ([thread.copy()], {})
+        rev, packet = self.collect()
+        saved = run.capture(self.api, rev, packet), packet
+        result = sample_result()
+        bundle = dict(result=result, fingerprint=run.fingerprint(packet, result))
+        self.api.pr["head"]["sha"] = "c" * 40
+        note.update(commit_id="c" * 40, updated_at="2026-01-02T00:00:00Z")
+        thread.update(isOutdated=True, line=None)
+
+        def send(number, fields):
+            self.assertEqual(fields["commit_id"], HEAD)
+            self.assertIn("The PR head changed", fields["body"])
+            return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+        self.assertEqual(run.deliver(self.api, self.event, BOT, bundle, send,
+                                     approvals=True, snapshot=saved), 7)
+        note["body"] = "I withdraw this."
+        with self.assertRaisesRegex(context.Skip, "inputs changed"):
+            run.deliver(self.api, self.event, BOT, bundle, self.fail, approvals=True, snapshot=saved)
+
     def test_retargeting_does_not_deliver_a_pinned_review(self):
         revision, packet = self.collect()
         captured = run.capture(self.api, revision, packet)

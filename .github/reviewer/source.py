@@ -153,7 +153,14 @@ def prepare_source(root, directory):
     if placement.exists():
         saved = json.loads(placement.read_text())
         data = saved["placement"]
-        if not data.get("incomplete"):
+        captured = {f["filename"] for f in data["files"]}
+        captured.update(f["previous_filename"] for f in data["files"] if "previous_filename" in f)
+        if set(paths) != captured:
+            # A pinned location may have vanished from the live file list.
+            # Preserve all findings and their locations in the review body.
+            data.update(incomplete=True, summary_only=True, files=[])
+            placement.write_text(json.dumps(saved))
+        elif not data.get("incomplete"):
             stats = git("diff", "--no-ext-diff", "--no-textconv", "--find-renames",
                         "--numstat", "-z", comparison, "--")
             if not matches_comparison(stats, data["files"]):

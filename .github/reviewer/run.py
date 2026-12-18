@@ -25,7 +25,9 @@ def fingerprint(metadata, result=None):
     # authors, thread identities and resolution state are still revalidated.
     threads = [{k: v for k, v in row.items() if k not in {"line", "isOutdated"}}
                for row in metadata["threads"]]
-    return digest({**metadata, "checks": cited, "threads": threads})
+    comments = [{k: v for k, v in note.items() if k != "updated_at"}
+                if note.get("kind") == "inline" else note for note in metadata["comments"]]
+    return digest({**metadata, "checks": cited, "threads": threads, "comments": comments})
 
 
 def payload(revision, current, metadata, result, event_id, *, approvals=False, appendix=None, outdated=False):

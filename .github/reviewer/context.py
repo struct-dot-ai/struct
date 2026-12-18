@@ -181,7 +181,8 @@ def review_context(api, event, bot, *, reviewed_head=None):
                 "in_reply_to_id": note.get("in_reply_to_id"),
                 "decision_hash": questions.get(note.get("in_reply_to_id"), ""),
                 "review_id": note.get("pull_request_review_id"),
-                "commit_id": note.get("commit_id"),
+                # GitHub may remap an inline thread onto a later push.
+                "commit_id": note.get("original_commit_id") or note.get("commit_id"),
                 "created_at": note.get("created_at") or note.get("submitted_at"),
                 "updated_at": note.get("updated_at") or note.get("submitted_at"),
             }

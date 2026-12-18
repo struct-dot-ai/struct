@@ -12,7 +12,7 @@ import run
 import status
 from source import prepare_source
 from test_review import Service, command
-from test_verdict import file, sample_result
+from test_verdict import file, finding, sample_result
 
 
 GUIDE = "docs/self-hosting/backups-and-upgrades.md"
@@ -102,6 +102,9 @@ class Workflow(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 self.rehearse(Path(tmp), root, event_sha, base, large, "smaller-live-diff", advance=ancestor)
 
+            with tempfile.TemporaryDirectory() as tmp:
+                self.rehearse(Path(tmp), root, event_sha, base, large, "missing-live-path", advance=ancestor)
+
             # Advance main across shared consumers, including engineering rules.
             # Each fixture exercises both cached and refreshed GitHub base SHAs.
             for reviewed, changed in (
@@ -153,8 +156,10 @@ class Workflow(unittest.TestCase):
         api.pr["head"]["sha"] = head
         api.rows["pulls/3/files"] = [dict(file(reviewed), status="added", deletions=0,
                                          patch="@@ -0,0 +1 @@\n+new")]
-        if case == "smaller-live-diff":
+        if case in ("smaller-live-diff", "missing-live-path"):
             api.pr["base"]["sha"] = advance
+        if case == "missing-live-path":
+            api.rows["pulls/3/files"][0]["filename"] = "cli/different.ts"
         if RELEASE in (reviewed, changed):
             patch_text = subprocess.check_output(
                 ["git", "diff", f"{base}...{head}", "--", reviewed], cwd=root, text=True,
@@ -200,13 +205,17 @@ class Workflow(unittest.TestCase):
                 api.pr["head"]["sha"] = "f" * 40
             outcome = {}
             if case != "cancel":
-                settings = dict(STRUCT_REVIEW_MODE="approve" if case == "smaller-live-diff" else "feedback",
+                mode = "approve" if case in ("smaller-live-diff", "missing-live-path") else "feedback"
+                settings = dict(STRUCT_REVIEW_MODE=mode,
                                 APP_SLUG="example", REVIEW_BASE=base)
                 outcome = stage(run.entrypoint, "collect", REVIEW_HEAD=start["target"], **settings)
                 if outcome.get("eligible"):
                     prepare_source(root, tmp)
                     self.assertEqual(json.loads((tmp / "pr.json").read_text())["base_sha"], base)
-                    (tmp / "codex-output.json").write_text(json.dumps(sample_result(base, head)))
+                    result = sample_result(base, head)
+                    if case == "missing-live-path":
+                        result["findings"] = [finding("INFO", reviewed)]
+                    (tmp / "codex-output.json").write_text(json.dumps(result))
                     stage(run.entrypoint, "validate", **settings)
                     if case != "fresh":
                         api.main = advance or "e" * 40
@@ -234,6 +243,10 @@ class Workflow(unittest.TestCase):
                 self.assertIn(base, fields["body"])
                 if case == "smaller-live-diff":
                     self.assertIn("The PR snapshot is incomplete", fields["body"])
+                if case == "missing-live-path":
+                    self.assertIn(result["findings"][0]["body"], fields["body"])
+                    self.assertIn("cli/test.ts L1", fields["body"])
+                    self.assertFalse(fields["comments"])
                 self.assertEqual("The PR head changed" in fields["body"], case == "push-after-analysis")
                 self.assertEqual(calls[-1][2], {"content": "+1"})
             else:
