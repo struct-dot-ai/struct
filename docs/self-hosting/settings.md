@@ -114,7 +114,7 @@ Give the Struct container at least 4 GiB of memory, and more for high rates: Cli
 - The writer remembers the seed of each batch it stored for 300 seconds, so that a resent batch is stored once. This grows with the number of batches arriving each second and has no setting.
 - A batch that counts more than all of `STRUCT_INGEST_UNPACKED_BYTES` runs alone and may go past it.
 
-On 2 cores and 4 GiB the settings add up to about 1.7 GiB, or about 1 GiB with `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` at `268435456`, as this page advises below 16 GB. On 6 cores and 32 GiB they add up to about 3.9 GiB.
+On 2 cores and 4 GiB the settings add up to about 1.7 GiB, or about 1 GiB with `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` at `268435456`, as this page advises below 16 GB. On 6 cores and 32 GiB they add up to about 4.2 GiB.
 
 ## The collector inside the image
 
@@ -228,14 +228,14 @@ memory:
 For example, on 8 cores and 32 GiB of memory the queue holds 512 MiB, and Struct serves 256
 requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 128 MiB, 64 and 8.
 The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
-data. A batch leaves the queue only once ClickHouse has stored it, so the queue covers every batch
-from its arrival until it is written: at about 73 bytes an event, 512 MiB covers about 7 seconds of
-1 million events a second. The memory share is there because a machine that also runs ClickHouse
-gives Struct fewer cores than the rate it writes at would need.
+data. The consumer keeps a batch charged to the queue until all its required writes finish,
+including OTLP requests and dead letters. For event batches at about 73 bytes an event, 512 MiB
+covers about 7 seconds of 1 million events a second. The memory share is there because a machine
+that also runs ClickHouse gives Struct fewer cores than the rate it writes at would need.
 
 When the queue is 90% full, Struct refuses new Observation batch requests with `503` before reading
-them, so senders retry instead of waiting. Every 10 seconds in which it refused any, it logs one warning, `Observation batches refused: the queue is full`, with how many it
-refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
+them, so senders retry instead of waiting. Every 10 seconds in which it refused any, it logs one
+warning, `Observation batches refused: the queue is full`, with how many it refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
 from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`. An interval with no refusals produces no
 warning.
 

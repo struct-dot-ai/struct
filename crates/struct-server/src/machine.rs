@@ -13,10 +13,11 @@
 //! On 8 cores and 32 GiB that is a 512 MiB queue, 256 requests and 32 gzip bodies. On 2 cores
 //! and 8 GiB it is 128 MiB, 64 and 8.
 //!
-//! The queue rides out a stall of the writer: a full queue answers `503`, and the queue only
-//! empties as batches are written, so it must hold every batch from its arrival until ClickHouse
-//! stores it. At about 73 bytes an event packed, the 90% that admission allows is about 2.5
-//! seconds of 1 million events a second at 192 MiB, and about 6.5 seconds at 512 MiB. A machine
+//! The queue rides out a stall of the writer: a full queue answers `503`, and the consumer keeps a
+//! batch charged to the queue until all its required writes finish, including OTLP requests and
+//! dead letters. For event batches at about 73 bytes an event packed, the 90% that admission
+//! allows is about 2.5 seconds of 1 million events a second at 192 MiB, and about 6.5 seconds at
+//! 512 MiB. A machine
 //! that shares its cores with ClickHouse writes more per core than the cores alone suggest, so the
 //! queue also takes 1/64 of memory when that is more than the cores give. Requests in flight only
 //! need to cover bodies being read and checked once the queue has room. A gzip body may hold up to
