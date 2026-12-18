@@ -5189,6 +5189,351 @@ async fn a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock() {
         .unwrap();
 }
 
+/// Events inserts take 3 s in ClickHouse (a view on the table sleeps per block), past the writers'
+/// 1 s answer timeout. Each attempt keeps its insert permit until ClickHouse has finished it, so a
+/// writer with one permit never has two events inserts running in ClickHouse, nor a writer with 16
+/// more than 16, across grouped (`Native`) batches and RowBinary repairs sent one after another
+/// and all at once. Every position is stored once and the byte bounds are free afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it() {
+    let direct = store_settings("slot_kept");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    const BYTES: usize = 64 << 20;
+    const ONE: &[&str] = &[ONE_INT];
+    let shared = Arc::new(MemorySeeds::default());
+    // Catalog rows are buffered for ClickHouse's 3 s flush window, so each writer's catalogs are
+    // warmed through a patient client first; its events inserts then answer within 1 s or time out.
+    let writer = |permits: usize, seed: u8| {
+        let shared = shared.clone();
+        let direct = direct.clone();
+        async move {
+            let warm = Arc::new(TypedWriter {
+                clickhouse: ClickHouse::with_bounds(direct.clone(), permits, BYTES).unwrap(),
+                catalogs: CatalogCache::default(),
+            });
+            within(store_typed(warm.clone(), seeded(seed, &[1]), ONE)).await;
+            let catalogs = Arc::try_unwrap(warm).ok().unwrap().catalogs;
+            let writer = Arc::new(TypedWriter {
+                clickhouse: ClickHouse::with_bounds(
+                    Settings {
+                        timeout: Duration::from_secs(1),
+                        ..direct
+                    },
+                    permits,
+                    BYTES,
+                )
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared),
+                catalogs,
+            });
+            within(store_typed(writer.clone(), seeded(seed + 1, &[1]), ONE)).await;
+            writer
+        }
+    };
+    let (one, sixteen) = (writer(1, 1).await, writer(16, 3).await);
+    for statement in [
+        format!("CREATE TABLE {db}.slow (BatchSeed FixedString(16)) ENGINE = Memory"),
+        format!(
+            "CREATE MATERIALIZED VIEW {db}.slow_view TO {db}.slow AS SELECT BatchSeed \
+             FROM {db}.observation_events WHERE sleep(3) = 0"
+        ),
+    ] {
+        admin.select(&statement).await.unwrap();
+    }
+    // The most events inserts ClickHouse is running at once for each writer, sampled.
+    let running = |since: u64| {
+        let (admin, db) = (admin.clone(), db.clone());
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT count() FROM system.processes WHERE query_id LIKE \
+                     'struct-observations-%' AND position(query, '`{db}`.`observation_events`') > 0 \
+                     AND toUnixTimestamp64Micro(now64(6)) - elapsed * 1000000 >= {since}"
+                ))
+                .await
+                .unwrap()
+                .trim()
+                .parse::<usize>()
+                .unwrap()
+        }
+    };
+    let mut seen = Vec::new();
+    for (writer, seeds, gap) in [
+        (&one, 10..=13u8, Duration::from_millis(300)),
+        (&sixteen, 20..=63u8, Duration::ZERO),
+    ] {
+        let since = now_micros();
+        let mut stores = Vec::new();
+        for seed in seeds.clone() {
+            // Even seeds are new and grouped; odd ones another writer was done with, so they are
+            // repaired, each in an insert of its own.
+            if seed % 2 == 1 {
+                shared.done.lock().unwrap().insert([seed; 16]);
+            }
+            stores.push(tokio::spawn(store_typed(
+                writer.clone(),
+                seeded(seed, &[1, 2, 3]),
+                ONE,
+            )));
+            tokio::time::sleep(gap).await;
+        }
+        let mut most = 0;
+        while !stores.iter().all(JoinHandle::is_finished) {
+            most = most.max(running(since).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for store in stores {
+            store.await.unwrap();
+        }
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        let log = admin
+            .select(&format!(
+                "SELECT toUnixTimestamp64Micro(query_start_time_microseconds), \
+                 toUnixTimestamp64Micro(event_time_microseconds), query_duration_ms \
+                 FROM system.query_log WHERE type != 'QueryStart' AND query_kind = 'Insert' \
+                 AND query_id LIKE 'struct-observations-%' AND has(databases, '{db}') \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        let mut edges: Vec<(u64, isize)> = Vec::new();
+        let mut slow = 0;
+        for line in log.lines() {
+            let f: Vec<u64> = line.split('\t').map(|x| x.parse().unwrap()).collect();
+            edges.extend([(f[0], 1), (f[1], -1)]);
+            slow += usize::from(f[2] >= 3_000);
+        }
+        edges.sort();
+        let (mut now, mut peak) = (0isize, 0usize);
+        for (_, step) in edges {
+            now += step;
+            peak = peak.max(now.unsigned_abs());
+        }
+        let cap = if seeds.start() == &10 { 1 } else { 16 };
+        assert!(slow > 0, "inserts outlived the 1 s timeout: {log}");
+        assert!(most <= cap, "{most} running at once, cap {cap}");
+        assert!(
+            peak <= cap,
+            "{peak} overlapping in query_log, cap {cap}:\n{log}"
+        );
+        for seed in seeds.clone() {
+            assert_eq!(stored_rows(&admin, seed).await, once_each(3), "seed {seed}");
+        }
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+        seen.push((cap, log.lines().count(), slow, most, peak));
+    }
+    assert!(shared.writing.lock().unwrap().is_empty());
+    writeln!(
+        std::io::stdout().lock(),
+        "slot kept past a timed-out answer (cap, inserts, inserts over 3 s, most running sampled, \
+         most overlapping in query_log): {seen:?}; every position once, byte bounds free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// A writer whose rows lead with a `DateTime64(9, 'UTC')` and an `Enum8` column, types that quote
+/// their own parameters and have no `Native` conversion: a grouped batch goes as RowBinary and a
+/// batch another writer was done with is repaired, both through the deadline's `input()`. Each is
+/// acknowledged, its leading values stored unchanged and every position once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse() {
+    use struct_observations::typed::{
+        BINDINGS, BINDING_COLUMNS, ENCODINGS, ENCODING_COLUMNS, RESOURCES, RESOURCE_COLUMNS, SPANS,
+        SPAN_COLUMNS,
+    };
+
+    const LEADING: &[(&str, &str)] = &[
+        ("OwnerTime", "DateTime64(9, 'UTC')"),
+        ("Kind", "Enum8('it\\'s' = 1, 'back\\\\slash' = 2)"),
+    ];
+    const BYTES: usize = 64 << 20;
+    let settings = store_settings("quoted_types");
+    let admin = ClickHouse::with_inserts(settings.clone(), 8).unwrap();
+    let db = settings.database.clone();
+    admin
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    for (table, columns) in [
+        (SPANS, &SPAN_COLUMNS[..]),
+        (ENCODINGS, &ENCODING_COLUMNS[..]),
+        (BINDINGS, &BINDING_COLUMNS[..]),
+        (RESOURCES, &RESOURCE_COLUMNS[..]),
+    ] {
+        let columns = LEADING
+            .iter()
+            .chain(columns)
+            .map(|(name, ty)| format!("`{name}` {ty}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        admin
+            .select(&format!(
+                "CREATE TABLE {db}.{table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
+            ))
+            .await
+            .unwrap();
+    }
+    events_table(&admin, LEADING).await;
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
+            .unwrap()
+            .combining(waiting(Duration::from_millis(20)))
+            .sharing(shared.clone()),
+        catalogs: CatalogCache::default(),
+    };
+    let definitions: HashMap<[u8; 32], Arc<Definition>> = [ONE_INT, UNPUBLISHED]
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    // 2026-01-02 03:04:05.123456789 UTC, and the enum's second value.
+    const AT: i64 = 1_767_323_045_123_456_789;
+    let mut values = AT.to_le_bytes().to_vec();
+    values.push(2);
+    let write = |batch: Vec<u8>| {
+        let (writer, definitions, values) = (&writer, &definitions, values.clone());
+        async move {
+            let processed = process::process(
+                &batch,
+                Origin::default(),
+                Prefix {
+                    columns: LEADING,
+                    values,
+                },
+                definitions,
+                struct_observation_codec::MAX_OTLP_BYTES,
+            );
+            within(run::write_typed(writer, &processed, Instant::now())).await;
+        }
+    };
+    let since = now_micros();
+    write(seeded(60, &[1, 2, 3])).await;
+    shared.done.lock().unwrap().insert([61; 16]);
+    write(with_a_later_definition(61)).await;
+    assert_eq!(stored_rows(&admin, 60).await, once_each(3));
+    assert_eq!(stored_rows(&admin, 61).await, once_each(102));
+    let leading = admin
+        .select(&format!(
+            "SELECT DISTINCT toString(OwnerTime), toString(Kind), \
+             toUnixTimestamp64Nano(OwnerTime) FROM {db}.observation_events FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        leading,
+        format!("2026-01-02 03:04:05.123456789\tback\\\\slash\t{AT}\n")
+    );
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let inserts = admin
+        .select(&format!(
+            "SELECT type, position(query, 'FORMAT Native') > 0, position(query, 'input(') > 0, \
+             written_rows FROM system.query_log WHERE type != 'QueryStart' \
+             AND query_kind = 'Insert' AND query_id LIKE 'struct-observations-%' \
+             AND has(databases, '{db}') \
+             AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} \
+             ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        inserts, "QueryFinish\t0\t1\t3\nQueryFinish\t0\t1\t101\nQueryFinish\t0\t1\t1\n",
+        "a grouped RowBinary insert and the repair's two, each through input()"
+    );
+    assert!(shared.writing.lock().unwrap().is_empty());
+    drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    writeln!(
+        std::io::stdout().lock(),
+        "quoted leading types: inserts (type, Native, input(), rows):\n{inserts}leading values \
+         stored: {leading}3 + 102 positions once each, no seed held, byte bound free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// `sharing` refuses a client that does not combine, and a second provider on a clone of a client
+/// that already shares, with the documented messages. The refused second provider never replaces
+/// the first: a clone kept from before writes a batch once, asking only the first provider, which
+/// gets its grant back, and the byte bound is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider() {
+    let message = |payload: Box<dyn std::any::Any + Send>| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| text.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    };
+    let (stand, endpoint) = stand().await;
+    const BYTES: usize = 1 << 20;
+    let (first, second) = (
+        Arc::new(MemorySeeds::default()),
+        Arc::new(MemorySeeds::default()),
+    );
+
+    let plain = ClickHouse::with_inserts(settings(&endpoint), 8).unwrap();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plain.sharing(first.clone())
+    }));
+    assert_eq!(
+        message(refused.err().expect("refused without combining")),
+        "sharing configures the combined writer: call combining first"
+    );
+
+    let client = ClickHouse::with_bounds(settings(&endpoint), 8, BYTES)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(5)));
+    let kept = client.clone();
+    let other = client.clone();
+    drop(client.sharing(first.clone()));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        other.sharing(second.clone())
+    }));
+    assert_eq!(
+        message(refused.err().expect("refused a second provider")),
+        "the combined writer already shares seeds"
+    );
+
+    let typed = TypedWriter {
+        clickhouse: kept,
+        catalogs: CatalogCache::default(),
+    };
+    let batch = seeded(7, &[1, 2]);
+    within(run::write_typed(
+        &typed,
+        &checked_with(&batch, &[ONE_INT]),
+        Instant::now(),
+    ))
+    .await;
+    assert!(
+        first.asked.load(Ordering::SeqCst) >= 1,
+        "the first provider is asked"
+    );
+    assert_eq!(
+        second.asked.load(Ordering::SeqCst),
+        0,
+        "the refused one never is"
+    );
+    assert_eq!(stand.inserts_into("observation_events").len(), 1);
+    assert_eq!(*first.released.lock().unwrap(), vec![[7; 16]]);
+    assert!(first.writing.lock().unwrap().is_empty());
+    drop(within(typed.clickhouse.reserve(BYTES)).await.unwrap());
+}
+
 /// `sharing` on a client while a clone starts the combined writer: either the writer asks the
 /// shared seeds, or `sharing` is refused; never a writer that silently ignores them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

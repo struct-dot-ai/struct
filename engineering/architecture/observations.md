@@ -246,7 +246,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   positions: a later partition can still be committing, and a request held up on its way can
   still arrive, but stores nothing once refused. After an answer from ClickHouse, wait only for
   the attempt to leave. Other inserts into the table, this writer's or another's, do not hold the
-  wait up. Only a response naming the attempt's query ID (`X-ClickHouse-Query-Id`) counts as
+  wait up. The attempt keeps its insert permit until it has settled, so a query ClickHouse is still
+  running after its answer timed out counts against the writer's insert bound. Only a response naming the attempt's query ID (`X-ClickHouse-Query-Id`) counts as
   ClickHouse's answer; any other, such as a proxy's 502 or 504, waits for the deadline. The
   deadline is set by the writer's clock and enforced by ClickHouse's: ClickHouse ahead by more
   than the insert timeout refuses attempts (repeated code 395 errors); the writer ahead extends
@@ -315,7 +316,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_seed_being_marked_done_is_never_granted_as_new`,
 `a_grouped_seed_sent_again_while_its_writer_is_done_with_it_is_stored_once`,
 `sharing_set_on_a_client_applies_to_its_clones`,
-`sharing_and_a_clones_first_use_never_leave_the_seeds_unasked` and, against ClickHouse,
+`sharing_and_a_clones_first_use_never_leave_the_seeds_unasked`,
+`sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider` and, against ClickHouse,
 `writers_sharing_seeds_store_every_position_once_in_clickhouse`,
 `a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_clickhouse`,
 `a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_ends_in_clickhouse`,
@@ -327,7 +329,9 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
 `a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse`,
 `a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
-`a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock` and
+`a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
+`a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,
+`leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

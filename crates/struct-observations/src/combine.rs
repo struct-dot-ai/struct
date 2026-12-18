@@ -931,6 +931,9 @@ pub(crate) struct Attempt {
     deadline: std::sync::atomic::AtomicU64,
     /// ClickHouse answered, so the query has ended there.
     answered: std::sync::atomic::AtomicBool,
+    /// The insert permit the attempt was sent under, held until the attempt has settled: a query
+    /// still running after its answer timed out keeps its slot.
+    permit: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
 }
 
 impl Attempt {
@@ -944,6 +947,14 @@ impl Attempt {
     pub(crate) fn answered(&self) {
         self.answered
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Keep `permit` until the attempt has settled ([`send_events`]).
+    pub(crate) fn hold(&self, permit: tokio::sync::OwnedSemaphorePermit) {
+        *self
+            .permit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(permit);
     }
 }
 
@@ -968,6 +979,7 @@ where
         sent: Arc::default(),
         deadline: Default::default(),
         answered: Default::default(),
+        permit: Default::default(),
     });
     for taken in taken {
         taken.follow(&attempt.sent);
@@ -992,6 +1004,11 @@ where
         })
         .await;
     }
+    attempt
+        .permit
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     attempt
         .sent
         .store(false, std::sync::atomic::Ordering::SeqCst);

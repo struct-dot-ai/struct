@@ -443,11 +443,21 @@ impl ClickHouse {
         body: reqwest::Body,
         attempt: Option<&Attempt>,
     ) -> Result<(), String> {
-        let _permit = self
+        let permit = self
             .permits
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
+        // An events attempt keeps its permit until it has settled, past a timed-out answer, so a
+        // query ClickHouse is still running counts against the bound.
+        let _permit = match attempt {
+            Some(attempt) => {
+                attempt.hold(permit);
+                None
+            }
+            None => Some(permit),
+        };
         let mut fenced_query: Vec<(&str, String)> = Vec::new();
         if let Some(attempt) = attempt {
             let deadline = SystemTime::now()
@@ -526,12 +536,16 @@ fn fenced(statement: &str, columns: &[(&str, &str)]) -> String {
         .iter()
         .map(|(name, kind)| format!("`{name}` {kind}"))
         .collect();
+    // The structure is a string literal; types such as `DateTime64(9, 'UTC')` quote their own.
+    let structure = structure
+        .join(", ")
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
     statement.replacen(
         " FORMAT ",
         &format!(
-            " SELECT * FROM input('{}') WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > {DEADLINE}, \
-             'insert attempt started after its deadline') = 0 FORMAT ",
-            structure.join(", ")
+            " SELECT * FROM input('{structure}') WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > \
+             {DEADLINE}, 'insert attempt started after its deadline') = 0 FORMAT "
         ),
         1,
     )
@@ -715,6 +729,23 @@ impl CatalogCache {
 mod tests {
     use super::*;
     use crate::typed::CatalogKey;
+
+    /// Types that quote their own parameters keep them inside `input()`'s structure literal.
+    #[test]
+    fn a_fenced_statement_escapes_quoted_types_in_its_structure() {
+        let columns = [
+            ("At", "DateTime64(9, 'UTC')"),
+            ("Kind", r"Enum8('it\'s' = 1, 'back\\slash' = 2)"),
+        ];
+        let statement = crate::typed::insert_statement("db", "t", &columns);
+        let fenced = fenced(&statement, &columns);
+        assert!(
+            fenced.contains(
+                r"input('`At` DateTime64(9, \'UTC\'), `Kind` Enum8(\'it\\\'s\' = 1, \'back\\\\slash\' = 2)')"
+            ),
+            "{fenced}"
+        );
+    }
 
     /// A catalog row of a day long past: its cache entry expires as soon as it is added.
     fn old_row() -> CatalogKey {
