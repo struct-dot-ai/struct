@@ -317,7 +317,9 @@ async fn bridge(mut records: Records, sender: BatchSender) {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
         let sequence = record.sequence();
-        match sender.send(record.body().to_vec(), arrival_ms).await {
+        let sent = sender.send(record.body().to_vec(), arrival_ms).await;
+        struct_observations::diag::BRIDGE_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match sent {
             Ok(acknowledgement) => {
                 tokio::spawn(
                     async move {

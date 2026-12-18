@@ -158,12 +158,15 @@ impl BatchSender {
         arrival_time_unix_ms: u64,
     ) -> Result<Acknowledgement, SendError> {
         let size = self.size_of(&payload)?;
+        let waited = std::time::Instant::now();
         let room = self
             .room
             .clone()
             .acquire_many_owned(size)
             .await
             .map_err(|_| SendError::Closed)?;
+        crate::diag::BRIDGE_WAIT_MAX_US.fetch_max(waited.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::diag::CHANNEL_FREE.store(self.room.available_permits() as u64, Ordering::Relaxed);
         self.queue(payload, arrival_time_unix_ms, room)
     }
 

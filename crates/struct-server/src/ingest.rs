@@ -157,6 +157,10 @@ impl IngestRole {
                         obj_free = d::OBJ_FREE_KIB.load(Relaxed),
                         cpu_ticks = cpu,
                         loop_us = d::LOOP_POLL_US.load(Relaxed),
+                        bridge_wait_us = d::BRIDGE_WAIT_MAX_US.swap(0, Relaxed),
+                        chan_free = d::CHANNEL_FREE.load(Relaxed),
+                        bridge_sent = d::BRIDGE_SENT.load(Relaxed),
+                        loop_taken = d::LOOP_TAKEN.load(Relaxed),
                         "diag sample"
                     );
                 }

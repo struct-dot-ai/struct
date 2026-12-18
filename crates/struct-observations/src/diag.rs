@@ -12,6 +12,10 @@ pub static INSERTS_DONE: AtomicU64 = AtomicU64::new(0);
 pub static INSERT_ROWS: AtomicU64 = AtomicU64::new(0);
 pub static OBJ_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 pub static OBJ_FREE_KIB: AtomicU64 = AtomicU64::new(0);
+pub static BRIDGE_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+pub static CHANNEL_FREE: AtomicU64 = AtomicU64::new(0);
+pub static BRIDGE_SENT: AtomicU64 = AtomicU64::new(0);
+pub static LOOP_TAKEN: AtomicU64 = AtomicU64::new(0);
 pub static LOOP_POLL_US: AtomicU64 = AtomicU64::new(0);
 
 /// Counts the time spent polling the wrapped future into `LOOP_POLL_US`.
