@@ -195,6 +195,8 @@ pub struct ClickHouse {
 struct Combining {
     shared: Mutex<Sharing>,
     writer: OnceLock<Combiner>,
+    /// The fence made for this writer ([`crate::fence::Fence::for_writer`]), while it lasts.
+    fence: Mutex<std::sync::Weak<crate::fence::Fence>>,
 }
 
 #[derive(Default)]
@@ -299,6 +301,43 @@ impl ClickHouse {
         sharing.with = Some(shared);
         drop(sharing);
         self
+    }
+
+    /// Make `fence` this writer's and its clones' one fence, while it lasts
+    /// ([`crate::fence::Fence::for_writer`]).
+    pub(crate) fn register_fence(
+        &self,
+        fence: &Arc<crate::fence::Fence>,
+    ) -> Result<(), &'static str> {
+        let (_, combining) = self
+            .combine
+            .as_ref()
+            .ok_or("a fence needs a combining writer: only its events inserts carry the deadline a revocation waits for")?;
+        let mut registered = combining
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if registered.strong_count() > 0 {
+            return Err(
+                "this writer already has a fence: one source's fence per writer and its clones",
+            );
+        }
+        *registered = Arc::downgrade(fence);
+        Ok(())
+    }
+
+    /// Whether `fence` is the one made for this writer.
+    pub(crate) fn fenced_by(&self, fence: &Arc<crate::fence::Fence>) -> bool {
+        self.combine.as_ref().is_some_and(|(_, combining)| {
+            std::ptr::eq(
+                combining
+                    .fence
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ptr(),
+                Arc::as_ptr(fence),
+            )
+        })
     }
 
     /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.

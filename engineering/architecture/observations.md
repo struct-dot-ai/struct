@@ -356,7 +356,8 @@ assignment. In an ordinary revocation, before a rebalance takes partitions from 
 consumer starts no events insert for their batches, ends the batches' writing without
 acknowledging them, and holds the rebalance until every insert it already sent for them has
 settled. Kafka gives the partitions to another consumer only then, so that consumer's check finds
-what the first stored. A ClickHouse
+what the first stored. The fence that counts those inserts is made for the consumer's writer, and a
+writer and its clones have one fence at a time, so no second source's inserts escape its count. A ClickHouse
 outage therefore holds the rebalance for as long as the outage lasts, up to `max.poll.interval.ms`.
 A batch is then stored once across graceful restarts and handovers. It can still be stored twice
 when it reaches the new consumer while the consumer that had the partition is still writing it:

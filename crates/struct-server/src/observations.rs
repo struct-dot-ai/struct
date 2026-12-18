@@ -197,8 +197,8 @@ impl Consumer {
     ) -> Result<Consumer, StartError> {
         let (typed, dead_letters) = writers(config, true)?;
         let writer = typed.clickhouse.clone();
-        let source =
-            KafkaSource::subscribe(kafka).map_err(|error| failed("Kafka consumer", error))?;
+        let source = KafkaSource::subscribe(kafka, &writer)
+            .map_err(|error| failed("Kafka consumer", error))?;
         tracing::info!(
             topic = source.topic(),
             group = kafka::group(kafka),
