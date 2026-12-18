@@ -835,6 +835,17 @@ struct Proxy {
     seeds_release: tokio::sync::Notify,
     /// The format of the last insert held by [`Fault::Hold`].
     held_format: Mutex<String>,
+    /// Each faulted insert, as it arrived.
+    snapshots: Mutex<Vec<Snapshot>>,
+}
+
+/// A faulted insert: its format, rows and record days, and for [`Fault::OneDay`] the rows kept.
+#[derive(Debug, Default)]
+struct Snapshot {
+    format: String,
+    rows: u64,
+    days: u64,
+    kept: u64,
 }
 
 impl Proxy {
@@ -922,6 +933,26 @@ async fn faulty_clickhouse(database: String, proxy: Arc<Proxy>) -> String {
                     String::from_utf8_lossy(&text)
                 );
             };
+            if fault != Fault::None {
+                stored(forward(to("snapshot")).await);
+                let counted = clickhouse_at(&format!(
+                    "SELECT count(), uniqExact(toDate(Timestamp)) FROM {database}.snapshot FORMAT TSV"
+                ))
+                .await;
+                clickhouse_at(&format!("TRUNCATE TABLE {database}.snapshot")).await;
+                let mut counts = counted.split_whitespace().map(|n| n.parse().unwrap());
+                let format = statement.rsplit("FORMAT ").next().unwrap_or_default();
+                proxy.snapshots.lock().unwrap().push(Snapshot {
+                    format: format
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    rows: counts.next().unwrap(),
+                    days: counts.next().unwrap(),
+                    kept: 0,
+                });
+            }
             match fault {
                 Fault::None => return forward(url).await,
                 Fault::Capture => {
@@ -938,7 +969,11 @@ async fn faulty_clickhouse(database: String, proxy: Arc<Proxy>) -> String {
                         "SELECT count() FROM {database}.staging WHERE {first}"
                     ))
                     .await;
-                    *proxy.kept.lock().unwrap() += count.trim().parse::<u64>().unwrap();
+                    let kept = count.trim().parse::<u64>().unwrap();
+                    *proxy.kept.lock().unwrap() += kept;
+                    if let Some(snapshot) = proxy.snapshots.lock().unwrap().last_mut() {
+                        snapshot.kept = kept;
+                    }
                     clickhouse_at(&format!(
                         "INSERT INTO {database}.observation_events SELECT * FROM {database}.staging \
                          WHERE {first}"
@@ -1124,7 +1159,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         .clickhouse(&Stopping::never())
         .await
         .unwrap();
-    for table in ["staging", "incoming", "reference"] {
+    for table in ["staging", "incoming", "snapshot", "reference"] {
         fresh
             .clickhouse(&format!(
                 "CREATE TABLE {db}.{table} AS {db}.observation_events ENGINE = Memory"
@@ -1222,15 +1257,6 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
          uniqExact(ServiceName), uniqExact(EncodingId) FROM {db}.observation_events FORMAT TSV"
     );
     let expect = |rows: usize| format!("{rows}\t{rows}\t2\t4\t2");
-    let inserts = |since: &str, format: &str| {
-        format!(
-            "SELECT count(), max(written_rows) FROM system.query_log WHERE type = 'QueryFinish' \
-             AND query_kind = 'Insert' AND position(query, 'FORMAT {format}') > 0 \
-             AND position(query, '`{db}`.`observation_events`') > 0 \
-             AND event_time_microseconds >= toDateTime64('{since}', 6) FORMAT TSV"
-        )
-    };
-    let clock = "SELECT now64(6) FORMAT TSV";
     let busy = format!(
         "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
          AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
@@ -1286,125 +1312,113 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         (queue, Consumer::start(records, config, lookup()).unwrap())
     };
 
-    // 1. 24 batches (98,304 rows, about 22 MiB of RowBinary, so short of 64 MiB). The writer's
-    //    startup read of stored seeds is held until every batch waits for it, so all 24 reach it
-    //    together and go as one group, which then closes on its one-second wait: one Native insert
-    //    of 98,304 rows, sorted by the table's key as they arrive, every column equal to the
-    //    RowBinary reference. `server_groups_whole_batches_within_the_writer_budget` covers the
-    //    64 MiB limit.
-    *proxy.hold_seeds.lock().unwrap() = true;
-    let (queue, consumer) = start(&config);
-    let since = fresh.clickhouse(clock).await.trim().to_string();
-    let first = batches(0..BURST, ROWS);
-    let input: usize = first
-        .iter()
-        .map(|body| {
-            let processed = process(
-                body,
-                Origin::default(),
-                Prefix::none(),
-                &definitions,
-                struct_observation_codec::MAX_OTLP_BYTES,
-            );
-            let rows = processed.event_rows().unwrap();
-            rows.header.len() + rows.rows.len()
-        })
-        .sum();
-    assert!(input < 64 << 20, "{input}");
-    proxy.next(Fault::Capture);
-    send(&queue, &first).await;
-    timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
-        .await
-        .unwrap();
-    // Every batch holds its room: only a little more than the 1 GiB less their input is free.
-    waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
-    proxy.seeds_release.notify_one();
-    drained(&queue).await;
-    assert!(proxy.applied());
-    reference(&first).await;
-    fresh.clickhouse("SYSTEM FLUSH LOGS").await;
-    let native = fresh.clickhouse(&inserts(&since, "Native")).await;
-    let largest: usize = native.trim().split('\t').nth(1).unwrap().parse().unwrap();
-    let each = fresh
-        .clickhouse(&format!(
-            "SELECT written_rows, written_bytes, if(position(query, 'FORMAT Native') > 0, \
-             'Native', 'RowBinary') FROM system.query_log WHERE type = 'QueryFinish' \
-             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
-             AND event_time_microseconds >= toDateTime64('{since}', 6) \
-             ORDER BY event_time_microseconds FORMAT TSV"
-        ))
-        .await;
-    writeln!(
-        std::io::stdout().lock(),
-        "input_rowbinary_bytes={input} inserts (rows, bytes, format):\n{each}"
-    )
-    .unwrap();
-    assert_eq!(native.trim(), format!("1\t{}", 24 * ROWS));
-    let sorted = format!(
-        "SELECT count(), groupArray(key) = arraySort(groupArray(key)) FROM (SELECT (ServiceName, \
-         toStartOfInterval(Timestamp, INTERVAL 10 SECOND), EncodingId, Timestamp) AS key \
-         FROM {db}.incoming) SETTINGS max_threads = 1 FORMAT TSV"
-    );
-    assert_eq!(
-        fresh.clickhouse(&sorted).await.trim(),
-        format!("{largest}\t1")
-    );
-    assert_eq!(fresh.clickhouse(&totals).await.trim(), expect(24 * ROWS));
-    assert_eq!(fresh.clickhouse(&differ).await.trim(), "0");
-
-    // 2. A lost acknowledgement, then a group cut after its first day: the writer checks what is
-    //    stored, and stores the missing rows once.
-    let second = batches(BURST..2 * BURST, ROWS);
-    proxy.next(Fault::Lost);
-    send(&queue, &second).await;
-    drained(&queue).await;
-    assert!(proxy.applied());
-    let third = batches(2 * BURST..3 * BURST, ROWS);
-    proxy.next(Fault::OneDay);
-    send(&queue, &third).await;
-    drained(&queue).await;
-    assert!(proxy.applied());
-    let kept = *proxy.kept.lock().unwrap();
-    assert!(kept > 0 && kept < 24 * ROWS as u64, "{kept}");
-    reference(&second).await;
-    reference(&third).await;
-    assert_eq!(fresh.clickhouse(&totals).await.trim(), expect(72 * ROWS));
-    assert_eq!(fresh.clickhouse(&differ).await.trim(), "0");
-    whole(&consumer.writer(), &config, &fresh, &busy).await;
-
-    // 3. Every batch sent again: nothing is stored twice.
-    for bodies in [&first, &second, &third] {
-        send(&queue, bodies).await;
-    }
-    drained(&queue).await;
-    drop(queue);
-    consumer.stop(Instant::now() + wait).await;
-
-    // 4. A group held at ClickHouse's door, whole, while its writer is stopped; ClickHouse then
-    //    stores it, or never sees it. A restarted writer is sent the same batches and stores
-    //    each row once.
-    let mut sent = 3 * BURST;
-    for store in [true, false] {
-        let (queue, consumer) = start(&config);
-        let held = batches(sent..sent + BURST, ROWS);
+    // 1-5. Five rounds of 24 batches each: 98,304 rows, about 22 MiB of RowBinary (short of 64 MiB)
+    //    over two record days. In each, the new writer's startup read of stored seeds is held until
+    //    every batch waits for it with its room taken, so all 24 reach the writer together as one
+    //    group, closed on its one-second wait: one Native insert of 98,304 rows over two days. The
+    //    proxy records that insert's format, rows and days, then applies the round's fault:
+    //    1. copied in arrival order, which must already be sorted by the table's key;
+    //    2. stored, its acknowledgement lost;
+    //    3. cut after its first day: some, not all, of its rows stored;
+    //    4. held whole at the door while its writer is stopped, then stored;
+    //    5. the same, then dropped.
+    //    A writer that was not stopped drains, and is sent every batch again. Each writer is then
+    //    stopped, its old work finished, a new one started and sent the round's batches again.
+    //    After each round: every column equal to the RowBinary reference, count() equal to
+    //    uniqExact(BatchSeed, Position), no insert running and the writers' whole budgets free.
+    //    `server_groups_whole_batches_within_the_writer_budget` covers the 64 MiB limit.
+    let mut sent = 0;
+    let faults = [
+        Fault::Capture,
+        Fault::Lost,
+        Fault::OneDay,
+        Fault::Hold(true),
+        Fault::Hold(false),
+    ];
+    let mut input = 0;
+    for fault in faults {
+        let group = batches(sent..sent + BURST, ROWS);
         sent += BURST;
-        proxy.next(Fault::Hold(store));
-        send(&queue, &held).await;
-        timeout(Duration::from_secs(30), proxy.arrived.notified())
+        input = group
+            .iter()
+            .map(|body| {
+                let processed = process(
+                    body,
+                    Origin::default(),
+                    Prefix::none(),
+                    &definitions,
+                    struct_observation_codec::MAX_OTLP_BYTES,
+                );
+                let rows = processed.event_rows().unwrap();
+                rows.header.len() + rows.rows.len()
+            })
+            .sum();
+        assert!(input < 64 << 20, "{input}");
+        *proxy.hold_seeds.lock().unwrap() = true;
+        let (queue, consumer) = start(&config);
+        proxy.next(fault);
+        send(&queue, &group).await;
+        timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
             .await
             .unwrap();
-        drop(queue);
+        // Every batch holds its room: only a little more than the 1 GiB less their input is free.
+        waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
+        proxy.seeds_release.notify_one();
         let old = consumer.writer();
-        consumer.stop(Instant::now()).await;
-        proxy.release.notify_one();
-        proxy.finished.notified().await;
+        if let Fault::Hold(_) = fault {
+            timeout(Duration::from_secs(30), proxy.arrived.notified())
+                .await
+                .unwrap();
+            drop(queue);
+            consumer.stop(Instant::now()).await;
+            proxy.release.notify_one();
+            proxy.finished.notified().await;
+        } else {
+            drained(&queue).await;
+            whole(&old, &config, &fresh, &busy).await;
+            send(&queue, &group).await;
+            drained(&queue).await;
+            drop(queue);
+            consumer.stop(Instant::now() + wait).await;
+        }
+        assert!(proxy.applied());
         // The stopped writer's inserts finish on their own, as a stopped process's would in
         // ClickHouse; its whole budget comes back.
         whole(&old, &config, &fresh, &busy).await;
+        let snapshot = proxy.snapshots.lock().unwrap().pop().unwrap();
+        writeln!(
+            std::io::stdout().lock(),
+            "fault={fault:?} input_rowbinary_bytes={input} faulted insert: format={} rows={} \
+             days={} kept={}",
+            snapshot.format,
+            snapshot.rows,
+            snapshot.days,
+            snapshot.kept
+        )
+        .unwrap();
+        assert_eq!(snapshot.format, "Native");
+        assert_eq!(snapshot.rows, 24 * ROWS as u64);
+        assert_eq!(snapshot.days, 2);
+        match fault {
+            Fault::OneDay => assert!(snapshot.kept > 0 && snapshot.kept < snapshot.rows),
+            Fault::Capture => {
+                let sorted = format!(
+                    "SELECT count(), groupArray(key) = arraySort(groupArray(key)) FROM \
+                     (SELECT (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+                     EncodingId, Timestamp) AS key FROM {db}.incoming) \
+                     SETTINGS max_threads = 1 FORMAT TSV"
+                );
+                assert_eq!(
+                    fresh.clickhouse(&sorted).await.trim(),
+                    format!("{}\t1", snapshot.rows)
+                );
+            }
+            _ => {}
+        }
         let (queue, consumer) = start(&config);
-        send(&queue, &held).await;
+        send(&queue, &group).await;
         drained(&queue).await;
-        reference(&held).await;
+        reference(&group).await;
         assert_eq!(
             fresh.clickhouse(&totals).await.trim(),
             expect(sent as usize * ROWS)
@@ -1415,7 +1429,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         consumer.stop(Instant::now() + wait).await;
     }
 
-    // 5. A lone small batch is stored once its group's second has passed.
+    // 6. A lone small batch is stored once its group's second has passed.
     let (queue, consumer) = start(&config);
     let lone = batches(sent..sent + 1, 10);
     sent += 1;
@@ -1432,10 +1446,10 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     drop(queue);
     consumer.stop(Instant::now() + wait).await;
 
-    // 6. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
+    // 7. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
     //    nearly all of it, so no group finds room to join its batches or for Native workspace:
     //    the first insert goes at once as RowBinary, without waiting. It is held at the door
-    //    while the writer is stopped, then stored; the writer restarts as in 4, and afterwards
+    //    while the writer is stopped, then stored; the writer restarts as in 4 and 5, and afterwards
     //    its whole budget is free.
     config.clickhouse.insert_bytes_in_flight = 16 << 20;
     *proxy.hold_seeds.lock().unwrap() = true;
