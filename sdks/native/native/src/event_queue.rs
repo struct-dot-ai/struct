@@ -89,6 +89,32 @@ impl PyEventBatch {
     }
 }
 
+/// One health batch as the test surface hands it to Python (`ObservationEvents.take_health`).
+#[cfg(feature = "adapter-test-surface")]
+#[pyclass(
+    name = "NativeHealthBatch",
+    frozen,
+    module = "struct_sdk_native._native"
+)]
+pub(crate) struct PyHealthBatch(pub(crate) HealthBatch);
+
+#[cfg(feature = "adapter-test-surface")]
+#[pymethods]
+impl PyHealthBatch {
+    #[getter]
+    fn body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        crate::cpython::guard::contain(|| PyBytes::new(py, self.0.body()))
+            .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("health batch unavailable"))
+    }
+    #[getter]
+    fn count(&self) -> usize {
+        self.0.count()
+    }
+    fn finish(&self) {
+        EventQueue::finish_health(&self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
