@@ -102,6 +102,16 @@ impl Col {
         })
     }
 
+    fn is_default(&self) -> bool {
+        match self {
+            Col::I64(v) => v.iter().all(|x| *x == 0),
+            Col::I32(v) => v.iter().all(|x| *x == 0),
+            Col::F64(v) => v.iter().all(|x| x.to_bits() == 0),
+            Col::Fixed(_, v) => v.iter().all(|x| *x == 0),
+            Col::Str(_, d) => d.is_empty(),
+        }
+    }
+
     fn bytes(&self) -> usize {
         match self {
             Col::I64(v) => v.len() * 8,
@@ -373,7 +383,8 @@ async fn serve(
             let bloom = settings.bloom;
             let rg = settings.row_group_rows;
             let (group, encoded) = tokio::task::spawn_blocking(move || {
-                let encoded = encode(&group, level, bloom, rg);
+                let chunks: Vec<&Chunk> = group.iter().map(|p| &p.chunk).collect();
+                let encoded = encode(&chunks, level, bloom, rg);
                 (group, encoded)
             })
             .await
@@ -489,16 +500,16 @@ fn parquet_type(name: &str, ty: &str) -> String {
     }
 }
 
-type Encoded = (Bytes, usize, i64, i64);
+pub type Encoded = (Bytes, usize, i64, i64);
 
 /// Sort the group's rows by (ServiceName, EncodingId, Timestamp) and write one Parquet file.
-fn encode(
-    group: &[Piece],
+pub fn encode(
+    group: &[&Chunk],
     level: i32,
     bloom: bool,
     row_group_rows: usize,
 ) -> Result<Encoded, String> {
-    let first = &group[0].chunk;
+    let first = group[0];
     let col = |name: &str| first.names.iter().position(|n| *n == name);
     let (svc, enc, ts) = (
         col("ServiceName").ok_or("no ServiceName")?,
@@ -506,20 +517,25 @@ fn encode(
         col("Timestamp").ok_or("no Timestamp")?,
     );
     // Service names ranked, so the sort compares integers.
-    let mut names: Vec<&[u8]> = Vec::new();
+    let mut distinct: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
     for p in group {
-        for r in 0..p.chunk.rows {
-            names.push(p.chunk.str_at(svc, r));
+        let mut last: &[u8] = &[];
+        for r in 0..p.rows {
+            let s = p.str_at(svc, r);
+            if r == 0 || s != last {
+                distinct.insert(s);
+                last = s;
+            }
         }
     }
+    let mut names: Vec<&[u8]> = distinct.into_iter().collect();
     names.sort_unstable();
-    names.dedup();
     let rank = |s: &[u8]| names.binary_search(&s).unwrap_or(0) as u32;
-    let total: usize = group.iter().map(|p| p.chunk.rows).sum();
+    let total: usize = group.iter().map(|p| p.rows).sum();
     let mut keys: Vec<(u32, u64, i64, u32, u32)> = Vec::with_capacity(total);
     let (mut min_ts, mut max_ts) = (i64::MAX, i64::MIN);
     for (ci, p) in group.iter().enumerate() {
-        let c = &p.chunk;
+        let c = *p;
         let mut last: (&[u8], u32) = (&[], 0);
         for r in 0..c.rows {
             let s = c.str_at(svc, r);
@@ -537,13 +553,22 @@ fn encode(
         }
     }
     keys.sort_unstable();
+    // Columns that hold only zeros or empty strings in every row are left out of the file; a
+    // reader fills a missing column with its default.
+    let keep_all = std::env::var("STRUCT_SCRATCH_OBJECT_ALL_COLUMNS").as_deref() == Ok("1");
+    let kept: Vec<usize> = (0..first.cols.len())
+        .filter(|&c| {
+            keep_all
+                || c == svc
+                || c == enc
+                || c == ts
+                || group.iter().any(|p| !p.cols[c].is_default())
+        })
+        .collect();
     let schema_text = format!(
         "message observation_events {{ {} }}",
-        first
-            .names
-            .iter()
-            .zip(&first.types)
-            .map(|(n, t)| parquet_type(n, t))
+        kept.iter()
+            .map(|&c| parquet_type(first.names[c], first.types[c]))
             .collect::<Vec<_>>()
             .join(" ")
     );
@@ -559,9 +584,25 @@ fn encode(
         .set_created_by("struct scratch object writer".into());
     for (name, ty) in first.names.iter().zip(&first.types) {
         let random = ty.starts_with("FixedString") || *ty == "DateTime64(9)" || *ty == "Float64";
+        let nodict = std::env::var("STRUCT_SCRATCH_OBJECT_NODICT").unwrap_or_default();
+        if nodict
+            .split(',')
+            .any(|n| n == *name || (n == "strings" && *ty == "String"))
+        {
+            props = props.set_column_dictionary_enabled(ColumnPath::from(*name), false);
+        }
         if random {
             props = props.set_column_dictionary_enabled(ColumnPath::from(*name), false);
         }
+        let stats = match std::env::var("STRUCT_SCRATCH_OBJECT_STATS").as_deref() {
+            Ok("none") => EnabledStatistics::None,
+            Ok("chunk") => EnabledStatistics::Chunk,
+            _ if ty.starts_with("FixedString") => EnabledStatistics::None,
+            _ if *ty == "String" => EnabledStatistics::None,
+            _ if *ty == "LowCardinality(String)" => EnabledStatistics::Chunk,
+            _ => EnabledStatistics::Page,
+        };
+        props = props.set_column_statistics_enabled(ColumnPath::from(*name), stats);
     }
     if bloom {
         props = props
@@ -577,8 +618,7 @@ fn encode(
         let shared: Vec<Vec<Option<Bytes>>> = group
             .iter()
             .map(|p| {
-                p.chunk
-                    .cols
+                p.cols
                     .iter()
                     .map(|c| match c {
                         Col::Str(_, d) | Col::Fixed(_, d) => Some(Bytes::copy_from_slice(d)),
@@ -589,13 +629,14 @@ fn encode(
             .collect();
         for rows in keys.chunks(row_group_rows) {
             let mut rg = writer.next_row_group().map_err(|e| e.to_string())?;
-            let mut ci = 0;
+            let mut next = 0;
             while let Some(mut column) = rg.next_column().map_err(|e| e.to_string())? {
+                let ci = kept[next];
                 match &first.cols[ci] {
                     Col::I64(_) => {
                         let values: Vec<i64> = rows
                             .iter()
-                            .map(|k| match &group[k.3 as usize].chunk.cols[ci] {
+                            .map(|k| match &group[k.3 as usize].cols[ci] {
                                 Col::I64(v) => v[k.4 as usize],
                                 _ => 0,
                             })
@@ -608,7 +649,7 @@ fn encode(
                     Col::I32(_) => {
                         let values: Vec<i32> = rows
                             .iter()
-                            .map(|k| match &group[k.3 as usize].chunk.cols[ci] {
+                            .map(|k| match &group[k.3 as usize].cols[ci] {
                                 Col::I32(v) => v[k.4 as usize],
                                 _ => 0,
                             })
@@ -621,7 +662,7 @@ fn encode(
                     Col::F64(_) => {
                         let values: Vec<f64> = rows
                             .iter()
-                            .map(|k| match &group[k.3 as usize].chunk.cols[ci] {
+                            .map(|k| match &group[k.3 as usize].cols[ci] {
                                 Col::F64(v) => v[k.4 as usize],
                                 _ => 0.0,
                             })
@@ -650,7 +691,7 @@ fn encode(
                         let values: Vec<ByteArray> = rows
                             .iter()
                             .map(|k| {
-                                let c = &group[k.3 as usize].chunk;
+                                let c = &group[k.3 as usize];
                                 let Col::Str(e, _) = &c.cols[ci] else {
                                     unreachable!()
                                 };
@@ -667,7 +708,7 @@ fn encode(
                     }
                 }
                 column.close().map_err(|e| e.to_string())?;
-                ci += 1;
+                next += 1;
             }
             rg.close().map_err(|e| e.to_string())?;
         }
