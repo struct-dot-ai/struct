@@ -177,12 +177,6 @@ struct Retry<J> {
     jitter: J,
 }
 
-impl Retry<fn() -> f64> {
-    fn since(started: Instant) -> Self {
-        Self::sampling(started, jitter)
-    }
-}
-
 impl<J: FnMut() -> f64> Retry<J> {
     fn sampling(started: Instant, jitter: J) -> Self {
         Self {
@@ -318,28 +312,34 @@ impl<K: Ord> Totals<K> {
 
 /// The retrying writer. With `pace`, a refused record's dead letter: every attempt takes one of
 /// the current minute's letters for its reason, waiting for the next minute when they are spent,
-/// so retries are paced like new letters and an admitted letter is never dropped.
+/// so retries are paced like new letters and an admitted letter is never dropped. Its waits, for
+/// an attempt, a backoff or the allowance, count on the batch's `stall` clock.
 async fn paced_write<C, N: Counts<C>, F: Future<Output = Result<(), String>>>(
-    started: Instant,
+    stall: &mut Stall,
     what: &str,
     context: &C,
     mut attempt: impl FnMut() -> F,
     pace: Option<(&Shared<'_, N>, &'static str)>,
 ) {
-    let mut retry = Retry::since(started);
+    let mut wait = settings::BACKOFF_FIRST;
     loop {
         if let Some((counts, reason)) = pace {
             while !counts.with(|counts| counts.admit(minute_now(), context, reason)) {
-                tokio::time::sleep(until_next_minute()).await;
+                stall
+                    .alerting(what, tokio::time::sleep(until_next_minute()))
+                    .await;
             }
         }
-        match attempt().await {
+        match stall.alerting(what, attempt()).await {
             Ok(()) => return,
             Err(error) => {
-                let wait = retry.failed(what, &error);
+                stall.failed(what, &error);
                 // Not held across the wait, so the loop's future stays `Send`.
                 drop(error);
-                tokio::time::sleep(wait).await;
+                stall
+                    .alerting(what, tokio::time::sleep(wait.mul_f64(jitter())))
+                    .await;
+                wait = (wait * 2).min(settings::BACKOFF_CAP);
             }
         }
     }
@@ -372,40 +372,84 @@ pub fn minute_now() -> u64 {
 
 type Outcome = std::pin::Pin<Box<dyn Future<Output = (Item, bool)> + Send>>;
 
-/// Deliveries not yet acknowledged. A failed delivery hands back a copy of its message; each is
-/// taken and dropped as soon as it completes, also while a send waits for queue space, so
-/// failures during an outage never hold payloads beyond the sink's own queue bound.
-struct Pending {
-    deliveries: FuturesUnordered<Outcome>,
-    failed: Vec<Item>,
-    /// When the batch's writing began, for the stall alert.
-    started: Instant,
-    next_alert: Instant,
+/// One batch's stall alert across all of its writing: the typed inserts, its OTLP requests and its
+/// dead letters, including waits for queue space. Once the writing has waited past
+/// [`settings::ALERT_AFTER`], a wait is logged at ERROR at most every [`settings::BACKOFF_CAP`].
+struct Stall {
+    /// When the batch's writing began, and the next alert, on the runtime's clock.
+    began: tokio::time::Instant,
+    next_alert: tokio::time::Instant,
 }
 
-impl Pending {
-    /// Deliveries of a batch whose writing began at `started`: the stall alert counts from then,
-    /// across the typed inserts before them too.
+impl Stall {
     fn since(started: Instant) -> Self {
+        let began = tokio::time::Instant::from_std(started);
         Self {
-            deliveries: FuturesUnordered::new(),
-            failed: Vec::new(),
-            started,
-            next_alert: started + settings::ALERT_AFTER,
+            began,
+            next_alert: began + settings::ALERT_AFTER,
         }
     }
 
-    /// Log the stall at ERROR, at most every [`settings::BACKOFF_CAP`], once the batch's writing
-    /// has waited past [`settings::ALERT_AFTER`].
-    fn waiting(&mut self, what: &str) {
-        let now = Instant::now();
+    /// `future`'s output. Each time the wait for it passes the next alert, the stall is logged.
+    async fn alerting<F: Future>(&mut self, what: &str, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        loop {
+            match tokio::time::timeout_at(self.next_alert, future.as_mut()).await {
+                Ok(output) => return output,
+                Err(_) => self.waiting(what),
+            }
+        }
+    }
+
+    /// A failed write: logged at ERROR with its error if an alert is due, or else at WARN.
+    fn failed(&mut self, what: &str, error: &dyn std::fmt::Display) {
+        let now = tokio::time::Instant::now();
         if now >= self.next_alert {
             tracing::error!(
-                waited_s = self.started.elapsed().as_secs(),
+                waited_s = now.duration_since(self.began).as_secs(),
+                %error,
+                "Observation consumer stalled: {what}"
+            );
+            self.next_alert = now + settings::BACKOFF_CAP;
+        } else {
+            tracing::warn!(%error, "Observation consumer retrying: {what}");
+        }
+    }
+
+    /// Log the stall at ERROR if the next alert is due.
+    fn waiting(&mut self, what: &str) {
+        let now = tokio::time::Instant::now();
+        if now >= self.next_alert {
+            tracing::error!(
+                waited_s = now.duration_since(self.began).as_secs(),
                 "Observation consumer stalled: {what}"
             );
             self.next_alert = now + settings::BACKOFF_CAP;
         }
+    }
+}
+
+/// Deliveries not yet acknowledged. A failed delivery hands back a copy of its message; each is
+/// taken and dropped as soon as it completes, also while a send waits for queue space, so
+/// failures during an outage never hold payloads beyond the sink's own queue bound.
+struct Pending<'s> {
+    deliveries: FuturesUnordered<Outcome>,
+    failed: Vec<Item>,
+    stall: &'s mut Stall,
+}
+
+impl<'s> Pending<'s> {
+    /// Deliveries of a batch whose writing `stall` alerts on.
+    fn new(stall: &'s mut Stall) -> Self {
+        Self {
+            deliveries: FuturesUnordered::new(),
+            failed: Vec::new(),
+            stall,
+        }
+    }
+
+    fn waiting(&mut self, what: &str) {
+        self.stall.waiting(what);
     }
 
     fn push(&mut self, item: Item, delivery: impl Future<Output = bool> + Send + 'static) {
@@ -422,14 +466,20 @@ impl Pending {
         }
     }
 
-    /// Wait for every delivery; the items that were not acknowledged.
+    /// Wait for every delivery; the items that were not acknowledged. A wait past
+    /// [`settings::ALERT_AFTER`] is logged at ERROR, however few deliveries remain.
     async fn finish(mut self) -> Vec<Item> {
-        while let Some((item, delivered)) = self.deliveries.next().await {
-            if !delivered {
-                self.failed.push(item);
+        loop {
+            match tokio::time::timeout_at(self.stall.next_alert, self.deliveries.next()).await {
+                Ok(Some((item, delivered))) => {
+                    if !delivered {
+                        self.failed.push(item);
+                    }
+                }
+                Ok(None) => return self.failed,
+                Err(_) => self.waiting("writes not acknowledged"),
             }
         }
-        self.failed
     }
 }
 
@@ -438,7 +488,7 @@ impl Pending {
 /// envelope and takes completed deliveries.
 async fn enqueue<D>(
     mut submit: impl FnMut() -> Result<D, Refused>,
-    pending: &mut Pending,
+    pending: &mut Pending<'_>,
 ) -> Result<D, ()> {
     loop {
         // Completed deliveries are taken before every send, so a failure's returned copy never
@@ -471,7 +521,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
     context: &C,
     processed: &Processed<'_>,
     counts: &Shared<'_, N>,
-    started: Instant,
+    stall: &mut Stall,
     part: Part,
 ) {
     let mut items: Vec<Item> = Vec::new();
@@ -486,7 +536,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
         Part::Requests => &[],
         Part::Letters => &processed.letters,
     };
-    let mut pending = Pending::since(started);
+    let mut pending = Pending::new(&mut *stall);
     let mut failed = Vec::new();
     for item in items {
         match send_otlp(otlp, context, processed, item, &mut pending).await {
@@ -516,10 +566,9 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
             Err(()) => failed.push(item),
         }
     }
-    let started = pending.started;
     failed.extend(pending.finish().await);
-    // Anything not acknowledged is built again and written with the retrying writer, whose
-    // stall alert counts from when this batch's writing began.
+    // Anything not acknowledged is built again and written with the retrying writer, on the
+    // batch's stall clock.
     for item in failed {
         match item {
             Item::Letter(letter) => {
@@ -529,7 +578,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                 let pace = (!letter.parked).then_some((counts, letter.reason));
                 let what = format!("write to {}", dead_letters.name());
                 paced_write(
-                    started,
+                    stall,
                     &what,
                     context,
                     || dead_letters.write_once(context, &built),
@@ -543,7 +592,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                 };
                 let what = format!("write to {}", otlp.sink.name(request.signal));
                 paced_write::<C, N, _>(
-                    started,
+                    stall,
                     &what,
                     context,
                     || {
@@ -693,9 +742,40 @@ async fn write_missing(
                 started,
                 "insert into observation_events (missing rows)",
                 || async move {
-                    let attempt = body.clone().into();
-                    let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
-                    let result = combine::send_events(clickhouse, send).await;
+                    // The attempt runs to its end in a task of its own, holding the seed and its
+                    // bytes, even if this repair's caller is cancelled: no other writer takes the
+                    // seed and reads its positions while this insert can still commit.
+                    let attempt: reqwest::Body = body.clone().into();
+                    let (writer, keep) = (clickhouse.clone(), recovery.keep());
+                    let owned: Vec<(String, String)> = columns
+                        .iter()
+                        .map(|(name, kind)| (name.to_string(), kind.to_string()))
+                        .collect();
+                    let result = tokio::spawn(async move {
+                        let columns: Vec<(&str, &str)> = owned
+                            .iter()
+                            .map(|(name, kind)| (name.as_str(), kind.as_str()))
+                            .collect();
+                        let send = |sending: Arc<combine::Attempt>| {
+                            let (writer, columns) = (&writer, &columns);
+                            async move {
+                                writer
+                                    .insert_direct_as(
+                                        Some(&sending),
+                                        typed::EVENTS,
+                                        columns,
+                                        false,
+                                        attempt,
+                                    )
+                                    .await
+                            }
+                        };
+                        let result = combine::send_events(&writer, keep.taken(), send).await;
+                        drop(keep);
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("repair insert task: {error}")));
                     let Err(error) = result else {
                         return Ok(None);
                     };
@@ -838,7 +918,7 @@ async fn send_otlp<C, O: OtlpSink<C>>(
     context: &C,
     processed: &Processed<'_>,
     item: Item,
-    pending: &mut Pending,
+    pending: &mut Pending<'_>,
 ) -> Result<O::Delivery, ()> {
     let request = otlp.build(processed, item).await.ok_or(())?;
     enqueue(
@@ -968,7 +1048,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     // A stop starts nothing more; the source's end still writes every batch it handed out.
     let mut stopping = false;
     let mut read_paused_until: Option<tokio::time::Instant> = None;
-    let mut last_totals = Instant::now();
+    let mut last_totals = tokio::time::Instant::now();
     let mut stop = std::pin::pin!(stop);
     loop {
         // A stop that arrived meanwhile (during an acknowledgement, say: a Kafka commit runs then)
@@ -1041,7 +1121,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 return;
             }
         }
-        let next_totals = tokio::time::Instant::from_std(last_totals + settings::TOTALS_INTERVAL);
+        let next_totals = last_totals + settings::TOTALS_INTERVAL;
         let read_paused = read_paused_until.is_some();
         tokio::select! {
             biased;
@@ -1072,7 +1152,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
             // An idle source still logs the last batches' totals on time.
             () = tokio::time::sleep_until(next_totals) => {
                 counts.with(|counts| counts.log_and_clear());
-                last_totals = Instant::now();
+                last_totals = tokio::time::Instant::now();
             }
             () = tokio::time::sleep_until(read_paused_until.unwrap_or_else(tokio::time::Instant::now)), if read_paused => {
                 read_paused_until = None;
@@ -1260,14 +1340,15 @@ async fn handle<B, D, O, L, N>(
     // One stall clock for the whole batch's writing: the typed inserts and the deliveries.
     let started = Instant::now();
     write_typed(typed, &processed, started).await;
-    let parts = (otlp, dead_letters, context, counts, started);
+    let mut stall = Stall::since(started);
+    let parts = (otlp, dead_letters, context, counts);
     deliver(
         parts.0,
         parts.1,
         parts.2,
         &processed,
         parts.3,
-        parts.4,
+        &mut stall,
         Part::Requests,
     )
     .await;
@@ -1281,7 +1362,7 @@ async fn handle<B, D, O, L, N>(
         parts.2,
         &processed,
         parts.3,
-        parts.4,
+        &mut stall,
         Part::Letters,
     )
     .await;

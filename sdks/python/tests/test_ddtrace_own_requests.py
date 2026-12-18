@@ -18,9 +18,7 @@ import json
 import os
 import subprocess
 import sys
-import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +27,8 @@ import requests
 
 from struct_sdk._fork_safe_http import fork_safe_session
 from struct_sdk._observations.poller import ObservationConfigClient
+
+from ._loopback import LoopbackServer
 
 TRACE_HEADERS = {
     "traceparent",
@@ -60,7 +60,7 @@ def test_struct_sessions_never_pass_through_requests_session_send(
         return original(self, request, **kwargs)
 
     monkeypatch.setattr(requests.Session, "send", traced_send)
-    ingest = _Server(record=True)
+    ingest = LoopbackServer(record=True)
     try:
         response = fork_safe_session().post(
             f"{ingest.url}/v1/logs", data=b"batch", timeout=5
@@ -74,42 +74,10 @@ def test_struct_sessions_never_pass_through_requests_session_send(
     assert wrapped == [f"{ingest.url}/app"]
 
 
-class _Server:
-    """A local HTTP endpoint that answers 200 and, if asked, records each request's path and headers."""
-
-    def __init__(self, record: bool) -> None:
-        self.requests: list[tuple[str, dict[str, str]]] = []
-        server = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def _answer(self) -> None:
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                if record:
-                    server.requests.append(
-                        (self.path, {k.lower(): v for k, v in self.headers.items()})
-                    )
-                body = (
-                    b'{"rate_by_service":{}}' if self.path.startswith("/v0.") else b"{}"
-                )
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            do_GET = do_POST = do_PUT = _answer
-
-            def log_message(self, *args: Any) -> None:
-                pass
-
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
-
-
 def test_the_configuration_poll_asks_ddtrace_to_leave_it_alone_too() -> None:
     # The poll skips `Session.send`, so it carries the header itself: ddtrace's urllib3 integration,
     # when an app turns it on, reads it from the request.
-    api = _Server(record=True)
+    api = LoopbackServer(record=True)
     try:
         ObservationConfigClient(
             api_url=api.url, api_key="sk-test", service="checkout", environment="test"
@@ -121,11 +89,11 @@ def test_the_configuration_poll_asks_ddtrace_to_leave_it_alone_too() -> None:
 
 
 @pytest.fixture
-def servers() -> Iterator[dict[str, _Server]]:
+def servers() -> Iterator[dict[str, LoopbackServer]]:
     made = {
-        "struct": _Server(record=True),
-        "agent": _Server(record=False),
-        "downstream": _Server(record=False),
+        "struct": LoopbackServer(record=True),
+        "agent": LoopbackServer(record=False),
+        "downstream": LoopbackServer(record=False),
     }
     yield made
     for server in made.values():
@@ -134,7 +102,7 @@ def servers() -> Iterator[dict[str, _Server]]:
 
 
 def _run(
-    servers: dict[str, _Server], struct: bool, tmp_path: Path, **extra: str
+    servers: dict[str, LoopbackServer], struct: bool, tmp_path: Path, **extra: str
 ) -> list[dict[str, Any]]:
     servers["struct"].requests.clear()
     spans_out = tmp_path / f"spans-{struct}-{len(extra)}.json"
@@ -192,7 +160,7 @@ def _signatures(
 
 @pytest.mark.parametrize("urllib3", [False, True], ids=["default", "urllib3-on"])
 def test_real_ddtrace_traces_the_app_as_without_struct_and_none_of_structs_requests(
-    servers: dict[str, _Server], tmp_path: Path, urllib3: bool
+    servers: dict[str, LoopbackServer], tmp_path: Path, urllib3: bool
 ) -> None:
     if importlib.util.find_spec("ddtrace") is None:
         if os.environ.get("STRUCT_DDTRACE_REQUIRED"):

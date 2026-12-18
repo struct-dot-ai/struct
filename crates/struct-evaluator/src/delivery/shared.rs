@@ -19,6 +19,7 @@ use struct_notify::{
 use struct_ql::parser::TextParser;
 
 pub mod cards;
+pub mod clicks;
 
 /// The time an alert card's operation starts at, and its lease's: the wall clock's, unless a test
 /// sets its own ([`NativeSender::with_clock`]).
@@ -34,6 +35,9 @@ const THREADS_KEY: &str = "slack_threads";
 const REMINDERS_KEY: &str = "reminders_sent";
 /// Where a Slack destination keeps the bot token it posts with.
 const BOT_TOKEN_KEY: &str = "bot_token";
+/// Where a Slack destination keeps its Slack app's signing secret, when it has one: its alert card
+/// then offers the mute menu.
+pub(super) const SIGNING_SECRET_KEY: &str = "signing_secret";
 /// The most reminders a receiver gets for one firing.
 pub const REMINDER_CAP: i64 = 3;
 /// Whatever an offer (a delivery row) already reached stays reached for the offer's life, plus this
@@ -994,6 +998,7 @@ pub fn receivers_with_intervals(entries: &[serde_json::Value]) -> Vec<(Receiver,
                     destination: Destination::Slack(Slack {
                         channel,
                         token: Secret::new(text(&[BOT_TOKEN_KEY]).unwrap_or_default()),
+                        signing_secret: text(&[SIGNING_SECRET_KEY]).map(Secret::new),
                     }),
                 }
             }

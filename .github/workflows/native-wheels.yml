@@ -160,9 +160,10 @@ jobs:
         if: runner.os == 'macOS'
         env:
           CANDIDATES: ${{ runner.temp }}/candidates
+          DIST: /tmp/repo/sdks/native/native/dist
         run: |
           set -euo pipefail
-          cp /tmp/repo/sdks/native/native/dist/*.whl "$CANDIDATES"
+          cp "$DIST"/*.whl "$CANDIDATES"
           ls "$CANDIDATES"
           failed=0
           for version in 3.12 3.13 3.14; do
@@ -646,12 +647,12 @@ jobs:
             if [ -n "$TARGET_IMAGE" ]; then
               docker run --rm -e EXPECT -e NAME -e MINOR -e GEMS=/gems -e CHECK=/check.rb -e OUT=/out \
                 -v "$PWD/repo:/gems" -v "$PWD/$GEM_DIR/test/installed_check.rb:/check.rb:ro" -v "$PWD/receipts:/out" \
-                "ruby:$MINOR-$TARGET_IMAGE" sh -c "gem generate_index --directory /gems >/dev/null; $script"
+                "ruby:$MINOR-$TARGET_IMAGE" sh -euc "gem generate_index --directory /gems >/dev/null; $script"
             else
               prefix="RUBY_${MINOR//./_}"
               test -n "${!prefix}" &&
                 PATH="${!prefix}/bin:$PATH" GEMS="$PWD/repo" CHECK="$PWD/$GEM_DIR/test/installed_check.rb" OUT="$PWD/receipts" \
-                  sh -c "gem generate_index --directory \"\$GEMS\" >/dev/null; $script"
+                  sh -euc "gem generate_index --directory \"\$GEMS\" >/dev/null; $script"
             fi && status=0 || status=$?
             echo "::endgroup::"
             if [ "$status" != 0 ]; then

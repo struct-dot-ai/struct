@@ -16,6 +16,11 @@
 //! - a sender that dies between Slack taking the post and the card's state being stored leaves the
 //!   lease to lapse; until then another attempt posts nothing, and after it the card is posted
 //!   again, as the hosted service does.
+//! - a destination holding its Slack app's signing secret posts the card with its mute menu; a
+//!   click signed by that app within five minutes mutes the card in its channel (a worse reminder
+//!   then edits it and replies nothing) and Unmute lifts it; a click signed otherwise, by another
+//!   destination's app or on another message changes nothing, and with no signing secret held the
+//!   route is not there.
 //!
 //! Ignored by default. It needs a PostgreSQL 16 whose role may create databases, as
 //! `tests/sender_pg.rs` does:
@@ -531,6 +536,221 @@ async fn a_threshold_cards_life_is_posted_reminded_and_closed_in_place() {
         .map(|entry| entry["bearer"].clone())
         .collect();
     assert!(bearers.iter().all(|bearer| bearer == true), "{bearers:?}");
+}
+
+/// A form body carrying `payload` as Slack sends an interactivity request.
+fn form(payload: &Value) -> Vec<u8> {
+    let mut body = b"payload=".to_vec();
+    for byte in payload.to_string().bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            body.push(byte);
+        } else {
+            body.extend(format!("%{byte:02X}").bytes());
+        }
+    }
+    body
+}
+
+/// A click on the card's mute menu (`value` its choice's value) or on Unmute (`value` the button's).
+fn click_payload(channel_id: &str, ts: &str, action_id: &str, value: &str) -> Value {
+    let mut action = json!({"action_id": action_id, "action_ts": "1.2"});
+    if action_id == "struct_alert_mute" {
+        action["selected_option"] = json!({"value": value});
+    } else {
+        action["value"] = json!(value);
+    }
+    json!({
+        "type": "block_actions",
+        "team": {"id": "T0TEAM"},
+        "user": {"id": "U0ONCALL"},
+        "channel": {"id": channel_id},
+        "container": {"type": "message", "message_ts": ts, "channel_id": channel_id},
+        "message": {"ts": ts},
+        "actions": [action],
+    })
+}
+
+/// The answer to `payload` signed with `secret` at `at` seconds since the epoch, taken at `now`.
+async fn signed(
+    clicks: &struct_evaluator::delivery::clicks::CardClicks,
+    payload: &Value,
+    secret: &str,
+    at: i64,
+    now: f64,
+) -> (
+    struct_evaluator::delivery::clicks::Answer,
+    Option<struct_evaluator::delivery::clicks::Click>,
+) {
+    let body = form(payload);
+    let timestamp = at.to_string();
+    let signature = struct_notify::slack_signature::signature(
+        &struct_notify::Secret::new(secret),
+        &timestamp,
+        &body,
+    );
+    clicks
+        .answer(Some(&signature), Some(&timestamp), &body, now)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_signed_click_mutes_the_card_in_its_channel_only_and_unmute_lifts_it() {
+    let pool = database().await;
+    seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    // The channel's destination holds its Slack app's signing secret; another channel's holds
+    // another app's.
+    unnamed("UPDATE struct.monitors SET delivery_configs = $1 WHERE id = 'm_1'")
+        .bind(json!([
+            {"type": "slack", "repeat_interval_seconds": 600,
+             "config": {"channel": CHANNEL, "bot_token": TOKEN, "signing_secret": "secret-one"}},
+            {"type": "slack", "repeat_interval_seconds": 600,
+             "config": {"channel": "C0OTHER", "bot_token": TOKEN, "signing_secret": "secret-two"}},
+        ]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let slack = Slack::start("cards_mute").await;
+    let timeout = Duration::from_secs(10);
+    let clicks = struct_evaluator::delivery::clicks::CardClicks::new(Arc::new(
+        slack.sender(&pool, timeout, None),
+    ));
+
+    // The page posts the card with its menu: Unmute is not on it until it is muted.
+    let page = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_FIRING",
+    )
+    .await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let posted = slack.requests();
+    let post = &posted
+        .iter()
+        .find(|(_, body)| body["channel"] == CHANNEL)
+        .unwrap()
+        .1;
+    assert!(shows_action(post, "struct_alert_mute"), "{post}");
+    assert!(!shows_action(post, "struct_alert_unmute"), "{post}");
+    let stored = details(&pool).await;
+    let ts = card(&stored)["ts"].as_str().unwrap().to_string();
+    let channel_id = card(&stored)["channel_id"].as_str().unwrap().to_string();
+    let now = Utc::now().timestamp();
+    let mute = click_payload(
+        &channel_id,
+        &ts,
+        "struct_alert_mute",
+        r#"{"f":"f_1","m":"4h"}"#,
+    );
+
+    // Signed with no destination's secret, or more than five minutes away: refused, nothing done.
+    for (secret, at) in [
+        ("not-a-secret", now),
+        ("secret-one", now - 301),
+        ("secret-one", now + 301),
+    ] {
+        let (answer, click) = signed(&clicks, &mute, secret, at, now as f64).await;
+        assert_eq!(answer.status, 401, "{secret} {at}");
+        assert_eq!(answer.body, json!({"error": "Unauthorized"}));
+        assert!(click.is_none());
+    }
+    // A signed body that isn't a payload is refused as such.
+    let timestamp = now.to_string();
+    let body = b"payload=not-json".to_vec();
+    let signature = struct_notify::slack_signature::signature(
+        &struct_notify::Secret::new("secret-one"),
+        &timestamp,
+        &body,
+    );
+    let (answer, click) = clicks
+        .answer(Some(&signature), Some(&timestamp), &body, now as f64)
+        .await;
+    assert_eq!((answer.status, click.is_none()), (400, true));
+
+    // Signed by the other channel's app, the click acts on nothing here.
+    let (answer, click) = signed(&clicks, &mute, "secret-two", now, now as f64).await;
+    assert_eq!((answer.status, &answer.body), (200, &json!({"ok": true})));
+    assert_eq!(clicks.click(&click.unwrap()).await, "channel_refused");
+    // A message that isn't the firing's card in that channel is not this card.
+    let elsewhere = click_payload(
+        &channel_id,
+        "1.000001",
+        "struct_alert_mute",
+        r#"{"f":"f_1","m":"4h"}"#,
+    );
+    let (_, click) = signed(&clicks, &elsewhere, "secret-one", now, now as f64).await;
+    assert_eq!(clicks.click(&click.unwrap()).await, "not_this_card");
+    assert_eq!(card(&details(&pool).await).get("mute"), None);
+    let before = slack.requests().len();
+
+    // Signed by the channel's app within five minutes: muted for 4 hours by the clicker, and the
+    // card is edited to say so, with Unmute.
+    let (answer, click) = signed(&clicks, &mute, "secret-one", now - 300, now as f64).await;
+    assert_eq!(answer.status, 200);
+    let clicked_at = Utc::now();
+    assert_eq!(clicks.click(&click.unwrap()).await, "muted");
+    let stored = details(&pool).await;
+    let muted = &card(&stored)["mute"];
+    assert_eq!(muted["by"], "U0ONCALL");
+    assert_eq!(muted["recovers"], false);
+    let until = DateTime::parse_from_rfc3339(muted["until"].as_str().unwrap()).unwrap();
+    let minutes = (until.with_timezone(&Utc) - clicked_at).num_minutes();
+    assert!((239..=240).contains(&minutes), "{muted}");
+    assert_eq!(card(&stored)["lease"], Value::Null);
+    let edited = slack.requests();
+    assert_eq!(edited.len(), before + 1, "{edited:#?}");
+    let (method, edit) = &edited[before];
+    assert_eq!(method, "chat.update");
+    assert_eq!(edit["ts"], ts.as_str());
+    assert!(edit.to_string().contains("🔕"), "{edit}");
+    assert!(shows_action(edit, "struct_alert_unmute"), "{edit}");
+
+    // While muted, a worse reminder edits the card and replies nothing in its thread.
+    unnamed(
+        "UPDATE struct.monitor_firings SET evaluation_details = \
+         evaluation_details || jsonb_build_object('facts', $1::jsonb) WHERE id = 'f_1'",
+    )
+    .bind(facts(7.2))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sent(&pool, "firing", 30).await;
+    let repeat = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_REPEAT",
+    )
+    .await;
+    assert!(matches!(repeat, Ok(SendOutcome::Delivered)), "{repeat:?}");
+    let after = slack.requests();
+    let replies: Vec<&(String, Value)> = after[before + 1..]
+        .iter()
+        .filter(|(method, body)| {
+            method == "chat.postMessage"
+                && body["channel"] == CHANNEL
+                && body.get("thread_ts").is_some()
+        })
+        .collect();
+    assert!(replies.is_empty(), "{replies:#?}");
+
+    // Unmute lifts it, and the card is edited back to the menu.
+    let unmute = click_payload(&channel_id, &ts, "struct_alert_unmute", r#"{"f":"f_1"}"#);
+    let (_, click) = signed(&clicks, &unmute, "secret-one", now, now as f64).await;
+    let before = slack.requests().len();
+    assert_eq!(clicks.click(&click.unwrap()).await, "unmuted");
+    assert_eq!(card(&details(&pool).await)["mute"], Value::Null);
+    let (method, edit) = slack.requests()[before].clone();
+    assert_eq!(method, "chat.update");
+    assert!(!shows_action(&edit, "struct_alert_unmute"), "{edit}");
+    assert!(shows_action(&edit, "struct_alert_mute"), "{edit}");
+
+    // With no Slack destination holding a signing secret, the route isn't there.
+    unnamed("UPDATE struct.monitors SET delivery_configs = '[]'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (answer, click) = signed(&clicks, &mute, "secret-one", now, now as f64).await;
+    assert_eq!((answer.status, click.is_none()), (404, true));
 }
 
 #[tokio::test(flavor = "multi_thread")]

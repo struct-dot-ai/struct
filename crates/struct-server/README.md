@@ -79,7 +79,7 @@ and the machine they were sized for.
 | `STRUCT_MIGRATION_LOCK_WAIT_SECONDS` | `300` | How long a start waits while another process holds a database's migration lock, then gives up; for ClickHouse's lock the error names the holder and how to clear it |
 | `STRUCT_SHUTDOWN_TIMEOUT_SECONDS` | `7` | How long a stop may take, from the signal to the exit. The image gives the server 8 seconds |
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per core, at most what 1/32 of memory holds at 2 MiB each, at least `64` | OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read |
-| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per core, at most 1/32 of memory, at least `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per core or 1/64 of memory, whichever is more, at most 1/32 of memory, at least `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
 | `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB) | Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the largest of 12 times its queued size, what framing its records takes (up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value, and the text each row repeats), plus 4 KiB, until its typed inserts and OTLP requests are acknowledged; it then keeps only what its dead letters need until they are written. The rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it |
 | `STRUCT_INGEST_GZIP_BODIES` | 4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8` | Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503 |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` answers every all-native Observation batch with a retryable 503 before it is queued for the Observation consumer |
@@ -131,8 +131,10 @@ collector accepted and had not yet written is when there is no Kafka. With Kafka
 through it too, and survive the process ([Kafka](#kafka)).
 
 Without Kafka, the server groups whole event batches for up to one second or until the next
-batch would exceed 128 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`.
-It inserts these groups directly. The ClickHouse flush settings apply only to buffered inserts.
+batch would exceed 64 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever
+comes first. A group has no row limit. It inserts these groups directly. With no backlog and
+healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add
+further delay. The ClickHouse flush settings apply only to buffered inserts.
 A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations
@@ -320,6 +322,16 @@ that drain, cut to the stop budget, `/readyz` can still answer 200 for up to abo
 the defaults. An evaluator that refuses to start never counts as serving, so `/readyz` never
 answers 200, and its refusal stops the server with exit code 1.
 
+## Slack's clicks
+
+Where the evaluator runs (`all` or `evaluator`), `POST /webhook/slack/interactivity` on
+`STRUCT_PORT` takes the clicks on an alert card's mute menu, which a Slack destination offers when
+it holds its Slack app's signing secret (`signingSecret`). It answers `404` while no Slack
+destination holds one and `503` until the evaluator has started. A request must carry Slack's
+signature, made with one of those secrets and a timestamp within five minutes either way, or it is
+refused with `401`; a signed request is answered `200` at once, and a click is carried out after
+the answer. See [Muting an alert card from Slack](../../docs/self-hosting/monitors-and-alerts.md#muting-an-alert-card-from-slack).
+
 ## Stop
 
 On SIGTERM or SIGINT the process has exited within `STRUCT_SHUTDOWN_TIMEOUT_SECONDS`: the roles
@@ -403,7 +415,13 @@ published in PostgreSQL, lands in `observation_events` as typed rows with no dea
 a ClickHouse lock left by a dead process stops a start with its holder, since when and the command
 that clears it, which clears it only for that holder; that an Observation published through the API
 is built into PostgreSQL, pulled with an ingest key and kept across a restart; and that monitors,
-notification groups and telemetry are served from the stores and kept across a restart.
+notification groups and telemetry are served from the stores and kept across a restart; and that
+combined event groups of more than 65,536 varied rows go as one Native insert, sorted by the
+table's key as they arrive and equal column by column to the same rows sent as RowBinary; that
+every row is stored once through a lost acknowledgement, an insert cut after its first record day,
+batches sent again, and a writer stopped while its insert is held at ClickHouse's door, with the
+full budget and with too little room for Native workspace; and that every insert permit and byte
+of the writer's budget is free again afterwards.
 
 ### The end-to-end proof
 
