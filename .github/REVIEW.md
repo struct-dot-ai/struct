@@ -33,9 +33,8 @@ preserve the rationale. Contributors need no separate decision record or special
 ## Confirm a decision
 
 Check each changed rule on every review. Look for an explicit statement by a human
-with **Maintain or Admin** access in the PR description or discussion. For a
-maintainer-authored description or a comment covering several rules, put each
-confirmation on its own line. State the exact proposed behavior, for example
+with **Maintain or Admin** access in the PR description or discussion. Use natural
+language. One reply can explicitly confirm several choices. For example
 
 > I confirm the export timeout defaults to five seconds.
 This includes the PR author. Authorship alone grants no authority to confirm a choice.
@@ -105,7 +104,9 @@ identity, role and decision checks apply regardless of the client used.
 
 The next pass should revisit
 open findings, link relevant replies, update the table and clear findings addressed by
-new evidence. Keep follow-up in existing threads to avoid duplicate comments.
+new evidence. Attach remaining findings inline where the current diff allows.
+In the collapsed verification table, use **Behavior verified** to describe each
+observable change or guarantee the review checked.
 Recheck the head before posting. A push makes the old verdict stale. Review the latest
 revision before relying on the result.
 

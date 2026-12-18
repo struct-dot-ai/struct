@@ -61,7 +61,7 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
         if (
             old
             and not old.get("reply_hash")
-            and all(old[k] == decision[k] for k in ("title", "before", "after"))
+            and decision_hash(old) == decision_hash(decision)
         ):
             continue
         path, line = anchors.get(decision["key"], ("", 0))

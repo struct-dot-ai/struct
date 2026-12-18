@@ -676,8 +676,8 @@ class Flow(unittest.TestCase):
 
         prior = snapshot(number=3, previous=state)
         again = run.evaluate(sample_result(), prior)
-        self.assertEqual(again["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(again["state"]["findings"], [hold])
+        self.assertEqual(again["verdict"], "APPROVE")
+        self.assertEqual(again["state"]["findings"], [])
         resolved = dict(sample_result(), resolved=[dict(
             key=hold["key"], verified=True, evidence="All proposed changes were withdrawn and verified.",
         )])
@@ -914,9 +914,10 @@ class Flow(unittest.TestCase):
                     rev, PR, packet, sample_result(), "4", approvals=True, appendix=appendix,
                 )
             self.assertFalse(appendix)
-            self.assertEqual(context.history(fields["body"])["state"]["findings"], state["findings"])
-            self.assertFalse(approved)
-            self.assertTrue(adverse)
+            # A later complete pass evaluates the current revision independently.
+            self.assertFalse(context.history(fields["body"])["state"]["findings"])
+            self.assertTrue(approved)
+            self.assertFalse(adverse)
 
     def test_withdrawal_during_file_download_blocks_delivery(self):
         from test_verdict import sample_result
@@ -1059,6 +1060,25 @@ class Flow(unittest.TestCase):
         self.assertFalse(approved)
         self.assertIn("Missing", check["body"])
 
+    def test_repeated_info_stays_inline_even_when_the_review_can_approve(self):
+        from test_verdict import finding, sample_result
+
+        revision, metadata = self.collect()
+        packet = context.delivery_files(self.api, revision, metadata)
+        note = dict(finding("INFO", FILE["filename"]), start_line=6, line=6)
+        result = dict(sample_result(), findings=[note])
+        for request in ("first", "next"):
+            fields, approved, adverse = run.payload(
+                revision, PR, packet, result, request, approvals=True,
+            )
+            self.assertTrue(approved)
+            self.assertFalse(adverse)
+            comment, = fields["comments"]
+            self.assertEqual(comment["line"], 6)
+            self.assertIn(note["body"], comment["body"])
+            self.assertNotIn(note["body"], fields["body"])
+            packet["previous"] = context.history(fields["body"])["state"]
+
     def test_confirmed_decision_gets_one_review_thread(self):
         from test_verdict import sample_result
 
@@ -1085,6 +1105,15 @@ class Flow(unittest.TestCase):
         packet["previous"] = context.history(first["body"])["state"]
         again, _, _ = run.payload(revision, PR, packet, result, "2")
         self.assertFalse(again["comments"])
+        # A reclassification has its own label even when the wording is unchanged.
+        architecture = dict(
+            result, decisions=[dict(choice, kind="architecture")],
+            requirements=[dict(result["requirements"][0], change="architecture")],
+        )
+        corrected, _, _ = run.payload(revision, PR, packet, architecture, "5")
+        self.assertEqual(len(corrected["comments"]), 1)
+        self.assertIn("I confirm A1.", corrected["comments"][0]["body"])
+        self.assertNotIn("I confirm A1.", corrected["body"])
         self.api.rows["pulls/3/comments"] = [
             dict(id=123, user=dict(login=BOT, type="Bot"), body=first["comments"][0]["body"]),
             dict(
@@ -1096,12 +1125,19 @@ class Flow(unittest.TestCase):
         revision, packet = self.collect()
         packet = context.delivery_files(self.api, revision, packet)
         packet["previous"] = context.history(first["body"])["state"]
+        question, answer = packet["comments"]
+        self.assertEqual(question["id"], answer["in_reply_to_id"])
+        self.assertIn("Should Timeout", question["body"])
+        self.assertFalse(question["maintainer"])
+        self.assertTrue(answer["maintainer"])
         choice.update(confirmation_quote="I confirm P1.", confirmation_comment_id=124)
         done, _, _ = run.payload(revision, PR, packet, result, "3")
         self.assertIn("Confirmed by owner", done["body"])
         self.assertFalse(done["comments"])
         packet["previous"] = context.history(done["body"])["state"]
-        choice["after"] = "Configurable timeout, default 10 seconds"
+        # The reviewer marks the changed default as unconfirmed on this pass.
+        choice.update(after="Configurable timeout, default 10 seconds",
+                      confirmation_quote="", confirmation_comment_id=0)
         changed, _, _ = run.payload(revision, PR, packet, result, "4")
         self.assertNotIn("Confirmed by owner", changed["body"])
         self.assertEqual(len(changed["comments"]), 1)
