@@ -690,6 +690,55 @@ def test_a_translation_failing_inside_ddtraces_context_restores_the_callers_cont
     assert _warnings_or_worse(caplog) == []
 
 
+@pytest.mark.parametrize("handler", ["root bridge", "get_logging_handler"])
+def test_a_failing_ddtrace_read_with_a_failing_debug_handler_still_exports_the_record(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, handler: str
+) -> None:
+    from opentelemetry import baggage
+
+    reads: list[Any] = ["raises", _FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID)]
+
+    def current_span() -> Any:
+        span = reads.pop(0)
+        if span == "raises":
+            raise RuntimeError("ddtrace read failed")
+        return span
+
+    _fake_ddtrace_tracer(monkeypatch, current_span)
+    _init(sdk)
+    app_logger = logging.getLogger("tests.app.ddtrace")
+    app_logger.setLevel(logging.INFO)
+    if handler == "get_logging_handler":
+        app_logger.propagate = False
+        app_logger.addHandler(sdk.get_logging_handler())
+    # Struct's own DEBUG diagnostics go to a handler that fails.
+    sdk_logger = logging.getLogger("struct_sdk")
+    level = sdk_logger.level
+    raising = _RaisingHandler(logging.DEBUG)
+    sdk_logger.addHandler(raising)
+    sdk_logger.setLevel(logging.DEBUG)
+    token = context.attach(baggage.set_baggage("tenant", "acme"))
+    try:
+        before = context.get_current()
+        app_logger.info("payment declined")
+        app_logger.info("charge retried")
+        assert context.get_current() is before
+        assert baggage.get_baggage("tenant") == "acme"
+    finally:
+        context.detach(token)
+        sdk_logger.removeHandler(raising)
+        sdk_logger.setLevel(level)
+        app_logger.handlers.clear()
+        app_logger.propagate = True
+    _flush(sdk)
+
+    assert [
+        (r.body, r.trace_id, r.span_id)
+        for r in captured.log_records()
+        if r.body in ("payment declined", "charge retried")
+    ] == [("payment declined", 0, 0), ("charge retried", _DD_TRACE_ID, _DD_SPAN_ID)]
+
+
 @pytest.mark.parametrize(
     "current, enabled",
     [(None, True), (_FakeDdtraceSpan(_DD_TRACE_ID, _DD_SPAN_ID), False), ("raises", True)],

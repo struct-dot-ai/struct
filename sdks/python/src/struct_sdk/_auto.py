@@ -919,7 +919,11 @@ class _GuardedLogHandler(logging.Handler):
         try:
             trace_id, span_id, flags = read()
         except Exception:
-            _suppressed("auto.logging.ddtrace_ids")
+            # The record still goes out, without IDs, even if a diagnostic handler fails too.
+            try:
+                _suppressed("auto.logging.ddtrace_ids")
+            except BaseException:  # noqa: BLE001
+                pass
             return None
         if not trace_id or not span_id:
             return None

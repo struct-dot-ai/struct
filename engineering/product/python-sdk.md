@@ -138,14 +138,16 @@ Struct detects ddtrace with its tracer enabled when the handler is created: at `
 root bridge, at each call for `get_logging_handler()`. So a log line in a request Struct left to
 ddtrace (SDK-PY-36) links to Datadog's span, whether the app starts with `opentelemetry-instrument
 ddtrace-run` or calls `init()` under `ddtrace-run`. A current OpenTelemetry span wins. A failed
-read of ddtrace leaves the record without IDs and is logged at DEBUG only. A translation that fails
-leaves the caller's OpenTelemetry context as it was.
+read of ddtrace leaves the record without IDs and is logged at DEBUG only; the record is still
+exported if that diagnostic fails too. A translation that fails leaves the caller's OpenTelemetry
+context as it was. Records that reach Struct through a host `LoggerProvider` keep their own IDs.
 
 See the tests `test_app_logs_exported_with_trace_context`,
 `test_app_logs_in_a_request_ddtrace_owns_carry_ddtraces_ids`,
 `test_app_logs_without_a_ddtrace_request_carry_no_ids`,
 `test_app_logs_in_a_context_ddtrace_continued_carry_its_ids`,
-`test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context` and, with real
+`test_a_translation_failing_inside_ddtraces_context_restores_the_callers_context`,
+`test_a_failing_ddtrace_read_with_a_failing_debug_handler_still_exports_the_record` and, with real
 ddtrace 3.19.9, 4.15.0 and 4.17.2 and a Flask app in both start modes,
 `test_struct_leaves_datadogs_flask_and_requests_traces_as_without_it_and_links_logs_to_them`.
 
