@@ -238,6 +238,14 @@ impl ClickHouse {
         }))
     }
 
+    /// How many inserts and KiB of insert bodies are free now, of this client's bounds.
+    pub fn free(&self) -> (usize, usize) {
+        (
+            self.permits.available_permits(),
+            self.kib.available_permits(),
+        )
+    }
+
     /// The database inserts go to.
     pub fn database(&self) -> &str {
         &self.settings.database
