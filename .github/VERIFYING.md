@@ -119,6 +119,7 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   and license checks.
 - Native changes also run native qualification, including macOS and musl wheels. On a PR,
   a change only under `sdks/python/` skips it; its push to main and merge groups run it.
+  A PR also skips the Intel Mac jobs, which every other selected native run includes.
   A later commit that selects no native suite does not repeat it, and a green run on
   that commit does not show native passed. Before a release, confirm native
   qualification passed on main for every SDK change since the previous release, with the

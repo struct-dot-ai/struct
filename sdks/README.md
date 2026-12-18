@@ -34,11 +34,11 @@ CI passes the scope outputs `native_python` and `native_ruby` to the correspondi
 inputs. A missing output keeps that suite enabled. The workflow and archive unit
 tests run in either case.
 
-For each supported Ruby minor and Linux target, CI installs both the arm64 and
-x86_64 macOS lockfiles frozen in separate containers. Each starts with a fresh
-gem index and bundle. CI attempts both architectures even if one lockfile is
-missing, has an invalid source or fails checksum preparation. Both installs and
-their checks must pass before CI produces the gem receipt.
+For each supported Ruby minor and Linux target, CI installs the macOS lockfiles frozen
+in separate containers: both the arm64 and x86_64 ones, or only arm64 on a pull request.
+Each starts with a fresh gem index and bundle. CI attempts every lockfile it checks even
+if another is missing, has an invalid source or fails checksum preparation. All of those
+installs and their checks must pass before CI produces the gem receipt.
 
 To reduce macOS jobs, Python install checks run in each wheel build job, and Ruby
 install checks run in one separate job per Mac for all supported minors. Each macOS job
@@ -49,7 +49,10 @@ Python must pick the compiled wheel. One gem job per Mac checks every supported 
 minor in turn, each Ruby with its own gems and Bundler. It keeps going after a failure,
 so one run reports every minor that fails. Linux installs keep one job per interpreter
 or Ruby minor. Pull requests skip the Intel Mac: its wheel build and install checks,
-Intel native qualification and the Intel gem checks. The wheel set check and the gem
-receipt then accept the set without them, and the receipt lists `x86_64-darwin` under
-`unchecked_platforms`. Pushes to main, merge groups, releases and manual runs include
-the Intel Mac, so every commit that can be released has passed on it.
+Intel native qualification, the Intel gem checks and the x86_64 lockfile. The wheel set
+check then requires exactly the 16 other wheels. The gem receipt still requires all
+seven complete gems, including the Intel one built on Linux, records no installed checks
+for it and lists `x86_64-darwin` under `unchecked_platforms`. Every other native run
+includes the Intel Mac and requires all 19 wheels and every check: pushes to main and
+merge groups when the selector chooses the native suite, manual runs and releases. A
+native package release reruns the full suite.
