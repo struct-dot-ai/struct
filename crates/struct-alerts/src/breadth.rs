@@ -85,8 +85,7 @@ pub struct BreadthFiring<'a> {
 }
 
 /// The trend chart of the share over time: the arguments `BreadthCard.chart` gives the alert trend
-/// chart (`render_trend_png`), which this crate doesn't draw yet. A stand-in until that chart's
-/// port: the host draws it from these.
+/// chart (`render_trend_png`), which [`crate::trend::render_breadth_trend`] lays out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BreadthTrend {
     /// The share at each time, in percent; `None` is a gap.

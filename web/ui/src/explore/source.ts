@@ -1,4 +1,4 @@
-import { createContext, useContext, type ComponentType } from 'react';
+import { createContext, useContext, type ComponentType, type ReactNode } from 'react';
 import type { ChartPlot } from '../charts/PlotContext';
 import type { ExploreDocument } from '../telemetry/explore-document';
 import type {
@@ -87,8 +87,12 @@ export type ExploreSource = {
   api: ExploreApi;
   /** Draws a Vega-Lite chart. */
   Plot: ChartPlot;
-  /** The signed-in person may change monitors (Create monitor on a chart). */
-  canConfigure: boolean;
+  /**
+   * Whether the signed-in person may change monitors (Create monitor on a chart), passed to
+   * `children`. Explore renders it only with a chart's menu, so an app that reads the permission
+   * reads it when a chart needs it.
+   */
+  MonitorPermission: ComponentType<{ children: (canConfigure: boolean) => ReactNode }>;
   /** The new monitor form, with a condition and a name carried over. */
   newMonitorHref: (params: { condition: string; name: string }) => string;
   /** Saved queries' routes, and the call their writes go through (not held by a refusal). */

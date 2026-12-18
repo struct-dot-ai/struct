@@ -118,18 +118,27 @@ def payload(revision, current, metadata, result, event_id, *, approvals=False, a
     ).decode()
     summary, separator, verification = body.partition("<details>")
     if notes:
-        extra = "\n\n### Additional findings\n\n" + "\n".join(notes)
+        heading = "\n\n----\n\n### Additional Findings (Could Not Be Attached Inline)\n\n"
+        extra = heading + "\n".join(notes)
         if details:
             details += extra
         else:
-            summary = summary.rstrip() + extra
+            lead, rule, explanation = summary.partition("\n\n----\n\n")
+            summary = lead.rstrip() + extra + rule + explanation
     if separator:
         verification = separator + verification
+    reason = recommendation.get("explanation", "")
+    if not approvals and recommendation["verdict"] == "APPROVE":
+        reason = "Automated approvals are disabled for this review."
+        summary = summary.rstrip() + "\n\n----\n\n" + reason
     body = "\n\n".join(filter(None, (summary.rstrip(), verification)))
     # Placement can add notes and locations after the verification table was sized.
     if len(body.encode()) > 32_000:
         details = details or body
-        body = "Human review required. See the full report for findings and verification."
+        body = (md(result["summary"]) + "\n\n----\n\nHuman review required. "
+                "The review exceeds the comment limit. See the linked report.")
+        if reason:
+            body += " " + reason
         approve = False
     if details:
         if run_id <= 0 or appendix is None:
@@ -190,10 +199,10 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
     try:
         latest = current_pr(api, revision.number)
     except Skip as exc:
-        raise Skip(f"Feedback was delivered. {exc}") from exc
+        raise Skip(f"Feedback was delivered. {exc}", "posted") from exc
     if revision != type(revision).from_pr(latest):
         raise Skip(
-            "Feedback was delivered on a superseded commit. Review the new head."
+            "Feedback was delivered on a superseded commit. Review the new head.", "posted"
         )
     if receipt is not None:
         receipt(expected)
@@ -203,7 +212,7 @@ def deliver(api, event, bot, bundle, send=publish, *, approvals=False, receipt=N
 def main(stage):
     env = os.environ
     if env["STRUCT_REVIEW_MODE"] not in {"feedback", "approve"} or env["GITHUB_EVENT_NAME"] != "issue_comment":
-        raise Skip("Review is disabled")
+        raise Skip("Review is disabled", "disabled")
     if env["GITHUB_RUN_ATTEMPT"] != "1":
         raise Skip("Use a new maintainer /review comment to retry")
     if not re.fullmatch(r"[a-z0-9-]+", env["APP_SLUG"]):
@@ -212,13 +221,13 @@ def main(stage):
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
     if "issue" not in event or "comment" not in event:
         raise ValueError("Mismatched event")
-    api = GitHub(env["GITHUB_SHA"], env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
+    api = GitHub(env.get("REVIEW_BASE", env["GITHUB_SHA"]), env["GITHUB_RUN_ID"], env.get("GH_TOKEN", ""))
     directory = Path(env["RUNNER_TEMP"])
     result_file = directory / "review.json"
     if stage == "collect":
         _, metadata = review_context(api, event, bot)
         if env.get("REVIEW_HEAD", metadata["head_sha"]) != metadata["head_sha"]:
-            raise Skip("The PR changed since authorization")
+            raise Skip("The PR changed since authorization", "head")
         write_inputs(metadata, directory)
         with open(env["GITHUB_OUTPUT"], "a") as output:
             print("eligible=true", file=output)
@@ -249,6 +258,8 @@ def entrypoint(stage):
         main(stage)
     except Skip as skipped:
         print(skipped)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"skip_code={skipped.code}", file=output)
     except HTTPFailure as failure:
         print(
             f"Review could not complete (HTTP {failure.status}). Human review required.",

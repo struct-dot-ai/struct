@@ -61,6 +61,7 @@ use crate::store::telemetry::replay::{self, ReplayConfig};
 use crate::store::telemetry::{named_sets, room, Telemetry};
 use crate::time::format_datetime;
 use crate::validation::{self as v, Issues};
+use crate::App;
 
 /// About this many queries per preview or chart: the point count shrinks as queries grow.
 const HISTORY_QUERY_BUDGET: i64 = 120;
@@ -86,15 +87,15 @@ fn refused(error: ApiError) -> Refused {
     error.into_response()
 }
 
-fn monitoring(ctx: &Ctx) -> Result<Monitoring, Refused> {
-    ctx.app.monitoring().cloned().ok_or_else(|| {
+fn monitoring(app: &App) -> Result<Monitoring, Refused> {
+    app.monitoring().cloned().ok_or_else(|| {
         tracing::error!("monitoring is not configured: the server was built without its stores");
         refused(ApiError::internal())
     })
 }
 
-fn telemetry(ctx: &Ctx) -> Result<Telemetry, Refused> {
-    ctx.app.telemetry().cloned().ok_or_else(|| {
+fn telemetry(app: &App) -> Result<Telemetry, Refused> {
+    app.telemetry().cloned().ok_or_else(|| {
         tracing::error!("telemetry is not configured: the server was built without a reader");
         refused(ApiError::internal())
     })
@@ -231,7 +232,7 @@ impl<'a> Point<'a> {
 /// `_condition_history`: the condition checked at `points` times, `bucket_seconds` apart, ending at
 /// `end`. `Ok(Err(text))`: the first point that failed, in time order.
 async fn condition_history(
-    ctx: &Ctx,
+    app: &App,
     telemetry: &Telemetry,
     doc: &Monitor,
     end: DateTime<Utc>,
@@ -247,13 +248,13 @@ async fn condition_history(
     let named_sets = named_sets::of_queries(
         telemetry.named_sets(),
         &doc.queries,
-        ctx.app.clock().now(),
+        app.clock().now(),
         &*check::parser(),
     )
     .map_err(|reason| not_built_history(NotBuilt(reason)))?;
     let catalog = telemetry.rollup_catalog().await;
-    let now = checks::now(&ctx.app)?;
-    let clock = shared_clock(&ctx.app);
+    let now = checks::now(app)?;
+    let clock = shared_clock(app);
     // Every point's reads share one budget, so a history can't run past it however many points.
     let shared = Deadline::new(clock.clone(), CHECK_BUDGET_SECONDS);
     let known: Arc<Mutex<Vec<(String, LookedUpType)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -532,15 +533,50 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
     issues.finish().map_err(refused)?;
     let now = ctx.app.clock().now();
     let span = time_window(start, end, window_seconds, now)?;
-    let monitoring = monitoring(&ctx)?;
     let id = ctx.param("monitor_id").to_owned();
+    let answer = chart(&ctx.app, &id, window_seconds, bucket_seconds, span, now).await?;
+    Ok(json_response(StatusCode::OK, &answer))
+}
+
+/// The live chart of the saved monitor `monitor_id` as `GET /monitors/{monitor_id}/timeseries`
+/// answers it with `window_seconds` and `bucket_seconds` (each the route's default when `None`), and
+/// no `start` or `end`: its JSON, or the HTTP status the route would refuse with. Struct's alert card
+/// draws its chart from it, as the hosted card draws its chart from `get_timeseries`.
+pub async fn chart_series(
+    app: &App,
+    monitor_id: &str,
+    window_seconds: Option<i64>,
+    bucket_seconds: Option<i64>,
+) -> Result<Value, u16> {
+    let window_ok = window_seconds.is_none_or(|w| (300..=30 * 86_400).contains(&w));
+    let bucket_ok = bucket_seconds.is_none_or(|b| (10..=86_400).contains(&b));
+    if !(window_ok && bucket_ok) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+    let now = app.clock().now();
+    chart(app, monitor_id, window_seconds, bucket_seconds, None, now)
+        .await
+        .map_err(|refused| refused.status().as_u16())
+}
+
+/// The chart's answer: the route's work after its query is read.
+async fn chart(
+    app: &App,
+    id: &str,
+    window_seconds: Option<i64>,
+    bucket_seconds: Option<i64>,
+    span: Option<Window>,
+    now: DateTime<Utc>,
+) -> Result<Value, Refused> {
+    let monitoring = monitoring(app)?;
+    let id = id.to_owned();
     let Some(monitor) = monitoring.store.monitor(&id).await.map_err(internal)? else {
         return Err(refused(ApiError::text(
             StatusCode::NOT_FOUND,
             "Monitor not found",
         )));
     };
-    let telemetry = telemetry(&ctx)?;
+    let telemetry = telemetry(app)?;
     let cadence = if monitor.cadence_seconds == 0 {
         60
     } else {
@@ -597,7 +633,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
         let checked = checks::QueryEntity::of(&monitor);
         match chart_source(&checked) {
             Ok(Ok(doc)) => doc,
-            Ok(Err(error)) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+            Ok(Err(error)) => return Ok(failed(error, bucket)),
             Err(Chart::NotBuilt(why)) => return Err(not_built_history(why)),
             Err(Chart::Raised(error)) => return Err(internal(error)),
         }
@@ -612,14 +648,14 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
         .await
         .map_err(internal)?;
     let history =
-        match condition_history(&ctx, &telemetry, &source, end, bucket, points, bands).await? {
+        match condition_history(app, &telemetry, &source, end, bucket, points, bands).await? {
             Ok(history) => history,
-            Err(error) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+            Err(error) => return Ok(failed(error, bucket)),
         };
     let keys = monitor.group_by_keys.clone();
     let series = match condition_series(&history, &keys) {
         Ok(series) => series,
-        Err(error) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+        Err(error) => return Ok(failed(error, bucket)),
     };
     let unit = unit_label(&source)?;
     let point = |(at, value, _, _): &SeriesPoint| json!({"at": format_datetime(at), "value": number(*value)});
@@ -631,7 +667,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
     if keys.is_empty() {
         let only = ungrouped_series(&series, &history);
         answer["buckets"] = Value::Array(only.iter().map(point).collect());
-        return Ok(json_response(StatusCode::OK, &answer));
+        return Ok(answer);
     }
     let mut ranked = series;
     ranked.sort_by(|(a_id, a), (b_id, b)| {
@@ -663,7 +699,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
             .collect(),
     );
     answer["groupsTruncated"] = json!(total.saturating_sub(GROUP_CAP));
-    Ok(json_response(StatusCode::OK, &answer))
+    Ok(answer)
 }
 
 /// Why a chart's source can't be checked.
@@ -1165,7 +1201,7 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
     // When the router stops this request (`Limits::request_timeout`, 60 seconds unless set).
     let request_deadline = tokio::time::Instant::now() + ctx.request_timeout;
     let input = body::preview_body(ctx.body.as_ref()).map_err(refused)?;
-    let monitoring = monitoring(&ctx)?;
+    let monitoring = monitoring(&ctx.app)?;
     // What the preview checks, as a save admits it, then what the backtest runs and what its card
     // is drawn from.
     let (source_config, cadence, keys, card) = if input.source_type == "template" {
@@ -1242,23 +1278,23 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             return Ok(preview_failed(error, 0, 0, drawn));
         }
     };
-    let telemetry = telemetry(&ctx)?;
+    let telemetry = telemetry(&ctx.app)?;
     let bucket = cadence;
     let points = history_points(&doc);
     let window = bucket * points;
     let end = floor_to(ctx.app.clock().now(), bucket);
     // The whole answer fits the history's budget: the plans' estimates get what it left.
     let answer = Deadline::new(shared_clock(&ctx.app), CHECK_BUDGET_SECONDS);
-    let history = match condition_history(&ctx, &telemetry, &doc, end, bucket, points, None).await?
-    {
-        Ok(history) => history,
-        Err(error) => {
-            let drawn = card
-                .drawn(Some(&telemetry), request_deadline, &illustrative)
-                .await;
-            return Ok(preview_failed(error, bucket, window, drawn));
-        }
-    };
+    let history =
+        match condition_history(&ctx.app, &telemetry, &doc, end, bucket, points, None).await? {
+            Ok(history) => history,
+            Err(error) => {
+                let drawn = card
+                    .drawn(Some(&telemetry), request_deadline, &illustrative)
+                    .await;
+                return Ok(preview_failed(error, bucket, window, drawn));
+            }
+        };
     let series = match condition_series(&history, &keys) {
         Ok(series) => series,
         Err(error) => {
