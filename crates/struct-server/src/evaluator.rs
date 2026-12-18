@@ -9,10 +9,19 @@
 //!   in flight finishing) runs beside the listeners' drain, and it gets until the stop's deadline.
 //!   Its drain is cut to fit the server's stop budget. What it has not finished then is picked up
 //!   again by the next start, or by another copy, once its leases run out.
+//! - **The alert card's chart** reads the monitor's series as the API's monitor chart reads it
+//!   (`GET /monitors/{id}/timeseries`, [`struct_api::routes::chart_series`]): with the API's own
+//!   state where this process serves the API, and otherwise with that state built for it on the same
+//!   stores. A template monitor's card is worded with its template's display name from the API's
+//!   template catalog ([`template_names`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+
 use std::sync::Arc;
 use std::time::Duration;
+use struct_evaluator::delivery::cards::ChartSeries;
 
 use struct_monitor_evaluator::app::{Readiness as OwnReadiness, EXIT_STARTUP_REFUSED};
 use struct_monitor_evaluator::event::Event;
@@ -20,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument;
 
+use crate::api;
 use crate::config::{self, Config};
 use crate::logging::LogRole;
 use crate::readiness::{Readiness, RoleState};
@@ -85,16 +95,85 @@ pub fn settings(config: &Config) -> Result<struct_evaluator::Settings, StartErro
     Ok(settings)
 }
 
+/// The alert card's chart series, read with `app` (the API's, when this process serves it) or with
+/// the API's stores built for the evaluator; `None`, said once, when they can't be.
+pub fn chart_series(
+    app: Option<struct_api::App>,
+    config: &Config,
+    keys: Arc<dyn struct_api::store::KeyStore>,
+    pool: Option<&sqlx::PgPool>,
+) -> Option<Arc<dyn ChartSeries>> {
+    let app = match app {
+        Some(app) => app,
+        None => {
+            // Never signs or verifies a key: it reads monitors and telemetry only.
+            let secret = match struct_api::auth::signing::SigningSecret::generate("charts") {
+                Ok(secret) => secret,
+                Err(error) => {
+                    tracing::warn!("alert cards have no chart: {error}");
+                    return None;
+                }
+            };
+            match api::with_stores(api::app(config, keys, secret), config, pool) {
+                Ok((app, _)) => app,
+                Err(error) => {
+                    tracing::warn!("alert cards have no chart: the API's stores: {error}");
+                    return None;
+                }
+            }
+        }
+    };
+    Some(Arc::new(ApiSeries(app)))
+}
+
+/// The display name of each template the API offers (its monitor catalog: `app`'s, or Struct's own
+/// where this process doesn't serve the API), by id, for a template monitor's alert card.
+pub fn template_names(app: Option<&struct_api::App>) -> BTreeMap<String, String> {
+    match app {
+        Some(app) => app.monitor_catalog().template_names(),
+        None => struct_api::MonitorCatalog::default().template_names(),
+    }
+}
+
+/// The API's monitor chart, as the alert card reads it.
+struct ApiSeries(struct_api::App);
+
+impl ChartSeries for ApiSeries {
+    fn read(
+        &self,
+        monitor_id: &str,
+        window_seconds: i64,
+        bucket_seconds: i64,
+    ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, String>> + Send + 'static>> {
+        let app = self.0.clone();
+        let monitor_id = monitor_id.to_string();
+        Box::pin(async move {
+            struct_api::routes::chart_series(
+                &app,
+                &monitor_id,
+                Some(window_seconds),
+                Some(bucket_seconds),
+            )
+            .await
+            .map_err(|status| format!("the monitor's chart answered HTTP {status}"))
+        })
+    }
+}
+
 /// Start the evaluator's loops. The role is serving, on `/readyz`, once its first round of checks
 /// has run, which is when the evaluator itself counts as ready; until then it is starting. It has
 /// no readiness port of its own: `/readyz` answers for it.
-pub fn start(settings: struct_evaluator::Settings, readiness: Readiness) -> Evaluator {
+pub fn start(
+    settings: struct_evaluator::Settings,
+    readiness: Readiness,
+    sources: struct_evaluator::CardSources,
+) -> Evaluator {
     let stop = Arc::new(Event::new());
     let running = stop.clone();
     let task = tokio::spawn(
         async move {
             let built = match struct_evaluator::senders(&settings) {
-                Ok(notifier) => struct_evaluator::build(&settings, notifier).await,
+                Ok(notifier) => struct_evaluator::build_with(&settings, notifier, sources).await,
                 Err(error) => Err(error),
             };
             let built = match built {

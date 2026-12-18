@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { loginApproving, removeHome, runCli, startStruct, tempHome } from './helpers/fixture.mjs';
 
 const PATH = '/api/product-feedback';
@@ -123,6 +124,31 @@ test('structured stdin preserves evidence and caller context; preview matches wi
   assert.equal(struct.state.requests.length, 1);
   assert.equal(struct.state.requests[0].body, preview.lines[0]);
   assert.equal(struct.state.requests[0].authorization, 'Bearer ' + ingestKey);
+});
+
+test('offline preview detects the SDK when file reads require an explicit length', async () => {
+  const sdk = join(home, 'node_modules/@struct-ai/sdk');
+  await mkdir(sdk, { recursive: true });
+  await writeFile(join(sdk, 'package.json'), '{"name":"@struct-ai/sdk","version":"1.2.3"}');
+  const preload = join(home, 'legacy-read.mjs');
+  await writeFile(preload, `
+    import { open } from 'node:fs/promises';
+    const file = await open(new URL(import.meta.url));
+    const handle = Object.getPrototypeOf(file);
+    await file.close();
+    const read = handle.read;
+    handle.read = function (buffer, ...args) {
+      if (Buffer.isBuffer(buffer) && !args.length) return Promise.resolve({ bytesRead: 0, buffer });
+      return read.call(this, buffer, ...args);
+    };
+  `);
+  const { code, data } = await feedback([...FLAGS, '--dry-run'], {
+    env: { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` },
+  });
+  assert.equal(code, 0);
+  assert.equal(data.context.sdkName, '@struct-ai/sdk');
+  assert.equal(data.context.sdkVersion, '1.2.3');
+  assert.deepEqual(struct.state.requests, []);
 });
 
 test('a selected saved login refreshes normally without probing workspace capabilities', async () => {

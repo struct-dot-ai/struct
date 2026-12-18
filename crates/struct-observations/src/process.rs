@@ -34,14 +34,16 @@ use opentelemetry_proto::tonic::resource::v1::Resource;
 use prost::Message;
 use struct_observation_codec::format2::{
     check_metric_signature, check_point, check_signature, check_span, check_span_signature,
-    decode_event, decode_metric_point, decode_span, health, parse, plan_logs, plan_metrics,
-    read_header, record_refs, write_logs, write_metrics, AttributeView, Batch, DecodedMetricPoint,
-    DecodedSpan, Entry, Header, LogInput, LogsPlan, MetricInput, MetricsPlan, RecordContext,
-    RecordError, RecordFrame, RecordKind, TraceInput, Value,
+    decode_event, decode_metric_point, decode_span, health, metric_point_values, parse,
+    parse_heap_bytes, plan_logs, plan_metrics, read_header, record_refs, span_extent, write_logs,
+    write_metrics, AttributeView, Batch, DecodedMetricPoint, DecodedSpan, Entry, Header, LogInput,
+    LogsPlan, MetricInput, MetricsPlan, RecordContext, RecordError, RecordFrame, RecordKind,
+    TraceInput, Value,
 };
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
 use crate::deadletter::{DeadLetter, Kept, KeptRecord};
+use crate::settings;
 use crate::typed::{self, BatchContext, CatalogKey, CatalogRow, InsertPlan, Prefix};
 
 /// Why a record or batch is refused, as the consumer counts it.
@@ -243,6 +245,8 @@ pub struct Processed<'b> {
     pub(crate) deferred_metrics: bool,
     pub letters: Vec<Letter>,
     pub refused: Vec<Refusal>,
+    /// What [`Self::accepted`] counted, kept by [`Self::release_decoded`].
+    written: Option<usize>,
 }
 
 impl<'b> Processed<'b> {
@@ -281,6 +285,7 @@ impl<'b> Processed<'b> {
             deferred_metrics: false,
             letters: Vec::new(),
             refused: Vec::new(),
+            written: None,
         }
     }
 
@@ -304,6 +309,9 @@ impl<'b> Processed<'b> {
 
     /// The events, metric points and spans written, across every request and insert.
     pub fn accepted(&self) -> usize {
+        if let Some(written) = self.written {
+            return written;
+        }
         let health = self.plan.as_ref().map_or(0, |plan| {
             (0..plan.request_count())
                 .map(|request| plan.request_inputs(request).count())
@@ -578,6 +586,65 @@ impl<'b> Processed<'b> {
         ))
     }
 
+    /// Drop what was decoded for writing, once its typed inserts and OTLP requests are
+    /// acknowledged. What dead letters are built from stays: the frames, the letters and the
+    /// refusals, with the count of what was written.
+    pub fn release_decoded(&mut self) {
+        self.written = Some(self.accepted());
+        self.accepted = Vec::new();
+        self.plan = None;
+        self.points = Vec::new();
+        self.point_plan = None;
+        self.context = None;
+        self.typed_accepted = Vec::new();
+        self.event_plan = None;
+        self.spans = Vec::new();
+        self.span_plan = None;
+        self.metrics = None;
+    }
+
+    /// What this batch holds of the unpacked bound after [`Self::release_decoded`], while its dead
+    /// letters are written: its frames, letters and refusals, and the letter it builds and the one
+    /// it holds while the dead-letter queue is full, each at most the batch's header and tables
+    /// with its largest record, plus [`settings::UNPACKED_PER_BATCH`]. Delivery keeps its own
+    /// account of each letter too: a delivery waiting for its answer, and a letter answered
+    /// `false` kept in a growing list until it is written again ([`DELIVERY_BYTES_PER_LETTER`]
+    /// and two of a [`Letter`]). A letter handed to the queue is the queue's, which holds a fixed
+    /// number of them, as the collector's queue holds requests.
+    pub fn letters_charge(&self) -> usize {
+        let letter = match &self.batch {
+            Some(batch) => {
+                let frames: usize = batch
+                    .records
+                    .iter()
+                    .map(|frame| 1 + varint_len(frame.body.len()) + frame.body.len())
+                    .sum();
+                let largest = batch
+                    .records
+                    .iter()
+                    .map(|frame| frame.body.len())
+                    .max()
+                    .unwrap_or(0);
+                (self.bytes.len() - frames + largest)
+                    .saturating_add(batch.entries.len().saturating_mul(LETTER_BYTES_PER_ENTRY))
+            }
+            None => self.bytes.len(),
+        }
+        .saturating_add(LETTER_BYTES);
+        // Built into a growing buffer, then copied into the insert body: twice over, two letters.
+        let queued = 4;
+        parse_heap_bytes(self.bytes.len())
+            .saturating_add(self.letters.capacity() * std::mem::size_of::<Letter>())
+            .saturating_add(self.refused.capacity() * std::mem::size_of::<Refusal>())
+            .saturating_add(letter.saturating_mul(queued))
+            .saturating_add(
+                self.letters
+                    .len()
+                    .saturating_mul(DELIVERY_BYTES_PER_LETTER + 2 * std::mem::size_of::<Letter>()),
+            )
+            .saturating_add(settings::UNPACKED_PER_BATCH)
+    }
+
     pub fn dead_letter(&self, letter: &Letter) -> DeadLetter<'_> {
         let kept = match (letter.position, &self.batch) {
             (Some(position), Some(batch)) => match batch.records.get(position) {
@@ -636,6 +703,92 @@ pub fn encoding_ids(bytes: &[u8]) -> Vec<[u8; 32]> {
         }
     }
     ids
+}
+
+/// What a dead letter keeps beyond its batch's header, tables and record: its envelope's own
+/// fields, the insert's header and the row's columns.
+const LETTER_BYTES: usize = 1024;
+/// What a dead letter adds for each definition it keeps: its slot number and length.
+const LETTER_BYTES_PER_ENTRY: usize = 16;
+/// What delivering one dead letter keeps while its answer is awaited: the boxed wait for the
+/// sink's answer and its place among the batch's pending deliveries.
+const DELIVERY_BYTES_PER_LETTER: usize = 160;
+
+fn varint_len(value: usize) -> usize {
+    (usize::BITS - value.max(1).leading_zeros()).div_ceil(7) as usize
+}
+
+/// What `bytes` reserves of the consumer's unpacked bound while it is framed to count its records
+/// ([`unpacked_charge`]): [`settings::UNPACKED_PER_PACKED`] times its size, or the most framing it
+/// allocates when that is more. A batch of thousands of empty records frames each two bytes into a
+/// 32-byte frame, more than twelve times its size.
+pub fn framing_charge(bytes: &[u8]) -> usize {
+    bytes
+        .len()
+        .saturating_mul(settings::UNPACKED_PER_PACKED)
+        .max(parse_heap_bytes(bytes.len()))
+}
+
+/// What `bytes` reserves of the consumer's unpacked bound while it is processed and written: the
+/// larger of [`framing_charge`] and what its records decode to, plus
+/// [`settings::UNPACKED_PER_BATCH`]. A batch that does not frame charges [`framing_charge`], which
+/// covers what framing allocates before it fails. A record (and each contribution of a span) counts
+/// [`settings::UNPACKED_PER_RECORD`], and each value it carries [`settings::UNPACKED_PER_FIELD`]:
+/// a record framed in six bytes still builds a whole row, and a missing value takes no packed
+/// byte but is still decoded. Text every row repeats counts once per row: the service name in each
+/// event and span row, and a span's trace state and status message in each of its rows. Events name their entry first, whose signature gives their values;
+/// a metric point and a span are walked without allocating, a metric point counting its signature
+/// and each histogram bucket, a span each contribution's whole signature as soon as its slot is
+/// read, so a record that fails partway still counts what decoding it holds.
+pub fn unpacked_charge(bytes: &[u8]) -> usize {
+    let framing = framing_charge(bytes);
+    let Ok(batch) = parse(bytes) else {
+        return framing.saturating_add(settings::UNPACKED_PER_BATCH);
+    };
+    let (mut records, mut fields, mut rows, mut repeated) = (0usize, 0usize, 0usize, 0usize);
+    for frame in &batch.records {
+        records += 1;
+        match frame.kind {
+            RecordKind::Event => {
+                rows += 1;
+                fields += leading_varint(frame.body)
+                    .and_then(|slot| batch.entry(slot))
+                    .map_or(0, |entry| entry.signature().count());
+            }
+            RecordKind::MetricPoint => fields += metric_point_values(&batch, frame.body),
+            RecordKind::Span => {
+                let extent = span_extent(&batch, frame.body);
+                records += extent.contributions;
+                fields += extent.values;
+                rows += extent.contributions;
+                repeated =
+                    repeated.saturating_add(extent.contributions.saturating_mul(extent.span_text));
+            }
+        }
+    }
+    // Every event and span row repeats the service name, and each of a span's rows its trace state
+    // and status message: text the packed batch holds once.
+    let service = typed::service_name(&batch.header).len();
+    let repeated = repeated.saturating_add(rows.saturating_mul(service + varint_len(service)));
+    let decoded = records
+        .saturating_mul(settings::UNPACKED_PER_RECORD)
+        .saturating_add(fields.saturating_mul(settings::UNPACKED_PER_FIELD))
+        .saturating_add(repeated);
+    framing
+        .max(decoded)
+        .saturating_add(settings::UNPACKED_PER_BATCH)
+}
+
+/// The unsigned LEB128 number `body` starts with.
+fn leading_varint(body: &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for (index, byte) in body.iter().take(10).enumerate() {
+        value |= u64::from(byte & 0x7f) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// A batch its deployment refuses whole: nothing is written and nothing is kept, and each of its
