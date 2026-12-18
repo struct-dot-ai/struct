@@ -265,11 +265,15 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   inserts with no time limit (`non_replicated_deduplication_window`), so combining keeps at least
   that window. A batch resent within 300 s of being stored, or while it is among the 10,000 newest,
   is dropped. One resent later than both may be stored twice.
-- On first use, a writer without `SharedSeeds` waits until ClickHouse holds no insert into this
-  database's events table that ClickHouse received before the writer started, by ClickHouse's
-  clock, and for every queued asynchronous insert and asynchronous flush into it, whenever they
-  arrived or started: ClickHouse records no arrival time for a queued entry, and entries queued
-  before the cutoff leave the queue when their flush begins. Later direct inserts, another Kafka
+- On first use, a writer without `SharedSeeds` waits until ClickHouse's clock passes the writer's
+  start plus its insert timeout (the fence), then until ClickHouse holds no insert into this
+  database's events table that started before the fence, and for every queued asynchronous insert
+  and asynchronous flush into it, whenever they arrived or started. An earlier run's attempt
+  carries a deadline no later than the fence, which ClickHouse checks when the query starts, so a
+  request still on its way when that run ended is stored or refused before the read. On the
+  server this delays event writes up to 30 s after a start. ClickHouse records no arrival time for
+  a queued asynchronous entry, and entries queued before the fence leave the queue when their
+  flush begins. Later direct inserts, another Kafka
   consumer's, do not hold it up: a consumer lets a partition go only once its inserts for it
   settled, and combined writers never insert events asynchronously. A writer with one does not
   wait, because other writers' inserts may never
@@ -420,7 +424,9 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settled`,
 `a_starting_writer_waits_only_for_the_inserts_from_before_it_started`,
 `a_starting_writer_waits_for_a_flush_of_entries_queued_before_it_started`,
+`a_restarted_writer_waits_for_a_request_its_crashed_run_left_on_the_way`,
 `a_partition_taken_during_an_uncertain_repair_moves_once_the_attempt_cannot_commit`,
+`a_partition_taken_while_its_insert_runs_past_the_timeout_moves_once_the_insert_ends`,
 `a_queued_group_with_a_revoked_partition_writes_only_the_other_partitions_batches`,
 `a_groups_wait_counts_from_its_first_batchs_arrival_through_a_delayed_provider`,
 `a_batch_whose_partition_is_taken_is_never_acknowledged_and_its_insert_settles_first`,

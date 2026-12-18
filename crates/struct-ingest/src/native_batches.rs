@@ -3,8 +3,9 @@
 //! Ingest holds no definitions for these batches. It checks a batch's format version and, with
 //! the codec's [`parse`], its framing and limits: the header, the definition table, the trace
 //! table and every record's frame, never a record's body. A batch that passes is queued byte
-//! for byte as the SDK encoded it (after gzip is undone), unkeyed, with the headers admission
-//! adds, on [`TOPIC`]; the Observation consumer reads it after the queue, looks its definitions up and
+//! for byte as the SDK encoded it (after gzip is undone), keyed by its batch seed, with the
+//! headers admission adds, on [`TOPIC`]: a partitioned queue sends a batch sent again to the same
+//! partition, and a queue without partitions ignores the key; the Observation consumer reads it after the queue, looks its definitions up and
 //! rebuilds OTLP. A batch is accepted or refused whole: whether a record's definition exists or
 //! its values match is never ingest's question.
 //!

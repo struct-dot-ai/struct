@@ -173,7 +173,10 @@ impl ConsumerContext for Reports {
     /// Before partitions are taken from this consumer, no events insert for their batches starts,
     /// and every one already sent settles: only then does the group move them, so the consumer they
     /// move to finds what this one stored. Meanwhile this holds the consumer's read, and the group
-    /// waits for it to rejoin, up to `max.poll.interval.ms`.
+    /// waits for it to rejoin, up to `max.poll.interval.ms` (24 hours). A consumer the group removes
+    /// first, past that limit or after its session to the brokers ends, still holds its sent
+    /// inserts: its partitions move without waiting for them, and one of them can then store a
+    /// batch the next owner writes as well.
     fn pre_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
         if let (Rebalance::Revoke(list), Some(fence)) = (rebalance, &self.fence) {
             let partitions = partitions(list);

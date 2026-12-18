@@ -284,6 +284,8 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     } else {
                         busy.remove(0)
                     }
+                } else if request.body.starts_with(b"SELECT greatest(0, ") {
+                    "0\n".to_string()
                 } else if request
                     .body
                     .starts_with(b"SELECT toUnixTimestamp64Milli(now64(3))")
@@ -4730,6 +4732,9 @@ struct Relay {
     /// Answer a held request at once with a gateway timeout, as a proxy can while it keeps the
     /// request to send on.
     gateway_timeout: Arc<std::sync::atomic::AtomicBool>,
+    /// Send a held request's head and the first half of its body to ClickHouse at once, so its
+    /// query starts there, and hold the rest of the body instead of the whole request.
+    half_body: Arc<std::sync::atomic::AtomicBool>,
     /// The request targets (percent-decoded) of the requests held so far.
     held_targets: Arc<Mutex<Vec<String>>>,
     /// Each event insert sent on to ClickHouse.
@@ -4768,6 +4773,15 @@ impl Relay {
     /// [`Relay::hold_requests`], answering each held request at once with `504 Gateway Timeout`.
     fn hold_requests_answering_504(&self, skip: usize, count: usize) {
         self.gateway_timeout.store(true, Ordering::SeqCst);
+        self.hold_requests(skip, count);
+    }
+
+    /// [`Relay::hold_requests`], sending each held request's head and half its body on at once,
+    /// with `max_query_size` set to the statement's length: ClickHouse starts the query and waits
+    /// for the rest, which [`Relay::release`] sends
+    /// (`true`), or drops with the connection, so the query fails and stores nothing.
+    fn hold_bodies(&self, skip: usize, count: usize) {
+        self.half_body.store(true, Ordering::SeqCst);
         self.hold_requests(skip, count);
     }
 
@@ -4833,6 +4847,46 @@ impl Relay {
                 false
             }
         };
+        if hold_request && self.half_body.load(Ordering::SeqCst) {
+            self.held_targets.lock().unwrap().push(target.clone());
+            let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
+                return;
+            };
+            // ClickHouse reads a request's body into the query text, up to `max_query_size`,
+            // before it starts the query: limited to the statement, it starts at once.
+            let statement = target
+                .split_once("query=")
+                .map(|(_, rest)| rest.split('&').next().unwrap_or_default())
+                .unwrap_or_default();
+            let request = request.replacen(
+                " HTTP/1.1\r\n",
+                &format!("&max_query_size={} HTTP/1.1\r\n", statement.len() + 1),
+                1,
+            );
+            let half = body.len() / 2;
+            if server.write_all(request.as_bytes()).await.is_err()
+                || server.write_all(&body[..half]).await.is_err()
+            {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            self.held.lock().unwrap().push(tx);
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+            self.sent.lock().unwrap().push(Sent {
+                target: target.clone(),
+                request: [request.as_bytes(), &body].concat(),
+            });
+            if server.write_all(&body[half..]).await.is_err() {
+                return;
+            }
+            let mut answer = Vec::new();
+            let _ = server.read_to_end(&mut answer).await;
+            let _ = client.get_mut().write_all(&answer).await;
+            let _ = client.get_mut().shutdown().await;
+            return;
+        }
         if hold_request {
             self.held_targets.lock().unwrap().push(target.clone());
             let (tx, rx) = oneshot::channel();
@@ -7208,8 +7262,9 @@ async fn a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settl
 }
 
 /// A copy starting alone (no seeds shared) on a table another copy keeps busy, as a consumer joining
-/// a Kafka group does: its first write waits for the events insert ClickHouse received before it
-/// started, and not for the other copy's inserts that keep overlapping after.
+/// a Kafka group does: its first write waits for its fence (its start plus its 6 s timeout) and
+/// the events inserts that started before it, and not for the other copy's inserts that keep
+/// starting after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
@@ -7268,9 +7323,16 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
         })
     };
     let writer = Arc::new(TypedWriter {
-        clickhouse: ClickHouse::with_bounds(direct.clone(), 64, 64 << 20)
-            .unwrap()
-            .combining(waiting(Duration::from_millis(20))),
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                timeout: Duration::from_secs(6),
+                ..direct.clone()
+            },
+            64,
+            64 << 20,
+        )
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
     within(store_typed(writer, seeded(130, &[201, 202]), &[ONE_INT])).await;
@@ -7281,7 +7343,8 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
         still.trim().parse::<u32>().unwrap() > 0,
         "the other copy's inserts still run"
     );
-    assert!(wrote < Duration::from_secs(10), "{wrote:?}");
+    // The fence (6 s), then the inserts started before it (each about 3 s).
+    assert!(wrote < Duration::from_secs(20), "{wrote:?}");
     assert_eq!(stored_rows(&admin, 130).await, once_each(2));
     stop.store(true, Ordering::SeqCst);
     within(others).await.unwrap();
@@ -7327,8 +7390,9 @@ async fn all_free(writer: &TypedWriter) {
 
 /// A batch of 101 record days needs two events inserts. A writes the first; a proxy answers the
 /// second at once with `504 Gateway Timeout` while it keeps the request, so A cannot tell whether
-/// it will commit. The batch's partition is then taken from A and A's handler is cancelled. The
-/// proxy sends the request on before its deadline (`commit`) or drops it. The revocation returns
+/// it will commit. The batch's partition is then taken from A and A's handler is cancelled. About
+/// 700 ms later, before both A's 2 s timeout and the deadline, the proxy sends the request on
+/// (`commit`) or drops it. The revocation returns
 /// only once ClickHouse's clock is past the attempt's deadline and it no longer holds the attempt;
 /// B, given the partition then, writes only what is missing, and every position is stored once.
 async fn revoked_during_an_uncertain_repair(commit: bool, seed: u8) -> String {
@@ -7431,6 +7495,289 @@ async fn a_partition_taken_during_an_uncertain_repair_moves_once_the_attempt_can
         let report = revoked_during_an_uncertain_repair(commit, seed).await;
         writeln!(std::io::stdout().lock(), "{report}").unwrap();
     }
+}
+
+/// As [`revoked_during_an_uncertain_repair`], but the second insert's query starts in ClickHouse
+/// before its deadline and runs past A's 2 s timeout: the proxy sends the request's head and half
+/// its body at once and holds the rest. The partition is taken from A and A's handler cancelled
+/// while the query runs. The proxy then sends the rest, and the query commits, or drops the
+/// connection, and it fails. The revocation returns only once the query has ended; B, given the
+/// partition then, writes only what is missing, and every position is stored once.
+async fn revoked_while_an_insert_runs_past_its_timeout(commit: bool, seed: u8) -> String {
+    use struct_observations::fence::Fence;
+
+    let direct = store_settings(if commit {
+        "lease_late_commit"
+    } else {
+        "lease_late_drop"
+    });
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let a = leased_writer(
+        Settings {
+            endpoint,
+            timeout: LEASED_TIMEOUT,
+            ..direct.clone()
+        },
+        Duration::from_millis(20),
+    );
+    let b = leased_writer(direct.clone(), Duration::from_millis(20));
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    within(store_typed(a.clone(), seeded(seed + 1, &[1]), BOTH)).await;
+    within(store_typed(b.clone(), seeded(seed + 2, &[1]), BOTH)).await;
+    let fence = Fence::new();
+    fence.assign([0]);
+    let lease = fence.lease(0);
+    let batch = hundred_and_one_days_of([seed; 16]);
+    relay.hold_bodies(1, 1);
+    let handler = {
+        let (a, batch) = (a.clone(), batch.clone());
+        tokio::spawn(async move {
+            let processed = checked_with(&batch, BOTH);
+            run::write_typed_leased(&a, &processed, Instant::now(), Some(&lease)).await;
+        })
+    };
+    until(|| relay.holding() == 1).await;
+    let held = Instant::now();
+    let running = format!(
+        "SELECT query_id FROM system.processes WHERE query_kind = 'Insert' \
+         AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
+    );
+    let query_id = {
+        let mut id = String::new();
+        for _ in 0..100 {
+            id = admin.select(&running).await.unwrap().trim().to_string();
+            if !id.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!id.is_empty(), "the held insert's query runs in ClickHouse");
+        id
+    };
+    let revoking = std::thread::spawn({
+        let fence = fence.clone();
+        move || {
+            fence.revoke(&[0]);
+            held.elapsed()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handler.abort();
+    assert!(handler.await.unwrap_err().is_cancelled());
+    // Past A's timeout and the attempt's deadline, the query still runs and holds the partition.
+    tokio::time::sleep(LEASED_TIMEOUT + Duration::from_millis(1_500)).await;
+    assert_eq!(admin.select(&running).await.unwrap().trim(), query_id);
+    assert!(
+        !revoking.is_finished(),
+        "the running attempt still holds the partition"
+    );
+    let ended = held.elapsed();
+    relay.release(commit);
+    let revoked = within(tokio::task::spawn_blocking(move || {
+        revoking.join().unwrap()
+    }))
+    .await
+    .unwrap();
+    assert!(
+        revoked >= ended,
+        "let go {revoked:?}, before the query ended at {ended:?}"
+    );
+    let before = stored_rows(&admin, seed).await.lines().count();
+    b.clickhouse.combiner().unwrap().handed_over();
+    within(store_typed(b.clone(), batch, BOTH)).await;
+    assert_eq!(stored_rows(&admin, seed).await, once_each(101));
+    all_free(&a).await;
+    all_free(&b).await;
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let query = admin
+        .select(&format!(
+            "SELECT type, toUnixTimestamp64Milli(query_start_time_microseconds), \
+             toUnixTimestamp64Milli(event_time_microseconds), written_rows FROM system.query_log \
+             WHERE query_id = '{query_id}' AND type != 'QueryStart' FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let fields: Vec<&str> = query.trim().split('\t').collect();
+    let (start, end): (u64, u64) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+    let statement = relay.held_targets.lock().unwrap()[0].clone();
+    let deadline = deadline_in(&statement);
+    assert!(start <= deadline, "the query started before its deadline");
+    assert!(end > deadline, "and ended after it");
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+    format!(
+        "insert running past the timeout, {}: query {} started {} ms before its deadline and \
+         ended {} ms after it ({}, {} rows); partition let go {} ms after the hold, once the query \
+         ended at {} ms; {before} of 101 positions stored before B, all 101 once after; A's and \
+         B's permits and bytes free",
+        if commit { "committed" } else { "dropped" },
+        query_id,
+        deadline - start,
+        end - deadline,
+        fields[0],
+        fields[3],
+        revoked.as_millis(),
+        ended.as_millis(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_partition_taken_while_its_insert_runs_past_the_timeout_moves_once_the_insert_ends() {
+    for (commit, seed) in [(true, 150), (false, 155)] {
+        let report = revoked_while_an_insert_runs_past_its_timeout(commit, seed).await;
+        writeln!(std::io::stdout().lock(), "{report}").unwrap();
+    }
+}
+
+/// Writer A, in a runtime of its own, sends a batch; a proxy answers 504 and keeps the request.
+/// A's runtime then shuts down, as a crashed process would. Writer B starts on the same table with
+/// the same 4 s insert timeout and no seeds shared, and the proxy sends A's request on, still within
+/// its deadline, 3 s after B's start, into a table whose view makes each row take 1.5 s. B's
+/// startup waits for that query, past the fence of its start plus its timeout, so the same batch
+/// sent again to B with another finds its rows stored: each position once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_restarted_writer_waits_for_a_request_its_crashed_run_left_on_the_way() {
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    let direct = Settings {
+        timeout: TIMEOUT,
+        ..store_settings("crashed_run")
+    };
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    let (sent_tx, sent_rx) = oneshot::channel::<()>();
+    let (crash_tx, crash_rx) = std::sync::mpsc::channel::<()>();
+    let crashed = {
+        let relay = relay.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.spawn(async move {
+                let a = leased_writer(relayed, Duration::from_millis(20));
+                store_typed(a.clone(), seeded(141, &[1]), &[ONE_INT]).await;
+                relay.hold_requests_answering_504(0, 1);
+                tokio::spawn(store_typed(a, seeded(140, &[201]), &[ONE_INT]));
+                until(|| relay.holding() == 1).await;
+                let _ = sent_tx.send(());
+            });
+            crash_rx.recv().unwrap();
+            runtime.shutdown_background();
+        })
+    };
+    within(sent_rx).await.unwrap();
+    crash_tx.send(()).unwrap();
+    crashed.join().unwrap();
+    admin
+        .select(&format!(
+            "CREATE TABLE {db}.slow_sink (x UInt8) ENGINE = Null"
+        ))
+        .await
+        .unwrap();
+    admin
+        .select(&format!(
+            "CREATE MATERIALIZED VIEW {db}.slow TO {db}.slow_sink AS \
+             SELECT sleepEachRow(1.5) AS x FROM {db}.observation_events"
+        ))
+        .await
+        .unwrap();
+    let b = leased_writer(direct.clone(), Duration::from_millis(500));
+    let started = Instant::now();
+    let start_clock = server_millis(&admin).await;
+    b.clickhouse.combiner().unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let deadline = deadline_in(&relay.held_targets.lock().unwrap()[0].clone());
+    let forwarded = server_millis(&admin).await;
+    assert!(
+        forwarded < deadline,
+        "A's request is still within its deadline"
+    );
+    relay.release(true);
+    let running = format!(
+        "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+         AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
+    );
+    let mut active = false;
+    for _ in 0..50 {
+        if admin.select(&running).await.unwrap().trim() == "1" {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(active, "A's insert runs in ClickHouse after B started");
+    let both = [140, 142].map(|seed| store_typed(b.clone(), seeded(seed, &[201]), &[ONE_INT]));
+    within(futures::future::join_all(both)).await;
+    let wrote = started.elapsed();
+    assert_eq!(stored_rows(&admin, 140).await, once_each(1));
+    assert_eq!(stored_rows(&admin, 142).await, once_each(1));
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let a_insert = admin
+        .select(&format!(
+            "SELECT toUnixTimestamp64Milli(query_start_time_microseconds), \
+             toUnixTimestamp64Milli(event_time_microseconds), written_rows FROM system.query_log \
+             WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND has(databases, '{db}') \
+             AND position(query, 'observation_events') > 0 \
+             AND position(query, '{deadline}') > 0 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let first_read = admin
+        .select(&format!(
+            "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) FROM \
+             system.query_log WHERE type = 'QueryFinish' AND has(databases, '{db}') \
+             AND query LIKE 'SELECT hex(BatchSeed), count()%' \
+             AND query_start_time_microseconds >= fromUnixTimestamp64Milli({start_clock}) \
+             FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let fields: Vec<u64> = a_insert
+        .split_whitespace()
+        .map(|field| field.parse().unwrap())
+        .collect();
+    let first_read: u64 = first_read.trim().parse().unwrap();
+    assert!(
+        fields[0] > start_clock,
+        "A's insert started after B's start"
+    );
+    assert!(
+        first_read >= fields[1],
+        "B read the seeds after A's insert ended"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "crashed run: B started at {start_clock}; A's held request sent on {} ms later (deadline \
+         {} ms after B's start), its insert ran from {} to {} ms after B's start ({} rows written, its view's included); B read \
+         the stored seeds {} ms after its start and wrote the batch again with another {} ms after \
+         its start; 140 and 142 once each",
+        forwarded - start_clock,
+        deadline - start_clock,
+        fields[0] - start_clock,
+        fields[1] - start_clock,
+        fields[2],
+        first_read - start_clock,
+        wrote.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
 }
 
 /// One group holds batches of partitions 0 and 1 while it waits. Partition 0 is taken from the

@@ -320,6 +320,12 @@ impl ClickHouse {
     }
 
     /// The database inserts go to.
+    /// How long one insert attempt may take, and so how far past its start an events attempt's
+    /// deadline lies.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.settings.timeout
+    }
+
     pub fn database(&self) -> &str {
         &self.settings.database
     }

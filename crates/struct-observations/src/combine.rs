@@ -1281,10 +1281,14 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
     )
 }
 
-/// The query counting the inserts into this database's events table that ClickHouse still holds,
-/// queued or running, from before `started` (milliseconds since the Unix epoch, by ClickHouse's
-/// clock): those an earlier run of this writer may have sent. Other writers' later direct inserts
-/// do not count, so a busy table holds up the start only as long as its inserts from before.
+/// The query counting what may still store events an earlier run of this writer sent: 1 while
+/// ClickHouse's clock has not passed `fence` (milliseconds since the Unix epoch), plus each insert
+/// into this database's events table that ClickHouse holds, queued or running, and started before
+/// `fence`. The fence is the writer's start plus its insert timeout: an earlier run's attempt
+/// carries a deadline no later than that, which ClickHouse checks when the query starts
+/// ([`ClickHouse::insert_direct`]), so a request a proxy still held when that run ended either
+/// starts before the fence or stores nothing. Other writers' direct inserts that start after it do
+/// not count, so a busy table holds up the start only as long as its inserts from before.
 ///
 /// Every entry in ClickHouse's asynchronous insert queue counts, and every asynchronous flush,
 /// whenever they arrived or started: ClickHouse records no arrival time for a queued entry (its
@@ -1293,15 +1297,24 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 /// directly, so only a writer that still inserts them asynchronously (a version before combining)
 /// keeps the queue busy. An asynchronous flush has its own query kind and ClickHouse
 /// may format its identifiers without the backticks used by the original request.
-fn busy_query(database: &str, started: u64) -> String {
+fn busy_query(database: &str, fence: u64) -> String {
     let table = typed::EVENTS;
     format!(
         "SELECT (SELECT count() FROM system.asynchronous_inserts WHERE database = '{database}' \
          AND table = '{table}') + \
          (SELECT count() FROM system.processes \
          WHERE (query_kind = 'AsyncInsertFlush' \
-         OR (query_kind = 'Insert' AND toUnixTimestamp64Milli(now64(3)) - elapsed * 1000 < {started})) \
-         AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0)"
+         OR (query_kind = 'Insert' AND toUnixTimestamp64Milli(now64(3)) - elapsed * 1000 < {fence})) \
+         AND position(replaceAll(query, '`', ''), 'INSERT INTO {database}.{table}') > 0) + \
+         (toUnixTimestamp64Milli(now64(3)) <= {fence})"
+    )
+}
+
+/// Milliseconds until ClickHouse's clock passes `fence`, or 0.
+fn fence_query(fence: u64) -> String {
+    format!(
+        "SELECT greatest(0, toInt64({fence}) - toInt64(toUnixTimestamp64Milli(now64(3)))) \
+         FORMAT TSV"
     )
 }
 
@@ -1346,10 +1359,11 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
 ///
-/// Alone, the writer first waits until ClickHouse holds no insert into the events table that it
-/// received before this writer started, so the read sees every row an earlier run of this process
-/// sent. Inserts that came after, another copy's on a queue whose partitions move between copies,
-/// do not hold it up: such a copy lets a partition go only once its inserts for it have settled
+/// Alone, the writer first waits until ClickHouse's clock is past its start plus its insert timeout,
+/// and ClickHouse holds no insert into the events table that started before then
+/// ([`busy_query`]), so the read sees every row an earlier run of this process sent, a request
+/// still held on its way when that run ended included. Inserts that start after, another copy's on
+/// a queue whose partitions move between copies, do not hold it up: such a copy lets a partition go only once its inserts for it have settled
 /// ([`crate::fence`]). With writers sharing the table it does not wait: any seed whose insert may
 /// still be in ClickHouse, an earlier run's included, is held by the [`SharedSeeds`] until that
 /// insert ends, so the writer is told to wait for it or to check its stored positions.
@@ -1370,7 +1384,17 @@ async fn load(clickhouse: &ClickHouse, seen: &Mutex<Seen>, combine: Combine, sha
                         *since.get_or_init(|| now)
                     }
                 };
-                let busy = clickhouse.select(&busy_query(&database, start)).await?;
+                let timeout = u64::try_from(clickhouse.timeout().as_millis()).unwrap_or(u64::MAX);
+                let fence = start.saturating_add(timeout);
+                let left = clickhouse.select(&fence_query(fence)).await?;
+                let left: u64 = left
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("ClickHouse's clock: not a wait: {}", left.trim()))?;
+                if left > 0 {
+                    tokio::time::sleep(Duration::from_millis(left + 1)).await;
+                }
+                let busy = clickhouse.select(&busy_query(&database, fence)).await?;
                 if busy.trim() != "0" {
                     return Err(format!(
                         "{} inserts into the events table still in ClickHouse",
@@ -1750,6 +1774,7 @@ mod tests {
     fn only_this_databases_inserts_from_before_the_start_hold_it() {
         let query = busy_query("installation_a", 1_800_000_000_000);
         assert!(query.contains("elapsed * 1000 < 1800000000000"));
+        assert!(query.contains("(toUnixTimestamp64Milli(now64(3)) <= 1800000000000)"));
         assert!(query.contains("database = 'installation_a'"));
         assert!(query.contains("query_kind = 'AsyncInsertFlush' OR (query_kind = 'Insert'"));
         assert!(query.contains("replaceAll(query, '`', '')"));
