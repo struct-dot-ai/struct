@@ -1725,6 +1725,137 @@ fn health_is_sent_while_the_hosts_gates_retire_captured_data() {
     }
 }
 
+#[test]
+fn a_health_batch_shutdown_reaches_before_its_sender_takes_it_is_lost_once_and_never_sent() {
+    use crate::event_budget::Budget;
+    use crate::event_compact::tests::resource;
+    use crate::event_compact::{BuiltinValue, CompactPlan};
+    use crate::event_queue::{EventQueue, HealthLimits, HealthSource, Limits, RingSource};
+    use struct_observation_codec::format2::health;
+    // Stopped while framed or compressed, or before its sender takes it; or taken and sent.
+    for step in ["compress", "claim", "sent"] {
+        let queue = EventQueue::new_compact(
+            Arc::new(Budget::new(100, 1 << 20)),
+            Limits {
+                record_bytes: 1024,
+                batch_records: 16,
+                batch_bytes: 1 << 20,
+                delay: Duration::ZERO,
+            },
+            resource(),
+            Arc::new(AtomicU64::new(0)),
+            crate::testing::host_reasons,
+        )
+        .expect("ring");
+        queue.attach_health(HealthLimits {
+            records: 16,
+            bytes: 1 << 16,
+            delay: Duration::ZERO,
+        });
+        let condition = queue
+            .register_plan(Arc::new(
+                CompactPlan::builtin(health::condition(), queue.compact_resource()).unwrap(),
+            ))
+            .unwrap();
+        let receiver = Receiver::start(
+            vec![],
+            if step == "sent" {
+                Reply::Hang
+            } else {
+                Reply::Status(200, None)
+            },
+        );
+        let route = Route::new(&receiver.url, &[], http::COMPACT).expect("route");
+        queue.connect_reader();
+        let delivery = Delivery::with_health(
+            Arc::new(RingSource(Arc::clone(&queue))),
+            route,
+            fast(),
+            1,
+            Arc::new(HealthSource(Arc::clone(&queue))),
+            fast(),
+        );
+        delivery.set_routing(
+            1,
+            http::Routing::default()
+                .client(Vec::new(), false, http::TEST_USER_AGENT)
+                .into(),
+        );
+        delivery.start_lanes();
+        assert!(eventually(Duration::from_secs(5), || delivery
+            .stats()
+            .probe
+            .is_some()));
+        if step != "sent" {
+            queue.pause_health_at(Some(step));
+        }
+        let report = condition
+            .plan()
+            .builtin_record(&[
+                BuiltinValue::Str("obs-1"),
+                BuiltinValue::Str("binding:obs-1"),
+                BuiltinValue::Str("recovered"),
+                BuiltinValue::Str(""),
+                BuiltinValue::Int(1),
+                BuiltinValue::Int(0),
+            ])
+            .unwrap();
+        assert!(queue.offer_health(&condition, &report));
+        if step == "sent" {
+            assert!(eventually(Duration::from_secs(5), || receiver.requests() == 1));
+        } else {
+            assert!(queue.health_paused(Duration::from_secs(5)), "{step}");
+        }
+        queue.close();
+        let began = Instant::now();
+        delivery.close(Duration::from_millis(200));
+        assert!(!delivery.finish(), "{step}: its sender is still stopped");
+        let took = began.elapsed();
+        assert!(
+            took >= Duration::from_millis(190) && took < Duration::from_secs(2),
+            "{step}: {took:?}"
+        );
+        let lost = |queue: &EventQueue| queue.stats()["health_shutdown_abandoned"];
+        let at_deadline = (lost(&queue), health_count(&delivery, "shutdown_abandoned"));
+        queue.pause_health_at(None);
+        assert!(
+            delivery.join(Instant::now() + Duration::from_secs(5)),
+            "{step}"
+        );
+        let stats = queue.stats();
+        assert_eq!(
+            (
+                stats["health_queued_records"],
+                stats["health_in_flight_records"]
+            ),
+            (0, 0),
+            "{step}"
+        );
+        // The same counts once the sender went on: nothing counted twice.
+        let after = (lost(&queue), health_count(&delivery, "shutdown_abandoned"));
+        assert_eq!(after, at_deadline, "{step}");
+        let outcomes: u64 = delivery
+            .stats()
+            .health
+            .map_or(0, |health| health.outcomes.iter().map(|(_, _, n)| n).sum());
+        if step == "sent" {
+            // Its sender held it: an export outcome, as before.
+            assert_eq!(
+                (after, outcomes, receiver.requests()),
+                ((0, 1), 1, 1),
+                "{step}"
+            );
+        } else {
+            // A loss before export, and no request.
+            assert_eq!(
+                (after, outcomes, receiver.requests()),
+                ((1, 0), 0, 0),
+                "{step}"
+            );
+        }
+    }
+}
+
 /// A delivery with the health lane: `data_senders` data senders over one test source, and the
 /// health sender over another.
 fn lanes(
