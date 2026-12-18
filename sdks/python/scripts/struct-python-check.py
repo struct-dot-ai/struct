@@ -361,9 +361,9 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
     """(name, specifier) for a requirement that applies to this interpreter, with no extra requested.
 
     None when its environment marker is false (an extra's requirement, say). A specifier with a clause
-    that isn't an operator and a PEP 440 version (or `==`/`!=` wildcard), a direct reference (`name @
-    url`, whose URL is never kept) and a marker that can't be evaluated give "unreadable", which no
-    version satisfies or fails. Text with no package name gives ("", "unreadable"), never its text.
+    that isn't an operator and one PEP 440 version (or `==`/`!=` wildcard), with whitespace inside a
+    version or unbalanced parentheses, a direct reference (`name @ url`, whose URL is never kept) and a
+    marker that can't be evaluated give "unreadable", which no version satisfies or fails. Text with no package name gives ("", "unreadable"), never its text.
     """
     requirement, has_marker, marker = text.partition(";")
     active = marker_applies(marker, _marker_environment() if environment is None else environment) if has_marker else True
@@ -374,11 +374,17 @@ def parse_requirement(text: str, environment: Optional[Dict[str, str]] = None) -
         return "", UNREADABLE
     if "@" in requirement or active is None:
         return normalize(name.group(1)), UNREADABLE
-    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*\(?([^)]*)\)?\s*$", requirement)
+    match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?(.*)$", requirement)
     if match is None:
         return normalize(name.group(1)), UNREADABLE
-    specifier = re.sub(r"\s+", "", match.group(2))
-    return normalize(match.group(1)), specifier if all(map(_readable_clause, filter(None, specifier.split(",")))) else UNREADABLE
+    rest = match.group(2).strip()
+    if rest.startswith("(") != rest.endswith(")"):
+        return normalize(match.group(1)), UNREADABLE
+    rest = rest[1:-1].strip() if rest.startswith("(") else rest
+    clauses = [re.fullmatch(r"\s*(===|~=|==|!=|<=|>=|<|>)\s*(\S+)\s*", clause) for clause in rest.split(",")] if rest else []
+    specifier = ",".join(clause.group(1) + clause.group(2) for clause in clauses if clause)
+    readable = all(clauses) and all(map(_readable_clause, specifier.split(",") if specifier else []))
+    return normalize(match.group(1)), specifier if readable else UNREADABLE
 
 
 def _marker_environment() -> Dict[str, str]:
@@ -1200,14 +1206,15 @@ def diagnose(facts: Dict[str, Any], reported: Optional[str] = None,
     if reported == "configuration_forbidden":
         return _result(
             "permission_denied", "confirmed", reported,
-            "Struct refused a request for Observation configuration (HTTP 401 or 403). The code after "
-            "configuration_forbidden/ in 'struct observations verify' says why: http_401 or key_revoked means "
+            "Struct refused a request for Observation configuration (HTTP 401 or 403). The configuration "
+            "condition's code says why: http_401 or key_revoked means "
             "the key itself isn't accepted; api_key_scope_required means an API key lacks the "
             "observations:read scope; observation_configuration_not_permitted means the key may not read "
             "this exact service and environment, or is an administrator key (ak-) or an ingest key this "
             "Struct didn't sign; http_403 means the key may not read this service and environment; and "
             "client_not_approved means Struct refused this SDK version, not the key.",
-            "Read the code after configuration_forbidden/ in 'struct observations verify'. For http_401, "
+            "Read that code in 'struct observations verify': in parentheses after configuration_forbidden "
+            "under Process health issues, or processHealthIssues[].code with --json. For http_401, "
             "key_revoked or api_key_scope_required, create an SDK key, which has only the scopes the SDK "
             "needs ('%s'), and store it as STRUCT_INGEST_KEY. For observation_configuration_not_permitted, replace an administrator key "
             "(ak-) with such an SDK key; for any other key, add this service and environment as a selected "

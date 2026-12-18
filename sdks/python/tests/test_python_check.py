@@ -585,6 +585,21 @@ def test_a_quoted_marker_value_keeps_its_whitespace(requirement, parsed):
     assert check.parse_requirement(requirement, environment) == parsed
 
 
+@pytest.mark.parametrize(("requirement", "parsed"), [
+    ("wrapt>=1. 99", ("wrapt", "unreadable")),
+    ("wrapt>=1.0)", ("wrapt", "unreadable")),
+    ("wrapt (>=1.0", ("wrapt", "unreadable")),
+    ("wrapt>=1.0,", ("wrapt", "unreadable")),
+    ("wrapt>=1.0,(<2)", ("wrapt", "unreadable")),
+    ("wrapt>=\t99.0", ("wrapt", ">=99.0")),
+    ("wrapt ( >= 1.0 , < 2 )", ("wrapt", ">=1.0,<2")),
+    ("wrapt[extra] (>=1.0)", ("wrapt", ">=1.0")),
+    ("wrapt", ("wrapt", "")),
+])
+def test_a_malformed_specifier_is_unreadable_never_rewritten(requirement, parsed):
+    assert check.parse_requirement(requirement, LINUX_312) == parsed
+
+
 # --- The script itself, against fake installed distributions --------------------------------
 
 
@@ -1062,6 +1077,18 @@ def test_a_requirement_with_a_marker_or_reference_is_checked_by_the_script(healt
     found = json.loads(done.stdout)
     assert (found["verdict"], done.returncode) == (verdict, 0 if verdict == "ready" else 1)
     assert "example.invalid" not in done.stdout
+
+
+@needs_capture
+@pytest.mark.parametrize(("requirement", "verdict"), [
+    ("wrapt>=1. 99", "undetermined"), ("wrapt>=1.0)", "undetermined"), ("wrapt>=\t99.0", "import_incompatible")])
+def test_a_malformed_specifier_is_checked_by_the_script(healthy_site, requirement, verdict):
+    site, project = healthy_site
+    metadata = site / "struct_sdk-0.5.32.dist-info" / "METADATA"
+    metadata.write_text(metadata.read_text() + "Requires-Dist: %s\n" % requirement)
+    _dist(site, "wrapt", "2.5.2")
+    done = _check(project, str(site), "--json")
+    assert (json.loads(done.stdout)["verdict"], done.returncode) == (verdict, 1)
 
 
 THIS_PYTHON = "%d.%d" % sys.version_info[:2]
