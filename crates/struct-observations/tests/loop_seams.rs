@@ -695,6 +695,111 @@ async fn a_batch_waiting_on_one_held_dead_letter_alerts_once_writing_has_waited_
     assert_eq!(acknowledged(&log), [0]);
 }
 
+/// A batch whose logs request is held until 340 s and whose first dead letter is held until
+/// 370 s: one stall clock covers both, so the alerts come at 300, 330 and 360 s and none at 340 s
+/// when its dead letters start.
+async fn one_stall_clock_covers_requests_and_dead_letters(unbounded: bool) {
+    let lines = Lines::default();
+    let writer = lines.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let stalled = || {
+        let text = String::from_utf8_lossy(&lines.0.lock().unwrap()).into_owned();
+        text.lines()
+            .filter(|line| line.contains("ERROR") && line.contains("Observation consumer stalled"))
+            .count()
+    };
+    let log: Log = Arc::default();
+    let (release_logs, logs_held) = oneshot::channel();
+    let (release_letter, letter_held) = oneshot::channel();
+    let otlp = FakeOtlp(Script::new(vec![Plan::Hold(logs_held)], 0, &log));
+    let dead_letters = FakeDeadLetters(Script::new(vec![Plan::Hold(letter_held)], 0, &log));
+    let source = FiniteSource {
+        queued: Mutex::new(VecDeque::from([FakeBatch {
+            payload: batch(),
+            partition: 0,
+            offset: 0,
+            skipped: false,
+        }])),
+        log: log.clone(),
+    };
+    let mut counts = LoggedCounts(log.clone());
+    let typed = typed();
+    let looping = async {
+        if unbounded {
+            run::run_window(
+                &source,
+                &NothingPublished,
+                &otlp,
+                &dead_letters,
+                &mut counts,
+                &typed,
+                Window::UNBOUNDED,
+                16 << 20,
+                std::future::pending(),
+            )
+            .await;
+        } else {
+            run::run(
+                &source,
+                &NothingPublished,
+                &otlp,
+                &dead_letters,
+                &mut counts,
+                &typed,
+                std::future::pending(),
+            )
+            .await;
+        }
+    };
+    let letters = || letters_in(&log.lock().unwrap());
+    let start = tokio::time::Instant::now();
+    let sleep_until_second =
+        |second: u64| tokio::time::sleep_until(start + Duration::from_secs(second));
+    let checks = async {
+        for (at, expected) in [(299, 0), (301, 1), (329, 1), (331, 2)] {
+            sleep_until_second(at).await;
+            assert_eq!(stalled(), expected, "alerts by {at} s");
+        }
+        sleep_until_second(340).await;
+        assert_eq!(
+            letters(),
+            0,
+            "no dead letter before the logs are acknowledged"
+        );
+        assert!(acknowledged(&log).is_empty());
+        release_logs.send(true).unwrap();
+        for (at, expected) in [(341, 2), (359, 2), (361, 3)] {
+            sleep_until_second(at).await;
+            assert_eq!(stalled(), expected, "alerts by {at} s");
+        }
+        assert!(
+            acknowledged(&log).is_empty(),
+            "not acknowledged before its dead letters"
+        );
+        sleep_until_second(370).await;
+        release_letter.send(true).unwrap();
+    };
+    futures::future::join(looping, checks).await;
+    assert_eq!(stalled(), 3);
+    assert_eq!(letters_in(&log.lock().unwrap()), 3);
+    assert_eq!(acknowledged(&log), [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_stall_clock_covers_requests_and_dead_letters_in_the_default_window() {
+    one_stall_clock_covers_requests_and_dead_letters(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_stall_clock_covers_requests_and_dead_letters_with_no_window() {
+    one_stall_clock_covers_requests_and_dead_letters(true).await;
+}
+
 #[tokio::test]
 async fn with_a_finite_bound_dead_letters_wait_until_every_otlp_request_is_acknowledged() {
     let log: Log = Arc::default();
