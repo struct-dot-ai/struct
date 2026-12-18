@@ -221,6 +221,7 @@ async fn clickhouse_repairs_mixed_rows_and_keeps_span_slots_after_reconnect() {
     let connect = || {
         ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
     };
     let bytes = fixture();

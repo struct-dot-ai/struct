@@ -134,7 +134,11 @@ Without Kafka, the server groups whole event batches for up to one second or unt
 batch would exceed 64 MiB or a quarter of `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, whichever
 comes first. A group has no row limit. It inserts these groups directly. With no backlog and
 healthy dependencies, grouping adds up to one second; queueing, lookups, writes and retries add
-further delay. The ClickHouse flush settings apply only to buffered inserts.
+further delay. After each start, with or without Kafka, initial event writes wait until
+ClickHouse's clock passes client creation plus the insert timeout (30 seconds on the server), and
+longer while earlier inserts or asynchronous work remain unsettled, so an insert the previous run
+left on its way is stored or refused first. The ClickHouse flush settings apply only to buffered
+inserts.
 A batch above the grouping threshold that fits one insert goes alone as RowBinary.
 
 The dead letters' table, `observation_dead_letters`, is one of the telemetry migrations

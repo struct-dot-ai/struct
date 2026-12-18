@@ -107,6 +107,11 @@ const FLUSH_SETTING_NAMES: [&str; 2] = [
 
 /// One insert attempt, flush wait included, before it is given up and retried.
 pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The furthest an events attempt's deadline lies after it is sent, whatever the insert timeout:
+/// ClickHouse refuses an attempt that reaches it later. A writer starting without seeds shared
+/// waits this long after its client was made ([`ClickHouse::fence`]), so an earlier run's request
+/// still on its way, sent with any timeout, has started or can no longer start.
+pub const MAX_ATTEMPT_DEADLINE: Duration = DEFAULT_INSERT_TIMEOUT;
 /// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
 pub const CATALOG_CACHE_ENTRIES: u64 = 200_000;
 /// How long past its record day's end a cache entry is kept: a late record of that day still
@@ -177,6 +182,8 @@ pub struct ClickHouse {
     deadline_skew_ms: i64,
     /// When the client was made: milliseconds since the Unix epoch, by this process's clock.
     created_ms: u64,
+    /// [`MAX_ATTEMPT_DEADLINE`], except in tests ([`ClickHouse::capping_deadlines`]).
+    deadline_cap: Duration,
     /// The combined event writer, started on first use: one installation's server without Kafka.
     combine: Option<(Combine, Arc<Combining>)>,
 }
@@ -228,6 +235,7 @@ impl ClickHouse {
             flush: Flush::FixedWindow,
             deadline_skew_ms: 0,
             created_ms: unix_ms(SystemTime::now()),
+            deadline_cap: MAX_ATTEMPT_DEADLINE,
             combine: None,
         })
     }
@@ -324,11 +332,21 @@ impl ClickHouse {
 
     /// The database inserts go to.
     /// The latest deadline an events attempt sent before this client was made can carry
-    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus the insert
-    /// timeout. An earlier run of the process, with the same timeout, sent every attempt before.
+    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus
+    /// [`MAX_ATTEMPT_DEADLINE`]. An earlier run of the process sent every attempt before, with
+    /// whatever insert timeout it had.
     pub(crate) fn fence(&self) -> u64 {
-        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + self.settings.timeout)
+        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + self.deadline_cap)
             .saturating_add_signed(self.deadline_skew_ms)
+    }
+
+    /// This client, with events attempts' deadlines at most `cap` after they are sent instead of
+    /// [`MAX_ATTEMPT_DEADLINE`], and so a start fenced by `cap`: for tests that start many writers.
+    /// Every run of a writer against one table must use the same cap.
+    #[doc(hidden)]
+    pub fn capping_deadlines(mut self, cap: Duration) -> Self {
+        self.deadline_cap = cap;
+        self
     }
 
     pub fn database(&self) -> &str {
@@ -487,7 +505,7 @@ impl ClickHouse {
         };
         let mut deadline = None;
         if let Some(attempt) = attempt {
-            let at = unix_ms(SystemTime::now() + self.settings.timeout)
+            let at = unix_ms(SystemTime::now() + self.settings.timeout.min(self.deadline_cap))
                 .saturating_add_signed(self.deadline_skew_ms);
             attempt.sending(at);
             deadline = Some(at);

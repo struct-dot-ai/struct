@@ -270,8 +270,12 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   database's events table that started before the fence, and for every queued asynchronous insert
   and asynchronous flush into it, whenever they arrived or started. An earlier run's attempt
   carries a deadline no later than the fence, which ClickHouse checks when the query starts, so a
-  request still on its way when that run ended is stored or refused before the read. On the
-  server this delays event writes up to 30 s after a start. ClickHouse records no arrival time for
+  request still on its way when that run ended is stored or refused before the read. The fence
+  uses `MAX_ATTEMPT_DEADLINE` (30 s), the furthest any attempt's deadline lies after its sending
+  whatever the insert timeout, so a restart with a shorter timeout still covers an earlier run's
+  attempts. Initial event writes wait until ClickHouse's clock passes client creation plus the
+  insert timeout (30 seconds on the server), and longer while earlier inserts or asynchronous work
+  remain unsettled. ClickHouse records no arrival time for
   a queued asynchronous entry, and entries queued before the fence leave the queue when their
   flush begins. Later direct inserts, another Kafka
   consumer's, do not hold it up: a consumer lets a partition go only once its inserts for it
@@ -294,7 +298,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
   statement built from its parts with the deadline written only into that condition, so
   ClickHouse refuses the whole request (code 395) if it starts the query after the deadline, the
-  send time plus the insert timeout. ClickHouse reads its clock once, when the query starts, so the
+  send time plus the insert timeout or `MAX_ATTEMPT_DEADLINE` (30 s), whichever is shorter.
+  ClickHouse reads its clock once, when the query starts, so the
   deadline controls when an insert may start, not how long it runs: one started before the
   deadline stores what it reads, however late its body arrives or its write ends. The attempt is
   sent with `deduplicate_insert_select = enable_even_for_bad_queries`, because ClickHouse would

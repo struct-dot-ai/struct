@@ -170,10 +170,10 @@ Struct delivers telemetry **at least once, with repeats dropped**:
 4. The Observation consumer combines the events of many batches into one insert, so it recognises
    a batch by its seed, 16 random bytes the SDK draws once per batch and sends unchanged on every
    retry. Each copy remembers the seeds it stored for at least 5 minutes, and reads the newest back
-   from ClickHouse when it starts. Before that read it waits out its insert timeout (30 seconds),
-   and then for the events inserts that started before then, so an insert an earlier run left on
-   its way is stored or refused first: event writes start up to about 30 seconds after Struct
-   does. Ingest keys each batch's record by its seed, so a batch sent
+   from ClickHouse when it starts, once an insert an earlier run left on its way is stored or
+   refused. Initial event writes wait until ClickHouse's clock passes client creation plus the
+   insert timeout (30 seconds on the server), and longer while earlier inserts or asynchronous work
+   remain unsettled. Ingest keys each batch's record by its seed, so a batch sent
    again lands on the partition that read it first, as long as the topic's partition count stays
    the same. For 5 minutes after partitions move to a copy,
    that copy checks ClickHouse for the seeds it has not seen before it writes them. Before

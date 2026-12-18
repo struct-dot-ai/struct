@@ -1291,8 +1291,8 @@ fn count_query(database: &str, seeds: &[[u8; 16]], since: u64) -> String {
 /// The query counting what may still store events an earlier run of this writer sent: 1 while
 /// ClickHouse's clock has not passed `fence` (milliseconds since the Unix epoch), plus each insert
 /// into this database's events table that ClickHouse holds, queued or running, and started before
-/// `fence`. The fence is when the writer's client was made plus its insert timeout
-/// ([`ClickHouse::fence`]): an earlier run's attempt carries a deadline no later than that, which ClickHouse checks when the query starts
+/// `fence`. The fence is when the writer's client was made plus the furthest any attempt's
+/// deadline lies after its sending ([`ClickHouse::fence`]): an earlier run's attempt carries a deadline no later than that, which ClickHouse checks when the query starts
 /// ([`ClickHouse::insert_direct`]), so a request a proxy still held when that run ended either
 /// starts before the fence or stores nothing. Other writers' direct inserts that start after it do
 /// not count, so a busy table holds up the start only as long as its inserts from before.
@@ -1356,8 +1356,8 @@ async fn read_seeds(clickhouse: &ClickHouse, query: &str) -> Result<String, Stri
 /// The recent window can be sparse. Fetch the newest seeds across the retained
 /// table in that case. Limiting both responses avoids loading an entire older burst.
 ///
-/// Alone, the writer first waits until ClickHouse's clock is past its client's making plus its insert
-/// timeout, and ClickHouse holds no insert into the events table that started before then
+/// Alone, the writer first waits until ClickHouse's clock is past its client's making plus
+/// [`crate::clickhouse::MAX_ATTEMPT_DEADLINE`], and ClickHouse holds no insert into the events table that started before then
 /// ([`busy_query`]), so the read sees every row an earlier run of this process sent, a request
 /// still held on its way when that run ended included. Inserts that start after, another copy's on
 /// a queue whose partitions move between copies, do not hold it up: such a copy lets a partition go only once its inserts for it have settled

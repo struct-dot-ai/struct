@@ -71,7 +71,10 @@ docker run -d --name struct -p 8080:8080 --stop-timeout 30 \
   ClickHouse's default of 1000. Buffered inserts stay open through their flush, up to
   `STRUCT_CLICKHOUSE_FLUSH_MAX_MS`, and the part write. Struct groups Observation events, for up to
   one second or 64 MiB by default without Kafka and up to three seconds with it, and inserts each
-  group directly. The ClickHouse flush setting applies only to buffered inserts. Several copies of
+  group directly. After each start, with or without Kafka, initial event writes wait until
+  ClickHouse's clock passes client creation plus the insert timeout (30 seconds on the server),
+  and longer while earlier inserts or asynchronous work remain unsettled, so an insert the
+  previous run left on its way is stored or refused first. The ClickHouse flush setting applies only to buffered inserts. Several copies of
   Struct and other clients sharing ClickHouse can together have more than 1000 queries open.
   ClickHouse refuses the rest, and Struct sends its refused inserts again. For an outside
   ClickHouse that takes high rates, set the same in its server configuration, such as a file in

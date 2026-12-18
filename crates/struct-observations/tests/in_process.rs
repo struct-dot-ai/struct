@@ -383,6 +383,10 @@ fn consume_window(
     consume_bounded(endpoint, source, window, INSERT_BYTES_IN_FLIGHT, stop)
 }
 
+/// How far past its sending a test writer's events attempt may start, and so how long a writer
+/// without seeds shared waits after it is made: the store suite starts many writers.
+const TEST_DEADLINES: Duration = Duration::from_secs(10);
+
 /// The stand's ClickHouse, as the writer.
 fn settings(endpoint: &str) -> Settings {
     Settings {
@@ -1362,6 +1366,7 @@ fn combining(stand_endpoint: &str, combine: Combine) -> Arc<TypedWriter> {
     Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_inserts(settings(stand_endpoint), 1_024)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(combine),
         catalogs: CatalogCache::default(),
     })
@@ -1906,6 +1911,7 @@ async fn a_group_closes_once_one_partitions_share_is_full() {
     let (stand, endpoint) = stand().await;
     let writer = ClickHouse::with_inserts(settings(&endpoint), 64)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(Combine {
             wait: Duration::from_secs(600),
             partition_batches: 3,
@@ -2110,6 +2116,7 @@ async fn combined_rows_are_built_only_within_the_writers_byte_bound() {
     let typed = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1_024, 1)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -2731,6 +2738,7 @@ async fn a_resend_that_adds_a_101st_day_writes_only_the_new_day() {
     let typed = TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1, 1_024)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     };
@@ -2887,6 +2895,7 @@ async fn recovery_keeps_its_bytes_while_reading_positions_under_saturation() {
     let typed = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(&endpoint), 1, 1_024)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -3279,6 +3288,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     let connect = || {
         ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(100)))
     };
     let writer = connect();
@@ -3379,6 +3389,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     drop(writer);
     let writer = ClickHouse::with_inserts(settings.clone(), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(Combine {
             retain: Duration::ZERO,
             keep: 1,
@@ -3468,6 +3479,7 @@ async fn a_batch_resent_to_another_writer_after_a_handover_is_stored_once() {
     let connect = || {
         ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(100)))
     };
     let db = &settings.database;
@@ -3605,6 +3617,7 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
     let db = &settings.database;
     let writer = ClickHouse::with_bounds(settings.clone(), 8, 512 << 20)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(Combine::OPEN_SOURCE.within(512 << 20));
     writer
         .select(&format!("CREATE DATABASE {db}"))
@@ -3707,6 +3720,7 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
     // through as one direct RowBinary insert without waiting for workspace.
     let limited = ClickHouse::with_bounds(settings.clone(), 2, 16 << 20)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(Combine::OPEN_SOURCE.within(16 << 20));
     let mut wide = mixed_events(10, 2, 4 << 20);
     assert!(wide.rows.len() > 4 << 20);
@@ -3744,6 +3758,7 @@ async fn native_partial_commit_repairs_only_the_gap_and_returns_the_budget() {
     let typed = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(&endpoint), 2, 16 << 20)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -3828,6 +3843,7 @@ async fn cancel_during_native_build(wide: usize, saturate: bool) {
     let (stand, endpoint) = stand().await;
     let writer = ClickHouse::with_bounds(settings(&endpoint), 5, BUDGET)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(options);
     let (release, blocked) = oneshot::channel::<()>();
     let blocker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
@@ -4138,6 +4154,7 @@ fn writer(
 ) -> (struct_observations::channel::BatchSender, JoinHandle<()>) {
     let clickhouse = ClickHouse::with_inserts(settings(endpoint), 1_024)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(50)));
     let clickhouse = match shared {
         Some(shared) => clickhouse.sharing(shared),
@@ -4316,6 +4333,7 @@ async fn a_cancelled_repair_keeps_its_seed_until_its_insert_attempt_ends() {
     let typed = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(&endpoint), 64, 1 << 20)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
         catalogs: CatalogCache::default(),
@@ -4353,6 +4371,7 @@ fn repairing(endpoint: &str, shared: Arc<MemorySeeds>) -> Arc<TypedWriter> {
     Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings(endpoint), 1, 1 << 20)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared),
         catalogs: CatalogCache::default(),
@@ -4488,6 +4507,7 @@ async fn sharing_set_on_a_client_applies_to_its_clones() {
     let shared = Arc::new(MemorySeeds::default());
     let combining = ClickHouse::with_inserts(settings(&endpoint), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20)));
     let clone = combining.clone();
     let _sharing = combining.sharing(shared.clone());
@@ -4514,6 +4534,7 @@ async fn sharing_after_the_combined_writer_starts_is_refused() {
     let (_stand, endpoint) = stand().await;
     let combining = ClickHouse::with_inserts(settings(&endpoint), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20)));
     combining.combiner().unwrap();
     let _ = combining.sharing(Arc::new(MemorySeeds::default()));
@@ -4617,6 +4638,7 @@ async fn writers_sharing_seeds_store_every_position_once_in_clickhouse() {
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(settings.clone(), 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(50)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -4764,6 +4786,7 @@ async fn a_leading_column_orders_a_combined_native_block_in_clickhouse() {
     let settings = store_settings("leading");
     let writer = ClickHouse::with_inserts(settings.clone(), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(300)));
     let db = settings.database.clone();
     writer
@@ -4924,6 +4947,13 @@ impl Relay {
         self.hold_requests(skip, count);
     }
 
+    /// [`Relay::hold_bodies`], answering each held request at once with `504 Gateway Timeout`: the
+    /// first [`Relay::release`] sends its head and half its body on, the second the rest.
+    fn hold_bodies_answering_504(&self, skip: usize, count: usize) {
+        self.gateway_timeout.store(true, Ordering::SeqCst);
+        self.hold_bodies(skip, count);
+    }
+
     /// Hold the answers to the next `count` event inserts.
     fn arm(&self, count: usize) {
         self.armed.store(count, Ordering::SeqCst);
@@ -4988,6 +5018,20 @@ impl Relay {
         };
         if hold_request && self.half_body.load(Ordering::SeqCst) {
             self.held_targets.lock().unwrap().push(target.clone());
+            if self.gateway_timeout.load(Ordering::SeqCst) {
+                let _ = client
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 504 Gateway Timeout\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = client.get_mut().shutdown().await;
+                let (tx, rx) = oneshot::channel();
+                self.held.lock().unwrap().push(tx);
+                if !rx.await.unwrap_or(false) {
+                    return;
+                }
+            }
             let Ok(mut server) = tokio::net::TcpStream::connect(&upstream).await else {
                 return;
             };
@@ -5099,6 +5143,7 @@ async fn a_fenced_attempt_sent_again_with_the_same_body_is_stored_once() {
     let writer = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(relayed, 8, 64 << 20)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -5229,6 +5274,7 @@ async fn a_cancelled_shared_repair_holds_its_seed_until_its_own_insert_ends_in_c
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -5334,6 +5380,7 @@ async fn a_cancelled_repair_without_sharing_keeps_its_claim_until_its_attempt_en
             BYTES,
         )
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -5403,6 +5450,7 @@ async fn a_cold_shared_writer_starts_while_another_insert_is_queued_in_clickhous
     let writer = |shared: Option<Arc<MemorySeeds>>| {
         let clickhouse = ClickHouse::with_inserts(settings.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)));
         Arc::new(TypedWriter {
             clickhouse: match shared {
@@ -5482,6 +5530,7 @@ async fn a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_i
     let writer = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
         catalogs: CatalogCache::default(),
@@ -5631,6 +5680,7 @@ async fn a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_on
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -5761,6 +5811,7 @@ async fn a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_
     let writer = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
         catalogs: CatalogCache::default(),
@@ -5866,6 +5917,7 @@ async fn a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickho
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(relayed.clone(), inserts, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -6003,6 +6055,7 @@ async fn a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse(
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(settings, 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -6194,6 +6247,7 @@ async fn a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_dea
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(settings, 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -6323,6 +6377,7 @@ async fn a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock() {
             )
             .unwrap()
             .skewing_deadlines(skew)
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -6509,6 +6564,7 @@ async fn a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it() {
                     BYTES,
                 )
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared),
                 catalogs,
@@ -6670,6 +6726,7 @@ async fn leading_columns_with_quoted_types_pass_the_deadline_in_clickhouse() {
     let writer = TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
         catalogs: CatalogCache::default(),
@@ -6779,6 +6836,7 @@ async fn sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provi
 
     let client = ClickHouse::with_bounds(settings(&endpoint), 8, BYTES)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(5)));
     let kept = client.clone();
     let other = client.clone();
@@ -6881,6 +6939,7 @@ async fn leading_columns_named_like_statement_parts_are_stored_in_clickhouse() {
         let writer = TypedWriter {
             clickhouse: ClickHouse::with_bounds(settings.clone(), 8, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -6969,6 +7028,7 @@ async fn sharing_and_a_clones_first_use_never_leave_the_seeds_unasked() {
         let shared = Arc::new(MemorySeeds::default());
         let client = ClickHouse::with_inserts(settings(&endpoint), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(5)));
         let clone = client.clone();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -7034,6 +7094,7 @@ async fn an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes
     let writer = |shared: Option<Arc<MemorySeeds>>| {
         let clickhouse = ClickHouse::with_inserts(impatient.clone(), 8)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_millis(20)));
         Arc::new(TypedWriter {
             clickhouse: match shared {
@@ -7163,6 +7224,7 @@ async fn a_shared_repair_cancelled_between_its_inserts_hands_over_only_once_its_
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(relayed.clone(), 64, BYTES)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(20)))
                 .sharing(shared.clone()),
             catalogs: CatalogCache::default(),
@@ -7356,6 +7418,7 @@ async fn a_partition_moves_only_once_the_inserts_sent_for_its_batches_have_settl
         Arc::new(TypedWriter {
             clickhouse: ClickHouse::with_bounds(settings, 64, 64 << 20)
                 .unwrap()
+                .capping_deadlines(TEST_DEADLINES)
                 .combining(waiting(Duration::from_millis(500))),
             catalogs: CatalogCache::default(),
         })
@@ -7471,6 +7534,7 @@ async fn a_starting_writer_waits_only_for_the_inserts_from_before_it_started() {
             64 << 20,
         )
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20))),
         catalogs: CatalogCache::default(),
     });
@@ -7510,6 +7574,7 @@ fn leased_writer(settings: Settings, wait: Duration) -> Arc<TypedWriter> {
     Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(settings, 64, LEASED_BYTES)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(wait)),
         catalogs: CatalogCache::default(),
     })
@@ -7919,6 +7984,158 @@ async fn a_restarted_writer_waits_for_a_request_its_crashed_run_left_on_the_way(
         .unwrap();
 }
 
+/// As [`a_restarted_writer_waits_for_a_request_its_crashed_run_left_on_the_way`], but the crashed
+/// writer A used a 30 s insert timeout and its replacement B uses 2 s, with the library's own cap
+/// on attempt deadlines. A's request reaches ClickHouse 5 s after B was made, past B's own timeout
+/// and within A's deadline, and its query runs with half its body until 35 s after, past B's fence.
+/// B waits for it, reads the stored seeds after it commits, and the batch sent again with another
+/// is stored once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_restarted_writer_with_a_shorter_timeout_waits_for_its_crashed_runs_request() {
+    let direct = store_settings("crashed_longer");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let uncapped = |settings: Settings| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings, 64, LEASED_BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20))),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let relayed = Settings {
+        endpoint,
+        timeout: Duration::from_secs(30),
+        ..direct.clone()
+    };
+    let (sent_tx, sent_rx) = oneshot::channel::<()>();
+    let (crash_tx, crash_rx) = std::sync::mpsc::channel::<()>();
+    let crashed = {
+        let relay = relay.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.spawn(async move {
+                let a = uncapped(relayed);
+                store_typed(a.clone(), seeded(121, &[1]), &[ONE_INT]).await;
+                relay.hold_bodies_answering_504(0, 1);
+                tokio::spawn(store_typed(a, seeded(120, &[201]), &[ONE_INT]));
+                until(|| relay.holding() == 1).await;
+                let _ = sent_tx.send(());
+            });
+            crash_rx.recv().unwrap();
+            runtime.shutdown_background();
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(90), sent_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    crash_tx.send(()).unwrap();
+    crashed.join().unwrap();
+    let b = uncapped(Settings {
+        timeout: Duration::from_secs(2),
+        ..direct.clone()
+    });
+    let made = server_millis(&admin).await;
+    let started = Instant::now();
+    b.clickhouse.combiner().unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let deadline = deadline_in(&relay.held_targets.lock().unwrap()[0].clone());
+    let forwarded = server_millis(&admin).await;
+    assert!(
+        forwarded < deadline,
+        "A's request is still within its deadline"
+    );
+    relay.release(true);
+    let running = format!(
+        "SELECT query_id FROM system.processes WHERE query_kind = 'Insert' \
+         AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
+    );
+    let mut query_id = String::new();
+    for _ in 0..100 {
+        query_id = admin.select(&running).await.unwrap().trim().to_string();
+        if !query_id.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!query_id.is_empty(), "A's insert runs in ClickHouse");
+    let both = [120, 122].map(|seed| store_typed(b.clone(), seeded(seed, &[201]), &[ONE_INT]));
+    let both = tokio::spawn(futures::future::join_all(both));
+    // Past B's fence, A's query still runs: B has not read the stored seeds.
+    tokio::time::sleep_until(
+        (started + struct_observations::clickhouse::MAX_ATTEMPT_DEADLINE + Duration::from_secs(5))
+            .into(),
+    )
+    .await;
+    assert_eq!(admin.select(&running).await.unwrap().trim(), query_id);
+    assert!(!both.is_finished(), "B waits for A's insert");
+    let released = server_millis(&admin).await;
+    relay.release(true);
+    tokio::time::timeout(Duration::from_secs(60), both)
+        .await
+        .unwrap()
+        .unwrap();
+    let wrote = started.elapsed();
+    assert_eq!(stored_rows(&admin, 120).await, once_each(1));
+    assert_eq!(stored_rows(&admin, 122).await, once_each(1));
+    all_free(&b).await;
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let a_insert = admin
+        .select(&format!(
+            "SELECT type, toUnixTimestamp64Milli(query_start_time_microseconds), \
+             toUnixTimestamp64Milli(event_time_microseconds) FROM system.query_log \
+             WHERE query_id = '{query_id}' AND type != 'QueryStart' FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let fields: Vec<&str> = a_insert.trim().split('\t').collect();
+    let (a_start, a_end): (u64, u64) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+    let first_read: u64 = admin
+        .select(&format!(
+            "SELECT min(toUnixTimestamp64Milli(query_start_time_microseconds)) FROM \
+             system.query_log WHERE type = 'QueryFinish' \
+             AND query LIKE 'SELECT hex(BatchSeed), count()%' AND has(databases, '{db}') \
+             AND query_start_time_microseconds >= fromUnixTimestamp64Milli({made}) FORMAT TSV"
+        ))
+        .await
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(fields[0], "QueryFinish");
+    assert!(
+        first_read >= a_end,
+        "B read the seeds after A's insert ended"
+    );
+    writeln!(
+        std::io::stdout().lock(),
+        "shorter timeout after a crash: B (2 s timeout) made at {made}; A's request (30 s timeout, \
+         deadline {} ms after B was made) started in ClickHouse {} ms after, ran with half its \
+         body until released {} ms after, and committed {} ms after; B read the stored seeds {} \
+         ms after it was made and wrote the batch again with another {} ms after; 120 and 122 \
+         once each, B's permits and bytes free",
+        deadline - made,
+        a_start - made,
+        released - made,
+        a_end - made,
+        first_read - made,
+        wrote.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 /// One group holds batches of partitions 0 and 1 while it waits. Partition 0 is taken from the
 /// writer, and its batch's handler ends, as the consumer ends it. The group is never sent: the
 /// partition-1 batch is written on its own, and nothing of the partition-0 batch is inserted.
@@ -8141,6 +8358,7 @@ async fn a_groups_wait_counts_from_its_first_batchs_arrival_through_a_delayed_pr
     let writer = Arc::new(TypedWriter {
         clickhouse: ClickHouse::with_bounds(direct.clone(), 64, LEASED_BYTES)
             .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
             .combining(waiting(Duration::from_secs(1)))
             .sharing(provider.clone()),
         catalogs: CatalogCache::default(),
