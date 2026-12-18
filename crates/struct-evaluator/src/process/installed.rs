@@ -161,6 +161,7 @@ pub async fn build_with(
         ),
     }
     let sender = Arc::new(sender);
+    let clicks = crate::delivery::clicks::CardClicks::new(sender.clone());
     let parts = Parts {
         schema: schema.name().to_owned(),
         repository,
@@ -176,6 +177,7 @@ pub async fn build_with(
     Ok(BuiltEvaluator {
         evaluator,
         band_trainer,
+        clicks,
     })
 }
 
