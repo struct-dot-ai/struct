@@ -1,45 +1,33 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { toast } from 'sonner';
-import { cn } from 'struct-web-ui';
-import { StateWord } from 'struct-web-ui/monitors';
-import { outlinedButton } from 'struct-web-ui/redesign/classes';
-import { ConfirmDialog } from 'struct-web-ui/redesign/ConfirmDialog';
-import { InfoMark } from 'struct-web-ui/redesign/InfoMark';
-import { MoreMenu, MoreMenuItem } from 'struct-web-ui/redesign/MoreMenu';
-import { PageHeader } from 'struct-web-ui/redesign/PageHeader';
-import { EmptyState, ErrorState, LoadingState } from 'struct-web-ui/redesign/states';
-import { ApiError, describeApiError } from '../api';
-import { useScrapeEndpoints, useScrapePresets, useScrapeWrites } from './reads';
+import { StateWord } from '../monitors';
+import { outlinedButton } from '../redesign/classes';
+import { ConfirmDialog } from '../redesign/ConfirmDialog';
+import { MoreMenu, MoreMenuItem } from '../redesign/MoreMenu';
+import { EmptyState, ErrorState, LoadingState } from '../redesign/states';
+import { SettingsCard } from '../settings/SettingsCard';
 import { endpointState, lastScrapeText, type ScrapeEndpoint } from './scrape-facts';
+import { useScrape, type ScrapeSource } from './source';
 
 const boxClass = 'border-edge overflow-hidden rounded-[8px] border';
 
-export const SCRAPE_HREF = '/scrape-endpoints';
-
-/** A service's page: an endpoint's name is the service name of everything it scrapes. */
-export function servicePath(name: string) {
-  return `/services/${encodeURIComponent(name)}`;
-}
-
-function why(error: unknown, fallback: string) {
-  if (error instanceof ApiError && error.status === 404) return 'It is not there any more.';
-  return (
-    (error instanceof ApiError && error.status === 400 ? error.message : null) ??
-    describeApiError(error) ??
-    fallback
-  );
+function why(source: ScrapeSource, error: unknown, fallback: string) {
+  const { status, message } = source.failure(error);
+  if (status === 404) return 'It is not there any more.';
+  return (status === 400 ? message : undefined) ?? source.describe(error) ?? fallback;
 }
 
 /**
  * The Prometheus and OpenMetrics endpoints Struct scrapes itself, once a minute, each stored as
- * metrics of the service its name gives: the list, with each one's last scrape, turned on or off
- * and removed here, and added on its own page after a test scrape.
+ * metrics of the service its name gives: a card of Settings' Ingestion tab, listing each one's
+ * last scrape, turned on or off and removed here, and added on its own page after a test scrape.
+ * Inside a `ScrapeContext`.
  */
-export function ScrapeEndpointsPage() {
-  const list = useScrapeEndpoints();
-  const presets = useScrapePresets();
-  const writes = useScrapeWrites();
+export function ScrapeEndpoints() {
+  const source = useScrape();
+  const { toast } = source;
+  const list = source.useEndpoints();
+  const presets = source.usePresets();
   const [removing, setRemoving] = useState<ScrapeEndpoint | null>(null);
   const [pending, setPending] = useState(false);
   const [removeError, setRemoveError] = useState<string>();
@@ -50,11 +38,11 @@ export function ScrapeEndpointsPage() {
   const toggle = async (endpoint: ScrapeEndpoint) => {
     const next = !endpoint.enabled;
     try {
-      await writes.setEnabled(endpoint.id, next);
+      await source.setEnabled(endpoint.id, next);
       toast.success(`${next ? 'Turned on' : 'Turned off'} ${endpoint.name}.`);
     } catch (error) {
       toast.error(
-        `Could not turn ${next ? 'on' : 'off'} ${endpoint.name}: ${why(error, 'try again')}`
+        `Could not turn ${next ? 'on' : 'off'} ${endpoint.name}: ${why(source, error, 'try again')}`
       );
     }
   };
@@ -64,14 +52,14 @@ export function ScrapeEndpointsPage() {
     setPending(true);
     setRemoveError(undefined);
     try {
-      await writes.remove(removing.id);
+      await source.remove(removing.id);
       toast.success(`Removed ${removing.name}.`);
       setRemoving(null);
     } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
+      if (source.failure(error).status === 404) {
         setRemoving(null);
       } else {
-        setRemoveError(`Could not remove ${removing.name}: ${why(error, 'try again')}`);
+        setRemoveError(`Could not remove ${removing.name}: ${why(source, error, 'try again')}`);
       }
     } finally {
       setPending(false);
@@ -81,7 +69,7 @@ export function ScrapeEndpointsPage() {
   const data = list.data;
   const atLimit = data !== undefined && data.endpoints.length >= data.maxEndpoints;
   const add = atLimit ? null : (
-    <Link to={`${SCRAPE_HREF}/new`} className={outlinedButton}>
+    <Link to={source.hrefs.add} className={outlinedButton}>
       Add endpoint
     </Link>
   );
@@ -100,7 +88,7 @@ export function ScrapeEndpointsPage() {
           error={list.error}
           size="pane"
           title="Could not load the endpoints"
-          detail={describeApiError(list.error)}
+          detail={source.describe(list.error)}
           onRetry={() => void list.refetch()}
           retrying={list.isFetching}
         />
@@ -157,7 +145,7 @@ export function ScrapeEndpointsPage() {
                   <tr key={endpoint.id} className="border-hair border-t">
                     <td className="py-[13px] pl-4 pr-2 align-baseline">
                       <Link
-                        to={servicePath(endpoint.name)}
+                        to={source.hrefs.service(endpoint.name)}
                         title={`Open the service ${endpoint.name}`}
                         className="text-ink block min-w-0 truncate font-medium hover:underline"
                       >
@@ -217,17 +205,12 @@ export function ScrapeEndpointsPage() {
   }
 
   return (
-    <div className="flex w-full flex-col pb-12">
-      <PageHeader
-        title="Scrape endpoints"
-        mark={
-          <InfoMark label="About scrape endpoints">
-            {`Struct scrapes each endpoint every ${data ? Math.round(data.scrapeIntervalSeconds) : 60} seconds and stores what it reads as metrics, with the scrape's own up, under a service named for the endpoint.`}
-          </InfoMark>
-        }
-        actions={add}
-      />
-      <div className={cn('pt-[22px]')}>{body}</div>
+    <SettingsCard
+      title="Scrape endpoints"
+      description={`Struct scrapes each endpoint every ${data ? Math.round(data.scrapeIntervalSeconds) : 60} seconds and stores what it reads as metrics, with the scrape's own up, under a service named for the endpoint.`}
+      action={add}
+    >
+      {body}
       <ConfirmDialog
         open={removing !== null}
         onOpenChange={(open) => {
@@ -245,6 +228,6 @@ export function ScrapeEndpointsPage() {
         pending={pending}
         error={removeError}
       />
-    </div>
+    </SettingsCard>
   );
 }
