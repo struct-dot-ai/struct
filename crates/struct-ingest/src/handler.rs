@@ -86,10 +86,12 @@ pub async fn ingest_handler<A: Admission>(
 
     // Undo gzip transport compression only after authentication, so
     // unauthenticated callers cannot make the proxy spend CPU on it. The
-    // permit bounds decoded bodies in memory: it moves into the blocking task
-    // (so a cancelled request cannot free it while decoding still runs) and
-    // then lives until this handler returns, after the forward; an all-native
-    // Observation batch gives it back as soon as it is decompressed.
+    // permit bounds decoded bodies in memory: it goes with the decoding, on
+    // this task for a small body (`limits::on_task_or_blocking`) or on a
+    // blocking thread, so a cancelled request cannot free it while decoding
+    // still runs, and then lives until this handler returns, after the
+    // forward; an all-native Observation batch gives it back as soon as it is
+    // decompressed.
     let mut _gzip_permit = None;
     let body = match content_encoding {
         ContentEncoding::Identity => body,
@@ -127,7 +129,11 @@ pub async fn ingest_handler<A: Admission>(
             let decoded = crate::limits::on_task_or_blocking(
                 body.len(),
                 crate::limits::INLINE_GUNZIP_MAX_BYTES,
-                move || (gunzip_limited(&body, gunzip_limit), permit),
+                crate::limits::INLINE_GUNZIP_OUTPUT_MAX_BYTES,
+                gunzip_limit,
+                permit,
+                move |limit, permit| (gunzip_limited(&body, limit), permit),
+                |result| matches!(result, Err(GunzipError::TooLarge)),
             )
             .await;
             #[cfg(feature = "bench")]

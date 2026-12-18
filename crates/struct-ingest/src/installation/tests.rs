@@ -37,7 +37,6 @@ use crate::telemetry::{log_queue_full_refusals, log_refusals, log_totals};
 
 const KEY: &str = "pk-installation-key";
 const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
-const ONE_TEXT: &str = r#"{"version":1,"kind":"event","definition_id":"def_text","output_id":"out_text","event_name":"noted","severity":"INFO","fields":[{"name":"text","type":"string"}],"static":[]}"#;
 const OTHER: &str = r#"{"version":1,"kind":"event","definition_id":"def_other","output_id":"out_other","event_name":"other","severity":"WARN","fields":[{"name":"status","type":"int"}],"static":[]}"#;
 const BASE: u64 = 1_800_000_000_000_000_000;
 const BINDING: Binding<'static> = Binding {
@@ -66,7 +65,6 @@ fn http_client() -> reqwest::Client {
 fn definitions() -> Arc<InMemoryDefinitions> {
     let definitions = InMemoryDefinitions::new();
     definitions.add(ONE_INT.as_bytes()).unwrap();
-    definitions.add(ONE_TEXT.as_bytes()).unwrap();
     Arc::new(definitions)
 }
 
@@ -178,33 +176,6 @@ fn compact_batch(json: &str, values: &[i64]) -> Vec<u8> {
                 BASE + i as u64,
                 None,
                 &[FieldValue::Value(Value::Int(*value))],
-            )
-            .unwrap();
-    }
-    encoder.finish().unwrap()
-}
-
-/// A compact (`SOC1`) batch of one-string records against `ONE_TEXT`.
-fn text_batch(texts: &[String]) -> Vec<u8> {
-    const HEADER: BatchHeader<'static> = BatchHeader {
-        stream_id: [7; 16],
-        sequence: 44,
-        seed: [8; 16],
-        base_time_ns: BASE,
-        resource: &[("service.name", Value::Str("acme-api"))],
-        schema_url: "https://opentelemetry.io/schemas/1.37.0",
-    };
-    let mut encoder = BatchEncoder::new(&HEADER, MAX_OTLP_BYTES).unwrap();
-    let slot = encoder
-        .add_definition(&definition(ONE_TEXT), &BINDING)
-        .unwrap();
-    for (i, text) in texts.iter().enumerate() {
-        encoder
-            .add_record(
-                slot,
-                BASE + i as u64,
-                None,
-                &[FieldValue::Value(Value::Str(text))],
             )
             .unwrap();
     }
@@ -1303,84 +1274,75 @@ async fn with_one_gzip_body_a_held_forward_turns_the_next_gzip_or_compact_batch_
 }
 
 #[tokio::test]
-async fn bodies_either_side_of_the_inline_sizes_arrive_whole() {
-    use crate::limits::{INLINE_DECODE_MAX_BYTES, INLINE_GUNZIP_MAX_BYTES};
+async fn gzip_bodies_either_side_of_the_inline_sizes_arrive_whole_or_are_refused_as_before() {
+    use crate::limits::{INLINE_GUNZIP_MAX_BYTES, INLINE_GUNZIP_OUTPUT_MAX_BYTES};
 
     let collector = accepting_collector().await;
     let harness = installation(&collector, 64).await;
-
-    // Gzip bodies of exactly the inline size and one byte past it: expanded on the request's own
-    // task, then on a blocking thread, and forwarded as sent either way.
-    let logs = |len: usize| {
+    let logs = |pad: &str| {
         format!(
-            r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"pad","value":{{"stringValue":"{}"}}}}]}}}}]}}"#,
-            noise(len, 11)
+            r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"pad","value":{{"stringValue":"{pad}"}}}}]}}}}]}}"#
         )
         .into_bytes()
     };
+    let post_gzip = |compressed: Vec<u8>| {
+        post(
+            "/v1/logs",
+            "application/json",
+            &[("x-struct-ingest-key", KEY), ("content-encoding", "gzip")],
+            compressed,
+        )
+    };
+
+    // Exactly the inline compressed size, and one byte past it: expanded on the request's own
+    // task, then on a blocking thread.
     let past = first_past(
         INLINE_GUNZIP_MAX_BYTES,
         1,
         4 * INLINE_GUNZIP_MAX_BYTES,
-        |len| gzip(&logs(len)).len(),
+        |len| gzip(&logs(&noise(len, 11))).len(),
     );
     let mut sent = Vec::new();
     for len in [past - 1, past] {
-        let plain = logs(len);
+        let plain = logs(&noise(len, 11));
         let compressed = gzip(&plain);
-        assert_eq!(
-            compressed.len() > INLINE_GUNZIP_MAX_BYTES,
-            len == past,
-            "{} compressed bytes",
-            compressed.len()
-        );
-        let response = send(
-            &harness,
-            post(
-                "/v1/logs",
-                "application/json",
-                &[("x-struct-ingest-key", KEY), ("content-encoding", "gzip")],
-                compressed,
-            ),
-        )
-        .await;
+        assert_eq!(compressed.len() > INLINE_GUNZIP_MAX_BYTES, len == past);
+        let response = send(&harness, post_gzip(compressed)).await;
         assert_eq!(response.status(), StatusCode::OK);
         sent.push(plain);
     }
-
-    // Compact batches of at most the inline size and just past it: rebuilt on the request's own
-    // task, then on a blocking thread, into the same OTLP either way.
-    let texts = |total: usize| -> Vec<String> {
-        let full = total / 4_000;
-        let mut texts: Vec<String> = (0..full).map(|i| noise(4_000, i as u64 + 1)).collect();
-        texts.push(noise(total % 4_000, 99));
-        texts
-    };
-    let past = first_past(
-        INLINE_DECODE_MAX_BYTES,
-        1,
-        2 * INLINE_DECODE_MAX_BYTES,
-        |total| text_batch(&texts(total)).len(),
-    );
-    for total in [past - 1, past] {
-        let wire = text_batch(&texts(total));
-        assert_eq!(wire.len() > INLINE_DECODE_MAX_BYTES, total == past);
-        let response = send(
-            &harness,
-            post(
-                BATCHES_PATH,
-                "application/octet-stream",
-                &[("x-struct-ingest-key", KEY)],
-                wire.clone(),
-            ),
-        )
-        .await;
+    // A small body that expands to exactly the inline output, and to one byte past it: the second
+    // stops there and is expanded again, whole, on a blocking thread.
+    let fixed = logs("").len();
+    for pad in [
+        INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed,
+        INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed + 1,
+    ] {
+        let plain = logs(&"a".repeat(pad));
+        let compressed = gzip(&plain);
+        assert!(compressed.len() <= INLINE_GUNZIP_MAX_BYTES);
+        let response = send(&harness, post_gzip(compressed)).await;
         assert_eq!(response.status(), StatusCode::OK);
-        let expected = decode_to_otlp(&wire, MAX_OTLP_BYTES, |id| {
-            (*id == definition(ONE_TEXT).encoding_id()).then(|| Arc::new(definition(ONE_TEXT)))
-        })
-        .unwrap();
-        sent.push(expected.otlp);
+        sent.push(plain);
+    }
+    // Two members, the second past the inline output: the same.
+    let plain = logs(&"b".repeat(INLINE_GUNZIP_OUTPUT_MAX_BYTES));
+    let (head, tail) = plain.split_at(100);
+    let response = send(&harness, post_gzip([gzip(head), gzip(tail)].concat())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sent.push(plain.clone());
+
+    // A damaged checksum and a trailer that states the wrong size: 400 on the request's own
+    // task, as on a blocking thread, and nothing forwarded.
+    let mut bad_crc = gzip(&logs("checked"));
+    let at = bad_crc.len() - 8;
+    bad_crc[at] ^= 1;
+    let mut forged = gzip(&plain);
+    let at = forged.len() - 4;
+    forged[at..].copy_from_slice(&1_000u32.to_le_bytes());
+    for body in [bad_crc, forged] {
+        let response = send(&harness, post_gzip(body)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     let forwarded = collector.received_requests().await.unwrap();

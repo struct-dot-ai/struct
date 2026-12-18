@@ -371,8 +371,7 @@ pub struct Definitions<S: Admitted> {
     /// One permit per batch whose definitions are being fetched (`MAX_CONCURRENT_RESOLUTIONS`).
     resolving: Arc<Semaphore>,
     pub faults: Arc<Faults>,
-    /// Held by a test to keep a decode on the blocking pool for as long as it needs: while it is
-    /// held, even a batch small enough to decode on its own task goes to the pool and waits.
+    /// Held by a test to keep a decode on the blocking pool for as long as it needs.
     #[cfg(any(test, feature = "test-hooks"))]
     pub decode_gate: Arc<std::sync::Mutex<()>>,
 }
@@ -575,8 +574,7 @@ impl<S: Admitted> Definitions<S> {
         }
     }
 
-    /// One decode of `batch`, on this task up to `INLINE_DECODE_MAX_BYTES` and on the blocking
-    /// pool past it, holding `permit`, reading definitions from
+    /// One decode of `batch` on the blocking pool, holding `permit`, reading definitions from
     /// `pinned` and then from memory, and pinning what memory gave.
     async fn decode(
         &self,
@@ -592,16 +590,7 @@ impl<S: Admitted> Definitions<S> {
         let budget = self.layers.definition_budget;
         #[cfg(any(test, feature = "test-hooks"))]
         let gate = self.decode_gate.clone();
-        let len = body.len();
-        // A held gate sends any batch to the pool, where it waits for the gate.
-        #[cfg(any(test, feature = "test-hooks"))]
-        let len = if gate.try_lock().is_ok() {
-            len
-        } else {
-            usize::MAX
-        };
-        let inline_max = crate::limits::INLINE_DECODE_MAX_BYTES;
-        let decoded = crate::limits::on_task_or_blocking(len, inline_max, move || {
+        let decoded = tokio::task::spawn_blocking(move || {
             #[cfg(any(test, feature = "test-hooks"))]
             let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
             // The codec's lookup is a shared function, so the pins go through a lock; one
