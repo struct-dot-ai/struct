@@ -5,7 +5,10 @@
 //! a scope that stamps a field every encoding captures, and 4,096 and 16,384 events of nine shared
 //! names. A fixed seed makes the catalogs.
 //!
-//! The reader answers nothing and keeps every statement. The query route reads raw spans and
+//! Each statement is measured as ClickHouse counts it: as the ClickHouse reader would send it, after
+//! the read's sources are joined and an each-new-row check's wait is added, with its answer's
+//! format, its large array parameters moved into the request body and the `EXPLAIN ESTIMATE ` an
+//! estimate of it adds. The reader answers nothing and keeps every statement. The query route reads raw spans and
 //! events, unfiltered, by event name and by `EXISTS`; counts filtered and grouped by attributes and
 //! by field states; and each-new-row checks of events from a cursor.
 
@@ -18,25 +21,29 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use struct_api::store::telemetry::encodings::StoredEncodings;
 use struct_api::store::telemetry::{
-    answer_document, Arrival, QueryReadError, Read, ReadError, Telemetry, TelemetryReader,
+    answer_document, bound, Arrival, ClickHouseTelemetry, QueryReadError, Read, ReadError,
+    Telemetry, TelemetryReader,
 };
 use struct_api::time::FixedClock;
 use struct_ql::interfaces::RowCursor;
 use struct_ql::scope::{ReadScope, Words};
 use struct_ql::{Json, ReadRequest, Row};
+use struct_telemetry::{ClickHouse, Connection};
 use wide_support::{check_new_rows, micros};
 
-/// ClickHouse's default `max_query_size`.
+/// ClickHouse's default `max_query_size`: the most bytes of a statement it accepts.
 const MAX_QUERY_SIZE: usize = 262_144;
+/// What an estimate of a statement puts before it.
+const ESTIMATE: &str = "EXPLAIN ESTIMATE ";
 /// The longest definition an encoding may have.
 const MAX_DEFINITION_BYTES: usize = 64 * 1024;
 const MAX_FIELDS: usize = 121;
 const KINDS: [&str; 4] = ["string", "int", "float", "bool"];
 
-/// A reader that answers every read with no rows and keeps each statement.
+/// A reader that answers every read with no rows and keeps each read.
 struct Keeping {
     scope: ReadScope,
-    sent: Mutex<Vec<String>>,
+    sent: Mutex<Vec<Read>>,
 }
 
 #[async_trait]
@@ -51,12 +58,12 @@ impl TelemetryReader for Keeping {
     }
 
     async fn query(&self, request: &ReadRequest) -> Result<Vec<Row>, QueryReadError> {
-        self.sent.lock().unwrap().push(request.sql.clone());
+        self.sent.lock().unwrap().push(bound(request));
         Ok(Vec::new())
     }
 
     async fn query_bound(&self, read: &Read) -> Result<Vec<Row>, QueryReadError> {
-        self.sent.lock().unwrap().push(read.sql.clone());
+        self.sent.lock().unwrap().push(read.clone());
         Ok(Vec::new())
     }
 
@@ -477,6 +484,19 @@ async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_
             ),
             None => ReadScope::single("default"),
         };
+        // The ClickHouse reader of the same scope, which says what it would send; no server is asked.
+        let measuring = ClickHouseTelemetry::scoped(
+            ClickHouse::new(Connection {
+                endpoint: "http://127.0.0.1:9".into(),
+                user: "default".into(),
+                password: String::new(),
+                timeout: std::time::Duration::from_secs(1),
+            })
+            .unwrap(),
+            scope.clone(),
+            Vec::new(),
+        )
+        .unwrap();
         let reader = Arc::new(Keeping {
             scope,
             sent: Mutex::new(Vec::new()),
@@ -515,22 +535,33 @@ async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_
         }
         let sent = reader.sent.lock().unwrap();
         assert!(
-            sent.iter().any(|sql| sql.contains("FROM obs_")),
+            sent.iter().any(|read| read.sql.contains("FROM obs_")),
             "{}: no typed read",
             catalog.what
         );
-        for sql in sent.iter() {
+        for read in sent.iter() {
             statements += 1;
+            // What ClickHouse would count: the statement as the reader sends it, with its answer's
+            // format and its large arrays moved into the request body, and the prefix of the
+            // estimate a walk may send of it.
+            let estimate = Read {
+                sql: if read.sql.starts_with(ESTIMATE) {
+                    read.sql.clone()
+                } else {
+                    format!("{ESTIMATE}{}", read.sql)
+                },
+                ..read.clone()
+            };
+            let bytes = measuring.statement_bytes(&estimate).unwrap();
             assert!(
-                sql.len() < MAX_QUERY_SIZE,
-                "{}: a statement of {} bytes: {}",
+                bytes <= MAX_QUERY_SIZE,
+                "{}: a statement of {bytes} bytes: {}",
                 catalog.what,
-                sql.len(),
-                &sql[..200]
+                &read.sql[..200]
             );
-            assert!(!sql.contains("multiIf(, "), "{}", catalog.what);
-            if sql.len() > largest.0 {
-                largest = (sql.len(), catalog.what.clone());
+            assert!(!read.sql.contains("multiIf(, "), "{}", catalog.what);
+            if bytes > largest.0 {
+                largest = (bytes, catalog.what.clone());
             }
         }
     }

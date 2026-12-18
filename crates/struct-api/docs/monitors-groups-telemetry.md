@@ -556,8 +556,9 @@ A `raw` result ordered by time reads its range in windows sized by
 (`X-ClickHouse-Summary`) says each window read, with the time left of the call's 60 seconds, and
 after the first window the run asks once for ClickHouse's `EXPLAIN ESTIMATE` of the rest of the range
 (`store::telemetry::estimate::walk_estimates`). When the rest's estimated rows are at most four times
-what the first window read, or would take at most a quarter second at its pace, the rest is read in
-one more statement. Otherwise each window is sized for 2 GB and 6 seconds, a fifth of one statement's
+what the first window read, or would take at most a quarter second at its pace past planning, the
+rest is read in one more statement; a first window whose timing sample is ignored, below, gives no
+pace for that. Otherwise each window is sized for 2 GB and 6 seconds, a fifth of one statement's
 caps, and half the time left. These are targets, not bounds: no window is narrower than the first
 minute, and the last takes the rest when that is at most half as wide again, so it can read up to
 3 GB. The time ClickHouse says the estimate took, planning the same statements without reading

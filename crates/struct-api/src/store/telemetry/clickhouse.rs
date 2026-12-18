@@ -62,63 +62,20 @@ fn reserved(name: &str) -> Option<&'static str> {
     }
 }
 
-/// ClickHouse's default `max_query_size`, the most bytes of a statement it parses: what the reader
-/// checks against while it can't learn the value its login reads with ([`QuerySize`]).
-const DEFAULT_MAX_QUERY_SIZE: usize = 262_144;
-/// How long the reader checks against the default after it failed to learn its login's
-/// `max_query_size`, before it asks again.
-const QUERY_SIZE_RETRY: Duration = Duration::from_secs(60);
-/// What asks ClickHouse the `max_query_size` it applies to the reader's login: its user's and
-/// settings profile's value, or the server's default, under the settings the reader sends.
-const QUERY_SIZE_READ: &str = "SELECT getSetting('max_query_size') AS size";
+/// ClickHouse's code for a statement it can't parse, which is also how it refuses one longer than
+/// the `max_query_size` it applies to the login.
+const SYNTAX_ERROR: u32 = 62;
+/// How ClickHouse's message begins when a statement was longer than its `max_query_size`.
+const QUERY_SIZE_EXCEEDED: &str = "Max query size exceeded";
+/// What a read ClickHouse refused as too long fails with, for the reader to say what to change.
+const TOO_LARGE: &str = "ClickHouse refused this read's statement as longer than the \
+     max_query_size it applies to the telemetry reader's login; filter the query to fewer \
+     Observation events or spans, select fewer attributes, or raise max_query_size for that login";
 
-/// What the reader has learned of the `max_query_size` ClickHouse applies to its reads.
-#[derive(Clone, Copy, Debug)]
-enum QuerySize {
-    Unasked,
-    Known(usize),
-    /// The ask failed at this time: the default is used until [`QUERY_SIZE_RETRY`] has passed.
-    Failed(Instant),
-}
-
-#[derive(Deserialize)]
-struct QuerySizeRow {
-    size: u64,
-}
-/// What an estimate of a statement puts before it ([`super::estimate`]): a statement sent is kept
-/// short enough for its estimate to be sent too.
-const ESTIMATE_PREFIX: &str = "EXPLAIN ESTIMATE ";
-
-/// Why the statement of `bytes` that `sql` is sent as, with `pairs`, is not sent: more than the
-/// `max_query_size` `pairs` gives ClickHouse, which wins as ClickHouse applies it, or else
-/// `login`'s, the value ClickHouse applies to the reader's login, once a statement that isn't an
-/// estimate has room for its estimate's prefix. The text holds no value of the read.
-fn too_long(sql: &str, bytes: usize, pairs: &[(&str, &str)], login: usize) -> Option<String> {
-    let limit = pairs
-        .iter()
-        .rev()
-        .find(|(name, _)| *name == "max_query_size")
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-        .unwrap_or(login);
-    let estimate = if sql.starts_with(ESTIMATE_PREFIX) {
-        0
-    } else {
-        ESTIMATE_PREFIX.len()
-    };
-    if bytes.saturating_add(estimate) <= limit {
-        return None;
-    }
-    let counted = if estimate == 0 {
-        String::new()
-    } else {
-        format!(" with the {estimate} bytes its estimate adds")
-    };
-    Some(format!(
-        "the statement for this read would be {bytes} bytes, past the {limit} bytes ClickHouse \
-         accepts (max_query_size){counted}; filter the query to fewer Observation events or \
-         spans, select fewer attributes, or raise the max_query_size ClickHouse applies to the \
-         telemetry reader's login"
-    ))
+/// Whether ClickHouse refused a statement as longer than its `max_query_size`: its syntax error
+/// code with the message it gives that refusal, so other syntax errors keep their own text.
+fn too_large(code: Option<u32>, message: &str) -> bool {
+    code == Some(SYNTAX_ERROR) && message.contains(QUERY_SIZE_EXCEEDED)
 }
 
 /// What the services list's reads leave of their 30 seconds ([`EVENT_READ_BUDGET`]) for the read
@@ -140,8 +97,6 @@ pub struct ClickHouseTelemetry {
     room_wait: Duration,
     /// How each pause of that wait is drawn.
     jitter: Jitter,
-    /// The `max_query_size` ClickHouse applies to the reader's login, once learned; clones share it.
-    query_size: Arc<std::sync::Mutex<QuerySize>>,
 }
 
 impl std::fmt::Debug for ClickHouseTelemetry {
@@ -165,7 +120,6 @@ impl ClickHouseTelemetry {
             fixed: Vec::new(),
             room_wait: DEFAULT_ROOM_WAIT,
             jitter: random_jitter(),
-            query_size: Arc::new(std::sync::Mutex::new(QuerySize::Unasked)),
         }
     }
 
@@ -221,7 +175,6 @@ impl ClickHouseTelemetry {
             fixed,
             room_wait: DEFAULT_ROOM_WAIT,
             jitter: random_jitter(),
-            query_size: Arc::new(std::sync::Mutex::new(QuerySize::Unasked)),
         })
     }
 
@@ -288,67 +241,6 @@ impl ClickHouseTelemetry {
         Ok(pairs)
     }
 
-    /// The `max_query_size` ClickHouse applies to this reader's reads when a read sends none of
-    /// its own. It is asked of ClickHouse ([`QUERY_SIZE_READ`]) with the settings the reader
-    /// sends, so a value set on its login's user or settings profile counts, the first time a
-    /// statement is past the default, and kept for the reader and its clones. When the ask fails,
-    /// the reader checks against ClickHouse's default ([`DEFAULT_MAX_QUERY_SIZE`]), or the
-    /// `max_query_size` its own settings send, which wins anyway, and asks again after
-    /// [`QUERY_SIZE_RETRY`]; the read goes on either way.
-    async fn login_query_size(&self) -> usize {
-        let now = Instant::now();
-        match *self.query_size.lock().unwrap_or_else(|e| e.into_inner()) {
-            QuerySize::Known(size) => return size,
-            QuerySize::Failed(at) if now.duration_since(at) < QUERY_SIZE_RETRY => {
-                return DEFAULT_MAX_QUERY_SIZE
-            }
-            _ => {}
-        }
-        let read = Read {
-            sql: QUERY_SIZE_READ.into(),
-            parameters: Vec::new(),
-            settings: Vec::new(),
-        };
-        let asked = match self.pairs(&read, &[], &[]) {
-            Ok(pairs) => self
-                .client
-                .rows::<QuerySizeRow>(&read.sql, &pairs)
-                .await
-                .ok()
-                .and_then(|rows| rows.first().map(|row| row.size))
-                .and_then(|size| usize::try_from(size).ok()),
-            Err(_) => None,
-        };
-        let learned = match asked {
-            Some(size) => QuerySize::Known(size),
-            None => {
-                tracing::warn!(
-                    "the telemetry reader could not read its login's max_query_size; it checks \
-                     statements against ClickHouse's default"
-                );
-                QuerySize::Failed(now)
-            }
-        };
-        *self.query_size.lock().unwrap_or_else(|e| e.into_inner()) = learned;
-        match learned {
-            QuerySize::Known(size) => size,
-            _ => DEFAULT_MAX_QUERY_SIZE,
-        }
-    }
-
-    /// Why the statement of `bytes` that `sql` is sent as, with `pairs`, is not sent
-    /// ([`too_long`]). A statement within ClickHouse's default needs no more; past it, unless the
-    /// read sends a `max_query_size` of its own, the reader's login's value decides
-    /// ([`ClickHouseTelemetry::login_query_size`]), so a reader asks ClickHouse only once a
-    /// statement is that long.
-    async fn refusal(&self, sql: &str, bytes: usize, pairs: &[(&str, &str)]) -> Option<String> {
-        let past_default = too_long(sql, bytes, pairs, DEFAULT_MAX_QUERY_SIZE)?;
-        if pairs.iter().any(|(name, _)| *name == "max_query_size") {
-            return Some(past_default);
-        }
-        too_long(sql, bytes, pairs, self.login_query_size().await)
-    }
-
     /// Run one statement and read its rows. `output` adds settings that change only how values are
     /// written in the answer.
     async fn rows<T: DeserializeOwned>(
@@ -360,10 +252,6 @@ impl ClickHouseTelemetry {
         let pairs = self
             .pairs(read, output, &parameters)
             .map_err(ReadError::Failed)?;
-        let bytes = ClickHouse::rows_bytes(&read.sql, &pairs);
-        if let Some(why) = self.refusal(&read.sql, bytes, &pairs).await {
-            return Err(ReadError::Failed(why));
-        }
         // A failure's text holds no value of the read: a refusal's is its code and name, and the
         // client's own texts leave out the URL, the statement and the rows.
         self.sent(|| self.client.rows(&read.sql, &pairs))
@@ -376,7 +264,9 @@ impl ClickHouseTelemetry {
                     ..
                 } => {
                     let text = refused_text(code, name.as_deref());
-                    if refused_for_capacity(code, &message) {
+                    if too_large(code, &message) {
+                        ReadError::Failed(TOO_LARGE.into())
+                    } else if refused_for_capacity(code, &message) {
                         ReadError::Busy(text)
                     } else {
                         ReadError::Failed(text)
@@ -384,6 +274,16 @@ impl ClickHouseTelemetry {
                 }
                 other => ReadError::Failed(other.to_string()),
             })
+    }
+
+    /// The bytes of the statement [`TelemetryReader::query_bound`] sends ClickHouse for `read`, as
+    /// its `max_query_size` counts them: with the answer's format, and after large array
+    /// parameters move into the request body. Nothing is sent. Refused as that read is, for a read
+    /// compiled for another share of the tables.
+    pub fn statement_bytes(&self, read: &Read) -> Result<usize, String> {
+        let parameters = parameter_names(read);
+        let pairs = self.pairs(read, &OUTPUT_SETTINGS, &parameters)?;
+        Ok(ClickHouse::text_bytes(&summarized_sql(&read.sql), &pairs))
     }
 
     /// One statement's rows, typed as the hosted API's client returns them, and what ClickHouse said
@@ -396,17 +296,16 @@ impl ClickHouseTelemetry {
         let pairs = self
             .pairs(read, &OUTPUT_SETTINGS, &parameters)
             .map_err(|refused| QueryReadError::other("ScopeRefused", refused))?;
-        let sql = format!("{}\nFORMAT JSONCompactEachRowWithNamesAndTypes", read.sql);
-        let bytes = ClickHouse::text_bytes(&sql, &pairs);
-        if let Some(why) = self.refusal(&sql, bytes, &pairs).await {
-            return Err(QueryReadError::other("QueryTooLarge", why));
-        }
+        let sql = summarized_sql(&read.sql);
         // A refusal's name is the one the client read from ClickHouse's whole answer, before its
         // message was cut; what a log line says of it is that code and name.
         let (answer, summary) = self
             .sent(|| self.client.text_summarized(&sql, &pairs))
             .await
             .map_err(|error| match error {
+                Error::Server { code, message, .. } if too_large(code, &message) => {
+                    QueryReadError::other("QueryTooLarge", TOO_LARGE)
+                }
                 Error::Server {
                     code,
                     name,
@@ -525,6 +424,12 @@ impl ClickHouseTelemetry {
             })
             .collect()
     }
+}
+
+/// What [`ClickHouseTelemetry::summarized`] sends for `sql`: the statement, its answer asked for
+/// with names and types.
+fn summarized_sql(sql: &str) -> String {
+    format!("{sql}\nFORMAT JSONCompactEachRowWithNamesAndTypes")
 }
 
 /// Each of `read`'s parameters under the name ClickHouse reads it by, `param_<name>`.
@@ -649,34 +554,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_statement_is_refused_past_the_query_size_clickhouse_applies_with_room_for_its_estimate() {
-        const DEFAULT: usize = DEFAULT_MAX_QUERY_SIZE;
-        let default: [(&str, &str); 0] = [];
-        let raised = [("max_query_size", "300000")];
-        let select = "SELECT 1";
-        let estimate = "EXPLAIN ESTIMATE SELECT 1";
-        assert_eq!(too_long(select, 262_127, &default, DEFAULT), None);
-        assert_eq!(too_long(estimate, 262_144, &default, DEFAULT), None);
-        assert_eq!(too_long(select, 262_145, &raised, DEFAULT), None);
-        assert_eq!(too_long(select, 299_983, &raised, DEFAULT), None);
-        assert_eq!(
-            too_long(select, 262_128, &default, DEFAULT).unwrap(),
-            "the statement for this read would be 262128 bytes, past the 262144 bytes ClickHouse \
-             accepts (max_query_size) with the 17 bytes its estimate adds; filter the query to \
-             fewer Observation events or spans, select fewer attributes, or raise the \
-             max_query_size ClickHouse applies to the telemetry reader's login"
-        );
-        assert!(too_long(estimate, 262_145, &default, DEFAULT)
-            .unwrap()
-            .starts_with("the statement for this read would be 262145 bytes, past the 262144 bytes ClickHouse accepts (max_query_size);"));
-        assert!(too_long(select, 299_984, &raised, DEFAULT).is_some());
-        // The value the reader sends last is the one ClickHouse keeps.
-        let twice = [("max_query_size", "100"), ("max_query_size", "300000")];
-        assert_eq!(too_long(select, 299_983, &twice, DEFAULT), None);
-        // The login's value counts when the reader sends none, and the reader's own wins over it.
-        assert_eq!(too_long(select, 299_983, &default, 300_000), None);
-        assert!(too_long(select, 299_984, &default, 300_000).is_some());
-        assert!(too_long(select, 262_128, &[("max_query_size", "262144")], 300_000).is_some());
+    fn only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large() {
+        let refused =
+            "Code: 62. DB::Exception: Max query size exceeded (can be increased with the \
+                       `max_query_size` setting): Syntax error: failed at position 262145. \
+                       (SYNTAX_ERROR) (version 26.6.8.7 (official build))";
+        assert!(too_large(Some(62), refused));
+        let syntax = "Code: 62. DB::Exception: Syntax error: failed at position 8 (end of query): \
+                      Expected one of: ... (SYNTAX_ERROR)";
+        assert!(!too_large(Some(62), syntax));
+        assert!(!too_large(None, refused));
+        assert!(!too_large(Some(159), refused));
     }
 
     #[test]
