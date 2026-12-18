@@ -828,6 +828,13 @@ struct Proxy {
     release: tokio::sync::Notify,
     /// A held insert has been stored or dropped.
     finished: tokio::sync::Notify,
+    /// Hold the writer's first read of the stored seeds, which it makes before its first group,
+    /// so that batches pile up waiting for it.
+    hold_seeds: Mutex<bool>,
+    seeds_arrived: tokio::sync::Notify,
+    seeds_release: tokio::sync::Notify,
+    /// The format of the last insert held by [`Fault::Hold`].
+    held_format: Mutex<String>,
 }
 
 impl Proxy {
@@ -863,6 +870,12 @@ async fn faulty_clickhouse(database: String, proxy: Arc<Proxy>) -> String {
                 .find(|(name, _)| name == "query")
                 .map(|(_, value)| value.into_owned())
                 .unwrap_or_default();
+            if body.starts_with(b"SELECT hex(BatchSeed)")
+                && std::mem::take(&mut *proxy.hold_seeds.lock().unwrap())
+            {
+                proxy.seeds_arrived.notify_one();
+                proxy.seeds_release.notified().await;
+            }
             let fault = if statement.starts_with("INSERT INTO") && statement.contains(&table) {
                 proxy.fault.lock().unwrap().take().unwrap_or(Fault::None)
             } else {
@@ -934,6 +947,11 @@ async fn faulty_clickhouse(database: String, proxy: Arc<Proxy>) -> String {
                     clickhouse_at(&format!("TRUNCATE TABLE {database}.staging")).await;
                 }
                 Fault::Hold(store) => {
+                    *proxy.held_format.lock().unwrap() = statement
+                        .rsplit("FORMAT ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
                     proxy.arrived.notify_one();
                     proxy.release.notified().await;
                     if store {
@@ -1086,6 +1104,7 @@ fn varied_batch(n: u32, rows: usize, now: u64) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_and_restarts() {
+    use std::io::Write;
     use std::time::Duration;
     use struct_ingest::in_process::{self, InProcessQueue};
     use struct_ingest::queue::RecordQueue;
@@ -1251,26 +1270,76 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         .unwrap_or_else(|_| panic!("free {:?} of {full:?}", writer.free()));
         assert_eq!(fresh.clickhouse(busy).await.trim(), "0");
     }
+    // Until the writer has at most `kib` of its budget free: taken by batches waiting for it.
+    async fn waiting(consumer: &Consumer, kib: usize) {
+        let writer = consumer.writer();
+        timeout(Duration::from_secs(30), async {
+            while writer.free().1 > kib {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} KiB free, not {kib}", writer.free().1));
+    }
     let start = |config: &Config| {
         let (queue, records) = in_process::channel(config.ingest.queue_bytes, wait);
         (queue, Consumer::start(records, config, lookup()).unwrap())
     };
 
-    // 1. 24 batches (98,304 rows): the first group closes on 64 MiB with more than 65,536 rows,
-    //    as one Native insert whose rows arrive sorted by the table's key; every column equals
-    //    the RowBinary reference.
+    // 1. 24 batches (98,304 rows, about 22 MiB of RowBinary, so short of 64 MiB). The writer's
+    //    startup read of stored seeds is held until every batch waits for it, so all 24 reach it
+    //    together and go as one group, which then closes on its one-second wait: one Native insert
+    //    of 98,304 rows, sorted by the table's key as they arrive, every column equal to the
+    //    RowBinary reference. `server_groups_whole_batches_within_the_writer_budget` covers the
+    //    64 MiB limit.
+    *proxy.hold_seeds.lock().unwrap() = true;
     let (queue, consumer) = start(&config);
     let since = fresh.clickhouse(clock).await.trim().to_string();
     let first = batches(0..BURST, ROWS);
+    let input: usize = first
+        .iter()
+        .map(|body| {
+            let processed = process(
+                body,
+                Origin::default(),
+                Prefix::none(),
+                &definitions,
+                struct_observation_codec::MAX_OTLP_BYTES,
+            );
+            let rows = processed.event_rows().unwrap();
+            rows.header.len() + rows.rows.len()
+        })
+        .sum();
+    assert!(input < 64 << 20, "{input}");
     proxy.next(Fault::Capture);
     send(&queue, &first).await;
+    timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+        .await
+        .unwrap();
+    // Every batch holds its room: only a little more than the 1 GiB less their input is free.
+    waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
+    proxy.seeds_release.notify_one();
     drained(&queue).await;
     assert!(proxy.applied());
     reference(&first).await;
     fresh.clickhouse("SYSTEM FLUSH LOGS").await;
     let native = fresh.clickhouse(&inserts(&since, "Native")).await;
     let largest: usize = native.trim().split('\t').nth(1).unwrap().parse().unwrap();
-    assert!(largest > 65_536, "{native}");
+    let each = fresh
+        .clickhouse(&format!(
+            "SELECT written_rows, written_bytes, if(position(query, 'FORMAT Native') > 0, \
+             'Native', 'RowBinary') FROM system.query_log WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
+             AND event_time_microseconds >= toDateTime64('{since}', 6) \
+             ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await;
+    writeln!(
+        std::io::stdout().lock(),
+        "input_rowbinary_bytes={input} inserts (rows, bytes, format):\n{each}"
+    )
+    .unwrap();
+    assert_eq!(native.trim(), format!("1\t{}", 24 * ROWS));
     let sorted = format!(
         "SELECT count(), groupArray(key) = arraySort(groupArray(key)) FROM (SELECT (ServiceName, \
          toStartOfInterval(Timestamp, INTERVAL 10 SECOND), EncodingId, Timestamp) AS key \
@@ -1363,30 +1432,30 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     drop(queue);
     consumer.stop(Instant::now() + wait).await;
 
-    // 6. The smallest budget, 16 MiB: while one group is held at the door, the rest find no room
-    //    for Native workspace and go at once as RowBinary. The writer is stopped and restarted as
-    //    in 4; afterwards its whole budget is free.
+    // 6. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
+    //    nearly all of it, so no group finds room to join its batches or for Native workspace:
+    //    the first insert goes at once as RowBinary, without waiting. It is held at the door
+    //    while the writer is stopped, then stored; the writer restarts as in 4, and afterwards
+    //    its whole budget is free.
     config.clickhouse.insert_bytes_in_flight = 16 << 20;
+    *proxy.hold_seeds.lock().unwrap() = true;
     let (queue, consumer) = start(&config);
-    let since = fresh.clickhouse(clock).await.trim().to_string();
     let tight = batches(sent..sent + BURST, ROWS);
     proxy.next(Fault::Hold(true));
     send(&queue, &tight).await;
+    timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+        .await
+        .unwrap();
+    // Less than one batch's room is free.
+    waiting(&consumer, input / 1024 / 24).await;
+    proxy.seeds_release.notify_one();
     timeout(Duration::from_secs(30), proxy.arrived.notified())
         .await
         .unwrap();
-    timeout(Duration::from_secs(30), async {
-        loop {
-            fresh.clickhouse("SYSTEM FLUSH LOGS").await;
-            let row_binary = fresh.clickhouse(&inserts(&since, "RowBinary")).await;
-            if !row_binary.starts_with("0\t") {
-                break;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(
+        *proxy.held_format.lock().unwrap(),
+        "RowBinaryWithNamesAndTypes"
+    );
     drop(queue);
     let old = consumer.writer();
     consumer.stop(Instant::now()).await;
