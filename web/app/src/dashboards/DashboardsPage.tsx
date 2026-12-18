@@ -98,7 +98,7 @@ export function ServerDashboards({ children }: { children: ReactNode }) {
       read,
       userId: me.user.id,
       isWorkspaceAdmin: me.permission === 'admin',
-      sloPages: false,
+      sloPages: true,
       Plot: DashboardPlot,
       marks: { deploys: false, firings: true },
     };

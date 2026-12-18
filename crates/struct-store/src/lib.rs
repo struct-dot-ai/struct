@@ -29,6 +29,8 @@ pub mod monitoring;
 mod observation_catalog;
 #[cfg(feature = "api")]
 pub mod observations;
+#[cfg(feature = "api")]
+pub mod saved_queries;
 mod schema;
 #[cfg(feature = "api")]
 pub mod slos;

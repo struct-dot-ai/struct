@@ -45,6 +45,7 @@ pub mod openapi;
 pub mod python_printable;
 pub mod receivers;
 pub mod routes;
+pub mod saved_queries;
 pub mod schema;
 pub mod server;
 pub mod sign_in;

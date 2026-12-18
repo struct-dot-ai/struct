@@ -186,30 +186,60 @@ See `an_adaptive_flush_replaces_the_fixed_window_in_every_insert`.
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
 
-## OBS-READ-6 — Bound the in-process writer by inserts and built bytes
+## OBS-READ-6 — Bound the in-process writer by inserts, built bytes and unpacked batches
 
-Without Kafka, the server's in-process queue is a single partition whose bytes already bound the
-batches in flight. The consumer therefore starts every batch the queue hands out at once, without
-the per-partition window of 16 batches and 256 KiB. Its writer holds at most
-`STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
+Without Kafka, the server's in-process queue is a single partition whose bytes bound the packed
+batches in flight. The consumer takes every batch the queue hands out at once, without the
+per-partition window of 16 batches and 256 KiB. A batch then waits for room in
+`STRUCT_INGEST_UNPACKED_BYTES` (256 MiB a core, at most 1/16 of the memory the process may use, at
+least 256 MiB) before its definitions are looked up or it is decoded. It reserves the largest of 12
+times its packed size, the most its framing allocates (the parser's peak: up to 32 bytes for each
+2-byte record) and what its records decode to, plus 4 KiB. What records decode to is 640 bytes for
+each record and each span contribution, 32 bytes for each value they carry, counted from the
+definition table's signatures, and each histogram bucket a metric point declares, plus the text each
+row repeats: the service name in every event and span row, and a span's trace state and status
+message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
+a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
+reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
+retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
+batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
+letters are built from: its frames, letters and refusals, the letters it builds and holds while
+the dead-letter queue is full, and delivery's account of each letter (a pending answer, and a place
+in the list of letters to write again). It gives that back once its dead letters are written, or
+when a stop drops it. It takes this room before the definitions' room and never holds room while it
+waits for more: it frames its records within its size's share and gives that back before it waits
+for its whole charge. A charge above the bound takes all of it, so the batch runs alone. A waiting
+batch keeps its queue bytes, so a full queue answers ingest's retryable `503` while ClickHouse is
+slow.
+
+The writer holds at most `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts (2,048 by default) and
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` bytes for insert bodies and reserved Native conversion and
 sorting workspace (1 GiB by default). Event rows are
 several times larger than the compact batches the queue counts, so every body reserves its bytes
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
-inserts and 64 MiB stay in place.
+inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
 The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
 before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
 Queued batches, request bodies and other process allocations use additional memory. Allow for these
-when sizing the server. The byte setting does not bound total process memory.
+when sizing the server. Neither byte setting bounds total process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
+`with_no_window_the_unpacked_bound_holds_a_burst_to_the_batches_it_has_room_for`,
+`a_batch_gives_its_unpacked_room_back_once_written_refused_or_retried`,
+`with_room_for_less_than_one_batch_the_combining_writer_writes_one_batch_at_a_time`,
+`a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound`,
+`room_comes_back_when_a_holder_is_dropped_and_a_cancelled_wait_takes_none`,
 `insert_bodies_wait_for_room_in_their_byte_bound` and
 `combined_rows_are_built_only_within_the_writers_byte_bound`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+Verified by: [unpacked_charge.rs](../../crates/struct-observations/tests/unpacked_charge.rs)
+Verified by: [run.rs](../../crates/struct-observations/src/run.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
+Verified by: [machine.rs](../../crates/struct-server/src/machine.rs)
 
 ## OBS-READ-7 — Store each combined batch once by its seed
 

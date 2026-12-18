@@ -6,8 +6,11 @@ import { useParams } from 'react-router-dom';
 import {
   ServicesContext,
   ServicesList,
+  CliQuickstartLink,
   CliSetupButton,
   CliSetupDialog,
+  describeMonitorReadFailure,
+  describeServiceFailure,
   ServiceView,
   type ServiceSource,
 } from 'struct-web-ui/services';
@@ -15,9 +18,6 @@ import { serviceExploreLink } from 'struct-web-ui/explore';
 import { RangeChart } from './RangeChart';
 import { useInventory, useServiceMonitors, useServiceRead, useSentMetrics } from './reads';
 
-function message(error: unknown) {
-  return error instanceof Error ? error.message : '';
-}
 const source: ServiceSource = {
   copyText,
   monitorLink: monitorHref,
@@ -26,11 +26,29 @@ const source: ServiceSource = {
   useMonitors: useServiceMonitors,
   useSentMetrics,
   RangeChart,
-  describeFailure: message,
-  describeMonitorFailure: message,
+  describeFailure: describeServiceFailure,
+  describeMonitorFailure: describeMonitorReadFailure,
   exploreLink: serviceExploreLink,
   monitorsLink: (service: string) => `/monitors?${new URLSearchParams({ q: service })}`,
 };
+const QUICKSTART = 'https://docs.struct.ai/self-hosting/quick-start';
+
+/** The commands that install the CLI and save this server under the `local` profile. */
+function cliCommands(server: string) {
+  return [
+    'npm install -g @struct-ai/cli@latest',
+    `struct login --profile local --mode self-hosted --server ${server} --device`,
+    'struct --profile local profile show',
+    'struct --profile local docs list',
+    'struct --profile local observations guide',
+  ].join('\n');
+}
+
+/** What to hand a coding agent: the same steps, with this server's address. */
+function setupPrompt(server: string) {
+  return `Set up Struct for our services. Use ${QUICKSTART}.md (or run \`struct --profile local docs list\`). Inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Target our Struct server \`${server}\` via \`struct login --profile local --mode self-hosted --server ${server} --device\`, and verify \`struct --profile local profile show\` reports that server before making changes. Ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, create and backtest low-noise monitors, and prove alert delivery with a test notification. Keep credentials out of chat and source control. Verify each stage independently and report what remains.`;
+}
+
 export function ServicesPage() {
   const [setup, setSetup] = useState(false);
   return (
@@ -40,8 +58,9 @@ export function ServicesPage() {
         <CliSetupDialog
           open
           onOpenChange={setSetup}
-          setupPrompt="Set up Struct for our services. Use the installed Struct CLI and its offline guides (struct docs list). Identify the right SDK, show me the changes and ask before sending telemetry. Never put a key in chat or source code."
-          cliCommands={`struct docs list\nstruct login --server ${loginServer()}\nstruct docs search telemetry\nstruct observations guide`}
+          setupPrompt={setupPrompt(loginServer())}
+          cliCommands={cliCommands(loginServer())}
+          links={<CliQuickstartLink href={QUICKSTART} />}
         />
       ) : null}
     </ServicesContext>

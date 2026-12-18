@@ -28,6 +28,12 @@ unset. A value that is not what its variable takes, or settings that contradict 
 the start with exit code 2 and one line per problem, each naming its variable. No message ever
 holds a password.
 
+Ingest's queue, requests in flight and gzip bodies, and the bound on the Observation consumer's
+unpacked batches, default to sizes taken from the cores and memory the process may use, its CPU
+quota and cgroup memory limit included ([machine.rs](src/machine.rs)). The ingest limits never fall
+below the earlier fixed values. The start line `ingest is ready to serve` names the values in use
+and the machine they were sized for.
+
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_ROLE` | `all` | The role to run when no argument names one: `all`, `ingest`, `api` or `evaluator` |
@@ -72,8 +78,10 @@ holds a password.
 | `STRUCT_STORE_WAIT_SECONDS` | `60` | How long a start waits for PostgreSQL and ClickHouse to answer before it gives up |
 | `STRUCT_MIGRATION_LOCK_WAIT_SECONDS` | `300` | How long a start waits while another process holds a database's migration lock, then gives up; for ClickHouse's lock the error names the holder and how to clear it |
 | `STRUCT_SHUTDOWN_TIMEOUT_SECONDS` | `7` | How long a stop may take, from the signal to the exit. The image gives the server 8 seconds |
-| `STRUCT_INGEST_MAX_IN_FLIGHT` | `64` | OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read |
-| `STRUCT_INGEST_QUEUE_BYTES` | `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
+| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per core, at most what 1/32 of memory holds at 2 MiB each, at least `64` | OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read |
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per core, at most 1/32 of memory, at least `67108864` (64 MiB) | Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503 |
+| `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB) | Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the largest of 12 times its queued size, what framing its records takes (up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value, and the text each row repeats), plus 4 KiB, until its typed inserts and OTLP requests are acknowledged; it then keeps only what its dead letters need until they are written. The rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8` | Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503 |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` answers every all-native Observation batch with a retryable 503 before it is queued for the Observation consumer |
 | `STRUCT_API_MAX_IN_FLIGHT` | `512` | API requests served at once; one more gets 503. The MCP server at `/mcp` serves as many again, its tools' calls taking the API's places |
 | `STRUCT_API_MAX_BODY_BYTES` | `4194304` (4 MiB) | The largest API request body; a larger one gets 413 |

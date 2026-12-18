@@ -1,5 +1,5 @@
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -227,6 +227,7 @@ describe('Metrics tab', () => {
 
   beforeEach(() => {
     permission.allowed = true;
+    permission.asked = 0;
     query.mockReturnValue(new Promise(() => undefined));
     catalogRead.mockReset();
     catalogRead.mockImplementation((params) => {
@@ -841,6 +842,20 @@ describe('Metrics tab', () => {
       cadence: '1m',
       detect: { kind: 'threshold', on: 'A', op: '>', value: 4.5 },
     });
+  });
+
+  it('asks whether the person may change monitors only once a chart shows its menu', async () => {
+    openMetrics();
+    const catalogSection = screen.getByRole('region', { name: 'Metrics catalog' });
+    await within(catalogSection).findByRole('button', { name: 'process.memory' });
+    expect(permission.asked).toBe(0);
+    cleanup();
+    opening.mockResolvedValue(
+      ok({ points: [{ bucket: '2026-11-28T10:59:00Z', group: '', values: { A: 4 } }] })
+    );
+    mount({ text: printDocument(topDocument) });
+    await screen.findByRole('button', { name: 'Chart actions' });
+    expect(permission.asked).toBeGreaterThan(0);
   });
 
   it('leaves Create monitor out for a person who may not change monitors', async () => {
