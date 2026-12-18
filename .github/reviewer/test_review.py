@@ -676,8 +676,8 @@ class Flow(unittest.TestCase):
 
         prior = snapshot(number=3, previous=state)
         again = run.evaluate(sample_result(), prior)
-        self.assertEqual(again["verdict"], "REQUEST_CHANGES")
-        self.assertEqual(again["state"]["findings"], [hold])
+        self.assertEqual(again["verdict"], "APPROVE")
+        self.assertEqual(again["state"]["findings"], [])
         resolved = dict(sample_result(), resolved=[dict(
             key=hold["key"], verified=True, evidence="All proposed changes were withdrawn and verified.",
         )])

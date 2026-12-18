@@ -308,8 +308,9 @@ def decisions(result, old, state, comments, warnings, context):
         key, kind = item["key"], item["kind"]
         prefix = KINDS[kind]
         last = prior.get(key)
+        if last and last["kind"] != kind:
+            last = None
         if last:
-            require(last["kind"] == kind)
             label = last["id"]
         else:
             issued[prefix] += 1
@@ -357,6 +358,7 @@ def evidence_gaps(row):
 
 def matrix(result, old, state, updates):
     """Explain each behavior. Substantive evidence gaps belong in findings."""
+    repo = state["repository"]
     prior = index(old.get("requirements", []))
     by_key = index(state["decisions"])
     rows = []

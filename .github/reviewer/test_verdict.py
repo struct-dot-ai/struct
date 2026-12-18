@@ -605,6 +605,16 @@ class ConfirmationTests(unittest.TestCase):
         self.decision.update(confirmation_comment_id=0, confirmation_quote="")
         self.assertEqual(evaluate(self.result, packet)["verdict"], "REQUEST_CHANGES")
 
+    def test_reclassified_decision_uses_a_fresh_label(self):
+        self.decision.update(kind="architecture")
+        self.result["requirements"][0].update(change="architecture")
+        pending = evaluate(self.result, snapshot(previous=self.first["state"]))
+        self.assertEqual(pending["verdict"], "REQUEST_CHANGES")
+        self.assertIn("I confirm A1.", pending["summary"])
+        confirmed = self.review(reply(NATURAL))
+        self.assertEqual(confirmed["verdict"], "APPROVE")
+        self.assertEqual(confirmed["state"]["decisions"][0]["id"], "A1")
+
     def test_decision_ids_stay_local_stable_and_independent(self):
         architecture = dict(
             self.decision,
