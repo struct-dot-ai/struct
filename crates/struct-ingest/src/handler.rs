@@ -124,9 +124,12 @@ pub async fn ingest_handler<A: Admission>(
             } else {
                 limit!(MAX_DECOMPRESSED_BODY_SIZE, max_decompressed_body_size)
             };
-            let decoded =
-                tokio::task::spawn_blocking(move || (gunzip_limited(&body, gunzip_limit), permit))
-                    .await;
+            let decoded = crate::limits::on_task_or_blocking(
+                body.len(),
+                crate::limits::INLINE_GUNZIP_MAX_BYTES,
+                move || (gunzip_limited(&body, gunzip_limit), permit),
+            )
+            .await;
             #[cfg(feature = "bench")]
             bench::stage(bench::Stage::Gunzip, gunzip_started);
             match decoded {

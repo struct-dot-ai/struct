@@ -43,6 +43,13 @@ pub const MAX_IN_FLIGHT: usize = 64;
 
 /// Bodies larger than this are checked on a blocking thread.
 pub const INLINE_CHECK_MAX_BYTES: usize = 1024 * 1024;
+/// Gzip bodies up to this size, compressed, are expanded on the request's own task, larger ones
+/// on a blocking thread. A small body expands in well under a millisecond, less than the hand-off
+/// to a blocking thread and back costs in wake-ups.
+pub const INLINE_GUNZIP_MAX_BYTES: usize = 64 * 1024;
+/// Compact Observation batches up to this size are rebuilt into OTLP on the request's own task,
+/// larger ones on a blocking thread, for the same reason.
+pub const INLINE_DECODE_MAX_BYTES: usize = 64 * 1024;
 /// How full the in-process queue of Observation batches may be, in percent, before `admit`
 /// refuses the next batch request with 503 before its body is read, where the server sets the
 /// queue ([`crate::state::Ingest::refuse_batches_while_queue_full`]). Past it, a native batch
@@ -100,6 +107,24 @@ pub fn body_too_large() -> Response {
         .into_response()
 }
 
+/// `work` for an input of `len` bytes: on this task when `len` is at most `inline_max`, else on a
+/// blocking thread. Either way it runs to the end once started, holding what it owns.
+pub async fn on_task_or_blocking<T, F>(
+    len: usize,
+    inline_max: usize,
+    work: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if len <= inline_max {
+        Ok(work())
+    } else {
+        tokio::task::spawn_blocking(work).await
+    }
+}
+
 pub fn service_unavailable(message: &'static str) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -107,4 +132,22 @@ pub fn service_unavailable(message: &'static str) -> Response {
         message,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{on_task_or_blocking, INLINE_DECODE_MAX_BYTES, INLINE_GUNZIP_MAX_BYTES};
+
+    #[tokio::test]
+    async fn work_up_to_the_inline_size_runs_on_the_task_and_past_it_on_a_blocking_thread() {
+        let here = std::thread::current().id();
+        for max in [INLINE_GUNZIP_MAX_BYTES, INLINE_DECODE_MAX_BYTES] {
+            for (len, inline) in [(0, true), (max, true), (max + 1, false)] {
+                let ran = on_task_or_blocking(len, max, || std::thread::current().id())
+                    .await
+                    .unwrap();
+                assert_eq!(ran == here, inline, "{len} bytes, inline up to {max}");
+            }
+        }
+    }
 }

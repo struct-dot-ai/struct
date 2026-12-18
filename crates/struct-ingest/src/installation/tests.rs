@@ -37,6 +37,7 @@ use crate::telemetry::{log_queue_full_refusals, log_refusals, log_totals};
 
 const KEY: &str = "pk-installation-key";
 const ONE_INT: &str = r#"{"version":1,"kind":"event","definition_id":"def_one","output_id":"out_one","event_name":"observed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
+const ONE_TEXT: &str = r#"{"version":1,"kind":"event","definition_id":"def_text","output_id":"out_text","event_name":"noted","severity":"INFO","fields":[{"name":"text","type":"string"}],"static":[]}"#;
 const OTHER: &str = r#"{"version":1,"kind":"event","definition_id":"def_other","output_id":"out_other","event_name":"other","severity":"WARN","fields":[{"name":"status","type":"int"}],"static":[]}"#;
 const BASE: u64 = 1_800_000_000_000_000_000;
 const BINDING: Binding<'static> = Binding {
@@ -65,6 +66,7 @@ fn http_client() -> reqwest::Client {
 fn definitions() -> Arc<InMemoryDefinitions> {
     let definitions = InMemoryDefinitions::new();
     definitions.add(ONE_INT.as_bytes()).unwrap();
+    definitions.add(ONE_TEXT.as_bytes()).unwrap();
     Arc::new(definitions)
 }
 
@@ -180,6 +182,65 @@ fn compact_batch(json: &str, values: &[i64]) -> Vec<u8> {
             .unwrap();
     }
     encoder.finish().unwrap()
+}
+
+/// A compact (`SOC1`) batch of one-string records against `ONE_TEXT`.
+fn text_batch(texts: &[String]) -> Vec<u8> {
+    const HEADER: BatchHeader<'static> = BatchHeader {
+        stream_id: [7; 16],
+        sequence: 44,
+        seed: [8; 16],
+        base_time_ns: BASE,
+        resource: &[("service.name", Value::Str("acme-api"))],
+        schema_url: "https://opentelemetry.io/schemas/1.37.0",
+    };
+    let mut encoder = BatchEncoder::new(&HEADER, MAX_OTLP_BYTES).unwrap();
+    let slot = encoder
+        .add_definition(&definition(ONE_TEXT), &BINDING)
+        .unwrap();
+    for (i, text) in texts.iter().enumerate() {
+        encoder
+            .add_record(
+                slot,
+                BASE + i as u64,
+                None,
+                &[FieldValue::Value(Value::Str(text))],
+            )
+            .unwrap();
+    }
+    encoder.finish().unwrap()
+}
+
+/// Text that gzip barely shrinks: `len` letters from a fixed pseudo-random sequence.
+fn noise(len: usize, seed: u64) -> String {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect()
+}
+
+/// The smallest `n` for which `size(n)` passes `limit`, searched between `low` and `high`.
+fn first_past(
+    limit: usize,
+    mut low: usize,
+    mut high: usize,
+    size: impl Fn(usize) -> usize,
+) -> usize {
+    assert!(size(low) <= limit && size(high) > limit);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if size(mid) > limit {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
 }
 
 /// An all-native (`SOC2`) batch of `records` one-integer events.
@@ -1239,4 +1300,95 @@ async fn with_one_gzip_body_a_held_forward_turns_the_next_gzip_or_compact_batch_
             StatusCode::OK
         );
     }
+}
+
+#[tokio::test]
+async fn bodies_either_side_of_the_inline_sizes_arrive_whole() {
+    use crate::limits::{INLINE_DECODE_MAX_BYTES, INLINE_GUNZIP_MAX_BYTES};
+
+    let collector = accepting_collector().await;
+    let harness = installation(&collector, 64).await;
+
+    // Gzip bodies of exactly the inline size and one byte past it: expanded on the request's own
+    // task, then on a blocking thread, and forwarded as sent either way.
+    let logs = |len: usize| {
+        format!(
+            r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"pad","value":{{"stringValue":"{}"}}}}]}}}}]}}"#,
+            noise(len, 11)
+        )
+        .into_bytes()
+    };
+    let past = first_past(
+        INLINE_GUNZIP_MAX_BYTES,
+        1,
+        4 * INLINE_GUNZIP_MAX_BYTES,
+        |len| gzip(&logs(len)).len(),
+    );
+    let mut sent = Vec::new();
+    for len in [past - 1, past] {
+        let plain = logs(len);
+        let compressed = gzip(&plain);
+        assert_eq!(
+            compressed.len() > INLINE_GUNZIP_MAX_BYTES,
+            len == past,
+            "{} compressed bytes",
+            compressed.len()
+        );
+        let response = send(
+            &harness,
+            post(
+                "/v1/logs",
+                "application/json",
+                &[("x-struct-ingest-key", KEY), ("content-encoding", "gzip")],
+                compressed,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sent.push(plain);
+    }
+
+    // Compact batches of at most the inline size and just past it: rebuilt on the request's own
+    // task, then on a blocking thread, into the same OTLP either way.
+    let texts = |total: usize| -> Vec<String> {
+        let full = total / 4_000;
+        let mut texts: Vec<String> = (0..full).map(|i| noise(4_000, i as u64 + 1)).collect();
+        texts.push(noise(total % 4_000, 99));
+        texts
+    };
+    let past = first_past(
+        INLINE_DECODE_MAX_BYTES,
+        1,
+        2 * INLINE_DECODE_MAX_BYTES,
+        |total| text_batch(&texts(total)).len(),
+    );
+    for total in [past - 1, past] {
+        let wire = text_batch(&texts(total));
+        assert_eq!(wire.len() > INLINE_DECODE_MAX_BYTES, total == past);
+        let response = send(
+            &harness,
+            post(
+                BATCHES_PATH,
+                "application/octet-stream",
+                &[("x-struct-ingest-key", KEY)],
+                wire.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = decode_to_otlp(&wire, MAX_OTLP_BYTES, |id| {
+            (*id == definition(ONE_TEXT).encoding_id()).then(|| Arc::new(definition(ONE_TEXT)))
+        })
+        .unwrap();
+        sent.push(expected.otlp);
+    }
+
+    let forwarded = collector.received_requests().await.unwrap();
+    let bodies: Vec<&Vec<u8>> = forwarded.iter().map(|request| &request.body).collect();
+    assert_eq!(bodies, sent.iter().collect::<Vec<_>>());
+    // Every gzip permit is back once the requests are answered.
+    assert_eq!(
+        harness.state.gzip_permits.available_permits(),
+        crate::limits::MAX_CONCURRENT_GZIP_BODIES
+    );
 }
