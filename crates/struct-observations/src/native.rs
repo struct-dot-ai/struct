@@ -11,11 +11,7 @@
 //! `LowCardinality(String)` is sent as a dictionary of the distinct values and one index per row.
 //! Where no block can be built, the same columns go as RowBinary rows ([`RowBinary`]).
 
-use std::convert::Infallible;
 use std::ops::Range;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -298,28 +294,6 @@ impl<'a> Rows<'a> {
         })
     }
 
-    /// The next row's length, `None` once every row is written.
-    fn next_len(&self) -> Option<usize> {
-        if self.row == self.events.count {
-            return None;
-        }
-        let mut len = self.events.prefix.len();
-        for ((kind, values), at) in self.kinds.iter().zip(self.events.values()).zip(&self.at) {
-            len += match (values, kind) {
-                (Values::Default, Kind::Fixed(n)) => *n,
-                (Values::Default, _) => 1,
-                (Values::Constant(value), _) => value.len(),
-                (Values::Each(_), Kind::Fixed(n)) => *n,
-                (Values::Each(bytes), _) => {
-                    let mut end = *at;
-                    read_string(bytes, &mut end).expect("whole strings");
-                    end - at
-                }
-            };
-        }
-        Some(len)
-    }
-
     /// Append the next row; `false` once every row is written.
     fn next_row(&mut self, out: &mut Vec<u8>) -> bool {
         if self.row == self.events.count {
@@ -352,123 +326,24 @@ impl<'a> Rows<'a> {
     }
 }
 
-/// A group's rows as one `RowBinaryWithNamesAndTypes` body, written from its batches' columns as
-/// it is sent: the same bytes on every attempt, and no copy of the rows held while waiting.
-pub(crate) struct RowBinary {
-    header: Vec<u8>,
-    columns: Vec<(&'static str, &'static str)>,
-    parts: Vec<EventColumns>,
-    len: u64,
-}
-
-impl RowBinary {
-    pub(crate) fn new(
-        header: Vec<u8>,
-        columns: Vec<(&'static str, &'static str)>,
-        parts: Vec<EventColumns>,
-    ) -> Self {
-        let rows: usize = parts
-            .iter()
-            .map(|part| {
-                part.rowbinary_len(&columns)
-                    .expect("columns of these types")
-            })
-            .sum();
-        let len = (header.len() + rows) as u64;
-        Self {
-            header,
-            columns,
-            parts,
-            len,
-        }
+/// A group's rows as one `RowBinaryWithNamesAndTypes` body: `header`, then each batch's rows written
+/// from its columns, in one allocation of its exact length.
+pub(crate) fn rowbinary_body(
+    header: &[u8],
+    columns: &[(&str, &str)],
+    parts: &[EventColumns],
+) -> Vec<u8> {
+    let len = parts.iter().fold(header.len(), |len, part| {
+        len + part.rowbinary_len(columns).expect("columns of these types")
+    });
+    let mut body = Vec::with_capacity(len);
+    body.extend_from_slice(header);
+    for part in parts {
+        let mut rows = Rows::new(columns, part).expect("columns of these types");
+        while rows.next_row(&mut body) {}
     }
-
-    /// One attempt's body.
-    pub(crate) fn body(self: &Arc<Self>) -> reqwest::Body {
-        reqwest::Body::wrap(self.stream())
-    }
-
-    fn stream(self: &Arc<Self>) -> RowBinaryBody {
-        RowBinaryBody {
-            source: self.clone(),
-            header: true,
-            part: 0,
-            rows: None,
-            sent: 0,
-        }
-    }
-}
-
-/// The most bytes one frame of a [`RowBinary`] body holds, unless one row alone is longer: then
-/// that row is a frame of its own, allocated at its exact length.
-const FRAME_BYTES: usize = 64 << 10;
-
-struct RowBinaryBody {
-    source: Arc<RowBinary>,
-    header: bool,
-    part: usize,
-    /// The current part's next row: its index, and where each column's next value starts.
-    rows: Option<(usize, Vec<usize>)>,
-    sent: u64,
-}
-
-impl RowBinaryBody {
-    fn frame(&mut self) -> Option<bytes::Bytes> {
-        self.next_frame().map(bytes::Bytes::from)
-    }
-
-    /// The next frame: whole rows, at most [`FRAME_BYTES`] unless one row alone is longer, in an
-    /// allocation of at most the larger of the two.
-    fn next_frame(&mut self) -> Option<Vec<u8>> {
-        let source = self.source.clone();
-        let mut out = Vec::with_capacity(FRAME_BYTES);
-        if std::mem::take(&mut self.header) {
-            out.extend_from_slice(&source.header);
-        }
-        'parts: while self.part < source.parts.len() {
-            let events = &source.parts[self.part];
-            let mut rows = Rows::new(&source.columns, events).expect("columns of these types");
-            if let Some((row, at)) = self.rows.take() {
-                rows.row = row;
-                rows.at = at;
-            }
-            while let Some(len) = rows.next_len() {
-                if !out.is_empty() && out.len() + len > FRAME_BYTES {
-                    self.rows = Some((rows.row, rows.at));
-                    break 'parts;
-                }
-                out.reserve_exact(len);
-                rows.next_row(&mut out);
-            }
-            self.part += 1;
-        }
-        self.sent += out.len() as u64;
-        (!out.is_empty()).then_some(out)
-    }
-}
-
-impl http_body::Body for RowBinaryBody {
-    type Data = bytes::Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(
-            self.get_mut()
-                .frame()
-                .map(|data| Ok(http_body::Frame::data(data))),
-        )
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.sent == self.source.len
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        http_body::SizeHint::with_exact(self.source.len - self.sent)
-    }
+    debug_assert_eq!(body.len(), len);
+    body
 }
 
 /// One column of one batch, readable by row.
@@ -1203,9 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rowbinary_body_streams_the_rows_with_their_exact_length() {
-        use http_body::Body as _;
-
+    fn the_rowbinary_body_is_the_header_and_rows_at_their_exact_length() {
         let mut pieces = Vec::new();
         for part in 0..3 {
             let mut rows = Vec::new();
@@ -1215,137 +1088,14 @@ mod tests {
             pieces.push(rows);
         }
         let header = b"header".to_vec();
-        let parts = pieces
+        let parts: Vec<EventColumns> = pieces
             .iter()
             .map(|piece| EventColumns::from_rowbinary(&COLUMNS, piece).unwrap())
             .collect();
-        let body = Arc::new(RowBinary::new(header.clone(), COLUMNS.to_vec(), parts));
+        let body = rowbinary_body(&header, &COLUMNS, &parts);
         let expected = [vec![header], pieces].concat().concat();
-        assert!(expected.len() > 2 * FRAME_BYTES);
-        for _ in 0..2 {
-            let mut attempt = body.stream();
-            assert_eq!(attempt.size_hint().exact(), Some(expected.len() as u64));
-            let mut sent = Vec::new();
-            let mut frames = 0;
-            while let Some(frame) = attempt.next_frame() {
-                assert!(frame.len() <= FRAME_BYTES);
-                assert_eq!(frame.capacity(), FRAME_BYTES);
-                sent.extend_from_slice(&frame);
-                frames += 1;
-            }
-            assert!(frames > 2);
-            assert!(attempt.is_end_stream());
-            assert_eq!(sent, expected, "the same bytes every attempt");
-        }
-    }
-
-    #[test]
-    fn a_row_longer_than_a_frame_is_a_frame_of_its_own_at_its_length() {
-        let wide = "w".repeat(3 * FRAME_BYTES);
-        let mut rows = Vec::new();
-        row(&mut rows, "svc", 1, 1, "before");
-        let first = rows.len();
-        row(&mut rows, "svc", 2, 2, &wide);
-        let long = rows.len() - first;
-        row(&mut rows, "svc", 3, 3, "after");
-        let parts = vec![EventColumns::from_rowbinary(&COLUMNS, &rows).unwrap()];
-        let body = Arc::new(RowBinary::new(Vec::new(), COLUMNS.to_vec(), parts));
-        let mut attempt = body.stream();
-        let frames: Vec<Vec<u8>> = std::iter::from_fn(|| attempt.next_frame()).collect();
-        let lengths: Vec<usize> = frames.iter().map(Vec::len).collect();
-        assert_eq!(lengths, [first, long, rows.len() - first - long]);
-        assert_eq!(frames[1].capacity(), long, "allocated at the row's length");
-        assert!(frames.iter().all(|f| f.capacity() <= FRAME_BYTES.max(long)));
-        assert_eq!(frames.concat(), rows);
-    }
-
-    /// One HTTP request read by hand: its head, then up to `limit` bytes of its body, never past
-    /// its `content-length`.
-    async fn read_request(stream: &mut tokio::net::TcpStream, limit: usize) -> (String, Vec<u8>) {
-        use tokio::io::AsyncReadExt;
-
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 8192];
-        let head_end = loop {
-            let n = stream.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "the request ended inside its head");
-            buffer.extend_from_slice(&chunk[..n]);
-            if let Some(at) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                break at + 4;
-            }
-        };
-        let head = String::from_utf8(buffer[..head_end].to_vec()).unwrap();
-        let length: usize = head
-            .to_ascii_lowercase()
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: ").map(str::to_string))
-            .expect("a content-length")
-            .trim()
-            .parse()
-            .unwrap();
-        let limit = limit.min(length);
-        let mut body = buffer[head_end..].to_vec();
-        while body.len() < limit {
-            let n = stream.read(&mut chunk).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        body.truncate(limit);
-        (head, body)
-    }
-
-    #[tokio::test]
-    async fn an_upload_cut_after_its_first_frame_is_sent_again_whole() {
-        use tokio::io::AsyncWriteExt;
-
-        let mut pieces = Vec::new();
-        for (part, time) in [(0, 0), (1, 86_400_000_000_000i64)] {
-            let mut rows = Vec::new();
-            for n in 0..2_000 {
-                row(&mut rows, "svc", n, time + n as i64, &format!("{part}-{n}"));
-            }
-            pieces.push(rows);
-        }
-        let header = crate::typed::names_and_types(&[], &COLUMNS);
-        let parts = pieces
-            .iter()
-            .map(|piece| EventColumns::from_rowbinary(&COLUMNS, piece).unwrap())
-            .collect();
-        let body = Arc::new(RowBinary::new(header.clone(), COLUMNS.to_vec(), parts));
-        let expected = [vec![header], pieces].concat().concat();
-        assert!(expected.len() > 2 * FRAME_BYTES);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut first, _) = listener.accept().await.unwrap();
-            let (_, cut) = read_request(&mut first, FRAME_BYTES + 1).await;
-            drop(first);
-            let (mut second, _) = listener.accept().await.unwrap();
-            let (head, body) = read_request(&mut second, usize::MAX).await;
-            second
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
-                .await
-                .unwrap();
-            (cut.len(), head, body)
-        });
-        let client = reqwest::Client::new();
-        let cut = client.post(&url).body(body.body()).send().await;
-        assert!(cut.is_err(), "the first attempt is cut off");
-        let whole = client.post(&url).body(body.body()).send().await.unwrap();
-        assert!(whole.status().is_success());
-        let (received, head, sent) = server.await.unwrap();
-        assert_eq!(
-            received,
-            FRAME_BYTES + 1,
-            "the first attempt got past its first frame"
-        );
-        assert!(head
-            .to_ascii_lowercase()
-            .contains(&format!("content-length: {}\r\n", expected.len())));
-        assert_eq!(sent, expected, "the retry sends every row again, unchanged");
+        assert_eq!(body, expected);
+        assert_eq!(body.capacity(), expected.len());
     }
 
     #[test]
@@ -1369,7 +1119,7 @@ mod tests {
         assert!(block.capacity() <= extra);
 
         let kib = extra.div_ceil(1024);
-        let pool = Arc::new(tokio::sync::Semaphore::new(kib));
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(kib));
         let room = pool.clone().try_acquire_many_owned(kib as u32).unwrap();
         let held = retain_body(room, block.capacity());
         assert_eq!(held.num_permits(), block.capacity().div_ceil(1024));

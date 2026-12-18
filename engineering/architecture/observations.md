@@ -226,10 +226,11 @@ inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
 Each batch's event columns stay within the bytes reserved for its RowBinary insert. The writer
 reserves the Native block, string spans, dictionaries and sorting arrays before building a block.
-When it cannot reserve that workspace immediately it sends RowBinary instead, written from the same
-columns while the request is sent, in frames of at most 64 KiB (a longer row is a frame of its
-own). Queued batches, request bodies in transit and other process allocations use additional
-memory. Allow for these when sizing the server. Neither byte setting bounds total process memory.
+When it cannot reserve that workspace immediately it sends RowBinary instead, written once from the
+same columns: a joined group's body within the room it took to join, a single batch's beside its
+columns until they are dropped. Queued batches, request bodies and other process allocations use
+additional memory. Allow for these when sizing the server. Neither byte setting bounds total
+process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
@@ -411,9 +412,9 @@ group is left out of the block and of the insert's column list, and ClickHouse f
 same default; the events table declares no other default for these columns. The sort key's columns
 and a writer's own leading columns are always sent. Reserve the output and sorting workspace before
 building a block. Keep the output charged through retries. When space is unavailable, a column type
-is unsupported or a time is past the sort key's range, send the group as RowBinary, written from the
-same columns while it is sent, with the same bytes on every attempt. A single batch above the
-grouping threshold goes straight to RowBinary without waiting for more batches.
+is unsupported or a time is past the sort key's range, send the group as RowBinary, written once
+from the same columns and shared by every attempt. A single batch above the grouping threshold
+goes straight to RowBinary without waiting for more batches.
 
 A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
@@ -439,7 +440,7 @@ See `rows_come_out_by_column_in_the_tables_order`,
 `a_leading_column_before_the_tables_own_leads_the_order`,
 `pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_are_refused`,
 `a_dictionary_past_256_values_takes_wider_indexes`, `columns_default_in_every_batch_are_left_out`
-and `the_rowbinary_body_streams_the_rows_with_their_exact_length`.
+and `the_rowbinary_body_is_the_header_and_rows_at_their_exact_length`.
 
 Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 

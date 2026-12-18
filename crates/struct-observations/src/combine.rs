@@ -294,8 +294,8 @@ struct Group {
 enum Body {
     /// A sorted `Native` block of these columns, the group's columns without those left out.
     Native(bytes::Bytes, Vec<(&'static str, &'static str)>),
-    /// RowBinary rows, written from the batches' columns as they are sent.
-    Rows(Arc<crate::native::RowBinary>),
+    /// RowBinary rows, written once from the batches' columns.
+    Rows(bytes::Bytes),
 }
 
 enum State {
@@ -813,7 +813,8 @@ async fn serve(
 /// With `native`, a sorted `Native` block when the room to build it is free in the writer's
 /// bound, sharing `scratch`, the room a joined group took; the batches' columns are dropped once
 /// it is built, and the output stays charged through retries. Otherwise, without waiting,
-/// RowBinary rows written from the batches' columns as each attempt sends them.
+/// RowBinary rows written once from the batches' columns, a joined group's within the room it
+/// took, and the columns dropped.
 async fn assemble(
     clickhouse: &ClickHouse,
     native: Option<usize>,
@@ -856,20 +857,17 @@ async fn assemble(
             Some(extra)
         })
     });
-    drop(scratch);
     let (Some(room), Some(limit)) = (room, native) else {
+        let body = rows(&columns, parts);
+        drop(scratch);
         return Group {
             jobs,
-            body: Body::Rows(Arc::new(crate::native::RowBinary::new(
-                typed::names_and_types(&[], &columns),
-                columns,
-                parts,
-            ))),
+            body,
             _held: held,
         };
     };
     // A blocking task can outlive its caller. Keep both reservations with the allocations.
-    let (built, columns, parts, permits) = tokio::task::spawn_blocking(move || {
+    let (built, columns, parts, permits, room) = tokio::task::spawn_blocking(move || {
         let views: Vec<&crate::native::EventColumns> = parts.iter().collect();
         match crate::native::block(&columns, &views, limit) {
             Some((block, kept)) => {
@@ -880,26 +878,29 @@ async fn assemble(
                     .filter(|input| input.num_permits() > body.num_permits())
                     .unwrap_or(body);
                 let sent = kept.iter().map(|&index| columns[index]).collect();
-                (Some((block, sent)), columns, Vec::new(), Some(budget))
+                (Some((block, sent)), columns, Vec::new(), Some(budget), None)
             }
-            None => (None, columns, parts, held),
+            None => (None, columns, parts, held, Some(room)),
         }
     })
     .await
     .expect("the Native block builder does not panic");
     let body = match built {
         Some((block, sent)) => Body::Native(block.into(), sent),
-        None => Body::Rows(Arc::new(crate::native::RowBinary::new(
-            typed::names_and_types(&[], &columns),
-            columns,
-            parts,
-        ))),
+        None => rows(&columns, parts),
     };
+    drop(room);
     Group {
         jobs,
         body,
         _held: permits,
     }
+}
+
+/// The group's RowBinary body, written once from `parts`, which are then dropped.
+fn rows(columns: &[(&'static str, &'static str)], parts: Vec<crate::native::EventColumns>) -> Body {
+    let header = typed::names_and_types(&[], columns);
+    Body::Rows(crate::native::rowbinary_body(&header, columns, &parts).into())
 }
 
 /// One events insert attempt: its own query ID, its deadline, and whether its request may be in
@@ -1044,7 +1045,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                 let (columns, native, attempt): (&[(&str, &str)], bool, reqwest::Body) =
                     match payload {
                         Body::Native(block, sent) => (sent, true, block.clone().into()),
-                        Body::Rows(rows) => (all, false, rows.body()),
+                        Body::Rows(rows) => (all, false, rows.clone().into()),
                     };
                 clickhouse
                     .insert_direct_as(Some(&sending), typed::EVENTS, columns, native, attempt)
