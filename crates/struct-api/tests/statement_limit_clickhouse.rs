@@ -19,13 +19,14 @@
 //! enough to travel in the request body. Each is read three ways through the query route and a
 //! monitor's check: a raw read ordered by time, which walks windows after an estimate; a count of
 //! logs and events together; and an each-new-row check, with its wait for late rows. Each runs at
-//! ClickHouse's default limit and with `max_query_size` raised on the reader.
+//! ClickHouse's default limit, with `max_query_size` raised in the reader's settings, and with it
+//! raised by the settings profile of the reader's login, which the reader learns from ClickHouse.
 //!
 //! - At the limit, every read returns the rows, counts and cursors of a reader with no padding.
 //! - One byte past it, every read fails with the reason and what to change, ClickHouse logs no
 //!   statement that reads typed records, and an each-new-row check emits nothing and returns the
 //!   cursor it was given.
-//! - With the raised limit, a statement past the default limit is read.
+//! - With either raised limit, a statement past the default limit is read.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -60,6 +61,18 @@ const ENCODINGS: usize = 4_096;
 const CATALOGS: [usize; 4] = [2, 130, 140, ENCODINGS];
 /// What a padding comment adds besides its filler: `\n/*` and `*/`.
 const COMMENT: usize = 5;
+
+/// The login whose settings profile raises `max_query_size` to [`RAISED_LIMIT`].
+const PROFILED: (&str, &str) = ("struct_limit_profiled", "profiled-pass");
+
+/// Where a raised `max_query_size` comes from: nowhere, the reader's own settings, or the settings
+/// profile of the reader's login.
+#[derive(Clone, Copy, Debug)]
+enum Raised {
+    No,
+    Reader,
+    Profile,
+}
 
 /// What one padded statement was.
 #[derive(Clone, Debug)]
@@ -384,17 +397,34 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
     let admin = clickhouse_support::fresh(&connection(), DATABASE, true).await;
     let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
     let encodings = store(&admin, now).await;
-    let reader = |raised: bool| {
-        let client = ClickHouse::new(connection()).unwrap();
-        if raised {
-            ClickHouseTelemetry::scoped(
-                client,
-                ReadScope::single(DATABASE),
-                vec![("max_query_size".into(), RAISED_LIMIT.to_string())],
-            )
-            .unwrap()
-        } else {
-            ClickHouseTelemetry::new(client, DATABASE)
+    // A login whose settings profile raises `max_query_size`; the reader sends no value of its own.
+    let (user, password) = PROFILED;
+    for statement in [
+        format!("DROP USER IF EXISTS {user}"),
+        format!("DROP SETTINGS PROFILE IF EXISTS {user}_profile"),
+        format!("CREATE USER {user} IDENTIFIED WITH plaintext_password BY '{password}'"),
+        format!(
+            "CREATE SETTINGS PROFILE {user}_profile SETTINGS max_query_size = {RAISED_LIMIT} \
+             TO {user}"
+        ),
+        format!("GRANT SELECT ON {DATABASE}.* TO {user}"),
+        format!("GRANT SELECT ON system.view_refreshes TO {user}"),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let reader = |raised: Raised| match raised {
+        Raised::No => ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), DATABASE),
+        Raised::Reader => ClickHouseTelemetry::scoped(
+            ClickHouse::new(connection()).unwrap(),
+            ReadScope::single(DATABASE),
+            vec![("max_query_size".into(), RAISED_LIMIT.to_string())],
+        )
+        .unwrap(),
+        Raised::Profile => {
+            let mut login = connection();
+            login.user = user.into();
+            login.password = password.into();
+            ClickHouseTelemetry::new(ClickHouse::new(login).unwrap(), DATABASE)
         }
     };
     let mut failures = Vec::new();
@@ -402,7 +432,7 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
     for count in CATALOGS {
         let catalog = Arc::new(StoredEncodings::new(1, encodings[..count].to_vec()));
         let reference = answers(
-            &Telemetry::new(Arc::new(reader(false))).with_encodings(catalog.clone()),
+            &Telemetry::new(Arc::new(reader(Raised::No))).with_encodings(catalog.clone()),
             now,
         )
         .await;
@@ -417,7 +447,11 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
         let (checked, cursor) = reference.check.as_ref().unwrap();
         println!("{count} encodings: the check emitted {checked} rows, to {cursor:?}");
         assert!(*checked > 0 && cursor.is_some(), "{count}");
-        for (raised, limit) in [(false, DEFAULT_LIMIT), (true, RAISED_LIMIT)] {
+        for (raised, limit) in [
+            (Raised::No, DEFAULT_LIMIT),
+            (Raised::Reader, RAISED_LIMIT),
+            (Raised::Profile, RAISED_LIMIT),
+        ] {
             for over in [0, 1] {
                 let padded = Arc::new(Padded {
                     inner: reader(raised),
@@ -433,7 +467,7 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
                 let answered = answers(&telemetry, now).await;
                 let typed = typed_statements(&admin, &since[0].at).await;
                 let sent = padded.sent.lock().unwrap().clone();
-                let label = format!("{count} encodings, limit {limit}, {over} past it");
+                let label = format!("{count} encodings, {raised:?}, limit {limit}, {over} past it");
                 for s in &sent {
                     println!(
                         "{label}: {} of {} bytes{}{}{}",
@@ -462,8 +496,8 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
                     let reason =
                         format!("past the {limit} bytes ClickHouse accepts (max_query_size)");
                     let fix = "filter the query to fewer Observation events or spans, select \
-                               fewer attributes, or raise max_query_size in the telemetry \
-                               reader's settings";
+                               fewer attributes, or raise the max_query_size ClickHouse applies \
+                               to the telemetry reader's login";
                     for error in [
                         answered.page.as_ref().err(),
                         answered.count.as_ref().err(),
@@ -488,6 +522,17 @@ async fn typed_statements_at_the_query_size_are_read_and_one_byte_past_it_are_re
     ];
     assert_eq!(shapes, expected.into_iter().collect(), "{shapes:?}");
     assert!(failures.is_empty(), "{failures:#?}");
+    admin
+        .execute(&format!("DROP USER IF EXISTS {user}"), &[])
+        .await
+        .unwrap();
+    admin
+        .execute(
+            &format!("DROP SETTINGS PROFILE IF EXISTS {user}_profile"),
+            &[],
+        )
+        .await
+        .unwrap();
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {DATABASE} SYNC"), &[])
         .await

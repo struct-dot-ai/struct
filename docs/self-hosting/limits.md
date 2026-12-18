@@ -192,22 +192,28 @@ refuses a statement longer than its `max_query_size` setting, 262,144 bytes by d
 checks each statement's length before it sends it. Struct also keeps 17 bytes free, so that it can
 ask ClickHouse to estimate the same statement.
 
-This release sends no `max_query_size` of its own. It checks against the default even if your
-ClickHouse user profile allows longer statements.
+The limit is the `max_query_size` that ClickHouse applies to Struct's ClickHouse login
+(`STRUCT_CLICKHOUSE_USER`), including a value from that user's settings or settings profile. The first time a statement is
+longer than 262,144 bytes, Struct asks ClickHouse for that value and keeps it until Struct
+restarts. If Struct can't ask, it uses 262,144 bytes and asks again a minute later.
 
 A statement that is too long is not sent. The query fails with an `error` like this one:
 
 ```text
 a query failed: the statement for this read would be 262200 bytes, past the 262144 bytes
 ClickHouse accepts (max_query_size) with the 17 bytes its estimate adds; filter the query to
-fewer Observation events or spans, select fewer attributes, or raise max_query_size in the
-telemetry reader's settings
+fewer Observation events or spans, select fewer attributes, or raise the max_query_size
+ClickHouse applies to the telemetry reader's login
 ```
 
 A monitor check fails in the same way. An each-new-row check returns no rows, and its cursor does
-not move, so it reads the same rows when the query is short enough. To make the query short
-enough, filter it to fewer Observation events or spans, for example by event name, or select fewer
-attributes. This release has no setting for the reader's `max_query_size`.
+not move, so it reads the same rows when the query is short enough. To fix it, do one of these:
+
+- Filter the query to fewer Observation events or spans, for example by event name.
+- Select fewer attributes.
+- Raise `max_query_size` for Struct's ClickHouse login, in its settings or its settings profile.
+  For a login named `struct`: `ALTER USER struct SETTINGS max_query_size = 1000000`. Then restart
+  Struct so that it reads the new value.
 
 ## Routes not built yet
 
