@@ -19,21 +19,33 @@ import type { ExploreDashboards } from '../tab-types';
  * Copy link. A document the builder can't show (`model` null) still has every action but Create
  * monitor.
  */
-export function ChartMenu({
-  ran,
-  model,
-  series,
-  dashboards,
-}: {
+export function ChartMenu(props: ChartMenuProps) {
+  // The monitors pages' own check: changing monitors needs the configure permission.
+  const { MonitorPermission } = useExplore();
+  return (
+    <MonitorPermission>
+      {(canConfigure) => <ChartActions {...props} canConfigure={canConfigure} />}
+    </MonitorPermission>
+  );
+}
+
+type ChartMenuProps = {
   ran: ExploreDocument;
   model: MetricsModel | null;
   series: readonly MetricSeries[];
   dashboards?: ExploreDashboards;
-}) {
+};
+
+function ChartActions({
+  ran,
+  model,
+  series,
+  dashboards,
+  canConfigure,
+}: ChartMenuProps & { canConfigure: boolean }) {
   const navigate = useNavigate();
   const reasonId = useId();
-  // The monitors pages' own check: changing monitors needs the configure permission.
-  const { canConfigure, newMonitorHref } = useExplore();
+  const { newMonitorHref } = useExplore();
   const [adding, setAdding] = useState(false);
   const query = dashboards?.check(ran);
   // Once per run, not per render: a large result holds hundreds of thousands of points.

@@ -15,7 +15,7 @@ import { observationApi } from '../observations/api';
 import { useInventory } from '../services/reads';
 import { useSession } from '../session';
 
-export type ResultType = 'page' | 'monitor' | 'observation' | 'service';
+export type ResultType = 'page' | 'dashboard' | 'monitor' | 'observation' | 'service';
 type Results = SearchResults<ResultType>;
 type Request = SearchRequest<ResultType>;
 const GROUP_LIMIT = 3;
@@ -46,6 +46,33 @@ async function monitors(csrf: string, q: string, signal: AbortSignal) {
       snippet: typeof description === 'string' ? description : null,
     };
   });
+}
+
+type DashboardRow = { id: string; title: string; folder?: string | null };
+
+async function dashboards(csrf: string, { query, page }: Request, signal: AbortSignal) {
+  const data = await apiRequest<{ dashboards: DashboardRow[]; nextCursor?: string | null }>(
+    csrf,
+    withParams('/dashboards', {
+      q: query || undefined,
+      limit: page ? 20 : GROUP_LIMIT,
+      cursor: page?.cursor ?? undefined,
+    }),
+    { signal }
+  );
+  const items = data.dashboards.map(({ id, title, folder }): SearchItem<'dashboard'> => {
+    if (typeof id !== 'string' || typeof title !== 'string') {
+      throw new Error('Invalid dashboard');
+    }
+    return {
+      type: 'dashboard',
+      id,
+      title,
+      url: `/dashboards/${encodeURIComponent(id)}`,
+      snippet: typeof folder === 'string' ? folder : null,
+    };
+  });
+  return { items, nextCursor: data.nextCursor ?? null };
 }
 
 async function observations(csrf: string, { query, page }: Request, signal: AbortSignal) {
@@ -91,11 +118,21 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
       }
 
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(READER_TIMEOUT_MS)]);
-      const [monitor, observation] = await Promise.allSettled([
+      const [dashboard, monitor, observation] = await Promise.allSettled([
+        wants('dashboard', '/dashboards') ? dashboards(csrf, input, deadline) : null,
         wants('monitor', '/monitors') ? monitors(csrf, query, deadline) : null,
         wants('observation', '/observations') ? observations(csrf, input, deadline) : null,
       ]);
       signal.throwIfAborted();
+      if (dashboard.status === 'rejected') {
+        results.skipped.push({ type: 'dashboard', reason: reason(dashboard.reason) });
+      } else if (dashboard.value) {
+        const { items, nextCursor } = dashboard.value;
+        results.results.push(...items);
+        if (page) results.nextCursor = nextCursor;
+        else if (nextCursor) results.more = [...(results.more ?? []), 'dashboard'];
+        else results.counts.dashboard = items.length;
+      }
       if (monitor.status === 'rejected') {
         results.skipped.push({ type: 'monitor', reason: reason(monitor.reason) });
       } else if (monitor.value) {
@@ -108,7 +145,7 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
         const { items, nextCursor } = observation.value;
         results.results.push(...items);
         if (page) results.nextCursor = nextCursor;
-        else if (nextCursor) results.more = ['observation'];
+        else if (nextCursor) results.more = [...(results.more ?? []), 'observation'];
         else results.counts.observation = items.length;
       }
       return results;
