@@ -372,17 +372,6 @@ impl ClickHouse {
         columns: &[(&str, &str)],
         body: reqwest::Body,
     ) -> Result<(), String> {
-        self.insert_held_as(None, table, columns, body).await
-    }
-
-    /// [`ClickHouse::insert_held`], as one events insert attempt when given ([`Attempt`]).
-    pub(crate) async fn insert_held_as(
-        &self,
-        attempt: Option<&Attempt>,
-        table: &str,
-        columns: &[(&str, &str)],
-        body: reqwest::Body,
-    ) -> Result<(), String> {
         let statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         let flush = self.flush.settings();
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
@@ -392,8 +381,7 @@ impl ClickHouse {
                 .filter(|(name, _)| !FLUSH_SETTING_NAMES.contains(name)),
         );
         query.extend(flush.iter().map(|(name, value)| (*name, value.as_str())));
-        query.extend(attempt.map(|attempt| ("query_id", attempt.query_id.as_str())));
-        self.send(table, &query, body, attempt).await
+        self.send(table, &query, body, None).await
     }
 
     /// One direct insert attempt ([`DIRECT_INSERT_SETTINGS`]) of a body whose bytes the caller
@@ -411,7 +399,9 @@ impl ClickHouse {
             .await
     }
 
-    /// [`ClickHouse::insert_direct`], as one events insert attempt when given ([`Attempt`]).
+    /// [`ClickHouse::insert_direct`], as one events insert attempt when given ([`Attempt`]): the
+    /// rows then pass through `input()` under a deadline ClickHouse checks when the query starts
+    /// ([`fenced`]), so a request that reaches it after the deadline stores nothing.
     pub(crate) async fn insert_direct_as(
         &self,
         attempt: Option<&Attempt>,
@@ -423,6 +413,9 @@ impl ClickHouse {
         let mut statement = crate::typed::insert_statement(&self.settings.database, table, columns);
         if native {
             statement = statement.replace("FORMAT RowBinaryWithNamesAndTypes", "FORMAT Native");
+        }
+        if attempt.is_some() {
+            statement = fenced(&statement, columns);
         }
         let mut query: Vec<(&str, &str)> = vec![("query", statement.as_str())];
         query.extend(DIRECT_INSERT_SETTINGS);
@@ -442,18 +435,37 @@ impl ClickHouse {
             .acquire()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
+        let mut fenced_query: Vec<(&str, String)> = Vec::new();
         if let Some(attempt) = attempt {
-            attempt.sending();
+            let deadline = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_add(self.settings.timeout)
+                .as_millis();
+            let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
+            attempt.sending(deadline);
+            fenced_query = query
+                .iter()
+                .map(|(name, value)| (*name, value.replace(DEADLINE, &deadline.to_string())))
+                .collect();
         }
-        let response = self
+        let request = self
             .client
             .post(format!("{}/", self.settings.endpoint))
-            .basic_auth(&self.settings.username, Some(&self.settings.password))
-            .query(query)
+            .basic_auth(&self.settings.username, Some(&self.settings.password));
+        let request = if attempt.is_some() {
+            request.query(&fenced_query)
+        } else {
+            request.query(query)
+        };
+        let response = request
             .body(body)
             .send()
             .await
             .map_err(|error| format!("insert into {table}: {error}"))?;
+        if let Some(attempt) = attempt {
+            attempt.answered();
+        }
         let status = response.status();
         let exception = response
             .headers()
@@ -479,6 +491,29 @@ impl ClickHouse {
             text.trim()
         ))
     }
+}
+
+/// Where [`fenced`] puts the attempt's deadline, filled in when its request is sent.
+const DEADLINE: &str = "{deadline}";
+
+/// `statement` with its rows read through `input()` and refused whole, with an exception, when
+/// ClickHouse starts the query after the attempt's deadline (milliseconds since the Unix epoch,
+/// by ClickHouse's clock). A request held up on its way, by a proxy or a busy server, can then
+/// never store its rows once the writer has stopped waiting for it.
+fn fenced(statement: &str, columns: &[(&str, &str)]) -> String {
+    let structure: Vec<String> = columns
+        .iter()
+        .map(|(name, kind)| format!("`{name}` {kind}"))
+        .collect();
+    statement.replacen(
+        " FORMAT ",
+        &format!(
+            " SELECT * FROM input('{}') WHERE throwIf(toUnixTimestamp64Milli(now64(3)) > {DEADLINE}, \
+             'insert attempt started after its deadline') = 0 FORMAT ",
+            structure.join(", ")
+        ),
+        1,
+    )
 }
 
 /// The HTTP client: each insert answered within `timeout`, its TLS trusting `roots` as well as the

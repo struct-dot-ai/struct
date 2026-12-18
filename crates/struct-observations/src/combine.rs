@@ -919,26 +919,41 @@ async fn assemble(
     }
 }
 
-/// One events insert attempt: its own query ID, and whether its request may be in ClickHouse. It is
-/// marked sent once it holds an insert permit and its request can leave, and settled once its end
-/// is known. While it is sent and not settled, the seeds it holds are not given back
+/// One events insert attempt: its own query ID, its deadline, and whether its request may be in
+/// ClickHouse. It is marked sent once it holds an insert permit and its request can leave, with a
+/// deadline ClickHouse enforces when the query starts ([`ClickHouse::insert_direct`]), and settled
+/// once its end is known. While it is sent and not settled, the seeds it holds are not given back
 /// ([`Taken`]), so dropping it there, as a runtime shutting down does, leaves them held.
 pub(crate) struct Attempt {
     pub(crate) query_id: String,
     sent: Arc<std::sync::atomic::AtomicBool>,
+    /// Milliseconds since the Unix epoch, by ClickHouse's clock, after which the query is refused.
+    deadline: std::sync::atomic::AtomicU64,
+    /// ClickHouse answered, so the query has ended there.
+    answered: std::sync::atomic::AtomicBool,
 }
 
 impl Attempt {
-    pub(crate) fn sending(&self) {
-        self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn sending(&self, deadline: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.deadline.store(deadline, SeqCst);
+        self.answered.store(false, SeqCst);
+        self.sent.store(true, SeqCst);
+    }
+
+    pub(crate) fn answered(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 /// One events insert attempt of the seeds in `taken`, sent by `send`. A timeout can leave later
-/// partitions of a block committing after the first are already visible, so after an uncertain
-/// result this waits until ClickHouse no longer holds that attempt, queued or running, before
-/// anything reads its positions. Other inserts into the table, this process's or another writer's,
-/// do not hold it up.
+/// partitions of a block committing after the first are already visible, and a request held up on
+/// its way can still reach ClickHouse. So after a result ClickHouse did not give, this waits until
+/// ClickHouse's clock is past the attempt's deadline, after which it refuses the request, and it no
+/// longer holds the attempt, queued or running, before anything reads its positions. After an
+/// answer from ClickHouse it waits only for the attempt to leave. Other inserts into the table,
+/// this process's or another writer's, do not hold it up.
 pub(crate) async fn send_events<'t, F, Fut>(
     clickhouse: &ClickHouse,
     taken: impl IntoIterator<Item = &'t Taken>,
@@ -951,14 +966,22 @@ where
     let attempt = Arc::new(Attempt {
         query_id: attempt_id(),
         sent: Arc::default(),
+        deadline: Default::default(),
+        answered: Default::default(),
     });
     for taken in taken {
         taken.follow(&attempt.sent);
     }
     let query_id = attempt.query_id.clone();
     let result = send(attempt.clone()).await;
-    if result.is_err() {
-        let sql = attempt_query(&query_id);
+    let sent = attempt.sent.load(std::sync::atomic::Ordering::SeqCst);
+    if result.is_err() && sent {
+        let fence = if attempt.answered.load(std::sync::atomic::Ordering::SeqCst) {
+            0
+        } else {
+            attempt.deadline.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let sql = attempt_query(&query_id, fence);
         crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
             let held = clickhouse.select(&sql).await?;
             if held.trim() == "0" {
@@ -984,11 +1007,13 @@ fn attempt_id() -> String {
     format!("struct-observations-{process:016x}-{count}")
 }
 
-/// Whether ClickHouse still holds the insert `query_id`: running, or queued for an asynchronous
-/// flush.
-fn attempt_query(query_id: &str) -> String {
+/// How many reasons the insert `query_id` may still store rows: 1 while ClickHouse's clock has not
+/// passed `deadline` (milliseconds since the Unix epoch), plus each place ClickHouse holds it,
+/// running or queued for an asynchronous flush. 0 once it can store nothing more.
+fn attempt_query(query_id: &str, deadline: u64) -> String {
     format!(
-        "SELECT (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
+        "SELECT (toUnixTimestamp64Milli(now64(3)) <= {deadline}) + \
+         (SELECT count() FROM system.processes WHERE query_id = '{query_id}') + \
          (SELECT count() FROM system.asynchronous_inserts WHERE has(entries.query_id, '{query_id}'))"
     )
 }

@@ -696,7 +696,13 @@ async fn write_missing(
                             let (writer, columns) = (&writer, &columns);
                             async move {
                                 writer
-                                    .insert_held_as(Some(&sending), typed::EVENTS, columns, attempt)
+                                    .insert_direct_as(
+                                        Some(&sending),
+                                        typed::EVENTS,
+                                        columns,
+                                        false,
+                                        attempt,
+                                    )
                                     .await
                             }
                         };

@@ -267,7 +267,9 @@ async fn serve(listener: TcpListener, stand: Stand) {
                     stand.holding.fetch_sub(1, Ordering::SeqCst);
                 }
                 // The combined writer's start-up reads: nothing in flight, and the stored seeds.
-                let text = if request.body.starts_with(b"SELECT (SELECT count()") {
+                let text = if request.body.starts_with(b"SELECT (SELECT count()")
+                    || request.body.starts_with(b"SELECT (toUnixTimestamp64Milli")
+                {
                     let mut busy = stand.busy.lock().unwrap();
                     if busy.is_empty() {
                         "0\n".to_string()
@@ -1234,7 +1236,9 @@ async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
     assert_eq!(stand.counts.load(Ordering::SeqCst), 1);
     assert_eq!(stand.queries(b"SELECT DISTINCT Position").len(), 1);
     assert!(stand.inserts_into("observation_events").is_empty());
-    assert_eq!(stand.queries(b"SELECT (SELECT count()").len(), 3);
+    // The startup check, then the attempt's check until ClickHouse no longer holds it.
+    assert_eq!(stand.queries(b"SELECT (SELECT count()").len(), 1);
+    assert_eq!(stand.queries(b"SELECT (toUnixTimestamp64Milli").len(), 2);
     // Re-submit before any eviction. The original group had no receipt.
     *stand.older_seeds.lock().unwrap() = vec![hex::encode_upper([11u8; 16])];
     let resent = sender
@@ -4304,8 +4308,11 @@ async fn a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_on
     let db = direct.database.clone();
     observation_tables(&admin).await;
     let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    // A request lost without an answer holds its seed until its deadline, the insert timeout.
+    const TIMEOUT: Duration = Duration::from_secs(5);
     let relayed = Settings {
         endpoint,
+        timeout: TIMEOUT,
         ..direct.clone()
     };
     const BYTES: usize = 64 << 20;
@@ -4381,9 +4388,10 @@ async fn a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_on
         relay.release(commits);
         within(resend).await.unwrap();
         let acknowledged = now_micros();
+        let bound = u64::try_from((TIMEOUT + Duration::from_secs(5)).as_micros()).unwrap();
         assert!(
-            acknowledged - released < 5_000_000,
-            "B finishes within 5 s of A's insert ending"
+            acknowledged - released < bound,
+            "B finishes within the insert timeout and 5 s of A's insert ending"
         );
         assert_eq!(positions(seed).await, "102\t102", "every position once");
         assert!(shared.writing.lock().unwrap().is_empty());
@@ -4654,6 +4662,198 @@ async fn a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickho
          sent on at {late}; hold expired at {expired}; B acknowledged at {acknowledged}; \
          events queries since the stop: {queries:?}; 102 rows = 102 positions, no seed held, \
          B's byte bound free"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
+/// Writer A's repair of a batch over 101 record days is held on its way to ClickHouse past A's
+/// 2 s insert timeout, and A's caller is cancelled with A's runtime still running. A's attempt
+/// waits until ClickHouse's clock passes its deadline, then gives the seed back; B repairs the
+/// batch. A's request is then forwarded: ClickHouse refuses it, as it starts after its deadline,
+/// and every position is stored once. A control: an insert ClickHouse rejects outright gives its
+/// seed back at once, without waiting for the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse() {
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let direct = store_settings("past_deadline");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    const BYTES: usize = 64 << 20;
+    const BOTH: &[&str] = &[ONE_INT, UNPUBLISHED];
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = |settings: Settings| {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_bounds(settings, 64, BYTES)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20)))
+                .sharing(shared.clone()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let a = writer(Settings {
+        endpoint,
+        timeout: TIMEOUT,
+        ..direct.clone()
+    });
+    let b = writer(direct.clone());
+    within(store_typed(a.clone(), with_a_later_definition(74), BOTH)).await;
+    within(store_typed(b.clone(), with_a_later_definition(75), BOTH)).await;
+    let positions = |seed: u8| {
+        let admin = admin.clone();
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT count(), uniqExact(Position) FROM {db}.observation_events \
+                     WHERE BatchSeed = unhex(repeat('{seed:02x}', 16)) FORMAT TSV",
+                    db = admin.database()
+                ))
+                .await
+                .unwrap()
+                .trim()
+                .to_string()
+        }
+    };
+
+    // Positions 0 and 1 are stored, so A's first repair insert holds positions 2 to 100.
+    let batch = with_a_later_definition(76);
+    let store_all_but = |kept: std::collections::HashSet<u16>| {
+        let rows = checked_with(&batch, BOTH)
+            .missing_event_rows(&(0..=101).filter(|p| !kept.contains(p)).collect())
+            .unwrap();
+        let admin = admin.clone();
+        async move {
+            admin
+                .insert_direct("observation_events", &EVENT_COLUMNS, false, rows.into())
+                .await
+                .unwrap()
+        }
+    };
+    store_all_but([0, 1].into_iter().collect()).await;
+    shared.done.lock().unwrap().insert([76; 16]);
+    relay.hold_requests(0, 1);
+    let repair = tokio::spawn(store_typed(a.clone(), batch.clone(), BOTH));
+    until(|| relay.holding() == 1).await;
+    let held = now_micros();
+    repair.abort();
+    assert!(repair.await.unwrap_err().is_cancelled());
+    // Position 2 is stored meanwhile, so B's repair body differs from A's and block
+    // deduplication cannot drop A's request if it commits.
+    store_all_but([2].into_iter().collect()).await;
+    let resend = tokio::spawn(store_typed(b.clone(), batch, BOTH));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        shared.writing.lock().unwrap().contains(&[76; 16]),
+        "A holds the seed before its deadline"
+    );
+    assert!(!resend.is_finished());
+    within(resend).await.unwrap();
+    let acknowledged = now_micros();
+    assert_eq!(positions(76).await, "102\t102", "B repaired the batch");
+    let forwarded = now_micros();
+    relay.release(true);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        positions(76).await,
+        "102\t102",
+        "A's late request stores nothing"
+    );
+    let mut refused = String::new();
+    for _ in 0..50 {
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        refused = admin
+            .select(&format!(
+                "SELECT query_id, type, toUnixTimestamp64Micro(query_start_time_microseconds), \
+                 exception_code FROM system.query_log \
+                 WHERE type != 'QueryStart' AND query_id LIKE 'struct-observations-%' \
+                 AND position(exception, 'started after its deadline') > 0 \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {forwarded} \
+                 AND position(query, '{db}') > 0 FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        if !refused.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        refused.lines().count(),
+        1,
+        "ClickHouse refused A's request: {refused}"
+    );
+    assert_eq!(positions(76).await, "102\t102");
+
+    // Control: an outright rejection gives the seed back without waiting for the deadline.
+    admin
+        .select(&format!(
+            "ALTER TABLE {db}.observation_events ADD CONSTRAINT no_seed_73 \
+             CHECK BatchSeed != unhex(repeat('49', 16))"
+        ))
+        .await
+        .unwrap();
+    shared.done.lock().unwrap().insert([73; 16]);
+    let rejected = with_a_later_definition(73);
+    let released_before = shared.released.lock().unwrap().len();
+    let refusing = tokio::spawn(store_typed(a.clone(), rejected.clone(), BOTH));
+    let since = now_micros();
+    let mut answered = 0;
+    for _ in 0..100 {
+        admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+        let text = admin
+            .select(&format!(
+                "SELECT count() FROM system.query_log WHERE type = 'ExceptionWhileProcessing' \
+                 AND query_id LIKE 'struct-observations-%' AND has(databases, '{db}') \
+                 AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since}"
+            ))
+            .await
+            .unwrap();
+        answered = text.trim().parse().unwrap();
+        if answered > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(answered > 0, "ClickHouse rejected the insert");
+    refusing.abort();
+    assert!(refusing.await.unwrap_err().is_cancelled());
+    let cancelled = Instant::now();
+    until(|| shared.released.lock().unwrap()[released_before..].contains(&[73; 16])).await;
+    let gave_back = cancelled.elapsed();
+    assert!(
+        gave_back < TIMEOUT,
+        "given back without waiting for the deadline: {gave_back:?}"
+    );
+    assert_eq!(positions(73).await, "0\t0");
+    admin
+        .select(&format!(
+            "ALTER TABLE {db}.observation_events DROP CONSTRAINT no_seed_73"
+        ))
+        .await
+        .unwrap();
+    within(store_typed(b.clone(), rejected, BOTH)).await;
+    assert_eq!(positions(73).await, "102\t102");
+    assert!(shared.writing.lock().unwrap().is_empty());
+    for writer in [&a, &b] {
+        drop(within(writer.clickhouse.reserve(BYTES)).await.unwrap());
+    }
+    writeln!(
+        std::io::stdout().lock(),
+        "held past its deadline: A's request held at {held}; B acknowledged at {acknowledged} \
+         ({} ms later) with 102 = 102 positions; A's request forwarded at {forwarded} and refused: \
+         {}; still 102 = 102. Outright rejection: seed given back {} ms after the cancel, then \
+         102 = 102 positions; no seed held, byte bounds free",
+        (acknowledged - held) / 1_000,
+        refused.trim(),
+        gave_back.as_millis()
     )
     .unwrap();
     admin

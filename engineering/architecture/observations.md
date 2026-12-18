@@ -234,10 +234,17 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge the destination buffer while copying a group. If there is no room, restore each batch's
   header in its original allocation and send it individually.
-- Each events insert attempt carries a `query_id` of its own. On a lost acknowledgement, wait
-  until ClickHouse holds that attempt neither running (`system.processes`) nor queued
-  (`system.asynchronous_inserts`) before checking stored positions: a later partition can still be
-  committing. Other inserts into the table, this writer's or another's, do not hold the wait up.
+- Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
+  and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, so
+  ClickHouse refuses the whole request (code 395) if it starts the query after the deadline, the
+  send time plus the insert timeout. On a result ClickHouse did not give (a timeout or a lost
+  connection), wait until ClickHouse's clock is past the deadline and it holds the attempt neither
+  running (`system.processes`) nor queued (`system.asynchronous_inserts`) before checking stored
+  positions: a later partition can still be committing, and a request held up on its way can
+  still arrive, but stores nothing once refused. After an answer from ClickHouse, wait only for
+  the attempt to leave. Other inserts into the table, this writer's or another's, do not hold the
+  wait up. A difference between the writer's and ClickHouse's clocks larger than the insert
+  timeout makes every attempt refused, which shows as repeated code 395 errors.
   If some positions
   committed, each producer repairs just its missing rows under the group's byte reservation.
   When nothing committed, retry the same body. ClickHouse 26.6 can answer a retry that it fully
@@ -311,7 +318,8 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_seed_taken_alone_after_failed_and_miscounted_answers_is_stored_once_in_clickhouse`,
 `a_cold_shared_writer_waits_for_a_stopped_writers_insert_then_repairs_only_the_gap`,
 `a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
-`a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse` and
+`a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
+`a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse` and
 `an_insert_the_writer_gave_up_on_is_waited_for_until_clickhouse_finishes_it`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
