@@ -110,7 +110,7 @@ Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host a
 second, three runs each way: with the statistics off, every run took the whole load against none
 before, and merges cost 1.5 to 1.7 µs of CPU per event against 2.1 to 2.2. Over a further 15
 minutes of the same insert load, reads were no slower: a trace lookup, a one-hour filtered count
-and a five-minute monitor query read the same number of rows and parts, and their median latencies
+and a five-minute monitor query read comparable numbers of rows and parts, and their median latencies
 were the same or lower.
 
 ## Configuration
