@@ -110,8 +110,8 @@ With Kafka, the step also makes Struct's topics if they are missing, and the lin
 To upgrade:
 
 1. Back up, as above.
-2. Build the new image, from the new version of this repository, as in the
-   [quick start](quick-start.md#1-build-the-image).
+2. Get the new image: pull its new version and tag it `struct`, or build it from the new version
+   of this repository, as in the [quick start](quick-start.md#1-get-the-image).
 3. Remove the old container and start the new image with the same volume and settings. For the
    all-in-one way:
 
