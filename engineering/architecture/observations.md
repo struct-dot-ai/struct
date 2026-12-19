@@ -476,8 +476,8 @@ Verified by: [typed.rs](../../crates/struct-observations/src/typed.rs)
 See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused` and
 `wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_in_clickhouse`: two wide
 batches arriving together are stored in one RowBinary insert beside the narrow batch's Native
-insert, each position once, and a lost answer to the joined insert acknowledges neither batch until
-the insert sent again is answered.
+insert, each position once. A lost answer leaves both batches unacknowledged until the attempt has
+settled and stored positions confirm every row, or any missing rows have been repaired.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 

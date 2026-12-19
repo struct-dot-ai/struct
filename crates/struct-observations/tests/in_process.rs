@@ -7909,9 +7909,9 @@ fn unusable_wide_events(seed: u8, widths: &[usize]) -> (Vec<u8>, Vec<String>, Ve
 /// wide batches are stored in one RowBinary insert of both batches' rows as written, the narrow one
 /// in its own `Native` insert, each position once with exact head and tail values and states, and
 /// each batch acknowledged once stored. When the answer to a joined wide insert is lost after
-/// ClickHouse stored it, neither batch is acknowledged until a second attempt is answered, and
-/// nothing is stored twice; a batch delivered again stores nothing more, and the whole 16 MiB
-/// budget is free once the consumer drains.
+/// ClickHouse stored it, neither batch is acknowledged until the attempt has settled and the stored
+/// positions confirm every row, and nothing is stored twice; a batch delivered again stores nothing
+/// more, and the whole 16 MiB budget is free once the consumer drains.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_in_clickhouse() {
@@ -8044,7 +8044,8 @@ async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_i
     assert_eq!(sent, ["Native\t2", "RowBinary\t7"]);
 
     // The answer to the next joined wide insert is lost after ClickHouse stored it: neither batch
-    // is acknowledged until the insert sent again is answered, and each row is stored once.
+    // is acknowledged until the attempt has settled and the stored positions confirm every row,
+    // and each row is stored once.
     relay.arm(1);
     let c_ack = tokio::spawn(
         sender
