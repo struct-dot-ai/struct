@@ -7,8 +7,8 @@ The [quick start](quick-start.md) runs everything in one container. This page co
 when Struct runs for real: where the databases live, the volume, ports, health checks, stopping and
 starting.
 
-The examples use an image named `struct`, built as the [quick start](quick-start.md#1-build-the-image)
-shows.
+The examples use an image named `struct`, pulled or built as the
+[quick start](quick-start.md#1-get-the-image) shows.
 
 ## Three ways to run the image
 
