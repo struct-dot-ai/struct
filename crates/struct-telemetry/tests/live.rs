@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, ClickHouse, Config, Connection, Error, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -453,7 +453,7 @@ async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_ma
 /// A numeric array parameter over the URL budget that is not one whole array, its closing bracket
 /// missing or doubled, fails, alone and joined by `arrayConcat` with a whole array the statement
 /// also reads on its own: never an empty or partial answer. Correctly closed, the same arrays
-/// return every element.
+/// return every element, and so does a long String array whose items hold brackets in quotes.
 #[tokio::test]
 #[ignore]
 async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_reading_empty() {
@@ -480,10 +480,17 @@ async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_rea
     let clickhouse = clickhouse();
     for bad in [format!("[{items}"), format!("[{items}]]")] {
         let settings = [("param_p", bad.as_str()), ("param_v", sibling.as_str())];
+        // Left in the URL as it is, the parameter makes the request too long to send.
         let answer = clickhouse.text(alone, &settings).await;
-        assert!(answer.is_err(), "alone: {answer:?}");
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "alone: {answer:?}"
+        );
         let answer = clickhouse.rows::<Read>(joined, &settings).await;
-        assert!(answer.is_err(), "joined: {answer:?}");
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "joined: {answer:?}"
+        );
     }
     let settings = [("param_p", whole.as_str()), ("param_v", sibling.as_str())];
     assert_eq!(clickhouse.text(alone, &settings).await.unwrap(), "12000\n");
@@ -495,6 +502,27 @@ async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_rea
             joined: expected,
             has: 1
         }]
+    );
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Strings {
+        strings: Vec<String>,
+    }
+    let quoted: Vec<String> = (0..8_000).map(|n| format!("x]{n}[")).collect();
+    let spelled = format!(
+        "[{}]",
+        quoted
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let settings = [("param_q", spelled.as_str()), ("param_r", "[']', '[']")];
+    let sql = "SELECT arrayConcat({q:Array(String)}, {r:Array(String)}) AS strings";
+    assert_ne!(ClickHouse::text_bytes(sql, &settings), sql.len());
+    let strings = [quoted, vec!["]".into(), "[".into()]].concat();
+    assert_eq!(
+        clickhouse.rows::<Strings>(sql, &settings).await.unwrap(),
+        [Strings { strings }]
     );
 }
 
