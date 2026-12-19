@@ -277,7 +277,10 @@ async fn the_api_s_edits_wait_out_the_guard_a_check_holds() {
     );
     assert!(silenced_until.is_string(), "{silenced_until}");
     let ended = send(&app, "DELETE", &silence, Value::Null).await;
-    assert_eq!(ended.json(), Some(json!({"unsilenced": true})));
+    assert_eq!(
+        ended.json(),
+        Some(json!({"unsilenced": true, "ended": true}))
+    );
 
     // The guard is the monitor's own: a check of another monitor holds nothing here up.
     let guard = checks

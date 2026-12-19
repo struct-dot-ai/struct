@@ -73,7 +73,7 @@ jobs:
           if-no-files-found: error
 
   native:
-    needs: [checks, fallback]
+    needs: checks
     if: toJSON(inputs.python) != 'false'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -85,10 +85,7 @@ jobs:
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, arch: aarch64, platform: manylinux_2_28 }
           - { name: musllinux-x86_64, runner: ubuntu-latest, arch: x86_64, platform: musllinux_1_2 }
           - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, arch: aarch64, platform: musllinux_1_2 }
-          - { name: macos-arm64, runner: macos-15 }
-          # Build and test the Intel wheel on Intel hardware.
-          - { name: macos-x86_64, runner: macos-15-intel }
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -191,6 +188,23 @@ jobs:
           path: /tmp/repo/sdks/native/native/dist/*.whl
           if-no-files-found: error
 
+  # Macs are scarce: each macOS job starts only after the same work passes on Linux,
+  # so a change that fails there never holds a Mac. These jobs repeat the Linux job's steps.
+  native-macos:
+    name: native (${{ matrix.name }}, ${{ matrix.runner }})
+    needs: [fallback, native]
+    if: toJSON(inputs.python) != 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15, arch: '', platform: '' }
+          # Build and test the Intel wheel on Intel hardware.
+          - { name: macos-x86_64, runner: macos-15-intel, arch: '', platform: '' }
+    steps: *native-steps
+
   verify:
     needs: [fallback, native]
     runs-on: ${{ matrix.runner }}
@@ -281,7 +295,7 @@ jobs:
           EOF
 
   check-dist:
-    needs: [fallback, native]
+    needs: [fallback, native, native-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -368,16 +382,13 @@ jobs:
         include:
           - { name: musllinux-x86_64, runner: ubuntu-latest, python: '3.12', image: 'alpine:3.22', interpreter: /usr/bin/python3 }
           - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, python: '3.12', image: 'alpine:3.22', interpreter: /usr/bin/python3 }
-          - { name: macos-x86_64, runner: macos-15-intel, python: '3.12' }
           # CPython 3.13 on musl: Docker's python.org build, which ships its headers.
           - { name: musllinux-x86_64-cp313, runner: ubuntu-latest, python: '3.13', image: 'python:3.13-alpine', interpreter: /usr/local/bin/python3 }
           - { name: musllinux-aarch64-cp313, runner: ubuntu-24.04-arm, python: '3.13', image: 'python:3.13-alpine', interpreter: /usr/local/bin/python3 }
-          - { name: macos-x86_64-cp313, runner: macos-15-intel, python: '3.13' }
           # CPython 3.14 likewise; the image's current 3.14 is past the 3.14.5 minimum.
           - { name: musllinux-x86_64-cp314, runner: ubuntu-latest, python: '3.14', image: 'python:3.14-alpine', interpreter: /usr/local/bin/python3 }
           - { name: musllinux-aarch64-cp314, runner: ubuntu-24.04-arm, python: '3.14', image: 'python:3.14-alpine', interpreter: /usr/local/bin/python3 }
-          - { name: macos-x86_64-cp314, runner: macos-15-intel, python: '3.14' }
-    steps:
+    steps: &qualify-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -421,6 +432,23 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: uv==0.13.5
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           sh sdks/native/scripts/qualify_platform.sh "$PYTHON"
+
+  qualify-macos:
+    name: qualify (${{ matrix.name }}, ${{ matrix.runner }}, ${{ matrix.python }})
+    needs: qualify
+    if: toJSON(inputs.python) != 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-x86_64, runner: macos-15-intel, python: '3.12', image: '', interpreter: '' }
+          - { name: macos-x86_64-cp313, runner: macos-15-intel, python: '3.13', image: '', interpreter: '' }
+          - { name: macos-x86_64-cp314, runner: macos-15-intel, python: '3.14', image: '', interpreter: '' }
+    steps: *qualify-steps
 
   ruby-tests:
     needs: checks
@@ -535,11 +563,7 @@ jobs:
           - { name: aarch64-linux-musl, runner: ubuntu-24.04-arm, image: alpine, expect: native }
           # Ruby without a platform gem for it takes the generic gem.
           - { name: generic, runner: ubuntu-latest, image: bookworm, expect: generic }
-        # Macs are scarce, so each Mac checks every minor in turn, each with its own Ruby.
-        include:
-          - { ruby: all, target: { name: arm64-darwin, runner: macos-15, expect: native } }
-          - { ruby: all, target: { name: x86_64-darwin, runner: macos-15-intel, expect: native } }
-    steps:
+    steps: &verify-gems-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -631,10 +655,24 @@ jobs:
           path: receipts/lock/
           if-no-files-found: error
 
+  verify-gems-macos:
+    name: verify (${{ matrix.target.name }}, Ruby ${{ matrix.ruby }})
+    needs: verify-gems
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each Mac checks every minor in turn, each with its own Ruby.
+        include:
+          - { ruby: all, target: { name: arm64-darwin, runner: macos-15, image: '', expect: native } }
+          - { ruby: all, target: { name: x86_64-darwin, runner: macos-15-intel, image: '', expect: native } }
+    steps: *verify-gems-steps
+
   # An app's lockfile written on a Mac must install unchanged on Linux, frozen as in deployment.
   lockfile:
     name: macOS lockfiles on Linux (${{ matrix.target.runner }} ${{ matrix.target.image }}, Ruby ${{ matrix.ruby }})
-    needs: verify-gems
+    needs: verify-gems-macos
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 15
     strategy:
@@ -709,7 +747,7 @@ jobs:
           exit "$failed"
 
   receipt:
-    needs: [ruby-tests, verify-gems, lockfile]
+    needs: [ruby-tests, verify-gems, verify-gems-macos, lockfile]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

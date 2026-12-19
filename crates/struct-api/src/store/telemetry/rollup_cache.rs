@@ -1,10 +1,19 @@
 //! One catalog per reader. A weak reference lets other requests join the three reads without
 //! keeping them alive after the last waiting request has timed out or been cancelled.
+//!
+//! A dashboard viewer's read ([`RollupCache::get_within`]) joins no other request's reads, and none
+//! joins its own: a kept catalog before its recheck answers it with no read; otherwise it sends the
+//! three itself, each under its read budget and within its call, as the hosted service reads a cold
+//! catalog for such a read (`ReadBudget.reader`). Like a refresh, it takes the kept catalog out
+//! while it reads: a whole read is kept for every request after it, and a read its budget stops
+//! keeps nothing, so the next request reads the catalog again.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::{BoxFuture, FutureExt, WeakShared};
+use struct_ql::errors::Refusal;
+use struct_ql::limits::{budget_stop, deadline_settings, BudgetLimit, ReadBudget};
 use struct_ql::rollups::{catalog_from_rows, catalog_reads_in, RollupSpec};
 use struct_ql::{ReadRequest, Row};
 use tokio::time::Instant;
@@ -18,6 +27,14 @@ const KEPT: Duration = Duration::from_secs(60);
 /// probes while the old answer can still be used. No timers or reads when there is no traffic.
 const RECHECK: Duration = Duration::from_secs(50);
 const BUSY_PAUSE: Duration = Duration::from_secs(2);
+
+/// Why a dashboard viewer's read has no catalog ([`RollupCache::get_within`]): its budget stopped one
+/// of the three reads, which is the read's own stop, or a failure's code can't be read as the hosted
+/// service reads it.
+pub(super) enum CatalogStop {
+    Budget(BudgetLimit),
+    Unreadable(Refusal),
+}
 
 struct Catalog {
     started: Instant,
@@ -107,26 +124,100 @@ impl RollupCache {
         }
     }
 
+    /// A dashboard viewer's read of the catalog, under `budget` and within `deadline`, the end of
+    /// its call: the kept catalog before its recheck, with no read; otherwise its own three reads
+    /// ([`read`]), which no other request joins. Like a refresh, it takes the kept catalog out while
+    /// it reads and puts back only what it read: a capacity refusal can reuse verified coverage as a
+    /// refresh's can, and a stop at the budget, or a failure whose code can't be read, keeps nothing.
+    pub(super) async fn get_within(
+        &self,
+        reader: &dyn TelemetryReader,
+        budget: &ReadBudget,
+        deadline: Instant,
+    ) -> Result<Vec<RollupSpec>, CatalogStop> {
+        let previous = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(kept) = state.kept.as_ref().filter(|k| Instant::now() < k.recheck) {
+                return Ok(kept.answer("hit"));
+            }
+            state.kept.take()
+        };
+        match read(reader, previous, Some((budget, deadline))).await {
+            Ok(Some(catalog)) => {
+                let answer = catalog.answer("miss");
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).kept = Some(catalog);
+                Ok(answer)
+            }
+            Ok(None) => {
+                rollup_log::catalog("miss", "busy", None);
+                Ok(Vec::new())
+            }
+            Err(stop) => {
+                rollup_log::catalog("miss", "stopped", None);
+                Err(stop)
+            }
+        }
+    }
+
     async fn refresh(self, reader: Arc<dyn TelemetryReader>, previous: Option<Catalog>) {
-        let catalog = read(reader.as_ref(), previous).await;
+        // Only a read under a budget stops at one.
+        let catalog = read(reader.as_ref(), previous, None).await.unwrap_or(None);
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.running = None;
         state.kept = catalog;
     }
 }
 
-/// None for a capacity refusal without reusable coverage. Never negative-cache that refusal.
-async fn read(reader: &dyn TelemetryReader, previous: Option<Catalog>) -> Option<Catalog> {
+/// The three reads, each with its own limits; for a dashboard viewer's read, `within` its budget and
+/// the end of its call: each then carries the budget's limits, its rows too (a statement read for no
+/// one query keeps them, `ReadBudget.query_settings`), its time cut to what is left of the call, and
+/// is bounded by that end (`ReadBudget.reader`); one with less than a second left isn't sent. A read
+/// the budget's time or rows stopped, or the call's end, is `Err`, as is a failure whose code can't
+/// be read. None for a capacity refusal without reusable coverage. Never negative-cache that refusal.
+async fn read(
+    reader: &dyn TelemetryReader,
+    previous: Option<Catalog>,
+    within: Option<(&ReadBudget, Instant)>,
+) -> Result<Option<Catalog>, CatalogStop> {
     let started = Instant::now();
     let mut answers = Vec::new();
     for (sql, settings) in catalog_reads_in(reader.scope()) {
+        let settings = match within {
+            None => settings,
+            Some((budget, deadline)) => {
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64();
+                deadline_settings(
+                    &budget.query_settings(&settings, None),
+                    left,
+                    budget.call_seconds,
+                )
+                .map_err(|_| CatalogStop::Budget(BudgetLimit::Time))?
+            }
+        };
         let request = ReadRequest {
             sql,
             parameters: Vec::new(),
             settings,
         };
         // Never wait for room or retry an advisory read at the login's query cap.
-        match room::advisory(reader.query(&request)).await {
+        let answer = room::advisory(reader.query(&request));
+        let answer = match within {
+            None => answer.await,
+            Some((_, deadline)) => tokio::time::timeout_at(deadline, answer)
+                .await
+                .map_err(|_| CatalogStop::Budget(BudgetLimit::Time))?,
+        };
+        if let (Some(_), Err(failure)) = (within, &answer) {
+            // Raised directly, as the hosted catalog read raises it: no query run sent it.
+            if let Some(limit) =
+                budget_stop(&failure.error, None).map_err(CatalogStop::Unreadable)?
+            {
+                return Err(CatalogStop::Budget(limit));
+            }
+        }
+        match answer {
             Ok(rows) => answers.push(rows),
             Err(failure) if failure.busy => {
                 let now = Instant::now();
@@ -137,14 +228,14 @@ async fn read(reader: &dyn TelemetryReader, previous: Option<Catalog>) -> Option
                     // and source cutovers. Never extend coverage to the current time.
                     previous.recheck = (now + BUSY_PAUSE).min(previous.expires());
                     previous.result = "reused";
-                    return Some(previous);
+                    return Ok(Some(previous));
                 }
                 tracing::warn!(error = %failure.logged, "the rollup catalog could not be read; queries read raw rows");
-                return None;
+                return Ok(None);
             }
             Err(failure) => {
                 tracing::warn!(error = %failure.logged, "the rollup catalog could not be read; queries read raw rows");
-                return Some(Catalog::empty("read_error"));
+                return Ok(Some(Catalog::empty("read_error")));
             }
         }
     }
@@ -165,7 +256,7 @@ async fn read(reader: &dyn TelemetryReader, previous: Option<Catalog>) -> Option
             Catalog::empty("invalid")
         }
     };
-    Some(catalog)
+    Ok(Some(catalog))
 }
 
 #[cfg(test)]

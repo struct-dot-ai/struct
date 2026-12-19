@@ -22,7 +22,7 @@ use crate::compile::backend::CompileRequest;
 use crate::compile::decode::{as_datetime, surface};
 use crate::compile::observation::{
     check_capture_metadata_of, span_metadata, typed_event_metadata, Contribution,
-    ObservationCatalog, TypedRead, CAPTURE_METADATA, CAPTURE_REFS,
+    ObservationCatalog, States, TypedRead, CAPTURE_METADATA, CAPTURE_REFS,
 };
 use crate::compile::raw::{observation_side, source_where};
 use crate::compile::runner::Runner;
@@ -68,19 +68,26 @@ fn row_content(signal: Signal) -> Option<&'static str> {
     (signal == Signal::Traces).then_some("lower(hex(cityHash64(*)))")
 }
 
-/// `results._TYPED_EXTRAS`: typed columns the server needs to build refs and field states.
-fn typed_extras(signal: Signal) -> &'static [&'static str] {
+/// `results._TYPED_EXTRAS`: typed columns the server needs to build refs and field states, with
+/// `TailStates` after `StatePack` when the read has a tail.
+fn typed_extras(signal: Signal, tail: bool) -> Vec<&'static str> {
     match signal {
-        Signal::Logs => &[
-            "EncodingId",
-            "StatePack",
-            "BindingObservationId",
-            "BindingOwner",
-            "BindingRevision",
-            "BatchSeed",
-            "Position",
-        ],
-        _ => &["Contributed", "SpanCompletion"],
+        Signal::Logs => {
+            let mut extras = vec![
+                "EncodingId",
+                "StatePack",
+                "BindingObservationId",
+                "BindingOwner",
+                "BindingRevision",
+                "BatchSeed",
+                "Position",
+            ];
+            if tail {
+                extras.insert(2, "TailStates");
+            }
+            extras
+        }
+        _ => vec!["Contributed", "SpanCompletion"],
     }
 }
 
@@ -555,12 +562,16 @@ fn truncated(value: RowValue) -> RowValue {
 }
 
 fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
-    let malformed = || Refusal::invalid("a typed span contribution must have seven fields");
+    let malformed = || {
+        Refusal::invalid("a typed span contribution must have seven fields, or eight with a tail")
+    };
     let RowValue::Array(fields) = value else {
         return Err(malformed().into());
     };
-    let [position, number, pack, id, owner, revision, done] = fields.as_slice() else {
-        return Err(malformed().into());
+    let (position, number, pack, id, owner, revision, done, tail) = match fields.as_slice() {
+        [p, n, s, i, o, r, d] => (p, n, s, i, o, r, d, None),
+        [p, n, s, i, o, r, d, t] => (p, n, s, i, o, r, d, Some(t)),
+        _ => return Err(malformed().into()),
     };
     let int = |v: &RowValue| {
         v.py_int()
@@ -570,6 +581,10 @@ fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
         creator: int(position)? == 0,
         encoding_id: int(number)?,
         state_pack: int(pack)?,
+        tail_states: match tail {
+            Some(tail) => tail_states(tail, "__x_Contributed")?,
+            None => Vec::new(),
+        },
         observation_id: text_of(id, "BindingObservationId")?,
         owner: if owner.truthy() {
             text_of(owner, "BindingOwner")?
@@ -583,6 +598,21 @@ fn contribution(value: &RowValue) -> Result<Contribution, Fail> {
             "complete".into()
         },
     })
+}
+
+/// The `TailStates` of one typed record: empty when the row has none.
+pub(crate) fn tail_states(value: &RowValue, column: &str) -> Result<Vec<i128>, Fail> {
+    match value {
+        RowValue::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.py_int()
+                    .map_err(|e| Refusal::invalid(format!("column {column}: {}", e.0)).into())
+            })
+            .collect(),
+        v if !v.truthy() => Ok(Vec::new()),
+        _ => Err(Refusal::invalid(format!("column {column} isn't an array")).into()),
+    }
 }
 
 /// `results._typed_metadata`: `struct.capture.refs` and `field_states` of one typed record, in
@@ -628,13 +658,20 @@ fn typed_metadata(
             &text_or_empty("SpanCompletion")?,
         ));
     }
+    let tail = match get("TailStates") {
+        Some(v) => tail_states(v, "__x_TailStates")?,
+        None => Vec::new(),
+    };
     Ok(typed_event_metadata(
         catalog,
         int_or_zero("EncodingId")?,
         &text_or_empty("BindingObservationId")?,
         &text_or_empty("BindingOwner")?,
         int_or_zero("BindingRevision")?,
-        int_or_zero("StatePack")?,
+        States {
+            pack: int_or_zero("StatePack")?,
+            tail: &tail,
+        },
     ))
 }
 
@@ -837,7 +874,7 @@ impl<'q> RawRead<'q> {
                     .any(|s| CAPTURE_METADATA.contains(&metadata_name(s)));
             if metadata {
                 cols.extend(
-                    typed_extras(signal)
+                    typed_extras(signal, typed.tail())
                         .iter()
                         .map(|c| format!("{c} AS __x_{c}")),
                 );
@@ -1452,7 +1489,8 @@ pub(crate) async fn raw(
                             settings: limits.clone(),
                         })
                         .collect();
-                    walk.estimated(runner.estimate(statements).await?)?;
+                    let (rows, seconds) = runner.estimate(statements).await?;
+                    walk.estimated(rows, seconds)?;
                 }
             }
         }

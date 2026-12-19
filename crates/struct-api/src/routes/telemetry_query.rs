@@ -4,9 +4,13 @@
 //!
 //! The request takes `document` and, opt in, `variables`, as the contract's `TelemetryQueryRequest`
 //! has them. The contract's request also has `dashboard`, the dashboard viewer's mark, with which the
-//! hosted route runs a read under the dashboard read budget, without row estimates. This server
-//! ignores the mark, whatever its shape, and a marked read runs as any other: with its row
-//! estimates, and `budgetStop` and `stepWidened` null.
+//! hosted route runs a read under its dashboard read budget, without row estimates. This server's
+//! route ignores the mark, whatever its shape, and a marked read runs as any other: with its row
+//! estimates, and `budgetStop` and `stepWidened` null. [`answer_dashboard_read`], the open core's
+//! dashboard-read operation, answers the same request with the mark honoured: the mark is checked
+//! as the hosted route checks it, and a marked read runs as a dashboard viewer's
+//! ([`crate::store::telemetry::answer_document`]'s module). A caller with a reader for dashboard
+//! reads calls it; the dashboards' own panel reads will too.
 //!
 //! A request that carries `variables` (even an empty list) binds a dashboard's variable selections
 //! into the document's filters before it runs, as the hosted route does
@@ -16,17 +20,25 @@
 //! its tags by the tags it takes, not the kind sent), the document is checked as the models check
 //! it before any selection, and the answer's `boundDocument` is the document that ran.
 
+use std::sync::Arc;
+
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use serde_json::{json, Value};
 use struct_ql::contract::is_name;
 use struct_ql::dashboards::variables::{BindError, Scalar, Selection, SelectionValue};
 use struct_ql::json::ParseFailure;
+use struct_ql::limits::ReadBudget;
 use struct_ql::model_errors::{Loc, ValidationIssue, QUERY_DOC_NAMES};
 use struct_ql::Json;
 
+use tokio::time::Instant;
+
 use crate::error::{json_response, ApiError};
 use crate::server::{Ctx, HandlerFuture};
-use crate::store::telemetry::{answer_document, bind_variables};
+use crate::store::telemetry::query::answer_dashboard_document;
+use crate::store::telemetry::{answer_document, bind_variables, Telemetry, TelemetryReader};
+use crate::time::Clock;
 use crate::validation::{self, Issues, Path};
 
 /// `schemas.telemetry.MAX_QUERY_DOCUMENT_CHARS`.
@@ -54,6 +66,12 @@ const REQUEST_NAMES: [&str; 9] = [
 ];
 /// A selection's own keys (`TelemetryQueryVariable`).
 const SELECTION_KEYS: [&str; 4] = ["name", "field", "multi", "value"];
+/// The dashboard viewer's mark's own keys (`TelemetryQueryDashboard`).
+const MARK_KEYS: [&str; 2] = ["id", "panel"];
+/// `DashboardMarkText`'s longest text.
+const MAX_MARK_CHARS: usize = 200;
+/// `DashboardMarkText`'s pattern: PostgreSQL text holds no NUL.
+const MARK_PATTERN: &str = r"^[^\x00]+$";
 /// The members of a selection's value (`VariableScalar | list[VariableScalar]`), as Pydantic names
 /// them in a place, with each one's error.
 const SCALAR_MEMBERS: [(&str, &str, &str); 4] = [
@@ -82,8 +100,9 @@ fn compact_chars(json: &Json) -> usize {
 }
 
 /// `TelemetryQueryRequest`'s checks of a request without variables: the body, its `document` and
-/// the refused `sql`.
-fn request_document(body: Option<&Value>) -> Result<(), ApiError> {
+/// the refused `sql`; with `mark`, the dashboard viewer's mark too, as it was sent
+/// ([`mark_problems`]).
+fn request_document(body: Option<&Value>, mark: Option<Option<&Json>>) -> Result<(), ApiError> {
     let mut issues = Issues::new();
     let Some(body) = body.filter(|body| !body.is_null()) else {
         issues.missing(&Path::body(), Value::Null);
@@ -123,7 +142,125 @@ fn request_document(body: Option<&Value>) -> Result<(), ApiError> {
             None,
         ),
     }
+    if let (Some(sent), Some(dashboard)) = (mark, fields.get("dashboard")) {
+        for problem in mark_problems(dashboard, sent) {
+            let at = problem
+                .at
+                .iter()
+                .fold(Path::body().key("dashboard"), |at, key| at.key(key));
+            issues.push(problem.kind, &at, problem.msg, problem.input, problem.ctx);
+        }
+    }
     issues.finish()
+}
+
+/// One problem with the dashboard viewer's mark, as Pydantic gives it: its type, the keys under
+/// `dashboard` it is at, its message, its input and its context.
+struct MarkProblem {
+    kind: &'static str,
+    at: Vec<String>,
+    msg: String,
+    input: Value,
+    ctx: Option<Value>,
+}
+
+/// `TelemetryQueryRequest.dashboard`'s checks (`TelemetryQueryDashboard`, strict, no other keys):
+/// the dashboard viewer's mark is null, or an object of an `id` and an optional `panel`, each a
+/// text of 1 to 200 characters without NUL. Its keys' problems come in the model's order, then
+/// each key it doesn't have, in the order `sent` (the mark as it was sent) has them.
+fn mark_problems(mark: &Value, sent: Option<&Json>) -> Vec<MarkProblem> {
+    let mut problems = Vec::new();
+    let fields = match mark {
+        Value::Null => return problems,
+        Value::Object(fields) => fields,
+        other => {
+            problems.push(MarkProblem {
+                kind: "model_attributes_type",
+                at: Vec::new(),
+                msg: "Input should be a valid dictionary or object to extract fields from".into(),
+                input: other.clone(),
+                ctx: None,
+            });
+            return problems;
+        }
+    };
+    match fields.get("id") {
+        None => problems.push(MarkProblem {
+            kind: "missing",
+            at: vec!["id".into()],
+            msg: "Field required".into(),
+            input: mark.clone(),
+            ctx: None,
+        }),
+        Some(id) => problems.extend(mark_text("id", id)),
+    }
+    if let Some(panel) = fields.get("panel").filter(|panel| !panel.is_null()) {
+        problems.extend(mark_text("panel", panel));
+    }
+    let keys: Vec<&str> = match sent {
+        Some(Json::Object(items)) => items.iter().map(|(key, _)| key.as_str()).collect(),
+        _ => fields.keys().map(String::as_str).collect(),
+    };
+    // A key sent twice is listed once, where it was first sent, with the value sent last: the body
+    // as read (`struct_ql::Json`) and `fields` each hold a key once.
+    for key in keys.into_iter().filter(|key| !MARK_KEYS.contains(key)) {
+        if let Some(value) = fields.get(key) {
+            problems.push(MarkProblem {
+                kind: "extra_forbidden",
+                at: vec![key.to_owned()],
+                msg: "Extra inputs are not permitted".into(),
+                input: value.clone(),
+                ctx: None,
+            });
+        }
+    }
+    problems
+}
+
+/// `DashboardMarkText`, strictly: a text of 1 to 200 characters that matches [`MARK_PATTERN`], or
+/// its first problem.
+fn mark_text(key: &str, value: &Value) -> Option<MarkProblem> {
+    let problem = |kind: &'static str, msg: String, ctx: Option<Value>| MarkProblem {
+        kind,
+        at: vec![key.to_owned()],
+        msg,
+        input: value.clone(),
+        ctx,
+    };
+    let Value::String(text) = value else {
+        return Some(problem(
+            "string_type",
+            "Input should be a valid string".into(),
+            None,
+        ));
+    };
+    let length = text.chars().count();
+    if length < 1 {
+        Some(problem(
+            "string_too_short",
+            "String should have at least 1 character".into(),
+            Some(json!({ "min_length": 1 })),
+        ))
+    } else if length > MAX_MARK_CHARS {
+        Some(problem(
+            "string_too_long",
+            format!("String should have at most {MAX_MARK_CHARS} characters"),
+            Some(json!({ "max_length": MAX_MARK_CHARS })),
+        ))
+    } else if text.contains('\0') {
+        Some(problem(
+            "string_pattern_mismatch",
+            format!("String should match pattern '{MARK_PATTERN}'"),
+            Some(json!({ "pattern": MARK_PATTERN })),
+        ))
+    } else {
+        None
+    }
+}
+
+/// The body as it was sent, when this server can read it exactly ([`body_as_sent`]).
+fn sent(raw_body: &[u8]) -> Option<Json> {
+    Json::parse_typed(std::str::from_utf8(raw_body).ok()?).ok()
 }
 
 /// The body as it was sent: its keys in their order and its numbers as written, read again from its
@@ -437,9 +574,14 @@ fn selection(item: &Json, loc: &[Loc], problems: &mut Problems) -> Option<Select
 }
 
 /// `TelemetryQueryRequest`'s checks of a request with variables (`_check_envelope`, then its
-/// fields in order; the dashboard mark is not checked, as this server ignores it): the document
-/// and the selections, or the problems, in the hosted route's order.
-fn opt_in_request(body: &Json) -> Result<(Json, Vec<Selection>), Vec<ValidationIssue>> {
+/// fields in order): the document and the selections, or the problems, in the hosted route's order.
+/// The dashboard viewer's mark is checked last, given as `mark` (as read with the request's other
+/// checks, its keys sorted: [`mark_problems`]); without it, it is not checked, as this server's
+/// route ignores it.
+fn opt_in_request(
+    body: &Json,
+    mark: Option<&Value>,
+) -> Result<(Json, Vec<Selection>), Vec<ValidationIssue>> {
     let mut problems = Problems::default();
     let root = vec![key("body")];
     if body.get("sql").is_some() {
@@ -500,6 +642,13 @@ fn opt_in_request(body: &Json) -> Result<(Json, Vec<Selection>), Vec<ValidationI
         }
         _ => problems.push("list_type", variables, "Input should be a valid list"),
     }
+    if let Some(mark) = mark {
+        for problem in mark_problems(mark, body.get("dashboard")) {
+            let mut loc = at(&root, key("dashboard"));
+            loc.extend(problem.at.iter().map(|part| key(part)));
+            problems.push(problem.kind, loc, problem.msg);
+        }
+    }
     match document {
         Some(document) if problems.0.is_empty() => Ok((document.clone(), selections)),
         _ => Err(problems.0),
@@ -532,28 +681,49 @@ fn bound_document(
     }
 }
 
+/// The request's document, checked as `TelemetryQueryRequest` checks it, with the selections it
+/// carries bound; with `mark`, the dashboard viewer's mark is checked too. `Err` inside: the hosted
+/// route's 422.
+fn checked_document(
+    body: Option<&Value>,
+    raw_body: &[u8],
+    mark: bool,
+) -> Result<Result<Json, Response>, ApiError> {
+    let fields = match body {
+        Some(Value::Object(fields)) => Some(fields),
+        _ => None,
+    };
+    if fields.is_some_and(|fields| fields.contains_key("variables")) {
+        let sent = body_as_sent(raw_body)?;
+        let marked = fields
+            .and_then(|fields| fields.get("dashboard"))
+            .filter(|_| mark);
+        let (document, selections) = match opt_in_request(&sent, marked) {
+            Ok(checked) => checked,
+            Err(problems) => {
+                return Ok(Err(unprocessable(&input_free(
+                    &problems,
+                    &REQUEST_NAMES,
+                    &[],
+                ))))
+            }
+        };
+        return bound_document(&document, &selections);
+    }
+    let sent_body = mark.then(|| sent(raw_body));
+    let sent_mark = sent_body
+        .as_ref()
+        .map(|sent| sent.as_ref().and_then(|sent| sent.get("dashboard")));
+    request_document(body, sent_mark)?;
+    document_as_sent(raw_body).map(Ok)
+}
+
 /// `POST /api/telemetry/query`.
 pub(crate) fn query_telemetry(ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
-        let carries_variables = matches!(
-            ctx.body.as_ref(),
-            Some(Value::Object(fields)) if fields.contains_key("variables")
-        );
-        let document = if carries_variables {
-            let body = body_as_sent(&ctx.raw_body)?;
-            let (document, selections) = match opt_in_request(&body) {
-                Ok(checked) => checked,
-                Err(problems) => {
-                    return Ok(unprocessable(&input_free(&problems, &REQUEST_NAMES, &[])))
-                }
-            };
-            match bound_document(&document, &selections)? {
-                Ok(bound) => bound,
-                Err(refused) => return Ok(refused),
-            }
-        } else {
-            request_document(ctx.body.as_ref())?;
-            document_as_sent(&ctx.raw_body)?
+        let document = match checked_document(ctx.body.as_ref(), &ctx.raw_body, false)? {
+            Ok(document) => document,
+            Err(refused) => return Ok(refused),
         };
         let telemetry = ctx.app.telemetry().cloned().ok_or_else(|| {
             tracing::error!("telemetry is not configured: the server was built without a reader");
@@ -566,6 +736,61 @@ pub(crate) fn query_telemetry(ctx: Ctx) -> HandlerFuture {
     })
 }
 
+/// The open core's dashboard-read operation: `POST /api/telemetry/query`'s answer to `body` (as
+/// read, `None` when empty) and `raw_body` (as sent), with the dashboard viewer's mark honoured, as
+/// the hosted route answers it.
+///
+/// The request is checked as [`query_telemetry`] checks it, and its mark as the hosted route checks
+/// it: null, or an object of an `id` and an optional `panel`, each a text of 1 to 200 characters
+/// without NUL, and no other key; a request with variables lists its problems without the values
+/// sent. A read the request doesn't mark is answered as [`query_telemetry`] answers it. A marked
+/// read runs as a dashboard viewer's ([`crate::store::telemetry::answer_document`]'s module): its
+/// run's own reads through `lane`, which must read `telemetry`'s own scope, everything else it reads
+/// through `telemetry`, with its caches, under `budget`, the dashboard read budget, counted from
+/// `started`, when the read began. The budget sets each statement's seconds and the rows a traces or
+/// logs statement reads, the whole read's seconds, and so the wait for room (what the read's
+/// seconds leave after a whole statement), and every message that names a limit names its numbers;
+/// [`struct_ql::limits::DASHBOARD_READ_BUDGET`] is the standard one. `installation` is what a
+/// result's cursor is bound to.
+#[allow(clippy::too_many_arguments)]
+pub async fn answer_dashboard_read(
+    telemetry: &Telemetry,
+    lane: Arc<dyn TelemetryReader>,
+    budget: ReadBudget,
+    clock: Arc<dyn Clock>,
+    installation: &str,
+    body: Option<&Value>,
+    raw_body: &[u8],
+    started: Instant,
+) -> Response {
+    let answered = async {
+        let marked = matches!(
+            body,
+            Some(Value::Object(fields)) if fields.get("dashboard").is_some_and(|mark| !mark.is_null())
+        );
+        let document = match checked_document(body, raw_body, true)? {
+            Ok(document) => document,
+            Err(refused) => return Ok(refused),
+        };
+        let answer = if marked {
+            answer_dashboard_document(
+                telemetry,
+                lane.as_ref(),
+                budget,
+                clock,
+                installation,
+                document,
+                started,
+            )
+            .await?
+        } else {
+            answer_document(telemetry, clock, installation, document).await?
+        };
+        Ok::<_, ApiError>(json_response(StatusCode::OK, &answer))
+    };
+    answered.await.unwrap_or_else(IntoResponse::into_response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,7 +800,7 @@ mod tests {
     }
 
     fn answer(text: &str) -> Value {
-        match opt_in_request(&body(text)) {
+        match opt_in_request(&body(text), None) {
             Ok(_) => json!("ok"),
             Err(problems) => input_free(&problems, &REQUEST_NAMES, &[]),
         }

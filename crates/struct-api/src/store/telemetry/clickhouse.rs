@@ -62,6 +62,22 @@ fn reserved(name: &str) -> Option<&'static str> {
     }
 }
 
+/// ClickHouse's code for a statement it can't parse, which is also how it refuses one longer than
+/// the `max_query_size` it applies to the login.
+const SYNTAX_ERROR: u32 = 62;
+/// How ClickHouse's message begins when a statement was longer than its `max_query_size`.
+const QUERY_SIZE_EXCEEDED: &str = "Max query size exceeded";
+/// What a read ClickHouse refused as too long fails with, for the reader to say what to change.
+const TOO_LARGE: &str = "ClickHouse refused this read's statement as longer than the \
+     max_query_size it applies to the telemetry reader's login; filter the query to fewer \
+     Observation events or spans, select fewer attributes, or raise max_query_size for that login";
+
+/// Whether ClickHouse refused a statement as longer than its `max_query_size`: its syntax error
+/// code with the message it gives that refusal, so other syntax errors keep their own text.
+fn too_large(code: Option<u32>, message: &str) -> bool {
+    code == Some(SYNTAX_ERROR) && message.contains(QUERY_SIZE_EXCEEDED)
+}
+
 /// What the services list's reads leave of their 30 seconds ([`EVENT_READ_BUDGET`]) for the read
 /// itself once a wait for room is over: they wait the hosted service's 20 seconds and no longer,
 /// whatever the reader's wait, so a login still full then answers busy before those 30 seconds end
@@ -248,7 +264,9 @@ impl ClickHouseTelemetry {
                     ..
                 } => {
                     let text = refused_text(code, name.as_deref());
-                    if refused_for_capacity(code, &message) {
+                    if too_large(code, &message) {
+                        ReadError::Failed(TOO_LARGE.into())
+                    } else if refused_for_capacity(code, &message) {
                         ReadError::Busy(text)
                     } else {
                         ReadError::Failed(text)
@@ -256,6 +274,16 @@ impl ClickHouseTelemetry {
                 }
                 other => ReadError::Failed(other.to_string()),
             })
+    }
+
+    /// The bytes of the statement [`TelemetryReader::query_bound`] sends ClickHouse for `read`, as
+    /// its `max_query_size` counts them: with the answer's format, and after large array
+    /// parameters move into the request body. Nothing is sent. Refused as that read is, for a read
+    /// compiled for another share of the tables.
+    pub fn statement_bytes(&self, read: &Read) -> Result<usize, String> {
+        let parameters = parameter_names(read);
+        let pairs = self.pairs(read, &OUTPUT_SETTINGS, &parameters)?;
+        Ok(ClickHouse::text_bytes(&summarized_sql(&read.sql), &pairs))
     }
 
     /// One statement's rows, typed as the hosted API's client returns them, and what ClickHouse said
@@ -268,13 +296,16 @@ impl ClickHouseTelemetry {
         let pairs = self
             .pairs(read, &OUTPUT_SETTINGS, &parameters)
             .map_err(|refused| QueryReadError::other("ScopeRefused", refused))?;
-        let sql = format!("{}\nFORMAT JSONCompactEachRowWithNamesAndTypes", read.sql);
+        let sql = summarized_sql(&read.sql);
         // A refusal's name is the one the client read from ClickHouse's whole answer, before its
         // message was cut; what a log line says of it is that code and name.
         let (answer, summary) = self
             .sent(|| self.client.text_summarized(&sql, &pairs))
             .await
             .map_err(|error| match error {
+                Error::Server { code, message, .. } if too_large(code, &message) => {
+                    QueryReadError::other("QueryTooLarge", TOO_LARGE)
+                }
                 Error::Server {
                     code,
                     name,
@@ -393,6 +424,12 @@ impl ClickHouseTelemetry {
             })
             .collect()
     }
+}
+
+/// What [`ClickHouseTelemetry::summarized`] sends for `sql`: the statement, its answer asked for
+/// with names and types.
+fn summarized_sql(sql: &str) -> String {
+    format!("{sql}\nFORMAT JSONCompactEachRowWithNamesAndTypes")
 }
 
 /// Each of `read`'s parameters under the name ClickHouse reads it by, `param_<name>`.
@@ -515,6 +552,20 @@ impl TelemetryReader for ClickHouseTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large() {
+        let refused =
+            "Code: 62. DB::Exception: Max query size exceeded (can be increased with the \
+                       `max_query_size` setting): Syntax error: failed at position 262145. \
+                       (SYNTAX_ERROR) (version 26.6.8.7 (official build))";
+        assert!(too_large(Some(62), refused));
+        let syntax = "Code: 62. DB::Exception: Syntax error: failed at position 8 (end of query): \
+                      Expected one of: ... (SYNTAX_ERROR)";
+        assert!(!too_large(Some(62), syntax));
+        assert!(!too_large(None, refused));
+        assert!(!too_large(Some(159), refused));
+    }
 
     #[test]
     fn raw_and_mixed_attribute_aggregates_use_smaller_blocks_without_changing_their_limits() {
