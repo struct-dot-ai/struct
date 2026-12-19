@@ -118,19 +118,19 @@ that have them.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
-before, and merges cost 1.5 to 1.7 µs of CPU per event against 2.1 to 2.2. Over a further 15
-minutes of the same insert load, reads were no slower: a trace lookup, a one-hour filtered count
-and a five-minute monitor query read comparable numbers of rows and parts, and their median latencies
-were the same or lower.
+before, and merges cost 1.5 to 1.7 µs of CPU per event against 2.1 to 2.2. The same insert load
+then continued for 15 minutes. In its first five minutes, while both sides kept up, a trace lookup,
+a one-hour filtered count and a five-minute monitor query read comparable numbers of rows, and their
+median latencies were the same or lower.
 
-Reads were also measured on one server with statistics built on every part, each query run with
-the planner using them and ignoring them (`use_statistics = 0`), at 100 million to 1 billion rows:
-- Struct QL's filters on typed Observation fields were 1.4 to 3 times faster without them. With
-  them, the planner tested the field conditions before the encoding, event name and time, and read
-  about three times as much data.
-- Counts of a rare value on wide typed events (37 to 121 fields) were about 1.4 times slower
-  without them.
-- Every other query shape measured stayed within the noise.
+Reads were also measured on one server with statistics built on every part. Each query ran with
+the planner using them, and with `use_statistics = 0` and `use_statistics_for_part_pruning = 0`:
+- Struct QL's filters on typed Observation fields, at 100 million and 1 billion rows, were 1.4 to
+  3 times faster without them. With them, the planner tested the field conditions before the
+  encoding, event name and time, and read about three times as much data.
+- Counts of a rare value on wide typed events (37 and 121 fields), at 20 million rows, were about
+  1.4 times slower without them.
+- Every other query shape measured, at 10 million to 1 billion rows, stayed within the noise.
 
 ## Configuration
 

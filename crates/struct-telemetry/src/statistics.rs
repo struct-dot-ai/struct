@@ -1,11 +1,14 @@
-//! Merges skip statistics nothing reads.
+//! Merges of `observation_events` build no automatic statistics.
 //!
 //! From ClickHouse 26.x a MergeTree table builds `minmax` and `uniq` statistics for every column
-//! while it merges parts (`auto_statistics_types`). No Struct query reads them on
-//! `observation_events`, the table with the most rows, and they are a large share of the CPU its
-//! merges use. After applying the migrations, the runner switches them off there. It leaves a
-//! server that doesn't know the setting (ClickHouse 25.8 builds no such statistics), and a table
-//! whose settings already name it, so an operator's own choice stays.
+//! while it merges parts (`auto_statistics_types`). On `observation_events`, the table with the
+//! most rows, they are a large share of the CPU its merges use. After applying the migrations, the
+//! runner switches them off there. That lowers merge CPU, and it can change the plans and latency
+//! of reads of the table, Struct QL's included: the planner uses the statistics to order filters
+//! and skip parts. Parts already written keep theirs, and reads still use them, until a merge
+//! rewrites those parts. The runner leaves a server that doesn't know the setting (ClickHouse 25.8
+//! builds no such statistics), and a table whose settings already name it, so an operator's own
+//! choice stays.
 //!
 //! It learns whether the server knows the setting from `system.merge_tree_settings`. A login that
 //! may not read that table still works: the runner then tries the setting, and takes ClickHouse's

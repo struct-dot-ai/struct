@@ -215,6 +215,162 @@ async fn the_statistics_setting_is_restored_and_an_operators_choice_kept() {
     drop_database(&database).await;
 }
 
+/// Whether the server builds automatic statistics: ClickHouse 25.8 has none, and no setting.
+async fn builds_statistics() -> bool {
+    count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        > 0
+}
+
+/// Whether `observation_events` names the statistics setting, and whether it's empty.
+async fn statistics_setting(database: &str) -> (bool, bool) {
+    let named = count(&format!(
+        "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+         AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types%'"
+    ))
+    .await;
+    let empty = count(&format!(
+        "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+         AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = \\'\\'%'"
+    ))
+    .await;
+    (named == 1, empty == 1)
+}
+
+/// An at-head database whose `observation_events` builds automatic statistics again.
+async fn at_head_with_statistics(name: &str) -> Option<String> {
+    let database = fresh(name).await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    if !builds_statistics().await {
+        drop_database(&database).await;
+        return None;
+    }
+    clickhouse()
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(statistics_setting(&database).await, (false, false));
+    Some(database)
+}
+
+/// A login that may do everything in `database` except change `observation_events`' settings:
+/// the run fails at the statistics step with ClickHouse's refusal, leaves the setting and the
+/// ledger as they were and releases the lock. With the grant back, the next run repairs it and
+/// the one after changes nothing.
+#[tokio::test]
+#[ignore]
+async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
+    let Some(database) = at_head_with_statistics("statistics_refused").await else {
+        return;
+    };
+    let clickhouse = clickhouse();
+    let user = format!("{database}_login");
+    for statement in [
+        format!("DROP USER IF EXISTS {user}"),
+        format!("CREATE USER {user} IDENTIFIED WITH no_password"),
+        format!("GRANT ALL ON {database}.* TO {user}"),
+        format!("REVOKE ALTER MODIFY SETTING ON {database}.observation_events FROM {user}"),
+    ] {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+    let recorded = records(&database).await;
+    let refused = Runner::new(Config {
+        connection: Connection {
+            user: user.clone(),
+            password: String::new(),
+            ..connection()
+        },
+        database: database.clone(),
+        lock: LockSettings::default(),
+    })
+    .unwrap()
+    .migrate()
+    .await;
+    match refused {
+        Err(MigrateError::ClickHouse(error)) => assert_eq!(error.code(), Some(497), "{error}"),
+        other => panic!("expected ClickHouse's refusal, got {other:?}"),
+    }
+    assert_eq!(statistics_setting(&database).await, (false, false));
+    assert_eq!(
+        records(&database).await,
+        recorded,
+        "the ledger is unchanged"
+    );
+    assert_eq!(
+        lock::holder(&clickhouse, &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
+
+    clickhouse
+        .execute(&format!("DROP USER {user}"), &[])
+        .await
+        .unwrap();
+    let repaired = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(repaired.statistics_off, statistics::TABLES);
+    assert_eq!(statistics_setting(&database).await, (true, true));
+    let again = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(again.applied.is_empty() && again.statistics_off.is_empty());
+    assert_eq!(objects(&database).await, AT_HEAD);
+    drop_database(&database).await;
+}
+
+/// A run asked to stop at the statistics step sends no `ALTER`, returns `Stopped` and releases
+/// the lock; the next run switches the statistics off.
+#[tokio::test]
+#[ignore]
+async fn a_run_asked_to_stop_at_the_statistics_step_changes_nothing() {
+    let Some(database) = at_head_with_statistics("statistics_stopped").await else {
+        return;
+    };
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let stopped = || {
+        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    };
+    assert!(matches!(
+        runner(&database, LockSettings::default())
+            .migrate_unless(&stopped)
+            .await,
+        Err(MigrateError::Stopped)
+    ));
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "asked once, before the statistics statement"
+    );
+    assert_eq!(statistics_setting(&database).await, (false, false));
+    assert_eq!(
+        lock::holder(&clickhouse(), &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(report.statistics_off, statistics::TABLES);
+    assert_eq!(statistics_setting(&database).await, (true, true));
+    assert_eq!(objects(&database).await, AT_HEAD);
+    drop_database(&database).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn runners_started_together_apply_each_migration_once() {
