@@ -1,5 +1,6 @@
 """Test publication outcomes and archive validation without publishing."""
 
+import base64
 import hashlib
 import io
 import json
@@ -16,6 +17,112 @@ import release
 import release_image
 
 WORKFLOW = Path(".github/workflows/release.yml").read_text()
+
+
+class NpmReadback(unittest.TestCase):
+    def run_steps(self, product, scenario, expected):
+        npm_job = WORKFLOW.split("\n  npm:\n")[1].split("\n  pypi:\n")[0]
+        steps = npm_job.split("      - name: Publish through npm trusted publishing")[1].split("\n      - name: ")
+        self.assertEqual(len(steps), 2)
+        self.assertIn("timeout-minutes: 10", steps[1])
+        name = f"@struct-ai/{product}"
+        data = b"sealed archive"
+        archive_url = f"https://registry.npmjs.org/{name}/-/{product}-1.2.3.tgz"
+        metadata = {
+            "dist.integrity": "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode(),
+            "dist.tarball": archive_url,
+            "dist-tags": {"latest": "1.2.2", "candidate": "1.2.3"},
+        }
+        if scenario == "integrity":
+            metadata["dist.integrity"] = "sha512-other"
+        if scenario == "url":
+            metadata["dist.tarball"] = "https://example.invalid/other.tgz"
+        if scenario == "latest":
+            metadata["dist-tags"]["latest"] = "1.2.3"
+        if scenario == "stale":
+            metadata["dist-tags"]["candidate"] = "1.2.1"
+        stub = r"""
+        sleep() { echo "$(( $(<elapsed) + $1 ))" > elapsed; }
+        npm() {
+          case "$1" in
+            --version) echo 11.19.1 ;;
+            publish) echo "$2" >> uploads; [[ $scenario != refused ]] ;;
+            view)
+              if [[ $2 == "$package" && $3 == dist-tags ]]; then
+                echo '{"latest":"1.2.2"}'
+                return
+              fi
+              [[ $2 == "$package@1.2.3" ]] || return 1
+              echo read >> reads
+              if [[ $scenario == delayed && $(<elapsed) -lt 187 ]]; then
+                echo 'npm error E404' >&2
+                return 1
+              fi
+              if [[ $scenario == delayed && $(<elapsed) -lt 240 ]]; then
+                jq '."dist-tags".candidate = "1.2.1"' metadata.json
+              else
+                cat metadata.json
+              fi ;;
+            *) return 1 ;;
+          esac
+        }
+        curl() {
+          echo get >> gets
+          [[ " $* " == *" $archive_url "* ]] || return 1
+          if [[ $scenario == absent || ($scenario == delayed && $(<elapsed) -lt 534) ]]; then
+            echo 'curl: (22) HTTP 404' >&2
+            return 22
+          fi
+          if [[ $scenario == oversized ]]; then
+            return 63
+          elif [[ $scenario == corrupt ]]; then
+            printf 'other archive!' > "${!#}"
+          else
+            cp dist/*.tgz "${!#}"
+          fi
+        }
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = f"dist/struct-ai-{product}-1.2.3.tgz"
+            (root / "dist").mkdir()
+            (root / archive).write_bytes(data)
+            (root / "manifest.json").write_text(json.dumps({"name": name, "version": "1.2.3"}))
+            (root / "metadata.json").write_text(json.dumps(metadata))
+            (root / "elapsed").write_text("0")
+            for step in steps:
+                result = subprocess.run(
+                    ["bash", "-c", stub + textwrap.dedent(step.split("run: |\n")[1])],
+                    cwd=tmp,
+                    env=dict(
+                        RUNNER_TEMP=tmp, GITHUB_STEP_SUMMARY=os.devnull, scenario=scenario,
+                        package=name, archive_url=archive_url,
+                    ),
+                    capture_output=True, text=True, timeout=15,
+                )
+                if result.returncode:
+                    break
+            self.assertEqual((root / "uploads").read_text().splitlines(), ["./" + archive])
+            self.assertEqual(result.returncode, expected, result)
+            reads = (root / "reads").read_text().count("read") if (root / "reads").exists() else 0
+            gets = (root / "gets").read_text().count("get") if (root / "gets").exists() else 0
+            return reads, gets
+
+    def test_waits_for_version_then_archive_without_republishing(self):
+        for product in ("sdk", "cli"):
+            with self.subTest(product=product):
+                reads, gets = self.run_steps(product, "delayed", 0)
+                self.assertEqual((reads, gets), (37, 21))
+
+    def test_stops_on_mismatches_and_bounds_stale_reads(self):
+        self.assertEqual(self.run_steps("sdk", "refused", 1), (0, 0))
+        for scenario in ("integrity", "latest", "url"):
+            with self.subTest(scenario=scenario):
+                self.assertEqual(self.run_steps("sdk", scenario, 1), (1, 0))
+        self.assertEqual(self.run_steps("cli", "corrupt", 1), (1, 1))
+        self.assertEqual(self.run_steps("cli", "oversized", 1), (1, 1))
+        self.assertEqual(self.run_steps("cli", "stale", 1), (40, 0))
+        self.assertEqual(self.run_steps("sdk", "absent", 1), (40, 40))
 
 
 class ReleaseOutcome(unittest.TestCase):
@@ -46,6 +153,20 @@ class ReleaseOutcome(unittest.TestCase):
         self.outcome(0, event="workflow_dispatch")
         self.outcome(1, event="workflow_dispatch", WRITERS="success:skipped:skipped")
         self.outcome(1, event="workflow_dispatch", VERIFIED="failure")
+
+    def test_npm_receives_a_local_archive_not_a_github_shorthand(self):
+        publish = next(line for line in WORKFLOW.splitlines() if line.strip().startswith("npm publish "))
+        for name in ("struct-ai-sdk-1.2.3.tgz", "struct-ai-cli-1.2.3.tgz"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                dist = Path(tmp) / "dist"
+                dist.mkdir()
+                (dist / name).touch()
+                argument = subprocess.check_output(
+                    ["bash", "-c", 'npm() { printf "%s" "$2"; }\n' + publish],
+                    cwd=tmp,
+                    text=True,
+                )
+                self.assertEqual(argument, f"./dist/{name}")
 
     def test_release_requires_one_correct_writer(self):
         # A published release always publishes; no writer is a blocked release.

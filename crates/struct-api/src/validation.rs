@@ -790,14 +790,16 @@ pub fn query_literal(
 /// What a secret reads as wherever an answer would otherwise repeat it.
 pub const MASK: &str = "********";
 
-/// The request fields whose values are secrets: a webhook's signing secret, a Slack bot token, and
-/// a PagerDuty Events API v2 routing key. Every value of a webhook's `headers` is one too; its
-/// name is kept, since a name cannot tell which value is a credential.
-pub const SECRET_FIELDS: [&str; 6] = [
+/// The request fields whose values are secrets: a webhook's signing secret, a Slack bot token and
+/// signing secret, and a PagerDuty Events API v2 routing key. Every value of a webhook's `headers`
+/// is one too; its name is kept, since a name cannot tell which value is a credential.
+pub const SECRET_FIELDS: [&str; 8] = [
     "hmac_secret",
     "hmacSecret",
     "bot_token",
     "botToken",
+    "signing_secret",
+    "signingSecret",
     "routing_key",
     "routingKey",
 ];

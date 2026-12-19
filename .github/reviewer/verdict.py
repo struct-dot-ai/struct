@@ -5,7 +5,6 @@ import html
 import json
 import re
 import unicodedata
-from datetime import datetime, timedelta
 from pathlib import Path
 
 SCHEMA = json.loads(Path(__file__).with_name("schema.json").read_text(encoding="utf-8"))
@@ -13,7 +12,6 @@ DEFS = SCHEMA["$defs"]
 LEVELS = {"INFO": "ℹ️ **INFO**", "WARNING": "⚠️ **WARNING**", "ERROR": "❌ **ERROR**"}
 CELLS = ("product", "architecture", "code", "tests", "live")
 KINDS = {"product": "P", "architecture": "A"}
-PRODUCT = {"new", "changed", "removed"}
 LOGIN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}")
 REPO = re.compile(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*")
 COMMENT = re.compile(r"(issuecomment-|discussion_r|pullrequestreview-)([1-9][0-9]*)")
@@ -132,15 +130,15 @@ def prose_paths(file):
 def eligibility(c):
     reasons = []
     if not c["trusted"]:
-        reasons.append("independent contributor review")
+        reasons.append("External contributions require independent human review.")
     for key in ("draft", "incomplete"):
         require(type(c.get(key, False)) is bool)
         if c.get(key):
-            reasons.append(key + " pull request snapshot")
+            reasons.append("The PR is a draft." if key == "draft" else "The PR snapshot is incomplete.")
     files = c["files"]
     require(type(files) is list and files)
     if len(files) >= 3000 or c.get("changed_files", len(files)) != len(files):
-        reasons.append("possibly incomplete file list")
+        reasons.append("GitHub may have returned an incomplete file list.")
     names = set()
     lines = 0
     for file in files:
@@ -149,7 +147,7 @@ def eligibility(c):
         require(name not in names)
         names.add(name)
         if file.get("status") not in {"added", "removed", "modified", "renamed", "copied"}:
-            reasons.append("unknown file status")
+            reasons.append("A changed file has an unknown status.")
         if "previous_filename" in file or file.get("status") in {"renamed", "copied"}:
             path_ok(file["previous_filename"])
         counts = file["additions"], file["deletions"]
@@ -157,7 +155,7 @@ def eligibility(c):
         patch = file.get("patch") or ""
         require(type(patch) is str)
         if not complete_patch(patch, counts) or file.get("changes", sum(counts)) != sum(counts):
-            reasons.append("missing or incomplete diff")
+            reasons.append("A file diff is missing or incomplete.")
         # Only verified prose is exempt. Count a rename or copy once if
         # either path or either Git object fails to qualify.
         if not prose_paths(file) or name not in c.get("prose_files", ()):
@@ -165,13 +163,11 @@ def eligibility(c):
             if "previous_filename" in file:
                 footprint = c.get("moved_lines", {}).get(name)
                 if type(footprint) is not int or footprint < 0:
-                    reasons.append("unverified moved file size")
+                    reasons.append("The size of a moved file could not be verified.")
                 else:
                     charge = max(charge, footprint)
             lines += charge
-    if lines > 1000:
-        reasons.append(f"{lines:,} changed lines exceed the 1,000-line limit")
-    return names, list(dict.fromkeys(reasons))
+    return names, list(dict.fromkeys(reasons)), lines
 
 
 def index(items):
@@ -293,254 +289,28 @@ def replies(c, old):
     return seen, comments
 
 
-AFFIRM = r"(?:yes|(?:i )?(?:confirm(?:ed)?|approv(?:e|ed)|agree(?:d)?(?: with)?|support))"
-# Equivalences are deliberately narrow. Unknown words in a reply count against it.
-WORDS = {
-    word: str(i)
-    for i, word in enumerate(
-        ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
-    )
-}
-WORDS.update(
-    {
-        "seconds": "second",
-        "sec": "second",
-        "secs": "second",
-        "s": "second",
-        "milliseconds": "ms",
-        "preserve": "keep",
-        "retain": "keep",
-        "keeps": "keep",
-        "allows": "allow",
-        "enable": "allow",
-        "supports": "allow",
-        "support": "allow",
-        "configurable": "override",
-        "overrides": "override",
-        "custom": "override",
-    }
-)
-FILLER = {
-    "a",
-    "an",
-    "the",
-    "to",
-    "and",
-    "of",
-    "for",
-    "is",
-    "as",
-    "at",
-    "be",
-    "in",
-    "with",
-    "by",
-    "it",
-    "its",
-    "this",
-    "we",
-    "should",
-}
-UNCERTAIN = re.compile(
-    r"\b(?:no|not|never|without|except|unless|but|however|if|or|only|until|pending|"
-    r"maybe|perhaps|provided|assuming|instead|also|actually|reject|disagree|disable|"
-    r"remove|drop|stop|withdraw|retract|revoke|rescind|changed my mind|take (?:that|it) back|wait|unsure|unclear|think|might|"
-    r"probably|prefer|cannot|hold|reconsider|wrong|don.t|can.t|won.t|isn.t)\b",
-    re.IGNORECASE,
-)
-
-
-def terms(text):
-    text = re.sub(r"(\d)(ms|s|sec|seconds?)\b", r"\1 \2", text.casefold())
-    return {WORDS.get(w, w) for w in re.findall(r"[a-z]+|[0-9]+", text) if w not in FILLER}
-
-
-def matches_proposal(phrase, item):
-    """Accept a single affirmative restatement, never an unrelated second request."""
-    if (
-        not re.fullmatch(r"[A-Za-z0-9 -]+", phrase)
-        or UNCERTAIN.search(phrase)
-        or re.search(r"(^| )-\d", phrase)
-    ):
-        return False
-    if UNCERTAIN.search(item["after"]):
-        return False
-    proposed = terms(item["after"])
-    subject = proposed | terms(item["title"])
-    answer = terms(phrase)
-    clauses = phrase.casefold().split(" and ")
-    if len(clauses) > 2 or any(not (terms(clause) & proposed) for clause in clauses):
-        return False
-    # A duration, target or other concrete value must survive paraphrasing.
-    if {w for w in proposed if w.isdigit()} != {w for w in answer if w.isdigit()}:
-        return False
-    if ("override" in proposed) != ("override" in answer):
-        return False
-    overlap = proposed & answer
-    return (
-        len(overlap) >= 3
-        and len(overlap) * 3 >= len(proposed) * 2
-        and answer <= subject | {"keep", "allow"}
-    )
-
-
-WITHDRAWAL = re.compile(
-    r"\b(withdraw|retract|revoke|rescind|do not confirm|hold off|changed my mind|"
-    r"take (?:it|that) back|no longer|actually|disagree|reject|reconsider|"
-    r"hold|stop|cancel|wait|(?:do not|don['’]t) proceed)\b",
-    re.I,
-)
-
-
-def confirms_proposal(phrase, item, choices, *, paraphrase=False):
-    statement = phrase.strip().rstrip(".!")
-    exact = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement]
-    if exact:
-        return (
-            exact == [item["key"]]
-            and len(terms(statement)) >= 3
-            and not WITHDRAWAL.search(statement)
-        )
-    return paraphrase and [
-        d["key"] for d in choices if matches_proposal(phrase, d)
-    ] == [item["key"]]
-
-
-def explicit(body, label, item, known, choices):
-    phrase = body.strip().removesuffix(".").removesuffix("!").strip()
-    if not phrase or any(ch in phrase for ch in "\r\n?"):
-        return False
-    if known and re.fullmatch(
-        rf"(?:{AFFIRM}[,: ]+{label}|{label}[,: ]+(?:is )?{AFFIRM})", phrase, re.IGNORECASE
-    ):
-        return True
-    match = re.fullmatch(rf"{AFFIRM}[,: ]+(?:that )?(.+)", phrase, re.IGNORECASE)
-    if not match:
-        return False
-    return confirms_proposal(match[1], item, choices, paraphrase=known)
-
-
 def decision_hash(item):
     fields = [item[key] for key in ("key", "kind", "title", "before", "after")]
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def timestamp(value):
-    if type(value) is not str or "T" not in value:
-        return None
-    try:
-        time = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return time if time.utcoffset() == timedelta(0) else None
-
-
-def associated(stream, note, item):
-    kind = STREAMS[stream]
-    if note.get("kind", kind) != kind:
-        return False
-    created = timestamp(note.get("created_at"))
-    updated = timestamp(note.get("updated_at"))
-    if note.get("created_at") and not created:
-        return False
-    if note.get("updated_at") and (not updated or updated != created):
-        return False  # Ask for a fresh reply instead of interpreting an edit.
-    parent = note.get("in_reply_to_id")
-    if kind == "inline":
-        return type(parent) is int and parent > 0 and note.get("decision_hash") == decision_hash(item)
-    return parent is None and not note.get("decision_hash")
-
-
-def earlier(note, channel, reply, stream):
-    # Compare the conflict's last edit to the affirmative reply's creation.
-    # IDs from different APIs cannot establish chronology.
-    start = timestamp(reply.get("created_at"))
-    created = timestamp(note.get("created_at"))
-    updated = timestamp(note.get("updated_at"))
-    if note.get("updated_at") and (not updated or (created and updated < created)):
-        return False
-    end = updated or created
-    if start and end:
-        return end < start
-    return channel == stream and not note.get("updated_at") and note["id"] < reply["id"]
-
-
-def withdrawn(comments, stream, reply, label, item, choices):
-    # A later comment can link an earlier decision and confirm other rules.
-    # Ignore uncertainty words inside exact, distinct proposals only. Keep
-    # surrounding text, including any actual withdrawal, in the check.
-    def unrelated(match):
-        other, statement = match.groups()
-        if other == label or re.search(r"\b" + label + r"\b", statement, re.I):
-            return match[0]
-        keys = [d["key"] for d in choices if d["after"].strip().rstrip(".!") == statement.strip().rstrip(".!")]
-        if len(keys) != 1 or keys[0] == item["key"] or WITHDRAWAL.search(statement):
-            return match[0]
-        return ""
-    topic = terms(item["title"] + " " + item["after"]) - {"allow", "keep"}
-    for channel, note in comments.values():
-        body = note["body"]
-        if note["id"] == reply["id"] or earlier(note, channel, reply, stream):
-            continue
-        if not UNCERTAIN.search(body):
-            continue
-        body = re.sub(
-            r"(?m)^\*\*([PA][1-9][0-9]*)\*\*[ \t]*\n(?:[ \t]*\n)*I confirm ([^\n]+)$",
-            unrelated, body.replace("\r\n", "\n"),
-        )
-        if not UNCERTAIN.search(body):
-            continue
-        labels = set(re.findall(r"\b[PA][1-9][0-9]*\b", body.upper()))
-        if labels:
-            if label in labels:
-                return True
-            continue
-        if note.get("decision_hash"):
-            if note["decision_hash"] == decision_hash(item):
-                return True
-            continue
-        if len(terms(body) & topic) >= 2:
-            return True
-        if note["author"].casefold() == reply["author"].casefold() and re.search(
-            r"\b(?:withdraw|retract|revoke|rescind|no longer (?:agree|approve|confirm)|"
-            r"changed my mind|hold off|take (?:that|it) back|(?:do not|don't) proceed)\b|"
-            r"^(?:actually,? )?no[.! ]*$",
-            body,
-            re.IGNORECASE,
-        ):
-            return True
-    return False
-
-
-def confirmation_line(body, quote, item, choices):
-    """Match a standalone affirmative line to exactly one current proposal."""
-    if not quote or quote != quote.strip() or body.splitlines().count(quote) != 1:
-        return False
-    prefix, _, suffix = body.partition(quote)
-    if any(prefix.count(marker) % 2 for marker in ("```", "~~~")) or body.count(quote) != 1:
-        return False
-    if prefix.rfind("<!--") > prefix.rfind("-->"):
-        return False
-    if "?" in quote or WITHDRAWAL.search(prefix + suffix):
-        return False
-    match = re.fullmatch(r"I confirm[,: ]+(?:that )?(.+)", quote, re.IGNORECASE)
-    if not match:
-        return False
-    return confirms_proposal(match[1], item, choices)
+def cited(source, quote):
+    """Check provenance only. The reviewer interprets intent in full context."""
+    return bool(quote.strip()) and (quote == source or quote in source.splitlines())
 
 
 def decisions(result, old, state, comments, warnings, context):
     prior = index(old.get("decisions", []))
     issued = state["issued"]
     rows = []
-    used = set()
     for item in sorted(result["decisions"], key=lambda d: d["key"]):
         require(item["before"].strip() != item["after"].strip())
         key, kind = item["key"], item["kind"]
         prefix = KINDS[kind]
         last = prior.get(key)
+        if last and last["kind"] != kind:
+            last = None
         if last:
-            require(last["kind"] == kind)
             label = last["id"]
         else:
             issued[prefix] += 1
@@ -551,34 +321,16 @@ def decisions(result, old, state, comments, warnings, context):
         require(not number or quote.strip())
         record = {**item, "id": label, "confirmation_comment_id": 0, "reply_hash": ""}
         del record["confirmation_quote"]
-        if (
-            not number
-            and context.get("maintainer_description") is True
-            and confirmation_line(context["description"], quote, item, result["decisions"])
-            and not withdrawn(comments, "description", {"author": context["author"], "id": 0},
-                              label, item, result["decisions"])
-        ):
-            record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
-        if number and number in comments:
-            stream, reply = comments[number]
-            body = reply["body"]
-            digest = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
-            retained = same and last["confirmation_comment_id"] == number and last["reply_hash"] == digest
-            fresh = number > old.get("seen", {}).get(stream, 0)
-            stated = confirmation_line(body, quote, item, result["decisions"])
-            if (
-                (number, quote) not in used
-                and (retained or (fresh and (same or not last or stated)))
-                and (retained or STREAMS[stream] != "review" or reply.get("commit_id") == state["head_sha"])
-                and associated(stream, reply, item)
-                and (
-                    (quote == body and explicit(body, label, item, bool(same), result["decisions"]))
-                    or stated
+        if not number and context.get("maintainer_description") is True:
+            if cited(context["description"], quote):
+                record["reply_hash"] = "description:" + hashlib.sha256(quote.encode()).hexdigest()
+        elif number in comments:
+            _, reply = comments[number]
+            if cited(reply["body"], quote):
+                record.update(
+                    confirmation_comment_id=number,
+                    reply_hash=hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest(),
                 )
-                and not withdrawn(comments, stream, reply, label, item, result["decisions"])
-            ):
-                record.update(confirmation_comment_id=number, reply_hash=digest)
-                used.add((number, quote))
         state["decisions"].append(record)
         if record["confirmation_comment_id"]:
             confirmation = f"[Confirmed by {reply['author']}]({reply['url']})"
@@ -604,12 +356,9 @@ def evidence_gaps(row):
     return [field for field in CELLS if row[field]["status"] in {"missing", "fail"}]
 
 
-def matrix(result, old, state, warnings, updates):
-    """Render the reviewer's evidence. Surface contradictory output as a warning."""
+def matrix(result, old, state, updates):
+    """Explain each behavior. Substantive evidence gaps belong in findings."""
     repo = state["repository"]
-    # A missing finding must not turn the reviewer's explicit failure into
-    # approval. Use only typed results. The explanatory text is for readers.
-    has_blocker = any(f["severity"] != "INFO" for f in result["findings"])
     prior = index(old.get("requirements", []))
     by_key = index(state["decisions"])
     rows = []
@@ -617,16 +366,8 @@ def matrix(result, old, state, warnings, updates):
         key, change = row["key"], row["change"]
         title = md(row["title"])
         decision = by_key.get(row["decision_key"])
-        expected = "product" if change in PRODUCT else "architecture" if change == "architecture" else None
-        if expected:
-            if not decision or decision["kind"] != expected:
-                warnings.append(
-                    f"{title} · Identify the {expected} decision and compare the previous and proposed behavior."
-                )
-            else:
-                title += f" ({decision['id']})"
-        else:
-            require(not row["decision_key"])
+        if decision:
+            title += f" ({decision['id']})"
         gaps, columns = evidence_gaps(row), []
         for field in CELLS:
             status, detail = row[field]["status"], row[field]["detail"]
@@ -634,9 +375,6 @@ def matrix(result, old, state, warnings, updates):
                 detail = detail.replace(state["head_sha"], state["head_sha"][:12])
             display = "N/A" if status == "na" else status.capitalize()
             columns.append(f"{'⚠️ ' if field in gaps else ''}{display} · {evidence(detail, repo)}")
-        if not has_blocker and (gaps or change == "unclear"):
-            issue = "missing or failed evidence for " + ", ".join(gaps) if gaps else "unclear intent"
-            warnings.append(f"{title} · The reviewer reported {issue}. See Verification.")
         for field in prior.get(key, {}).get("gaps", []):
             if field not in gaps:
                 updates.append(f"{title} · {field} evidence reassessed.")
@@ -645,18 +383,9 @@ def matrix(result, old, state, warnings, updates):
     return rows
 
 
-def findings(result, old, state, names, updates):
-    prior = index(old.get("findings", []))
+def findings(result, state, names, updates):
     current = index(result["findings"])
     resolved = index(result["resolved"])
-    # A complete re-review assesses today's findings. Only incomplete history
-    # (a first partial review or an overflow record) needs explicit recovery.
-    for key, item in prior.items():
-        if (not old.get("requirements") or key.startswith("review-overflow-")) and (
-            key not in resolved and item["severity"] != "INFO"
-            and (key not in current or current[key]["severity"] == "INFO")
-        ):
-            current[key] = item
     inline, notes = [], []
     for key, item in current.items():
         path, start, end = (item[k] for k in ("path", "start_line", "line"))
@@ -667,17 +396,15 @@ def findings(result, old, state, names, updates):
             require(start == end == 0)
         severity = item["severity"]
         body = f"{LEVELS[severity]} {evidence(item['body'], state['repository'])}"
-        if key in prior:
-            body += " (revisited)"
-        elif path:
+        if path:
             require(path in names)
             inline.append({"path": path, "start_line": start, "line": end, "body": body})
-        location = f" · {md(path)} L{end}" if path else ""
-        if key in prior or not path:
-            notes.append(body + location)
+        else:
+            notes.append(body)
         state["findings"].append(item.copy())
     for key, item in resolved.items():
-        updates.append(f"Resolved {md(key)} · {evidence(item['evidence'], state['repository'])}")
+        if item["verified"]:
+            updates.append(f"Resolved {md(key)} · {evidence(item['evidence'], state['repository'])}")
     return inline, notes
 
 
@@ -712,19 +439,17 @@ def overflow_review(previous, context, result, run_id):
     problems = [f["key"] for f in result["findings"] if f["severity"] != "INFO"]
     return {"state": state, "verdict": "REQUEST_CHANGES", "findings": [],
             "details": finding_details(result, context["repository"]),
-            "summary": "## Struct Review · Incomplete\n\nHuman review required. "
+            "summary": "## Struct Review · Incomplete\n\n----\n\nHuman review required. "
                        "Review history could not retain each new blocker. "
                        f"Resolve {key} with evidence for all prior and current blockers"
                        + (": " + ", ".join(problems) if problems else ".")}
 
 
-def partial_review(result, context, previous, run_id, *, omitted=None):
+def partial_review(result, context, previous, run_id):
     """Report established findings without resolving prior ones or granting approval."""
     reason = ("GitHub did not supply a complete file list for inline comments."
               if context.get("summary_only") else "Review coverage is incomplete.")
-    if omitted:
-        reason = f"Revisit **{omitted}** on `{context['head_sha']}` or explain its withdrawal with evidence."
-    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "",
+    lines = ["## Struct Review · Incomplete", "", md(result["summary"]), "", "----", "",
              reason + " Human review required."]
     # An incomplete pass cannot certify, retract or downgrade anything.
     # Keep prior decision IDs, requirement gaps and confirmation watermarks.
@@ -738,16 +463,6 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
         location = f" · {md(item['path'])} L{item['line']}" if item["path"] else ""
         lines.append(f"- {LEVELS[severity]} {evidence(item['body'], context['repository'])}{location}")
     adverse = any(f["severity"] != "INFO" for f in pending.values())
-    # Even if an unresolved decision stops the full report, an explicit
-    # failure must supersede an earlier approval on the same revision.
-    contradictions = []
-    if not adverse:
-        for row in result["requirements"]:
-            gaps = evidence_gaps(row)
-            if gaps or row["change"] == "unclear":
-                issue = "missing or failed evidence for " + ", ".join(gaps) if gaps else "unclear intent"
-                contradictions.append(f"- {LEVELS['WARNING']} {md(row['title'])} · {issue}.")
-        lines.extend(contradictions)
     state = previous
     if adverse:
         state = dict(previous) if previous else {
@@ -775,14 +490,14 @@ def partial_review(result, context, previous, run_id, *, omitted=None):
     summary = "\n".join(lines)
     if len(summary.encode()) > 32000:
         details = finding_details(result, context["repository"])
-        summary = (f"## Struct Review · Incomplete\n\n{reason} Human review required. "
+        summary = (f"## Struct Review · Incomplete\n\n----\n\n{reason} Human review required. "
                    "Findings exceed the comment size limit.")
         if adverse:
             summary += " Open blockers: " + ", ".join(
                 f["key"] for f in state["findings"] if f["severity"] != "INFO"
             )
     return {"summary": summary, "findings": [], "state": state, "details": details,
-            "verdict": "REQUEST_CHANGES" if adverse or contradictions else "COMMENT"}
+            "verdict": "REQUEST_CHANGES" if adverse else "COMMENT"}
 
 
 def evaluate(result, context, *, run_id=0):
@@ -801,25 +516,23 @@ def evaluate(result, context, *, run_id=0):
             else:
                 require(f["start_line"] == f["line"] == 0)
         validated = True
-        if not result["complete"] or context.get("summary_only"):
+        if not result["complete"]:
             return partial_review(result, context, previous, run_id)
-        names, reasons = eligibility(context)
-        old, new = {}, {}
-        for section in ("decisions", "requirements", "findings"):
-            for source, keys in ((previous, old), (result, new)):
-                for item in source.get(section, []):
-                    key = item["key"]
-                    require(key not in keys)
-                    keys[key] = section
-        resolved = index(result["resolved"])
-        require(resolved.keys() <= old.keys() - new.keys())
-        for key, section in old.items():
-            require(key not in new or new[key] == section)
-            if key in resolved and not resolved[key]["verified"]:
-                return partial_review(result, context, previous, run_id, omitted=key)
-            if section == "decisions" and key not in new and key not in resolved:
-                return partial_review(result, context, previous, run_id, omitted=key)
-
+        if context.get("summary_only"):
+            # With a complete Git review but no live anchors, keep questions,
+            # findings and the matrix while withholding automated approval.
+            if not context.get("pinned_paths"):
+                return partial_review(result, context, previous, run_id)
+            names = set(context["pinned_paths"])
+            reasons = ["GitHub did not supply a complete file list for inline comments."]
+            lines_changed = 0
+        else:
+            names, reasons, lines_changed = eligibility(context)
+        oversized = lines_changed > 1000
+        # History supplies context and stable display labels. Only this pass
+        # determines which behaviors changed and which findings still apply.
+        current = index(result["decisions"] + result["requirements"] + result["findings"])
+        require(not current.keys() & index(result["resolved"]).keys())
         seen, comments = replies(context, previous)
         state = {key: context[key] for key in ("repository", "number", "base_sha", "head_sha")}
         state.update(
@@ -832,12 +545,15 @@ def evaluate(result, context, *, run_id=0):
         warnings, updates = [], []
         choices = decisions(result, previous, state, comments, warnings, context)
         questions = list(warnings)
-        rows = matrix(result, previous, state, warnings, updates)
-        evidence_warnings = warnings[len(questions):]
-        inline, notes = findings(result, previous, state, names, updates)
+        rows = matrix(result, previous, state, updates)
+        inline, notes = findings(result, state, names, updates)
+        if context.get("summary_only"):
+            for item in inline:
+                notes.append(f"{item['body']} · {md(item['path'])} L{item['line']}")
+            inline = []
         # Count every current finding before splitting inline and deferred feedback.
         blocked = warnings or any(f["severity"] != "INFO" for f in state["findings"])
-        verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons else "APPROVE"
+        verdict = "REQUEST_CHANGES" if blocked else "COMMENT" if reasons or oversized else "APPROVE"
         # Preserve the full report even when INFO text cannot fit in the marker.
         compact = any(f["severity"] == "INFO" for f in state["findings"]) and (
             len(json.dumps(state)) > 21000 or len(state["findings"]) > 50
@@ -850,15 +566,30 @@ def evaluate(result, context, *, run_id=0):
         if notes or questions:
             lines.extend(["", *[f"- {note}" for note in notes],
                           *[f"- {LEVELS['WARNING']} {q}" for q in questions]])
-        caption = "Verification · check evidence" if evidence_warnings else "Verification"
+        # Explain the decision above the collapsed evidence. Only typed policy
+        # inputs select the verdict. The model cannot supply an approval reason.
+        explanation = []
+        if blocked or reasons or oversized:
+            if any(f["severity"] != "INFO" for f in state["findings"]):
+                explanation.append("Resolve the WARNING or ERROR findings.")
+            pending = [d["id"] for d in state["decisions"] if not d.get("reply_hash")]
+            if pending:
+                explanation.append("A maintainer must confirm " + ", ".join(pending) + ".")
+            if oversized:
+                prefix = "" if blocked or reasons else "No blocking findings, but "
+                explanation.append(f"{prefix}{lines_changed} changed lines is above the 1000-line "
+                                   "limit for automated approval.")
+            explanation.extend(reasons)
+            if reasons or oversized:
+                explanation.append("A human reviewer must approve this PR.")
+            lines.extend(["", "----", "", " ".join(explanation)])
+
         lines.extend([
             "",
-            f"<details><summary>{caption}</summary>",
+            "<details><summary>Verification</summary>",
             "",
             f"Reviewed `{state['head_sha']}` against `{state['base_sha']}`.",
         ])
-        if reasons:
-            lines += ["", "**Human review required** · " + ", ".join(reasons) + "."]
         if choices:
             lines += [
                 "",
@@ -868,12 +599,10 @@ def evaluate(result, context, *, run_id=0):
             ]
         lines += [
             "",
-            "| Requirement | Product docs | Architecture docs | Code | Tests | Live evidence |",
+            "| Behavior verified | Product docs | Architecture docs | Code | Tests | Live evidence |",
             "| --- | --- | --- | --- | --- | --- |",
             *rows,
         ]
-        if evidence_warnings:
-            lines += ["", "**Evidence to check**", *[f"- {LEVELS['WARNING']} {w}" for w in evidence_warnings]]
         if updates:
             lines += ["", "### Re-review", *[f"- {update}" for update in updates]]
         lines += ["", "</details>"]
@@ -899,8 +628,10 @@ def evaluate(result, context, *, run_id=0):
         if compact or len(summary.encode()) > 32000:
             # Keep the complete rendered evidence, findings and resolution history.
             # Never upgrade an oversized result to an approval.
-            preview = [md(result["summary"]), "", "Human review required. "
-                       "The full verification table is linked below."]
+            preview = [md(result["summary"]), "", "----", "", "Human review required. "
+                       "The full review exceeds the comment or history limit. See the linked report."]
+            if explanation:
+                preview.append(" ".join(explanation))
             for question in warnings:
                 entry = f"- {LEVELS['WARNING']} {question}"
                 if len("\n".join([*preview, entry]).encode()) > 30000:
@@ -908,13 +639,11 @@ def evaluate(result, context, *, run_id=0):
                 preview.append(entry)
             return {"summary": "\n".join(preview), "details": summary,
                     "verdict": "REQUEST_CHANGES" if blocked else "COMMENT",
-                    "findings": inline, "state": state}
-        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state}
+                    "findings": inline, "state": state, "explanation": " ".join(explanation)}
+        return {"summary": summary, "verdict": verdict, "findings": inline, "state": state,
+                "explanation": " ".join(explanation)}
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        if validated and (
-            any(f["severity"] != "INFO" for f in result["findings"])
-            or any(evidence_gaps(row) or row["change"] == "unclear" for row in result["requirements"])
-        ):
+        if validated and any(f["severity"] != "INFO" for f in result["findings"]):
             # A malformed matrix must never discard separately validated
             # findings. Never consume resolutions from a partial pass.
             try:
@@ -929,7 +658,7 @@ def evaluate(result, context, *, run_id=0):
                 # with a previous decision cannot be encoded safely.
                 return overflow_review(previous, context, result, run_id)
         return {
-            "summary": "## Struct Review · Incomplete\n\nThe review data could not be verified. "
+            "summary": "## Struct Review · Incomplete\n\n----\n\nThe review data could not be verified. "
             "Please request a fresh review. Human review is required.",
             "verdict": "COMMENT",
             "findings": [],

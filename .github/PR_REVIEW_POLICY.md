@@ -31,15 +31,19 @@ The author cannot mark a change as standard. All of these conditions must hold.
 ## Enforcement and evidence
 
 The [workflow](workflows/struct-review.yml) checks the requester's identity and
-permissions, collects the base and head, and rechecks them before posting.
+permissions and pins the base and head at collection. A merge into main during
+analysis leaves the comparison unchanged. Before posting, the reviewer rechecks
+authority, cited evidence, the target branch and the current PR head. A push
+during analysis limits the result to feedback on the original commit.
 [Eligibility](reviewer/verdict.py) and [delivery](reviewer/run.py) are separate from
 the model. For a complete eligible review, delivery checks current WARNING and
-ERROR findings, including those outside the diff, and outstanding decision
-confirmations. The reviewer evaluates evidence and reports substantive gaps as
-findings. If a report marks evidence missing or failed, or marks intent unclear,
-without a blocking finding, delivery surfaces the contradiction as a warning.
-Wording in the verification table and CI job names do not select the
-review event. A complete re-review reassesses the current code.
+ERROR findings, including those outside the diff. The reviewer interprets natural
+language in the full discussion, including earlier bot questions. Delivery verifies
+the source and current maintainer authority for each cited confirmation. Missing
+or unverifiable confirmation produces a warning. The reviewer must report every
+material evidence gap or unclear choice as a finding. The collapsed verification
+table explains the evidence. Its cells, earlier findings and open thread status
+do not independently select the verdict. Each complete pass reassesses the diff.
 
 [Audit main protections](reviewer/rollout.py) separately. GitHub enforces configured
 CI, conversation and owner requirements at merge. Check that the approved commit

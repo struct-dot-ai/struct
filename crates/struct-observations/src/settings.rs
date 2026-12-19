@@ -27,3 +27,12 @@ pub const BATCH_BYTES_IN_FLIGHT: usize = 256 * 1024;
 /// batch of a few KiB can name 256 definitions near 64 KiB each: without it, batches in flight
 /// would hold their own copies of every one. A batch over it reserves all of it.
 pub const DEFINITION_BYTES_IN_FLIGHT: usize = 64 << 20;
+/// What a batch reserves of the unpacked bound while it is processed and written (its decoded
+/// records and what is built from them): the larger of [`UNPACKED_PER_PACKED`] per packed byte and
+/// [`UNPACKED_PER_RECORD`] per record (and span contribution) plus [`UNPACKED_PER_FIELD`] per
+/// value, plus [`UNPACKED_PER_BATCH`]. See `process::unpacked_charge`, and
+/// `tests/unpacked_charge.rs` for what batches of each shape held.
+pub const UNPACKED_PER_PACKED: usize = 12;
+pub const UNPACKED_PER_RECORD: usize = 640;
+pub const UNPACKED_PER_FIELD: usize = 32;
+pub const UNPACKED_PER_BATCH: usize = 4096;

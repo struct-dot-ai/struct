@@ -1,11 +1,18 @@
 //! One combined group's event rows as a ClickHouse `Native` block, sorted by the events table's
 //! sort key, for [`crate::combine`]'s direct inserts.
 //!
-//! The rows arrive in RowBinary, as [`crate::typed`] writes them. Each value has the same bytes in
-//! both formats, so the block is the rows' values regrouped by column, in sorted row order.
-//! ClickHouse then reads each column without parsing rows and finds the block already in its
-//! table's order, so it writes the part without sorting it.
+//! [`crate::typed`] writes each batch's events by column ([`EventColumns`]). Each value has the
+//! same bytes in RowBinary and in Native, so the block is the batches' values, column by column,
+//! in sorted row order, with no rows to parse. A column that holds one value for the whole batch
+//! is kept once, and one that holds only its type's default is not kept at all. ClickHouse reads
+//! each column without parsing rows and finds the block already in its table's order, so it writes
+//! the part without sorting it. A column left at its default in every batch of the group is left
+//! out of the block and of its insert, and ClickHouse fills it with that same default.
 //! `LowCardinality(String)` is sent as a dictionary of the distinct values and one index per row.
+//! Where no Native block can be built, [`rowbinary_body`] writes the same columns once as RowBinary
+//! rows.
+
+use std::ops::Range;
 
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -32,14 +39,17 @@ fn kind(name: &str) -> Option<Kind> {
     })
 }
 
-/// Whether every column of `columns` can be sent as a [`bounded_block`], and the sort key's columns are
+/// Whether every column of `columns` can be sent as a [`block`], and the sort key's columns are
 /// among them.
 pub fn supports(columns: &[(&str, &str)]) -> bool {
     columns.iter().all(|(_, t)| kind(t).is_some())
-        && ["ServiceName", "EncodingId", "Timestamp"]
+        && SORT_KEY
             .iter()
             .all(|name| columns.iter().any(|(n, _)| n == name))
 }
+
+/// The columns the events table's `ORDER BY` reads, always kept in a block.
+const SORT_KEY: [&str; 3] = ["ServiceName", "EncodingId", "Timestamp"];
 
 fn leb128(out: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
@@ -73,6 +83,16 @@ fn read_leb128(bytes: &[u8], at: &mut usize) -> Option<u64> {
     }
 }
 
+/// One RowBinary string at `at`: its text, and `at` moved past it.
+fn read_string<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_leb128(bytes, at)?).ok()?;
+    let start = *at;
+    let end = start.checked_add(len)?;
+    let text = bytes.get(start..end)?;
+    *at = end;
+    Some(text)
+}
+
 fn string_to(out: &mut Vec<u8>, text: &[u8]) {
     leb128(out, text.len() as u64);
     out.extend_from_slice(text);
@@ -81,48 +101,395 @@ fn string_to(out: &mut Vec<u8>, text: &[u8]) {
 /// The width of the sort key's time bucket: `toStartOfInterval(Timestamp, 10 s)`.
 const TEN_SECONDS_NS: i64 = 10_000_000_000;
 
-type SortKey = (u32, i64, u64, i64, u32);
+/// One column's values for every row of one batch, each with its RowBinary bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Values<'a> {
+    /// Every row holds the type's default (zero bytes, or the empty string).
+    Default,
+    /// Every row holds this one value.
+    Constant(&'a [u8]),
+    /// Each row's value in turn: fixed-width values, or length-prefixed strings.
+    Each(&'a [u8]),
+}
 
-/// Heap bytes in addition to the already reserved RowBinary rows. Until parsing finishes the
-/// input owns those permits. After dropping the input, the column payloads (at most `rows` bytes)
-/// can use them instead. The extra reservation covers those payloads during parsing and the
-/// output afterwards, plus all the smaller arrays even if their lifetimes overlap.
-///
-/// Every vector is sized before filling, and both sorts are in-place. Bound the row count from
-/// the wire itself, including one length byte even for an empty string. No allocation or guess
-/// about the distribution of string lengths or distinct services is needed for admission.
-pub(crate) fn reservation(columns: &[(&str, &str)], rows: usize, pieces: usize) -> Option<usize> {
-    if !supports(columns) || rows > u32::MAX as usize {
-        return None;
+/// Where one column's bytes are in [`EventColumns`]' buffer, and what they stand for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stored {
+    Default,
+    Constant(u32, u32),
+    Each(u32, u32),
+}
+
+/// How one column's bytes in a batch's buffer stand for its rows ([`EventColumns::new`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// One value for every row.
+    Constant(Range<usize>),
+    /// Each row's value in turn.
+    Each(Range<usize>),
+}
+
+/// One batch's event rows by column, as [`crate::typed::write_event_columns`] writes them: the
+/// values of `columns`, whose first columns are a deployment's prefix ([`crate::typed::Prefix`]),
+/// the same for every row and kept once in RowBinary, then one column of [`Values`] for each
+/// other column, all in one buffer. A column whose bytes are all zero holds its type's default
+/// in every row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventColumns {
+    count: usize,
+    prefix: Vec<u8>,
+    data: Vec<u8>,
+    columns: Vec<Stored>,
+}
+
+impl EventColumns {
+    /// `count` rows whose columns after the prefix are the ranges of `data` that `columns` names;
+    /// `None` when a range is outside `data`.
+    pub fn new(
+        count: usize,
+        prefix: Vec<u8>,
+        data: Vec<u8>,
+        columns: impl IntoIterator<Item = Layout>,
+    ) -> Option<Self> {
+        let columns = columns.into_iter();
+        let mut stored = Vec::with_capacity(columns.size_hint().0);
+        for layout in columns {
+            let (range, constant) = match layout {
+                Layout::Constant(range) => (range, true),
+                Layout::Each(range) => (range, false),
+            };
+            let bytes = data.get(range.clone())?;
+            let start = u32::try_from(range.start).ok()?;
+            let end = u32::try_from(range.end).ok()?;
+            stored.push(if bytes.iter().all(|byte| *byte == 0) {
+                Stored::Default
+            } else if constant {
+                Stored::Constant(start, end)
+            } else {
+                Stored::Each(start, end)
+            });
+        }
+        stored.shrink_to_fit();
+        let columns = stored;
+        Some(Self {
+            count,
+            prefix,
+            data,
+            columns,
+        })
     }
-    let mut minimum = 0usize;
-    let mut per_row = size_of::<SortKey>() + size_of::<u32>(); // keys and permutation
-    let mut dictionaries = 0usize;
-    for &(name, ty) in columns {
-        let kind = kind(ty)?;
-        let width = match kind {
-            Kind::Fixed(n) => n,
-            Kind::Str | Kind::LowCardinalityStr => {
-                per_row = per_row.checked_add(size_of::<u32>())?; // string ends
-                1
+
+    /// How many rows the columns hold.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Each column's values after the prefix.
+    pub fn values(&self) -> impl Iterator<Item = Values<'_>> {
+        self.columns.iter().map(|stored| match *stored {
+            Stored::Default => Values::Default,
+            Stored::Constant(start, end) => {
+                Values::Constant(&self.data[start as usize..end as usize])
             }
-        };
-        minimum = minimum.checked_add(width)?;
-        if kind == Kind::LowCardinalityStr || name == "ServiceName" {
-            dictionaries = dictionaries.checked_add(1)?;
+            Stored::Each(start, end) => Values::Each(&self.data[start as usize..end as usize]),
+        })
+    }
+
+    /// RowBinary rows of `columns` (no prefix), by column: what a batch written as rows would
+    /// hold, `None` when they are not whole rows of supported types.
+    pub fn from_rowbinary(columns: &[(&str, &str)], rows: &[u8]) -> Option<Self> {
+        let kinds: Vec<Kind> = columns
+            .iter()
+            .map(|(_, t)| kind(t))
+            .collect::<Option<_>>()?;
+        if kinds.is_empty() && !rows.is_empty() {
+            return None;
+        }
+        let mut values: Vec<Vec<u8>> = vec![Vec::new(); kinds.len()];
+        let mut count = 0;
+        let mut at = 0;
+        while at < rows.len() {
+            for (out, kind) in values.iter_mut().zip(&kinds) {
+                let start = at;
+                match kind {
+                    Kind::Fixed(n) => at = at.checked_add(*n).filter(|end| *end <= rows.len())?,
+                    Kind::Str | Kind::LowCardinalityStr => {
+                        read_string(rows, &mut at)?;
+                    }
+                }
+                out.extend_from_slice(&rows[start..at]);
+            }
+            count += 1;
+        }
+        let mut data = Vec::with_capacity(rows.len());
+        let mut layout = Vec::with_capacity(values.len());
+        for column in values {
+            let start = data.len();
+            data.extend_from_slice(&column);
+            layout.push(Layout::Each(start..data.len()));
+        }
+        Self::new(count, Vec::new(), data, layout)
+    }
+
+    /// The RowBinary rows these columns hold, as [`crate::typed::write_events`] writes them
+    /// after its header.
+    pub fn to_rowbinary(&self, columns: &[(&str, &str)]) -> Vec<u8> {
+        let mut rows = Rows::new(columns, self).expect("columns written for these types");
+        let mut out = Vec::new();
+        while rows.next_row(&mut out) {}
+        out
+    }
+
+    /// The length of [`EventColumns::to_rowbinary`], counted without writing it.
+    pub fn rowbinary_len(&self, columns: &[(&str, &str)]) -> Option<usize> {
+        let kinds = kinds_of(columns, self)?;
+        let mut per_row = self.prefix.len();
+        let mut total = 0usize;
+        for (kind, values) in kinds.iter().zip(self.values()) {
+            match (values, kind) {
+                (Values::Default, Kind::Fixed(n)) => per_row = per_row.checked_add(*n)?,
+                (Values::Default, _) => per_row = per_row.checked_add(1)?,
+                (Values::Constant(value), _) => per_row = per_row.checked_add(value.len())?,
+                (Values::Each(bytes), _) => total = total.checked_add(bytes.len())?,
+            }
+        }
+        total.checked_add(per_row.checked_mul(self.count)?)
+    }
+
+    /// The heap bytes the columns hold.
+    pub fn heap_bytes(&self) -> usize {
+        self.prefix.capacity()
+            + self.data.capacity()
+            + self.columns.capacity() * size_of::<Stored>()
+    }
+}
+
+/// Each column's kind, or `None` unless `columns` names the prefix's columns then one column for
+/// each of `events`' values.
+fn kinds_of(columns: &[(&str, &str)], events: &EventColumns) -> Option<Vec<Kind>> {
+    let prefix = columns.len().checked_sub(events.columns.len())?;
+    let kinds: Vec<Kind> = columns[prefix..]
+        .iter()
+        .map(|(_, t)| kind(t))
+        .collect::<Option<_>>()?;
+    (prefix == 0 || !events.prefix.is_empty() || events.count == 0).then_some(kinds)
+}
+
+/// RowBinary rows from columns, one row at a time.
+struct Rows<'a> {
+    events: &'a EventColumns,
+    kinds: Vec<Kind>,
+    /// Where each column's next value starts.
+    at: Vec<usize>,
+    row: usize,
+}
+
+impl<'a> Rows<'a> {
+    fn new(columns: &[(&str, &str)], events: &'a EventColumns) -> Option<Self> {
+        let kinds = kinds_of(columns, events)?;
+        Some(Self {
+            at: vec![0; kinds.len()],
+            kinds,
+            events,
+            row: 0,
+        })
+    }
+
+    /// Append the next row; `false` once every row is written.
+    fn next_row(&mut self, out: &mut Vec<u8>) -> bool {
+        if self.row == self.events.count {
+            return false;
+        }
+        out.extend_from_slice(&self.events.prefix);
+        for ((kind, values), at) in self
+            .kinds
+            .iter()
+            .zip(self.events.values())
+            .zip(&mut self.at)
+        {
+            match (values, kind) {
+                (Values::Default, Kind::Fixed(n)) => out.resize(out.len() + n, 0),
+                (Values::Default, _) => out.push(0),
+                (Values::Constant(value), _) => out.extend_from_slice(value),
+                (Values::Each(bytes), Kind::Fixed(n)) => {
+                    out.extend_from_slice(&bytes[*at..*at + n]);
+                    *at += n;
+                }
+                (Values::Each(bytes), _) => {
+                    let start = *at;
+                    read_string(bytes, at).expect("whole strings");
+                    out.extend_from_slice(&bytes[start..*at]);
+                }
+            }
+        }
+        self.row += 1;
+        true
+    }
+}
+
+/// A group's rows as one `RowBinaryWithNamesAndTypes` body: `header`, then each batch's rows written
+/// from its columns, in one allocation of its exact length.
+pub(crate) fn rowbinary_body(
+    header: &[u8],
+    columns: &[(&str, &str)],
+    parts: &[EventColumns],
+) -> Vec<u8> {
+    let len = parts.iter().fold(header.len(), |len, part| {
+        len + part.rowbinary_len(columns).expect("columns of these types")
+    });
+    let mut body = Vec::with_capacity(len);
+    body.extend_from_slice(header);
+    for part in parts {
+        let mut rows = Rows::new(columns, part).expect("columns of these types");
+        while rows.next_row(&mut body) {}
+    }
+    debug_assert_eq!(body.len(), len);
+    body
+}
+
+/// One column of one batch, readable by row.
+enum View<'a> {
+    /// Zero bytes, or the empty string, in every row.
+    Default,
+    /// One value in every row; a string's text without its length.
+    Constant(&'a [u8]),
+    /// `n` bytes per row.
+    Fixed(&'a [u8], usize),
+    /// Strings, with where each row's text starts and ends.
+    Strings(&'a [u8], Vec<(u32, u32)>),
+}
+
+impl<'a> View<'a> {
+    fn new(values: Values<'a>, kind: Kind, count: usize) -> Option<Self> {
+        Some(match (values, kind) {
+            (Values::Default, _) => View::Default,
+            (Values::Constant(value), Kind::Fixed(n)) => {
+                (value.len() == n).then_some(View::Constant(value))?
+            }
+            (Values::Constant(value), _) => {
+                let mut at = 0;
+                let text = read_string(value, &mut at)?;
+                (at == value.len()).then_some(View::Constant(text))?
+            }
+            (Values::Each(bytes), Kind::Fixed(n)) => {
+                (bytes.len() == n.checked_mul(count)?).then_some(View::Fixed(bytes, n))?
+            }
+            (Values::Each(bytes), _) => {
+                let mut spans = Vec::with_capacity(count);
+                let mut at = 0;
+                for _ in 0..count {
+                    let len = usize::try_from(read_leb128(bytes, &mut at)?).ok()?;
+                    let end = at.checked_add(len).filter(|end| *end <= bytes.len())?;
+                    spans.push((u32::try_from(at).ok()?, u32::try_from(end).ok()?));
+                    at = end;
+                }
+                (at == bytes.len()).then_some(View::Strings(bytes, spans))?
+            }
+        })
+    }
+
+    /// Row `row`'s text, for a string column.
+    fn text(&self, row: usize) -> &'a [u8] {
+        match self {
+            View::Default => b"",
+            View::Constant(text) => text,
+            View::Strings(bytes, spans) => {
+                let (start, end) = spans[row];
+                &bytes[start as usize..end as usize]
+            }
+            View::Fixed(..) => unreachable!("a string column"),
         }
     }
-    // At most one key and one dictionary index per row.
-    per_row = per_row.checked_add(dictionaries.checked_mul(2 * size_of::<u32>())?)?;
-    let count = rows.checked_div(minimum)?;
-    let metadata = size_of::<(&str, &str)>()
-        + size_of::<Kind>()
-        + size_of::<StringLengths>()
-        + size_of::<Column>();
-    let bytes = output_bound(columns, rows, count)?
+
+    /// Row `row`'s eight bytes as a little-endian integer, for an 8-byte column.
+    fn word(&self, row: usize) -> u64 {
+        let bytes = match self {
+            View::Default => return 0,
+            View::Constant(value) => *value,
+            View::Fixed(bytes, 8) => &bytes[row * 8..row * 8 + 8],
+            _ => unreachable!("an 8-byte column"),
+        };
+        u64::from_le_bytes(bytes.try_into().expect("eight bytes"))
+    }
+
+    /// The bytes this column takes in a block, without its name and type: `n`-byte values or
+    /// length-prefixed strings.
+    fn block_bytes(&self, kind: Kind, count: usize) -> usize {
+        match (self, kind) {
+            (View::Default, Kind::Fixed(n)) => n * count,
+            (View::Default, _) => count,
+            (View::Constant(value), Kind::Fixed(_)) => value.len() * count,
+            (View::Constant(text), _) => (varint_len(text.len()) + text.len()) * count,
+            (View::Fixed(bytes, _), _) | (View::Strings(bytes, _), _) => bytes.len(),
+        }
+    }
+}
+
+/// The views of every column of one batch, the prefix's from its RowBinary values.
+fn views<'a>(kinds: &[Kind], events: &'a EventColumns) -> Option<Vec<View<'a>>> {
+    let prefix = kinds.len().checked_sub(events.columns.len())?;
+    let mut out = Vec::with_capacity(kinds.len());
+    let mut at = 0usize;
+    for kind in &kinds[..prefix] {
+        let start = at;
+        match kind {
+            Kind::Fixed(n) => {
+                at = at
+                    .checked_add(*n)
+                    .filter(|end| *end <= events.prefix.len())?;
+                out.push(View::Constant(&events.prefix[start..at]));
+            }
+            _ => out.push(View::Constant(read_string(&events.prefix, &mut at)?)),
+        }
+    }
+    if at != events.prefix.len() {
+        return None;
+    }
+    for (values, kind) in events.values().zip(&kinds[prefix..]) {
+        out.push(View::new(values, *kind, events.count)?);
+    }
+    Some(out)
+}
+
+type SortKey = (u32, u32, i64, u64, i64, u32, u32);
+
+/// Heap bytes a [`block`] of `parts` can take beyond the parts themselves. The block's data is
+/// at most the rows' RowBinary bytes: each value has the same bytes, and a dictionary's keys are
+/// some of its strings, plus four words, the empty key and up to four bytes per row. The scratch
+/// is each string column's row spans, the sort keys and order, and each dictionary's runs, keys
+/// and indexes, at most one of each per row. Every vector is sized before it is filled and the
+/// sort is in place.
+pub(crate) fn reservation(columns: &[(&str, &str)], parts: &[&EventColumns]) -> Option<usize> {
+    if !supports(columns) {
+        return None;
+    }
+    let count = parts
+        .iter()
+        .try_fold(0usize, |sum, part| sum.checked_add(part.count))?;
+    u32::try_from(count).ok()?;
+    let rows = parts.iter().try_fold(0usize, |sum, part| {
+        sum.checked_add(part.rowbinary_len(columns)?)
+    })?;
+    let mut bytes = rows.checked_add(20)?;
+    let mut per_row = size_of::<SortKey>() + size_of::<(u32, u32)>();
+    for &(name, ty) in columns {
+        bytes = bytes.checked_add(20 + name.len() + ty.len())?;
+        let kind = kind(ty)?;
+        if !matches!(kind, Kind::Fixed(_)) {
+            per_row += size_of::<(u32, u32)>();
+        }
+        if kind == Kind::LowCardinalityStr || name == "ServiceName" {
+            bytes = bytes.checked_add(33)?;
+            per_row += size_of::<(u32, u32)>() + size_of::<&[u8]>() + 2 * size_of::<u32>();
+        }
+    }
+    let metadata = parts
+        .len()
+        .checked_mul(columns.len() * size_of::<View>() + size_of::<Vec<View>>() + 16)?
+        .checked_add(columns.len() * (size_of::<Kind>() + size_of::<Option<Dictionary>>() + 8))?;
+    let bytes = bytes
         .checked_add(count.checked_mul(per_row)?)?
-        .checked_add(columns.len().checked_mul(metadata)?)?
-        .checked_add(pieces.checked_mul(size_of::<Vec<u8>>())?)?;
+        .checked_add(metadata)?;
     (bytes <= isize::MAX as usize).then_some(bytes)
 }
 
@@ -133,241 +500,51 @@ pub(crate) fn retain_body(mut room: OwnedSemaphorePermit, capacity: usize) -> Ow
         .expect("the reservation includes the entire Native buffer")
 }
 
-/// The rows already include every string's length prefix. A dictionary uses at most those same
-/// bytes for its nonempty keys, plus the default empty key, four u64 words and up to four bytes
-/// per index. Allow ten bytes for each header varint.
-fn output_bound(columns: &[(&str, &str)], rows: usize, count: usize) -> Option<usize> {
-    let mut bytes = rows.checked_add(20)?;
-    for &(name, ty) in columns {
-        bytes = bytes.checked_add(20 + name.len())?.checked_add(ty.len())?;
-        if ty == "LowCardinality(String)" {
-            bytes = bytes.checked_add(33)?.checked_add(count.checked_mul(4)?)?;
-        }
-    }
-    Some(bytes)
-}
-
-/// One column in arrival order. All offsets fit in u32 because the entire input does.
-struct Column {
-    data: Vec<u8>,
-    ends: Vec<u32>,
-    wire: usize,
-    dictionary: Option<Dictionary>,
-}
-
-impl Column {
-    fn string(&self, row: usize) -> &[u8] {
-        let start = if row == 0 { 0 } else { self.ends[row - 1] };
-        &self.data[start as usize..self.ends[row] as usize]
-    }
-
-    fn fixed8(&self, row: usize) -> [u8; 8] {
-        let mut value = [0u8; 8];
-        value.copy_from_slice(&self.data[row * 8..row * 8 + 8]);
-        value
-    }
-}
-
-/// `pieces` (whole RowBinary rows of `columns`, in that order) as one Native block, sorted by
-/// `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`, the events table's
-/// `ORDER BY`. Ties keep arrival order. Unsupported or malformed rows come back unchanged.
-pub(crate) fn bounded_block(
-    columns: &[(&str, &str)],
-    pieces: Vec<Vec<u8>>,
-    limit: usize,
-) -> Result<Vec<u8>, Vec<Vec<u8>>> {
-    if !supports(columns) {
-        return Err(pieces);
-    }
-    let mut kinds = Vec::with_capacity(columns.len());
-    for &(_, ty) in columns {
-        kinds.push(kind(ty).expect("supports() checked each type"));
-    }
-    let Some((mut parsed, count, rows)) = parse(&kinds, &pieces) else {
-        return Err(pieces);
-    };
-    if count == 0 {
-        return Err(pieces);
-    }
-    // The default second-interval result uses UInt32 seconds. Avoid promising
-    // sorted Native data if a bucket could wrap in ClickHouse.
-    for ((name, ty), column) in columns.iter().zip(&parsed) {
-        if *name == "Timestamp" && *ty == "DateTime64(9)" {
-            for row in 0..count {
-                let nanos = i64::from_le_bytes(column.fixed8(row));
-                let seconds = nanos.div_euclid(TEN_SECONDS_NS) * 10;
-                if u32::try_from(seconds).is_err() {
-                    return Err(pieces);
-                }
-            }
-        }
-    }
-    // Size the retained buffer from the actual dictionaries. In particular a long service
-    // repeated in every row only needs to be held once while waiting for ClickHouse.
-    let mut capacity = rows + varint_len(columns.len()) + varint_len(count);
-    for ((column, kind), (name, ty)) in parsed.iter_mut().zip(&kinds).zip(columns) {
-        capacity += varint_len(name.len()) + name.len() + varint_len(ty.len()) + ty.len();
-        if *kind == Kind::LowCardinalityStr || (*name == "ServiceName" && *kind == Kind::Str) {
-            let dictionary = Dictionary::new(column, count);
-            if *kind == Kind::LowCardinalityStr {
-                capacity = capacity - column.wire + dictionary.bytes;
-            }
-            column.dictionary = Some(dictionary);
-        }
-    }
-    if capacity > limit {
-        return Err(pieces);
-    }
-    drop(pieces);
-    let order = sort_order(columns, &kinds, &parsed, count);
-    let mut out = Vec::with_capacity(capacity);
-    leb128(&mut out, kinds.len() as u64);
-    leb128(&mut out, count as u64);
-    for (((name, type_name), kind), column) in columns.iter().zip(&kinds).zip(parsed) {
-        string_to(&mut out, name.as_bytes());
-        string_to(&mut out, type_name.as_bytes());
-        match kind {
-            Kind::Fixed(n) => {
-                for &row in &order {
-                    let at = row as usize * n;
-                    out.extend_from_slice(&column.data[at..at + n]);
-                }
-            }
-            Kind::Str => {
-                for &row in &order {
-                    string_to(&mut out, column.string(row as usize));
-                }
-            }
-            Kind::LowCardinalityStr => low_cardinality(&mut out, &order, &column),
-        }
-    }
-    debug_assert_eq!(out.capacity(), capacity);
-    debug_assert_eq!(out.len(), out.capacity());
-    Ok(out)
-}
-
-#[derive(Default)]
-struct StringLengths {
-    skip: usize,
-    data: usize,
-    wire: usize,
-}
-
-/// Measure first so even a single very wide string column needs no reallocations. Skip each
-/// run of fixed-width columns in one step. The first pass only reads the string lengths.
-fn parse(kinds: &[Kind], pieces: &[Vec<u8>]) -> Option<(Vec<Column>, usize, usize)> {
-    let mut strings = Vec::with_capacity(kinds.len());
-    let mut skip = 0usize;
-    for kind in kinds {
-        match kind {
-            Kind::Fixed(n) => skip = skip.checked_add(*n)?,
-            _ => {
-                strings.push(StringLengths {
-                    skip,
-                    ..StringLengths::default()
-                });
-                skip = 0;
-            }
-        }
-    }
-    let mut count = 0usize;
-    let mut rows = 0usize;
-    for piece in pieces {
-        rows = rows.checked_add(piece.len())?;
-        u32::try_from(rows).ok()?;
-        let mut at = 0usize;
-        while at < piece.len() {
-            for string in &mut strings {
-                at = at.checked_add(string.skip)?;
-                let start = at;
-                let n = usize::try_from(read_leb128(piece, &mut at)?).ok()?;
-                at = at.checked_add(n)?;
-                if at > piece.len() {
-                    return None;
-                }
-                string.data += n;
-                string.wire += at - start;
-            }
-            at = at.checked_add(skip)?;
-            if at > piece.len() {
-                return None;
-            }
-            count += 1;
-        }
-    }
-    let mut strings = strings.into_iter();
-    let mut columns = Vec::with_capacity(kinds.len());
-    for kind in kinds {
-        let (length, wire, ends) = match kind {
-            Kind::Fixed(n) => (n * count, n * count, Vec::new()),
-            _ => {
-                let string = strings.next()?;
-                (string.data, string.wire, Vec::with_capacity(count))
-            }
-        };
-        columns.push(Column {
-            data: Vec::with_capacity(length),
-            ends,
-            wire,
-            dictionary: None,
-        });
-    }
-    for piece in pieces {
-        let mut at = 0usize;
-        while at < piece.len() {
-            for (column, kind) in columns.iter_mut().zip(kinds) {
-                let n = match kind {
-                    Kind::Fixed(n) => *n,
-                    _ => {
-                        let n = usize::try_from(read_leb128(piece, &mut at)?).ok()?;
-                        column.ends.push((column.data.len() + n) as u32);
-                        n
-                    }
-                };
-                column.data.extend_from_slice(&piece[at..at + n]);
-                at += n;
-            }
-        }
-    }
-    Some((columns, count, rows))
-}
-
-/// A service's dictionary index is also its sort rank. Sort just the starts of runs (usually
-/// one per batch or fewer), then reuse their buffer for the distinct nonempty keys. Index zero
-/// always denotes the empty string. There are no hash tables or allocating stable sorts.
-struct Dictionary {
-    keys: Vec<u32>,
+/// A dictionary's distinct nonempty values, sorted, and each row's index into them, where index
+/// zero is the empty string. An index is also the value's sort rank. Only the starts of runs
+/// (usually one per batch) are sorted; there are no hash tables.
+struct Dictionary<'a> {
+    keys: Vec<&'a [u8]>,
     indexes: Vec<u32>,
-    bytes: usize,
 }
 
-impl Dictionary {
-    fn new(column: &Column, count: usize) -> Self {
-        let mut keys = Vec::with_capacity(count);
-        let mut previous = None;
-        for row in 0..count {
-            let value = column.string(row);
-            if previous != Some(value) {
-                keys.push(row as u32);
-                previous = Some(value);
+impl<'a> Dictionary<'a> {
+    fn new(column: &[&View<'a>], counts: &[usize]) -> Self {
+        let total: usize = counts.iter().sum();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        let mut previous: Option<&[u8]> = None;
+        let mut global = 0u32;
+        for (view, &count) in column.iter().zip(counts) {
+            for row in 0..count {
+                let value = view.text(row);
+                if previous != Some(value) {
+                    runs.push((global, row as u32));
+                    previous = Some(value);
+                }
+                global += 1;
             }
         }
-        keys.sort_unstable_by_key(|&row| column.string(row as usize));
-        let mut indexes = vec![u32::MAX; count];
-        let mut distinct = 0;
-        let mut bytes = 33; // four u64 words and the empty key
+        // The part of each run, found again from its global row.
+        let mut starts = Vec::with_capacity(counts.len());
+        let mut sum = 0u32;
+        for &count in counts {
+            starts.push(sum);
+            sum += count as u32;
+        }
+        let part_of = |global: u32| starts.partition_point(|&start| start <= global) - 1;
+        let value = |run: &(u32, u32)| column[part_of(run.0)].text(run.1 as usize);
+        runs.sort_unstable_by(|a, b| value(a).cmp(value(b)).then(a.0.cmp(&b.0)));
+        let mut indexes = vec![u32::MAX; total];
+        let mut keys: Vec<&'a [u8]> = Vec::new();
         let mut last: &[u8] = b"";
-        keys.retain(|&row| {
-            let value = column.string(row as usize);
-            let new = value != last;
-            if new {
-                distinct += 1;
-                bytes += varint_len(value.len()) + value.len();
-                last = value;
+        for run in &runs {
+            let text = value(run);
+            if text != last {
+                keys.push(text);
+                last = text;
             }
-            indexes[row as usize] = distinct;
-            new
-        });
+            indexes[run.0 as usize] = keys.len() as u32;
+        }
         let mut rank = 0;
         for index in &mut indexes {
             if *index == u32::MAX {
@@ -376,12 +553,7 @@ impl Dictionary {
                 rank = *index;
             }
         }
-        let (_, width) = Self::index_type(keys.len() + 1);
-        Self {
-            keys,
-            indexes,
-            bytes: bytes + count * width,
-        }
+        Self { keys, indexes }
     }
 
     fn index_type(count: usize) -> (u64, usize) {
@@ -391,64 +563,197 @@ impl Dictionary {
             _ => (2, 4),
         }
     }
+
+    /// The bytes the column takes in a block: four words, the keys (the empty one first) and the
+    /// indexes.
+    fn bytes(&self) -> usize {
+        let (_, width) = Self::index_type(self.keys.len() + 1);
+        32 + 1
+            + self
+                .keys
+                .iter()
+                .map(|key| varint_len(key.len()) + key.len())
+                .sum::<usize>()
+            + self.indexes.len() * width
+    }
 }
 
-/// The rows' order under the events table's sort key.
-fn sort_order(
+/// The group's rows as one Native block of `columns`, sorted by
+/// `(ServiceName, toStartOfInterval(Timestamp, 10 s), EncodingId, Timestamp)`, the events table's
+/// `ORDER BY`, after a leading `LowCardinality(String)` column a writer puts before the table's
+/// own ([`crate::typed::Prefix`]), which then leads the table's key; ties in arrival order, and the indexes of the columns it holds; `None` when the
+/// columns are unsupported or malformed, a time is past what the bucket holds, or the block would
+/// be larger than `limit`.
+pub(crate) fn block(
     columns: &[(&str, &str)],
-    kinds: &[Kind],
-    parsed: &[Column],
-    count: usize,
-) -> Vec<u32> {
-    let position = |name: &str| {
-        columns
-            .iter()
-            .position(|(n, _)| *n == name)
-            .expect("supports() found the sort key's columns")
-    };
-    let service = &parsed[position("ServiceName")].dictionary;
-    let encoding = &parsed[position("EncodingId")];
-    let timestamp = &parsed[position("Timestamp")];
-    let fixed8 = |name: &str| kinds[position(name)] == Kind::Fixed(8);
-    let (by_time, by_encoding) = (fixed8("Timestamp"), fixed8("EncodingId"));
-    let mut keys: Vec<SortKey> = (0..count)
-        .map(|row| {
-            let time = if by_time {
-                i64::from_le_bytes(timestamp.fixed8(row))
-            } else {
-                0
-            };
-            let encoding = if by_encoding {
-                u64::from_le_bytes(encoding.fixed8(row))
-            } else {
-                0
-            };
-            (
-                service.as_ref().map_or(0, |d| d.indexes[row]),
+    parts: &[&EventColumns],
+    limit: usize,
+) -> Option<(Vec<u8>, Vec<usize>)> {
+    if !supports(columns) {
+        return None;
+    }
+    let kinds: Vec<Kind> = columns
+        .iter()
+        .map(|(_, t)| kind(t))
+        .collect::<Option<_>>()?;
+    let counts: Vec<usize> = parts.iter().map(|part| part.count).collect();
+    let count = counts
+        .iter()
+        .try_fold(0usize, |sum, n| sum.checked_add(*n))?;
+    if count == 0 || u32::try_from(count).is_err() {
+        return None;
+    }
+    let views: Vec<Vec<View>> = parts
+        .iter()
+        .map(|part| views(&kinds, part))
+        .collect::<Option<_>>()?;
+    let column = |index: usize| -> Vec<&View> { views.iter().map(|v| &v[index]).collect() };
+    let position = |name: &str| columns.iter().position(|(n, _)| *n == name);
+    let time = position("Timestamp").filter(|&i| kinds[i] == Kind::Fixed(8));
+    let encoding = position("EncodingId").filter(|&i| kinds[i] == Kind::Fixed(8));
+    // The default second-interval result uses UInt32 seconds. Avoid promising sorted Native data
+    // if a bucket could wrap in ClickHouse.
+    if let Some(time) = time {
+        if columns[time].1 == "DateTime64(9)" {
+            for (view, &n) in column(time).iter().zip(&counts) {
+                for row in 0..n {
+                    let seconds = (view.word(row) as i64).div_euclid(TEN_SECONDS_NS) * 10;
+                    if u32::try_from(seconds).is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let mut dictionaries: Vec<Option<Dictionary>> = Vec::with_capacity(columns.len());
+    for (index, ((name, _), kind)) in columns.iter().zip(&kinds).enumerate() {
+        let wanted =
+            *kind == Kind::LowCardinalityStr || (*name == "ServiceName" && *kind == Kind::Str);
+        dictionaries.push(wanted.then(|| Dictionary::new(&column(index), &counts)));
+    }
+    let prefix = columns.len() - parts[0].columns.len();
+    let kept: Vec<usize> = (0..columns.len())
+        .filter(|&index| {
+            index < prefix
+                || SORT_KEY.contains(&columns[index].0)
+                || views.iter().any(|v| !matches!(v[index], View::Default))
+        })
+        .collect();
+    let mut capacity = varint_len(kept.len()) + varint_len(count);
+    for &index in &kept {
+        let (name, ty) = columns[index];
+        capacity += varint_len(name.len()) + name.len() + varint_len(ty.len()) + ty.len();
+        capacity += match (&dictionaries[index], kinds[index]) {
+            (Some(dictionary), Kind::LowCardinalityStr) => dictionary.bytes(),
+            (_, kind) => column(index)
+                .iter()
+                .zip(&counts)
+                .map(|(view, &n)| view.block_bytes(kind, n))
+                .sum(),
+        };
+    }
+    if capacity > limit {
+        return None;
+    }
+    let order = sort_order(
+        &views,
+        &counts,
+        &dictionaries,
+        position("ServiceName"),
+        time,
+        encoding,
+    );
+    let mut out = Vec::with_capacity(capacity);
+    leb128(&mut out, kept.len() as u64);
+    leb128(&mut out, count as u64);
+    for &index in &kept {
+        let (name, ty) = columns[index];
+        string_to(&mut out, name.as_bytes());
+        string_to(&mut out, ty.as_bytes());
+        let column = column(index);
+        match kinds[index] {
+            Kind::Fixed(n) => {
+                for &(part, row) in &order {
+                    match column[part as usize] {
+                        View::Default => out.resize(out.len() + n, 0),
+                        View::Constant(value) => out.extend_from_slice(value),
+                        View::Fixed(bytes, _) => {
+                            let at = row as usize * n;
+                            out.extend_from_slice(&bytes[at..at + n]);
+                        }
+                        View::Strings(..) => unreachable!("a fixed column"),
+                    }
+                }
+            }
+            Kind::Str => {
+                for &(part, row) in &order {
+                    string_to(&mut out, column[part as usize].text(row as usize));
+                }
+            }
+            Kind::LowCardinalityStr => {
+                let dictionary = dictionaries[index].as_ref().expect("dictionary column");
+                low_cardinality(&mut out, &order, &counts, dictionary);
+            }
+        }
+    }
+    debug_assert_eq!(out.capacity(), capacity);
+    debug_assert_eq!(out.len(), out.capacity());
+    Some((out, kept))
+}
+
+/// Each row as (part, row) in the events table's order. A service's dictionary index is also its
+/// sort rank.
+fn sort_order(
+    views: &[Vec<View>],
+    counts: &[usize],
+    dictionaries: &[Option<Dictionary>],
+    service: Option<usize>,
+    time: Option<usize>,
+    encoding: Option<usize>,
+) -> Vec<(u32, u32)> {
+    let total: usize = counts.iter().sum();
+    // A writer's leading column, before the table's own, leads its sort key too.
+    let leading = service
+        .filter(|index| *index > 0)
+        .and_then(|_| dictionaries[0].as_ref());
+    let service = service.and_then(|index| dictionaries[index].as_ref());
+    let mut keys: Vec<SortKey> = Vec::with_capacity(total);
+    let mut global = 0usize;
+    for (part, (view, &count)) in views.iter().zip(counts).enumerate() {
+        for row in 0..count {
+            let time = time.map_or(0, |index| view[index].word(row) as i64);
+            let encoding = encoding.map_or(0, |index| view[index].word(row));
+            keys.push((
+                leading.map_or(0, |d| d.indexes[global]),
+                service.map_or(0, |d| d.indexes[global]),
                 time.div_euclid(TEN_SECONDS_NS),
                 encoding,
                 time,
+                part as u32,
                 row as u32,
-            )
-        })
-        .collect();
+            ));
+            global += 1;
+        }
+    }
     if !keys.windows(2).all(|pair| pair[0] <= pair[1]) {
         keys.sort_unstable();
     }
-    let mut order = Vec::with_capacity(count);
-    order.extend(keys.iter().map(|key| key.4));
-    order
+    keys.iter().map(|key| (key.5, key.6)).collect()
 }
 
 /// One `LowCardinality(String)` column as ClickHouse's Native format writes it: the keys'
 /// serialisation version (shared dictionaries with additional keys), then the index type with
 /// "has additional keys" and "update dictionary" set, the dictionary (the empty string first, the
 /// column's default), and one index per row, as narrow as the dictionary allows.
-fn low_cardinality(out: &mut Vec<u8>, order: &[u32], column: &Column) {
+fn low_cardinality(
+    out: &mut Vec<u8>,
+    order: &[(u32, u32)],
+    counts: &[usize],
+    dictionary: &Dictionary,
+) {
     const SHARED_DICTIONARIES_WITH_ADDITIONAL_KEYS: u64 = 1;
     const HAS_ADDITIONAL_KEYS: u64 = 1 << 9;
     const NEED_UPDATE_DICTIONARY: u64 = 1 << 10;
-    let dictionary = column.dictionary.as_ref().expect("dictionary column");
     let count = dictionary.keys.len() + 1;
     let (index_type, width) = Dictionary::index_type(count);
     out.extend_from_slice(&SHARED_DICTIONARIES_WITH_ADDITIONAL_KEYS.to_le_bytes());
@@ -457,12 +762,18 @@ fn low_cardinality(out: &mut Vec<u8>, order: &[u32], column: &Column) {
     );
     out.extend_from_slice(&(count as u64).to_le_bytes());
     string_to(out, b"");
-    for &row in &dictionary.keys {
-        string_to(out, column.string(row as usize));
+    for key in &dictionary.keys {
+        string_to(out, key);
     }
     out.extend_from_slice(&(order.len() as u64).to_le_bytes());
-    for &row in order {
-        let index = dictionary.indexes[row as usize];
+    let mut starts = Vec::with_capacity(counts.len());
+    let mut sum = 0usize;
+    for &n in counts {
+        starts.push(sum);
+        sum += n;
+    }
+    for &(part, row) in order {
+        let index = dictionary.indexes[starts[part as usize] + row as usize];
         out.extend_from_slice(&index.to_le_bytes()[..width]);
     }
 }
@@ -471,8 +782,18 @@ fn low_cardinality(out: &mut Vec<u8>, order: &[u32], column: &Column) {
 mod tests {
     use super::*;
 
-    fn block(columns: &[(&str, &str)], pieces: Vec<Vec<u8>>) -> Result<Vec<u8>, Vec<Vec<u8>>> {
-        bounded_block(columns, pieces, usize::MAX)
+    /// RowBinary pieces as one block, through their columns, unless `limit` refuses it.
+    fn bounded(columns: &[(&str, &str)], pieces: &[Vec<u8>], limit: usize) -> Option<Vec<u8>> {
+        let parts: Vec<EventColumns> = pieces
+            .iter()
+            .map(|piece| EventColumns::from_rowbinary(columns, piece))
+            .collect::<Option<_>>()?;
+        let parts: Vec<&EventColumns> = parts.iter().collect();
+        super::block(columns, &parts, limit).map(|(block, _)| block)
+    }
+
+    fn block(columns: &[(&str, &str)], pieces: &[Vec<u8>]) -> Option<Vec<u8>> {
+        bounded(columns, pieces, usize::MAX)
     }
 
     const COLUMNS: [(&str, &str); 5] = [
@@ -541,21 +862,18 @@ mod tests {
     }
 
     #[test]
-    fn oversized_or_ambiguous_blocks_return_the_original_rows() {
-        assert!(block(&COLUMNS, vec![vec![]]).is_err());
+    fn oversized_or_ambiguous_blocks_are_refused() {
+        assert!(block(&COLUMNS, &[vec![]]).is_none());
         let mut rows = Vec::new();
         row(&mut rows, "", 1, 0, "");
-        let size = block(&COLUMNS, vec![rows.clone()]).unwrap().len();
-        assert!(bounded_block(&COLUMNS, vec![rows.clone()], size).is_ok());
-        assert_eq!(
-            bounded_block(&COLUMNS, vec![rows.clone()], size - 1),
-            Err(vec![rows.clone()])
-        );
+        let size = block(&COLUMNS, &[rows.clone()]).unwrap().len();
+        assert!(bounded(&COLUMNS, &[rows.clone()], size).is_some());
+        assert!(bounded(&COLUMNS, &[rows.clone()], size - 1).is_none());
         rows.splice(..1, [0x80; 9].into_iter().chain([2]));
-        assert_eq!(block(&COLUMNS, vec![rows.clone()]), Err(vec![rows]));
+        assert!(block(&COLUMNS, &[rows]).is_none());
         let mut future = Vec::new();
         row(&mut future, "", 1, 4_294_967_300_000_000_000, "");
-        assert_eq!(block(&COLUMNS, vec![future.clone()]), Err(vec![future]));
+        assert!(block(&COLUMNS, &[future]).is_none());
     }
 
     #[test]
@@ -566,7 +884,7 @@ mod tests {
         row(&mut rows, "a", 1, 4, "");
         row(&mut rows, "a", 1, TEN_SECONDS_NS + 1, "later bucket");
         row(&mut rows, "a", 3, 2, "z");
-        let block = block(&COLUMNS, vec![rows]).unwrap();
+        let block = block(&COLUMNS, &[rows]).unwrap();
         let read = read(&block);
         let names: Vec<&str> = read.iter().map(|c| c.0.as_str()).collect();
         assert_eq!(
@@ -595,6 +913,37 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_column_before_the_tables_own_leads_the_order() {
+        const LED: [(&str, &str); 6] = [
+            ("Owner", "LowCardinality(String)"),
+            ("ServiceName", "LowCardinality(String)"),
+            ("EncodingId", "UInt64"),
+            ("Timestamp", "DateTime64(9)"),
+            ("TraceId", "FixedString(16)"),
+            ("Str1", "String"),
+        ];
+        let mut rows = Vec::new();
+        for (owner, service, time) in [("y", "a", 1), ("x", "b", 2), ("y", "a", 0), ("x", "a", 3)] {
+            string_to(&mut rows, owner.as_bytes());
+            row(&mut rows, service, 1, time, "");
+        }
+        let read = read(&block(&LED, &[rows]).unwrap());
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = read[0]
+            .2
+            .iter()
+            .cloned()
+            .zip(read[1].2.iter().cloned())
+            .collect();
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = [("x", "a"), ("x", "b"), ("y", "a"), ("y", "a")]
+            .iter()
+            .map(|(o, s)| (o.as_bytes().to_vec(), s.as_bytes().to_vec()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(read[3].2[2], 0i64.to_le_bytes(), "then by time");
+        assert_eq!(read[3].2[3], 1i64.to_le_bytes());
+    }
+
+    #[test]
     fn pieces_give_the_block_their_joined_rows_give() {
         let mut first = Vec::new();
         row(&mut first, "svc", 7, 9, "one");
@@ -602,8 +951,8 @@ mod tests {
         row(&mut second, "svc", 7, 9, "two");
         row(&mut second, "other", 1, 1, "three");
         let joined = [first.clone(), second.clone()].concat();
-        let apart = block(&COLUMNS, vec![first, second]).unwrap();
-        assert_eq!(apart, block(&COLUMNS, vec![joined]).unwrap());
+        let apart = block(&COLUMNS, &[first, second]).unwrap();
+        assert_eq!(apart, block(&COLUMNS, &[joined]).unwrap());
         let read = read(&apart);
         assert_eq!(
             read[4].2[1..],
@@ -613,16 +962,24 @@ mod tests {
     }
 
     #[test]
-    fn rows_that_do_not_parse_come_back_unchanged() {
+    fn rows_that_do_not_parse_are_refused() {
         let mut rows = Vec::new();
         row(&mut rows, "svc", 1, 1, "text");
         let cut = rows[..rows.len() - 1].to_vec();
-        assert_eq!(block(&COLUMNS, vec![cut.clone()]), Err(vec![cut]));
+        assert!(EventColumns::from_rowbinary(&COLUMNS, &cut).is_none());
+        assert!(
+            EventColumns::from_rowbinary(&[], &rows).is_none(),
+            "no columns to read"
+        );
+        let none = EventColumns::from_rowbinary(&[], &[]).unwrap();
+        assert_eq!(none.count(), 0);
         let unknown = [
             ("ServiceName", "LowCardinality(String)"),
             ("Tags", "Array(String)"),
         ];
-        assert!(block(&unknown, vec![rows.clone()]).is_err());
+        assert!(EventColumns::from_rowbinary(&unknown, &rows).is_none());
+        let parts = EventColumns::from_rowbinary(&COLUMNS, &rows).unwrap();
+        assert!(super::block(&unknown, &[&parts], usize::MAX).is_none());
         assert!(!supports(&COLUMNS[1..]), "no ServiceName");
     }
 
@@ -632,27 +989,135 @@ mod tests {
         for n in 0..300 {
             row(&mut rows, &format!("svc{n:03}"), 1, 1, "");
         }
-        let read = read(&block(&COLUMNS, vec![rows]).unwrap());
+        let read = read(&block(&COLUMNS, &[rows]).unwrap());
         assert_eq!(read[0].2.len(), 300);
         assert_eq!(read[0].2[299], b"svc299".to_vec());
     }
 
     #[test]
-    fn dense_events_reserve_scratch_and_retain_the_larger_native_body() {
+    fn columns_default_in_every_batch_are_left_out() {
+        let mut empty = Vec::new();
+        row(&mut empty, "svc", 0, 1, "");
+        let parts = EventColumns::from_rowbinary(&COLUMNS, &empty).unwrap();
+        let (block, kept) = super::block(&COLUMNS, &[&parts], usize::MAX).unwrap();
+        assert_eq!(kept, [0, 1, 2], "the sort key stays, even at its default");
+        let names: Vec<String> = read(&block).into_iter().map(|c| c.0).collect();
+        assert_eq!(names, ["ServiceName", "EncodingId", "Timestamp"]);
+
+        let mut text = Vec::new();
+        row(&mut text, "svc", 0, 2, "set");
+        let other = EventColumns::from_rowbinary(&COLUMNS, &text).unwrap();
+        let (block, kept) = super::block(&COLUMNS, &[&parts, &other], usize::MAX).unwrap();
+        assert_eq!(
+            kept,
+            [0, 1, 2, 4],
+            "a column one batch sets is sent for every row"
+        );
+        assert_eq!(read(&block)[3].2, [b"".to_vec(), b"set".to_vec()]);
+    }
+
+    #[test]
+    fn constant_and_prefix_columns_give_the_rows_they_stand_for() {
+        let columns = [
+            ("Tenant", "String"),
+            ("ServiceName", "LowCardinality(String)"),
+            ("EncodingId", "UInt64"),
+            ("Timestamp", "DateTime64(9)"),
+            ("Seed", "FixedString(4)"),
+            ("Str1", "String"),
+        ];
+        let mut prefix = Vec::new();
+        string_to(&mut prefix, b"tenant");
+        let mut service = Vec::new();
+        string_to(&mut service, b"svc");
+        let mut texts = Vec::new();
+        string_to(&mut texts, b"b");
+        string_to(&mut texts, b"a");
+        let data = [
+            service.clone(),
+            [7u64, 3].iter().flat_map(|n| n.to_le_bytes()).collect(),
+            vec![0; 8],
+            vec![1, 2, 3, 4],
+            texts,
+        ];
+        let mut layout = Vec::new();
+        let mut at = 0;
+        for (index, column) in data.iter().enumerate() {
+            let range = at..at + column.len();
+            at = range.end;
+            layout.push(match index {
+                1 | 4 => Layout::Each(range),
+                _ => Layout::Constant(range),
+            });
+        }
+        let events = EventColumns::new(2, prefix.clone(), data.concat(), layout).unwrap();
+        assert_eq!(
+            events.values().nth(2),
+            Some(Values::Default),
+            "zero bytes are the default"
+        );
+        let mut rows = Vec::new();
+        for (encoding, text) in [(7u64, b"b"), (3, b"a")] {
+            rows.extend_from_slice(&prefix);
+            rows.extend_from_slice(&service);
+            rows.extend_from_slice(&encoding.to_le_bytes());
+            rows.extend_from_slice(&[0; 8]);
+            rows.extend_from_slice(&[1, 2, 3, 4]);
+            string_to(&mut rows, text);
+        }
+        assert_eq!(events.to_rowbinary(&columns), rows);
+        assert_eq!(events.rowbinary_len(&columns), Some(rows.len()));
+        let parsed = EventColumns::from_rowbinary(&columns, &rows).unwrap();
+        let built = super::block(&columns, &[&events], usize::MAX).unwrap();
+        assert_eq!(
+            built,
+            super::block(&columns, &[&parsed], usize::MAX).unwrap()
+        );
+        let read = read(&built.0);
+        assert_eq!(read[0].2, [b"tenant".to_vec(), b"tenant".to_vec()]);
+        assert_eq!(read[5].2, [b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
+    fn the_rowbinary_body_is_the_header_and_rows_at_their_exact_length() {
+        let mut pieces = Vec::new();
+        for part in 0..3 {
+            let mut rows = Vec::new();
+            for n in 0..2_000 {
+                row(&mut rows, "svc", n, n as i64, &format!("{part}-{n}"));
+            }
+            pieces.push(rows);
+        }
+        let header = b"header".to_vec();
+        let parts: Vec<EventColumns> = pieces
+            .iter()
+            .map(|piece| EventColumns::from_rowbinary(&COLUMNS, piece).unwrap())
+            .collect();
+        let body = rowbinary_body(&header, &COLUMNS, &parts);
+        let expected = [vec![header], pieces].concat().concat();
+        assert_eq!(body, expected);
+        assert_eq!(body.capacity(), expected.len());
+    }
+
+    #[test]
+    fn dense_events_fit_their_reservation() {
         let columns = &crate::typed::EVENT_COLUMNS;
-        // One empty service, 216 fixed bytes, eight empty string slots per row. The Native
-        // dictionary and row count push this particular batch across a KiB boundary.
         let count = 1_035;
-        let rows = vec![0; 225 * count];
-        let input = crate::typed::names_and_types(&[], columns).len() + rows.len();
-        let extra = reservation(columns, rows.len(), 1).unwrap();
-        let offsets = 9 * count * size_of::<u32>();
-        let sorting = count * (size_of::<SortKey>() + 3 * size_of::<u32>());
-        assert!(extra >= rows.len() + offsets + sorting);
-        let block = block(columns, vec![rows]).unwrap();
-        assert_eq!(block.len(), input + 35);
+        let mut row = vec![0; 228];
+        row[0] = 3;
+        row[1..4].copy_from_slice(b"svc");
+        let rows = row.repeat(count);
+        let parts = EventColumns::from_rowbinary(columns, &rows).unwrap();
+        assert_eq!(parts.count(), count);
+        let metadata = columns.len() * size_of::<Stored>();
+        assert_eq!(parts.heap_bytes(), rows.len() + metadata);
+        let extra = reservation(columns, &[&parts]).unwrap();
+        let sorting = count * (size_of::<SortKey>() + 2 * size_of::<u32>());
+        assert!(extra >= rows.len() + sorting);
+        let (block, kept) = super::block(columns, &[&parts], usize::MAX).unwrap();
+        assert_eq!(kept, [0, 1, 4]);
         assert_eq!(block.capacity(), block.len());
-        assert!(block.len().div_ceil(1024) > input.div_ceil(1024));
+        assert!(block.capacity() <= extra);
 
         let kib = extra.div_ceil(1024);
         let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(kib));
@@ -675,8 +1140,9 @@ mod tests {
         }
         row(&mut rows, "a", 0, 1, &wide);
         let bytes = rows.len();
-        let extra = reservation(&COLUMNS, bytes, 1).unwrap();
-        let block = block(&COLUMNS, vec![rows]).unwrap();
+        let parts = EventColumns::from_rowbinary(&COLUMNS, &rows).unwrap();
+        let extra = reservation(&COLUMNS, &[&parts]).unwrap();
+        let block = block(&COLUMNS, &[rows]).unwrap();
         assert_eq!(block.len(), block.capacity());
         assert!(block.capacity() < bytes);
         assert!(block.capacity() <= extra);
@@ -685,16 +1151,18 @@ mod tests {
         let z = service.as_bytes();
         let expected: [&[u8]; 7] = [b"", b"", b"a", b"a", z, z, z];
         assert_eq!(services, expected);
-        assert_eq!(decoded[4].2[3], wide.as_bytes());
+        assert_eq!(decoded[3].2[3], wide.as_bytes());
     }
 
     #[test]
-    fn reservation_refuses_overflow_and_unsupported_columns() {
-        assert!(reservation(&COLUMNS, usize::MAX, 1).is_none());
-        assert!(reservation(&COLUMNS, 100, usize::MAX).is_none());
-        assert!(reservation(&COLUMNS[1..], 100, 1).is_none());
+    fn reservation_refuses_unsupported_columns() {
+        let mut rows = Vec::new();
+        row(&mut rows, "svc", 1, 1, "text");
+        let parts = EventColumns::from_rowbinary(&COLUMNS, &rows).unwrap();
+        assert!(reservation(&COLUMNS, &[&parts]).is_some());
+        assert!(reservation(&COLUMNS[1..], &[&parts]).is_none());
         let mut unsupported = COLUMNS;
         unsupported[4].1 = "Array(String)";
-        assert!(reservation(&unsupported, 100, 1).is_none());
+        assert!(reservation(&unsupported, &[&parts]).is_none());
     }
 }

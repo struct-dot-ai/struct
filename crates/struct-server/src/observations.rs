@@ -61,6 +61,8 @@ pub struct Consumer {
     /// Whether the stop first lets the consumer write what it holds: the in-process queue's
     /// batches have nowhere else to go, and Kafka keeps its own.
     drains: bool,
+    /// The typed writer's client, which shares its bounds.
+    writer: ClickHouse,
 }
 
 fn failed(what: &str, error: String) -> StartError {
@@ -119,10 +121,12 @@ impl Consumer {
         lookup: L,
     ) -> Result<Consumer, StartError> {
         let (typed, dead_letters) = writers(config, false)?;
+        let writer = typed.clickhouse.clone();
         let collector = CollectorSink::new(&config.collector_url)
             .map_err(|error| failed("collector client", error))?;
         let installation = Installation::new(lookup);
         let (sender, source) = channel(config.ingest.queue_bytes);
+        let unpacked_bytes = config.ingest.unpacked_bytes;
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(
             async move {
@@ -139,6 +143,7 @@ impl Consumer {
                         &mut counts,
                         &typed,
                         run::Window::UNBOUNDED,
+                        unpacked_bytes,
                         stopped,
                     )
                     .await;
@@ -150,12 +155,14 @@ impl Consumer {
         );
         tracing::info!(
             channel_bytes = config.ingest.queue_bytes,
+            unpacked_bytes,
             "the Observation consumer reads ingest's queue"
         );
         Ok(Consumer {
             task: Some(task),
             stop: Some(stop),
             drains: true,
+            writer,
         })
     }
 
@@ -169,6 +176,7 @@ impl Consumer {
         lookup: L,
     ) -> Result<Consumer, StartError> {
         let (typed, dead_letters) = writers(config, true)?;
+        let writer = typed.clickhouse.clone();
         let source =
             KafkaSource::subscribe(kafka).map_err(|error| failed("Kafka consumer", error))?;
         tracing::info!(
@@ -207,7 +215,14 @@ impl Consumer {
             task: Some(task),
             stop: Some(stop),
             drains: false,
+            writer,
         })
+    }
+
+    /// The typed writer's ClickHouse client. A clone shares its bounds, so what it has free
+    /// stays readable after a stop, while inserts it started finish.
+    pub fn writer(&self) -> ClickHouse {
+        self.writer.clone()
     }
 
     /// After ingest has let go of its queue: wait until `deadline` for the consumer to write what

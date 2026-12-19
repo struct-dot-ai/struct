@@ -46,6 +46,48 @@ class Delivery(unittest.TestCase):
         self.assertEqual(len(submitted), 1)
         return submitted[0]
 
+    def test_approval_reason_is_visible_before_collapsed_verification(self):
+        def render(**changes):
+            packet = snapshot(number=3, **changes)
+            fields, approved, adverse = run.payload(
+                Revision.from_pr(PR), PR, packet, sample_result(), "request", approvals=True,
+            )
+            self.assertFalse(adverse)
+            lead, details = fields["body"].split("<details>")
+            self.assertIn("| Behavior verified |", details)
+            return approved, lead.strip()
+
+        summary = sample_result()["summary"]
+        self.assertEqual(render(files=[file(lines=999)]), (True, summary))
+        self.assertEqual(render(files=[file(lines=1000)]), (
+            False, summary + "\n\n----\n\nNo blocking findings, but 1001 changed lines is above the "
+            "1000-line limit for automated approval. A human reviewer must approve this PR.",
+        ))
+        for change, reason in (
+            (dict(trusted=False), "External contributions require independent human review."),
+            (dict(files=[dict(file(), patch=None)]), "A file diff is missing or incomplete."),
+            (dict(incomplete=True), "The PR snapshot is incomplete."),
+        ):
+            with self.subTest(reason=reason):
+                approved, lead = render(**change)
+                self.assertFalse(approved)
+                self.assertIn("\n\n----\n\n" + reason, lead)
+                self.assertNotIn("No blocking findings", lead)
+
+    def test_size_and_warning_both_visible_without_claiming_a_clean_review(self):
+        result = dict(sample_result(), findings=[finding()])
+        fields, approved, adverse = run.payload(
+            Revision.from_pr(PR), PR, snapshot(number=3, files=[file(lines=1000)]),
+            result, "request", approvals=True,
+        )
+        lead = fields["body"].split("<details>")[0]
+        self.assertFalse(approved)
+        self.assertTrue(adverse)
+        self.assertEqual(len(fields["comments"]), 1)
+        self.assertIn("Resolve the WARNING or ERROR findings.", lead)
+        self.assertIn("1001 changed lines", lead)
+        self.assertNotIn("No blocking findings", lead)
+
     def test_approval_requires_enabled_mode_and_verified_receipt(self):
         self.assertTrue(self.submit())
         self.assertFalse(self.submit(enabled=False))
@@ -95,41 +137,18 @@ class Delivery(unittest.TestCase):
             self.assertTrue(self.submit(result=result, checks=[]))
             self.assertFalse(self.submit(result=dict(result, findings=[finding()]), checks=[]))
 
-    def test_inconsistent_report_cannot_approve_or_leave_prior_approval(self):
+    def test_table_is_explanatory_and_current_findings_control_delivery(self):
         from test_verdict import cell
         for field in ("tests", "live", "product", "change"):
             with self.subTest(field=field):
                 result = sample_result()
                 row = result["requirements"][0]
-                if field == "change":
-                    row[field] = "unclear"
-                else:
-                    row[field] = cell("fail" if field == "tests" else "missing", "Requires follow-up.")
-                self.assertFalse(self.submit(result=result))
+                row[field] = "unclear" if field == "change" else cell("missing", "Requires follow-up.")
+                self.assertTrue(self.submit(result=result))
                 result["findings"] = [finding("INFO", "")]
+                self.assertTrue(self.submit(result=result))
+                result["findings"] = [finding("WARNING", "")]
                 self.assertEqual(self.submit(result=result, prior_approval=True), "superseded")
-
-    def test_early_return_preserves_explicit_failure_on_same_head(self):
-        from test_verdict import cell
-        decision = dict(key="deadline", kind="product", title="Deadline", before="Fixed at 5s",
-                        after="Configurable timeout", confirmation_comment_id=0, confirmation_quote="")
-        previous = run.evaluate(dict(sample_result(), decisions=[decision]), snapshot(number=3))["state"]
-        result = sample_result()
-        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
-        result["resolved"] = [dict(key="deadline", verified=False, evidence="No change verified.")]
-        self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
-        self.assertEqual(self.submit(result=dict(sample_result(), complete=False,
-                                                 requirements=result["requirements"]),
-                                     prior_approval=True), "superseded")
-
-    def test_conflicting_output_preserves_failure_with_ordinary_prior_finding(self):
-        from test_verdict import cell
-        previous = run.evaluate(dict(sample_result(), findings=[finding("INFO")]), snapshot(number=3))["state"]
-        result = sample_result()
-        result["requirements"][0]["tests"] = cell("fail", "The timeout assertion failed.")
-        for key in ("late-flush", "unknown-key"):
-            result["resolved"] = [dict(key=key, verified=False, evidence="No change verified.")]
-            self.assertEqual(self.submit(result=result, previous=previous, prior_approval=True), "superseded")
 
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
@@ -148,7 +167,7 @@ class Delivery(unittest.TestCase):
         packet = dict(result=result, files=[file("cli/tests/routes.test.mjs")])
         self.assertIs(self.submit(**packet, prior_approval=True), True)
 
-    def test_head_change_before_approval_prevents_write(self):
+    def test_head_change_before_approval_only_comments_on_the_old_commit(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
                                           "url": "", "conclusion": "success"},
                                          {"name": "sdk / native-and-python", "app_id": 15368,
@@ -159,9 +178,55 @@ class Delivery(unittest.TestCase):
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
         with patch("run.delivery_files", return_value=packet), \
                 patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
-                patch("run.current_pr", side_effect=[PR, newer]), \
-                patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
-            run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
+                patch("run.current_pr", side_effect=[PR, newer, newer]), \
+                patch("run.GitHub") as api:
+            def send(number, fields):
+                self.assertEqual(fields["commit_id"], HEAD)
+                self.assertIn("The PR head changed", fields["body"])
+                return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+            self.assertEqual(run.deliver(api, command(), BOT, bundle, send, approvals=True), 7)
+
+    def test_revalidate_after_rendering(self):
+        from test_review import Service
+
+        for case in ("push", "role", "push-with-withdrawal", "push-with-failed-check"):
+            with self.subTest(case=case):
+                api = Service()
+                job = dict(url=JOB, conclusion="success")
+                api.checks = lambda head: [job.copy()] if head == HEAD else self.fail("Wrong checks")
+                event = command()
+                rev, metadata = run.review_context(api, event, BOT)
+                original = run.capture(api, rev, metadata), metadata
+                result = sample_result()
+                result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                render = run.payload
+
+                def change(*args, **kwargs):
+                    fields = render(*args, **kwargs)
+                    if case == "role":
+                        api.roles["owner"] = "write"
+                    else:
+                        api.pr["head"]["sha"] = "c" * 40
+                        if case == "push-with-withdrawal":
+                            api.pr["body"] = "I withdraw my earlier confirmation"
+                        if case == "push-with-failed-check":
+                            job["conclusion"] = "failure"
+                    return fields
+
+                def send(number, fields):
+                    self.assertEqual(fields["commit_id"], HEAD)
+                    self.assertIn("The PR head changed", fields["body"])
+                    return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+                with patch("run.payload", side_effect=change):
+                    if case == "push":
+                        self.assertEqual(run.deliver(api, event, BOT, bundle, send,
+                                                     approvals=True, snapshot=original), 7)
+                    else:
+                        with self.assertRaises(run.Skip):
+                            run.deliver(api, event, BOT, bundle, self.fail, approvals=True, snapshot=original)
 
     def test_clean_review_can_precede_ci_and_thread_resolution(self):
         from test_verdict import cell

@@ -297,9 +297,12 @@ class PlatformTests(unittest.TestCase):
         installs = re.findall(r"- { runner: (\S+), python: '([^']+)', expect: (\w+) }", workflow)
         self.assertCountEqual(
             installs,
-            [(runner, version, "native") for runner in linux + mac for version in versions]
+            [(runner, version, "native") for runner in linux for version in versions]
             + [("ubuntu-latest", version, "fallback") for version in ("3.10", "3.14t", "3.15")],
         )
+        # Each Mac installs the wheels it built, on every supported interpreter.
+        self.assertCountEqual(re.findall(r"- { name: macos-[^,]+, runner: ([^,]+), arch:", workflow), mac)
+        self.assertIn(f"for version in {' '.join(versions)}; do", workflow)
         musl = re.findall(r"- { runner: (\S+), image: '([^']+)', expect: native }", workflow)
         images = ["alpine:3.22", *(f"python:{version}-alpine" for version in versions)]
         self.assertCountEqual(musl, [(runner, image) for runner in linux for image in images])

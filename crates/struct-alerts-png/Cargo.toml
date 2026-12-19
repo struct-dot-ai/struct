@@ -1,0 +1,18 @@
+[package]
+name = "struct-alerts-png"
+version = "0.1.0"
+description = "The drawer of Struct's alert charts: a struct-alerts chart spec painted and saved as a PNG."
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reads the chart font's outlines and metrics, and rasterises its glyphs.
+ab_glyph = "0.2"
+# Writes the finished picture.
+png = "0.18"
+struct-alerts = { path = "../struct-alerts" }
+
+[dev-dependencies]
+# The tests' times: the version struct-alerts builds.
+chrono = { version = "0.4", default-features = false, features = ["std"] }

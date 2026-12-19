@@ -41,8 +41,10 @@ Every change runs the scope checks, including the offline reviewer and release
 tests, and requires `CI Status`. Editing a workflow also runs actionlint.
 A Struct Review workflow change alone needs no product builds. Changes to the
 store, license, native, SDK rehearsal or SDK integration workflow run the
-corresponding suite. Release workflow changes exercise SDK packaging, native
-builds, CLI packaging and license checks without publishing.
+corresponding suite. No suite runs the release workflow, so a change to it, to a
+`.github/scripts/test_release*.py` module or to `release_environments.sh` runs only
+the scope checks. Rehearse a release workflow change with a manual **Release**
+dispatch, which builds and verifies a candidate without publishing.
 
 Mixed changes combine their checks. Changes to the CI dispatcher, its selection
 logic or an unknown workflow run all suites. If the merge diff cannot be
@@ -52,7 +54,15 @@ verified, CI also runs all suites. A selected suite must pass.
 
 A new push cancels older automatic CI runs on the same PR, including CLI contract checks.
 Check the results for the latest commit. Manual retries run independently, as do
-checks on other PRs, pushes to `main` and merge queue entries.
+checks on other PRs and merge queue entries.
+
+Pushes to `main` run one at a time and never cancel a running build. While one runs,
+only the newest push waits; a newer push replaces an older waiting run, which then shows
+as cancelled. The next run compares with the last `main` commit whose run succeeded,
+so it selects the suites for every change since then, including those of replaced and
+failed runs. A green `main` run therefore means every suite those changes select has
+passed. A replaced commit has no CI result of its own. Release a newer commit, or rerun
+that commit's CI if it must be released.
 
 ## Try the codec example
 
@@ -104,11 +114,19 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   tests and package installation. Engineering pages run the mapping checks.
 - CLI and API contract changes compile and test both contracts in the CLI job before
   testing the packaged CLI.
-- SDK changes run packaging, parity and license checks. Python and native changes also
-  run native qualification. For single-family PRs the selector requests only wheels
-  for `sdks/python/` or only gems for `sdks/native/ruby/`. The native workflow runs
-  both suites for shared or mixed native changes and on main and merge groups.
-- Server crates run Rust, database and license checks. Shared codec, language, toolchain
-  and CI inputs run the full suite.
+- SDK changes run packaging, parity and license checks. Parity includes the compiled
+  Python SDK on Linux. The Python package's `README.md` and `PYPI.md` run only packaging
+  and license checks.
+- Native changes also run native qualification, including macOS and musl wheels. On a PR,
+  a change only under `sdks/python/` skips it; its push to main and merge groups run it.
+  A later commit that selects no native suite does not repeat it, and a green run on
+  that commit does not show native passed. Before a release, confirm native
+  qualification passed on main for every SDK change since the previous release, with the
+  platform results in [Releasing](RELEASING.md). For a PR only under
+  `sdks/native/ruby/` the selector requests only gems. The native workflow runs both
+  wheels and gems otherwise.
+- Server crates and the root `Cargo.lock` run Rust, database and license checks. The native
+  SDK keeps its own lock in `sdks/native/native`. Shared codec, language, toolchain and CI
+  inputs run the full suite. `CODEOWNERS` changes run only the scope checks.
 
 A selected job must succeed. CI Status also checks that every other job was skipped.

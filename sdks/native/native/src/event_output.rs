@@ -12,7 +12,10 @@ use crate::{
     event_layout::{
         is_event_path, layout_encodings, pairs, parse_layouts, Layout, OfferedEncoding,
     },
-    event_queue::{EventQueue, HeldQueue as _, Limits, OffReason, Offered, PlanSlot, RingSource},
+    event_queue::{
+        EventQueue, HealthLimits, HealthSource, HeldQueue as _, Limits, OffReason, Offered,
+        PlanSlot, RingSource,
+    },
     monitoring::BoundaryCapture,
 };
 use pyo3::{
@@ -94,6 +97,15 @@ fn schedule_delay(value: f64) -> Option<Duration> {
 /// The user agent of every request Rust delivery sends for the Python SDK (the SDK's Rust
 /// delivery tests tell Rust's batches from Python's by it).
 const USER_AGENT: &str = "struct-sdk-python-native";
+/// The health lane's bounds, chosen for the reporter's passes: 16,384 records holds a pass of 256
+/// changes and 128 conditions, each with up to 32 representative IDs. 4 MiB is a chosen byte
+/// bound, not that pass's worst case: a pass of long condition keys repeats each key in every
+/// representative record, and the lane refuses what does not fit, counted.
+const HEALTH_RECORDS: usize = 16_384;
+const HEALTH_BYTES: usize = 4 * 1024 * 1024;
+/// How long a health record waits for the rest of its reporter pass, which offers its records
+/// together, before its batch is due. The ring's longer delay would make every report wait.
+const HEALTH_DELAY: Duration = Duration::from_millis(50);
 const MAX_LAYOUT_BYTES: usize = 1024 * 1024;
 const MAX_LAYOUTS: usize = 20000;
 pub(crate) const MAX_LAYOUT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
@@ -166,10 +178,12 @@ struct OutputLayout {
     compact: PlanSlot,
 }
 
-/// The compact queue's statistics before its ring starts: its own keys, every count zero.
+/// The compact queue's statistics before its ring starts: its own keys and its health lane's,
+/// every count zero.
 fn idle_stats(closed: bool, disabled: bool) -> BTreeMap<String, usize> {
     let mut stats: BTreeMap<String, usize> = crate::event_queue::STAT_KEYS
         .iter()
+        .chain(crate::event_queue::HEALTH_STAT_KEYS.iter())
         .map(|key| ((*key).to_owned(), 0))
         .collect();
     stats.insert("closed".into(), usize::from(closed));
@@ -726,6 +740,13 @@ impl ObservationEvents {
             self.turn_off_early(OffReason::RingUnavailable);
             return None;
         };
+        // Health records wait in a lane of their own, never in the ring, and their own sender
+        // takes them: a report never waits behind captured events or a full ring.
+        queue.attach_health(HealthLimits {
+            records: HEALTH_RECORDS,
+            bytes: HEALTH_BYTES,
+            delay: limits.delay.min(HEALTH_DELAY),
+        });
         // The built-in health plans take their slots before the ring is published: the plan
         // table is empty, so health never finds it full later; and nothing can yet reach the
         // health lock held here, so no caller holding the GIL (a shutdown's last health
@@ -767,6 +788,84 @@ impl ObservationEvents {
         ));
         *held = Some(Arc::clone(&plans));
         Some(plans)
+    }
+
+    /// The compact queue for health records, started now if no binding has started it. `None`
+    /// when this owner sends no compact batches: in a forked child it isn't armed in, when the
+    /// ring can't start, compact is off or after `close`.
+    fn health_queue(&self, py: Python<'_>) -> Option<Arc<EventQueue>> {
+        if self.armed != crate::fork::generation() {
+            return None;
+        }
+        let queue = match self.compact.get() {
+            Some(queue) => Arc::clone(queue),
+            // Waits only while a registration starts the ring, so with the GIL released.
+            None => py
+                .detach(|| guard::contain(|| self.start_compact(|_| true)))
+                .ok()
+                .flatten()?,
+        };
+        if queue.compact_off() || self.closed.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(queue)
+    }
+
+    /// Builds each health record under its built-in plan and hands it to `offer`, which says
+    /// whether it was admitted. Returns `(admitted, refused)`; a fault part way through leaves
+    /// what was queued queued, and the rest counts refused, never sent another way.
+    fn offer_health_with(
+        &self,
+        queue: &Arc<EventQueue>,
+        conditions: Vec<HealthCondition>,
+        ids: Vec<HealthId>,
+        offer: impl Fn(&PlanSlot, &crate::event_compact::CompactRecord) -> bool,
+    ) -> (usize, usize) {
+        let total = conditions.len().saturating_add(ids.len());
+        let Some(plans) = guard::contain(|| self.health_plans(queue)).ok().flatten() else {
+            return (0, total);
+        };
+        let (condition, representative) = &*plans;
+        let admitted = std::cell::Cell::new(0usize);
+        let refused = std::cell::Cell::new(0usize);
+        let offered = guard::contain(|| {
+            let one = |slot: &PlanSlot, values: &[BuiltinValue<'_>]| {
+                let handled = slot
+                    .plan()
+                    .builtin_record(values)
+                    .is_some_and(|record| offer(slot, &record));
+                let tally = if handled { &admitted } else { &refused };
+                tally.set(tally.get().saturating_add(1));
+            };
+            for (observation, key, reason, code, sequence, overflow) in &conditions {
+                one(
+                    condition,
+                    &[
+                        BuiltinValue::Str(observation),
+                        BuiltinValue::Str(key),
+                        BuiltinValue::Str(reason),
+                        BuiltinValue::Str(code),
+                        BuiltinValue::Int(*sequence),
+                        BuiltinValue::Int(*overflow),
+                    ],
+                );
+            }
+            for (key, sequence, observation) in &ids {
+                one(
+                    representative,
+                    &[
+                        BuiltinValue::Str(key),
+                        BuiltinValue::Int(*sequence),
+                        BuiltinValue::Str(observation),
+                    ],
+                );
+            }
+        });
+        let admitted = admitted.get();
+        match offered {
+            Ok(()) => (admitted, refused.get()),
+            Err(_) => (admitted, total.saturating_sub(admitted)),
+        }
     }
 
     /// Registers each entry whose layout fits the caps and whose encoding gives it a compact
@@ -929,9 +1028,18 @@ impl ObservationEvents {
             return;
         };
         queue.connect_reader();
-        let delivery = self
-            .delivery
-            .get_or_init(|| Delivery::new(Arc::new(RingSource(Arc::clone(queue))), route, policy));
+        // One data sender and the health lane's one: at most two connections, and health never
+        // waits behind captured events or their retries. Health batches retry as data's do.
+        let delivery = self.delivery.get_or_init(|| {
+            Delivery::with_health(
+                Arc::new(RingSource(Arc::clone(queue))),
+                route,
+                policy,
+                1,
+                Arc::new(HealthSource(Arc::clone(queue))),
+                policy,
+            )
+        });
         if let Some((version, client)) = self.routing.lock().ok().and_then(|r| r.clone()) {
             delivery.set_routing(version, client);
         }
@@ -1221,6 +1329,57 @@ impl ObservationEvents {
                 .map(crate::event_queue::PyEventBatch)
         })
     }
+    /// Test surface only: health records written into the event ring itself, as a capture writes
+    /// its record, so native tests can exercise the ring (a fork, a full ring) with records that
+    /// need no binding. Returns `(admitted, refused)`, or `None` as `offer_health`.
+    #[cfg(feature = "adapter-test-surface")]
+    fn _ring_health(
+        &self,
+        py: Python<'_>,
+        conditions: Vec<HealthCondition>,
+        ids: Vec<HealthId>,
+    ) -> Option<(usize, usize)> {
+        let queue = self.health_queue(py)?;
+        Some(
+            self.offer_health_with(&queue, conditions, ids, |slot, record| {
+                // Offered with the GIL held, as captures are, so the admitted count read before and
+                // after says whether this record was admitted.
+                let before = queue.admitted_count();
+                matches!(
+                    queue.offer_compact(record, slot.slot(), slot.plan()),
+                    Offered::Handled
+                ) && queue.admitted_count() > before
+            }),
+        )
+    }
+    /// Test surface only: a due health batch from the health lane. `None` once Rust delivery is
+    /// configured, which owns the lane from then on.
+    #[cfg(feature = "adapter-test-surface")]
+    fn take_health(
+        &self,
+        py: Python<'_>,
+        timeout: f64,
+    ) -> Option<crate::event_queue::PyHealthBatch> {
+        if self.armed != crate::fork::generation() {
+            return None;
+        }
+        let compact = self.compact.get()?;
+        let delivering = self.delivery.get().is_some()
+            || self
+                .delivery_route
+                .lock()
+                .ok()
+                .is_none_or(|route| route.is_some());
+        if delivering {
+            return None;
+        }
+        py.detach(|| {
+            guard::contain(|| compact.take_health(seconds(timeout)))
+                .ok()
+                .flatten()
+                .map(crate::event_queue::PyHealthBatch)
+        })
+    }
     /// Marks the compact ring for a flush: `wait` waits for what is queued now. 0 before the
     /// ring starts, when nothing can be queued.
     fn mark(&self) -> usize {
@@ -1453,10 +1612,11 @@ impl ObservationEvents {
         .unwrap_or_default()
     }
     /// Rust delivers the compact ring from now on, to `url` with `headers` (Struct's key among
-    /// them). Two `struct-obs-dlv` threads start with the ring. False, and nothing changes, when
-    /// the URL or a header can never be sent. The retry budget, first backoff and attempt timeout
-    /// are Struct's (60 s, 1 s, 10 s plus 1 s per 64 KiB); the SDK passes them from its internal
-    /// limits, which tests shorten.
+    /// them). One `struct-obs-dlv` thread for captured events and one `struct-obs-hlth` thread for
+    /// health records start with the ring, each retrying under this policy. False, and nothing
+    /// changes, when the URL or a header can never be sent. The retry budget, first backoff and
+    /// attempt timeout are Struct's (60 s, 1 s, 10 s plus 1 s per 64 KiB); the SDK passes them
+    /// from its internal limits, which tests shorten.
     #[pyo3(signature = (url, headers, retry_budget=60.0, initial_backoff=1.0, attempt_timeout=10.0))]
     fn configure_delivery(
         &self,
@@ -1609,6 +1769,24 @@ impl ObservationEvents {
         for (name, value) in read.counters {
             stats.set_item(name, value)?;
         }
+        // The health lane's sender, apart: its records are never in the counts above.
+        if let Some(health) = &read.health {
+            let lane = PyDict::new(py);
+            let outcomes = PyDict::new(py);
+            for (outcome, cause, count) in &health.outcomes {
+                outcomes.set_item((*outcome, cause.as_str()), *count)?;
+            }
+            lane.set_item("outcomes", outcomes)?;
+            lane.set_item("acceptance_unknown", health.acceptance_unknown)?;
+            lane.set_item("last_success_ms", health.last_success_ms)?;
+            lane.set_item("success_age", health.success_age)?;
+            lane.set_item("failure_age", health.failure_age)?;
+            lane.set_item("last_failure", health.last_failure.map(http::Reason::code))?;
+            for (name, value) in health.counters {
+                lane.set_item(name, value)?;
+            }
+            stats.set_item("health", lane)?;
+        }
         Ok(stats)
     }
 
@@ -1648,90 +1826,27 @@ impl ObservationEvents {
         Ok(status)
     }
 
-    /// Health records into the compact ring, under the codec's two built-in definitions: each
-    /// condition as `(observation_id, condition_key, reason, code, process_sequence,
-    /// overflow_count)` and each representative ID as `(condition_key, process_sequence,
-    /// observation_id)`. Starts the ring if no binding has. Returns `(admitted, refused)`: a
-    /// refusal is counted against its built-in definition, as any record's is, or, for a value
-    /// a field can't hold, only here. `None` when this owner sends no compact batches (the ring
-    /// can't start, compact is off, after `close`, or in a forked child it isn't armed in): then
-    /// nothing was queued.
+    /// Health records into the compact queue's health lane, under the codec's two built-in
+    /// definitions: each condition as `(observation_id, condition_key, reason, code,
+    /// process_sequence, overflow_count)` and each representative ID as `(condition_key,
+    /// process_sequence, observation_id)`. They wait apart from the event ring, in order, within
+    /// the lane's own bounds, and the lane's own sender takes them. Starts the ring if no binding
+    /// has. Returns `(admitted, refused)`: a refusal is counted against its built-in definition,
+    /// as any record's is, or, for a value a field can't hold, only here. `None` when this owner
+    /// sends no compact batches (the ring can't start, compact is off, after `close`, or in a
+    /// forked child it isn't armed in): then nothing was queued.
     fn offer_health(
         &self,
         py: Python<'_>,
         conditions: Vec<HealthCondition>,
         ids: Vec<HealthId>,
     ) -> Option<(usize, usize)> {
-        if self.armed != crate::fork::generation() {
-            return None;
-        }
-        let queue = match self.compact.get() {
-            Some(queue) => Arc::clone(queue),
-            // Waits only while a registration starts the ring, so with the GIL released.
-            None => py
-                .detach(|| guard::contain(|| self.start_compact(|_| true)))
-                .ok()
-                .flatten()?,
-        };
-        if queue.compact_off() || self.closed.load(Ordering::SeqCst) {
-            return None;
-        }
-        let plans = guard::contain(|| self.health_plans(&queue))
-            .ok()
-            .flatten()?;
-        let (condition, representative) = &*plans;
-        let total = conditions.len().saturating_add(ids.len());
-        let admitted = std::cell::Cell::new(0usize);
-        let refused = std::cell::Cell::new(0usize);
-        let offered = guard::contain(|| {
-            // Offered with the GIL held, as captures are, so the admitted count read before and
-            // after says whether this record was admitted.
-            let offer = |slot: &PlanSlot, values: &[BuiltinValue<'_>]| {
-                let before = queue.admitted_count();
-                let handled = slot.plan().builtin_record(values).is_some_and(|record| {
-                    matches!(
-                        queue.offer_compact(&record, slot.slot(), slot.plan()),
-                        Offered::Handled
-                    )
-                });
-                let tally = if handled && queue.admitted_count() > before {
-                    &admitted
-                } else {
-                    &refused
-                };
-                tally.set(tally.get().saturating_add(1));
-            };
-            for (observation, key, reason, code, sequence, overflow) in &conditions {
-                offer(
-                    condition,
-                    &[
-                        BuiltinValue::Str(observation),
-                        BuiltinValue::Str(key),
-                        BuiltinValue::Str(reason),
-                        BuiltinValue::Str(code),
-                        BuiltinValue::Int(*sequence),
-                        BuiltinValue::Int(*overflow),
-                    ],
-                );
-            }
-            for (key, sequence, observation) in &ids {
-                offer(
-                    representative,
-                    &[
-                        BuiltinValue::Str(key),
-                        BuiltinValue::Int(*sequence),
-                        BuiltinValue::Str(observation),
-                    ],
-                );
-            }
-        });
-        // A fault part way through: what was queued stays queued, and the rest counts refused,
-        // never sent again another way.
-        let admitted = admitted.get();
-        Some(match offered {
-            Ok(()) => (admitted, refused.get()),
-            Err(_) => (admitted, total.saturating_sub(admitted)),
-        })
+        let queue = self.health_queue(py)?;
+        Some(
+            self.offer_health_with(&queue, conditions, ids, |slot, record| {
+                queue.offer_health(slot, record)
+            }),
+        )
     }
 
     /// Stop producing compact records in this process: later events are refused and counted

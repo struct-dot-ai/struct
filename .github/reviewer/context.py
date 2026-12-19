@@ -17,6 +17,10 @@ COMMAND = re.compile(rf"/review(?: ({SHA.pattern}))?")
 class Skip(Exception):
     """A legitimate event for which no paid review is needed."""
 
+    def __init__(self, message, code="inputs"):
+        super().__init__(message)
+        self.code = code
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -31,50 +35,21 @@ def trigger_id(event):
     return f"command-{event['repository']['id']}-{event['issue']['number']}-{int(event['comment']['id'])}"
 
 
+def ready_pr(api, number):
+    pr = api.get(f"pulls/{number}")
+    if (pr["base"]["ref"] != "main" or pr["number"] != number
+            or pr["draft"] or pr["state"] != "open"):
+        raise Skip("Not an open, ready PR to main", "inactive")
+    return pr
+
+
 def current_pr(api, number):
-    """Bind the PR diff to the workflow checkout even when GitHub caches base.sha."""
-    def ready():
-        pr = api.get(f"pulls/{number}")
-        if (
-            pr["base"]["ref"] != "main"
-            or pr["number"] != number
-            or pr["draft"]
-            or pr["state"] != "open"
-        ):
-            raise Skip("Not an open, ready PR to main")
-        return pr
-
-    def live_main():
-        current = api.get("git/ref/heads/main")["object"]["sha"]
-        if current != api.base or not SHA.fullmatch(current):
-            raise Skip("Main changed. Request another review on the current base.")
-        return current
-
-    pr = ready()
-    revision = Revision.from_pr(pr)
-    current = live_main()
-    if revision.base == current:
-        return pr
-    # The PR file list is a three-dot comparison. Only use it with newer policy
-    # and docs if both comparisons still start at the same commit.
-    def merge_base(base):
-        result = api.get(f"compare/{base}...{revision.head}?per_page=1")
-        commit = result["merge_base_commit"]["sha"]
-        if not SHA.fullmatch(commit):
-            raise ValueError("Invalid comparison merge base")
-        return commit
-
-    if merge_base(revision.base) != merge_base(current):
-        raise Skip("The PR diff changed. Update the branch and request another review.")
-    # A comparison can take longer than the final readiness check.
-    pr = ready()
-    if revision != Revision.from_pr(pr):
-        raise Skip("The PR changed during comparison")
-    live_main()
-    return {**pr, "base": {**pr["base"], "sha": current}}
+    """Keep the trusted checkout fixed while main advances."""
+    pr = ready_pr(api, number)
+    return {**pr, "base": {**pr["base"], "sha": api.base}}
 
 
-def authorize(api, event):
+def requester(api, event):
     repo = event["repository"]
     if repo["full_name"] != REPOSITORY or repo["default_branch"] != "main":
         raise Skip("Unsupported repository or default branch")
@@ -94,12 +69,6 @@ def authorize(api, event):
     requested_head = request[1]
     if type(number) is not int or number <= 0:
         raise ValueError("Invalid pull request number")
-    pr = current_pr(api, number)
-    revision = Revision.from_pr(pr)
-    if revision.repository_id != repo["id"]:
-        raise Skip("Unexpected repository")
-    if requested_head is not None and requested_head != revision.head:
-        raise Skip("The event is stale")
 
     roles = {}
 
@@ -118,13 +87,27 @@ def authorize(api, event):
     # GitHub records the client App even when it acts as a user.
     # Check the attributed user and current role for each operation.
     if role(event["sender"]) not in MAINTAINERS:
-        raise Skip("Only a maintainer may request a paid review")
+        raise Skip("Only a maintainer may request a paid review", "authority")
+    return number, requested_head, role
+
+
+def authorize(api, event, *, progress=False, reviewed_head=None):
+    number, requested_head, role = requester(api, event)
+    pr = ready_pr(api, number) if progress else current_pr(api, number)
+    revision = Revision.from_pr(pr)
+    if revision.repository_id != event["repository"]["id"]:
+        raise Skip("Unexpected repository")
+    # At delivery a pinned command must still match the commit we analyzed.
+    # A later push changes the allowed review event, never the target.
+    if requested_head is not None and requested_head != (reviewed_head or revision.head):
+        raise Skip("The event is stale", "head")
     return pr, revision, role
 
 
-def review_context(api, event, bot):
-    pr, revision, role = authorize(api, event)
+def review_context(api, event, bot, *, reviewed_head=None):
+    pr, revision, role = authorize(api, event, reviewed_head=reviewed_head)
     number = revision.number
+    evidence_head = reviewed_head or revision.head
     trusted = bool(
         (pr["head"].get("repo") or {}).get("id") == revision.repository_id
         and role(pr["user"]) in TRUSTED
@@ -142,7 +125,7 @@ def review_context(api, event, bot):
             or review["state"] not in {"COMMENTED", "APPROVED", "DISMISSED", "CHANGES_REQUESTED"}
         ):
             continue
-        if review.get("commit_id") == revision.head and review["state"] != "COMMENTED":
+        if review.get("commit_id") == evidence_head and review["state"] != "COMMENTED":
             approved = review["state"] == "APPROVED"
         saved = history(review["body"] or "")
         if saved:
@@ -170,8 +153,9 @@ def review_context(api, event, bot):
         user = note["user"]
         if (
             not user
-            or user["login"] == bot
             or not note["body"]
+            or (user["login"] == "github-actions[bot]" and user["type"] == "Bot"
+                and note["body"].endswith("<!-- struct-review-status -->"))
             or note["body"].strip() == "/review"
             or COMMAND.fullmatch(note["body"].strip())
         ):
@@ -181,18 +165,24 @@ def review_context(api, event, bot):
         # Association describes the relationship reported on the comment.
         # Use the authenticated account ID and current role for authorization.
         can_confirm = role(user) in MAINTAINERS
+        body = note["body"]
+        # Supply the original question alongside replies and the visible review
+        # alongside its structured history. Strip only our machine-only trailer.
+        if user["type"] == "Bot" and user["login"] == bot:
+            body = MARKER.sub("", body.strip()).rstrip()
         discussion.append(
             {
                 "id": note["id"],
                 "author": user["login"],
-                "body": note["body"],
-                "url": note["html_url"],
+                "body": body,
+                "url": note.get("html_url", ""),
                 "maintainer": can_confirm,
                 "kind": kind,
                 "in_reply_to_id": note.get("in_reply_to_id"),
                 "decision_hash": questions.get(note.get("in_reply_to_id"), ""),
                 "review_id": note.get("pull_request_review_id"),
-                "commit_id": note.get("commit_id"),
+                # GitHub may remap an inline thread onto a later push.
+                "commit_id": note.get("original_commit_id") or note.get("commit_id"),
                 "created_at": note.get("created_at") or note.get("submitted_at"),
                 "updated_at": note.get("updated_at") or note.get("submitted_at"),
             }
@@ -215,7 +205,7 @@ def review_context(api, event, bot):
         repository=REPOSITORY,
         number=number,
         base_sha=revision.base,
-        head_sha=revision.head,
+        head_sha=evidence_head,
         author=pr["user"]["login"],
         trusted=trusted,
         title=pr["title"],
@@ -227,10 +217,10 @@ def review_context(api, event, bot):
         prior_review_id=prior_id,
         prior_approval=approved,
         threads=threads,
-        checks=api.checks(revision.head),
+        checks=api.checks(evidence_head),
     )
-    latest = current_pr(api, number)
-    revision.check_current(latest)
+    if reviewed_head is None:
+        revision.check_current(current_pr(api, number))
     return revision, context
 
 

@@ -2221,8 +2221,17 @@ class StructSDK:
         ]
         if not enabled:
             return
+        if self._full_app_requested:
+            _auto._after_ddtrace_patches(
+                lambda: self._patch_genai(enabled), site="init.genai", cancelled=lambda: self._activation_cancelled
+            )
+        else:
+            self._patch_genai(enabled)
 
+    def _patch_genai(self, enabled: list[tuple[str, str, tuple[str, ...]]]) -> None:
         import wrapt
+
+        from struct_sdk import _auto
 
         # The same ownership rule applies to GenAI patches and contrib
         # instrumentors. Explicit AI-only mode keeps its isolated patches.

@@ -39,3 +39,13 @@ x86_64 macOS lockfiles frozen in separate containers. Each starts with a fresh
 gem index and bundle. CI attempts both architectures even if one lockfile is
 missing, has an invalid source or fails checksum preparation. Both installs and
 their checks must pass before CI produces the gem receipt.
+
+To reduce macOS jobs, Python install checks run in each wheel build job, and Ruby
+install checks run in one separate job per Mac for all supported minors. Each macOS job
+starts only after the same work passes on Linux: the wheel builds, native qualification
+and the gem checks. The Mac that builds the Python wheels installs them, alongside the
+pure-Python fallback wheel, in a fresh environment for each supported Python. Each
+Python must pick the compiled wheel. One gem job per Mac checks every supported Ruby
+minor in turn, each Ruby with its own gems and Bundler. It keeps going after a failure,
+so one run reports every minor that fails. Linux installs keep one job per interpreter
+or Ruby minor.

@@ -676,17 +676,86 @@ fn span_refs<'a>(
     reader: &mut Reader<'_>,
     refs: &mut RecordRefs,
 ) -> Checked<()> {
-    if let trace_ref @ 1.. = body(reader.varint())? {
-        refs.trace_indexes.push(trace_ref.saturating_sub(1));
+    walk_span(context, reader, refs)
+}
+
+impl<'a> SpanVisitor<'a> for RecordRefs {
+    fn trace(&mut self, trace_ref: u64) {
+        if let trace_ref @ 1.. = trace_ref {
+            self.trace_indexes.push(trace_ref.saturating_sub(1));
+        }
     }
+
+    fn contribution(&mut self, slot: u64, _entry: Option<&Entry<'a>>) {
+        self.slot(slot);
+    }
+}
+
+/// What reading a span record's body ([`decode_span`]) can hold: its contributions, and the values
+/// they and its links carry, and the bytes of its trace state and status message, which each of
+/// its rows repeats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpanExtent {
+    pub contributions: usize,
+    pub values: usize,
+    pub span_text: usize,
+}
+
+/// The [`SpanExtent`] of a span record, read without allocating. Each contribution counts its
+/// definition's whole signature once its slot is read, as decoding sizes its values then, so a
+/// record that fails partway (a trailing byte, a cut value) counts everything decoding would have
+/// held before it failed.
+pub fn span_extent<'a>(context: &impl RecordContext<'a>, record: &[u8]) -> SpanExtent {
+    let mut extent = SpanExtent::default();
+    let _ = walk_span(context, &mut Reader::new(record), &mut extent);
+    extent
+}
+
+impl<'a> SpanVisitor<'a> for SpanExtent {
+    fn text(&mut self, bytes: usize) {
+        self.span_text = self.span_text.saturating_add(bytes);
+    }
+
+    fn link(&mut self, attributes: usize) {
+        self.values = self.values.saturating_add(attributes);
+    }
+
+    fn contribution(&mut self, _slot: u64, entry: Option<&Entry<'a>>) {
+        if let Some(entry) = entry {
+            self.contributions = self.contributions.saturating_add(1);
+            self.values = self.values.saturating_add(entry.signature_len());
+        }
+    }
+}
+
+/// What a walk over a span record's body ([`walk_span`]) is told, in body order.
+trait SpanVisitor<'a> {
+    /// The trace reference, as written (0 for none).
+    fn trace(&mut self, _trace_ref: u64) {}
+    /// The length of the span's trace state, then of its status message.
+    fn text(&mut self, _bytes: usize) {}
+    /// A link's attribute count.
+    fn link(&mut self, _attributes: usize) {}
+    /// A contribution's slot and the entry it names, before its values are read.
+    fn contribution(&mut self, _slot: u64, _entry: Option<&Entry<'a>>) {}
+}
+
+/// Read a span record's body as [`decode_span`] does, allocating nothing, telling `visitor` what
+/// it finds. One grammar for references and memory accounting.
+fn walk_span<'a>(
+    context: &impl RecordContext<'a>,
+    reader: &mut Reader<'_>,
+    visitor: &mut impl SpanVisitor<'a>,
+) -> Checked<()> {
+    visitor.trace(body(reader.varint())?);
     nonzero_span_id(reader)?;
     optional_span_id(reader)?;
     flags32(reader)?;
-    body(reader.string())?;
+    visitor.text(body(reader.string())?.len());
     body(reader.zigzag())?;
     body(reader.varint())?;
     body(reader.u8())?;
-    body(reader.string())?;
+    visitor.text(body(reader.string())?.len());
     body(reader.u8())?;
     let link_count = body(reader.count())?;
     if link_count > MAX_LINKS {
@@ -697,7 +766,7 @@ fn span_refs<'a>(
         body(reader.array::<8>())?;
         body(reader.string())?;
         flags32(reader)?;
-        body(attributes(reader, Some(MAX_SMALL_ATTRIBUTES)))?;
+        visitor.link(body(attributes(reader, Some(MAX_SMALL_ATTRIBUTES)))?.len());
     }
     let contribution_count = body(reader.count())?;
     if contribution_count > MAX_CONTRIBUTIONS {
@@ -705,12 +774,64 @@ fn span_refs<'a>(
     }
     for _ in 0..contribution_count {
         let slot = body(reader.varint())?;
-        refs.slot(slot);
+        let entry = context.entry(slot);
+        visitor.contribution(slot, entry);
         body(reader.u8())?;
-        let Some(entry) = context.entry(slot) else {
+        let Some(entry) = entry else {
             return mismatch("slot out of range");
         };
         each_field(reader, entry, true, |_| {})?;
+    }
+    Ok(())
+}
+
+/// The values reading a metric point record's body ([`decode_metric_point`]) can hold: its
+/// attributes (its definition's whole signature) and, for a histogram, each bucket count it
+/// declares, counted once the length is read, so a body that fails partway counts what decoding
+/// had sized before it failed. Reads without allocating.
+pub fn metric_point_values<'a>(context: &impl RecordContext<'a>, record: &[u8]) -> usize {
+    let mut values = 0usize;
+    let _ = walk_metric_point(context, &mut Reader::new(record), &mut values);
+    values
+}
+
+fn walk_metric_point<'a>(
+    context: &impl RecordContext<'a>,
+    reader: &mut Reader<'_>,
+    values: &mut usize,
+) -> Checked<()> {
+    let (_, entry) = slot(reader, context, RecordKind::MetricPoint)?;
+    *values = values.saturating_add(entry.signature_len());
+    each_field(reader, entry, false, |_| {})?;
+    body(reader.zigzag())?;
+    body(reader.zigzag())?;
+    flags32(reader)?;
+    body(reader.u8())?;
+    if body(reader.u8())? != EXPONENTIAL_HISTOGRAM {
+        return Ok(());
+    }
+    body(reader.varint())?;
+    raw_float(reader)?;
+    let present = body(reader.u8())?;
+    if present & 1 != 0 {
+        finite(reader)?;
+    }
+    if present & 2 != 0 {
+        finite(reader)?;
+    }
+    body(reader.varint())?;
+    body(reader.zigzag())?;
+    for _ in 0..2 {
+        body(reader.zigzag())?;
+        let len = body(reader.count())?;
+        if len > MAX_EXPONENTIAL_BUCKETS || len > reader.len() {
+            return mismatch("histogram buckets past the record's end");
+        }
+        // One value each: a value's share covers the decoder's vector growing to twice the length.
+        *values = values.saturating_add(len);
+        for _ in 0..len {
+            body(reader.varint())?;
+        }
     }
     Ok(())
 }

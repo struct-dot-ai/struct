@@ -17,7 +17,29 @@ impl NativeSender {
             web_url,
             clock: std::sync::Arc::new(Utc::now),
             parser: TextParser::new(),
+            charts: None,
+            series: None,
+            template_names: std::sync::Arc::new(BTreeMap::new()),
         }
+    }
+
+    /// The same sender, wording a template monitor's alert card with its template's display name
+    /// from `names` (each template's id and display name).
+    pub fn with_template_names(mut self, names: BTreeMap<String, String>) -> NativeSender {
+        self.template_names = std::sync::Arc::new(names);
+        self
+    }
+
+    /// The same sender, reading a roll-up card's groups from `series`.
+    pub fn with_series(mut self, series: std::sync::Arc<dyn cards::ChartSeries>) -> NativeSender {
+        self.series = Some(series);
+        self
+    }
+
+    /// The same sender, drawing the alert card's chart with `charts`.
+    pub fn with_charts(mut self, charts: cards::Charts) -> NativeSender {
+        self.charts = Some(std::sync::Arc::new(charts));
+        self
     }
 
     /// The same sender, with the alert card's operations started at `clock`'s times, and its

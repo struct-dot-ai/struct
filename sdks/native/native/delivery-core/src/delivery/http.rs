@@ -145,6 +145,7 @@ pub enum Answer {
 
 /// Where a batch goes: the URL and Struct's headers (the key among them). Checked when built, so
 /// a request can always be assembled from it.
+#[derive(Clone)]
 pub struct Route {
     uri: Uri,
     headers: Vec<(HeaderName, HeaderValue)>,
