@@ -6835,6 +6835,108 @@ async fn events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused()
     writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
 }
 
+/// A deployment's leading columns of types a `Native` block does not hold, `DateTime64(9, 'UTC')`
+/// and an `Enum8` with quoted names, ahead of an event with a field after the eighth: the combined
+/// writer sends the batch's rows as they were written, in one RowBinary insert, and ClickHouse
+/// stores the leading values, the head and the tail.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_wide_event_after_leading_columns_of_quoted_types_is_stored_in_one_insert() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{columns, EVENT_TAIL_COLUMNS};
+
+    const LEADING: &[(&str, &str)] = &[
+        ("OwnerTime", "DateTime64(9, 'UTC')"),
+        ("Kind", "Enum8('it\\'s' = 1, 'back\\\\slash' = 2)"),
+    ];
+    // 2026-01-02 03:04:05.123456789 UTC, and the enum's second value.
+    const AT: i64 = 1_767_323_045_123_456_789;
+    let settings = store_settings("wide_quoted");
+    let writer = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(20)));
+    let db = settings.database.clone();
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let all = columns(LEADING, &EVENT_TAIL_COLUMNS);
+    let declared = all
+        .iter()
+        .map(|(name, ty)| format!("`{name}` {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writer
+        .select(&format!(
+            "CREATE TABLE {db}.observation_events ({declared}, \
+             IngestedAt DateTime64(9) DEFAULT now64(9)) ENGINE = MergeTree \
+             PARTITION BY toDate(Timestamp) ORDER BY (OwnerTime, Kind, ServiceName, \
+             toStartOfInterval(Timestamp, INTERVAL 10 SECOND), EncodingId, Timestamp)"
+        ))
+        .await
+        .unwrap();
+
+    let (batch, texts) = wide_events(33, &[9]);
+    let definitions: HashMap<[u8; 32], Arc<Definition>> = texts
+        .iter()
+        .map(|text| {
+            let definition = Definition::from_json(text.as_bytes()).unwrap();
+            (definition.encoding_id(), Arc::new(definition))
+        })
+        .collect();
+    let mut values = AT.to_le_bytes().to_vec();
+    values.push(2);
+    let processed = process::process(
+        &batch,
+        Origin::default(),
+        Prefix {
+            columns: LEADING,
+            values,
+        },
+        &definitions,
+        struct_observation_codec::MAX_OTLP_BYTES,
+    );
+    assert!(processed.refused.is_empty());
+    assert_eq!(processed.event_columns(), EVENT_TAIL_COLUMNS);
+    let combiner = writer.combiner().unwrap();
+    let held = writer
+        .reserve(processed.event_insert_bytes(0))
+        .await
+        .unwrap();
+    let mut rows = processed.event_rows().unwrap();
+    rows.held = Some(held);
+    let since = now_micros();
+    let written = within(combiner.write(&all, rows)).await;
+    assert!(matches!(written, Written::Stored));
+
+    let stored = writer
+        .select(&format!(
+            "SELECT toString(OwnerTime), toString(Kind), StatePack, Int1, Float1, Bools, Str1, \
+             TailStates, TailInts, TailFloats, TailBools, TailStrs \
+             FROM {db}.observation_events FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        format!(
+            "2026-01-02 03:04:05.123456789\tback\\\\slash\t{}\n",
+            wide_row(9)
+        )
+    );
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let inserts = writer
+        .select(&format!(
+            "SELECT position(query, 'FORMAT Native') > 0, written_rows FROM system.query_log \
+             WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND has(databases, '{db}') \
+             AND toUnixTimestamp64Micro(query_start_time_microseconds) >= {since} FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(inserts, "0\t1\n", "one RowBinary insert of the one event");
+    writer.select(&format!("DROP DATABASE {db}")).await.unwrap();
+}
+
 /// A span definition of `fields` (name, type), a creator with a literal name or, when `update`, an
 /// update whose name comes from its `struct.span.name` field.
 fn wide_span_definition(id: &str, fields: &[(String, &str)], update: bool) -> String {

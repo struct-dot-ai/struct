@@ -466,8 +466,8 @@ Name the tail columns only in a batch where some record has more than eight fiel
 batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
 extra and keep the `Native` insert (OBS-READ-8). A batch with the tail goes as RowBinary, because
 the `Native` block has no array columns, and it is grouped only with batches of the same columns.
-The combined writer keeps such a batch's rows by column, read once from the RowBinary it writes,
-and writes the group's body from them as it does for any group sent as RowBinary.
+The combined writer keeps such a batch's rows whole, as the RowBinary written for it, and joins them
+into the group's body unchanged, whatever types a deployment's leading columns have.
 
 See `fields_after_the_eighth_go_to_the_tail_up_to_121`.
 

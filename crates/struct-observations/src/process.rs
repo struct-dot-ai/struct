@@ -390,8 +390,9 @@ impl<'b> Processed<'b> {
     }
 
     /// The batch's seed and its accepted events' rows by column, for the combined writer: only
-    /// when they are one insert, within the insert cap. `None` when the batch has no typed events
-    /// or its events are more than one insert, which keep their own inserts.
+    /// when they are one insert, within the insert cap. Rows with the tail columns stay whole
+    /// RowBinary rows, sent as written. `None` when the batch has no typed events or its events are
+    /// more than one insert, which keep their own inserts.
     pub fn event_rows(&self) -> Option<crate::combine::Rows> {
         let context = self.context.as_ref()?;
         let plan = self.event_plan.as_ref()?;
@@ -405,12 +406,10 @@ impl<'b> Processed<'b> {
         let events = match plan.layout() {
             typed::Layout::Head => typed::write_event_columns(context, &inputs, plan, 0),
             typed::Layout::Tail => {
-                let rows = typed::write_events(context, &inputs, plan, 0);
-                crate::native::EventColumns::from_rowbinary(
-                    &typed::columns(context.prefix.columns, columns),
-                    &rows[header.len()..],
-                )
-                .expect("rows written for these columns")
+                let mut rows = typed::write_events(context, &inputs, plan, 0);
+                debug_assert!(rows.starts_with(&header));
+                rows.drain(..header.len());
+                crate::native::EventColumns::whole_rows(positions.len(), rows)
             }
         };
         Some(crate::combine::Rows {

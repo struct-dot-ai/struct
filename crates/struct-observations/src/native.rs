@@ -21,8 +21,6 @@ enum Kind {
     Fixed(usize),
     Str,
     LowCardinalityStr,
-    /// An `Array` of fixed-width values or of strings (`None`). Written as RowBinary only.
-    Array(Option<usize>),
 }
 
 /// The encoding of one column type, or `None` for a type the events table does not use.
@@ -34,16 +32,6 @@ fn kind(name: &str) -> Option<Kind> {
         "UInt64" | "Int64" | "Float64" | "DateTime64(9)" => Kind::Fixed(8),
         "String" => Kind::Str,
         "LowCardinality(String)" => Kind::LowCardinalityStr,
-        other if other.starts_with("Array(") => {
-            match other.strip_prefix("Array(")?.strip_suffix(')')? {
-                "Bool" => Kind::Array(Some(1)),
-                inner => match kind(inner)? {
-                    Kind::Fixed(n) => Kind::Array(Some(n)),
-                    Kind::Str => Kind::Array(None),
-                    Kind::LowCardinalityStr | Kind::Array(_) => return None,
-                },
-            }
-        }
         other => {
             let n = other.strip_prefix("FixedString(")?.strip_suffix(')')?;
             Kind::Fixed(n.parse().ok().filter(|n| *n > 0)?)
@@ -54,9 +42,7 @@ fn kind(name: &str) -> Option<Kind> {
 /// Whether every column of `columns` can be sent as a [`block`], and the sort key's columns are
 /// among them.
 pub fn supports(columns: &[(&str, &str)]) -> bool {
-    columns
-        .iter()
-        .all(|(_, t)| kind(t).is_some_and(|kind| !matches!(kind, Kind::Array(_))))
+    columns.iter().all(|(_, t)| kind(t).is_some())
         && SORT_KEY
             .iter()
             .all(|name| columns.iter().any(|(n, _)| n == name))
@@ -107,24 +93,6 @@ fn read_string<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     Some(text)
 }
 
-/// One RowBinary array at `at`, of `width`-byte values or of strings (`None`): `at` moved past it.
-fn skip_array(bytes: &[u8], at: &mut usize, width: Option<usize>) -> Option<()> {
-    let len = usize::try_from(read_leb128(bytes, at)?).ok()?;
-    match width {
-        Some(width) => {
-            *at = at
-                .checked_add(len.checked_mul(width)?)
-                .filter(|end| *end <= bytes.len())?;
-        }
-        None => {
-            for _ in 0..len {
-                read_string(bytes, at)?;
-            }
-        }
-    }
-    Some(())
-}
-
 fn string_to(out: &mut Vec<u8>, text: &[u8]) {
     leb128(out, text.len() as u64);
     out.extend_from_slice(text);
@@ -172,6 +140,8 @@ pub struct EventColumns {
     prefix: Vec<u8>,
     data: Vec<u8>,
     columns: Vec<Stored>,
+    /// Whether `data` is whole RowBinary rows, [`EventColumns::whole_rows`].
+    whole: bool,
 }
 
 impl EventColumns {
@@ -208,7 +178,19 @@ impl EventColumns {
             prefix,
             data,
             columns,
+            whole: false,
         })
+    }
+
+    /// `count` RowBinary rows, without their header, kept whole: for columns a block cannot hold,
+    /// such as arrays, they are only ever sent as these same bytes.
+    pub fn whole_rows(count: usize, rows: Vec<u8>) -> Self {
+        Self {
+            count,
+            data: rows,
+            whole: true,
+            ..Self::default()
+        }
     }
 
     /// How many rows the columns hold.
@@ -248,7 +230,6 @@ impl EventColumns {
                     Kind::Str | Kind::LowCardinalityStr => {
                         read_string(rows, &mut at)?;
                     }
-                    Kind::Array(width) => skip_array(rows, &mut at, *width)?,
                 }
                 out.extend_from_slice(&rows[start..at]);
             }
@@ -267,6 +248,9 @@ impl EventColumns {
     /// The RowBinary rows these columns hold, as [`crate::typed::write_events`] writes them
     /// after its header.
     pub fn to_rowbinary(&self, columns: &[(&str, &str)]) -> Vec<u8> {
+        if self.whole {
+            return self.data.clone();
+        }
         let mut rows = Rows::new(columns, self).expect("columns written for these types");
         let mut out = Vec::new();
         while rows.next_row(&mut out) {}
@@ -275,6 +259,9 @@ impl EventColumns {
 
     /// The length of [`EventColumns::to_rowbinary`], counted without writing it.
     pub fn rowbinary_len(&self, columns: &[(&str, &str)]) -> Option<usize> {
+        if self.whole {
+            return Some(self.data.len());
+        }
         let kinds = kinds_of(columns, self)?;
         let mut per_row = self.prefix.len();
         let mut total = 0usize;
@@ -300,6 +287,9 @@ impl EventColumns {
 /// Each column's kind, or `None` unless `columns` names the prefix's columns then one column for
 /// each of `events`' values.
 fn kinds_of(columns: &[(&str, &str)], events: &EventColumns) -> Option<Vec<Kind>> {
+    if events.whole {
+        return None;
+    }
     let prefix = columns.len().checked_sub(events.columns.len())?;
     let kinds: Vec<Kind> = columns[prefix..]
         .iter()
@@ -348,11 +338,6 @@ impl<'a> Rows<'a> {
                     out.extend_from_slice(&bytes[*at..*at + n]);
                     *at += n;
                 }
-                (Values::Each(bytes), Kind::Array(width)) => {
-                    let start = *at;
-                    skip_array(bytes, at, *width).expect("whole arrays");
-                    out.extend_from_slice(&bytes[start..*at]);
-                }
                 (Values::Each(bytes), _) => {
                     let start = *at;
                     read_string(bytes, at).expect("whole strings");
@@ -378,6 +363,10 @@ pub(crate) fn rowbinary_body(
     let mut body = Vec::with_capacity(len);
     body.extend_from_slice(header);
     for part in parts {
+        if part.whole {
+            body.extend_from_slice(&part.data);
+            continue;
+        }
         let mut rows = Rows::new(columns, part).expect("columns of these types");
         while rows.next_row(&mut body) {}
     }
@@ -400,7 +389,6 @@ enum View<'a> {
 impl<'a> View<'a> {
     fn new(values: Values<'a>, kind: Kind, count: usize) -> Option<Self> {
         Some(match (values, kind) {
-            (_, Kind::Array(_)) => return None,
             (Values::Default, _) => View::Default,
             (Values::Constant(value), Kind::Fixed(n)) => {
                 (value.len() == n).then_some(View::Constant(value))?
@@ -499,7 +487,7 @@ type SortKey = (u32, u32, i64, u64, i64, u32, u32);
 /// and indexes, at most one of each per row. Every vector is sized before it is filled and the
 /// sort is in place.
 pub(crate) fn reservation(columns: &[(&str, &str)], parts: &[&EventColumns]) -> Option<usize> {
-    if !supports(columns) {
+    if !supports(columns) || parts.iter().any(|part| part.whole) {
         return None;
     }
     let count = parts
@@ -628,7 +616,7 @@ pub(crate) fn block(
     parts: &[&EventColumns],
     limit: usize,
 ) -> Option<(Vec<u8>, Vec<usize>)> {
-    if !supports(columns) {
+    if !supports(columns) || parts.iter().any(|part| part.whole) {
         return None;
     }
     let kinds: Vec<Kind> = columns
@@ -733,7 +721,6 @@ pub(crate) fn block(
                 let dictionary = dictionaries[index].as_ref().expect("dictionary column");
                 low_cardinality(&mut out, &order, &counts, dictionary);
             }
-            Kind::Array(_) => unreachable!("supports() refuses arrays"),
         }
     }
     debug_assert_eq!(out.capacity(), capacity);
@@ -894,7 +881,6 @@ mod tests {
                         })
                         .collect()
                 }
-                Kind::Array(_) => unreachable!("a block holds no arrays"),
             };
             out.push((name, type_name, values));
         }
@@ -1016,29 +1002,11 @@ mod tests {
         assert_eq!(none.count(), 0);
         let unknown = [
             ("ServiceName", "LowCardinality(String)"),
-            ("Tags", "Map(String, String)"),
+            ("Tags", "Array(String)"),
         ];
         assert!(EventColumns::from_rowbinary(&unknown, &rows).is_none());
         let parts = EventColumns::from_rowbinary(&COLUMNS, &rows).unwrap();
         assert!(super::block(&unknown, &[&parts], usize::MAX).is_none());
-        let arrays = [
-            ("ServiceName", "LowCardinality(String)"),
-            ("Tags", "Array(String)"),
-        ];
-        let mut tagged = Vec::new();
-        string_to(&mut tagged, b"svc");
-        leb128(&mut tagged, 2);
-        string_to(&mut tagged, b"a");
-        string_to(&mut tagged, b"bc");
-        assert!(EventColumns::from_rowbinary(&arrays, &tagged[..tagged.len() - 1]).is_none());
-        let tags = EventColumns::from_rowbinary(&arrays, &tagged).unwrap();
-        assert_eq!(
-            tags.to_rowbinary(&arrays),
-            tagged,
-            "arrays go back as RowBinary"
-        );
-        assert!(!supports(&arrays), "arrays are RowBinary only");
-        assert!(super::block(&arrays, &[&tags], usize::MAX).is_none());
         assert!(!supports(&COLUMNS[1..]), "no ServiceName");
     }
 
