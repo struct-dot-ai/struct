@@ -450,6 +450,54 @@ async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_ma
     }
 }
 
+/// A numeric array parameter over the URL budget that is not one whole array, its closing bracket
+/// missing or doubled, fails, alone and joined by `arrayConcat` with a whole array the statement
+/// also reads on its own: never an empty or partial answer. Correctly closed, the same arrays
+/// return every element.
+#[tokio::test]
+#[ignore]
+async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_reading_empty() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Read {
+        n: u64,
+        joined: Vec<u64>,
+        has: u8,
+    }
+    let numbers: Vec<String> = (0..12_000u64).map(|n| (n * 3).to_string()).collect();
+    let items = numbers.join(",");
+    let whole = format!("[{items}]");
+    let sibling = format!(
+        "[{}]",
+        (0..9_000u64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let alone = "SELECT length({p:Array(UInt64)}) AS n";
+    let joined = "SELECT length({p:Array(UInt64)}) AS n, \
+                  arrayConcat({p:Array(UInt64)}, {v:Array(UInt64)}) AS joined, \
+                  has({v:Array(UInt64)}, 8999) AS has";
+    let clickhouse = clickhouse();
+    for bad in [format!("[{items}"), format!("[{items}]]")] {
+        let settings = [("param_p", bad.as_str()), ("param_v", sibling.as_str())];
+        let answer = clickhouse.text(alone, &settings).await;
+        assert!(answer.is_err(), "alone: {answer:?}");
+        let answer = clickhouse.rows::<Read>(joined, &settings).await;
+        assert!(answer.is_err(), "joined: {answer:?}");
+    }
+    let settings = [("param_p", whole.as_str()), ("param_v", sibling.as_str())];
+    assert_eq!(clickhouse.text(alone, &settings).await.unwrap(), "12000\n");
+    let expected: Vec<u64> = (0..12_000u64).map(|n| n * 3).chain(0..9_000).collect();
+    assert_eq!(
+        clickhouse.rows::<Read>(joined, &settings).await.unwrap(),
+        [Read {
+            n: 12_000,
+            joined: expected,
+            has: 1
+        }]
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn an_insert_sent_again_is_stored_once() {
