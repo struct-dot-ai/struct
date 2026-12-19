@@ -111,8 +111,10 @@ ClickHouse's CPU in a load test. After applying the migrations the runner sets
 `auto_statistics_types = ''` on that table. The setting isn't in the SQL files because ClickHouse
 25.8 doesn't know it and refuses it; there the runner does nothing, as 25.8 builds no such
 statistics. A table whose settings already name `auto_statistics_types` is left as it is, so an
-operator can choose otherwise. Parts already written keep the statistics they have until a merge
-rewrites them.
+operator can choose otherwise. No migration rewrites existing data: an existing installation gets
+the setting at its next start, parts already written keep the statistics they have, and a merge
+drops them from the part it writes. Until then the planner still uses the statistics of the parts
+that have them.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
@@ -120,6 +122,15 @@ before, and merges cost 1.5 to 1.7 µs of CPU per event against 2.1 to 2.2. Over
 minutes of the same insert load, reads were no slower: a trace lookup, a one-hour filtered count
 and a five-minute monitor query read comparable numbers of rows and parts, and their median latencies
 were the same or lower.
+
+Reads were also measured on one server with statistics built on every part, each query run with
+the planner using them and ignoring them (`use_statistics = 0`), at 100 million to 1 billion rows:
+- Struct QL's filters on typed Observation fields were 1.4 to 3 times faster without them. With
+  them, the planner tested the field conditions before the encoding, event name and time, and read
+  about three times as much data.
+- Counts of a rare value on wide typed events (37 to 121 fields) were about 1.4 times slower
+  without them.
+- Every other query shape measured stayed within the noise.
 
 ## Configuration
 
