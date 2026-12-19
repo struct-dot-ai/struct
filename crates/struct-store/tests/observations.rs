@@ -10,12 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use struct_api::observations::model::ObservationActor;
+use struct_api::observations::model::{ArtifactRow, ObservationActor};
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::create_draft;
 use struct_api::observations::runtime::Descriptor;
 use struct_api::observations::store::{reads_due_by, ObservationStore, StoreError, StoreResult};
-use struct_api::observations::{encodings_by_id, Failure, Observations, ObservationsConfig};
+use struct_api::observations::{
+    encodings_by_id, Failure, ObservationError, Observations, ObservationsConfig,
+};
 use struct_store::{migrate, MigrateOptions, PgObservations, Schema};
 use tokio::time::Instant;
 
@@ -379,6 +381,34 @@ async fn archive(db: &TestDb) {
     .unwrap();
 }
 
+const REPLACEMENT_INCARNATION: &str = "fresh-incarnation";
+
+async fn replace_archived_checkout_scope(db: &TestDb) {
+    let mut tx = db.admin.begin().await.unwrap();
+    let retired = sqlx::query(
+        "UPDATE struct.observation_scopes SET service = 'retired-checkout' \
+         WHERE service = 'checkout' AND environment = 'production' AND archived_at IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(retired.rows_affected(), 1);
+    sqlx::query(
+        "INSERT INTO struct.observation_scopes (id, service, environment, incarnation) \
+         VALUES ('replacement-scope', 'checkout', 'production', $1)",
+    )
+    .bind(REPLACEMENT_INCARNATION)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn assert_download_error(result: Result<ArtifactRow, ObservationError>, status: u16, code: &str) {
+    let error = result.unwrap_err();
+    assert_eq!((error.status.as_u16(), error.code.as_str()), (status, code));
+}
+
 #[tokio::test]
 #[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
 async fn incarnation_bound_reads_require_an_active_matching_scope() {
@@ -388,18 +418,19 @@ async fn incarnation_bound_reads_require_an_active_matching_scope() {
             .await
             .unwrap()
             .is_none());
-        let error = observations
-            .runtime_artifact_for_incarnation(
-                "checkout",
-                "production",
-                artifact_id,
-                incarnation,
-                chrono::Utc::now(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "artifact_not_found");
-        assert_eq!(error.status, 404);
+        assert_download_error(
+            observations
+                .runtime_artifact_for_incarnation(
+                    "checkout",
+                    "production",
+                    artifact_id,
+                    incarnation,
+                    chrono::Utc::now(),
+                )
+                .await,
+            404,
+            "artifact_not_found",
+        );
     }
 
     let db = TestDb::create("obs_incarnation").await;
@@ -411,8 +442,9 @@ async fn incarnation_bound_reads_require_an_active_matching_scope() {
         .unwrap();
     refuses(&observations, no_scope.artifact_id().unwrap(), "missing").await;
 
-    let draft = observations
-        .create_draft(&ObservationActor::key("admin"), &request(0))
+    let actor = ObservationActor::key("admin");
+    observations
+        .create_draft(&actor, &request(0))
         .await
         .unwrap();
     let Descriptor::Full {
@@ -441,14 +473,26 @@ async fn incarnation_bound_reads_require_an_active_matching_scope() {
         .unwrap();
     assert_eq!(artifact.revision, 0);
     assert_eq!(artifact.scope_incarnation, incarnation);
+    archive(&db).await;
+    refuses(&observations, &empty_id, incarnation).await;
 
-    observations.publish(&admin(), &draft.id).await.unwrap();
-    observations.builder().drain().await;
-    let descriptor = observations
-        .runtime_config_for_incarnation("local", "checkout", "production", incarnation)
+    let draft = observations
+        .create_draft(&actor, &request(0))
         .await
-        .unwrap()
         .unwrap();
+    let first = observations.publish(&admin(), &draft.id).await.unwrap();
+    assert_eq!(first.publication_revision, 1);
+    let read_config = |incarnation| {
+        observations.runtime_config_for_incarnation("local", "checkout", "production", incarnation)
+    };
+    let preparing = read_config(incarnation).await.unwrap_err();
+    assert_eq!(
+        (preparing.status.as_u16(), preparing.code.as_str()),
+        (503, "configuration_preparing")
+    );
+    assert!(read_config("previous").await.unwrap().is_none());
+    observations.builder().drain().await;
+    let descriptor = read_config(incarnation).await.unwrap().unwrap();
     let artifact_id = descriptor.artifact_id().unwrap();
     let scoped = observations
         .runtime_artifact_for_incarnation("checkout", "production", artifact_id, incarnation, now)
@@ -461,8 +505,276 @@ async fn incarnation_bound_reads_require_an_active_matching_scope() {
     assert_eq!(scoped, unscoped);
     assert_eq!(scoped.revision, 1);
     refuses(&observations, artifact_id, "previous").await;
+
+    let stop = create_draft(Some(&json!({
+        "serviceName": "checkout", "environment": "production", "target": {"kind": "baseline"},
+        "expectedTargetRevision": 1,
+        "operations": [{"kind": "stopObservation", "observationId": "job.done"}],
+    })))
+    .unwrap();
+    let stop = observations.create_draft(&actor, &stop).await.unwrap();
+    observations.publish(&admin(), &stop.id).await.unwrap();
+    observations.builder().drain().await;
+    let Some(Descriptor::Full {
+        revision: 2,
+        artifact_id: next_id,
+        ..
+    }) = read_config(incarnation).await.unwrap()
+    else {
+        panic!("a full revision-two descriptor");
+    };
+    assert_ne!(next_id, artifact_id);
+    let retained = observations
+        .runtime_artifact_for_incarnation("checkout", "production", artifact_id, incarnation, now)
+        .await
+        .unwrap();
+    assert_eq!(retained, scoped);
+    for (service, environment) in [("payments", "production"), ("checkout", "staging")] {
+        assert_download_error(
+            observations
+                .runtime_artifact_for_incarnation(
+                    service,
+                    environment,
+                    artifact_id,
+                    incarnation,
+                    now,
+                )
+                .await,
+            404,
+            "artifact_not_found",
+        );
+    }
+
     archive(&db).await;
     refuses(&observations, artifact_id, incarnation).await;
+    replace_archived_checkout_scope(&db).await;
+    assert_eq!(db.count("observation_artifacts").await, 2);
+    refuses(&observations, artifact_id, incarnation).await;
+    assert!(matches!(
+        read_config(REPLACEMENT_INCARNATION).await.unwrap(),
+        Some(Descriptor::Full { revision: 0, .. })
+    ));
+    assert_download_error(
+        observations
+            .runtime_artifact_for_incarnation(
+                "checkout",
+                "production",
+                artifact_id,
+                REPLACEMENT_INCARNATION,
+                now,
+            )
+            .await,
+        404,
+        "artifact_not_found",
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn incarnation_bound_blob_reads_recheck_the_scope_and_release_the_connection() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use struct_api::observations::ArtifactBlobReader;
+    use tokio::sync::oneshot;
+    use tokio::time::{sleep, timeout};
+
+    const BLOB_KEY: &str = "observations/v1/test.gz";
+    const WAIT: Duration = Duration::from_secs(10);
+
+    struct Blob {
+        calls: AtomicUsize,
+        bytes: Mutex<Option<Vec<u8>>>,
+        pause_next_read: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ArtifactBlobReader for Blob {
+        async fn read_artifact(&self, artifact: &ArtifactRow) -> Result<Vec<u8>, String> {
+            assert_eq!(artifact.blob_key.as_deref(), Some(BLOB_KEY));
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let pause = self.pause_next_read.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
+            self.bytes
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("missing Blob".into())
+        }
+    }
+
+    let db = TestDb::create("obs_incarnation_blob").await;
+    let pool = db.runner_pool(1).await;
+    let schema = Schema::new("struct").unwrap();
+    migrate(&pool, &schema, &MigrateOptions::default())
+        .await
+        .unwrap();
+    let reader = Arc::new(Blob {
+        calls: AtomicUsize::new(0),
+        bytes: Mutex::new(None),
+        pause_next_read: Mutex::new(None),
+    });
+    let observations = Observations::new(
+        Arc::new(PgObservations::new(pool, schema).with_keys_here(false)),
+        ObservationsConfig {
+            build_in_background: false,
+            ..ObservationsConfig::default()
+        },
+    )
+    .with_artifact_blobs(reader.clone());
+    let draft = observations
+        .create_draft(&ObservationActor::key("admin"), &request(0))
+        .await
+        .unwrap();
+    let first = observations.publish(&admin(), &draft.id).await.unwrap();
+    observations.builder().drain().await;
+    let status = observations
+        .get_publication(&first.scope_id, 1)
+        .await
+        .unwrap();
+    let artifact_id = status.artifact_id.expect("built artifact");
+    let now = chrono::Utc::now();
+    let inline = observations
+        .runtime_artifact("checkout", "production", &artifact_id, now)
+        .await
+        .unwrap();
+    let incarnation = inline.scope_incarnation.as_str();
+    let expected = inline.payload.unwrap();
+    sqlx::query(
+        "UPDATE struct.observation_artifacts SET blob_key = $1, payload = NULL WHERE id = $2",
+    )
+    .bind(BLOB_KEY)
+    .bind(&artifact_id)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
+    let download = |incarnation| {
+        observations.runtime_artifact_for_incarnation(
+            "checkout",
+            "production",
+            &artifact_id,
+            incarnation,
+            now,
+        )
+    };
+    let assert_pool_usable = || async {
+        let descriptor = timeout(
+            WAIT,
+            observations.runtime_config_for_incarnation(
+                "local",
+                "checkout",
+                "production",
+                incarnation,
+            ),
+        )
+        .await
+        .expect("the only connection is available")
+        .unwrap()
+        .unwrap();
+        assert_eq!(descriptor.artifact_id(), Some(artifact_id.as_str()));
+    };
+    let calls = || reader.calls.load(Ordering::Relaxed);
+
+    assert_download_error(download("previous").await, 404, "artifact_not_found");
+    assert_eq!(calls(), 0);
+    assert_download_error(
+        download(incarnation).await,
+        503,
+        "configuration_unavailable",
+    );
+    assert_pool_usable().await;
+
+    let mut corrupt = expected.clone();
+    corrupt[0] ^= 1;
+    *reader.bytes.lock().unwrap() = Some(corrupt);
+    assert_download_error(
+        download(incarnation).await,
+        503,
+        "configuration_unavailable",
+    );
+    assert_pool_usable().await;
+
+    *reader.bytes.lock().unwrap() = Some(expected.clone());
+    assert_eq!(
+        download(incarnation).await.unwrap().payload.unwrap(),
+        expected
+    );
+    assert_eq!(calls(), 3);
+
+    {
+        let (entered, hydrating) = oneshot::channel();
+        let (_hold, release) = oneshot::channel();
+        *reader.pause_next_read.lock().unwrap() = Some((entered, release));
+        let pending = download(incarnation);
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("download finished before Blob was released: {result:?}"),
+            result = timeout(WAIT, hydrating) => result.unwrap().unwrap(),
+        }
+        assert_pool_usable().await;
+    }
+    assert_pool_usable().await;
+    assert_eq!(calls(), 4);
+
+    sqlx::raw_sql(
+        "ALTER TABLE struct.observation_artifacts RENAME TO observation_artifacts_data;
+         CREATE VIEW struct.observation_artifacts AS
+         WITH gate AS MATERIALIZED (SELECT pg_advisory_xact_lock(1))
+         SELECT a.* FROM struct.observation_artifacts_data a CROSS JOIN gate;",
+    )
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    let mut gate = db.admin.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (raced, ()) = tokio::join!(download(incarnation), async {
+        timeout(WAIT, async {
+            loop {
+                let select_has_started: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+                )
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                if select_has_started {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the package SELECT is waiting on the gate");
+        archive(&db).await;
+        gate.commit().await.unwrap();
+    });
+    assert_download_error(raced, 404, "artifact_not_found");
+    assert_eq!(calls(), 4);
+    sqlx::raw_sql(
+        "DROP VIEW struct.observation_artifacts;
+         ALTER TABLE struct.observation_artifacts_data RENAME TO observation_artifacts;",
+    )
+    .execute(&db.admin)
+    .await
+    .unwrap();
+
+    assert_download_error(download(incarnation).await, 404, "artifact_not_found");
+    replace_archived_checkout_scope(&db).await;
+    assert_download_error(download(incarnation).await, 404, "artifact_not_found");
+    assert_download_error(
+        download(REPLACEMENT_INCARNATION).await,
+        404,
+        "artifact_not_found",
+    );
+    assert_eq!(calls(), 4);
     db.finish().await;
 }
 
@@ -1152,7 +1464,6 @@ async fn blob_backed_runtime_artifacts_hydrate_from_blob_and_refuse_missing_or_c
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use struct_api::observations::model::ArtifactRow;
     use struct_api::observations::ArtifactBlobReader;
 
     struct FakeBlobReader {
