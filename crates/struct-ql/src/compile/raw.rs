@@ -2003,9 +2003,10 @@ pub fn new_rows_sql(
 }
 
 /// `raw.NEW_ROW_TYPED_EXTRAS`: what a typed event needs for its new-row result.
-pub const NEW_ROW_TYPED_EXTRAS: [&str; 5] = [
+pub const NEW_ROW_TYPED_EXTRAS: [&str; 6] = [
     "EncodingId",
     "StatePack",
+    "TailStates",
     "BindingObservationId",
     "BindingOwner",
     "BindingRevision",

@@ -1,4 +1,4 @@
-import { LogOut, Palette, Radar, Users } from 'lucide-react';
+import { LogOut, Palette, Users } from 'lucide-react';
 import { useState } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { cn } from 'struct-web-ui';
@@ -12,6 +12,7 @@ import {
   Sidebar,
   MobileMenuButton,
   observabilityItems,
+  SettingsMark,
   useSidebar,
 } from 'struct-web-ui/shell';
 import {
@@ -37,28 +38,22 @@ import { useSession } from './session';
 /** A person's role as the account menu says it. */
 const ROLE_WORDS: Record<string, string> = { admin: 'Admin', member: 'Member' };
 
-const observability = {
-  label: 'Observability',
-  hideLabel: true,
-  items: observabilityItems({
-    services: { to: '/services' },
-    dashboards: { to: '/dashboards' },
-    explore: { to: '/explore' },
-    monitors: { to: '/monitors' },
-    observations: { to: '/observations' },
-  }),
-};
-/** What only an admin may change: the endpoints Struct scrapes. */
-const setup = {
-  label: 'Setup',
-  items: [{ to: '/scrape-endpoints', icon: Radar, label: 'Scrape endpoints' }],
-};
-const memberGroups = [observability];
-const adminGroups = [observability, setup];
+const groups = [
+  {
+    label: 'Observability',
+    hideLabel: true,
+    items: observabilityItems({
+      services: { to: '/services' },
+      dashboards: { to: '/dashboards' },
+      explore: { to: '/explore' },
+      monitors: { to: '/monitors' },
+      observations: { to: '/observations' },
+    }),
+  },
+];
 function SignedInShell() {
   const state = useSidebar();
   const { me, signOut } = useSession();
-  const groups = me.permission === 'admin' ? adminGroups : memberGroups;
   const name = me.user.name || me.user.email || 'Signed in';
   const leave = () => {
     if (mayLeave({ run: signOut })) signOut();
@@ -117,6 +112,13 @@ function SignedInShell() {
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
+                {me.permission === 'admin' ? (
+                  <SettingsMark
+                    to="/settings"
+                    isCollapsed={state.isCollapsed}
+                    onNavigate={state.closeMobileMenu}
+                  />
+                ) : null}
               </FootRow>
             }
           />

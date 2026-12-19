@@ -1,5 +1,5 @@
-import type { StateLookKey } from 'struct-web-ui/monitors';
-import { durationWords } from 'struct-web-ui/monitors';
+import type { StateLookKey } from '../monitors';
+import { durationWords } from '../monitors';
 
 /** An endpoint as `GET /api/metric-scrape-endpoints` reads it: never its sign-in. */
 export type ScrapeEndpoint = {

@@ -599,9 +599,10 @@ impl BandTrainer {
                         // Only a raw result ordered by time asks for row estimates, and a count
                         // reads none; were it to, each is answered unknown, as one ClickHouse
                         // couldn't make.
-                        QueryAsk::Estimate(statements) => {
-                            QueryReply::Estimates(vec![None; statements.len()])
-                        }
+                        QueryAsk::Estimate(statements) => QueryReply::Estimates {
+                            rows: vec![None; statements.len()],
+                            elapsed_ns: None,
+                        },
                     };
                     run.resume(QueryAnswer::Reply(reply))
                 }

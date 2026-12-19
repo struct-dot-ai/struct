@@ -114,7 +114,7 @@ Give the Struct container at least 4 GiB of memory, and more for high rates: Cli
 - The writer remembers the seed of each batch it stored for 300 seconds, so that a resent batch is stored once. This grows with the number of batches arriving each second and has no setting.
 - A batch that counts more than all of `STRUCT_INGEST_UNPACKED_BYTES` runs alone and may go past it.
 
-On 2 cores and 4 GiB the settings add up to about 1.7 GiB, or about 1 GiB with `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` at `268435456`, as this page advises below 16 GB. On 6 cores and 32 GiB they add up to about 3.9 GiB.
+On 2 cores and 4 GiB the settings add up to about 1.7 GiB, or about 1 GiB with `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` at `268435456`, as this page advises below 16 GB. On 6 cores and 32 GiB they add up to about 4.2 GiB.
 
 ## The collector inside the image
 
@@ -203,7 +203,7 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 | Variable | Default | What it does |
 |---|---|---|
 | `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 per CPU core, at least `64` (see below) | Telemetry requests served at once, 1 to 1000000. One more gets `503` with `Retry-After: 2` |
-| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB per CPU core or 1/64 of memory, whichever is more, at least `67108864` (64 MiB) (see below) | Without Kafka: how much of the Observation batches waiting to be written to ClickHouse Struct holds in memory, from 16 MiB to 4294967295 bytes. When full, ingest answers `503`. With Kafka, the batches wait in Kafka, and this setting does nothing |
 | `STRUCT_INGEST_UNPACKED_BYTES` | 256 MiB per CPU core, at least `268435456` (256 MiB) (see below) | Without Kafka: how much memory the Observation batches being written to ClickHouse may take once unpacked, from 16 MiB to 1099511627776 bytes (1 TiB). Batches waiting for room keep their place in the queue, which answers `503` once it is full. A batch that counts more than the whole setting runs alone and may go past it. How a batch is counted is below. With Kafka, this setting does nothing |
 | `STRUCT_INGEST_GZIP_BODIES` | 4 per CPU core, at least `8` (see below) | Compressed (gzip) request bodies Struct unpacks at once, 1 to 4096. Rebuilding an Observation batch in the older compact format (`SOC1`) takes one of the same places. One more gets `503` with `Retry-After: 1`. Each can take up to 34 MiB of memory while it is unpacked |
 | `STRUCT_INGEST_NATIVE_BATCHES` | `on` | `off` refuses Observation batches in the native format (`SOC2`) with `503`. Those in the older compact format (`SOC1`) are still taken |
@@ -216,21 +216,26 @@ only the `evaluator` role (`STRUCT_ROLE=evaluator`) serves `/readyz` and `/healt
 
 Without a setting, the ingest queue, requests in flight and gzip bodies grow with the machine. Struct
 counts the CPU cores and memory it may use, including a container's CPU and memory limits, and
-takes the smaller of two sizes:
+takes the smaller of two sizes. The queue first takes the larger of its share per core and 1/64 of
+memory:
 
-| Setting | Per core | Memory cap | Never below |
-|---|---|---|---|
-| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB | 1/32 of memory | 64 MiB |
-| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 | 1/32 of memory at 2 MiB a request | 64 |
-| `STRUCT_INGEST_GZIP_BODIES` | 4 | 1/16 of memory at 34 MiB a body | 8 |
+| Setting | Per core | Or, if more | Memory cap | Never below |
+|---|---|---|---|---|
+| `STRUCT_INGEST_QUEUE_BYTES` | 32 MiB | 1/64 of memory | 1/32 of memory | 64 MiB |
+| `STRUCT_INGEST_MAX_IN_FLIGHT` | 32 | | 1/32 of memory at 2 MiB a request | 64 |
+| `STRUCT_INGEST_GZIP_BODIES` | 4 | | 1/16 of memory at 34 MiB a body | 8 |
 
-For example, on 8 cores and 32 GiB of memory the queue holds 256 MiB, and Struct serves 256
-requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 64 MiB, 64 and 8.
+For example, on 8 cores and 32 GiB of memory the queue holds 512 MiB, and Struct serves 256
+requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 128 MiB, 64 and 8.
 The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
-data. When the queue is 90% full, Struct refuses new Observation batch requests
-with `503` before reading them, so senders retry instead of waiting. Every 10 seconds in which it
-refused any, it logs one warning, `Observation batches refused: the queue is full`, with how many it
-refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
+data. The consumer keeps a batch charged to the queue until all its required writes finish,
+including OTLP requests and dead letters. For event batches at about 73 bytes an event, 512 MiB
+covers about 7 seconds of 1 million events a second. The memory share is there because a machine
+that also runs ClickHouse gives Struct fewer cores than the rate it writes at would need.
+
+When the queue is 90% full, Struct refuses new Observation batch requests with `503` before reading
+them, so senders retry instead of waiting. Every 10 seconds in which it refused any, it logs one
+warning, `Observation batches refused: the queue is full`, with how many it refused in those 10 seconds (`refused`) and since it started (`refused_total`). These are counted apart
 from requests refused for `STRUCT_INGEST_MAX_IN_FLIGHT`. An interval with no refusals produces no
 warning.
 
