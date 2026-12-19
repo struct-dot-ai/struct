@@ -232,9 +232,11 @@ export function asBool(value: unknown): unknown {
 
 export function asString(value: unknown): unknown {
   if (typeof value !== 'string') return settle(value);
-  if (saved.stringIsWellFormed !== undefined && saved.apply(saved.stringIsWellFormed, value, []) === true) {
-    // No lone surrogate: encoding into `STRING_LIMIT` bytes stops where the scan below would, and
-    // decoding those bytes makes the copy, in one pass over the text.
+  if (value.length <= STRING_LIMIT && saved.stringIsWellFormed !== undefined && saved.apply(saved.stringIsWellFormed, value, []) === true) {
+    // At most `STRING_LIMIT` units, so checking the whole text stays within a small multiple of
+    // the kept prefix. No lone surrogate: encoding into `STRING_LIMIT` bytes stops where the scan
+    // below would, and decoding those bytes makes the copy. Longer text takes the scan, which
+    // stops at the prefix.
     const { read, written } = saved.apply(saved.textEncodeInto, encoder, [value, scratch]) as { read: number; written: number };
     return read === value.length ? scratchText(written) : new LongText(scratchText(written));
   }

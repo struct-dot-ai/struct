@@ -230,6 +230,21 @@ describe('captured text', () => {
     const prefix = asText('x'.repeat(STRING_LIMIT) + '\ud800');
     expect((prefix as LongText).prefix).toBe('x'.repeat(STRING_LIMIT));
   });
+
+  it('cuts long two-byte text at the same prefix whether its tail is valid or ends in a lone surrogate', () => {
+    const kept = 'Ā'.repeat(STRING_LIMIT / 2);
+    for (const tail of [STRING_LIMIT, 1 << 20]) {
+      const valid = 'Ā'.repeat(STRING_LIMIT / 2 + tail);
+      const broken = valid.slice(0, -1) + '\ud800';
+      for (const text of [valid, broken]) {
+        const read = asText(text);
+        expect(read).toBeInstanceOf(LongText);
+        expect((read as LongText).prefix).toBe(kept);
+      }
+    }
+    // Text of at most `STRING_LIMIT` units still refuses a lone surrogate inside the kept part.
+    expect(asText('Ā'.repeat(100) + '\ud800' + 'Ā'.repeat(100))).toMatchObject({ state: 7, present: true });
+  });
 });
 
 describe('per-call arrays', () => {
