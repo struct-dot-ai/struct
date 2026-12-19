@@ -90,6 +90,7 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
     let params = Params::new();
     let mut typed = observation_side(request, &params, None)?;
     let guard = if let Some(typed) = &mut typed {
+        typed.pin_filter_order();
         required_log_key(request, typed)?
     } else {
         None
@@ -117,6 +118,10 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
     } else {
         Vec::new()
     };
+    let mut settings = settings;
+    if typed.is_some() {
+        settings.push((PINNED_ORDER.to_string(), SettingValue::Int(0)));
+    }
     Ok(CompiledQuery {
         sql,
         parameters: params.into_values(),
@@ -197,7 +202,71 @@ pub fn source_where(
     if q.signal == Signal::Traces && completed {
         where_.push(COMPLETED_SPAN_PREDICATE.to_string());
     }
+    if let Some(typed) = typed {
+        where_.extend(typed.outer_bounds(params));
+    }
     Ok(where_)
+}
+
+/// The setting that makes ClickHouse test a statement's conditions in the order it writes them.
+/// Every read over the typed relation and today's view sets it, so that the encoding and the event
+/// or span name come first whatever ClickHouse's column statistics estimate. The views refuse an
+/// explicit PREWHERE.
+const PINNED_ORDER: &str = "allow_reorder_prewhere_conditions";
+
+/// Today's side of a pinned statement: the event-name or span-name equality its filter requires,
+/// tested first, then the span and the filter ([`source_where`]); [`source_where`] unchanged
+/// when the filter requires no such name or the statement isn't pinned.
+fn today_where(
+    request: &CompileRequest,
+    params: &Params,
+    typed: &TypedRead,
+    completed: bool,
+) -> Result<Vec<String>, Fail> {
+    let mut where_ = source_where(request, params, None, completed)?;
+    if typed.pinned() {
+        if let Some(name) = required_name(request, params)? {
+            where_.insert(0, name);
+        }
+    }
+    Ok(where_)
+}
+
+/// The filter's top-level `log.event_name` or `span.name` equality to a nonempty text, as today's
+/// view tests it.
+fn required_name(request: &CompileRequest, params: &Params) -> Result<Option<String>, Fail> {
+    let q = request.query;
+    let key = match q.signal {
+        Signal::Logs => "log.event_name",
+        Signal::Traces => "span.name",
+        Signal::Metrics => return Ok(None),
+    };
+    if q.derived.iter().any(|d| d.name == key) {
+        return Ok(None);
+    }
+    let Some(text) = q.filter_text() else {
+        return Ok(None);
+    };
+    let filter = call::filter(request.parser, text)?;
+    let terms = match &filter {
+        FilterNode::And(terms) => terms.as_slice(),
+        term => std::slice::from_ref(term),
+    };
+    let name = terms.iter().find_map(|term| match term {
+        FilterNode::Cmp {
+            key: k,
+            op,
+            value: Value::Str(name),
+            negated: false,
+        } if k == key && op == "=" && !name.is_empty() => Some(name),
+        _ => None,
+    });
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let column = resolve(q.signal, key)?.sql;
+    let value = params.add(ParamValue::Str(name.clone()), "String");
+    Ok(Some(format!("{column} = {value}")))
 }
 
 /// `raw.observation_side`: the query's Observation side, or None when rule 2 skips it (no
@@ -480,7 +549,7 @@ fn source_union(
     log_key: Option<String>,
 ) -> Result<String, Fail> {
     let q = request.query;
-    let mut today_where = source_where(request, params, None, completed)?;
+    let mut today_where = today_where(request, params, typed, completed)?;
     let guarded = log_key.is_some();
     today_where.extend(log_key);
     let today_derived = DerivedResolver::new(&q.derived, &default_resolver, params);
@@ -754,7 +823,7 @@ fn event_pair_union(
     else {
         return Ok(None);
     };
-    let today = source_where(request, params, None, true)?.join(" AND ");
+    let today = today_where(request, params, typed, true)?.join(" AND ");
     let select = projection.columns(q.signal, &default_resolver)?.join(", ");
     let native = projection
         .columns(q.signal, &|signal, key| {
@@ -812,7 +881,7 @@ fn mixed_aggregate(
     {
         if let Some(text) = q.filter_text() {
             if let Some(number) = typed.event_number(&call::filter(request.parser, text)?) {
-                let today = source_where(request, params, None, true)?.join(" AND ");
+                let today = today_where(request, params, typed, true)?.join(" AND ");
                 let select = columns(&default_resolver)?.join(", ");
                 let events = typed.event_where(number, params);
                 let union = format!(

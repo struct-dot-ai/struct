@@ -1772,6 +1772,8 @@ pub struct TypedRead<'c> {
     /// Whether the read builds its attributes from lists of numbers whatever their count, as a
     /// statement past [`LIST_STATEMENT_BYTES`] does.
     lists: Cell<bool>,
+    /// Whether the statement fixes its filter order ([`TypedRead::pin_filter_order`]).
+    pinned: bool,
 }
 
 impl<'c> TypedRead<'c> {
@@ -1814,7 +1816,32 @@ impl<'c> TypedRead<'c> {
             names: RefCell::new(Vec::new()),
             catalogs_joined: RefCell::new(BTreeSet::new()),
             lists: Cell::new(false),
+            pinned: false,
         })
+    }
+
+    /// Write this read's filters in the order its statement tests them, for a statement read with
+    /// `allow_reorder_prewhere_conditions = 0`: the encoding first, then the statement's own
+    /// filter, then the time bounds, which the statement adds after its filter
+    /// ([`TypedRead::outer_bounds`]). The primary key already narrows the read to the time range,
+    /// so the row test of the time comes last.
+    pub(crate) fn pin_filter_order(&mut self) {
+        self.pinned = true;
+    }
+
+    /// Whether [`TypedRead::pin_filter_order`] was called.
+    pub(crate) fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// The time bounds a pinned read leaves to its statement, which writes them after its filter;
+    /// none for any other read.
+    pub(crate) fn outer_bounds(&self, params: &Params) -> Vec<String> {
+        if self.pinned {
+            self.bounds(params)
+        } else {
+            Vec::new()
+        }
     }
 
     /// The catalog views this read's relation joined, as built.
@@ -2528,6 +2555,13 @@ impl<'c> TypedRead<'c> {
     }
 
     fn where_(&self, params: &Params) -> Vec<String> {
+        let mut where_ = self.bounds(params);
+        where_.extend(self.row_where(params));
+        where_
+    }
+
+    /// The read's span and the read cutoff.
+    fn bounds(&self, params: &Params) -> Vec<String> {
         let mut where_ = Vec::new();
         if let Some(span) = &self.span {
             let lower = if span.lo_inc { ">=" } else { ">" };
@@ -2540,7 +2574,12 @@ impl<'c> TypedRead<'c> {
         where_.push(format!(
             "Timestamp >= now64(9) - INTERVAL {READ_CUTOFF_DAYS} DAY"
         ));
-        where_.extend(self.raw_where.iter().cloned());
+        where_
+    }
+
+    /// [`TypedRead::where_`] without the bounds: the caller's conditions and the ID lists.
+    fn row_where(&self, params: &Params) -> Vec<String> {
+        let mut where_: Vec<String> = self.raw_where.to_vec();
         for (column, ids) in [("TraceId", &self.trace_ids), ("SpanId", &self.span_ids)] {
             if !ids.is_empty() {
                 let list: Vec<String> = ids
@@ -2657,11 +2696,11 @@ impl<'c> TypedRead<'c> {
             )
             .map(|c| format!("{c} AS o_{}", raw_alias(&c)))
             .collect();
-        format!(
-            "SELECT {} FROM {view} WHERE {}",
-            cols.join(", "),
-            where_.join(" AND ")
-        )
+        let mut sql = format!("SELECT {} FROM {view}", cols.join(", "));
+        if !where_.is_empty() {
+            sql.push_str(&format!(" WHERE {}", where_.join(" AND ")));
+        }
+        sql
     }
 
     /// A single nonempty event name has an exact inverse only when the catalog
@@ -2755,14 +2794,16 @@ impl<'c> TypedRead<'c> {
             unit: "1",
             present_sql: None,
         };
-        let events = self.event_where(encoding, params);
+        let (mut predicate, bounds) = self.event_id(encoding, params);
         let value = params.add(ParamValue::Str(text.clone()), "String");
         let limit = params.add(ParamValue::Float(bound), "Float64");
-        let predicate = format!(
-            "{events} AND {label} = {value} AND bitAnd(StatePack, {mask}) = 0 AND {} {op} {limit}",
-            field.num_sql
-        );
-        Ok(Some((predicate, field)))
+        predicate.extend([
+            format!("{label} = {value}"),
+            format!("bitAnd(StatePack, {mask}) = 0"),
+            format!("{} {op} {limit}", field.num_sql),
+        ]);
+        predicate.extend(bounds);
+        Ok(Some((predicate.join(" AND "), field)))
     }
 
     /// Two mandatory values from one unambiguous event, with their shared state test.
@@ -2807,10 +2848,31 @@ impl<'c> TypedRead<'c> {
 
     /// Bounds for a native event projection with a proven encoding ID.
     pub(super) fn event_where(&self, number: u64, params: &Params) -> String {
-        let mut predicates = self.where_(params);
+        let (first, last) = self.event_id(number, params);
+        [first, last].concat().join(" AND ")
+    }
+
+    /// [`TypedRead::event_where`] in two parts: the conditions before the statement's own, and
+    /// the bounds a pinned read tests after them (none for any other read, whose first part holds
+    /// them). Both orders add the same parameters in the same order.
+    fn event_id(&self, number: u64, params: &Params) -> (Vec<String>, Vec<String>) {
+        let mut bounds = self.where_(params);
         let id = params.add(ParamValue::Int(number.into()), "UInt64");
-        predicates.push(format!("EncodingId = {id}"));
-        predicates.join(" AND ")
+        let id = format!("EncodingId = {id}");
+        if self.pinned {
+            let rows = bounds.split_off(self.bounds_len());
+            let mut first = vec![id];
+            first.extend(rows);
+            (first, bounds)
+        } else {
+            bounds.push(id);
+            (bounds, Vec::new())
+        }
+    }
+
+    /// How many of [`TypedRead::where_`]'s conditions are bounds.
+    fn bounds_len(&self) -> usize {
+        usize::from(self.span.is_some()) * 2 + 1
     }
 
     /// Positive membership can select a pair of events sharing one Float slot.
@@ -2882,7 +2944,13 @@ impl<'c> TypedRead<'c> {
         let mut predicates = self.where_(params);
         let left = params.add(ParamValue::Int(first.number.into()), "UInt64");
         let right = params.add(ParamValue::Int(second.number.into()), "UInt64");
-        predicates.push(format!("EncodingId IN ({left}, {right})"));
+        let pair = format!("EncodingId IN ({left}, {right})");
+        if self.pinned {
+            predicates.rotate_left(self.bounds_len());
+            predicates.insert(0, pair);
+        } else {
+            predicates.push(pair);
+        }
         // The low three state bits are zero for states 0 and 8.
         let mask = |f: &EncodedField| 7u32 << (STATE_BITS as usize * f.position);
         let (a, b) = (mask(a), mask(b));
@@ -3113,8 +3181,15 @@ impl<'c> TypedRead<'c> {
     }
 
     fn events(&self, needed: &mut BTreeSet<String>, params: &Params) -> String {
-        let mut where_ = self.where_(params);
-        where_.extend(self.prune_where(params));
+        let where_ = if self.pinned {
+            let mut where_: Vec<String> = self.prune_where(params).into_iter().collect();
+            where_.extend(self.row_where(params));
+            where_
+        } else {
+            let mut where_ = self.where_(params);
+            where_.extend(self.prune_where(params));
+            where_
+        };
         let inner = self.inner("obs_events", &RAW_EVENT_COLUMNS, &where_);
         let map_names = if needed.contains("LogAttributes") {
             self.map_names()
@@ -3382,21 +3457,30 @@ impl<'c> TypedRead<'c> {
         if needed.contains("Links") {
             raw_columns.extend(LINK_COLUMNS);
         }
-        let mut single_where = self.where_(params);
-        let mut multi_where = if !self.span_candidates.is_empty() {
+        let mut single_where = if self.pinned {
+            self.row_where(params)
+        } else {
+            self.where_(params)
+        };
+        let mut multi_where = if !self.span_candidates.is_empty() && !self.pinned {
             single_where.clone()
         } else {
             self.where_(params)
         };
-        single_where.push(
-            if merge {
-                "Contributions = 1"
-            } else {
-                "Contribution = 0"
-            }
-            .into(),
-        );
-        single_where.extend(self.prune_where(params));
+        let contribution = if merge {
+            "Contributions = 1"
+        } else {
+            "Contribution = 0"
+        };
+        if self.pinned {
+            let rows = single_where;
+            single_where = self.prune_where(params).into_iter().collect();
+            single_where.push(contribution.into());
+            single_where.extend(rows);
+        } else {
+            single_where.push(contribution.into());
+            single_where.extend(self.prune_where(params));
+        }
         multi_where.push("Contributions > 1".into());
         // In a large catalog even unused names and kinds repeat the whole encoding
         // ID list. Aggregates and discovery name the columns they need. Keep small,

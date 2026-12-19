@@ -387,3 +387,28 @@ Verified by: [arrays.rs](../../crates/struct-telemetry/src/client/arrays.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 Verified by: [tail_columns.rs](../../crates/struct-ql/tests/tail_columns.rs)
 Verified by: [narrow_reads_before_tail_columns_clickhouse.rs](../../crates/struct-api/tests/narrow_reads_before_tail_columns_clickhouse.rs)
+
+## STORE-READ-6 — Test the encoding and the event or span name first
+
+A Struct QL aggregate over typed Observation records reads `UNION ALL` of today's view and the
+typed relation. ClickHouse picks the order it tests a statement's conditions in. From 26.x it ranks
+them by column statistics, and a condition it can't estimate, such as an attribute-map lookup or a
+computed field of a typed row, ranks as very selective. It then reads those maps and slots for every
+row in the range before the narrow event name, span name, encoding and time tests run. The views
+refuse an explicit `PREWHERE`, so such a statement is sent with
+`allow_reorder_prewhere_conditions = 0` and writes its conditions in the order they should run:
+
+- today's view tests the filter's `log.event_name` or `span.name` equality first, then the time
+  range, then the whole filter;
+- the typed relation tests the encoding first, then a span's contribution, then the filter, and
+  the time range last. The primary key and partitions already limit the read to the range, so the
+  row test of the time removes few rows. A span merged from several contributions keeps the time
+  test on each contribution as well.
+
+The order no longer depends on statistics. Raw rows, traces, field listings and segment partials
+keep ClickHouse's own order.
+
+See `an_event_count_adds_the_typed_rows_of_the_one_encoding_that_names_the_event`.
+
+Verified by: [installation.rs](../../crates/struct-ql/tests/installation.rs)
+Verified by: [raw.rs](../../crates/struct-ql/src/compile/raw.rs)
