@@ -225,10 +225,15 @@ after the head, so its value is `TailStrs[1]` and its state `TailStates[1]`. Fie
 string: `TailStrs[2]`, with its state in `TailStates[5]`. Readers and the span
 rollups' source read both parts, so a value or state after the eighth is never lost. Rows written
 before the tail columns existed read empty arrays, which is correct because their encodings have at
-most eight fields. A read names the tail columns only when one of its encodings has a field after the
-eighth. Every other read takes empty tail states without naming a column, so it also runs on tables
-from before the tail columns existed. An encoding of more than 121 fields is left out of the catalog with a warning,
-as before. That is the codec's 128 attributes less the 7 that every native record also carries.
+most eight fields. A read names the tail columns only when an encoding its rows can be read with
+has a field after the eighth: its own encodings, and an encoding of the other signal that shares
+an encoding number and can supply a row's metadata. Every other read takes empty tail states without
+naming a column, so it also runs on tables from before the tail columns existed. An encoding of more
+than 121 fields is left out of the catalog with a warning, as before. A reader whose tables have
+not yet run migration 0042 calls `set_tail_columns(TailColumns::Absent)` in `struct-ql` once at
+startup. Its catalogs then leave out an encoding of more than eight fields with the warning
+`Observation encoding <id> has <n> fields; typed rows hold 8`, as before the tail existed, so no
+read names a tail column. The default is `TailColumns::Available`. That is the codec's 128 attributes less the 7 that every native record also carries.
 As in the codec's OTLP output, `struct.capture.field_states` has a limit of 16 KiB. An event's
 map, or the map of a span of one contribution, over that limit is left out, and
 `struct.capture.field_states EXISTS` does not match that record. A span of several contributions
