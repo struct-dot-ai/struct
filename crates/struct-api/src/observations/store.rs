@@ -10,7 +10,7 @@
 //!
 //! The tables are those of `struct-store`'s `0003_observations.sql`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -129,6 +129,27 @@ pub struct PreviewOverlay {
     pub publisher: Option<Value>,
     pub published_by: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
+}
+
+/// Where capture began: the first `observation` change of a scope's history that wrote a lifetime
+/// ([`ObservationTx::lifetime_origins`]) or listed a membership
+/// ([`ObservationTx::membership_origins`]), with what committed it. The publication's fields are
+/// `None` without a publication of the change's revision, and the draft's without its draft.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CaptureOrigin {
+    /// The change's Observation.
+    pub observation_id: String,
+    /// The lifetime the change wrote (its `incarnation`), for a lifetime's origin.
+    pub incarnation: Option<String>,
+    /// The membership as the change lists it (`token`, `definitionId`, `owner` and the rest), for
+    /// a membership's origin.
+    pub membership: Option<Value>,
+    /// The publication's publisher: the stored actor, and the previous format's name.
+    pub publisher: Option<Value>,
+    pub published_by: Option<String>,
+    /// The publication's draft: its operations as stored, and the overlay it targets.
+    pub operations: Option<Value>,
+    pub target_overlay_id: Option<String>,
 }
 
 /// What storing a built package did.
@@ -326,6 +347,35 @@ pub trait ObservationTx: Send {
         scope_id: &str,
         overlay_id: &str,
     ) -> StoreResult<Option<(Option<Value>, Option<String>)>>;
+
+    /// Which of `observation_ids` this scope's history removed: a `removeObservation` change names
+    /// them, from the baseline or at an overlay's end. History is never deleted, so an ID once
+    /// removed stays removed.
+    async fn removed_observation_ids(
+        &mut self,
+        scope_id: &str,
+        observation_ids: &[String],
+    ) -> StoreResult<HashSet<String>>;
+
+    /// Where lifetimes began: among the `observation` changes of this scope's history whose
+    /// Observation is a key of `lifetimes` and whose incarnation is one of its values, the first
+    /// of each incarnation (by revision, then sequence). A store may bound the read to a second, as
+    /// PostgreSQL's does; a longer one fails as a statement past its deadline does.
+    async fn lifetime_origins(
+        &mut self,
+        scope_id: &str,
+        lifetimes: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>>;
+
+    /// Where memberships began: among the memberships the `observation` changes of this scope's
+    /// history list, of an Observation that is a value of `tokens` and with a token that is one of
+    /// its keys, the first of each token (by revision, then sequence). Bounded as
+    /// [`Self::lifetime_origins`].
+    async fn membership_origins(
+        &mut self,
+        scope_id: &str,
+        tokens: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>>;
 
     // ── Previews ──
 
