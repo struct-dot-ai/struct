@@ -416,8 +416,9 @@ pub struct Combiner {
     seen: Arc<Mutex<Seen>>,
     loaded: watch::Receiver<bool>,
     shared: Option<Arc<dyn SharedSeeds>>,
-    /// The source partitions whose window is full: a group holding one of their batches closes at
-    /// once ([`Combiner::window_full`]).
+    /// The source partitions whose window is full: a group holding one of their batches closes a
+    /// quarter of its wait after its earliest batch arrived, or at once if that time has passed
+    /// ([`Combiner::window_full`]).
     full: watch::Sender<HashSet<u64>>,
 }
 
@@ -1033,8 +1034,18 @@ fn rows(columns: &[(&'static str, &'static str)], parts: Vec<crate::native::Even
 /// deadline ClickHouse enforces when the query starts ([`ClickHouse::insert_direct`]), and settled
 /// once its end is known. While it is sent and not settled, the seeds it holds are not given back
 /// ([`Taken`]), so dropping it there, as a runtime shutting down does, leaves them held.
+///
+/// Only once it holds its permit is it checked against its batches' leases and counted as sent in
+/// their fence, in one step ([`Attempt::admit`]): a revocation waits for the attempts already sent,
+/// never for one still waiting for a permit, which other inserts can hold until the revocation
+/// itself returns. Such an attempt is refused when it gets its permit.
 pub(crate) struct Attempt {
     pub(crate) query_id: String,
+    leases: Vec<crate::fence::Lease>,
+    /// Counted as sent in the leases' fence, from its admission until it has settled.
+    counted: std::sync::Mutex<Option<crate::fence::Sending>>,
+    /// Not sent: one of its batches' partitions was taken from this consumer first.
+    refused: std::sync::atomic::AtomicBool,
     sent: Arc<std::sync::atomic::AtomicBool>,
     /// Milliseconds since the Unix epoch, by ClickHouse's clock, after which the query is refused.
     deadline: std::sync::atomic::AtomicU64,
@@ -1046,6 +1057,22 @@ pub(crate) struct Attempt {
 }
 
 impl Attempt {
+    /// Whether the attempt may be sent: this consumer still owns every one of its batches'
+    /// partitions under the lease it read the batch with. If so, it is counted as sent for them
+    /// until it has settled ([`send_events`]); if not, it is refused.
+    pub(crate) fn admit(&self) -> bool {
+        let Some(counted) = crate::fence::sending(self.leases.iter()) else {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return false;
+        };
+        *self
+            .counted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(counted);
+        true
+    }
+
     pub(crate) fn sending(&self, deadline: u64) {
         use std::sync::atomic::Ordering::SeqCst;
         self.deadline.store(deadline, SeqCst);
@@ -1073,18 +1100,23 @@ impl Attempt {
 /// ClickHouse's clock is past the attempt's deadline, after which it refuses the request, and it no
 /// longer holds the attempt, queued or running, before anything reads its positions. After an
 /// answer from ClickHouse it waits only for the attempt to leave. Other inserts into the table,
-/// this process's or another writer's, do not hold it up.
-pub(crate) async fn send_events<'t, F, Fut>(
+/// this process's or another writer's, do not hold it up. `None` when the attempt was refused
+/// before it was sent, because one of `leases`' partitions was taken ([`Attempt::admit`]).
+pub(crate) async fn send_events<'t, 'l, F, Fut>(
     clickhouse: &ClickHouse,
     taken: impl IntoIterator<Item = &'t Taken>,
+    leases: impl IntoIterator<Item = &'l crate::fence::Lease>,
     send: F,
-) -> Result<(), String>
+) -> Option<Result<(), String>>
 where
     F: FnOnce(Arc<Attempt>) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
     let attempt = Arc::new(Attempt {
         query_id: attempt_id(),
+        leases: leases.into_iter().cloned().collect(),
+        counted: Default::default(),
+        refused: Default::default(),
         sent: Arc::default(),
         deadline: Default::default(),
         answered: Default::default(),
@@ -1121,7 +1153,15 @@ where
     attempt
         .sent
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    result
+    attempt
+        .counted
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if attempt.refused.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    Some(result)
 }
 
 /// A query ID no other insert attempt shares: this process's random prefix and a count.
@@ -1166,13 +1206,6 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
         started,
         "insert into observation_events (combined)",
         || async move {
-            // A batch whose partition was taken from this consumer is not sent again: each copy
-            // goes back to check what is stored, and its caller ends with the partition.
-            let Some(_sending) =
-                crate::fence::sending(jobs.iter().filter_map(|job| job.rows.lease.as_ref()))
-            else {
-                return Ok(None);
-            };
             let send = |sending: Arc<Attempt>| async move {
                 let (columns, native, attempt): (&[(&str, &str)], bool, reqwest::Body) =
                     match payload {
@@ -1184,7 +1217,13 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                     .await
             };
             let taken = jobs.iter().filter_map(|job| job.taken.as_ref());
-            match send_events(clickhouse, taken, send).await {
+            let leases = jobs.iter().filter_map(|job| job.rows.lease.as_ref());
+            // A batch whose partition was taken from this consumer is not sent again: each copy
+            // goes back to check what is stored, and its caller ends with the partition.
+            let Some(result) = send_events(clickhouse, taken, leases, send).await else {
+                return Ok(None);
+            };
+            match result {
                 Err(error) => {
                     // A lost HTTP acknowledgement can outlive ClickHouse's
                     // block cache. Never replay before checking the records.

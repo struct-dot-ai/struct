@@ -373,7 +373,11 @@ assignment. In an ordinary revocation, before a rebalance takes partitions from 
 consumer starts no events insert for their batches, ends the batches' writing without
 acknowledging them, and holds the rebalance until every insert it already sent for them has
 settled. Kafka gives the partitions to another consumer only then, so that consumer's check finds
-what the first stored. The fence that counts those inserts is made for the consumer's writer, and a
+what the first stored. An insert counts as sent from when it holds its insert permit: it checks
+that the consumer still owns its batches' partitions and is counted in the same step, so a
+revocation never waits for an insert still waiting for a permit, which the consumer's other
+inserts, such as span inserts, can hold until the revocation returns. Such an insert is refused
+once it gets its permit. The fence that counts those inserts is made for the consumer's writer, and a
 writer and its clones have one fence at a time, so no second source's inserts escape its count. A ClickHouse
 outage therefore holds the rebalance for as long as the outage lasts, up to `max.poll.interval.ms`.
 A batch is then stored once across graceful restarts and handovers. It can still be stored twice
@@ -462,6 +466,7 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_partition_taken_during_an_uncertain_repair_moves_once_the_attempt_cannot_commit`,
 `a_partition_taken_while_its_insert_runs_past_the_timeout_moves_once_the_insert_ends`,
 `a_queued_group_with_a_revoked_partition_writes_only_the_other_partitions_batches`,
+`a_revocation_does_not_wait_for_an_events_group_queued_for_a_permit`,
 `a_groups_wait_counts_from_its_first_batchs_arrival_through_a_delayed_provider`,
 `a_batch_whose_partition_is_taken_is_never_acknowledged_and_its_insert_settles_first`,
 `a_writer_that_does_not_combine_refuses_a_leased_batch_and_sends_nothing`,

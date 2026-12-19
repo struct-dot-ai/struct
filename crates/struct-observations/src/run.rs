@@ -775,11 +775,10 @@ async fn write_missing(
                     // The attempt runs to its end in a task of its own, holding the seed and its
                     // bytes, even if this repair's caller is cancelled: no other writer takes the
                     // seed and reads its positions while this insert can still commit.
-                    // Counted as sent until the attempt settles, so a partition taken from this
-                    // consumer is let go only after it; none starts once the partition is taken.
-                    let Some(sending) = crate::fence::sending(lease) else {
-                        return Err("its partition was taken from this consumer".to_string());
-                    };
+                    // Counted as sent from when it holds its permit until it settles, so a
+                    // partition taken from this consumer is let go only after it; none is sent
+                    // once the partition is taken ([`combine::Attempt::admit`]).
+                    let leases: Vec<crate::fence::Lease> = lease.into_iter().cloned().collect();
                     let attempt: reqwest::Body = body.clone().into();
                     let (writer, keep) = (clickhouse.clone(), recovery.keep());
                     let owned: Vec<(String, String)> = columns
@@ -805,10 +804,12 @@ async fn write_missing(
                                     .await
                             }
                         };
-                        let result = combine::send_events(&writer, keep.taken(), send).await;
+                        let result =
+                            combine::send_events(&writer, keep.taken(), &leases, send).await;
                         drop(keep);
-                        drop(sending);
-                        result
+                        result.unwrap_or_else(|| {
+                            Err("its partition was taken from this consumer".to_string())
+                        })
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("repair insert task: {error}")));
@@ -1040,7 +1041,8 @@ impl<B: Batch> Lane<B> {
 
     /// Tell the event writer whether `partition`'s window is full: its batches in flight reach the
     /// window's count or bytes, or a batch waits for room. While it is, a group holding one of its
-    /// batches is inserted at once, since nothing later of the partition is acknowledged before.
+    /// batches closes a quarter of its wait after its earliest batch arrived, or at once if that
+    /// time has passed, since nothing later of the partition is acknowledged before.
     fn report(&mut self, partition: u64, window: Window, typed: &TypedWriter) {
         let full = self.parked.is_some()
             || self.batches.len() >= window.per_partition

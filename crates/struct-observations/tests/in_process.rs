@@ -5048,6 +5048,8 @@ struct Relay {
     held_targets: Arc<Mutex<Vec<String>>>,
     /// Each event insert sent on to ClickHouse.
     sent: Arc<Mutex<Vec<Sent>>>,
+    /// The table whose inserts it holds, when not `observation_events`.
+    table: Arc<Mutex<Option<&'static str>>>,
 }
 
 #[derive(Clone)]
@@ -5077,6 +5079,12 @@ impl Relay {
     /// reach ClickHouse: [`Relay::release`] sends them on (`true`) or drops them (`false`).
     fn hold_requests(&self, skip: usize, count: usize) {
         *self.requests.lock().unwrap() = (skip, count);
+    }
+
+    /// [`Relay::hold_requests`] for inserts into `table` instead of `observation_events`.
+    fn hold_requests_into(&self, table: &'static str, count: usize) {
+        *self.table.lock().unwrap() = Some(table);
+        self.hold_requests(0, count);
     }
 
     /// [`Relay::hold_requests`], answering each held request at once with `504 Gateway Timeout`.
@@ -5156,7 +5164,8 @@ impl Relay {
         lines.push("Connection: close");
         let request = format!("{}\r\n\r\n", lines.join("\r\n"));
         let target = percent_decoded(text.split(' ').nth(1).unwrap_or_default());
-        let insert = target.contains("query=INSERT") && target.contains("observation_events");
+        let table = self.table.lock().unwrap().unwrap_or("observation_events");
+        let insert = target.contains("query=INSERT") && target.contains(table);
         let hold_request = insert && {
             let mut requests = self.requests.lock().unwrap();
             if requests.0 > 0 {
@@ -8757,6 +8766,130 @@ async fn a_queued_group_with_a_revoked_partition_writes_only_the_other_partition
     .unwrap();
     admin
         .select(&format!("DROP DATABASE {} SYNC", direct.database))
+        .await
+        .unwrap();
+}
+
+/// Another insert holds the writer's only insert permit, as span inserts can hold all of them, and
+/// a leased events group waits for it. The group's partition is taken from the writer while that
+/// insert cannot finish, as when the consumer's task that drives the span inserts is the one
+/// blocked in the revocation. The revocation returns at once: the group was never sent. Once the
+/// other insert is let go, the group gets the permit and is refused: its batch is stored nowhere,
+/// the other insert's row once, and the permit and every byte are free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_revocation_does_not_wait_for_an_events_group_queued_for_a_permit() {
+    use struct_observations::fence::Fence;
+
+    let direct = store_settings("permit_revoke");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    admin
+        .select(&format!(
+            "CREATE TABLE {db}.busy (x UInt8) ENGINE = MergeTree ORDER BY x"
+        ))
+        .await
+        .unwrap();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let relayed = Settings {
+        endpoint,
+        ..direct.clone()
+    };
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(relayed, 1, LEASED_BYTES)
+            .unwrap()
+            .capping_deadlines(TEST_DEADLINES)
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    within(store_typed(writer.clone(), seeded(183, &[1]), &[ONE_INT])).await;
+    let fence = Fence::for_writer(&writer.clickhouse).unwrap();
+    fence.assign([0]);
+    relay.hold_requests_into("busy", 1);
+    let busy = {
+        let writer = writer.clone();
+        // RowBinaryWithNamesAndTypes: one column, `x` of type `UInt8`, and one row, 7.
+        let row: &[u8] = b"\x01\x01x\x05UInt8\x07";
+        tokio::spawn(async move {
+            writer
+                .clickhouse
+                .insert_direct("busy", &[("x", "UInt8")], false, row.into())
+                .await
+        })
+    };
+    within(async {
+        while relay.holding() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        writer.clickhouse.free().0,
+        0,
+        "the other insert holds the permit"
+    );
+    let leased = {
+        let (writer, lease) = (writer.clone(), fence.lease(0));
+        tokio::spawn(async move {
+            let batch = seeded(184, &[201]);
+            let processed = checked_with(&batch, &[ONE_INT]);
+            run::write_typed_leased(&writer, &processed, Instant::now(), Some(&lease)).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let revoking = tokio::task::spawn_blocking({
+        let fence = fence.clone();
+        move || {
+            let started = Instant::now();
+            fence.revoke(&[0]);
+            started.elapsed()
+        }
+    });
+    let took = match tokio::time::timeout(Duration::from_secs(5), revoking).await {
+        Ok(took) => took.unwrap(),
+        Err(_) => {
+            relay.release(true);
+            panic!("the revocation waits for an events group still waiting for a permit");
+        }
+    };
+    leased.abort();
+    relay.release(true);
+    within(busy).await.unwrap().unwrap();
+    within(async {
+        while writer.clickhouse.free() != (1, LEASED_BYTES / 1024) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(stored_rows(&admin, 184).await, "");
+    assert_eq!(
+        admin
+            .select(&format!("SELECT x FROM {db}.busy FORMAT TSV"))
+            .await
+            .unwrap(),
+        "7\n"
+    );
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let inserts = admin
+        .select(&format!(
+            "SELECT written_rows FROM system.query_log WHERE type IN ('QueryFinish', \
+             'ExceptionWhileProcessing') AND query_kind = 'Insert' \
+             AND has(databases, '{db}') AND position(query, 'observation_events') > 0 \
+             ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(inserts, "1\n", "seed 183's insert only");
+    writeln!(
+        std::io::stdout().lock(),
+        "permit held by another insert: partition 0 let go in {} ms with its group waiting for the \
+         permit; the group refused once the permit was free; seed 184 stored nowhere",
+        took.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
         .await
         .unwrap();
 }

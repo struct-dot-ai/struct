@@ -535,6 +535,11 @@ impl ClickHouse {
             .acquire_owned()
             .await
             .map_err(|_| "insert permits closed".to_string())?;
+        if attempt.is_some_and(|attempt| !attempt.admit()) {
+            return Err(format!(
+                "insert into {table}: a partition of its batches was taken from this consumer"
+            ));
+        }
         // An events attempt keeps its permit until it has settled, past a timed-out answer, so a
         // query ClickHouse is still running counts against the bound.
         let _permit = match attempt {
