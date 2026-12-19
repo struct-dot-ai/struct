@@ -117,6 +117,7 @@ How they are checked:
 | Errors | Messages refer to this installation. Error codes are unchanged. |
 | Who rechecks the key at publication | The store's surroundings, in the publication's transaction (`Surroundings::key_permits`): by default the `keys` row of the store's schema, locked until the transaction ends; surroundings the server gives (`PgObservations::with_surroundings`) may read another table. With `PgObservations::with_keys_here(false)`, only the key checked when the request started |
 | Encodings | Packages include encodings by default so SDKs can send native Observation batches. |
+| An event or span of more than 121 fields | Publication refuses its definition with 422 `too_many_fields`, naming the output and its field count; a span's name carrier counts. 121 is what the typed tables store (`encoding::MAX_FIELDS`, equal to `struct_observations::typed::MAX_FIELDS`). A definition published earlier with such an output gets no encoding in later packages |
 | How a package is checked before it is stored | Its sizes and digests, that it decompresses to what was written, that every line is a record SDKs read, that memberships name only definitions it carries, and the record limits |
 | An overlay's deadline in history and packages | Written in UTC (`Z`) |
 | The approved-client policy | The standard policy (`ClientPolicy::standard`) |

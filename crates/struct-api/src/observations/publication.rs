@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::compiler::{self, ConfigurationCheck, PreparedPublicationDefinition};
 use super::configuration::{self, Configuration, Projection};
 use super::drafts;
-use super::encoding::{encoding_ids, MetricNotEncodable};
+use super::encoding::{encoding_ids, MetricNotEncodable, NotEncodable, TooManyFields, MAX_FIELDS};
 use super::error::{draft_not_found, scope_not_found, Failure, ObservationError};
 use super::model::{
     DraftOperation, DraftRow, MembershipRow, ObservationActor, ObservationPublication,
@@ -555,16 +555,32 @@ impl Observations {
                 if !offered.is_empty() {
                     match self.bounded(move || encoding_ids(&offered)).await? {
                         Ok(found) => encodings.extend(found),
-                        Err(MetricNotEncodable {
+                        Err(NotEncodable::Metric(MetricNotEncodable {
                             definition_id,
                             output_id,
                             reason,
-                        }) => {
+                        })) => {
                             return Err(ObservationError::new(
                                 422,
                                 "metric_not_encodable",
                                 format!(
                                     "Definition {definition_id}: metric output {output_id} cannot be sent: {reason}."
+                                ),
+                            )
+                            .into())
+                        }
+                        Err(NotEncodable::TooManyFields(TooManyFields {
+                            definition_id,
+                            output_id,
+                            fields,
+                        })) => {
+                            return Err(ObservationError::new(
+                                422,
+                                "too_many_fields",
+                                format!(
+                                    "Definition {definition_id}: output {output_id} has {fields} fields; \
+                                     Struct stores at most {MAX_FIELDS} fields in one event or span. \
+                                     Emit fewer captured attributes."
                                 ),
                             )
                             .into())
