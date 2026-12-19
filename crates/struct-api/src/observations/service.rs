@@ -31,7 +31,9 @@ use super::model::{
     ObservationPage, ObservationPublication, ObservationRow, ObservationScope,
     ObservationScopeList, ObservationVersion, Owner, ScopeRow, Target, ValidateSilDocumentResponse,
 };
+use super::publication::REVIEW_PIN;
 use super::request::CreateDraftRequest;
+use super::restriction::DraftReview;
 use super::store::{ArtifactBlobReader, ObservationStore, ObservationTx, StoreError};
 
 fn draft_storage_error(error: StoreError) -> Failure {
@@ -414,13 +416,28 @@ impl Observations {
         request: &CreateDraftRequest,
     ) -> Result<ObservationDraft, Failure> {
         let compiled = self.compile(request.document.as_deref()).await?;
-        self.create_compiled_draft(created_by, request, compiled, false, None)
+        self.create_compiled_draft(created_by, request, compiled, false, None, None)
+            .await
+    }
+
+    /// [`Self::create_draft`], created for `review`: the draft keeps the review's pin, with the
+    /// scope's incarnation and the configuration's next deadline read in the draft's own
+    /// transaction. Only a caller embedding this crate creates one; no route does.
+    pub async fn create_reviewed_draft(
+        &self,
+        created_by: &ObservationActor,
+        request: &CreateDraftRequest,
+        review: &DraftReview,
+    ) -> Result<ObservationDraft, Failure> {
+        let compiled = self.compile(request.document.as_deref()).await?;
+        self.create_compiled_draft(created_by, request, compiled, false, None, Some(review))
             .await
     }
 
     /// [`Self::create_draft`] with its document already compiled. `preview` is only for a
     /// preview's counting copy, the one writer of reserved preview IDs, which compiles each
-    /// runtime's document on its own.
+    /// runtime's document on its own. With `review`, the draft is created for it
+    /// ([`Self::create_reviewed_draft`]).
     pub(crate) async fn create_compiled_draft(
         &self,
         created_by: &ObservationActor,
@@ -428,6 +445,7 @@ impl Observations {
         compiled: CompiledDocument,
         preview: bool,
         preview_source_archive_version: Option<i64>,
+        review: Option<&DraftReview>,
     ) -> Result<ObservationDraft, Failure> {
         let problems = drafts::structural_problems(request, &compiled.observations);
         if !problems.is_empty() {
@@ -500,6 +518,7 @@ impl Observations {
                 request,
                 &compiled,
                 preview_source_archive_version,
+                review,
             )
             .await
         {
@@ -514,6 +533,7 @@ impl Observations {
         Ok(draft_view(&row, &scope, registered, None)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_draft(
         &self,
         tx: &mut dyn ObservationTx,
@@ -522,6 +542,7 @@ impl Observations {
         request: &CreateDraftRequest,
         compiled: &CompiledDocument,
         preview_source_archive_version: Option<i64>,
+        review: Option<&DraftReview>,
     ) -> Result<(DraftRow, Vec<DraftDefinition>), Failure> {
         let (definition_ids, registered) = self.register_definitions(tx, compiled).await?;
         let overlay_id = request.target.overlay_id();
@@ -560,8 +581,26 @@ impl Observations {
         // Stored with the scope's archive version it was validated against, which publishing and
         // previewing it check; the draft's answer shows the validation without it.
         let mut stored_validation = serde_json::to_value(&validation).unwrap_or(Value::Null);
+        let pin = match review {
+            Some(review) => {
+                let current = tx.scope(&scope.id).await?.ok_or_else(|| {
+                    Failure::from(StoreError::Failed(format!(
+                        "scope {} disappeared while a draft was created",
+                        scope.id
+                    )))
+                })?;
+                Some(review.pin(
+                    &current.incarnation,
+                    state.next_expiry().map(|at| isoformat(&at)),
+                ))
+            }
+            None => None,
+        };
         if let Some(fields) = stored_validation.as_object_mut() {
             fields.insert("archiveVersion".into(), Value::from(state.archive_version));
+            if let Some(pin) = pin {
+                fields.insert(REVIEW_PIN.into(), pin);
+            }
         }
         let row = tx
             .create_draft(DraftRow {
