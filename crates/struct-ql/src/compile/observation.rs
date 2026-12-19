@@ -438,12 +438,15 @@ struct Slots {
     tail_floats: usize,
     tail_bools: usize,
     tail_strings: usize,
+    /// Tables without tail columns ([`TailColumns::Absent`]): every field takes a head slot, as
+    /// before the tail existed.
+    head_only: bool,
 }
 
 impl Slots {
     /// The next field, of type `kind`. Err: Python's `ValueError`.
     fn assign(&mut self, position: usize, name: &str, kind: &str) -> Result<EncodedField, String> {
-        if position >= HEAD_FIELDS {
+        if position >= HEAD_FIELDS && !self.head_only {
             let (count, column) = match kind {
                 "int" => (&mut self.tail_ints, "TailInts"),
                 "float" => (&mut self.tail_floats, "TailFloats"),
@@ -691,7 +694,10 @@ fn readable(
         }
     }
     let mut names_are_text = true;
-    let mut slots = Slots::default();
+    let mut slots = Slots {
+        head_only: columns == TailColumns::Absent,
+        ..Slots::default()
+    };
     let mut fields = Vec::with_capacity(pairs.len());
     for (position, (name, kind)) in pairs.into_iter().enumerate() {
         let kind = match field_type(kind) {
@@ -2345,9 +2351,9 @@ impl<'c> TypedRead<'c> {
     fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
         let encodings = self.metadata_encodings();
         let any = if self.tail() {
-            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))")
+            format!("{row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates)")
         } else {
-            format!("({row}.o_StatePack != 0)")
+            format!("{row}.o_StatePack != 0")
         };
         if self.wide_fields() {
             // The attributes' positions and entry lengths are lists of numbers: the map exists
@@ -2368,15 +2374,25 @@ impl<'c> TypedRead<'c> {
                 .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
                 .collect();
             return format!(
-                "toUInt8(if({at} = 0, {any}, arrayExists(s -> s != 0, {states}) AND 1 + arraySum((s, l) -> if(s != 0, l + [{}][s + 1], 0), {states}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
+                "toUInt8(if({at} = 0, ({any}), arrayExists(s -> s != 0, {states}) AND 1 + arraySum((s, l) -> if(s != 0, l + [{}][s + 1], 0), {states}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
                 codes.join(", ")
             );
+        }
+        // A row of a number has a state for each field of its own encoding: any state is one of
+        // the metadata encoding's attributes' only when no other encoding shares the number.
+        let numbers: BTreeSet<u64> = encodings.iter().map(|e| e.number).collect();
+        let mut sharing: BTreeMap<u64, usize> = BTreeMap::new();
+        for e in self.catalog.encodings.iter() {
+            if numbers.contains(&e.number) {
+                *sharing.entry(e.number).or_default() += 1;
+            }
         }
         let mut cases: Vec<(u64, String)> = Vec::new();
         for e in &encodings {
             let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
             let fits = field_states_fit_sql(&attributes, row);
-            if attributes.len() == e.fields.len() && fits.is_none() {
+            let alone = sharing.get(&e.number) == Some(&1);
+            if attributes.len() == e.fields.len() && fits.is_none() && alone {
                 continue;
             }
             let mask: u64 = attributes
@@ -2385,18 +2401,25 @@ impl<'c> TypedRead<'c> {
                 .map(|f| ((1u64 << STATE_BITS) - 1) << (STATE_BITS as usize * f.position))
                 .sum();
             let mut present = format!("bitAnd({row}.o_StatePack, {mask}) != 0");
+            let mut parts = 1;
             for f in attributes.iter().filter(|f| f.position >= HEAD_FIELDS) {
                 write!(present, " OR {} != 0", state_sql(f.position, row)).ok();
+                parts += 1;
             }
             if let Some(fits) = fits {
                 present = format!("({present}) AND {fits}");
+                parts += 1;
             }
-            cases.push((e.number, format!("({present})")));
+            if parts > 1 {
+                present = format!("({present})");
+            }
+            cases.push((e.number, present));
         }
         if cases.is_empty() {
-            return any;
+            return format!("({any})");
         }
-        format!("toUInt8({})", by_encoding(&cases, &any, row, arrays))
+        let default = if self.tail() { format!("({any})") } else { any };
+        format!("toUInt8({})", by_encoding(&cases, &default, row, arrays))
     }
 
     /// `_const`: a constant per encoding (`transform(EncodingId, [ids], [values], default)`).
@@ -2612,19 +2635,10 @@ impl<'c> TypedRead<'c> {
     }
 
     /// Whether an encoding a read's rows can be read with has a field after the eighth. Only then
-    /// does the read name the tail columns.
-    fn tail(&self) -> bool {
+    /// does the read name a tail column, or select `TailStates` for a record's metadata.
+    pub(crate) fn tail(&self) -> bool {
         self.row_encodings()
             .any(|e| e.fields.iter().any(|f| f.position >= HEAD_FIELDS))
-    }
-
-    /// The row's `TailStates`, or [`NO_TAIL_STATES`] when the read has no tail.
-    fn tail_states(&self, row: &str) -> String {
-        if self.tail() {
-            format!("{row}.o_TailStates")
-        } else {
-            NO_TAIL_STATES.to_string()
-        }
     }
 
     fn inner(&self, view: &str, raw_columns: &[&str], where_: &[String]) -> String {
@@ -3128,11 +3142,13 @@ impl<'c> TypedRead<'c> {
             "toUInt8(r.o_TraceFlags) AS TraceFlags".into(),
             "r.o_EncodingId AS EncodingId".into(),
             "r.o_StatePack AS StatePack".into(),
-            format!("{} AS TailStates", self.tail_states("r")),
             "r.o_BindingId AS BindingId".into(),
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
         ];
+        if self.tail() {
+            cols.insert(10, "r.o_TailStates AS TailStates".into());
+        }
         let mut arrays = EncodingArrays {
             params: self.wide_fields().then_some(params),
             ..Default::default()
@@ -3458,9 +3474,9 @@ impl<'c> TypedRead<'c> {
             );
         }
         if needed.contains("SpanAttributes") {
-            let tail_states = self.tail_states("r");
-            single.push(format!("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states})] AS Contributed"));
-            grouped.push(format!("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states}))) AS Contributed"));
+            let tail_states = if self.tail() { ", r.o_TailStates" } else { "" };
+            single.push(format!("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion){tail_states})] AS Contributed"));
+            grouped.push(format!("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion){tail_states}))) AS Contributed"));
             needed.insert("ObservationIds".into());
         }
         single.extend(self.resource_cols(needed, &|x: &str| x.to_string()));

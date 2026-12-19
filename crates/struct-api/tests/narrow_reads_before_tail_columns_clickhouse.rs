@@ -279,6 +279,32 @@ async fn reads_of_up_to_eight_fields_run_on_a_schema_without_tail_columns() {
         .collect();
     assert_eq!(emitted, stored, "each event once, with its fields");
 
+    // Raw reads decode each record's refs from its typed columns, a span's from its contributions.
+    for signal in ["logs", "traces"] {
+        let page = answer(
+            &telemetry,
+            at,
+            json!({"result": "raw", "queries": [{"name": "rows", "signal": signal,
+                                                  "limit": 100, "select": ["attributes"]}]}),
+        )
+        .await;
+        let rows = page["result"]["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{page}"));
+        assert_eq!(rows.len(), RECORDS.len(), "{signal}: {page}");
+        for row in rows {
+            let refs = row["fields"]["attributes"]["struct.capture.refs"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{signal}: {row}"));
+            let definition = if signal == "logs" {
+                "def_checkout"
+            } else {
+                "def_call"
+            };
+            assert!(refs.contains(definition), "{signal}: {refs}");
+        }
+    }
+
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {DATABASE} SYNC"), &[])
         .await
@@ -352,15 +378,16 @@ async fn a_nine_field_definition_is_left_out_without_tail_columns_and_read_with_
     let count = |n: f64| vec![(String::new(), json!(n))];
     let logs = |filter: &str| json!({"signal": "logs", "aggregation": "count()", "filter": filter});
 
-    // Without the tail columns, the nine-field definition is left out with the warning a reader
-    // gave before the tail existed, and each query shape still runs.
+    // Without the tail columns, every field takes a head slot as before the tail existed, so the
+    // nine-int definition is left out with the warning a reader gave then, and each query shape
+    // still runs.
     let (_, skipped) =
         ObservationCatalog::from_encodings_for(1, &encodings, TailColumns::Absent).unwrap();
     let warnings: Vec<String> = skipped.iter().map(|s| s.warning()).collect();
     assert_eq!(
         warnings,
         vec![format!(
-            "Observation encoding {} has 9 fields; typed rows hold 8",
+            "Observation encoding {} can't be read as typed rows (more than 8 fields of one type)",
             &encoding_id(9).0[..16]
         )]
     );

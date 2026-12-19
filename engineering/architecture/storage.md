@@ -228,12 +228,16 @@ before the tail columns existed read empty arrays, which is correct because thei
 most eight fields. A read names the tail columns only when an encoding its rows can be read with
 has a field after the eighth: its own encodings, and an encoding of the other signal that shares
 an encoding number and can supply a row's metadata. Every other read takes empty tail states without
-naming a column, so it also runs on tables from before the tail columns existed. An encoding of more
-than 121 fields is left out of the catalog with a warning, as before. A reader whose tables have
-not yet run migration 0042 calls `set_tail_columns(TailColumns::Absent)` in `struct-ql` once at
-startup. Its catalogs then leave out an encoding of more than eight fields with the warning
-`Observation encoding <id> has <n> fields; typed rows hold 8`, as before the tail existed, so no
-read names a tail column. The default is `TailColumns::Available`. That is the codec's 128 attributes less the 7 that every native record also carries.
+naming a column, and selects no tail column, `TailStates` included, for its metadata, so it also
+runs on tables from before the tail columns existed. An encoding of more than 121 fields is left
+out of the catalog with a warning, as before. The 121-field limit is the codec's 128 attributes
+minus the seven attributes carried by every native record. A reader whose tables have not yet run
+migration 0042 calls `set_tail_columns(TailColumns::Absent)` in `struct-ql` once at startup. Its
+catalogs then give every field a head slot, as before the tail existed, and leave out what does
+not fit with the warning readers gave then: nine fields of one type can't be read as typed rows
+(`more than 8 fields of one type`), and nine of mixed types give
+`Observation encoding <id> has <n> fields; typed rows hold 8`. No read then names a tail column.
+The default is `TailColumns::Available`.
 As in the codec's OTLP output, `struct.capture.field_states` has a limit of 16 KiB. An event's
 map, or the map of a span of one contribution, over that limit is left out, and
 `struct.capture.field_states EXISTS` does not match that record. A span of several contributions
@@ -276,7 +280,11 @@ expression for each name and reads from lists do the same: the lists hold one me
 each number, and a slot that two names read is taken twice. Event refs and field states use the
 first encoding with the number; span refs and field states use the last. `EXISTS` and `NOT EXISTS`
 on `struct.capture.field_states` read the same encoding as the metadata, for spans of one
-contribution and of several. On ClickHouse, two encodings of eight strings whose IDs share their
+contribution and of several, and only that encoding's attribute states count when another encoding
+shares the number. On ClickHouse, a nine-field span named by its first field and a two-field event
+sharing its number give events the span's refs and field states, a ninth state read from the tail,
+and spans the event's, in raw reads, each-new-row checks from a cursor and `EXISTS` and
+`NOT EXISTS` counts, each record once, with an expression for each name and from lists. On ClickHouse, two encodings of eight strings whose IDs share their
 first 8 bytes, next to 20 more whose names take the read past 64 KiB, return the same names and
 values from lists as a read with an expression for each name, raw and through each-new-row checks
 from a cursor, each event once. There the first holds a name static that the second captures, and
@@ -354,6 +362,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists`,
 `encodings_sharing_a_number_merge_their_lists_by_first_carrier`,
 `span_field_states_exists_follows_the_last_encoding_sharing_a_number`,
+`a_wide_span_and_a_narrow_event_sharing_a_number_read_each_others_metadata`,
 `span_field_states_read_past_65_536_encodings`,
 `a_statement_past_the_login_s_query_size_fails_with_what_to_change`,
 `only_clickhouse_s_query_size_refusal_reads_as_a_statement_too_large`,

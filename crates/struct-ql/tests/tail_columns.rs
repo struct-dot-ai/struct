@@ -4,8 +4,8 @@
 //! The same reads over a catalog with a nine-field encoding read its tail, and every tail column a
 //! statement reads is one its rows select, even when an encoding of the other signal sharing the
 //! first eight ID bytes supplies the tail. For tables without the tail columns
-//! ([`TailColumns::Absent`]), a nine-field encoding is left out with a warning and no read names a
-//! tail column.
+//! ([`TailColumns::Absent`]), every field takes a head slot as before the tail existed: a nine-field
+//! encoding is left out with the warning a reader gave then, and no read names a tail column.
 use std::collections::HashMap;
 
 use struct_ql::compile::backend::{compile_query, CompileRequest, RAW};
@@ -32,10 +32,9 @@ const TAIL: [&str; 5] = [
     "TailStrs",
 ];
 
-/// Whether the statement reads no tail column.
+/// Whether the statement names no tail column, not even as an alias.
 fn names_no_tail(sql: &str) -> bool {
-    TAIL.iter()
-        .all(|c| !sql.contains(&format!("{c} AS o_")) && !sql.contains(&format!("o_{c}")))
+    TAIL.iter().all(|c| !sql.contains(c))
 }
 
 /// Every tail column the statement reads from its rows (`o_TailStates`) is one they select.
@@ -179,6 +178,31 @@ fn without_tail_columns_a_nine_field_encoding_is_left_out_and_no_read_names_the_
     for sql in statements(&catalog) {
         assert!(names_no_tail(&sql), "{sql}");
     }
+    let nine_ints: Vec<String> = (1..=9)
+        .map(|i| format!(r#"{{"name":"i{i}","type":"int"}}"#))
+        .collect();
+    let nine_ints = (
+        "cd".repeat(32),
+        format!(
+            r#"{{"kind":"event","event_name":"nine.done","fields":[{}]}}"#,
+            nine_ints.join(",")
+        ),
+    );
+    let (_, skipped) = ObservationCatalog::from_encodings_for(
+        1,
+        std::slice::from_ref(&nine_ints),
+        TailColumns::Absent,
+    )
+    .unwrap();
+    let warnings: Vec<String> = skipped.iter().map(|s| s.warning()).collect();
+    assert_eq!(
+        warnings,
+        ["Observation encoding cdcdcdcdcdcdcdcd can't be read as typed rows (more than 8 fields of one type)"]
+    );
+    let (catalog, skipped) =
+        ObservationCatalog::from_encodings_for(1, &[nine_ints], TailColumns::Available).unwrap();
+    assert!(skipped.is_empty());
+    assert_eq!(catalog.encodings.len(), 1);
     let (catalog, skipped) = read(0, TailColumns::Absent);
     assert!(skipped.is_empty());
     for sql in statements(&catalog) {
