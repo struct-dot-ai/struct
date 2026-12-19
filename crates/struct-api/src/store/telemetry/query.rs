@@ -26,6 +26,23 @@
 //! deployments), a named set on a date this build holds no members for, and what the query engine
 //! refuses as unsupported. A document whose trace operators pass their checks is answered `ok: false`,
 //! as the hosted route answers it: the query engine doesn't run trace operators.
+//!
+//! A dashboard viewer's read ([`answer_dashboard_document`], the open core's dashboard-read
+//! operation) is answered the same way, with what the hosted route changes for a read marked
+//! `dashboard`: its name lookups start but none is waited for, so a name not answered yet is
+//! `pending`; the run's own reads go through the reader it is given for them, under the dashboard
+//! read budget it is given (each statement's limits by the signal it reads, and the whole call the
+//! budget's seconds from when the read started, its catalog read and its waits for room included;
+//! the standard budget, [`struct_ql::limits::DASHBOARD_READ_BUDGET`], is 10 seconds and 10,000,000
+//! rows read a statement and 15 seconds in all); a time series with more buckets per series than a
+//! dashboard draws is read at a wider step (`stepWidened`); a read the budget stopped answers
+//! `error` and `budgetStop`; no row estimate runs, so every `estimatedRows` is null; and the plan
+//! adds `readRows`, the rows ClickHouse reported the run's reads read, and on each entry that read a
+//! rollup `rollupsFrom`. Its rollup catalog, name lookups and the first hour each rollup holds are
+//! read by the telemetry's own reader, and share its caches; a cold catalog's three reads and the
+//! first-hour reads carry the budget's limits, their rows included, within what is left of the
+//! call. A kept catalog is read again by no one, and a catalog read the budget stops is the read's
+//! stop and keeps nothing ([`super::rollup_cache`]).
 
 mod panels;
 
@@ -44,13 +61,15 @@ use struct_ql::contract::{QueryDoc, ResultKind, Signal};
 use struct_ql::dashboards::variables::{bind_query_variables, BindError, Selection};
 use struct_ql::errors::{Fail, Refusal};
 use struct_ql::limits::{
-    budget_stop, deadline_settings, time_budget_error, BudgetLimit, CONDITION_TIME_BUDGET_SECONDS,
+    budget_stop, deadline_settings, time_budget_error, BudgetLimit, ReadBudget,
+    CONDITION_TIME_BUDGET_SECONDS, DASHBOARD_SERIES_BUCKETS,
 };
+use struct_ql::pyfmt::format_g;
 use struct_ql::results::{
     Measured, QueryAnswer, QueryAsk, QueryEnd, QueryOptions, QueryReply, QueryRun, QueryStep,
     WidenedStep,
 };
-use struct_ql::rollups::{RollupSpec, Routing};
+use struct_ql::rollups::{rollups_from, RollupSpec, Routing, RAW};
 use struct_ql::scope::ReadScope;
 use struct_ql::validate::{catalog_lookups, validate_condition, Catalog, Document, Validation};
 use struct_ql::{
@@ -61,12 +80,13 @@ use tokio::time::Instant;
 
 use super::encodings::{due_by, version_due_by, Unread};
 use super::estimate::{
-    estimate_reads, read_statements, walk_estimates, ESTIMATE_TIME_BUDGET_SECONDS,
+    estimate_reads, read_statements, thousands, walk_estimates, ESTIMATE_TIME_BUDGET_SECONDS,
 };
 use super::named_sets;
 use super::names::{NamesUnchecked, NAME_CHECK_SECONDS};
-use super::plan::{first_held, query_plan, reaches};
-use super::Telemetry;
+use super::plan::{first_held_under, query_plan, reaches};
+use super::rollup_cache::CatalogStop;
+use super::{Telemetry, TelemetryReader};
 use crate::error::ApiError;
 use crate::time::Clock;
 
@@ -218,14 +238,75 @@ pub struct QueryResponse {
     result: Option<ResultValue>,
     plan: Option<Value>,
     error: Option<String>,
-    /// `budgetStop` and `stepWidened`, always null. The hosted route sets them only on a read marked
-    /// as a dashboard viewer's (`dashboard`): the dashboard read budget stopped it, or its time series
-    /// was read at a wider step. This server runs a marked read as any other, so it answers both
-    /// null, as the hosted route answers a read that is not marked.
-    budget_stop: (),
-    step_widened: (),
+    /// `budgetStop` and `stepWidened`, set only on a dashboard viewer's read
+    /// ([`answer_dashboard_document`]): the dashboard read budget stopped it, or its time series was
+    /// read at a wider step. Null on every other read, as the hosted route answers one.
+    budget_stop: Option<BudgetStop>,
+    step_widened: Option<StepWidened>,
     bound_document: Option<Ordered>,
     names_unchecked: Option<NamesUnchecked>,
+}
+
+/// `TelemetryQueryBudgetStop`: which limit of the dashboard read budget stopped a dashboard
+/// viewer's read, and the same message as the answer's `error`.
+#[derive(Serialize)]
+pub struct BudgetStop {
+    code: &'static str,
+    limit: &'static str,
+    message: String,
+}
+
+impl BudgetStop {
+    /// `_budget_message`: what a dashboard card says for a read `budget` stopped at `limit`.
+    fn of(budget: &ReadBudget, limit: BudgetLimit) -> BudgetStop {
+        let reached = match limit {
+            BudgetLimit::Rows => format!(
+                "the dashboard limit of {} rows read per statement",
+                thousands(budget.statement_rows)
+            ),
+            BudgetLimit::Time => format!(
+                "the dashboard time limit: {} s per statement, {} s in all",
+                format_g(budget.statement_seconds),
+                format_g(budget.call_seconds)
+            ),
+        };
+        BudgetStop {
+            code: "telemetry_query_over_budget",
+            limit: limit.as_str(),
+            message: format!(
+                "This read stopped at {reached}. Narrow the time range or the filter."
+            ),
+        }
+    }
+}
+
+/// `TelemetryQueryStepWidened`: the step a dashboard viewer's time series was read at instead of
+/// its document's, and the buckets per series the document's step gives over the range.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepWidened {
+    step: String,
+    requested_step: String,
+    requested_buckets: i64,
+}
+
+impl StepWidened {
+    fn of(widened: &WidenedStep) -> StepWidened {
+        StepWidened {
+            step: widened.step.clone(),
+            requested_step: widened.requested.clone(),
+            requested_buckets: widened.buckets,
+        }
+    }
+}
+
+/// `_stopped`: a dashboard viewer's read stopped at `budget`'s `limit`: `error` says which limit,
+/// in that budget's numbers, and what to narrow, and `budgetStop` is the typed reason the viewer
+/// recognises.
+fn stopped(response: &mut QueryResponse, budget: &ReadBudget, limit: BudgetLimit) {
+    let stop = BudgetStop::of(budget, limit);
+    response.error = Some(stop.message.clone());
+    response.budget_stop = Some(stop);
 }
 
 /// `_sanitize_clickhouse_error`: a failure's text without the client's URL and the server's
@@ -300,6 +381,7 @@ pub(crate) async fn run_document(
         },
         budget_seconds,
         None,
+        None,
     )
     .await?;
     super::rollup_log::plans(&ran.planned);
@@ -308,7 +390,10 @@ pub(crate) async fn run_document(
 
 /// The document's run, read by read, with `options` (the members of the named sets it reads, the
 /// rollups and any read budget) and the installation's Observation encodings when the telemetry has
-/// a source of them, under `budget_seconds` or until `deadline` when one is given.
+/// a source of them, under `budget_seconds` or until `deadline` when one is given. A dashboard
+/// viewer's read gives `lane`, the reader of the run's own reads (else the telemetry's reader reads
+/// them), a stop at its call's time keeps what the run read before it, and a raise straight after a
+/// read its budget stopped is that stop ([`run_stop`]).
 #[allow(clippy::too_many_arguments)]
 async fn run(
     telemetry: &Telemetry,
@@ -319,7 +404,10 @@ async fn run(
     mut options: QueryOptions,
     budget_seconds: f64,
     deadline: Option<Instant>,
+    lane: Option<&dyn TelemetryReader>,
 ) -> Result<Ran, ApiError> {
+    let reader = lane.unwrap_or(telemetry.reader.as_ref());
+    let viewer = lane.is_some();
     let encodings = telemetry.encodings();
     options.encodings = encodings.is_some();
     let budget = options.budget;
@@ -331,20 +419,25 @@ async fn run(
         type_name: "ConditionTimeBudgetError".into(),
     };
     // An encodings read past the budget raises the budget's own error (`_encodings_read`): the
-    // document's error, with no plan.
-    let past_budget = |asked: Vec<Option<ReadRequest>>| Ran {
-        end: QueryEnd::Raised(struct_ql::ConditionError::new(
-            time_budget_error(budget_seconds),
-            "",
-        )),
-        planned: Vec::new(),
-        asked,
-        busy: false,
-        logged: None,
-        widened: None,
-        summary: None,
-        stop: budget.map(|_| BudgetLimit::Time),
-    };
+    // document's error, with no plan. A dashboard viewer's read stops at its time limit instead,
+    // with a plan of every read the run planned before the stop (`capture_plans`) and what those
+    // reads reported.
+    let past_budget =
+        |planned: Vec<PlannedRead>, asked: Vec<Option<ReadRequest>>, total: Option<ReadSummary>| {
+            Ran {
+                end: QueryEnd::Raised(struct_ql::ConditionError::new(
+                    time_budget_error(budget_seconds),
+                    "",
+                )),
+                planned: if viewer { planned } else { Vec::new() },
+                asked,
+                busy: false,
+                logged: None,
+                widened: None,
+                summary: total.filter(|_| viewer),
+                stop: budget.map(|_| BudgetLimit::Time),
+            }
+        };
     // Under a read budget: what the reads reported so far, and whether the last read's failure was
     // a stop at one of the budget's limits.
     let mut total: Option<ReadSummary> = None;
@@ -380,12 +473,7 @@ async fn run(
                     Err(_) => ReadOutcome::Failed(budget_error()),
                     Ok(settings) => {
                         request.settings = settings;
-                        match tokio::time::timeout(
-                            left,
-                            telemetry.reader.query_summarized(&request),
-                        )
-                        .await
-                        {
+                        match tokio::time::timeout(left, reader.query_summarized(&request)).await {
                             Err(_) => ReadOutcome::Failed(budget_error()),
                             Ok(Ok((rows, said))) => {
                                 summary = said;
@@ -427,14 +515,12 @@ async fn run(
             // It waits for room at the login's query cap as the run's reads do, under the call's
             // `room::answer_by` (`answer_document`).
             QueryStep::Need(QueryAsk::Estimate(statements)) => {
+                // A dashboard viewer's stop is the failed read straight before the end, if any.
+                if viewer {
+                    last_stop = Ok(None);
+                }
                 asked.push(None);
-                let estimates = walk_estimates(
-                    telemetry.reader.as_ref(),
-                    statements,
-                    deadline,
-                    budget_seconds,
-                )
-                .await;
+                let estimates = walk_estimates(reader, statements, deadline, budget_seconds).await;
                 query.resume_measured(
                     QueryAnswer::Reply(QueryReply::Estimates {
                         rows: estimates.0,
@@ -453,7 +539,7 @@ async fn run(
                 };
                 asked.push(None);
                 let reply = match version_due_by(source, deadline).await {
-                    Err(Unread::Late) => return Ok(past_budget(asked)),
+                    Err(Unread::Late) => return Ok(past_budget(query.planned(), asked, total)),
                     Ok(read) => {
                         version = read;
                         QueryReply::EncodingVersion(read)
@@ -474,7 +560,7 @@ async fn run(
                 let source = source.clone();
                 let read = async move { source.query_encodings(version).await };
                 let reply = match due_by(deadline, read).await {
-                    Err(Unread::Late) => return Ok(past_budget(asked)),
+                    Err(Unread::Late) => return Ok(past_budget(query.planned(), asked, total)),
                     Ok(reply) => reply,
                     Err(Unread::Failed(class)) => {
                         last_failure_logged = Some(class.clone());
@@ -495,10 +581,8 @@ async fn run(
                     matches!(outcome.end, QueryEnd::Result { .. }) && Instant::now() >= deadline;
                 let stop = if late {
                     budget.map(|_| BudgetLimit::Time)
-                } else if matches!(outcome.end, QueryEnd::Failed(_)) {
-                    last_stop.map_err(|failure| unbuilt(Fail::Refused(failure)))?
                 } else {
-                    None
+                    run_stop(&outcome.end, viewer, last_stop)?
                 };
                 let end = if late {
                     QueryEnd::Raised(struct_ql::ConditionError::new(
@@ -528,15 +612,16 @@ async fn run(
                         "reading this {what} as the hosted API does: {text}"
                     )),
                     Refusal::Condition(error) => {
+                        let end = QueryEnd::Raised(error);
                         return Ok(Ran {
-                            end: QueryEnd::Raised(error),
+                            stop: run_stop(&end, viewer, last_stop)?,
+                            end,
                             planned: Vec::new(),
                             asked,
                             busy: false,
                             logged: None,
                             widened: None,
                             summary: total,
-                            stop: None,
                         });
                     }
                     Refusal::Invalid { problem } => {
@@ -547,6 +632,25 @@ async fn run(
             }
         };
     }
+}
+
+/// Which limit of its read budget stopped a run that ended on time without a result: the stop of
+/// its last step when that step was a read that failed (`last`, [`budget_stop`] of that read; `None`
+/// after any other step). It counts for a failed end, and for a dashboard viewer's read (`viewer`)
+/// also for a raise straight after that read: the run raised the read's error (Python's chain of
+/// exceptions holds it), so the hosted route answers it as the budget's stop. Any other read
+/// that raised has no stop.
+fn run_stop(
+    end: &QueryEnd,
+    viewer: bool,
+    last: Result<Option<BudgetLimit>, Refusal>,
+) -> Result<Option<BudgetLimit>, ApiError> {
+    match end {
+        QueryEnd::Failed(_) => last,
+        QueryEnd::Raised(_) if viewer => last,
+        _ => Ok(None),
+    }
+    .map_err(|failure| unbuilt(Fail::Refused(failure)))
 }
 
 /// `bind_query_variables` over the shared parser: `document` with the dashboard variables'
@@ -589,21 +693,19 @@ fn seconds_since(clock: &dyn Clock, started: DateTime<Utc>) -> f64 {
         .map_or(f64::MAX, |us| us as f64 / 1e6)
 }
 
-/// `_validate`: the document checked against the names it uses, each looked up within 2 seconds,
+/// `_validate`: the document checked against the names it uses, each looked up within `wait`,
 /// with the names that couldn't be checked.
 async fn checked(
     telemetry: &Telemetry,
     json: &Json,
+    wait: Duration,
 ) -> Result<(Validation, Option<NamesUnchecked>), ApiError> {
     let parser = parser();
     let lookups = catalog_lookups(json, &*parser).map_err(unbuilt)?;
     let (catalog, names_unchecked) = if lookups.is_empty() {
         (None, None)
     } else {
-        let check = telemetry
-            .names()
-            .check(&lookups, Duration::from_secs_f64(NAME_CHECK_SECONDS))
-            .await;
+        let check = telemetry.names().check(&lookups, wait).await;
         let unchecked = (!check.unchecked.is_empty()).then(|| NamesUnchecked::of(&check.unchecked));
         (Some(check.catalog), unchecked)
     };
@@ -613,15 +715,100 @@ async fn checked(
     Ok((validation, names_unchecked))
 }
 
-/// The tool's answer (`QueryStructTelemetryTool._run`) for a document, its `boundDocument` set.
+/// A dashboard viewer's read: the reader of its run's own reads, the dashboard read budget it runs
+/// under, and when that budget ends.
+struct DashboardRead<'a> {
+    lane: &'a dyn TelemetryReader,
+    budget: ReadBudget,
+    deadline: Instant,
+}
+
+/// `_add_rollups_from`: each plan entry that read a rollup gets `rollupsFrom`, from when the
+/// rollups it read hold its query's data ([`rollups_from`]), so a dashboard viewer knows before a
+/// wider read whether rollups serve it. An entry of a query the document doesn't name, or whose
+/// rollups hold none of it, gets none.
+fn add_rollups_from(
+    plan: &mut Value,
+    queries: &[struct_ql::contract::Query],
+    rollups: &[RollupSpec],
+    now: Timestamp,
+    scope: &ReadScope,
+) -> Result<(), ApiError> {
+    let Some(items) = plan.get_mut("queries").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for item in items {
+        let used: Vec<&str> = item
+            .get("segments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|segment| segment.get("source").and_then(Value::as_str))
+            .filter(|source| *source != RAW)
+            .collect();
+        let query = item
+            .get("query")
+            .and_then(Value::as_str)
+            .and_then(|name| queries.iter().find(|query| query.name == name));
+        let Some(query) = query.filter(|_| !used.is_empty()) else {
+            continue;
+        };
+        let read: Vec<RollupSpec> = rollups
+            .iter()
+            .filter(|spec| used.contains(&spec.name.as_str()))
+            .cloned()
+            .collect();
+        let held = rollups_from(query, &read, now, &*parser(), &scope.words).map_err(unbuilt)?;
+        if let (Some(held), Value::Object(item)) = (held, item) {
+            item.insert(
+                "rollupsFrom".into(),
+                Value::String(held.isoformat().replace("+00:00", "Z")),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The answer to a run that raised `error`. A dashboard viewer's read its budget stopped (`stop`,
+/// the limit and the budget) has a fine document: `error` and `budgetStop` say which limit, and the
+/// answer goes on to its plan (`false`). Any other raise is the document's to fix: `ok: false` with
+/// the error and no plan, the answer complete (`true`).
+fn raised(
+    telemetry: &Telemetry,
+    response: &mut QueryResponse,
+    error: ConditionError,
+    stop: Option<(BudgetLimit, ReadBudget)>,
+) -> bool {
+    match stop {
+        Some((limit, budget)) => {
+            stopped(response, &budget, limit);
+            false
+        }
+        None => {
+            response.ok = false;
+            response.errors = vec![presented_error(telemetry, error).to_string()];
+            true
+        }
+    }
+}
+
+/// The tool's answer (`QueryStructTelemetryTool._run`) for a document, its `boundDocument` set; a
+/// dashboard viewer's read's when `dashboard` is given.
 async fn answer(
     telemetry: &Telemetry,
     clock: Arc<dyn Clock>,
     installation: &str,
     json: Json,
+    dashboard: Option<DashboardRead<'_>>,
 ) -> Result<QueryResponse, ApiError> {
     let started = clock.now();
-    let (validation, names_unchecked) = checked(telemetry, &json).await?;
+    // `_validate`: the names the check looks up, each within 2 seconds; a dashboard viewer's read
+    // waits for none.
+    let wait = match dashboard {
+        Some(_) => Duration::ZERO,
+        None => Duration::from_secs_f64(NAME_CHECK_SECONDS),
+    };
+    let (validation, names_unchecked) = checked(telemetry, &json, wait).await?;
     let mut response = QueryResponse {
         ok: validation.ok,
         errors: presented_lines(telemetry, validation.errors),
@@ -632,8 +819,8 @@ async fn answer(
         result: None,
         plan: None,
         error: None,
-        budget_stop: (),
-        step_widened: (),
+        budget_stop: None,
+        step_widened: None,
         bound_document: Some(Ordered(json)),
         names_unchecked,
     };
@@ -664,38 +851,89 @@ async fn answer(
     // typed records carry no share attribute, no attribute is held back, and the catalog reads name
     // the reader's database.
     let scope = telemetry.scope().clone();
-    // The planner reads the same clock: it decides which rollups still hold the range.
-    // A trace without query inputs reads raw spans only. Keep the catalog when
-    // the document also names queries, since their dependencies may use rollups.
-    let rollups = if doc.result == ResultKind::Trace && doc.queries.is_empty() {
-        Vec::new()
-    } else {
-        telemetry.rollup_catalog().await
-    };
-    let routing = Routing {
-        catalog: rollups.clone(),
-        now: now_ts,
-    };
     let signals: Vec<(String, Signal)> = doc
         .queries
         .iter()
         .map(|q| (q.name.clone(), q.signal))
         .collect();
+    let queries = match dashboard {
+        Some(_) => doc.queries.clone(),
+        None => Vec::new(),
+    };
+    // The planner reads the same clock: it decides which rollups still hold the range.
+    // A trace without query inputs reads raw spans only. Keep the catalog when
+    // the document also names queries, since their dependencies may use rollups. A dashboard
+    // viewer's read reads it always, under its budget and within its call: a catalog read the
+    // budget stops is the read's stop, and no plan entry.
+    let rollups = match &dashboard {
+        Some(marked) => match telemetry
+            .rollup_catalog_within(&marked.budget, marked.deadline)
+            .await
+        {
+            Ok(rollups) => rollups,
+            Err(CatalogStop::Unreadable(refusal)) => return Err(unbuilt(Fail::Refused(refusal))),
+            Err(CatalogStop::Budget(limit)) => {
+                stopped(&mut response, &marked.budget, limit);
+                let mut plan = query_plan(
+                    &[],
+                    &[],
+                    &signals,
+                    now_ts,
+                    &BTreeMap::new(),
+                    &scope.words.place,
+                );
+                plan["readRows"] = Value::Null;
+                response.plan = Some(plan);
+                return Ok(response);
+            }
+        },
+        None if doc.result == ResultKind::Trace && doc.queries.is_empty() => Vec::new(),
+        None => telemetry.rollup_catalog().await,
+    };
+    let routing = Routing {
+        catalog: rollups.clone(),
+        now: now_ts,
+    };
+    // A dashboard viewer's read runs under its budget, its time series no wider than a dashboard
+    // draws, and asks for no row estimate.
+    let (options, budget_seconds, deadline, lane) = match &dashboard {
+        Some(marked) => (
+            QueryOptions {
+                named_sets,
+                rollups: Some(routing),
+                window_estimates: false,
+                budget: Some(marked.budget),
+                series_buckets: Some(DASHBOARD_SERIES_BUCKETS),
+                ..QueryOptions::default()
+            },
+            marked.budget.call_seconds,
+            Some(marked.deadline),
+            Some(marked.lane),
+        ),
+        None => (
+            QueryOptions {
+                named_sets,
+                rollups: Some(routing),
+                ..QueryOptions::default()
+            },
+            CONDITION_TIME_BUDGET_SECONDS,
+            None,
+            None,
+        ),
+    };
     let ran = run(
         telemetry,
         installation,
         scope.clone(),
         doc,
         now_ts,
-        QueryOptions {
-            named_sets,
-            rollups: Some(routing),
-            ..QueryOptions::default()
-        },
-        CONDITION_TIME_BUDGET_SECONDS,
-        None,
+        options,
+        budget_seconds,
+        deadline,
+        lane,
     )
     .await?;
+    let viewer = dashboard.as_ref().map(|marked| marked.budget);
     super::rollup_log::plans(&ran.planned);
     response.ok = true;
     match ran.end {
@@ -706,6 +944,9 @@ async fn answer(
         } => {
             response.eval_time = Some(eval_time.isoformat());
             response.result = Some(ResultValue(value));
+            if viewer.is_some() {
+                response.step_widened = ran.widened.as_deref().map(StepWidened::of);
+            }
             if range.is_some() {
                 // Only a range anchored to a deployment has one, and those are refused above.
                 tracing::error!("a query run anchored a range it was not asked to");
@@ -713,10 +954,9 @@ async fn answer(
             }
         }
         QueryEnd::Raised(error) => {
-            // The document can't run: fix it. No plan.
-            response.ok = false;
-            response.errors = vec![presented_error(telemetry, error).to_string()];
-            return Ok(response);
+            if raised(telemetry, &mut response, error, ran.stop.zip(viewer)) {
+                return Ok(response);
+            }
         }
         QueryEnd::Failed(text) => {
             if ran.busy {
@@ -731,31 +971,45 @@ async fn answer(
             // included; the log line says only what failed.
             let logged = ran.logged.as_deref().unwrap_or(&text);
             tracing::warn!(error = %logged, "a query document could not run");
-            response.error = Some(sanitized(&text));
+            match ran.stop.zip(viewer) {
+                Some((limit, budget)) => stopped(&mut response, &budget, limit),
+                None => response.error = Some(sanitized(&text)),
+            }
         }
     }
     // What the telemetry no longer holds of each read's range, before the estimates: it decides
-    // whether the answer is complete, an estimate only what it cost.
+    // whether the answer is complete, an estimate only what it cost. A dashboard viewer's reads
+    // of it carry the read budget's limits, within what is left of its call.
     let mut held = BTreeMap::new();
     let reaches = reaches(&ran.planned, &signals, now_ts);
     if response.error.is_none() && !reaches.is_empty() {
-        let left = estimate_seconds(seconds_since(clock.as_ref(), started));
+        let mut left = estimate_seconds(seconds_since(clock.as_ref(), started));
+        if let Some(marked) = &dashboard {
+            left = left.min(
+                marked
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs_f64(),
+            );
+        }
         if left >= 1.0 {
-            held = first_held(
+            held = first_held_under(
                 clock.clone(),
                 telemetry.reader.as_ref(),
                 &scope,
                 &rollups,
                 &reaches,
                 left.min(ESTIMATE_TIME_BUDGET_SECONDS),
+                viewer.as_ref(),
             )
             .await;
         }
     }
     // Each read's row estimate, in what is left of the call: advisory, it never costs the answer.
+    // A dashboard viewer's read runs none.
     let mut estimates = Vec::new();
     let left = estimate_seconds(seconds_since(clock.as_ref(), started));
-    if !ran.planned.is_empty() && left >= 1.0 {
+    if viewer.is_none() && !ran.planned.is_empty() && left >= 1.0 {
         estimates = estimate_reads(
             clock.clone(),
             telemetry.reader.as_ref(),
@@ -764,14 +1018,19 @@ async fn answer(
         )
         .await;
     }
-    response.plan = Some(query_plan(
+    let mut plan = query_plan(
         &ran.planned,
         &estimates,
         &signals,
         now_ts,
         &held,
         &scope.words.place,
-    ));
+    );
+    if viewer.is_some() {
+        plan["readRows"] = serde_json::json!(ran.summary.map(|said| said.read_rows));
+        add_rollups_from(&mut plan, &queries, &rollups, now_ts, &scope)?;
+    }
+    response.plan = Some(plan);
     Ok(response)
 }
 
@@ -792,20 +1051,163 @@ pub async fn answer_document(
     let ends = tokio::time::Instant::now() + CALL_TIMEOUT;
     tokio::time::timeout(
         CALL_TIMEOUT,
-        super::room::answer_by(ends, answer(telemetry, clock, installation, document)),
+        super::room::answer_by(ends, answer(telemetry, clock, installation, document, None)),
     )
     .await
-    .map_err(|_| {
-        ApiError::text(
-            StatusCode::GATEWAY_TIMEOUT,
-            "Tool 'query_struct_telemetry' timed out after 60s",
-        )
-    })?
+    .map_err(|_| timed_out())?
+}
+
+/// [`answer_document`] for a dashboard viewer's read (a request marked `dashboard`), as the hosted
+/// route answers one: the open core's dashboard-read operation (module docs). Its run's own reads
+/// go through `lane`, which must read the telemetry's own scope; everything else it reads, the
+/// telemetry reads, with its caches. It runs under `budget`, counted from `started`, when the read
+/// began: the call stops the budget's call seconds after it, and its reads wait for room at their
+/// login's query cap only while that still leaves one whole statement of the budget to run (under
+/// the standard budget, [`struct_ql::limits::DASHBOARD_READ_BUDGET`], 15 seconds and 10: until 5
+/// seconds after the read began). A budget whose seconds or rows aren't positive is the caller's
+/// fault, answered 500 with nothing read: ClickHouse would take a limit of 0 for none.
+pub(crate) async fn answer_dashboard_document(
+    telemetry: &Telemetry,
+    lane: &dyn TelemetryReader,
+    budget: ReadBudget,
+    clock: Arc<dyn Clock>,
+    installation: &str,
+    document: Json,
+    started: Instant,
+) -> Result<QueryResponse, ApiError> {
+    if lane.scope() != telemetry.scope() {
+        tracing::error!(
+            "a dashboard read was given a reader of another scope than its telemetry's"
+        );
+        return Err(ApiError::internal());
+    }
+    let seconds = |value: f64| {
+        (value > 0.0)
+            .then(|| Duration::try_from_secs_f64(value).ok())
+            .flatten()
+    };
+    let deadline =
+        seconds(budget.deadline_seconds(None)).and_then(|call| started.checked_add(call));
+    let (Some(deadline), Some(statement), true) = (
+        deadline,
+        seconds(budget.statement_seconds),
+        budget.statement_rows > 0,
+    ) else {
+        tracing::error!("a dashboard read was given a budget without positive seconds and rows");
+        return Err(ApiError::internal());
+    };
+    let marked = DashboardRead {
+        lane,
+        budget,
+        deadline,
+    };
+    tokio::time::timeout(
+        CALL_TIMEOUT,
+        super::room::answer_by_leaving(
+            deadline,
+            statement,
+            answer(telemetry, clock, installation, document, Some(marked)),
+        ),
+    )
+    .await
+    .map_err(|_| timed_out())?
+}
+
+/// The hosted route's 504 for a call past its 60 seconds.
+fn timed_out() -> ApiError {
+    ApiError::text(
+        StatusCode::GATEWAY_TIMEOUT,
+        "Tool 'query_struct_telemetry' timed out after 60s",
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use struct_ql::limits::DASHBOARD_READ_BUDGET;
+
+    fn empty_response() -> QueryResponse {
+        QueryResponse {
+            ok: true,
+            errors: Vec::new(),
+            parsed_filters: None,
+            eval_time: None,
+            range: None,
+            result: None,
+            plan: None,
+            error: None,
+            budget_stop: None,
+            step_widened: None,
+            bound_document: None,
+            names_unchecked: None,
+        }
+    }
+
+    /// A raise straight after a read the budget stopped is a dashboard viewer's read's stop: 200
+    /// with `error` and `budgetStop`, `ok` still true, as the hosted route answers it. The panel
+    /// reader and the SLO reads, which aren't a viewer's, take no stop from a raise.
+    #[test]
+    fn a_raise_after_a_read_the_budget_stopped_is_a_dashboard_read_s_stop() {
+        let error = ConditionError::new(
+            "a query failed: Code: 158. DB::Exception: Limit for rows exceeded. (TOO_MANY_ROWS)",
+            "",
+        );
+        let raise = QueryEnd::Raised(error.clone());
+        let after_rows = || Ok(Some(BudgetLimit::Rows));
+        assert_eq!(
+            run_stop(&raise, true, after_rows()).unwrap(),
+            Some(BudgetLimit::Rows)
+        );
+        assert_eq!(run_stop(&raise, false, after_rows()).unwrap(), None);
+        let failed = QueryEnd::Failed("a query failed".into());
+        for viewer in [true, false] {
+            assert_eq!(
+                run_stop(&failed, viewer, Ok(Some(BudgetLimit::Time))).unwrap(),
+                Some(BudgetLimit::Time)
+            );
+        }
+
+        let telemetry = Telemetry::for_cases(None).unwrap();
+        let mut response = empty_response();
+        let stop = run_stop(&raise, true, after_rows()).unwrap();
+        let done = raised(
+            &telemetry,
+            &mut response,
+            error,
+            stop.zip(Some(DASHBOARD_READ_BUDGET)),
+        );
+        assert!(!done, "the answer goes on to its plan");
+        let answer = serde_json::to_value(&response).unwrap();
+        let message = "This read stopped at the dashboard limit of 10,000,000 rows read per \
+                       statement. Narrow the time range or the filter.";
+        assert_eq!(answer["ok"], serde_json::json!(true));
+        assert_eq!(answer["errors"], serde_json::json!([]));
+        assert_eq!(answer["error"], serde_json::json!(message));
+        assert_eq!(
+            answer["budgetStop"],
+            serde_json::json!({"code": "telemetry_query_over_budget", "limit": "rows", "message": message})
+        );
+    }
+
+    /// A raise with no read the budget stopped straight before it (the last step read rows, or
+    /// was no read) is the document's to fix, for a dashboard viewer's read too: `ok: false` with
+    /// the error and no `budgetStop`.
+    #[test]
+    fn a_raise_after_no_stopped_read_is_the_document_s_to_fix() {
+        let error = ConditionError::new("unknown metric 'queue.depth'", "check the name");
+        let raise = QueryEnd::Raised(error.clone());
+        for viewer in [true, false] {
+            assert_eq!(run_stop(&raise, viewer, Ok(None)).unwrap(), None);
+        }
+        let telemetry = Telemetry::for_cases(None).unwrap();
+        let mut response = empty_response();
+        assert!(raised(&telemetry, &mut response, error, None));
+        let answer = serde_json::to_value(&response).unwrap();
+        assert_eq!(answer["ok"], serde_json::json!(false));
+        assert_eq!(answer["budgetStop"], Value::Null);
+        assert_eq!(answer["error"], Value::Null);
+        assert_eq!(answer["errors"].as_array().unwrap().len(), 1);
+    }
 
     #[test]
     fn a_failure_loses_the_client_url_and_the_server_version() {
