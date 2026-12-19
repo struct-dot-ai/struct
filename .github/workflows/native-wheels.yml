@@ -1,7 +1,9 @@
 name: Native wheels and gems
 
-# When Python is selected, callers can merge struct-sdk-native-wheels-* into one directory of 19 wheels.
+# When Python is selected, callers can merge struct-sdk-native-wheels-* into one directory of 19 wheels,
+# or 16 without the Intel Mac wheels on a pull request.
 # When Ruby is selected, struct-sdk-native-gems-${{ github.sha }} contains seven gems and RECEIPT.json.
+# On a pull request the receipt lists x86_64-darwin under unchecked_platforms.
 on:
   workflow_call:
     inputs:
@@ -21,8 +23,8 @@ permissions:
 env:
   RUBY_MINORS: '3.3,3.4,4.0'
   GEM_DIR: sdks/native/ruby
-  # Pull requests skip the Intel Mac jobs. Pushes to main, merge groups, releases and manual
-  # runs include them, so every commit that can be released has passed on an Intel Mac.
+  # Pull requests skip the Intel Mac jobs. Selected non-PR native runs include them;
+  # native package releases rerun the full suite.
   INTEL_MAC: ${{ github.event_name != 'pull_request' }}
 
 jobs:

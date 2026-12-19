@@ -52,7 +52,9 @@ or Ruby minor. Pull requests skip the Intel Mac: its wheel build and install che
 Intel native qualification, the Intel gem checks and the x86_64 lockfile. The wheel set
 check then requires exactly the 16 other wheels. The gem receipt still requires all
 seven complete gems, including the Intel one built on Linux, records no installed checks
-for it and lists `x86_64-darwin` under `unchecked_platforms`. Every other native run
-includes the Intel Mac and requires all 19 wheels and every check: pushes to main and
-merge groups when the selector chooses the native suite, manual runs and releases. A
-native package release reruns the full suite.
+for it and lists `x86_64-darwin` under `unchecked_platforms`. Every other run of a
+native suite includes the Intel Mac and all of that suite's checks: all 19 wheels when
+Python is selected, and both lockfiles and the Intel gem checks on every Ruby minor when
+Ruby is selected. These are pushes to main and merge groups when the selector chooses a
+native suite, manual runs and releases. A native package release reruns the full suite.
+A later commit that selects no native suite does not repeat these checks.
