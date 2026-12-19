@@ -225,8 +225,15 @@ after the head, so its value is `TailStrs[1]` and its state `TailStates[1]`. Fie
 string: `TailStrs[2]`, with its state in `TailStates[5]`. Readers and the span
 rollups' source read both parts, so a value or state after the eighth is never lost. Rows written
 before the tail columns existed read empty arrays, which is correct because their encodings have at
-most eight fields. An encoding of more than 121 fields is left out of the catalog with a warning,
-as before. That is the codec's 128 attributes less the 7 that every native record also carries.
+most eight fields. A read names the tail columns only when an encoding its rows can be read with
+has a field after the eighth: its own encodings, and an encoding of the other signal that shares
+an encoding number and can supply a row's metadata. Every other read takes empty tail states without
+naming a column, so it also runs on tables from before the tail columns existed. An encoding of more
+than 121 fields is left out of the catalog with a warning, as before. A reader whose tables have
+not yet run migration 0042 calls `set_tail_columns(TailColumns::Absent)` in `struct-ql` once at
+startup. Its catalogs then leave out an encoding of more than eight fields with the warning
+`Observation encoding <id> has <n> fields; typed rows hold 8`, as before the tail existed, so no
+read names a tail column. The default is `TailColumns::Available`. That is the codec's 128 attributes less the 7 that every native record also carries.
 As in the codec's OTLP output, `struct.capture.field_states` has a limit of 16 KiB. An event's
 map, or the map of a span of one contribution, over that limit is left out, and
 `struct.capture.field_states EXISTS` does not match that record. A span of several contributions
@@ -356,8 +363,10 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size`,
 `typed_reads_of_16_384_event_encodings_stay_under_clickhouse_s_query_size`,
 `typed_reads_of_32_768_event_encodings_stay_under_clickhouse_s_query_size`,
-`typed_reads_of_65_537_event_encodings_stay_under_clickhouse_s_query_size` and
-`typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`.
+`typed_reads_of_65_537_event_encodings_stay_under_clickhouse_s_query_size`,
+`typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade`,
+`reads_of_up_to_eight_fields_name_no_tail_column_and_wider_ones_read_the_tail` and
+`reads_of_up_to_eight_fields_run_on_a_schema_without_tail_columns`.
 
 Verified by: [wide_typed_reads_clickhouse.rs](../../crates/struct-api/tests/wide_typed_reads_clickhouse.rs)
 Verified by: [wide_typed_spans_clickhouse.rs](../../crates/struct-api/tests/wide_typed_spans_clickhouse.rs)
@@ -367,3 +376,5 @@ Verified by: [clickhouse.rs](../../crates/struct-api/src/store/telemetry/clickho
 Verified by: [observation.rs](../../crates/struct-ql/src/compile/observation.rs)
 Verified by: [arrays.rs](../../crates/struct-telemetry/src/client/arrays.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
+Verified by: [tail_columns.rs](../../crates/struct-ql/tests/tail_columns.rs)
+Verified by: [narrow_reads_before_tail_columns_clickhouse.rs](../../crates/struct-api/tests/narrow_reads_before_tail_columns_clickhouse.rs)

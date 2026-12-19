@@ -64,6 +64,44 @@ const MAX_SPAN_FIELD_STATES: usize = 128;
 /// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
 /// values sit in the numbered slot columns.
 const HEAD_FIELDS: usize = 8;
+/// A record's `TailStates` when no read encoding has a field after the eighth: the read then names
+/// no tail column, so it also runs on tables created before the tail columns existed.
+const NO_TAIL_STATES: &str = "CAST([], 'Array(UInt8)')";
+
+/// Whether the telemetry tables a reader queries have the tail columns (`TailStates`,
+/// `TailInts`, `TailFloats`, `TailBools`, `TailStrs`), which migration 0042 adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TailColumns {
+    /// The tables have them: encodings of up to [`MAX_TYPED_FIELDS`] fields are read.
+    #[default]
+    Available,
+    /// The tables predate them: as before the tail existed, an encoding of more than 8 fields is
+    /// left out of the catalog with a warning, and no read names a tail column.
+    Absent,
+}
+
+static TAIL_COLUMNS_ABSENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set, for this process, whether the tables have the tail columns: what
+/// [`ObservationCatalog::from_encodings`] reads catalogs for. A reader whose tables have not run
+/// migration 0042 sets [`TailColumns::Absent`] once at startup; the default is
+/// [`TailColumns::Available`].
+pub fn set_tail_columns(columns: TailColumns) {
+    TAIL_COLUMNS_ABSENT.store(
+        columns == TailColumns::Absent,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// What [`set_tail_columns`] last set, [`TailColumns::Available`] by default.
+pub fn tail_columns() -> TailColumns {
+    if TAIL_COLUMNS_ABSENT.load(std::sync::atomic::Ordering::Relaxed) {
+        TailColumns::Absent
+    } else {
+        TailColumns::Available
+    }
+}
 /// A statement a typed read makes longer than this is built again with its attributes read from
 /// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
 /// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
@@ -337,8 +375,11 @@ pub enum SkipReason {
     /// Reading the definition raised `ValueError`, `KeyError` or `TypeError`: Python's `str()` of
     /// it, such as `more than 8 fields of one type` or `unknown field type 'bytes'`.
     Unreadable(String),
-    /// More fields than `StatePack` has states for: how many.
+    /// More fields than a typed row holds: how many.
     TooManyFields(usize),
+    /// More than 8 fields where the tables have no tail columns ([`TailColumns::Absent`]): how
+    /// many.
+    NoTailColumns(usize),
     /// The definition isn't JSON this crate reads: Python's `JSONDecodeError` text where Python
     /// can't read it either. What Python reads and [`Json::parse`] refuses (`NaN`, the infinities, a
     /// lone surrogate, an integer past 128 bits, nesting past 128 levels) has this port's message
@@ -359,6 +400,9 @@ impl SkippedEncoding {
             SkipReason::TooManyFields(n) => format!(
                 "Observation encoding {id} has {n} fields; typed rows hold {MAX_TYPED_FIELDS}"
             ),
+            SkipReason::NoTailColumns(n) => {
+                format!("Observation encoding {id} has {n} fields; typed rows hold {HEAD_FIELDS}")
+            }
         }
     }
 }
@@ -610,7 +654,11 @@ fn field_type(kind: &Json) -> Result<&str, String> {
 
 /// `observation.encoding_from_definition` wrapped by `_readable`, step by step in Python's order,
 /// so an encoding left out has the reason Python logs.
-fn readable(encoding_id: &str, definition_json: &str) -> Result<Readable, CatalogReadError> {
+fn readable(
+    encoding_id: &str,
+    definition_json: &str,
+    columns: TailColumns,
+) -> Result<Readable, CatalogReadError> {
     let fail = |class: &str| CatalogReadError {
         class: class.to_string(),
         skipped: Vec::new(),
@@ -737,6 +785,9 @@ fn readable(encoding_id: &str, definition_json: &str) -> Result<Readable, Catalo
     if e.fields.len() > MAX_TYPED_FIELDS {
         return Ok(Readable::Skipped(SkipReason::TooManyFields(e.fields.len())));
     }
+    if columns == TailColumns::Absent && e.fields.len() > HEAD_FIELDS {
+        return Ok(Readable::Skipped(SkipReason::NoTailColumns(e.fields.len())));
+    }
     if !names_are_text {
         return Err(fail("UnsupportedFieldName"));
     }
@@ -784,9 +835,19 @@ impl ObservationCatalog {
     /// does; a kind the compiler doesn't read is left out quietly. Err: a definition that makes
     /// Python's read raise, by the exception's class (the caller fails the check with
     /// `encodings_unavailable_text_in`), with the encodings left out before it.
+    /// Encodings are read for the tables [`set_tail_columns`] describes.
     pub fn from_encodings(
         version: i64,
         encodings: &[(String, String)],
+    ) -> Result<(ObservationCatalog, Vec<SkippedEncoding>), CatalogReadError> {
+        Self::from_encodings_for(version, encodings, tail_columns())
+    }
+
+    /// [`ObservationCatalog::from_encodings`] for tables with or without the tail columns.
+    pub fn from_encodings_for(
+        version: i64,
+        encodings: &[(String, String)],
+        columns: TailColumns,
     ) -> Result<(ObservationCatalog, Vec<SkippedEncoding>), CatalogReadError> {
         if version == 0 {
             return Ok((ObservationCatalog::empty(), Vec::new()));
@@ -794,7 +855,7 @@ impl ObservationCatalog {
         let mut out = Vec::new();
         let mut skipped = Vec::new();
         for (id, definition) in encodings {
-            match readable(id, definition) {
+            match readable(id, definition, columns) {
                 Ok(Readable::Encoding(e)) => out.push(*e),
                 Ok(Readable::NotTyped) => {}
                 Ok(Readable::Skipped(reason)) => skipped.push(SkippedEncoding {
@@ -1349,8 +1410,13 @@ fn states_at_sql(
             )
         })
         .collect();
+    let tail_states = if tails.iter().any(|tail| *tail > 0) {
+        format!("{row}.o_TailStates")
+    } else {
+        NO_TAIL_STATES.to_string()
+    };
     let values = format!(
-        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({row}.o_TailStates, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
+        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({tail_states}, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
         head.join(", "),
         encoding_numbers(&heads, at, arrays),
         encoding_numbers(&tails, at, arrays),
@@ -2278,8 +2344,11 @@ impl<'c> TypedRead<'c> {
 
     fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
         let encodings = self.metadata_encodings();
-        let any =
-            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))");
+        let any = if self.tail() {
+            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))")
+        } else {
+            format!("({row}.o_StatePack != 0)")
+        };
         if self.wide_fields() {
             // The attributes' positions and entry lengths are lists of numbers: the map exists
             // when one has a state, within the limit.
@@ -2533,10 +2602,37 @@ impl<'c> TypedRead<'c> {
         )
     }
 
+    /// The encodings a read's rows can be read with: its own, and those of another signal sharing
+    /// their number that can supply a row's metadata ([`TypedRead::metadata_encodings`]).
+    fn row_encodings(&self) -> impl Iterator<Item = &'c ObservationEncoding> + '_ {
+        self.encodings
+            .iter()
+            .copied()
+            .chain(self.metadata_encodings())
+    }
+
+    /// Whether an encoding a read's rows can be read with has a field after the eighth. Only then
+    /// does the read name the tail columns.
+    fn tail(&self) -> bool {
+        self.row_encodings()
+            .any(|e| e.fields.iter().any(|f| f.position >= HEAD_FIELDS))
+    }
+
+    /// The row's `TailStates`, or [`NO_TAIL_STATES`] when the read has no tail.
+    fn tail_states(&self, row: &str) -> String {
+        if self.tail() {
+            format!("{row}.o_TailStates")
+        } else {
+            NO_TAIL_STATES.to_string()
+        }
+    }
+
     fn inner(&self, view: &str, raw_columns: &[&str], where_: &[String]) -> String {
-        let slots: BTreeSet<String> = self.encodings.iter().flat_map(|e| e.slots()).collect();
+        let slots: BTreeSet<String> = self.row_encodings().flat_map(|e| e.slots()).collect();
+        let tail = self.tail();
         let cols: Vec<String> = raw_columns
             .iter()
+            .filter(|c| tail || **c != "TailStates")
             .map(|c| c.to_string())
             .chain(
                 SLOT_COLUMNS
@@ -3032,7 +3128,7 @@ impl<'c> TypedRead<'c> {
             "toUInt8(r.o_TraceFlags) AS TraceFlags".into(),
             "r.o_EncodingId AS EncodingId".into(),
             "r.o_StatePack AS StatePack".into(),
-            "r.o_TailStates AS TailStates".into(),
+            format!("{} AS TailStates", self.tail_states("r")),
             "r.o_BindingId AS BindingId".into(),
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
@@ -3362,8 +3458,9 @@ impl<'c> TypedRead<'c> {
             );
         }
         if needed.contains("SpanAttributes") {
-            single.push("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates)] AS Contributed".into());
-            grouped.push("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates))) AS Contributed".into());
+            let tail_states = self.tail_states("r");
+            single.push(format!("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states})] AS Contributed"));
+            grouped.push(format!("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states}))) AS Contributed"));
             needed.insert("ObservationIds".into());
         }
         single.extend(self.resource_cols(needed, &|x: &str| x.to_string()));
