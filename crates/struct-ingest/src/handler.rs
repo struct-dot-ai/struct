@@ -482,8 +482,8 @@ pub async fn accept_native_batch<A: Admission>(
         },
         check_started,
     );
-    let records = match checked {
-        Ok(records) => records,
+    let native_batches::Checked { records, seed } = match checked {
+        Ok(checked) => checked,
         Err(refusal) => {
             sender.log(Event::BatchRefused {
                 reason: refusal.reason(),
@@ -530,8 +530,10 @@ pub async fn accept_native_batch<A: Admission>(
     let record_headers = sender.record_headers(&measures);
     #[cfg(feature = "bench")]
     let produce_started = std::time::Instant::now();
+    // Keyed by its seed: a batch sent again goes to the partition, and so the consumer, that
+    // read it first, which recognises it.
     let sent = queue
-        .send(native_batches::TOPIC, &record_headers, &batch)
+        .send_keyed(native_batches::TOPIC, &seed, &record_headers, &batch)
         .await;
     #[cfg(feature = "bench")]
     bench::stage(bench::Stage::Produce, produce_started);

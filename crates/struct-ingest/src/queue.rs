@@ -61,6 +61,18 @@ pub trait RecordQueue: Send + Sync {
         headers: &'a [(&'static str, String)],
         body: &'a [u8],
     ) -> SendFuture<'a>;
+    /// Store `body` on `topic` as [`RecordQueue::send`] does, under `key`. A queue with partitions
+    /// puts every record with one key on one partition, so its consumer reads them in order; one
+    /// without (the in-process queue, tests) ignores the key.
+    fn send_keyed<'a>(
+        &'a self,
+        topic: &'a str,
+        _key: &'a [u8],
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.send(topic, headers, body)
+    }
     /// Wait for records still in flight, for shutdown.
     fn flush(&self, timeout: Duration);
     /// Whether `topic` exists and this producer's user may see it (describe); `Err` when the

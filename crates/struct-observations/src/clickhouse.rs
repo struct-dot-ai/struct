@@ -107,6 +107,11 @@ const FLUSH_SETTING_NAMES: [&str; 2] = [
 
 /// One insert attempt, flush wait included, before it is given up and retried.
 pub const DEFAULT_INSERT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The furthest an events attempt's deadline lies after it is sent, whatever the insert timeout:
+/// ClickHouse refuses an attempt that reaches it later. A writer starting without seeds shared
+/// waits at least this long after its client was made ([`ClickHouse::fence`]), so an earlier run's
+/// request still on its way, sent with any timeout, has started or can no longer start.
+pub const MAX_ATTEMPT_DEADLINE: Duration = DEFAULT_INSERT_TIMEOUT;
 /// Catalog rows remembered as written: (prefix values, table, ID, record day) entries.
 pub const CATALOG_CACHE_ENTRIES: u64 = 200_000;
 /// How long past its record day's end a cache entry is kept: a late record of that day still
@@ -175,6 +180,10 @@ pub struct ClickHouse {
     /// Milliseconds added to this process's clock when setting an attempt's deadline: 0 except in
     /// tests of clock differences ([`ClickHouse::skewing_deadlines`]).
     deadline_skew_ms: i64,
+    /// When the client was made: milliseconds since the Unix epoch, by this process's clock.
+    created_ms: u64,
+    /// [`MAX_ATTEMPT_DEADLINE`], except in tests ([`ClickHouse::capping_deadlines`]).
+    deadline_cap: Duration,
     /// The combined event writer, started on first use: one installation's server without Kafka.
     combine: Option<(Combine, Arc<Combining>)>,
 }
@@ -186,6 +195,8 @@ pub struct ClickHouse {
 struct Combining {
     shared: Mutex<Sharing>,
     writer: OnceLock<Combiner>,
+    /// The fence made for this writer ([`crate::fence::Fence::for_writer`]), while it lasts.
+    fence: Mutex<std::sync::Weak<crate::fence::Fence>>,
 }
 
 #[derive(Default)]
@@ -225,6 +236,8 @@ impl ClickHouse {
             kib_total,
             flush: Flush::FixedWindow,
             deadline_skew_ms: 0,
+            created_ms: unix_ms(SystemTime::now()),
+            deadline_cap: MAX_ATTEMPT_DEADLINE,
             combine: None,
         })
     }
@@ -290,6 +303,43 @@ impl ClickHouse {
         self
     }
 
+    /// Make `fence` this writer's and its clones' one fence, while it lasts
+    /// ([`crate::fence::Fence::for_writer`]).
+    pub(crate) fn register_fence(
+        &self,
+        fence: &Arc<crate::fence::Fence>,
+    ) -> Result<(), &'static str> {
+        let (_, combining) = self
+            .combine
+            .as_ref()
+            .ok_or("a fence needs a combining writer: only its events inserts carry the deadline a revocation waits for")?;
+        let mut registered = combining
+            .fence
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if registered.strong_count() > 0 {
+            return Err(
+                "this writer already has a fence: one source's fence per writer and its clones",
+            );
+        }
+        *registered = Arc::downgrade(fence);
+        Ok(())
+    }
+
+    /// Whether `fence` is the one made for this writer.
+    pub(crate) fn fenced_by(&self, fence: &Arc<crate::fence::Fence>) -> bool {
+        self.combine.as_ref().is_some_and(|(_, combining)| {
+            std::ptr::eq(
+                combining
+                    .fence
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ptr(),
+                Arc::as_ptr(fence),
+            )
+        })
+    }
+
     /// The combined writer, started on first use, when [`ClickHouse::combining`] set one.
     pub fn combiner(&self) -> Option<&Combiner> {
         let (combine, combining) = self.combine.as_ref()?;
@@ -319,7 +369,27 @@ impl ClickHouse {
         )
     }
 
-    /// The database inserts go to.
+    /// The latest deadline an events attempt sent before this client was made can carry
+    /// (milliseconds since the Unix epoch, as deadlines are set): its making plus the longer of
+    /// [`MAX_ATTEMPT_DEADLINE`] and its insert timeout. An earlier run of the process sent every
+    /// attempt before: with this version, its deadlines lie at most [`MAX_ATTEMPT_DEADLINE`] after
+    /// their sending, whatever its insert timeout; with a version before the cap, up to that run's
+    /// insert timeout after, which this one covers while its own timeout is no shorter.
+    pub(crate) fn fence(&self) -> u64 {
+        let horizon = self.deadline_cap.max(self.settings.timeout);
+        unix_ms(UNIX_EPOCH + Duration::from_millis(self.created_ms) + horizon)
+            .saturating_add_signed(self.deadline_skew_ms)
+    }
+
+    /// This client, with events attempts' deadlines at most `cap` after they are sent instead of
+    /// [`MAX_ATTEMPT_DEADLINE`], and so a start fenced by `cap`: for tests that start many writers.
+    /// Every run of a writer against one table must use the same cap.
+    #[doc(hidden)]
+    pub fn capping_deadlines(mut self, cap: Duration) -> Self {
+        self.deadline_cap = cap;
+        self
+    }
+
     pub fn database(&self) -> &str {
         &self.settings.database
     }
@@ -476,13 +546,7 @@ impl ClickHouse {
         };
         let mut deadline = None;
         if let Some(attempt) = attempt {
-            let millis = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .saturating_add(self.settings.timeout)
-                .as_millis();
-            let at = u64::try_from(millis)
-                .unwrap_or(u64::MAX)
+            let at = unix_ms(SystemTime::now() + self.settings.timeout.min(self.deadline_cap))
                 .saturating_add_signed(self.deadline_skew_ms);
             attempt.sending(at);
             deadline = Some(at);
@@ -533,6 +597,15 @@ impl ClickHouse {
             text.trim()
         ))
     }
+}
+
+/// `time` in milliseconds since the Unix epoch.
+fn unix_ms(time: SystemTime) -> u64 {
+    let millis = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 /// A direct insert of `columns` into `table`: a `Native` block when `native`, else RowBinary rows

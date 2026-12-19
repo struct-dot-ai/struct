@@ -599,7 +599,7 @@ async fn an_all_native_batch_lands_in_clickhouse_as_typed_rows() {
                 .to_string()
         }
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     while count("observation_events").await != "3" {
         assert!(
             std::time::Instant::now() < deadline,
@@ -760,7 +760,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
                 )
                 .unwrap();
             }
-            timeout(Duration::from_secs(30), async {
+            timeout(Duration::from_secs(90), async {
                 while queue.queued_bytes() != 0 {
                     sleep(Duration::from_millis(10)).await;
                 }
@@ -1185,6 +1185,7 @@ async fn times_at_the_bucket_edge_and_past_the_type_land_as_their_rowbinary_inse
         8,
     )
     .unwrap()
+    .capping_deadlines(Duration::from_secs(10))
     .combining(Combine {
         wait: Duration::from_millis(20),
         ..Combine::OPEN_SOURCE
@@ -1579,7 +1580,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     // Until the writer has at most `kib` of its budget free: taken by batches waiting for it.
     async fn waiting(consumer: &Consumer, kib: usize) {
         let writer = consumer.writer();
-        timeout(Duration::from_secs(30), async {
+        timeout(Duration::from_secs(90), async {
             while writer.free().1 > kib {
                 sleep(Duration::from_millis(10)).await;
             }
@@ -1640,7 +1641,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         let (queue, consumer) = start(&config);
         proxy.next(fault);
         send(&queue, &group).await;
-        timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+        timeout(Duration::from_secs(90), proxy.seeds_arrived.notified())
             .await
             .unwrap();
         // Every batch holds its room: only a little more than the 1 GiB less their input is free.
@@ -1649,7 +1650,7 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         let old = consumer.writer();
         let mut held_since = None;
         if let Fault::Hold(_) = fault {
-            timeout(Duration::from_secs(30), proxy.arrived.notified())
+            timeout(Duration::from_secs(90), proxy.arrived.notified())
                 .await
                 .unwrap();
             held_since = Some(Instant::now());
@@ -1716,8 +1717,10 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
         consumer.stop(Instant::now() + wait).await;
     }
 
-    // 6. A lone small batch is stored once its group's second has passed.
+    // 6. A lone small batch is stored once its group's second has passed. The writer first waits
+    //    out its start: its 30 s insert timeout, then the inserts that started before.
     let (queue, consumer) = start(&config);
+    tokio::time::sleep(Duration::from_secs(32)).await;
     let lone = batches(sent..sent + 1, 10);
     sent += 1;
     let started = Instant::now();
@@ -1744,13 +1747,13 @@ async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_
     let tight = batches(sent..sent + BURST, ROWS);
     proxy.next(Fault::Hold(true));
     send(&queue, &tight).await;
-    timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+    timeout(Duration::from_secs(90), proxy.seeds_arrived.notified())
         .await
         .unwrap();
     // Less than one batch's room is free.
     waiting(&consumer, input / 1024 / 24).await;
     proxy.seeds_release.notify_one();
-    timeout(Duration::from_secs(30), proxy.arrived.notified())
+    timeout(Duration::from_secs(90), proxy.arrived.notified())
         .await
         .unwrap();
     let held_since = Instant::now();
