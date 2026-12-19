@@ -186,6 +186,34 @@ refused when it is saved, with `400` and `this server can't check this filter te
 `POST /api/telemetry/metric-labels` answers `501` when its filter holds one of those syntax errors
 or reads a named set.
 
+### Long statements
+
+Each query reads with one or more ClickHouse statements. Struct keeps them short: in the tested
+catalogs of up to 65,537 Observation event or span definitions, including reads of every field,
+statements stayed below 72 KB (the largest was 71,606 bytes). Reads of up to 16,384 definitions
+were checked against a real ClickHouse. Larger catalogs and other query shapes can produce longer
+statements; ClickHouse enforces the login's `max_query_size`. Reads over much larger catalogs can
+also pass the read's memory limit while ClickHouse plans the query.
+ClickHouse refuses a statement longer than the `max_query_size` setting of the user that sends it,
+262,144 bytes by default. If Struct's ClickHouse login (`STRUCT_CLICKHOUSE_USER`) has a smaller
+`max_query_size`, in its user settings or its settings profile, ClickHouse can refuse a
+statement. The query then fails with this `error`:
+
+```text
+a query failed: ClickHouse refused this read's statement as longer than the max_query_size it
+applies to the telemetry reader's login; filter the query to fewer Observation events or spans,
+select fewer attributes, or raise max_query_size for that login
+```
+
+A monitor check fails in the same way. An each-new-row check returns no rows, and its cursor does
+not move, so it reads the same rows once the statement is accepted. To fix it, do one of these:
+
+- Raise `max_query_size` for Struct's ClickHouse login, in its settings or its settings profile.
+  For a login named `struct`: `ALTER USER struct SETTINGS max_query_size = 262144`. ClickHouse
+  applies the new value to the next query.
+- Filter the query to fewer Observation events or spans, for example by event name.
+- Select fewer attributes.
+
 ## Routes not built yet
 
 These routes are in Struct's [API description](overview.md#the-api-description), but this release

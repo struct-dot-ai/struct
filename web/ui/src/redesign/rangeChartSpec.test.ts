@@ -99,3 +99,27 @@ describe('rangeChartSpec bars', () => {
     expect(compiled).not.toContain('stack_group_');
   });
 });
+
+describe('rangeChartSpec colours', () => {
+  it('draws a single series in the first series hue and a status series in the error colour', () => {
+    const one = rangeChartSpec({
+      window,
+      series: [{ name: 'logs', points: [{ at: window.from + 60_000, value: 4 }] }],
+      kind: 'bar',
+      colors: DESIGN_CHART_COLORS.dark,
+    });
+    const [bars] = one.layer as Array<{ mark: { fill: { stops: Array<{ color: string }> } } }>;
+    expect(bars.mark.fill.stops[0].color).toBe('#36d1bd');
+    const status = rangeChartSpec({
+      window,
+      series: [
+        { name: 'errors', points: [{ at: window.from + 60_000, value: 1 }] },
+        { name: 'retries', points: [{ at: window.from + 60_000, value: 2 }] },
+      ],
+      status: true,
+      colors: DESIGN_CHART_COLORS.light,
+    });
+    const [lines] = status.layer as Array<{ encoding: { color: { scale: { range: string[] } } } }>;
+    expect(lines.encoding.color.scale.range).toEqual(['#c15045', '#d4695e']);
+  });
+});

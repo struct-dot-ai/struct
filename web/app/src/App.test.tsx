@@ -94,7 +94,7 @@ describe('App', () => {
     expect(Array.from(notices, (link) => link.title).sort()).toEqual(['Geist Mono', 'Inter']);
   });
 
-  it.each(['/settings', '/agent', '/issues'])(
+  it.each(['/agent', '/issues'])(
     'has no destination or data reads for %s even for an admin',
     async (path) => {
       window.history.replaceState(null, '', path);
@@ -153,6 +153,38 @@ describe('App', () => {
     expect(
       seen.filter(({ url }) => /presets|notification-groups/.test(url)).map(({ url }) => url)
     ).toEqual([]);
+  });
+
+  it('offers a member no Settings, and refuses its address without reading', async () => {
+    window.history.replaceState(null, '', '/settings?tab=ingestion');
+    const member = { ...ME, role: 'member', permission: 'member' as const };
+    const sent = stubServer(
+      accountServer(() => json(403, {}), { people: { [RILEY]: { me: member, role: 'member' } } })
+        .handler
+    );
+    render(<App />);
+    await signInAs();
+    expect(await screen.findByText('Only an admin can manage ingestion.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab')).not.toBeInTheDocument();
+    expect(sent.map(({ url }) => url).filter((url) => !url.startsWith('/api/auth/'))).toEqual([
+      '/api/me',
+    ]);
+  });
+
+  it('opens the old scrape endpoint addresses in Settings', async () => {
+    for (const [from, to] of [
+      ['/scrape-endpoints', '/settings?tab=ingestion'],
+      ['/scrape-endpoints/new', '/settings/scrape-endpoints/new'],
+    ]) {
+      window.history.replaceState(null, '', from);
+      stubServer(accountServer(reads).handler);
+      const { unmount } = render(<App />);
+      await signInAs();
+      expect(await screen.findByRole('link', { name: 'Settings', current: 'page' })).toBeVisible();
+      expect(`${window.location.pathname}${window.location.search}`).toBe(to);
+      unmount();
+    }
   });
 
   it('signs in with an email and a password, sends the session cookie and the CSRF token, and keeps no secret', async () => {
@@ -379,8 +411,12 @@ describe('App', () => {
       ['Explore', '/explore'],
       ['Monitors', '/monitors'],
       ['Observations', '/observations'],
-      ['Scrape endpoints', '/scrape-endpoints'],
+      ['', '/settings'],
     ]);
+    expect(within(pages).getByRole('link', { name: 'Settings' })).toHaveAttribute(
+      'href',
+      '/settings'
+    );
     fireEvent.keyDown(screen.getByRole('button', { name: 'Account' }), { key: 'Enter' });
     const menu = await screen.findByRole('menu');
     expect(menu).toHaveTextContent('Admin');

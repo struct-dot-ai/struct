@@ -83,7 +83,7 @@ export function rangeChartSpec({
     : [];
   const names = series.map(({ name }) => name);
   const range = status
-    ? names.map((_, index) => (index === 0 ? colors.status : colors.statusSoft))
+    ? names.map((_, index) => (index === 0 ? colors.error : colors.statusSoft))
     : names.map((_, index) => colors.series[index % colors.series.length]);
   // Labels people read are in the mid ink (the skin's muted ink is under 4.5:1 in Light). The
   // x labels keep a gap, so a narrow chart drops every other one instead of running them together.

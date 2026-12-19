@@ -9,4 +9,4 @@ export {
   type SidebarNavGroup,
   type SidebarNavItem,
 } from './navigation';
-export { FootRow, footMark, footRow, Mark, initial } from './SidebarFoot';
+export { FootRow, footMark, footRow, Mark, initial, SettingsMark } from './SidebarFoot';

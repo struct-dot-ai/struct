@@ -97,8 +97,14 @@ pub enum QueryReply {
     /// The read raised: the exception's class name (`type(exc).__name__`).
     Failed(String),
     /// Each statement's estimated rows, in the [`QueryAsk::Estimate`]'s order: None for one ClickHouse
-    /// couldn't estimate (the estimate failed or ran out of the document's budget).
-    Estimates(Vec<Option<i64>>),
+    /// couldn't estimate (the estimate failed or ran out of the document's budget). `elapsed_ns` is
+    /// the time ClickHouse said the estimates took, summed; None unless each said. An estimate
+    /// parses and plans its statement without reading data, so this is the fixed part of what
+    /// reading the statements costs ([`crate::windows`]).
+    Estimates {
+        rows: Vec<Option<i64>>,
+        elapsed_ns: Option<u64>,
+    },
 }
 
 /// What [`QueryRun::resume`] takes: the answer to the last step.

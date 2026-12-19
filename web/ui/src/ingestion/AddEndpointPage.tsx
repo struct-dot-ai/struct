@@ -1,14 +1,11 @@
 import { useId, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { toast } from 'sonner';
-import { cn } from 'struct-web-ui';
-import { ChoiceMenu } from 'struct-web-ui/monitors/form';
-import { focusRing, outlinedButton } from 'struct-web-ui/redesign/classes';
-import { InfoMark } from 'struct-web-ui/redesign/InfoMark';
-import { PageHeader } from 'struct-web-ui/redesign/PageHeader';
-import { ErrorState, LoadingState } from 'struct-web-ui/redesign/states';
-import { ApiError, describeApiError } from '../api';
-import { useScrapePresets, useScrapeWrites } from './reads';
+import { cn } from '../cn';
+import { ChoiceMenu } from '../monitors/form';
+import { focusRing, outlinedButton } from '../redesign/classes';
+import { InfoMark } from '../redesign/InfoMark';
+import { PageHeader } from '../redesign/PageHeader';
+import { ErrorState, LoadingState } from '../redesign/states';
 import {
   authOf,
   endpointErrors,
@@ -20,7 +17,7 @@ import {
   type ScrapePreset,
   type ScrapeTestResult,
 } from './scrape-facts';
-import { SCRAPE_HREF } from './ScrapeEndpointsPage';
+import { useScrape, type ScrapeSource } from './source';
 
 const fieldClass = `h-8 min-w-0 rounded-[6px] border border-edge bg-transparent px-2.5 text-[16px] text-ink outline-none transition-colors hover:border-edge-strong disabled:opacity-60 aria-[invalid=true]:border-status md:text-[12px] ${focusRing}`;
 const smallButton = `inline-flex h-6 shrink-0 cursor-pointer items-center whitespace-nowrap rounded-[6px] border border-edge bg-transparent px-2.5 text-[11px] text-ink transition-colors hover:bg-fill-hover disabled:pointer-events-none disabled:opacity-50 ${focusRing}`;
@@ -59,16 +56,17 @@ function FieldError({ id, text }: { id?: string; text: string | undefined }) {
   ) : null;
 }
 
-function refusal(error: unknown, fallback: string) {
-  if (error instanceof ApiError && (error.status === 400 || error.status === 409)) {
-    return error.message;
-  }
-  return describeApiError(error) ?? fallback;
+function refusal(source: ScrapeSource, error: unknown, fallback: string) {
+  const { status, message } = source.failure(error);
+  if ((status === 400 || status === 409) && message) return message;
+  return source.describe(error) ?? fallback;
 }
+
+const BACK = 'Ingestion';
 
 function Editor({ presets }: { presets: readonly ScrapePreset[] }) {
   const navigate = useNavigate();
-  const writes = useScrapeWrites();
+  const source = useScrape();
   const ids = useId();
   const [form, setForm] = useState<EndpointForm>(NEW_ENDPOINT);
   const [tried, setTried] = useState(false);
@@ -95,12 +93,15 @@ function Editor({ presets }: { presets: readonly ScrapePreset[] }) {
     const mine = seq.current;
     setTest({ status: 'running' });
     try {
-      const result = await writes.test(requestOf(form, preset));
+      const result = await source.test(requestOf(form, preset));
       if (mine === seq.current) setTest({ status: 'done', result });
       return result;
     } catch (error) {
       if (mine === seq.current) {
-        setTest({ status: 'error', message: refusal(error, 'Struct could not scrape it.') });
+        setTest({
+          status: 'error',
+          message: refusal(source, error, 'Struct could not scrape it.'),
+        });
       }
       return null;
     }
@@ -113,11 +114,11 @@ function Editor({ presets }: { presets: readonly ScrapePreset[] }) {
     try {
       const tested = test?.status === 'done' && test.result.ok ? test.result : await runTest();
       if (!tested?.ok) return;
-      const added = await writes.add({ ...requestOf(form, preset), enabled: true });
-      toast.success(`Added ${added.name}.`);
-      void navigate(SCRAPE_HREF);
+      const added = await source.add({ ...requestOf(form, preset), enabled: true });
+      source.toast.success(`Added ${added.name}.`);
+      void navigate(source.hrefs.list);
     } catch (error) {
-      setProblem(`Could not add the endpoint: ${refusal(error, 'try again')}`);
+      setProblem(`Could not add the endpoint: ${refusal(source, error, 'try again')}`);
     } finally {
       setSaving(false);
     }
@@ -128,10 +129,10 @@ function Editor({ presets }: { presets: readonly ScrapePreset[] }) {
     <div className="flex w-full flex-col pb-12">
       <PageHeader
         title="Add endpoint"
-        back={{ label: 'Scrape endpoints', to: SCRAPE_HREF }}
+        back={{ label: BACK, to: source.hrefs.list }}
         actions={
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <Link to={SCRAPE_HREF} className={ghostButton}>
+            <Link to={source.hrefs.list} className={ghostButton}>
               Cancel
             </Link>
             <button
@@ -387,13 +388,17 @@ function Editor({ presets }: { presets: readonly ScrapePreset[] }) {
   );
 }
 
-/** Adding one scrape endpoint: its preset and what it asks for, a test scrape, then the add. */
+/**
+ * Adding one scrape endpoint: its preset and what it asks for, a test scrape, then the add. Inside
+ * a `ScrapeContext`.
+ */
 export function AddEndpointPage() {
-  const presets = useScrapePresets();
+  const source = useScrape();
+  const presets = source.usePresets();
   if (presets.isPending) {
     return (
       <div className="flex w-full flex-col pb-12">
-        <PageHeader title="Add endpoint" back={{ label: 'Scrape endpoints', to: SCRAPE_HREF }} />
+        <PageHeader title="Add endpoint" back={{ label: BACK, to: source.hrefs.list }} />
         <LoadingState size="pane" label="Loading the presets" />
       </div>
     );
@@ -401,12 +406,12 @@ export function AddEndpointPage() {
   if (presets.isError) {
     return (
       <div className="flex w-full flex-col pb-12">
-        <PageHeader title="Add endpoint" back={{ label: 'Scrape endpoints', to: SCRAPE_HREF }} />
+        <PageHeader title="Add endpoint" back={{ label: BACK, to: source.hrefs.list }} />
         <ErrorState
           error={presets.error}
           size="pane"
           title="Could not load the presets"
-          detail={describeApiError(presets.error)}
+          detail={source.describe(presets.error)}
           onRetry={() => void presets.refetch()}
           retrying={presets.isFetching}
         />

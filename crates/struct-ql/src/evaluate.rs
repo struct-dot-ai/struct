@@ -1430,7 +1430,7 @@ fn new_row(
         _ => return Err(invalid_row("LogAttributes")),
     };
     if let Some(catalog) = catalog {
-        use crate::compile::observation::{typed_event_metadata, CAPTURE_METADATA};
+        use crate::compile::observation::{typed_event_metadata, States, CAPTURE_METADATA};
         attributes.retain(|(k, _)| !CAPTURE_METADATA.contains(&k.as_str()));
         let int_or_zero = |name: &str| -> Result<i128, Fail> {
             match r.get(name) {
@@ -1450,7 +1450,13 @@ fn new_row(
             &text_or_empty("BindingObservationId")?,
             &text_or_empty("BindingOwner")?,
             int_or_zero("BindingRevision")?,
-            int_or_zero("StatePack")?,
+            States {
+                pack: int_or_zero("StatePack")?,
+                tail: &match r.get("TailStates") {
+                    Some(v) => crate::raw_result::tail_states(v, "TailStates")?,
+                    None => Vec::new(),
+                },
+            },
         );
         for (k, v) in metadata.into_iter().filter(|(k, _)| !scope.hides(k)) {
             attributes.push((k, RowValue::Str(v)));
