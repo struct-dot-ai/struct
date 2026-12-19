@@ -1,7 +1,9 @@
 name: Native wheels and gems
 
-# When Python is selected, callers can merge struct-sdk-native-wheels-* into one directory of 19 wheels.
+# When Python is selected, callers can merge struct-sdk-native-wheels-* into one directory of 19 wheels,
+# or 16 without the Intel Mac wheels on a pull request.
 # When Ruby is selected, struct-sdk-native-gems-${{ github.sha }} contains seven gems and RECEIPT.json.
+# On a pull request the receipt lists x86_64-darwin under unchecked_platforms.
 on:
   workflow_call:
     inputs:
@@ -21,6 +23,9 @@ permissions:
 env:
   RUBY_MINORS: '3.3,3.4,4.0'
   GEM_DIR: sdks/native/ruby
+  # Pull requests skip the Intel Mac jobs. Selected non-PR native runs include them;
+  # native package releases rerun the full suite.
+  INTEL_MAC: ${{ github.event_name != 'pull_request' }}
 
 jobs:
   checks:
@@ -201,7 +206,18 @@ jobs:
       matrix:
         include:
           - { name: macos-arm64, runner: macos-15, arch: '', platform: '' }
-          # Build and test the Intel wheel on Intel hardware.
+    steps: *native-steps
+
+  # Build and test the Intel wheel on Intel hardware.
+  native-macos-intel:
+    name: native (${{ matrix.name }}, ${{ matrix.runner }})
+    needs: [fallback, native]
+    if: toJSON(inputs.python) != 'false' && github.event_name != 'pull_request'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
           - { name: macos-x86_64, runner: macos-15-intel, arch: '', platform: '' }
     steps: *native-steps
 
@@ -295,7 +311,9 @@ jobs:
           EOF
 
   check-dist:
-    needs: [fallback, native, native-macos]
+    needs: [fallback, native, native-macos, native-macos-intel]
+    # The Intel job is skipped on pull requests; the step below then requires the set without it.
+    if: ${{ !cancelled() && !failure() && needs.native-macos.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -312,7 +330,9 @@ jobs:
           path: dist
       - name: Require the exact wheel set
         run: |
-          python .github/scripts/struct_sdk_native_wheels.py check-dist dist
+          skip=()
+          [ "$INTEL_MAC" = true ] || skip=(--skip-platform macosx_11_0_x86_64)
+          python .github/scripts/struct_sdk_native_wheels.py check-dist dist "${skip[@]}"
           python .github/scripts/release_archives.py native dist/*.whl
       - name: Check metadata on every downloaded wheel
         run: |
@@ -433,10 +453,10 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           sh sdks/native/scripts/qualify_platform.sh "$PYTHON"
 
-  qualify-macos:
+  qualify-macos-intel:
     name: qualify (${{ matrix.name }}, ${{ matrix.runner }}, ${{ matrix.python }})
     needs: qualify
-    if: toJSON(inputs.python) != 'false'
+    if: toJSON(inputs.python) != 'false' && github.event_name != 'pull_request'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -666,13 +686,25 @@ jobs:
         # Each Mac checks every minor in turn, each with its own Ruby.
         include:
           - { ruby: all, target: { name: arm64-darwin, runner: macos-15, image: '', expect: native } }
+    steps: *verify-gems-steps
+
+  verify-gems-macos-intel:
+    name: verify (${{ matrix.target.name }}, Ruby ${{ matrix.ruby }})
+    needs: verify-gems
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
           - { ruby: all, target: { name: x86_64-darwin, runner: macos-15-intel, image: '', expect: native } }
     steps: *verify-gems-steps
 
   # An app's lockfile written on a Mac must install unchanged on Linux, frozen as in deployment.
   lockfile:
     name: macOS lockfiles on Linux (${{ matrix.target.runner }} ${{ matrix.target.image }}, Ruby ${{ matrix.ruby }})
-    needs: verify-gems-macos
+    needs: [verify-gems-macos, verify-gems-macos-intel]
+    if: ${{ !cancelled() && !failure() && needs.verify-gems-macos.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 15
     strategy:
@@ -702,7 +734,7 @@ jobs:
       # Bundler 4 locks checksums and refuses an empty one when frozen. A registry's index gives the
       # Mac's `bundle lock` every platform gem's SHA-256; the local source gives none, so they are
       # filled from the gems here, and the frozen install on Linux verifies the gem it picks.
-      - name: Install both Mac lockfiles frozen in separate containers
+      - name: Install each Mac lockfile frozen in its own container
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/public-images
           IMAGE: ruby:${{ matrix.ruby }}-${{ matrix.target.image }}
@@ -734,10 +766,12 @@ jobs:
                 bundle exec ruby /check.rb --expect native'
           }
 
-          # Each container gets a fresh index, app and bundle. Try both Macs even
+          # Each container gets a fresh index, app and bundle. Try every Mac even
           # when the first artifact is missing or its lockfile cannot be prepared.
           failed=0
-          for mac in arm64-darwin x86_64-darwin; do
+          macs=(arm64-darwin)
+          [ "$INTEL_MAC" != true ] || macs+=(x86_64-darwin)
+          for mac in "${macs[@]}"; do
             echo "Checking $mac on $IMAGE"
             if ! check_lock "$mac"; then
               echo "::error::Frozen install check failed for $mac on $IMAGE"
@@ -747,7 +781,8 @@ jobs:
           exit "$failed"
 
   receipt:
-    needs: [ruby-tests, verify-gems, verify-gems-macos, lockfile]
+    needs: [ruby-tests, verify-gems, verify-gems-macos, verify-gems-macos-intel, lockfile]
+    if: ${{ !cancelled() && !failure() && needs.lockfile.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -774,7 +809,11 @@ jobs:
         env:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
-        run: python3 .github/scripts/struct_sdk_native_gem_receipt.py gems checks > gems/RECEIPT.json && cat gems/RECEIPT.json
+        run: |
+          unchecked=()
+          [ "$INTEL_MAC" = true ] || unchecked=(x86_64-darwin)
+          python3 .github/scripts/struct_sdk_native_gem_receipt.py gems checks "${unchecked[@]}" > gems/RECEIPT.json
+          cat gems/RECEIPT.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: struct-sdk-native-gems-${{ github.sha }}

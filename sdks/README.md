@@ -34,11 +34,11 @@ CI passes the scope outputs `native_python` and `native_ruby` to the correspondi
 inputs. A missing output keeps that suite enabled. The workflow and archive unit
 tests run in either case.
 
-For each supported Ruby minor and Linux target, CI installs both the arm64 and
-x86_64 macOS lockfiles frozen in separate containers. Each starts with a fresh
-gem index and bundle. CI attempts both architectures even if one lockfile is
-missing, has an invalid source or fails checksum preparation. Both installs and
-their checks must pass before CI produces the gem receipt.
+For each supported Ruby minor and Linux target, CI installs the macOS lockfiles frozen
+in separate containers: both the arm64 and x86_64 ones, or only arm64 on a pull request.
+Each starts with a fresh gem index and bundle. CI attempts every lockfile it checks even
+if another is missing, has an invalid source or fails checksum preparation. All of those
+installs and their checks must pass before CI produces the gem receipt.
 
 To reduce macOS jobs, Python install checks run in each wheel build job, and Ruby
 install checks run in one separate job per Mac for all supported minors. Each macOS job
@@ -48,4 +48,13 @@ pure-Python fallback wheel, in a fresh environment for each supported Python. Ea
 Python must pick the compiled wheel. One gem job per Mac checks every supported Ruby
 minor in turn, each Ruby with its own gems and Bundler. It keeps going after a failure,
 so one run reports every minor that fails. Linux installs keep one job per interpreter
-or Ruby minor.
+or Ruby minor. Pull requests skip the Intel Mac: its wheel build and install checks,
+Intel native qualification, the Intel gem checks and the x86_64 lockfile. The wheel set
+check then requires exactly the 16 other wheels. The gem receipt still requires all
+seven complete gems, including the Intel one built on Linux, records no installed checks
+for it and lists `x86_64-darwin` under `unchecked_platforms`. Every other run of a
+native suite includes the Intel Mac and all of that suite's checks: all 19 wheels when
+Python is selected, and both lockfiles and the Intel gem checks on every Ruby minor when
+Ruby is selected. These are pushes to main and merge groups when the selector chooses a
+native suite, manual runs and releases. A native package release reruns the full suite.
+A later commit that selects no native suite does not repeat these checks.
