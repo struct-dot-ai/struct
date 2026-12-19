@@ -332,12 +332,23 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   positions without an age cutoff. Confirming an older duplicate leaves the floor unchanged.
 
 With Kafka, the consumer combines the same way, but a group is at most a quarter of 64 MiB and waits
-up to 3 s, closing sooner once one partition's batches in it reach half that partition's window:
-8 batches or 128 KiB. Each partition holds its window of 16 batches and 256 KiB in flight, and each
-batch is answered only after its group's insert, so a group holding a whole window would stop its
-partition until the insert ended. With half, the next group fills while this one is inserted: a
-busy partition closes its groups early, and a quiet one waits for more batches, making fewer
-parts. A group still waiting when its partition's window fills anyway, as when one batch with
+up to 3 s, closing sooner once one partition's batches in it fill that partition's window by
+count (16 batches) or reach half its bytes (128 KiB of the window's 256 KiB). Each batch is
+answered only after its group's insert, so a partition whose whole window is in one group waits
+for that insert before its next batch. Closing at half the window would let the next group fill
+during the insert, but it caps every insert at 8 batches per partition, including while the
+consumer is behind. With the whole window, a busy partition still closes its groups early, a
+quiet one waits for more batches, and inserts are about twice as large in normal running and
+three to four times as large during a backlog. A request waits a little longer for its group,
+and the worst case stays set by the 3 s wait plus the insert. In a cloud benchmark of 135,000
+events per second on 32 partitions, the whole window made 57% fewer inserts than half of it, with
+about 10% fewer disk writes and 10–20% less CPU per event; median visibility rose from 0.55 s to
+1.1 s and the slowest request became visible in about 4 s with either. With ClickHouse's disk
+limited to 30 writes per second for 60 s, the whole window's backlog peaked about half as high and
+in two of three runs shrank while the load continued; with half the window it grew until the load
+stopped in every run.
+
+A group still waiting when its partition's window fills anyway, as when one batch with
 events is followed by batches without any, closes a quarter of its wait (750 ms on Kafka) after
 its earliest batch arrived, or at once if that has passed: no later batch of that partition is
 acknowledged before it, so the partition would otherwise wait out the group's wait. It does not

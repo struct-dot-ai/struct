@@ -76,9 +76,9 @@ pub struct Combine {
     pub keep: usize,
     /// A group also closes once the batches of one source partition in it reach this many, or
     /// their bytes as the source handed them out reach `partition_bytes`. Unbounded without a
-    /// queue. On a queue that holds a window of batches per partition in flight, half of it: the
-    /// group being filled never holds more than half a partition's window, so `wait` can be long
-    /// at low rates without capping a busy partition's batches per second.
+    /// queue. On a queue that holds a window of batches per partition in flight, at most that
+    /// window: a busy partition closes its group once the window is in it instead of waiting out
+    /// `wait`, so `wait` can be long at low rates without capping its batches per second.
     pub partition_batches: usize,
     pub partition_bytes: usize,
 }

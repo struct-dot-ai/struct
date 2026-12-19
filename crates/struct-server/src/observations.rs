@@ -71,14 +71,15 @@ fn failed(what: &str, error: String) -> StartError {
 }
 
 /// How the consumer on Kafka combines: as without Kafka, but a group waits up to 3 s, and closes
-/// sooner once one partition's batches in it reach half the window the consumer holds in flight
-/// per partition ([`run::Window`]). Each batch is answered only after its group's insert, so a
-/// group holding a whole window would stop its partition until the insert ends; with half, the
-/// next group fills while this one is inserted. A busy partition therefore closes its groups early,
-/// and a quiet one waits for more batches, making fewer parts.
+/// sooner once one partition's batches in it fill the window the consumer holds in flight per
+/// partition ([`run::Window`]) by count, or reach half its bytes. Each batch is answered only after
+/// its group's insert, so a partition whose whole window is in one group waits for that insert
+/// before its next batch; in exchange, a busy or backlogged partition makes inserts of a whole
+/// window rather than half of one: fewer, larger inserts, and a backlog that shrinks while load
+/// continues. A quiet partition waits for more batches, making fewer parts.
 const KAFKA_COMBINE: Combine = Combine {
     wait: Duration::from_secs(3),
-    partition_batches: settings::BATCHES_IN_FLIGHT / 2,
+    partition_batches: settings::BATCHES_IN_FLIGHT,
     partition_bytes: settings::BATCH_BYTES_IN_FLIGHT / 2,
     ..Combine::OPEN_SOURCE
 };
