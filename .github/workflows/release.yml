@@ -366,22 +366,50 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Publish through npm trusted publishing and verify content before promotion
+      - name: Publish through npm trusted publishing
         run: |
           set -euo pipefail
           npm --version | node -e 'const [a,b,c]=require("fs").readFileSync(0,"utf8").trim().split(".").map(Number);if(!(a>11||a===11&&(b>5||b===5&&c>=1)))process.exit(1)'
-          spec=$(jq -r '.name + "@" + .version' manifest.json)
-          integrity="sha512-$(openssl dgst -sha512 -binary dist/*.tgz | openssl base64 -A)"
-          name=$(jq -r .name manifest.json)
-          version=$(jq -r .version manifest.json)
-          latest=$(npm view "$name" dist-tags --json --prefer-online | jq -r '.latest // ""')
+          name=$(jq -er .name manifest.json)
+          npm view "$name" dist-tags --json --prefer-online |
+            jq -ce 'select(type == "object") | {latest_before_publish: .latest}' > "$RUNNER_TEMP/before.json"
+          cat "$RUNNER_TEMP/before.json" >> "$GITHUB_STEP_SUMMARY"
           npm publish ./dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
-          for _ in {1..12}; do
-            if [[ "$(npm view "$spec" dist.integrity --prefer-online)" == "$integrity" ]] &&
-                npm view "$name" dist-tags --json --prefer-online | jq -e --arg latest "$latest" --arg v "$version" \
-                  '.candidate == $v and (.latest // "") == $latest'; then exit 0; fi
-            sleep 5
+      - name: Verify the public npm candidate without publishing again
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          name=$(jq -er .name manifest.json)
+          version=$(jq -er .version manifest.json)
+          latest=$(jq -er 'select(has("latest_before_publish")) | .latest_before_publish // ""' "$RUNNER_TEMP/before.json")
+          integrity="sha512-$(openssl dgst -sha512 -binary dist/*.tgz | openssl base64 -A)"
+          archive="https://registry.npmjs.org/$name/-/${name#*/}-$version.tgz"
+          size=$(stat -c %s dist/*.tgz)
+          for attempt in {1..40}; do
+            if metadata=$(npm view "$name@$version" dist.integrity dist.tarball dist-tags --json \
+                --prefer-online --fetch-retries=0 --fetch-timeout=10000); then
+              jq -e --arg digest "$integrity" --arg url "$archive" --arg latest "$latest" '
+                ."dist.integrity" == $digest and ."dist.tarball" == $url and
+                (."dist-tags".latest // "") == $latest' <<< "$metadata" > /dev/null || {
+                echo "::error::Unexpected npm integrity, tarball URL or latest tag. Do not republish."
+                exit 1
+              }
+              if jq -e --arg v "$version" '."dist-tags".candidate == $v' <<< "$metadata" > /dev/null; then
+                if curl -qfsS --max-time 10 --max-filesize "$size" "$archive" -o "$RUNNER_TEMP/registry.tgz"; then
+                  if ! cmp -s dist/*.tgz "$RUNNER_TEMP/registry.tgz"; then
+                    echo "::error::Registry archive differs from the approved candidate. Do not republish."
+                    exit 1
+                  fi
+                  exit 0
+                elif [[ $? == 63 ]]; then
+                  echo "::error::Registry archive exceeds the candidate size. Do not republish."
+                  exit 1
+                fi
+              fi
+            fi
+            if (( attempt < 40 )); then sleep 15; fi
           done
+          echo "::error::npm accepted the upload but readback is incomplete. Verify the retained candidate; do not republish."
           exit 1
 
   pypi:

@@ -288,6 +288,15 @@ impl ClickHouse {
         self.answer(sql, settings).await
     }
 
+    /// The bytes of the statement [`ClickHouse::text`] and [`ClickHouse::text_summarized`] send
+    /// for `sql` with `settings`, after large array parameters move into the request body: what
+    /// ClickHouse's `max_query_size` counts. No request is made.
+    pub fn text_bytes(sql: &str, settings: &[(&str, &str)]) -> usize {
+        let mut query: Vec<(&str, &str)> = ALWAYS.to_vec();
+        query.extend_from_slice(settings);
+        arrays::statement_bytes(sql, &query)
+    }
+
     async fn send(&self, sql: &str, settings: &[(&str, &str)]) -> Result<String, Error> {
         self.answer(sql, settings).await.map(|(body, _)| body)
     }
