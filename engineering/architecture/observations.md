@@ -77,6 +77,18 @@ See `the_validator_matches_only_with_the_current_base` and
 
 Verified by: [runtime.rs](../../crates/struct-api/src/observations/runtime.rs)
 
+The runtime service also supports reads bound to one lifetime of an already authorized scope.
+These reads do not fall back to a synthetic scope when the requested one is missing, archived or
+replaced. The configuration check uses the scope and ready package from the same read. A download
+checks the stored package's scope identity and the scope's current state before returning bytes.
+An existing active scope at revision zero can still return its empty package.
+
+The prepared Go protocol check only recognizes the version and required capabilities in the
+client's headers. It grants no access, and the default runtime policy still does not admit Go.
+See `prepared_go_protocol_requires_the_exact_version_and_all_capabilities` and
+`incarnation_bound_reads_require_an_active_matching_scope`
+([PostgreSQL test](../../crates/struct-store/tests/observations.rs)).
+
 ## OBS-WIRE-1 — Derive encoding identity from canonical bytes
 
 Hash the canonical encoding definition with SHA-256. Compare both its exact bytes and its ID with the

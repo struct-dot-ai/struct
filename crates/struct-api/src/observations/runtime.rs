@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::encoding::hex;
 use super::model::{ArtifactRow, ScopeRow};
+use super::store::RuntimeSnapshot;
 use crate::time::format_datetime;
 
 pub const CLIENT_HEADER: &str = "X-Struct-Client";
@@ -25,6 +26,13 @@ pub const NATIVE_HEADER: &str = "X-Struct-Native";
 pub const CAPABILITIES_HEADER: &str = "X-Struct-Capabilities";
 pub const DELIVERY_HEADER: &str = "X-Struct-Delivery";
 pub const CLIENT_NOT_APPROVED: &str = "client_not_approved";
+pub const GO_CLIENT: &str = "struct-sdk-go";
+const PREPARED_GO_VERSION: &str = "0.0.0";
+const PREPARED_GO_CAPABILITIES: [&str; 3] = [
+    "config:struct-config/1",
+    "artifact:sil-definition/1",
+    "remote-disable",
+];
 /// The disabled descriptor's code, and the artifact route's 403, while the Observations switch is
 /// off.
 pub const OBSERVATIONS_TURNED_OFF: &str = "observations_turned_off";
@@ -324,6 +332,16 @@ pub struct ClientIdentity {
 }
 
 impl ClientIdentity {
+    /// Whether these headers describe the prepared Go protocol, not whether the caller may read.
+    pub fn supports_prepared_go_rules(&self) -> bool {
+        self.client.as_deref() == Some(GO_CLIENT)
+            && self.client_version.as_deref() == Some(PREPARED_GO_VERSION)
+            && self.malformed.is_empty()
+            && PREPARED_GO_CAPABILITIES
+                .iter()
+                .all(|token| self.capabilities.contains(*token))
+    }
+
     fn label(&self) -> String {
         match (&self.client, &self.client_version) {
             (Some(client), Some(version)) => format!("{client}/{version}"),
@@ -706,7 +724,7 @@ impl ClientPolicy {
                 format!("{CLIENT_HEADER} is required for Observation delivery."),
             );
         };
-        if client == "struct-sdk-go" {
+        if client == GO_CLIENT {
             return deny(
                 "client_unknown",
                 "The Go publication enrollment does not enable runtime delivery.".into(),
@@ -1116,6 +1134,30 @@ async fn validate_artifact_payload(artifact: &ArtifactRow, payload: &[u8]) -> Re
     Ok(())
 }
 
+fn is_active_incarnation(scope: &ScopeRow, incarnation: &str) -> bool {
+    scope.incarnation == incarnation && scope.archived_at.is_none()
+}
+
+fn runtime_descriptor(
+    scope_id: &str,
+    scope: ScopeRow,
+    artifact: Option<ArtifactRow>,
+    now: DateTime<Utc>,
+) -> Result<Descriptor, super::error::ObservationError> {
+    let artifact = match artifact {
+        Some(artifact) => artifact,
+        None if scope.head_revision == 0 => empty_artifact(&scope),
+        None => {
+            return Err(super::error::ObservationError::new(
+                503,
+                "configuration_preparing",
+                "The first configuration is still preparing.",
+            ));
+        }
+    };
+    Ok(Descriptor::full(scope_id, &scope, &artifact, now))
+}
+
 impl super::service::Observations {
     /// The refusal for every SDK while the store withholds Observations
     /// ([`super::store::ObservationTx::withheld`]), read fresh on every request.
@@ -1167,35 +1209,45 @@ impl super::service::Observations {
         environment: &str,
         now: DateTime<Utc>,
     ) -> Result<Descriptor, super::error::ObservationError> {
-        let snapshot = {
-            let mut tx = self
-                .store
-                .begin()
-                .await
-                .map_err(configuration_unavailable)?;
-            let snapshot = tx
-                .runtime_snapshot(service, environment)
-                .await
-                .map_err(configuration_unavailable)?;
-            drop(tx);
-            snapshot
-        };
-        let (scope, artifact, server_now) = match snapshot {
-            None => (empty_scope(service, environment, now), None, now),
-            Some(snapshot) => (snapshot.scope, snapshot.artifact, snapshot.now),
-        };
-        let artifact = match artifact {
-            Some(artifact) => artifact,
-            None if scope.head_revision == 0 => empty_artifact(&scope),
-            None => {
-                return Err(super::error::ObservationError::new(
-                    503,
-                    "configuration_preparing",
-                    "The first configuration is still preparing.",
-                ))
-            }
-        };
-        Ok(Descriptor::full(scope_id, &scope, &artifact, server_now))
+        let (scope, artifact, server_now) =
+            match self.runtime_snapshot(service, environment).await? {
+                None => (empty_scope(service, environment, now), None, now),
+                Some(snapshot) => (snapshot.scope, snapshot.artifact, snapshot.now),
+            };
+        runtime_descriptor(scope_id, scope, artifact, server_now)
+    }
+
+    /// Read a descriptor for a particular lifetime of an already authorized scope.
+    /// Missing, archived and replaced scopes return `None`, not a synthetic empty descriptor.
+    pub async fn runtime_config_for_incarnation(
+        &self,
+        scope_id: &str,
+        service: &str,
+        environment: &str,
+        incarnation: &str,
+    ) -> Result<Option<Descriptor>, super::error::ObservationError> {
+        self.runtime_snapshot(service, environment)
+            .await?
+            .filter(|snapshot| is_active_incarnation(&snapshot.scope, incarnation))
+            .map(|snapshot| {
+                runtime_descriptor(scope_id, snapshot.scope, snapshot.artifact, snapshot.now)
+            })
+            .transpose()
+    }
+
+    async fn runtime_snapshot(
+        &self,
+        service: &str,
+        environment: &str,
+    ) -> Result<Option<RuntimeSnapshot>, super::error::ObservationError> {
+        let mut tx = self
+            .store
+            .begin()
+            .await
+            .map_err(configuration_unavailable)?;
+        tx.runtime_snapshot(service, environment)
+            .await
+            .map_err(configuration_unavailable)
     }
 
     /// Note that an approved SDK of `runtime` polls this pair, once per process. Never fails the
@@ -1230,6 +1282,31 @@ impl super::service::Observations {
         artifact_id: &str,
         now: DateTime<Utc>,
     ) -> Result<ArtifactRow, super::error::ObservationError> {
+        self.read_runtime_artifact(service, environment, artifact_id, None, now)
+            .await
+    }
+
+    /// Read a package only for the given active lifetime of an already authorized scope.
+    pub async fn runtime_artifact_for_incarnation(
+        &self,
+        service: &str,
+        environment: &str,
+        artifact_id: &str,
+        incarnation: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ArtifactRow, super::error::ObservationError> {
+        self.read_runtime_artifact(service, environment, artifact_id, Some(incarnation), now)
+            .await
+    }
+
+    async fn read_runtime_artifact(
+        &self,
+        service: &str,
+        environment: &str,
+        artifact_id: &str,
+        incarnation: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<ArtifactRow, super::error::ObservationError> {
         let mut tx = self
             .store
             .begin()
@@ -1241,21 +1318,39 @@ impl super::service::Observations {
                 .await
                 .map_err(configuration_unavailable)?;
             let scope = match snapshot {
-                None => Some(empty_scope(service, environment, now)),
+                None if incarnation.is_none() => Some(empty_scope(service, environment, now)),
                 Some(snapshot)
-                    if snapshot.scope.head_revision == 0 && snapshot.artifact.is_none() =>
+                    if snapshot.scope.head_revision == 0
+                        && snapshot.artifact.is_none()
+                        && incarnation
+                            .is_none_or(|value| is_active_incarnation(&snapshot.scope, value)) =>
                 {
                     Some(snapshot.scope)
                 }
-                Some(_) => None,
+                _ => None,
             };
             scope
                 .map(|scope| empty_artifact(&scope))
                 .filter(|artifact| artifact.id == artifact_id)
         } else {
-            tx.runtime_artifact(service, environment, artifact_id)
+            let artifact = tx
+                .runtime_artifact(service, environment, artifact_id)
                 .await
-                .map_err(configuration_unavailable)?
+                .map_err(configuration_unavailable)?;
+            match (incarnation, artifact) {
+                (Some(incarnation), Some(artifact))
+                    if artifact.scope_incarnation == incarnation
+                        && tx
+                            .scope(&artifact.scope_id)
+                            .await
+                            .map_err(configuration_unavailable)?
+                            .is_some_and(|scope| is_active_incarnation(&scope, incarnation)) =>
+                {
+                    Some(artifact)
+                }
+                (Some(_), _) => None,
+                (None, artifact) => artifact,
+            }
         };
         drop(tx);
         let mut artifact = artifact.ok_or_else(|| {
@@ -1401,6 +1496,32 @@ mod tests {
         let result = policy.evaluate(&identity("struct-sdk-go/0.1.0", None, ""));
         assert!(!result.allowed);
         assert_eq!(result.code, "client_unknown");
+    }
+
+    #[test]
+    fn prepared_go_protocol_requires_the_exact_version_and_all_capabilities() {
+        let capabilities = PREPARED_GO_CAPABILITIES.join(" ");
+        let client = identity("struct-sdk-go/0.0.0", None, &capabilities);
+        assert!(client.supports_prepared_go_rules());
+        assert!(!ClientPolicy::standard().evaluate(&client).allowed);
+        assert!(identity(
+            "struct-sdk-go/0.0.0",
+            None,
+            &format!("{capabilities} extra")
+        )
+        .supports_prepared_go_rules());
+        assert!(!identity("struct-sdk-go/0.0.1", None, &capabilities).supports_prepared_go_rules());
+        assert!(!identity("struct-sdk-go/", None, &capabilities).supports_prepared_go_rules());
+        assert!(!identity("struct-sdk-go/0.0.0", Some("bad"), &capabilities)
+            .supports_prepared_go_rules());
+        for missing in PREPARED_GO_CAPABILITIES {
+            let remaining = PREPARED_GO_CAPABILITIES
+                .into_iter()
+                .filter(|token| *token != missing)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(!identity("struct-sdk-go/0.0.0", None, &remaining).supports_prepared_go_rules());
+        }
     }
 
     #[test]
