@@ -386,9 +386,13 @@ one that died mid-insert, or a running consumer that Kafka removed from the grou
 was unsettled, because it exceeded `max.poll.interval.ms` or lost its broker session for longer
 than the session timeout. Kafka then moves its partitions without waiting for that insert. It can
 also be stored twice when it is sent again more than 300 s after the handover, or when a version
-before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade), or when
-the topic gained partitions so that its key maps elsewhere. Exactness needs a fixed partition
-count; the Kafka guide gives the drain to wait for before more copies read again.
+before batch keys wrote one copy of it unkeyed to another partition (a rolling upgrade), or when the
+topic gained partitions so that its key maps elsewhere. An events insert sent by the Kafka consumer
+of a version before this one, which set no attempt deadline there, and still held between it and
+ClickHouse (by a proxy, for example), can also store a batch twice once it arrives after the new
+version stored the batch again: it carries no deadline, so no startup fence bounds it, and the
+upgrade must make sure it can no longer arrive. Exactness needs a fixed partition count; the Kafka
+guide gives the drain to wait for before more copies read again.
 
 Seeds live in one process. Two servers writing one ClickHouse without Kafka could each store the
 same resent batch, so this holds only where one server writes the table: several copies store a

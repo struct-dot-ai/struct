@@ -186,8 +186,9 @@ What this means for you:
 
 - Data that Struct answered with `200` or `202` is stored, even when the copy that took it dies a
   moment later. It is stored once, except in the Observation event cases below.
-- An Observation batch's events are stored once with one copy of Struct, also across restarts,
-  and with several copies across clean restarts and partitions moving between them, as long as
+- An Observation batch's events are stored once with one copy of Struct, also across restarts
+  of this version (the first start after an upgrade has the exception below), and with several
+  copies across clean restarts and partitions moving between them, as long as
   any copy that sends it again does so within 5 minutes of its storing or while it is among the
   10,000 most recently stored batches. Even with one copy, a batch sent again after both, more
   than 5 minutes later and behind 10,000 newer batches, can be stored twice. With several copies
@@ -208,6 +209,17 @@ What this means for you:
     offset on every partition (`rpk group describe struct-observations` shows a lag of 0), after
     SDKs have stopped retrying what the older copies accepted. Until you can see that, the
     duplicate is possible. Records the older version wrote stay in Kafka and are read as usual.
+  - When you upgrade from an earlier version, an events insert that the earlier version sent and
+    that something between Struct and ClickHouse, such as a proxy or load balancer, still holds can
+    reach ClickHouse after the new version has read the batch again and stored it: the batch is then
+    stored twice, even with one copy. Earlier versions sent these inserts without a deadline, so
+    ClickHouse accepts such a request however late it arrives, and no wait at startup can cover it.
+    Draining the topic does not help either: the batch is already stored again by then. To rule this
+    out, make sure no request from the earlier version can still arrive before the new version
+    starts: stop the earlier version, then wait until anything between it and ClickHouse has
+    answered or dropped its requests, or restart that proxy, so nothing it held is sent on. With
+    Struct connected to ClickHouse directly, nothing outlives the stopped process but inserts
+    ClickHouse is already running, which the new version waits for at startup.
   - The topic `struct-observation-batches` gained partitions while batches were still being sent
     again: a batch's key then maps to another partition, and a retry can reach a copy that never
     saw it. Exactness needs a fixed partition count. To add partitions, run one copy of Struct,
