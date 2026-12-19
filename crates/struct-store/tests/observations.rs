@@ -379,6 +379,93 @@ async fn archive(db: &TestDb) {
     .unwrap();
 }
 
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn incarnation_bound_reads_require_an_active_matching_scope() {
+    async fn refuses(observations: &Observations, artifact_id: &str, incarnation: &str) {
+        assert!(observations
+            .runtime_config_for_incarnation("local", "checkout", "production", incarnation)
+            .await
+            .unwrap()
+            .is_none());
+        let error = observations
+            .runtime_artifact_for_incarnation(
+                "checkout",
+                "production",
+                artifact_id,
+                incarnation,
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "artifact_not_found");
+        assert_eq!(error.status, 404);
+    }
+
+    let db = TestDb::create("obs_incarnation").await;
+    let observations = observations(&db, false).await;
+    let now = chrono::Utc::now();
+    let no_scope = observations
+        .runtime_config("local", "checkout", "production", now)
+        .await
+        .unwrap();
+    refuses(&observations, no_scope.artifact_id().unwrap(), "missing").await;
+
+    let draft = observations
+        .create_draft(&ObservationActor::key("admin"), &request(0))
+        .await
+        .unwrap();
+    let Descriptor::Full {
+        scope,
+        artifact_id: empty_id,
+        revision: 0,
+        ..
+    } = observations
+        .runtime_config("local", "checkout", "production", now)
+        .await
+        .unwrap()
+    else {
+        panic!("a full revision-zero descriptor");
+    };
+    let incarnation = scope["incarnation"].as_str().unwrap();
+    refuses(&observations, &empty_id, "previous").await;
+    let empty = observations
+        .runtime_config_for_incarnation("local", "checkout", "production", incarnation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty.artifact_id(), Some(empty_id.as_str()));
+    let artifact = observations
+        .runtime_artifact_for_incarnation("checkout", "production", &empty_id, incarnation, now)
+        .await
+        .unwrap();
+    assert_eq!(artifact.revision, 0);
+    assert_eq!(artifact.scope_incarnation, incarnation);
+
+    observations.publish(&admin(), &draft.id).await.unwrap();
+    observations.builder().drain().await;
+    let descriptor = observations
+        .runtime_config_for_incarnation("local", "checkout", "production", incarnation)
+        .await
+        .unwrap()
+        .unwrap();
+    let artifact_id = descriptor.artifact_id().unwrap();
+    let scoped = observations
+        .runtime_artifact_for_incarnation("checkout", "production", artifact_id, incarnation, now)
+        .await
+        .unwrap();
+    let unscoped = observations
+        .runtime_artifact("checkout", "production", artifact_id, now)
+        .await
+        .unwrap();
+    assert_eq!(scoped, unscoped);
+    assert_eq!(scoped.revision, 1);
+    refuses(&observations, artifact_id, "previous").await;
+    archive(&db).await;
+    refuses(&observations, artifact_id, incarnation).await;
+    db.finish().await;
+}
+
 /// Whether the suite's one scope is archived, its archive version and its head revision.
 async fn archive_state(db: &TestDb) -> (bool, i64, i64) {
     sqlx::query_as(
