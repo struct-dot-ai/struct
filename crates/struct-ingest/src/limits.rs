@@ -191,4 +191,56 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_ne!(runs[0], here);
     }
+
+    #[tokio::test]
+    async fn a_cancelled_request_keeps_its_permit_until_the_blocking_work_ends() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let waiter = tokio::spawn(on_task_or_blocking(
+            (),
+            MAX,
+            MAX,
+            permit,
+            |_| None::<()>,
+            move |_, permit| {
+                started_tx.send(()).unwrap();
+                gate_rx.recv().unwrap();
+                ((), permit)
+            },
+        ));
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the blocking work starts");
+
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(
+            permits.clone().try_acquire_owned().is_err(),
+            "the permit stays with the blocking work after its waiter is cancelled"
+        );
+
+        gate_tx.send(()).unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(10), permits.clone().acquire_owned())
+            .await
+            .expect("the permit returns once the blocking work ends")
+            .unwrap();
+        let (made, _) = on_task_or_blocking(
+            (),
+            MAX,
+            MAX,
+            back,
+            |_| Some("on task"),
+            |_, permit| ("blocking", permit),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made, "on task");
+    }
 }
