@@ -25,8 +25,9 @@ use super::model::{
     DraftChange, ObservationActor, ObservationExpiry, ObservationPublication, OverlayRow, ScopeRow,
     Target,
 };
-use super::publication::{store_failure, turned_off, PreviewRule, Publisher};
+use super::publication::{busy, store_failure, turned_off, PreviewRule, Publisher};
 use super::request::{CreateDraftRequest, RequestOperation};
+use super::restriction::Restriction;
 use super::service::{
     draft_archive_version, load_draft, read_configuration, record_change, require_archive_version,
     ConfigurationReadError, Observations, MAX_DOCUMENT_BYTES,
@@ -971,6 +972,27 @@ impl PreviewRule for StillFits<'_> {
     }
 }
 
+/// What a stop by a publisher restricted to its reviews checks under the scope's lock: the overlay
+/// it ends is still the preview it was asked to stop.
+struct GenuinePreview<'a> {
+    scope_id: &'a str,
+    preview_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl PreviewRule for GenuinePreview<'_> {
+    async fn check(&self, tx: &mut dyn ObservationTx) -> Result<bool, Failure> {
+        let overlay = tx
+            .overlay(self.scope_id, self.preview_id)
+            .await
+            .map_err(store_failure)?;
+        if overlay.is_none_or(|overlay| overlay.preview_id.as_deref() != Some(self.preview_id)) {
+            return Err(not_found().into());
+        }
+        Ok(true)
+    }
+}
+
 /// A preview's place in the list: its state now and when its counts can be final.
 #[allow(clippy::too_many_arguments)]
 fn summary(
@@ -1126,6 +1148,7 @@ impl Observations {
                 compiled,
                 true,
                 Some(source_archive_version),
+                publisher.restriction.as_ref().and_then(Restriction::review),
             )
             .await?;
         let mut publication = None;
@@ -1459,9 +1482,28 @@ impl Observations {
             document: None,
             operations: vec![RequestOperation::EndOverlay],
         };
-        let outcome = match self.create_draft(&publisher.actor, &request).await {
-            Ok(draft) => self.publish(publisher, &draft.id).await,
-            Err(failure) => Err(failure),
+        let outcome = match publisher.restriction.as_ref().and_then(Restriction::review) {
+            None => match self.create_draft(&publisher.actor, &request).await {
+                Ok(draft) => self.publish(publisher, &draft.id).await,
+                Err(failure) => Err(failure),
+            },
+            Some(review) => {
+                match self
+                    .create_reviewed_draft(&publisher.actor, &request, review)
+                    .await
+                {
+                    Ok(draft) => {
+                        let rule = GenuinePreview {
+                            scope_id: &scope.id,
+                            preview_id,
+                        };
+                        self.publish_checked(publisher, &draft.id, Some(&rule))
+                            .await
+                            .and_then(|found| found.ok_or_else(|| busy().into()))
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
         };
         match outcome {
             Ok(publication) => {

@@ -21,6 +21,7 @@ use super::model::{
     ObservationPublicationStatus, ObservationRow, ObservationState, OverlayRow, PublicationRow,
     ScopeRow,
 };
+use super::restriction::{self, Restriction};
 use super::service::{
     check_api_key_draft_operations, draft_archive_version, read_configuration, record_change,
     require_archive_version, ConfigurationReadError, Observations,
@@ -41,9 +42,12 @@ pub struct Publisher {
     /// own add-only drafts and changes only overlays it published, found by its actor
     /// ([`ObservationActor::same_actor`]).
     pub api_key: bool,
+    /// A limit a caller embedding this crate puts on a publisher it vouches for
+    /// ([`Restriction`]); the routes never set one.
+    pub restriction: Option<Restriction>,
 }
 
-fn busy() -> ObservationError {
+pub(super) fn busy() -> ObservationError {
     ObservationError::new(
         503,
         "publication_busy",
@@ -59,12 +63,13 @@ fn forbidden() -> ObservationError {
     )
 }
 
-/// Where a draft's validation holds the review another writer of the store pinned it to:
-/// `{"scopeIncarnation", "validUntil", ...}`, the scope's incarnation it was reviewed in and the
-/// review's deadline, if it has one. This crate writes no pin; its publication honours one.
-const REVIEW_PIN: &str = "agentReview";
+/// Where a draft's validation holds the review it was created for: `{"scopeIncarnation",
+/// "validUntil", ...}`, the scope's incarnation it was reviewed in and the review's deadline, if it
+/// has one. A draft created for a [`restriction::DraftReview`] keeps one, and so may a draft another
+/// writer of the store made; a publication honours either.
+pub(super) const REVIEW_PIN: &str = "agentReview";
 
-fn pinned(draft: &DraftRow) -> bool {
+pub(super) fn pinned(draft: &DraftRow) -> bool {
     draft.validation.get(REVIEW_PIN).is_some()
 }
 
@@ -78,6 +83,22 @@ fn require_person_for_review(
         return Err(forbidden());
     }
     Ok(())
+}
+
+/// What a publisher may publish, checked under every lock after the caller and before the receipt
+/// lookup: a publisher restricted to its reviews only its own reviewed drafts
+/// ([`Restriction::Reviewed`]), and any other a pinned draft only as a person.
+fn require_publishable(
+    publisher: &Publisher,
+    draft: Option<&DraftRow>,
+    previewing: bool,
+) -> Result<(), Failure> {
+    match &publisher.restriction {
+        Some(Restriction::Reviewed(_)) => {
+            restriction::require_own_review(draft, &publisher.actor, previewing)
+        }
+        _ => Ok(require_person_for_review(publisher, draft)?),
+    }
 }
 
 /// A draft pinned to a review publishes only while the review still describes the scope: the
@@ -323,7 +344,7 @@ impl Observations {
             .map_err(|_| busy())?
             .map_err(|_| busy())?,
         };
-        if publisher.api_key {
+        if publisher.api_key || publisher.restriction == Some(Restriction::OwnAdditions) {
             self.check_draft_rule(publisher, draft_id).await?;
         }
         let result = self.attempt_publish(publisher, draft_id, rule).await;
@@ -339,8 +360,9 @@ impl Observations {
         Ok(Some(result))
     }
 
-    /// Refuse a draft an API key may never publish, before any lock or receipt lookup: the receipt
-    /// of someone else's publication of it must not be handed over.
+    /// Refuse a draft an API key, or a publisher restricted to its own additions, may never
+    /// publish, before any lock or receipt lookup: the receipt of someone else's publication of it
+    /// must not be handed over.
     async fn check_draft_rule(&self, publisher: &Publisher, draft_id: &str) -> Result<(), Failure> {
         let unavailable = |error: StoreError| {
             tracing::error!(%error, "Observation draft read failed before publication");
@@ -354,6 +376,12 @@ impl Observations {
         let draft = tx.draft(draft_id).await.map_err(unavailable)?;
         drop(tx);
         let draft = draft.ok_or_else(draft_not_found)?;
+        if publisher.restriction == Some(Restriction::OwnAdditions) {
+            restriction::require_own_additions(&draft, &publisher.actor)?;
+        }
+        if !publisher.api_key {
+            return Ok(());
+        }
         if !ObservationActor::same_actor(draft.creator().as_ref(), &publisher.actor) {
             return Err(ObservationError::new(
                 403,
@@ -381,7 +409,10 @@ impl Observations {
             Err(Stop::Failure(Failure::Observation(error))) => {
                 // Another caller may have published this very draft while this one prepared
                 // outside the locks: its receipt answers, after the caller is checked again.
-                match self.original_receipt(publisher, draft_id).await {
+                match self
+                    .original_receipt(publisher, draft_id, rule.is_some())
+                    .await
+                {
                     Ok(Some(original)) => Ok(Some(original)),
                     Ok(None) => Err(error.into()),
                     Err(failure) => Err(failure),
@@ -395,6 +426,7 @@ impl Observations {
         &self,
         publisher: &Publisher,
         draft_id: &str,
+        previewing: bool,
     ) -> Result<Option<ObservationPublication>, Failure> {
         let mut tx = self.store.begin().await.map_err(store_failure)?;
         tx.set_lock_timeout(self.config.lock_timeout_ms)
@@ -402,7 +434,7 @@ impl Observations {
             .map_err(store_failure)?;
         self.authorize(tx.as_mut(), publisher).await?;
         let draft = tx.draft(draft_id).await.map_err(store_failure)?;
-        require_person_for_review(publisher, draft.as_ref())?;
+        require_publishable(publisher, draft.as_ref(), previewing)?;
         let original = tx
             .publication_for_draft(draft_id)
             .await
@@ -443,7 +475,7 @@ impl Observations {
                 .map_err(store_failure)?;
             self.authorize(tx.as_mut(), publisher).await?;
             let draft = tx.draft(draft_id).await.map_err(store_failure)?;
-            require_person_for_review(publisher, draft.as_ref())?;
+            require_publishable(publisher, draft.as_ref(), rule.is_some())?;
             if let Some(original) = tx
                 .publication_for_draft(draft_id)
                 .await
@@ -818,7 +850,7 @@ impl Observations {
             .await
             .map_err(store_failure)?;
         self.authorize(tx.as_mut(), publisher).await?;
-        require_person_for_review(publisher, Some(draft))?;
+        require_publishable(publisher, Some(draft), rule.is_some())?;
         if let Some(original) = tx
             .publication_for_draft(&draft.id)
             .await
@@ -874,6 +906,9 @@ impl Observations {
                 }
             }
         }
+        if publisher.restriction == Some(Restriction::OwnAdditions) {
+            restriction::require_not_removed(tx.as_mut(), draft, operations).await?;
+        }
         if let Some(rule) = rule {
             if !rule.check(tx.as_mut()).await? {
                 return Err(Stop::Unprepared);
@@ -887,6 +922,18 @@ impl Observations {
         .await?;
         require_current_review(draft, &scope, state.head_revision, state.now)?;
         let projected = project(draft, operations, &state)?;
+        let reviewed = matches!(publisher.restriction, Some(Restriction::Reviewed(_)));
+        if reviewed && rule.is_none() {
+            restriction::require_first_publishers(
+                tx.as_mut(),
+                draft,
+                operations,
+                &state,
+                &projected,
+                &publisher.actor,
+            )
+            .await?;
+        }
         if projected.effective.values().any(|item| {
             item.versions
                 .iter()
@@ -950,6 +997,10 @@ impl Observations {
         if pinned(draft) {
             let now = tx.now().await.map_err(store_failure)?;
             require_current_review(draft, &scope, state.head_revision, now)?;
+        }
+        if reviewed {
+            self.authorize(tx.as_mut(), publisher).await?;
+            require_publishable(publisher, Some(draft), rule.is_some())?;
         }
         let revision = tx
             .allocate_revision(&scope.id)
@@ -1506,6 +1557,7 @@ mod tests {
             actor: actor.clone(),
             key_id: "admin".into(),
             api_key: false,
+            restriction: None,
         };
         let request = request::create_draft(Some(&json!({
             "serviceName": "checkout", "environment": "test", "target": { "kind": "baseline" },
@@ -1610,6 +1662,7 @@ mod tests {
             actor: person,
             key_id: "session-ada".into(),
             api_key: false,
+            restriction: None,
         };
         (
             service.publish(&publisher, "pinned").await,
@@ -1654,6 +1707,7 @@ mod tests {
                     actor: person,
                     key_id: "session-ada".into(),
                     api_key: false,
+                    restriction: None,
                 },
                 &draft,
                 &operations_of(&draft).unwrap(),

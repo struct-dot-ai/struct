@@ -153,6 +153,7 @@ async fn stop(with: &Observations, service: &str, environment: &str, id: &str) {
         actor: ObservationActor::key("admin"),
         key_id: "admin".into(),
         api_key: false,
+        restriction: None,
     };
     with.publish(&publisher, &draft.id).await.unwrap();
 }
