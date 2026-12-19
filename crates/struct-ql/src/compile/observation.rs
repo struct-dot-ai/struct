@@ -64,6 +64,9 @@ const MAX_SPAN_FIELD_STATES: usize = 128;
 /// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
 /// values sit in the numbered slot columns.
 const HEAD_FIELDS: usize = 8;
+/// A record's `TailStates` when no read encoding has a field after the eighth: the read then names
+/// no tail column, so it also runs on tables created before the tail columns existed.
+const NO_TAIL_STATES: &str = "CAST([], 'Array(UInt8)')";
 /// A statement a typed read makes longer than this is built again with its attributes read from
 /// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
 /// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
@@ -1349,8 +1352,13 @@ fn states_at_sql(
             )
         })
         .collect();
+    let tail_states = if tails.iter().any(|tail| *tail > 0) {
+        format!("{row}.o_TailStates")
+    } else {
+        NO_TAIL_STATES.to_string()
+    };
     let values = format!(
-        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({row}.o_TailStates, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
+        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({tail_states}, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
         head.join(", "),
         encoding_numbers(&heads, at, arrays),
         encoding_numbers(&tails, at, arrays),
@@ -2278,8 +2286,11 @@ impl<'c> TypedRead<'c> {
 
     fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
         let encodings = self.metadata_encodings();
-        let any =
-            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))");
+        let any = if self.tail() {
+            format!("({row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates))")
+        } else {
+            format!("({row}.o_StatePack != 0)")
+        };
         if self.wide_fields() {
             // The attributes' positions and entry lengths are lists of numbers: the map exists
             // when one has a state, within the limit.
@@ -2533,10 +2544,29 @@ impl<'c> TypedRead<'c> {
         )
     }
 
+    /// Whether a read encoding has a field after the eighth. Only such a read names the tail
+    /// columns.
+    fn tail(&self) -> bool {
+        self.encodings
+            .iter()
+            .any(|e| e.fields.iter().any(|f| f.position >= HEAD_FIELDS))
+    }
+
+    /// The row's `TailStates`, or [`NO_TAIL_STATES`] when the read has no tail.
+    fn tail_states(&self, row: &str) -> String {
+        if self.tail() {
+            format!("{row}.o_TailStates")
+        } else {
+            NO_TAIL_STATES.to_string()
+        }
+    }
+
     fn inner(&self, view: &str, raw_columns: &[&str], where_: &[String]) -> String {
         let slots: BTreeSet<String> = self.encodings.iter().flat_map(|e| e.slots()).collect();
+        let tail = self.tail();
         let cols: Vec<String> = raw_columns
             .iter()
+            .filter(|c| tail || **c != "TailStates")
             .map(|c| c.to_string())
             .chain(
                 SLOT_COLUMNS
@@ -3032,7 +3062,7 @@ impl<'c> TypedRead<'c> {
             "toUInt8(r.o_TraceFlags) AS TraceFlags".into(),
             "r.o_EncodingId AS EncodingId".into(),
             "r.o_StatePack AS StatePack".into(),
-            "r.o_TailStates AS TailStates".into(),
+            format!("{} AS TailStates", self.tail_states("r")),
             "r.o_BindingId AS BindingId".into(),
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
@@ -3362,8 +3392,9 @@ impl<'c> TypedRead<'c> {
             );
         }
         if needed.contains("SpanAttributes") {
-            single.push("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates)] AS Contributed".into());
-            grouped.push("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), r.o_TailStates))) AS Contributed".into());
+            let tail_states = self.tail_states("r");
+            single.push(format!("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states})] AS Contributed"));
+            grouped.push(format!("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion), {tail_states}))) AS Contributed"));
             needed.insert("ObservationIds".into());
         }
         single.extend(self.resource_cols(needed, &|x: &str| x.to_string()));
