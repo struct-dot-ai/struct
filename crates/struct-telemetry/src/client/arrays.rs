@@ -53,11 +53,16 @@ pub struct External {
 /// none. Every array of a known type moves, however large.
 pub fn external(sql: &str, pairs: &[(&str, &str)]) -> Option<External> {
     let mut columns = Vec::new();
-    let statement = rewrite(sql, pairs, &mut columns);
+    let mut kept = Vec::new();
+    let statement = rewrite(sql, pairs, &mut columns, &mut kept);
     if columns.is_empty() {
         return None;
     }
-    let (moved, settings, row) = table(pairs, &columns);
+    let (mut moved, settings, row) = table(pairs, &columns);
+    // A parameter the statement still names is sent as well.
+    for index in kept {
+        moved[index] = false;
+    }
     Some(External {
         statement,
         moved,
@@ -135,6 +140,43 @@ fn table(
     (moved, settings, row.join("\t"))
 }
 
+/// Whether `value` is one whole array literal: its opening `[` closes at its last byte, outside
+/// quoted text. Anything else is sent as it is, for ClickHouse to accept or refuse.
+fn whole_array(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                b'\'' | b'"' | b'`' => quote = Some(c),
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i == bytes.len() - 1;
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The pair and type of a generated array placeholder `{name:Type}` at the start of `text`, and
 /// its length; None for any other text or a parameter that is not an array literal.
 fn placeholder<'a>(text: &'a str, pairs: &[(&str, &str)]) -> Option<(usize, &'a str, usize)> {
@@ -144,9 +186,12 @@ fn placeholder<'a>(text: &'a str, pairs: &[(&str, &str)]) -> Option<(usize, &'a 
     else {
         return None;
     };
-    let index = pairs.iter().position(|(key, value)| {
-        key.strip_prefix("param_") == Some(name) && value.starts_with('[')
-    })?;
+    let index = pairs
+        .iter()
+        .position(|(key, _)| key.strip_prefix("param_") == Some(name))?;
+    if !pairs[index].1.starts_with('[') {
+        return None;
+    }
     Some((index, kind, parameter.len() + 2))
 }
 
@@ -176,7 +221,13 @@ fn pieces<'a>(text: &'a str, pairs: &[(&str, &str)]) -> Option<(Vec<usize>, &'a 
 
 /// Replace generated array placeholders, never quoted text. A repeated use reads the same column.
 /// Only an ordinal and a known type enter the SQL or the external table description.
-fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], columns: &mut Vec<Column<'a>>) -> String {
+/// `kept` gets the pairs of placeholders left as they are.
+fn rewrite<'a>(
+    sql: &'a str,
+    pairs: &[(&str, &str)],
+    columns: &mut Vec<Column<'a>>,
+    kept: &mut Vec<usize>,
+) -> String {
     let mut statement = String::with_capacity(sql.len());
     let mut start = 0;
     let bytes = sql.as_bytes();
@@ -215,6 +266,13 @@ fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], columns: &mut Vec<Column<'a
             i += 1;
             continue;
         };
+        // A parameter that is not one whole array stays where it is, and so does every piece
+        // joined with it.
+        if indexes.iter().any(|&index| !whole_array(pairs[index].1)) {
+            kept.extend(indexes);
+            i += length;
+            continue;
+        }
         let column = match columns.iter().position(|(c, _)| *c == indexes) {
             Some(column) => column,
             None => {
@@ -286,7 +344,12 @@ mod tests {
             "{untouched}WHERE NOT has({{xs:Array(String)}}, TraceId) AND has({{xs:Array(String)}}, ServiceName)"
         );
         let mut columns = Vec::new();
-        let actual = rewrite(&sql, &[("param_xs", "['item']")], &mut columns);
+        let actual = rewrite(
+            &sql,
+            &[("param_xs", "['item']")],
+            &mut columns,
+            &mut Vec::new(),
+        );
         assert_eq!(columns, [(vec![0], "Array(String)")]);
         assert_eq!(
             actual,
@@ -317,6 +380,39 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_that_is_not_one_whole_array_is_sent_as_it_is() {
+        // Over 48 KiB, so it would not fit in the URL, and open with no closing bracket.
+        let items: Vec<String> = (0..12_000).map(|n| n.to_string()).collect();
+        let unclosed = format!("[{}", items.join(","));
+        let closed_early = format!("[{}]]", items.join(","));
+        let quoted = "['a]', 'b\\'c]']".to_string();
+        assert!(whole_array(&quoted));
+        assert!(!whole_array(&unclosed));
+        assert!(!whole_array(&closed_early));
+        assert!(!whole_array("['a]"));
+        let whole = format!("[{}]", items.join(","));
+        for bad in [&unclosed, &closed_early] {
+            let pairs = [("param_p0", bad.as_str()), ("param_p1", whole.as_str())];
+            assert!(!fits(&pairs));
+            let alone = "SELECT has({p0:Array(UInt64)}, x)";
+            assert_eq!(external(alone, &pairs), None);
+            assert_eq!(statement_bytes(alone, &pairs), alone.len());
+            // Every piece joined with it stays too; a whole array used elsewhere still moves.
+            let joined = "SELECT arrayConcat({p0:Array(UInt64)}, {p1:Array(UInt64)}), \
+                          has({p1:Array(UInt64)}, x)";
+            let moved = external(joined, &pairs).unwrap();
+            assert_eq!(
+                moved.statement,
+                "SELECT arrayConcat({p0:Array(UInt64)}, {p1:Array(UInt64)}), \
+                 has(identity((SELECT a0 FROM _struct_arrays)), x)"
+            );
+            // The whole array is read from the table and still sent for the joined use.
+            assert_eq!(moved.moved, [false, false]);
+            assert!(!moved.joins_pieces);
+        }
+    }
+
+    #[test]
     fn a_split_array_moves_as_the_one_array_its_pieces_make() {
         let pairs = [
             ("param_p0", "[1,2]"),
@@ -332,7 +428,7 @@ mod tests {
                    {p2:Array(UInt64)}), notarrayConcat({p2:Array(UInt64)}), \
                    arrayConcat({p2:Array(UInt64)}, {p4:Array(String)}), {n:UInt64}";
         let mut columns = Vec::new();
-        let actual = rewrite(sql, &pairs, &mut columns);
+        let actual = rewrite(sql, &pairs, &mut columns, &mut Vec::new());
         assert_eq!(
             actual,
             "SELECT transform(x, identity((SELECT a0 FROM _struct_arrays)), [1], 0), \

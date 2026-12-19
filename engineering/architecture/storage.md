@@ -301,7 +301,10 @@ times over: with the pieces, the reads of 16,384 encodings below planned in 260 
 unfiltered read of 32,768 needed 641 MiB, past the reader's 500 MB `max_memory_usage`. The monitor
 evaluator sends a read's parameters as clickhouse-connect does, as form fields once they pass 4,096
 characters, but a read whose statement joins split pieces, or binds an array longer than 96 KiB,
-sends its arrays in the same one external table, every other parameter as a form field. As form
+sends its arrays in the same one external table, every other parameter as a form field. Only a
+parameter that is one whole array literal moves: one whose opening bracket closes at its end,
+outside quoted text. Any other parameter stays where the statement names it and is sent as it is,
+for ClickHouse to accept or refuse, and so does every piece joined with it. As form
 fields, its reads of 16,384 encodings were refused or past the memory limit: raw reads planned in
 about 1 GB and each-new-row checks in 2.2 GB, and a read filtered by `EXISTS` bound a set of
 encoding numbers of 147 KB, past ClickHouse's 128 KiB form field; at 32,768 an each-new-row check
@@ -373,6 +376,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `the_statement_bytes_are_those_sent_after_large_arrays_move_into_the_body`,
 `every_moved_array_shares_one_external_table_however_many_there_are`,
 `a_split_array_moves_as_the_one_array_its_pieces_make`,
+`a_parameter_that_is_not_one_whole_array_is_sent_as_it_is`,
 `a_split_array_goes_whole_in_one_external_table_and_other_form_reads_as_before`,
 `a_split_string_array_reads_back_as_the_whole_array_sent_as_a_form_field`,
 `arrays_moved_beside_a_split_one_read_back_as_form_fields_do`,
