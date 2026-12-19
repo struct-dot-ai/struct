@@ -473,7 +473,11 @@ See `fields_after_the_eighth_go_to_the_tail_up_to_121`.
 
 Verified by: [typed.rs](../../crates/struct-observations/src/typed.rs)
 
-See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused`.
+See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused` and
+`wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_in_clickhouse`: two wide
+batches arriving together are stored in one RowBinary insert beside the narrow batch's Native
+insert, each position once, and a lost answer to the joined insert acknowledges neither batch until
+the insert sent again is answered.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 

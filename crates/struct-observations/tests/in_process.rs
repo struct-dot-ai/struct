@@ -7904,6 +7904,192 @@ fn unusable_wide_events(seed: u8, widths: &[usize]) -> (Vec<u8>, Vec<String>, Ve
     )
 }
 
+/// The combined writer, as the open-source consumer runs it: two batches with fields after the
+/// eighth, holding null, cut and missing tail fields, arrive together with a narrow batch. The two
+/// wide batches are stored in one RowBinary insert of both batches' rows as written, the narrow one
+/// in its own `Native` insert, each position once with exact head and tail values and states, and
+/// each batch acknowledged once stored. When the answer to a joined wide insert is lost after
+/// ClickHouse stored it, neither batch is acknowledged until a second attempt is answered, and
+/// nothing is stored twice; a batch delivered again stores nothing more, and the whole 16 MiB
+/// budget is free once the consumer drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_in_clickhouse() {
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+    const BUDGET: usize = 16 << 20;
+    const KIB: usize = BUDGET / 1024;
+
+    let direct = store_settings("joined_wide");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    let db = direct.database.clone();
+    observation_tables(&admin).await;
+    let columns = EVENT_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    admin
+        .select(&format!("DROP TABLE {db}.observation_events SYNC"))
+        .await
+        .unwrap();
+    admin
+        .select(&format!(
+            "CREATE TABLE {db}.observation_events ({columns}, \
+             IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
+        ))
+        .await
+        .unwrap();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                endpoint,
+                ..direct.clone()
+            },
+            5,
+            BUDGET,
+        )
+        .unwrap()
+        .combining(waiting(Duration::from_millis(500)).within(BUDGET)),
+        catalogs: CatalogCache::default(),
+    });
+    let (_stand, stand_endpoint) = stand().await;
+
+    const FIRST: &[usize] = &[8, 9, 121];
+    const SECOND: &[usize] = &[121, 8, 9, 121];
+    const NARROW: &[usize] = &[8, 8];
+    let (_, definitions, _) = unusable_wide_events(0, FIRST);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let (sender, source) = channel(1 << 24);
+    let consumer = consume_knowing(
+        &stand_endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed.clone(),
+        std::future::pending(),
+        &known,
+    );
+    let rows = |seed: u8| {
+        let (admin, db) = (&admin, &db);
+        async move {
+            admin
+                .select(&format!(
+                    "SELECT Int1, Float1, Bools, Str1, StatePack, TailStates, TailInts, \
+                     TailFloats, TailBools, TailStrs FROM {db}.observation_events \
+                     WHERE BatchSeed = unhex(repeat('{seed:02x}', 16)) \
+                     ORDER BY Position FORMAT TSV"
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let inserts = || {
+        let (admin, db) = (&admin, &db);
+        async move {
+            admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+            admin
+                .select(&format!(
+                    "SELECT if(position(query, 'FORMAT Native') > 0, 'Native', \
+                     if(position(query, 'FORMAT RowBinaryWithNamesAndTypes') > 0, 'RowBinary', \
+                     '?')), written_rows FROM system.query_log WHERE type = 'QueryFinish' \
+                     AND query_kind = 'Insert' \
+                     AND position(query, '`{db}`.`observation_events`') > 0 \
+                     ORDER BY event_time_microseconds FORMAT TSV"
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let check = |seed: u8, widths: &'static [usize]| {
+        let rows = &rows;
+        let admin = &admin;
+        async move {
+            let (_, _, expected) = unusable_wide_events(seed, widths);
+            assert_eq!(stored_rows(admin, seed).await, once_each(widths.len()));
+            assert_eq!(
+                rows(seed).await.lines().collect::<Vec<_>>(),
+                expected,
+                "{seed}"
+            );
+        }
+    };
+
+    // Two wide batches and a narrow one together: one RowBinary insert of the seven wide rows,
+    // one Native insert of the two narrow ones.
+    let (a, _, _) = unusable_wide_events(0x71, FIRST);
+    let (b, _, _) = unusable_wide_events(0x72, SECOND);
+    let (n, _, _) = unusable_wide_events(0x73, NARROW);
+    assert_eq!(checked_with(&n, &known).event_columns(), EVENT_COLUMNS);
+    let acks = [
+        sender.send(a.clone(), 1_800_000_000_000).await.unwrap(),
+        sender.send(b, 1_800_000_000_000).await.unwrap(),
+        sender.send(n, 1_800_000_000_000).await.unwrap(),
+    ];
+    for ack in acks {
+        assert_eq!(within(ack).await, Ok(()));
+    }
+    check(0x71, FIRST).await;
+    check(0x72, SECOND).await;
+    check(0x73, NARROW).await;
+    let mut sent = inserts()
+        .await
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    sent.sort();
+    assert_eq!(sent, ["Native\t2", "RowBinary\t7"]);
+
+    // The answer to the next joined wide insert is lost after ClickHouse stored it: neither batch
+    // is acknowledged until the insert sent again is answered, and each row is stored once.
+    relay.arm(1);
+    let c_ack = tokio::spawn(
+        sender
+            .send(unusable_wide_events(0x74, FIRST).0, 1_800_000_000_000)
+            .await
+            .unwrap(),
+    );
+    let d_ack = tokio::spawn(
+        sender
+            .send(unusable_wide_events(0x75, SECOND).0, 1_800_000_000_000)
+            .await
+            .unwrap(),
+    );
+    until(|| relay.holding() == 1).await;
+    assert_eq!(stored_rows(&admin, 0x74).await, once_each(FIRST.len()));
+    assert_eq!(stored_rows(&admin, 0x75).await, once_each(SECOND.len()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!c_ack.is_finished() && !d_ack.is_finished());
+    relay.release(false);
+    assert_eq!(within(c_ack).await.unwrap(), Ok(()));
+    assert_eq!(within(d_ack).await.unwrap(), Ok(()));
+    check(0x74, FIRST).await;
+    check(0x75, SECOND).await;
+
+    // The first batch delivered again stores nothing more.
+    let again = sender.send(a, 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(again).await, Ok(()));
+    check(0x71, FIRST).await;
+
+    drop(sender);
+    within(consumer).await.unwrap();
+    until(|| free_kib(&typed.clickhouse, KIB) == KIB).await;
+    let all = inserts().await;
+    assert!(!all.contains('?'), "{all}");
+    writeln!(
+        std::io::stdout().lock(),
+        "joined wide batches: inserts (format, rows) in order:\n{all}"
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 /// The writer without a combiner, the one the consumer on Kafka runs: a mixed batch of 8-, 9- and
 /// 121-field events with null, cut and missing tail fields goes through the real loop to the store
 /// suite's ClickHouse as one whole RowBinary insert naming the tail columns. A refused first insert
