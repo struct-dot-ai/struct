@@ -488,9 +488,10 @@ jobs:
           jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
             '.revision == $sha and .tag == $tag' manifest.json
       - run: sudo apt-get update -qq && sudo apt-get install -y skopeo
-      - name: Copy one verified index to both registries without promoting latest
+      - name: Copy one verified index to both registries and move its release tags
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
           HUB: ${{ vars.DOCKERHUB_REPOSITORY }}
           HUB_USER: ${{ vars.DOCKERHUB_USER }}
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -498,13 +499,15 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$HUB" =~ ^[a-z0-9_-]+/struct$ ]]
+          [[ "$PRERELEASE" == false ]]
           auth="$RUNNER_TEMP/registry.json"
           trap 'unlink "$auth"' EXIT
           echo "$HUB_TOKEN" | skopeo login --authfile "$auth" --username "$HUB_USER" --password-stdin docker.io
           echo "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           digest=$(jq -r .index manifest.json)
+          repos=(ghcr.io/struct-dot-ai/struct "docker.io/$HUB")
           pending=()
-          for repo in ghcr.io/struct-dot-ai/struct "docker.io/$HUB"; do
+          for repo in "${repos[@]}"; do
             target="docker://$repo:$VERSION"
             if skopeo inspect --authfile "$auth" --raw "$target" > existing.json 2> failure; then
               echo "${digest#sha256:}  existing.json" | sha256sum -c -
@@ -516,7 +519,32 @@ jobs:
           # Both destinations have been inspected before writing either one.
           for target in "${pending[@]}"; do
             skopeo copy --authfile "$auth" --all --preserve-digests oci-archive:dist/struct.oci "$target"
+          done
+          # latest and <major>.<minor> follow the highest stable version, so an older
+          # hotfix moves only its own series. A rerun copies only tags that differ.
+          published=()
+          for repo in "${repos[@]}"; do
+            moving=$(skopeo list-tags --authfile "$auth" "docker://$repo" | jq -r --arg v "$VERSION" '
+              def parse: split(".") | map(tonumber);
+              ($v | parse) as $mine
+              | ([.Tags[] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) | parse] + [$mine]) as $all
+              | (if ($all | max) == $mine then ["latest"] else [] end)
+                + (if ([$all[] | select(.[0:2] == $mine[0:2])] | max) == $mine
+                   then ["\($mine[0]).\($mine[1])"] else [] end)
+              | .[]')
+            published+=("docker://$repo:$VERSION")
+            for tag in $moving; do
+              target="docker://$repo:$tag"
+              current=$(skopeo inspect --authfile "$auth" --raw "$target" 2> /dev/null | sha256sum) || true
+              if [[ "${current%% *}" != "${digest#sha256:}" ]]; then
+                skopeo copy --authfile "$auth" --all --preserve-digests oci-archive:dist/struct.oci "$target"
+              fi
+              published+=("$target")
+            done
+          done
+          for target in "${published[@]}"; do
             skopeo inspect --authfile "$auth" --raw "$target" > published.json
+            echo "$target"
             echo "${digest#sha256:}  published.json" | sha256sum -c -
           done
 

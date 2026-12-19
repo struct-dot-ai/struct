@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -305,6 +306,7 @@ class ReleaseOutcome(unittest.TestCase):
                     RUNNER_TEMP=tmp,
                     HUB="example/struct",
                     VERSION="1.0.0",
+                    PRERELEASE="false",
                     GH_TOKEN="example",
                     HUB_TOKEN="example",
                     HUB_USER="user",
@@ -316,6 +318,141 @@ class ReleaseOutcome(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn(b"FAILED", run.stdout)
             self.assertFalse((root / "copied").exists())
+
+
+class ImageTags(unittest.TestCase):
+    """Run the image writer against a file-backed registry: one file per tag holds its index."""
+
+    REGISTRY = textwrap.dedent(
+        """
+        skopeo() {
+          local command=$1 ref; shift
+          ref=${*: -1}; ref=${ref#docker://}
+          case $command in
+            login) cat > /dev/null; touch "$2" ;;
+            list-tags)
+              [[ -d "registry/$ref" ]] || { echo 'repository name not known' >&2; return 1; }
+              ls "registry/$ref" | jq -R . | jq -s '{Tags: .}' ;;
+            inspect)
+              [[ -f "registry/${ref%:*}/${ref##*:}" ]] || { echo 'manifest unknown' >&2; return 1; }
+              cat "registry/${ref%:*}/${ref##*:}" ;;
+            copy)
+              mkdir -p "registry/${ref%:*}"
+              cp dist/index.json "registry/${ref%:*}/${ref##*:}"
+              if [[ "$ref" == *":${IGNORE_WRITE:-none}" ]]; then echo stale > "registry/${ref%:*}/${ref##*:}"; fi
+              echo "$ref" >> copies ;;
+          esac
+        }
+        """
+    )
+    REPOS = ("ghcr.io/struct-dot-ai/struct", "docker.io/example/struct")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "dist").mkdir()
+        self.program = textwrap.dedent(
+            WORKFLOW.split("  image:\n")[1].split("  outcome:\n")[0].split("run: |\n")[-1]
+        )
+
+    def tags(self, repo):
+        folder = self.root / "registry" / repo
+        return {p.name: p.read_text() for p in folder.iterdir()} if folder.exists() else {}
+
+    def publish(self, version, image=None, prerelease="false", ignore_write="none"):
+        index = json.dumps({"manifests": [], "image": image or version})
+        (self.root / "dist/index.json").write_text(index)
+        digest = "sha256:" + hashlib.sha256(index.encode()).hexdigest()
+        (self.root / "manifest.json").write_text(json.dumps({"index": digest}))
+        (self.root / "copies").unlink(missing_ok=True)
+        result = subprocess.run(
+            ["bash", "-c", self.REGISTRY + self.program],
+            cwd=self.root,
+            env=dict(
+                os.environ, RUNNER_TEMP=str(self.root), HUB="example/struct", VERSION=version,
+                PRERELEASE=prerelease, IGNORE_WRITE=ignore_write, GH_TOKEN="example", HUB_TOKEN="example", HUB_USER="user",
+                GITHUB_ACTOR="user",
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        copies = (self.root / "copies").read_text().split() if (self.root / "copies").exists() else []
+        return result, index, copies
+
+    def assert_tags(self, expected):
+        for repo in self.REPOS:
+            self.assertEqual(self.tags(repo), expected, repo)
+
+    def test_releases_move_latest_and_their_series_to_the_highest_version(self):
+        result, first, copies = self.publish("0.1.0")
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_tags({"0.1.0": first, "0.1": first, "latest": first})
+        self.assertEqual(result.stdout.count("published.json: OK"), 6)
+
+        result, second, _ = self.publish("0.1.1")
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_tags({"0.1.0": first, "0.1.1": second, "0.1": second, "latest": second})
+
+        result, minor, _ = self.publish("0.10.0")
+        self.assertEqual(result.returncode, 0, result)
+        # A hotfix to an older series moves only that series, never latest.
+        result, hotfix, _ = self.publish("0.1.5")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.count("published.json: OK"), 4)
+        # Versions compare as numbers: 0.9.1 is older than 0.10.0.
+        result, older, _ = self.publish("0.9.1")
+        self.assertEqual(result.returncode, 0, result)
+        self.assert_tags({
+            "0.1.0": first, "0.1.1": second, "0.10.0": minor, "0.1.5": hotfix, "0.9.1": older,
+            "0.1": hotfix, "0.9": older, "0.10": minor, "latest": minor,
+        })
+        # A late release below its series' highest version leaves the series tag alone.
+        result, late, _ = self.publish("0.1.2")
+        self.assertEqual(result.returncode, 0, result)
+        for repo in self.REPOS:
+            self.assertEqual(self.tags(repo)["0.1.2"], late)
+            self.assertEqual(self.tags(repo)["0.1"], hotfix)
+            self.assertEqual(self.tags(repo)["latest"], minor)
+
+    def test_a_rerun_copies_nothing_and_still_verifies_every_tag(self):
+        self.publish("0.1.0")
+        result, first, copies = self.publish("0.1.0")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(copies, [])
+        self.assertEqual(result.stdout.count("published.json: OK"), 6)
+        self.assert_tags({"0.1.0": first, "0.1": first, "latest": first})
+
+    def test_a_rerun_finishes_moving_tags_a_failed_run_left_behind(self):
+        self.publish("0.1.0")
+        _, second, _ = self.publish("0.1.1")
+        latest = self.root / "registry" / self.REPOS[1] / "latest"
+        latest.write_text("stale")
+        result, _, copies = self.publish("0.1.1")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(copies, [self.REPOS[1] + ":latest"])
+        self.assertEqual(latest.read_text(), second)
+
+    def test_the_readback_checks_every_moved_tag(self):
+        for tag in ("0.1.0", "0.1", "latest"):
+            with self.subTest(tag=tag):
+                shutil.rmtree(self.root / "registry", ignore_errors=True)
+                result, _, _ = self.publish("0.1.0", ignore_write=tag)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("FAILED", result.stdout)
+
+    def test_a_prerelease_or_an_occupied_version_writes_nothing(self):
+        result, _, copies = self.publish("0.1.0", prerelease="true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(copies, [])
+        self.assert_tags({})
+        _, first, _ = self.publish("0.1.0")
+        result, _, copies = self.publish("0.1.0", image="different bytes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILED", result.stdout)
+        self.assertEqual(copies, [])
+        self.assert_tags({"0.1.0": first, "0.1": first, "latest": first})
 
 
 class Archive(unittest.TestCase):
