@@ -110,7 +110,7 @@ pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -
 /// Which pairs move into [`TABLE`]'s `columns`, the table's settings and its one row. Each column
 /// keeps its arrays' escaped TabSeparated spelling, the same as the bound parameters', so a tab or
 /// newline inside a string never ends it; a column of several arrays holds their items in order,
-/// in one array.
+/// in one array. An empty piece, `[]` or only whitespace between its brackets, adds no item.
 fn table(
     pairs: &[(&str, &str)],
     columns: &[Column<'_>],
@@ -129,7 +129,11 @@ fn table(
                 let (_, value) = pairs.get(index)?;
                 value.strip_prefix('[')?.strip_suffix(']')
             })
-            .filter(|items| !items.is_empty())
+            .filter(|items| {
+                !items
+                    .trim_matches(|c: char| c.is_ascii_whitespace())
+                    .is_empty()
+            })
             .collect();
         row.push(format!("[{}]", items.join(",")));
     }
@@ -456,7 +460,27 @@ mod tests {
         );
         assert_eq!(moved.row, "[1,2,3]\t['a\\\tb','c']\t[3]\t['c']");
         assert!(moved.joins_pieces);
-        let single = external("SELECT has({p3:Array(String)}, x)", &pairs).unwrap();
+        // Whitespace-only pieces first, between and last add no item; quoted whitespace stays.
+        let pairs = [
+            ("param_e0", "[ ]"),
+            ("param_e1", "[  ]"),
+            ("param_n", "[1, 2]"),
+            ("param_s0", "[ ]"),
+            ("param_s1", "[' ', ' a ']"),
+        ];
+        let sql = "SELECT arrayConcat({e0:Array(UInt64)}, {n:Array(UInt64)}), \
+                   arrayConcat({n:Array(UInt64)}, {e1:Array(UInt64)}, {n:Array(UInt64)}), \
+                   arrayConcat({n:Array(UInt64)}, {e0:Array(UInt64)}), \
+                   arrayConcat({e0:Array(UInt64)}, {e1:Array(UInt64)}), \
+                   arrayConcat({s0:Array(String)}, {s1:Array(String)})";
+        let moved = external(sql, &pairs).unwrap();
+        assert_eq!(moved.row, "[1, 2]\t[1, 2,1, 2]\t[1, 2]\t[]\t[' ', ' a ']");
+        assert_eq!(moved.moved, [true; 5]);
+        let single = external(
+            "SELECT has({p3:Array(String)}, x)",
+            &[("param_p3", "['c']")],
+        )
+        .unwrap();
         assert!(!single.joins_pieces);
         assert_eq!(external("SELECT {n:UInt64}", &pairs), None);
     }

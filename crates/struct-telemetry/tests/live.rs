@@ -392,6 +392,64 @@ async fn a_migration_that_stopped_part_way_runs_again_to_the_end() {
     drop_database(&database).await;
 }
 
+/// Array parameters too large for the URL travel in the request's external table, the pieces of a
+/// split array as the one array they make. Empty pieces spelled with only whitespace between their
+/// brackets, first, between others and last, add no item, and a group of only empty pieces reads
+/// as an empty array, as when the same statement's parameters fit in the URL.
+#[tokio::test]
+#[ignore]
+async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_make() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Joined {
+        first: Vec<u64>,
+        middle: Vec<u64>,
+        last: Vec<u64>,
+        none: Vec<u64>,
+        strings: Vec<String>,
+    }
+    let sql = "SELECT arrayConcat({e0:Array(UInt64)}, {n:Array(UInt64)}) AS first, \
+               arrayConcat({n:Array(UInt64)}, {e1:Array(UInt64)}, {n:Array(UInt64)}) AS middle, \
+               arrayConcat({n:Array(UInt64)}, {e2:Array(UInt64)}) AS last, \
+               arrayConcat({e0:Array(UInt64)}, {e1:Array(UInt64)}, {e2:Array(UInt64)}) AS none, \
+               arrayConcat({s0:Array(String)}, {s1:Array(String)}) AS strings";
+    let clickhouse = clickhouse();
+    for count in [3u64, 12_000] {
+        let numbers: Vec<u64> = (0..count).map(|n| n * 7 % 1_000_003).collect();
+        let spelled = format!(
+            "[{}]",
+            numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let settings = [
+            ("param_e0", "[ ]"),
+            ("param_e1", "[  ]"),
+            ("param_e2", "[ ]"),
+            ("param_n", spelled.as_str()),
+            ("param_s0", "[ ]"),
+            ("param_s1", "[' ', ' a ']"),
+        ];
+        // The large array does not fit in the URL, so every array moves into the table.
+        let moves = count > 3;
+        assert_eq!(ClickHouse::text_bytes(sql, &settings) != sql.len(), moves);
+        let rows: Vec<Joined> = clickhouse.rows(sql, &settings).await.unwrap();
+        let twice = [numbers.clone(), numbers.clone()].concat();
+        assert_eq!(
+            rows,
+            [Joined {
+                first: numbers.clone(),
+                middle: twice,
+                last: numbers.clone(),
+                none: Vec::new(),
+                strings: vec![" ".into(), " a ".into()],
+            }],
+            "{count} numbers"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn an_insert_sent_again_is_stored_once() {

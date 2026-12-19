@@ -304,7 +304,8 @@ characters, but a read whose statement joins split pieces, or binds an array lon
 sends its arrays in the same one external table, every other parameter as a form field. Only a
 parameter that is one whole array literal moves: one whose opening bracket closes at its end,
 outside quoted text. Any other parameter stays where the statement names it and is sent as it is,
-for ClickHouse to accept or refuse, and so does every piece joined with it. As form
+for ClickHouse to accept or refuse, and so does every piece joined with it. An empty piece, `[]`
+or only whitespace between its brackets, adds no item to the array it joins. As form
 fields, its reads of 16,384 encodings were refused or past the memory limit: raw reads planned in
 about 1 GB and each-new-row checks in 2.2 GB, and a read filtered by `EXISTS` bound a set of
 encoding numbers of 147 KB, past ClickHouse's 128 KiB form field; at 32,768 an each-new-row check
@@ -377,6 +378,7 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `every_moved_array_shares_one_external_table_however_many_there_are`,
 `a_split_array_moves_as_the_one_array_its_pieces_make`,
 `a_parameter_that_is_not_one_whole_array_is_sent_as_it_is`,
+`empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_make`,
 `a_split_array_goes_whole_in_one_external_table_and_other_form_reads_as_before`,
 `a_split_string_array_reads_back_as_the_whole_array_sent_as_a_form_field`,
 `arrays_moved_beside_a_split_one_read_back_as_form_fields_do`,
