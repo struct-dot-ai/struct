@@ -51,9 +51,26 @@ export class LongText extends Issue {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
+/** Room for the UTF-8 of any text `asString` keeps: at most `STRING_LIMIT` bytes. */
+const scratch = new saved.Uint8Array(STRING_LIMIT);
+const scratchBuffer = scratch.buffer;
+
+/**
+ * A new string with `text`'s content, through UTF-8, so a value never keeps the app's string (or
+ * a larger string it is a slice of) alive. Text that fits is encoded into one reused buffer, which
+ * saves allocating an array per string.
+ */
 export function ownText(text: string): string {
+  if (text.length <= STRING_LIMIT) {
+    const { read, written } = saved.apply(saved.textEncodeInto, encoder, [text, scratch]) as { read: number; written: number };
+    if (read === text.length) return scratchText(written);
+  }
   const bytes = saved.apply(saved.textEncode, encoder, [text]) as Uint8Array;
   return saved.apply(saved.textDecode, decoder, [bytes]) as string;
+}
+
+function scratchText(written: number): string {
+  return saved.apply(saved.textDecode, decoder, [new saved.Uint8Array(scratchBuffer, 0, written)]) as string;
 }
 
 /**
@@ -215,6 +232,12 @@ export function asBool(value: unknown): unknown {
 
 export function asString(value: unknown): unknown {
   if (typeof value !== 'string') return settle(value);
+  if (saved.stringIsWellFormed !== undefined && saved.apply(saved.stringIsWellFormed, value, []) === true) {
+    // No lone surrogate: encoding into `STRING_LIMIT` bytes stops where the scan below would, and
+    // decoding those bytes makes the copy, in one pass over the text.
+    const { read, written } = saved.apply(saved.textEncodeInto, encoder, [value, scratch]) as { read: number; written: number };
+    return read === value.length ? scratchText(written) : new LongText(scratchText(written));
+  }
   let at = 0, bytes = 0;
   while (at < value.length) {
     const code = saved.uncurriedCharCodeAt(value, at);

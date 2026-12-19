@@ -8,17 +8,20 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { attachReaction, classifyAsyncReturn, Ending, isPlainPromise } from '../../src/observations/runtime/async-ending.js';
 import { hexBytes } from '../../src/observations/runtime/core/codec.js';
 import { Core } from '../../src/observations/runtime/core/core.js';
+import { blank } from '../../src/observations/runtime/primordials.js';
 import {
   BLOCKED,
   BOOL,
   compilePath,
   INT,
   LIMIT,
+  LongText,
   MISMATCH,
   MISSING,
   type Root,
   type Scope,
   STRING,
+  STRING_LIMIT,
   typed,
   WITHHELD,
 } from '../../src/observations/runtime/core/values.js';
@@ -206,6 +209,57 @@ describe('value reads', () => {
     expect(read(scope([-(2n ** 63n)]))).toBe(-(2n ** 63n));
     expect(read(scope([2n ** 63n]))).toBe(LIMIT);
     expect(read(scope([2 ** 53]))).toBe(MISMATCH);
+  });
+});
+
+describe('captured text', () => {
+  const asText = (value: unknown): unknown => typed(compilePath(ARG, []), STRING)(scope([value]));
+
+  it('keeps text up to the byte limit whole, cuts longer text at a character, and refuses a lone surrogate before the cut', () => {
+    const whole = 'é'.repeat(STRING_LIMIT / 2);
+    expect(asText(whole)).toBe(whole);
+    expect(asText('')).toBe('');
+    // 2,047 two-byte characters then a four-byte pair: the pair would pass the limit, so it is cut.
+    const long = asText('é'.repeat(STRING_LIMIT / 2 - 1) + '😀' + 'x');
+    expect(long).toBeInstanceOf(LongText);
+    expect((long as LongText).prefix).toBe('é'.repeat(STRING_LIMIT / 2 - 1));
+    // Invalid text: the field's state 7, whichever check finds it.
+    expect(asText('a\ud800b')).toMatchObject({ state: 7, present: true });
+    expect(asText('a\udc00\ud800')).toMatchObject({ state: 7, present: true });
+    // A lone surrogate past the limit is outside the kept prefix.
+    const prefix = asText('x'.repeat(STRING_LIMIT) + '\ud800');
+    expect((prefix as LongText).prefix).toBe('x'.repeat(STRING_LIMIT));
+  });
+});
+
+describe('per-call arrays', () => {
+  it('blank arrays hold own elements, so filling them runs no setter an app put on Array.prototype or Object.prototype', () => {
+    const ran: string[] = [];
+    const saved: [object, string, PropertyDescriptor | undefined][] = [];
+    for (const target of [Array.prototype, Object.prototype]) {
+      for (const key of ['0', '1', '2']) {
+        saved.push([target, key, Object.getOwnPropertyDescriptor(target, key)]);
+        Object.defineProperty(target, key, {
+          configurable: true,
+          get: () => (ran.push(`get ${key}`), undefined),
+          set: () => ran.push(`set ${key}`),
+        });
+      }
+    }
+    let list: unknown[];
+    try {
+      list = blank(3);
+      for (let i = 0; i < 3; i++) list[i] = i * 2;
+    } finally {
+      for (const [target, key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(target, key, descriptor);
+        else delete (target as Record<string, unknown>)[key];
+      }
+    }
+    expect(ran).toEqual([]);
+    expect(list).toEqual([0, 2, 4]);
+    expect(Object.keys(list)).toEqual(['0', '1', '2']);
+    expect(blank(0)).toEqual([]);
   });
 });
 
