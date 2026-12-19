@@ -2,7 +2,8 @@
 //! reqwest's URI length even before reaching ClickHouse. Ordinary multipart fields also have a
 //! size limit. A file part is a ClickHouse external table, scoped to this one request. All large
 //! arrays of a request share one table, a column each in its single row, so a request sends the
-//! same few form fields however many arrays a large catalog binds.
+//! same few form fields however many arrays a large catalog binds. An array the compiler split
+//! into pieces moves as one column, the whole array.
 
 use reqwest::multipart::{Form, Part};
 use reqwest::RequestBuilder;
@@ -12,7 +13,9 @@ const INLINE_BYTES: usize = 48 * 1024;
 /// Stay below the HTTP form parser's field limit. ClickHouse concatenates repeated query fields.
 const QUERY_BYTES: usize = 64 * 1024;
 /// The external table that carries the moved arrays.
-const TABLE: &str = "_struct_arrays";
+pub const TABLE: &str = "_struct_arrays";
+/// The file name its form part carries, which makes the part an external table.
+pub const TABLE_FILE: &str = "arrays.tsv";
 
 /// Bound percent encoding (one to three bytes per byte) without first allocating a huge URL.
 fn fits(pairs: &[(&str, &str)]) -> bool {
@@ -28,60 +31,152 @@ fn fits(pairs: &[(&str, &str)]) -> bool {
     size + 2 * escaped <= INLINE_BYTES
 }
 
-/// The statement as [`post`] sends `sql` with `pairs`, with the type of each pair it moves into an
-/// external table; None when it sends `sql` as it is, its parameters in the URL.
-fn moved<'a>(sql: &'a str, pairs: &[(&str, &str)]) -> Option<(String, Vec<Option<&'a str>>)> {
+/// One column of [`TABLE`]: the pairs whose arrays it holds, in order, and their type.
+type Column<'a> = (Vec<usize>, &'a str);
+
+/// A request's array parameters as one external table, [`TABLE`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct External {
+    /// The statement, reading each moved array from its column.
+    pub statement: String,
+    /// Whether each pair moved into the table; the others go as they did.
+    pub moved: Vec<bool>,
+    /// The table's format and structure, for the request's URL.
+    pub settings: Vec<(String, String)>,
+    /// The table's one row, the form part named [`TABLE`] with the file name [`TABLE_FILE`].
+    pub row: String,
+    /// Whether a column holds an array the statement joined from pieces with `arrayConcat`.
+    pub joins_pieces: bool,
+}
+
+/// `sql` with `pairs` once its generated array placeholders read [`TABLE`]; None when it names
+/// none. Every array of a known type moves, however large.
+pub fn external(sql: &str, pairs: &[(&str, &str)]) -> Option<External> {
+    let mut columns = Vec::new();
+    let statement = rewrite(sql, pairs, &mut columns);
+    if columns.is_empty() {
+        return None;
+    }
+    let (moved, settings, row) = table(pairs, &columns);
+    Some(External {
+        statement,
+        moved,
+        settings,
+        row,
+        joins_pieces: columns.iter().any(|(indexes, _)| indexes.len() > 1),
+    })
+}
+
+/// [`external`], when `pairs` would not fit in the URL; None when [`post`] sends `sql` as it is,
+/// its parameters in the URL.
+fn moved(sql: &str, pairs: &[(&str, &str)]) -> Option<External> {
     if fits(pairs) {
         return None;
     }
-    let mut types = vec![None; pairs.len()];
-    let statement = rewrite(sql, pairs, &mut types);
-    (!types.iter().all(Option::is_none)).then_some((statement, types))
+    external(sql, pairs)
 }
 
 /// The bytes of the statement [`post`] sends for `sql` with `pairs`: what ClickHouse's
 /// `max_query_size` counts.
 pub(super) fn statement_bytes(sql: &str, pairs: &[(&str, &str)]) -> usize {
-    moved(sql, pairs).map_or(sql.len(), |(statement, _)| statement.len())
+    moved(sql, pairs).map_or(sql.len(), |moved| moved.statement.len())
 }
 
 pub(super) fn post(request: RequestBuilder, sql: &str, pairs: &[(&str, &str)]) -> RequestBuilder {
-    let Some((statement, types)) = moved(sql, pairs) else {
+    let Some(moved) = moved(sql, pairs) else {
         return request.query(pairs).body(sql.to_owned());
     };
 
     let mut form = Form::new();
-    for chunk in statement.as_bytes().chunks(QUERY_BYTES) {
+    for chunk in moved.statement.as_bytes().chunks(QUERY_BYTES) {
         form = form.part("query", Part::bytes(chunk.to_vec()));
     }
-    let (settings, row) = external(pairs, &types);
-    form = form.part(TABLE, Part::text(row).file_name("arrays.tsv"));
+    form = form.part(TABLE, Part::text(moved.row).file_name(TABLE_FILE));
+    let settings: Vec<(&str, &str)> = pairs
+        .iter()
+        .zip(&moved.moved)
+        .filter(|(_, moved)| !**moved)
+        .map(|(pair, _)| *pair)
+        .chain(moved.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .collect();
     request.query(&settings).multipart(form)
 }
 
-/// The URL settings of a request whose arrays of a known type move into [`TABLE`], and that
-/// table's one row. Each array keeps its escaped TabSeparated spelling, the same as the bound
-/// parameter's, so a tab or newline inside a string never ends its column.
-fn external(pairs: &[(&str, &str)], types: &[Option<&str>]) -> (Vec<(String, String)>, String) {
-    let mut settings = Vec::new();
-    let mut columns = Vec::new();
+/// Which pairs move into [`TABLE`]'s `columns`, the table's settings and its one row. Each column
+/// keeps its arrays' escaped TabSeparated spelling, the same as the bound parameters', so a tab or
+/// newline inside a string never ends it; a column of several arrays holds their items in order,
+/// in one array.
+fn table(
+    pairs: &[(&str, &str)],
+    columns: &[Column<'_>],
+) -> (Vec<bool>, Vec<(String, String)>, String) {
+    let mut moved = vec![false; pairs.len()];
+    let mut structure = Vec::new();
     let mut row = Vec::new();
-    for (index, (&(key, value), kind)) in pairs.iter().zip(types).enumerate() {
-        if let Some(kind) = kind {
-            columns.push(format!("a{index} {kind}"));
-            row.push(value);
-        } else {
-            settings.push((key.to_owned(), value.to_owned()));
-        }
+    for (ordinal, (indexes, kind)) in columns.iter().enumerate() {
+        structure.push(format!("a{ordinal} {kind}"));
+        let items: Vec<&str> = indexes
+            .iter()
+            .filter_map(|&index| {
+                if let Some(flag) = moved.get_mut(index) {
+                    *flag = true;
+                }
+                let (_, value) = pairs.get(index)?;
+                value.strip_prefix('[')?.strip_suffix(']')
+            })
+            .filter(|items| !items.is_empty())
+            .collect();
+        row.push(format!("[{}]", items.join(",")));
     }
-    settings.push((format!("{TABLE}_format"), "TabSeparated".to_owned()));
-    settings.push((format!("{TABLE}_structure"), columns.join(", ")));
-    (settings, row.join("\t"))
+    let settings = vec![
+        (format!("{TABLE}_format"), "TabSeparated".to_owned()),
+        (format!("{TABLE}_structure"), structure.join(", ")),
+    ];
+    (moved, settings, row.join("\t"))
 }
 
-/// Replace generated array placeholders, never quoted text. A repeated use reads the same table.
+/// The pair and type of a generated array placeholder `{name:Type}` at the start of `text`, and
+/// its length; None for any other text or a parameter that is not an array literal.
+fn placeholder<'a>(text: &'a str, pairs: &[(&str, &str)]) -> Option<(usize, &'a str, usize)> {
+    let parameter = text.strip_prefix('{')?.split_once('}')?.0;
+    let Some((name, kind @ ("Array(String)" | "Array(UInt64)" | "Array(Float64)"))) =
+        parameter.split_once(':')
+    else {
+        return None;
+    };
+    let index = pairs.iter().position(|(key, value)| {
+        key.strip_prefix("param_") == Some(name) && value.starts_with('[')
+    })?;
+    Some((index, kind, parameter.len() + 2))
+}
+
+/// `arrayConcat(` of placeholders of one type at the start of `text`, as the compiler splits a
+/// long array: their pairs, the type and the call's length. ClickHouse folds the concatenation of
+/// constants while it analyzes a statement, holding every piece and the whole as values many
+/// times their size, so the pieces travel as the one array they make.
+fn pieces<'a>(text: &'a str, pairs: &[(&str, &str)]) -> Option<(Vec<usize>, &'a str, usize)> {
+    const CALL: &str = "arrayConcat(";
+    let mut rest = text.strip_prefix(CALL)?;
+    let mut indexes = Vec::new();
+    let mut kind = None;
+    loop {
+        let (index, piece, length) = placeholder(rest, pairs)?;
+        if kind.is_some_and(|kind| kind != piece) {
+            return None;
+        }
+        kind = Some(piece);
+        indexes.push(index);
+        rest = rest.get(length..)?;
+        if let Some(after) = rest.strip_prefix(')') {
+            return Some((indexes, kind?, text.len() - after.len()));
+        }
+        rest = rest.strip_prefix(", ")?;
+    }
+}
+
+/// Replace generated array placeholders, never quoted text. A repeated use reads the same column.
 /// Only an ordinal and a known type enter the SQL or the external table description.
-fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], types: &mut [Option<&'a str>]) -> String {
+fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], columns: &mut Vec<Column<'a>>) -> String {
     let mut statement = String::with_capacity(sql.len());
     let mut start = 0;
     let bytes = sql.as_bytes();
@@ -100,48 +195,51 @@ fn rewrite<'a>(sql: &'a str, pairs: &[(&str, &str)], types: &mut [Option<&'a str
                 i += sql[i + 2..].find("*/").map_or(bytes.len() - i, |n| n + 4);
                 continue;
             }
-            b'{' => {}
+            b'{' | b'a' => {}
             _ => {
                 i += 1;
                 continue;
             }
         }
-        let open = i;
-        i += 1;
-        let Some((parameter, _)) = sql[i..].split_once('}') else {
-            break;
+        let identifier = |c: char| c.is_alphanumeric() || c == '_';
+        let found = if bytes[i] == b'a' {
+            if sql[..i].ends_with(identifier) {
+                None
+            } else {
+                pieces(&sql[i..], pairs)
+            }
+        } else {
+            placeholder(&sql[i..], pairs).map(|(index, kind, length)| (vec![index], kind, length))
         };
-        let Some((name, kind @ ("Array(String)" | "Array(UInt64)" | "Array(Float64)"))) =
-            parameter.split_once(':')
-        else {
+        let Some((indexes, kind, length)) = found else {
+            i += 1;
             continue;
         };
-        let Some(index) = pairs.iter().position(|(key, value)| {
-            key.strip_prefix("param_") == Some(name) && value.starts_with('[')
-        }) else {
-            continue;
+        let column = match columns.iter().position(|(c, _)| *c == indexes) {
+            Some(column) => column,
+            None => {
+                columns.push((indexes, kind));
+                columns.len() - 1
+            }
         };
-        types[index] = Some(kind);
-        i += parameter.len() + 1;
-        let before = &sql[start..open];
+        let before = &sql[start..i];
+        i += length;
         // Struct QL compares TraceId, a non-nullable String, by exact membership. Build a set
         // once instead of making has() scan the entire array for each log or span.
         const TRACE: &str = ", TraceId)";
         if let Some(head) = before.strip_suffix("has(").filter(|head| {
-            kind == "Array(String)"
-                && sql[i..].starts_with(TRACE)
-                && !head.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            kind == "Array(String)" && sql[i..].starts_with(TRACE) && !head.ends_with(identifier)
         }) {
             statement.push_str(head);
             statement.push_str(&format!(
-                "(TraceId IN (SELECT arrayJoin(a{index}) FROM {TABLE}))"
+                "(TraceId IN (SELECT arrayJoin(a{column}) FROM {TABLE}))"
             ));
             i += TRACE.len();
         } else {
             statement.push_str(before);
             // Keep the array a scalar even on the right of IN, where a bare subquery
             // would instead mean a set containing one array.
-            statement.push_str(&format!("identity((SELECT a{index} FROM {TABLE}))"));
+            statement.push_str(&format!("identity((SELECT a{column} FROM {TABLE}))"));
         }
         start = i;
     }
@@ -187,9 +285,9 @@ mod tests {
         let sql = format!(
             "{untouched}WHERE NOT has({{xs:Array(String)}}, TraceId) AND has({{xs:Array(String)}}, ServiceName)"
         );
-        let mut types = [None];
-        let actual = rewrite(&sql, &[("param_xs", "['item']")], &mut types);
-        assert_eq!(types, [Some("Array(String)")]);
+        let mut columns = Vec::new();
+        let actual = rewrite(&sql, &[("param_xs", "['item']")], &mut columns);
+        assert_eq!(columns, [(vec![0], "Array(String)")]);
         assert_eq!(
             actual,
             format!(
@@ -204,15 +302,66 @@ mod tests {
         let names: Vec<String> = (0..2_000).map(|n| format!("param_p{n}")).collect();
         let mut pairs: Vec<(&str, &str)> = vec![("database", "telemetry")];
         pairs.extend(names.iter().map(|name| (name.as_str(), "['a\\\tb']")));
-        let mut types = vec![Some("Array(String)"); pairs.len()];
-        types[0] = None;
-        let (settings, row) = external(&pairs, &types);
-        assert_eq!(settings.len(), 3);
-        assert_eq!(settings[0], ("database".to_owned(), "telemetry".to_owned()));
-        assert_eq!(settings[1].0, "_struct_arrays_format");
-        let structure = &settings[2].1;
-        assert!(structure.starts_with("a1 Array(String), a2 Array(String), "));
-        assert!(structure.ends_with(", a2000 Array(String)"));
+        let columns: Vec<Column<'_>> = (1..pairs.len())
+            .map(|index| (vec![index], "Array(String)"))
+            .collect();
+        let (moved, settings, row) = table(&pairs, &columns);
+        assert_eq!(moved.iter().filter(|moved| !**moved).count(), 1);
+        assert!(!moved[0]);
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].0, "_struct_arrays_format");
+        let structure = &settings[1].1;
+        assert!(structure.starts_with("a0 Array(String), a1 Array(String), "));
+        assert!(structure.ends_with(", a1999 Array(String)"));
         assert_eq!(row.split("']\t['").count(), 2_000);
+    }
+
+    #[test]
+    fn a_split_array_moves_as_the_one_array_its_pieces_make() {
+        let pairs = [
+            ("param_p0", "[1,2]"),
+            ("param_p1", "[]"),
+            ("param_p2", "[3]"),
+            ("param_p3", "['a\\\tb']"),
+            ("param_p4", "['c']"),
+            ("param_n", "7"),
+        ];
+        let sql = "SELECT transform(x, arrayConcat({p0:Array(UInt64)}, {p1:Array(UInt64)}, \
+                   {p2:Array(UInt64)}), [1], 0), has(arrayConcat({p3:Array(String)}, \
+                   {p4:Array(String)}), TraceId), arrayConcat({p0:Array(UInt64)}, {p1:Array(UInt64)}, \
+                   {p2:Array(UInt64)}), notarrayConcat({p2:Array(UInt64)}), \
+                   arrayConcat({p2:Array(UInt64)}, {p4:Array(String)}), {n:UInt64}";
+        let mut columns = Vec::new();
+        let actual = rewrite(sql, &pairs, &mut columns);
+        assert_eq!(
+            actual,
+            "SELECT transform(x, identity((SELECT a0 FROM _struct_arrays)), [1], 0), \
+             (TraceId IN (SELECT arrayJoin(a1) FROM _struct_arrays)), \
+             identity((SELECT a0 FROM _struct_arrays)), \
+             notarrayConcat(identity((SELECT a2 FROM _struct_arrays))), \
+             arrayConcat(identity((SELECT a2 FROM _struct_arrays)), \
+             identity((SELECT a3 FROM _struct_arrays))), {n:UInt64}"
+        );
+        assert_eq!(
+            columns,
+            [
+                (vec![0, 1, 2], "Array(UInt64)"),
+                (vec![3, 4], "Array(String)"),
+                (vec![2], "Array(UInt64)"),
+                (vec![4], "Array(String)"),
+            ]
+        );
+        let moved = external(sql, &pairs).unwrap();
+        assert_eq!(moved.statement, actual);
+        assert_eq!(moved.moved, [true, true, true, true, true, false]);
+        assert_eq!(
+            moved.settings[1].1,
+            "a0 Array(UInt64), a1 Array(String), a2 Array(UInt64), a3 Array(String)"
+        );
+        assert_eq!(moved.row, "[1,2,3]\t['a\\\tb','c']\t[3]\t['c']");
+        assert!(moved.joins_pieces);
+        let single = external("SELECT has({p3:Array(String)}, x)", &pairs).unwrap();
+        assert!(!single.joins_pieces);
+        assert_eq!(external("SELECT {n:UInt64}", &pairs), None);
     }
 }

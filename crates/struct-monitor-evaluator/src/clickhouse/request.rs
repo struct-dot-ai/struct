@@ -8,17 +8,27 @@
 //! parameters (`param_<name>`), then `wait_end_of_query`
 //! and the progress-header settings. Body: `<sql>\n FORMAT Native`. When the parameters, URL-encoded,
 //! pass 4096 characters, the query and the parameters go as a `multipart/form-data` body instead, as
-//! clickhouse-connect's `use_form_encoding` decides. Python's `enable_http_compression` is left out: it
+//! clickhouse-connect's `use_form_encoding` decides. One exception: when the statement joins an
+//! array the compiler split into pieces, or binds one longer than a form field may be
+//! ([`MAX_FIELD_ARRAY`]), its arrays go whole as columns of one external table, a file part, its
+//! format and structure in the URL in the parameters' place (struct-telemetry's
+//! [`arrays::external`]). Python's `enable_http_compression` is left out: it
 //! only asks for compressed answers, which this reader doesn't accept. A failure that names the request's
 //! URL names Python's ([`python_url`]), with it.
 
 use struct_ql::pyfmt::float_repr;
 use struct_ql::ParamValue;
+use struct_telemetry::client::arrays;
 
 use super::Settings;
 
 /// clickhouse-connect's `MAX_URL_BIND_PARAM_LENGTH`.
 pub const MAX_URL_PARAMETERS: usize = 4096;
+
+/// The longest array this reader sends as a form field. ClickHouse refuses a field past
+/// `http_max_field_value_size`, 128 KiB by default; the compiler cuts the arrays it binds per
+/// encoding into pieces of at most 96 KiB.
+pub const MAX_FIELD_ARRAY: usize = 96 * 1024;
 
 /// What the login's start-up found the reader should send on every read (clickhouse-connect's
 /// `init_sequence` and `apply_http_server_settings`).
@@ -154,22 +164,55 @@ pub fn build(
         .iter()
         .map(|(name, value)| (format!("param_{name}"), bind_value(value, true)))
         .collect();
-    let final_query = format!("{sql}\n FORMAT Native");
     let (content_type, body) = if use_form(&bound) {
+        // An array the compiler split into pieces goes as the one array they make, in an external
+        // table: ClickHouse would fold the pieces' concatenation while it plans the statement,
+        // holding each piece and the whole many times over. So does an array too long for a form
+        // field. Other reads go as clickhouse-connect sends them.
+        let pairs: Vec<(&str, &str)> = bound
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let external = arrays::external(sql, &pairs).filter(|external| {
+            external.joins_pieces
+                || pairs
+                    .iter()
+                    .zip(&external.moved)
+                    .any(|((_, value), moved)| *moved && value.len() > MAX_FIELD_ARRAY)
+        });
+        let statement = external
+            .as_ref()
+            .map_or(sql, |external| &external.statement);
         let mut body = Vec::new();
-        let mut part = |name: &str, value: &str| {
+        let mut part = |disposition: &str, value: &str| {
             body.extend_from_slice(
                 format!(
-                    "--{boundary}\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                    "--{boundary}\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; {disposition}\r\n\r\n"
                 )
                 .as_bytes(),
             );
             body.extend_from_slice(value.as_bytes());
             body.extend_from_slice(b"\r\n");
         };
-        part("query", &final_query);
-        for (name, value) in &bound {
-            part(name, value);
+        part("name=\"query\"", &format!("{statement}\n FORMAT Native"));
+        for (index, (name, value)) in bound.iter().enumerate() {
+            let moved = external
+                .as_ref()
+                .is_some_and(|external| external.moved.get(index) == Some(&true));
+            if !moved {
+                part(&format!("name=\"{name}\""), value);
+            }
+        }
+        if let Some(external) = &external {
+            part(
+                &format!(
+                    "name=\"{}\"; filename=\"{}\"",
+                    arrays::TABLE,
+                    arrays::TABLE_FILE
+                ),
+                &external.row,
+            );
+            query.extend(external.settings.iter().cloned());
         }
         body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         (format!("multipart/form-data; boundary={boundary}"), body)
@@ -177,7 +220,7 @@ pub fn build(
         query.extend(bound);
         (
             "text/plain; charset=utf-8".to_string(),
-            final_query.into_bytes(),
+            format!("{sql}\n FORMAT Native").into_bytes(),
         )
     };
     query.push(("wait_end_of_query".into(), "1".into()));

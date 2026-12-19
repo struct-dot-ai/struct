@@ -34,6 +34,8 @@ hyper = { version = "1", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 # Struct QL describes the reads that the ClickHouse client executes.
 struct-ql = { path = "../struct-ql" }
+# A read whose statement joins a split array sends it as an external table, as the API's reader does.
+struct-telemetry = { path = "../struct-telemetry" }
 # One check, from claim to its last write-back (the state machine over Struct QL), and its PostgreSQL
 # store: path dependencies built from the repository root, as Struct QL is.
 struct-monitors = { path = "../struct-monitors" }

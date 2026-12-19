@@ -159,6 +159,76 @@ fn an_attribute_aggregate_defaults_to_smaller_blocks_before_the_query_id() {
 }
 
 #[test]
+fn a_split_array_goes_whole_in_one_external_table_and_other_form_reads_as_before() {
+    use struct_ql::ParamValue;
+    let client = ClientSettings::python_defaults();
+    let ids = |from: i128| ParamValue::Array((from..from + 600).map(ParamValue::Int).collect());
+    let parameters = vec![
+        ("p0".to_string(), ids(0)),
+        ("p1".to_string(), ids(600)),
+        ("p2".to_string(), ParamValue::str("wide-shop")),
+    ];
+    let part = |name: &str, value: &str| {
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    };
+    let split =
+        "SELECT transform(EncodingId, arrayConcat({p0:Array(UInt64)}, {p1:Array(UInt64)}), \
+                 [], 0) FROM t WHERE ServiceName = {p2:String}";
+    let sent = request::build(&client, "default", split, &parameters, &[], "id", "b");
+    let body = String::from_utf8(sent.body).unwrap();
+    let whole: Vec<String> = (0..1200).map(|n| n.to_string()).collect();
+    let (left, right) = whole.split_at(600);
+    let row = format!("[{},{}]", left.join(", "), right.join(", "));
+    assert!(body.contains(&part(
+        "query",
+        "SELECT transform(EncodingId, identity((SELECT a0 FROM _struct_arrays)), [], 0) FROM t \
+         WHERE ServiceName = {p2:String}\n FORMAT Native"
+    )));
+    assert!(body.contains(&part("param_p2", "wide-shop")));
+    assert!(body.contains(&format!(
+        "Content-Disposition: form-data; name=\"_struct_arrays\"; filename=\"arrays.tsv\"\r\n\r\n{row}\r\n"
+    )));
+    assert!(!body.contains("param_p0") && !body.contains("param_p1"));
+    let keys: Vec<&str> = sent.query.iter().map(|(k, _)| k.as_str()).collect();
+    let at = keys
+        .iter()
+        .position(|k| *k == "_struct_arrays_format")
+        .unwrap();
+    assert_eq!(
+        &sent.query[at..at + 3],
+        [
+            ("_struct_arrays_format".into(), "TabSeparated".into()),
+            ("_struct_arrays_structure".into(), "a0 Array(UInt64)".into()),
+            ("wait_end_of_query".into(), "1".into()),
+        ]
+    );
+    // An array the statement uses whole goes as clickhouse-connect sends it: a form field.
+    let whole = "SELECT has({p0:Array(UInt64)}, EncodingId) FROM t WHERE ServiceName = {p2:String}";
+    let sent = request::build(&client, "default", whole, &parameters, &[], "id", "b");
+    let body = String::from_utf8(sent.body).unwrap();
+    assert!(body.contains(&part("query", &format!("{whole}\n FORMAT Native"))));
+    assert!(body.contains(&part("param_p1", &format!("[{}]", right.join(", ")))));
+    assert!(!body.contains("_struct_arrays"));
+    assert!(!sent
+        .query
+        .iter()
+        .any(|(k, _)| k.starts_with("_struct_arrays")));
+    // A set too long for a form field goes in the table too, whole.
+    let set = vec![(
+        "p0".to_string(),
+        ParamValue::Array((0..20_000).map(ParamValue::Int).collect()),
+    )];
+    let long = "SELECT count() FROM t WHERE EncodingId IN {p0:Array(UInt64)}";
+    let sent = request::build(&client, "default", long, &set, &[], "id", "b");
+    let body = String::from_utf8(sent.body).unwrap();
+    assert!(body.contains(&part(
+        "query",
+        "SELECT count() FROM t WHERE EncodingId IN identity((SELECT a0 FROM _struct_arrays))\n FORMAT Native"
+    )));
+    assert!(!body.contains("param_p0"));
+}
+
+#[test]
 fn start_up_sends_only_what_the_login_may_change() {
     let writable = "date_time_input_format\tbasic\t0\ncast_string_to_dynamic_use_inference\t0\t0\n\
                     cancel_http_readonly_queries_on_client_close\t0\t0\nenable_http_compression\t0\t0\n\
