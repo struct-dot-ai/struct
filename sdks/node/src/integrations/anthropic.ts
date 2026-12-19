@@ -306,6 +306,24 @@ const ANTHROPIC_COMPATIBLE_HOSTS: ReadonlyMap<string, string> = new Map([
   // platform serves the same product on api.minimax.cn.
   ["api.minimax.io", "minimax"],
   ["api.minimax.cn", "minimax"],
+  // openai.ts already maps each of these hosts to its vendor, so without an
+  // entry here an Anthropic-SDK call to the same host was reported as
+  // "anthropic". Each vendor documents the host as an Anthropic base URL:
+  //   Together, docs.together.ai/docs/inference/messages-api: "Together AI
+  //   implements the Anthropic Messages API at `POST /v1/messages`", with
+  //   baseURL: "https://api.together.ai".
+  //   Novita, docs.novita.ai/guides/llm-anthropic-compatibility:
+  //   ANTHROPIC_BASE_URL="https://api.novita.ai/anthropic".
+  //   AI/ML API, docs.aimlapi.com/integrations/claude-code:
+  //   ANTHROPIC_BASE_URL=https://api.aimlapi.com.
+  //   Ollama Cloud, docs.ollama.com/integrations/claude-code:
+  //   ANTHROPIC_BASE_URL=https://ollama.com. Local Ollama uses
+  //   http://localhost:11434, a loopback host that names no platform, so it
+  //   stays "anthropic".
+  ["api.together.ai", "together"],
+  ["api.novita.ai", "novita"],
+  ["api.aimlapi.com", "aimlapi"],
+  ["ollama.com", "ollama"],
 ]);
 
 const HOST_RULES: readonly ProviderHostRule[] = [
