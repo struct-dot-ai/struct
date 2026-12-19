@@ -306,7 +306,11 @@ fields, its reads of 16,384 encodings were refused or past the memory limit: raw
 about 1 GB and each-new-row checks in 2.2 GB, and a read filtered by `EXISTS` bound a set of
 encoding numbers of 147 KB, past ClickHouse's 128 KiB form field; at 32,768 an each-new-row check
 sent 1,037 fields. Through the table, its reads of 16,384 and 32,768 encodings take at most 71 and
-138 MB, with the same answers. Catalogs of 4,096
+138 MB, with the same answers. On ClickHouse, arrays the evaluator moves into the table read back
+as they do as form fields: a String array split in two, with empty strings, duplicates, quotes,
+backslashes, tabs, newlines and Unicode on both sides of the cut, in order and with each
+multiplicity, and String and Float64 arrays moved beside split numbers, with negative zero, NaN and
+both infinities, and the scalar beside them. Catalogs of 4,096
 encodings of nine fields shared by name, of strings or of mixed types, and of 16,384, 32,768 and
 65,537 encodings of strings, compile in statements of under 72 KB;
 before, a read of 4,096 such string encodings was a statement of 993,962 bytes. On ClickHouse, 4,096 event
@@ -370,6 +374,8 @@ See `events_of_up_to_121_fields_read_back_exactly_and_122_are_left_out`,
 `every_moved_array_shares_one_external_table_however_many_there_are`,
 `a_split_array_moves_as_the_one_array_its_pieces_make`,
 `a_split_array_goes_whole_in_one_external_table_and_other_form_reads_as_before`,
+`a_split_string_array_reads_back_as_the_whole_array_sent_as_a_form_field`,
+`arrays_moved_beside_a_split_one_read_back_as_form_fields_do`,
 `the_rollup_source_reads_every_dimension_type_and_state_as_the_query_route_does`,
 `typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size`,
 `typed_reads_of_16_384_event_encodings_stay_under_clickhouse_s_query_size`,
@@ -386,4 +392,5 @@ Verified by: [observation.rs](../../crates/struct-ql/src/compile/observation.rs)
 Verified by: [arrays.rs](../../crates/struct-telemetry/src/client/arrays.rs)
 Verified by: [request.rs](../../crates/struct-monitor-evaluator/src/clickhouse/request.rs)
 Verified by: [tests.rs](../../crates/struct-monitor-evaluator/src/clickhouse/tests.rs)
+Verified by: [external_arrays_clickhouse.rs](../../crates/struct-monitor-evaluator/tests/external_arrays_clickhouse.rs)
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
