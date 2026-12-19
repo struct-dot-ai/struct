@@ -204,7 +204,11 @@ definition table's signatures, and each histogram bucket a metric point declares
 row repeats: the service name in every event and span row, and a span's trace state and status
 message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
 a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
-packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. Spans of up
+to 121 fields keep every contribution's tail arrays while the batch is planned, and the 32 bytes a
+value covers them: a batch just under 1 MiB of spans, each a creator and 255 updates of 121 missing
+or null string fields, held 27.8 MB while it was processed with its span inserts built, within its
+35.8 MB charge. It keeps the
 reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
 retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
 batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
@@ -447,5 +451,38 @@ Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 See `combined_batches_share_one_events_insert_and_a_resent_seed_is_stored_once`,
 `combined_rows_are_built_only_within_the_writers_byte_bound` and, against ClickHouse,
 `a_leading_column_orders_a_combined_native_block_in_clickhouse`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+## OBS-READ-9 — Store up to 121 fields, the first eight as before
+
+Write an encoding's first eight fields to the numbered slots and `StatePack`, as before, and each
+later field to the next element of its type's tail array, with its state in `TailStates` (see
+[STORE-READ-5](storage.md#store-read-5--read-every-field-of-a-typed-record-up-to-121)). A field the
+record could not read keeps its element as its type's zero value, so later fields of the type stay
+at their own index. A definition of more than 121 fields is refused as `signature_mismatch`.
+
+Name the tail columns only in a batch where some record has more than eight fields. Every other
+batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
+extra and keep the `Native` insert (OBS-READ-8). A batch with the tail goes as RowBinary, because
+the `Native` block has no array columns, and it is grouped only with batches of the same columns.
+The combined writer keeps such a batch's rows whole, as the RowBinary written for it, and joins them
+into the group's body unchanged, whatever types a deployment's leading columns have.
+
+See `fields_after_the_eighth_go_to_the_tail_up_to_121`.
+
+Verified by: [typed.rs](../../crates/struct-observations/src/typed.rs)
+
+See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused`.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+A writer without a combiner, the one the consumer on Kafka runs, keeps the planned inserts' limits of
+16 MiB, 65,536 rows and 100 record days. The writer sends each planned insert whole and retries that
+insert with the same bytes; it acknowledges the batch after all its inserts are stored. A batch whose
+narrow events an earlier version stored in the head layout is a different insert, so those events
+are stored again, as [the upgrade guide](../../docs/self-hosting/backups-and-upgrades.md) says.
+
+See `without_a_combiner_wide_event_batches_are_resent_whole_in_the_same_bytes`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

@@ -41,8 +41,12 @@ const UPDATE: &str = r#"{"definition_id":"def_span",
     "static":[],"version":1}"#;
 const DAY: u64 = 86_400_000_000_000;
 
+/// `MIXED` with 114 more bool fields: 122, one more than the typed tables store.
 fn wide() -> String {
-    MIXED.replace("}],", r#"},{"name":"extra","type":"bool"}],"#)
+    let extra: String = (0..114)
+        .map(|i| format!(r#",{{"name":"extra{i}","type":"bool"}}"#))
+        .collect();
+    MIXED.replace("}],", &format!("}}{extra}],"))
 }
 
 fn fixture() -> Vec<u8> {
@@ -66,12 +70,12 @@ fn fixture() -> Vec<u8> {
 
     let original = binding("obs_one");
     let empty = EncodingDefinition::from_json(EMPTY.as_bytes()).unwrap();
-    let nine = EncodingDefinition::from_json(wide().as_bytes()).unwrap();
+    let too_wide = EncodingDefinition::from_json(wide().as_bytes()).unwrap();
     let blank = encoder.add_event_definition(&empty, &original).unwrap();
-    let bad = encoder.add_event_definition(&nine, &original).unwrap();
+    let bad = encoder.add_event_definition(&too_wide, &original).unwrap();
     let order = [a, a, b, a, b, c, d, e, f, g, a, blank, bad, a];
     for (position, slot) in order.into_iter().enumerate() {
-        let fields = [
+        let mut fields = vec![
             FieldValue::Value(Value::Str("x")),
             FieldValue::Value(Value::Int(-7 - position as i64)),
             FieldValue::Value(Value::Bool(false)),
@@ -82,9 +86,10 @@ fn fixture() -> Vec<u8> {
             FieldValue::Truncated("cut"),
             FieldValue::Value(Value::Bool(true)),
         ];
+        fields.resize(122, FieldValue::Value(Value::Bool(true)));
         let count = match position {
             11 => 0,
-            12 => 9,
+            12 => 122,
             _ => 8,
         };
         encoder
@@ -143,7 +148,9 @@ fn checked(bytes: &[u8]) -> Processed<'_> {
 
 #[test]
 fn v2_full_repaired_and_catalog_bodies_match_fixed_vectors() {
-    assert_eq!(typed::SERIALISER_VERSION, 2);
+    // Version 3 writes these batches, with no record of more than eight fields, in the same
+    // bytes as version 2.
+    assert_eq!(typed::SERIALISER_VERSION, 3);
     let bytes = fixture();
     let batch = checked(&bytes);
     assert_eq!(batch.refused.len(), 1);
