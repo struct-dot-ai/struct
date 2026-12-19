@@ -27,7 +27,7 @@ mod memory;
 pub mod named_sets;
 pub mod names;
 pub mod plan;
-mod query;
+pub(crate) mod query;
 pub mod replay;
 mod rollup_cache;
 pub(crate) mod rollup_log;
@@ -54,6 +54,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use struct_monitors::named_sets::NamedSetTimeline;
 use struct_ql::compile::observation::{ObservationCatalog, PUBLISHED_DURING_EVERY_ATTEMPT};
+use struct_ql::limits::ReadBudget;
 use struct_ql::rollups::RollupSpec;
 use struct_ql::scope::ReadScope;
 use struct_ql::{ReadRequest, ReadSummary, Row};
@@ -321,6 +322,25 @@ impl Telemetry {
             return rollup_cache::RollupCache::default().get(&self.reader).await;
         }
         self.rollups.get(&self.reader).await
+    }
+
+    /// [`Telemetry::rollup_catalog`] for a dashboard viewer's read, under its
+    /// `budget` and within `deadline`, the end of its call: the kept catalog before its recheck,
+    /// with no read; otherwise three reads of its own, under the budget, which no other caller joins.
+    /// A read the budget stops is the caller's stop and keeps nothing ([`rollup_cache`]).
+    async fn rollup_catalog_within(
+        &self,
+        budget: &ReadBudget,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<RollupSpec>, rollup_cache::CatalogStop> {
+        if !Arc::ptr_eq(&self.reader, self.catalog.reader()) {
+            return rollup_cache::RollupCache::default()
+                .get_within(self.reader.as_ref(), budget, deadline)
+                .await;
+        }
+        self.rollups
+            .get_within(self.reader.as_ref(), budget, deadline)
+            .await
     }
 
     /// The telemetry a conformance case stores (`stored.telemetry`, see [`MemoryTelemetry::load`]).

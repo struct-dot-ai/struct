@@ -322,7 +322,7 @@ immediately by a resolve with the same `dedup_key`. See `tests/group_test_sends.
 | `POST /telemetry/metric-labels` | `telemetry:read` | One metric's labels over a window and a filter, each with its distinct values in the rolled-up hours; with `valuesOf`, that label's most common values | ClickHouse: `metric_series_1h`, `rollup_refreshes`, `metrics_*` | |
 | `GET /telemetry/guide` | `telemetry:read` | The Struct QL guide, or one worked example | none | |
 | `GET /telemetry/sessions/filter-options` | admin | Distinct session filter values (`agent_name`, `model`, `tool`, `provider`, span and resource `struct.metadata.*` keys and values) ordered by frequency | ClickHouse: `traces` | |
-| `POST /telemetry/query` | `telemetry:read` | Checks a Struct QL query document, runs it, and says how it read | ClickHouse: the views, the typed Observation views, the rollups and the rollup catalog; the Observation encodings | The server ignores the optional `dashboard` field. |
+| `POST /telemetry/query` | `telemetry:read` | Checks a Struct QL query document, runs it, and says how it read | ClickHouse: the views, the typed Observation views, the rollups and the rollup catalog; the Observation encodings | The route ignores the optional `dashboard` field; the dashboard-read operation honours it (below). |
 
 **The reader** decides where every read goes (`store::telemetry::TelemetryReader`). Its read scope
 (`TelemetryReader::scope`: the database the views are read in and that the reads naming a database
@@ -367,7 +367,8 @@ from the start of its first read. Another request can recheck after 2 seconds or
 whichever comes first. This never advances a coverage end or changes which dimensions or source
 semantics are allowed. A different overflow or coverage answer before a refusal disqualifies the
 old catalog. With no verified coverage, a refusal gives no rollups and the next request tries
-again. Other failures and invalid catalogs still give no rollups for 60 seconds.
+again. Other failures and invalid catalogs still give no rollups for 60 seconds. A read under a
+dashboard read budget shares no read of the catalog (the dashboard-read operation, below).
 
 **The guide** (`src/routes/condition_guide.json`) derives its version from the served text.
 The installation supplies no named sets, so `topic=named_set` returns an unknown-topic error.
@@ -472,8 +473,52 @@ reads that name a database name the configured one. Row estimates and the histor
 budgets measured with the server's clock.
 
 The query route ignores `dashboard` regardless of its shape. Name checks, row estimates and
-request budgets still apply. The server does not widen the step or add dashboard-specific
+request budgets still apply. The route does not widen the step or add dashboard-specific
 plan fields. `budgetStop` and `stepWidened` remain null.
+
+**The dashboard-read operation.** `routes::answer_dashboard_read` answers the same request with the
+mark honoured, for a caller that has a reader for dashboard reads. It checks the request as the
+route does, and the mark too: null, or an object of an `id` and an optional `panel`, each a text of
+1 to 200 characters without NUL, and no other key. Its problems come in the model's order, then each
+other key in the order it was sent; beside variables they are listed without the values sent. A
+request without a mark is answered as the route answers it. A marked read differs in these ways:
+
+- its name lookups start, but none is waited for: a name whose lookup hasn't answered yet is
+  `pending` in `namesUnchecked`, and the read runs anyway;
+- its run's own reads go through the reader the caller gives, which must read the telemetry's own
+  scope (another is refused with a 500 before any read), under the read budget the caller gives
+  (`struct_ql::limits::ReadBudget`). Each statement stops at the budget's seconds, a traces or logs
+  statement also at its rows read, and the whole read stops its call seconds after the caller says it
+  started, the rollup catalog read and the waits for room included. It waits for room at its login's
+  query cap only while those seconds still leave a whole statement. The standard budget,
+  `DASHBOARD_READ_BUDGET`, is 10 seconds and 10,000,000 rows a statement and 15 seconds in all, so at
+  most 5 seconds of waiting. A budget whose seconds or rows aren't positive is refused with a 500
+  before any read, since ClickHouse takes a limit of 0 for none;
+- a time series with more than 1,500 buckets per series is read at the finest wider step of the
+  heatmap's ladder that fits, and `stepWidened` says which;
+- a read the budget stopped answers 200 with `error` and `budgetStop` (`telemetry_query_over_budget`,
+  the limit, `rows` or `time`, and the same message, naming the budget's numbers), and a plan of every
+  read it planned before the stop, also when the stop came at the Observation encodings' version read
+  after its reads. A run that raised straight after a statement the budget stopped is answered as
+  that stop; a raise after anything else is the document's to fix (`ok: false`), as for a read
+  without a mark;
+- no row estimate runs, so every `estimatedRows` is null. The plan adds `readRows`, the rows
+  ClickHouse reported the run's reads read (null when none reported any), and on each entry that read
+  a rollup `rollupsFrom`, from when the rollups it read hold its query's data
+  (`struct_ql::rollups::rollups_from`).
+
+The rollup catalog, the name lookups and the first hour each rollup holds are read by the
+telemetry's own reader, with its caches. Their statements carry the budget's limits: a cold
+catalog's three statements and the first-hour reads stop at the budget's seconds, cut to what is
+left of the call, and at its rows, whatever the read's signal, and none is sent with less than a
+second left. A kept catalog, before its recheck, answers a marked read with no statement. Otherwise
+the marked read reads the catalog itself: no other request joins its reads, and it joins none. A
+catalog read the budget stops, at ClickHouse's time or rows or at the call's end, is the read's
+stop, with a plan of no read, and keeps nothing, so the next request reads the catalog again. A
+whole read is kept for every request after it. `tests/telemetry_dashboard_read.rs` covers the mark's
+checks, the budget's stops and words under two budgets, a cold catalog's limits, stops and what it
+keeps, the wait for room each budget leaves, the wider step, `readRows` and `rollupsFrom`, and that
+a read without a mark is answered as the route answers it.
 
 **Dashboard variables.** A request that carries `variables` beside `document`, even an empty list,
 binds selections into the filters before validation (`struct_ql::dashboards::variables`).

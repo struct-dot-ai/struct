@@ -496,7 +496,10 @@ static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Via(pub &'static str);
 
-fn request_id(headers: &HeaderMap) -> String {
+/// The id a request is answered and logged with: the caller's `x-request-id` when it is 1 to 128
+/// visible ASCII characters, else a new UUID. A server that answers a request outside the router
+/// marks its answer with it as the router does.
+pub fn request_id(headers: &HeaderMap) -> String {
     headers
         .get(&X_REQUEST_ID)
         .and_then(|v| v.to_str().ok())

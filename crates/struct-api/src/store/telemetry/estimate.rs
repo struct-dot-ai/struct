@@ -462,7 +462,7 @@ fn iso(at: Timestamp) -> String {
 }
 
 /// A number with Python's `{:,}` thousands separators.
-fn thousands(n: i64) -> String {
+pub(super) fn thousands(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
