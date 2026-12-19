@@ -144,6 +144,7 @@ export const saved = Object.freeze({
   setInterval,
   clearInterval,
   setImmediate,
+  queueMicrotask,
   immediateUnref: (() => {
     try {
       const immediate = setImmediate(() => undefined);

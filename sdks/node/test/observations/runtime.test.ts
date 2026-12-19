@@ -3830,3 +3830,72 @@ describe('Observations runtime: review round twelve', () => {
     expect((await delivered()).map((e) => e.fields['late.total'])).toEqual([{ int: '12' }]);
   });
 });
+
+describe('Observations runtime: events typed after the call', () => {
+  const pendingOf = (runtime: ObservationsRuntime) => (runtime as unknown as { core: Core }).core.pending;
+
+  it('settles waiting events in a microtask after the call', async () => {
+    serve(['obs_run_enter']);
+    const { runtime } = await start();
+    const { Planner } = loadPlanner();
+    await runtime.pollNow();
+    new Planner('a').run(1, { mode: 'first' });
+    new Planner('a').run(2, { mode: 'second' });
+    expect(pendingOf(runtime)).toBe(2);
+    await null;
+    expect(pendingOf(runtime)).toBe(0);
+    expect((await delivered()).map((e) => e.fields['planner.mode'])).toEqual([{ string: 'first' }, { string: 'second' }]);
+  });
+
+  it('a flush in the same task drains the waiting events first', async () => {
+    serve(['obs_run_enter']);
+    const { runtime } = await start();
+    const { Planner } = loadPlanner();
+    await runtime.pollNow();
+    new Planner('a').run(1, { mode: 'flushed' });
+    expect(pendingOf(runtime)).toBe(1);
+    const flushing = runtime.forceFlush();
+    expect(pendingOf(runtime)).toBe(0);
+    await flushing;
+    expect(api.batches.flatMap((batch) => decode(batch, records)).map((e) => e.fields['planner.mode'])).toEqual([{ string: 'flushed' }]);
+  });
+
+  it("shutdown's final flush, started in the call's task, delivers the waiting events before the stop", async () => {
+    serve(['obs_run_enter']);
+    const { runtime } = await start();
+    const { Planner } = loadPlanner();
+    await runtime.pollNow();
+    new Planner('a').run(1, { mode: 'last' });
+    expect(pendingOf(runtime)).toBe(1);
+    await runtime.forceFlush();
+    runtime.stop();
+    await null;
+    expect(api.batches.flatMap((batch) => decode(batch, records)).map((e) => e.fields['planner.mode'])).toEqual([{ string: 'last' }]);
+  });
+
+  it('counts each fault while settling against the fault budget', async () => {
+    serve(['obs_run_enter']);
+    const { runtime, health } = await start();
+    const { Planner } = loadPlanner();
+    await runtime.pollNow();
+    const core = (runtime as unknown as { core: Core & { emitPending(item: unknown): void } }).core;
+    let failures = 0;
+    core.emitPending = () => {
+      failures++;
+      throw new Error('typing failed');
+    };
+    const planner = new Planner('a');
+    for (let i = 0; i < 9; i++) expect(planner.run(i, {})).toEqual({ total: i * 2 });
+    await null;
+    expect(failures).toBe(9);
+    expect(runtime.capturingNow).toBe(true);
+    expect(planner.run(9, {})).toEqual({ total: 18 });
+    await null;
+    expect(failures).toBe(10);
+    expect(runtime.capturingNow).toBe(false);
+    expect(await delivered()).toEqual([]);
+    expect(health.records.filter((r) => r.key === 'process:core')).toEqual([
+      expect.objectContaining({ code: 'repeated_faults', reason: 'installation_failed' }),
+    ]);
+  });
+});

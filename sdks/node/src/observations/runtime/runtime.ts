@@ -700,6 +700,8 @@ export class ObservationsRuntime {
           this.coreFailed(failure);
         } else {
           this.core = core;
+          core.onPending = () => this.schedulePending(core);
+          core.onDeferredFault = () => this.fault();
           // A failure an earlier runtime reported in this process has ended.
           this.health.recover('process:core');
           for (let i = 0; i < this.modules.length; i++) this.register(this.modules[i]);
@@ -1372,6 +1374,29 @@ export class ObservationsRuntime {
     } catch {
       // The per-request flush is best effort.
     }
+  }
+
+  /**
+   * Types, copies and queues the events the core's calls left waiting, once the task that made
+   * them ends: in a microtask, so the app's strings they hold are let go within that task. A
+   * core that has stopped or been replaced since keeps them for its final drain.
+   */
+  private schedulePending(core: Core): void {
+    saved.queueMicrotask(() => {
+      if (this.core !== core) return;
+      if (this.inCore) {
+        append(this.afterCore, () => this.schedulePending(core));
+        return;
+      }
+      this.inCore = true;
+      try {
+        core.settlePending();
+      } catch {
+        this.fault();
+      } finally {
+        this.afterCapture(false);
+      }
+    });
   }
 
   private fault(): void {

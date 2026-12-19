@@ -5,6 +5,7 @@ description: 'Published @struct-ai/sdk releases for Node.js and TypeScript and w
 
 ## 0.5.4 — not yet published
 
+- **Less work inside your calls for Observation events.** An Observation that only emits an event from plain reads now reads the values during the call and types and copies them right after it, in a microtask of the same task. Your call returns sooner; the total CPU is about the same. The values read are kept until the end of the task at most (up to 1,024 events and 1,048,576 characters of text). Long text, over 4,096 characters, is still copied during the call. The events sent, their order and refusal counts are unchanged.
 - **Observations poll `https://obs-api.struct.ai`.** With Struct's default ingest endpoint and no `apiUrl` or `STRUCT_API_URL`, the Observations runtime now fetches its configuration and definitions from Struct's observability API, `https://obs-api.struct.ai`, instead of `https://api.struct.ai`. An `apiUrl` or `STRUCT_API_URL` you set is used as before. If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
 
 ## 0.5.3
