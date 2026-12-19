@@ -7219,7 +7219,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/UnsilenceMonitorResponse"
+                }
               }
             }
           },
@@ -14347,6 +14349,17 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedUpdatedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -21455,6 +21468,21 @@
           "signal",
           "name",
           "reason"
+        ]
+      },
+      "UnsilenceMonitorResponse": {
+        "properties": {
+          "unsilenced": {
+            "type": "boolean",
+            "default": true
+          },
+          "ended": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ended"
         ]
       },
       "UpdateDashboardPanelRequest": {

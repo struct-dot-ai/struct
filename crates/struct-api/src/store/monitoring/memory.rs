@@ -1090,7 +1090,11 @@ impl MonitorStore for MemoryMonitorStore {
         let Some(current) = inner.live_monitor(id).cloned() else {
             return Ok(MonitorChanged::NotFound);
         };
-        if !current.same_authoring(change.expected) {
+        if !current.same_authoring(change.expected)
+            || change
+                .expected_updated_at
+                .is_some_and(|at| at != current.updated_at)
+        {
             return Ok(MonitorChanged::Changed);
         }
         let mut changed = change.changed;
@@ -1672,6 +1676,7 @@ mod tests {
                 "m1",
                 MonitorChange {
                     expected: &read,
+                    expected_updated_at: None,
                     changed: off,
                     groups: None,
                     retire_holds: false,
@@ -1731,6 +1736,7 @@ mod tests {
                 "m1",
                 MonitorChange {
                     expected: &read,
+                    expected_updated_at: None,
                     changed: regrouped,
                     groups: None,
                     retire_holds: false,
@@ -1905,15 +1911,27 @@ mod tests {
         stale.name = "Elsewhere".into();
         let change = |expected, changed| MonitorChange {
             expected,
+            expected_updated_at: None,
             changed,
             groups: None,
             retire_holds: false,
             close: CloseFirings::None,
             now: at(60),
         };
+        let held_at = |at_time, changed| MonitorChange {
+            expected_updated_at: Some(at_time),
+            ..change(&read, changed)
+        };
         assert!(matches!(
             store
-                .update_monitor("m1", change(&read, renamed.clone()))
+                .update_monitor("m1", held_at(at(1), renamed.clone()))
+                .await
+                .unwrap(),
+            MonitorChanged::Changed
+        ));
+        assert!(matches!(
+            store
+                .update_monitor("m1", held_at(read.updated_at, renamed.clone()))
                 .await
                 .unwrap(),
             MonitorChanged::Updated(_)
@@ -1945,6 +1963,7 @@ mod tests {
         renamed.name = "Checkout failures".into();
         let change = MonitorChange {
             expected: &read,
+            expected_updated_at: None,
             changed: renamed,
             groups: None,
             retire_holds: false,
