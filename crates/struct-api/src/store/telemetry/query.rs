@@ -436,7 +436,10 @@ async fn run(
                 )
                 .await;
                 query.resume_measured(
-                    QueryAnswer::Reply(QueryReply::Estimates(estimates)),
+                    QueryAnswer::Reply(QueryReply::Estimates {
+                        rows: estimates.0,
+                        elapsed_ns: estimates.1,
+                    }),
                     measured(None),
                 )
             }

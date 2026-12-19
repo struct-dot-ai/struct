@@ -88,6 +88,11 @@ impl Params {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Drops the parameters added after the first `len`, for a statement built again.
+    pub(crate) fn truncate(&self, len: usize) {
+        self.values.borrow_mut().truncate(len);
+    }
 }
 
 /// `sql.exact_float`: `value` as a Float64 that compares equal to the number it was read from (its IEEE 754 bits).
