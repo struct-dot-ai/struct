@@ -1091,6 +1091,68 @@ pub fn route_query(
     })
 }
 
+/// `planner.rollups_from`: from when `catalog`'s rollups hold `query`'s data without a gap up to
+/// the latest time any of them holds, or None when none of them can serve it.
+///
+/// Each rollup that can serve the query holds the whole buckets from the latest of its retention,
+/// its source's `available_from` and the `dimension_added_at` of each dimension the query uses, up
+/// to its refresh's `covered_until` ([`fit`]). Starting from the one that holds the latest time,
+/// every rollup whose buckets meet or overlap those joins them, and the earliest bucket they reach
+/// is the answer. A read of `query` through `catalog` over a window that starts there or later
+/// reads raw rows only for the partial buckets at its edges and for the time after that latest
+/// one, as any shorter window ending at the same time does; one that starts earlier reads raw rows
+/// for the time before it too. The step a time series needs isn't checked: pass only the rollups a
+/// read of it used. `words` only words the reasons a rollup can't serve it, which this drops.
+pub fn rollups_from(
+    query: &Query,
+    catalog: &[RollupSpec],
+    now: Timestamp,
+    parser: &dyn Parser,
+    words: &Words,
+) -> Result<Option<Timestamp>, Fail> {
+    let mut held: Vec<(i64, i64)> = Vec::new();
+    for spec in catalog {
+        if spec.signal != query.signal {
+            continue;
+        }
+        let Ok(tier) = fit(query, spec, now, None, parser, words)? else {
+            continue;
+        };
+        let g = tier.grain_us;
+        if g <= 0 {
+            // Python divides by it, and raises.
+            return Err(Fail::Refused(crate::errors::Refusal::invalid(
+                "a rollup's buckets have no width",
+            )));
+        }
+        let first = -(-tier.available_from_us).div_euclid(g) * g;
+        let last = tier.available_until_us.div_euclid(g) * g;
+        if first < last {
+            held.push((first, last));
+        }
+    }
+    // Python's `max` keeps the first of equal ends.
+    let Some(mut start) = held
+        .iter()
+        .fold(None, |best: Option<(i64, i64)>, &span| match best {
+            Some(best) if best.1 >= span.1 => Some(best),
+            _ => Some(span),
+        })
+        .map(|(first, _)| first)
+    else {
+        return Ok(None);
+    };
+    while let Some(reach) = held
+        .iter()
+        .filter(|(first, last)| *first < start && start <= *last)
+        .map(|(first, _)| *first)
+        .min()
+    {
+        start = reach;
+    }
+    at(start).map(Some)
+}
+
 // --------------------------------------------------------------------------- compiling
 
 /// `rollup_sql._column_resolver`: a field as on raw rows, read from the rollup column that holds
@@ -1729,5 +1791,85 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The one query of a monitor over `query`, as Python's `_monitor(...).queries[0]`.
+    fn monitor_query(query: &str) -> Query {
+        let text = format!(
+            r#"{{"kind": "monitor", "queries": [{query}], "window": "15m", "cadence": "5m",
+                "detect": {{"kind": "threshold", "on": "A", "op": ">", "value": 0}}}}"#
+        );
+        let doc = crate::Monitor::from_json(&crate::Json::parse(&text).unwrap()).unwrap();
+        doc.queries[0].clone()
+    }
+
+    /// `test_rollups_hold_a_query_from_the_earliest_bucket_they_reach_without_a_gap`.
+    #[test]
+    fn rollups_hold_a_query_from_the_earliest_bucket_they_reach_without_a_gap() {
+        let t = Timestamp::parse_iso("2026-10-29T22:05:00Z").unwrap();
+        let ago = |seconds: i64| Timestamp::from_unix_micros(t.unix_micros() - seconds * SECOND_US);
+        let held = |query: &Query, catalog: &[RollupSpec]| {
+            let parser = crate::TextParser::new();
+            rollups_from(query, catalog, t, &parser, &Words::installation())
+                .unwrap()
+                .map(Timestamp::iso)
+        };
+        let by_route = monitor_query(
+            r#"{"name": "A", "signal": "traces", "aggregation": "count()", "groupBy": ["http.route"]}"#,
+        );
+        let everything =
+            monitor_query(r#"{"name": "A", "signal": "traces", "aggregation": "count()"}"#);
+        let catalog = covered();
+        let r1 = catalog[0].clone();
+        let r3 = catalog
+            .iter()
+            .find(|s| s.name == "R3" && s.signal == Signal::Traces)
+            .unwrap()
+            .clone();
+        let traces = vec![r1.clone(), r3.clone()];
+        // Held since the rollups were made: R3 keeps 365 days, from its first whole hour.
+        let since_made = Some("2025-10-29T23:00:00Z".to_string());
+        assert_eq!(held(&by_route, &traces), since_made);
+        // A dimension added 2 days ago: from its first whole minute, whatever the rollups'
+        // retention.
+        let added = ago(2 * 86_400 + 30).unwrap();
+        let with_added = |spec: &RollupSpec| RollupSpec {
+            dimension_added_at: vec![("http.route".into(), added)],
+            ..spec.clone()
+        };
+        let recent: Vec<RollupSpec> = traces.iter().map(with_added).collect();
+        let since_added = Some("2026-10-27T22:05:00Z".to_string());
+        assert_eq!(held(&by_route, &recent), since_added);
+        assert_eq!(held(&everything, &recent), since_made);
+        // The span-completion cutover bounds every span aggregate the same way.
+        let cutover: Vec<RollupSpec> = traces
+            .iter()
+            .map(|spec| RollupSpec {
+                available_from: ago(86_400),
+                ..spec.clone()
+            })
+            .collect();
+        assert_eq!(
+            held(&by_route, &cutover),
+            Some("2026-10-28T22:05:00Z".to_string())
+        );
+        // R3 holds the field for a year but its refresh stopped 3 days ago, and R1 holds it only
+        // for 2: the days between would read raw rows, so the rollups hold it only from R1's first
+        // minute.
+        let gap = vec![
+            with_added(&r1),
+            RollupSpec {
+                covered_until: ago(3 * 86_400),
+                ..r3
+            },
+        ];
+        assert_eq!(held(&by_route, &gap), since_added);
+        // No rollup serves a field none of them keeps, nor another signal's query.
+        let by_customer = monitor_query(
+            r#"{"name": "A", "signal": "traces", "aggregation": "count()", "groupBy": ["attributes.customer"]}"#,
+        );
+        assert_eq!(held(&by_customer, &traces), None);
+        let logs = monitor_query(r#"{"name": "A", "signal": "logs", "aggregation": "count()"}"#);
+        assert_eq!(held(&logs, &traces), None);
     }
 }
