@@ -49,7 +49,8 @@ pub struct Ingest<A: Admission> {
     /// All-native batches answered a retryable `503` since the last `Telemetry totals` tick, by
     /// reason: reported once per tick, at WARN.
     pub native_waiting: native_batches::Waiting,
-    /// Batches framed on the blocking pool at once (`native_batches::BLOCKING_CHECKS`).
+    /// Batches framed on the blocking pool at once: the count given to
+    /// [`Self::with_blocking_checks`], or `native_batches::BLOCKING_CHECKS` without one.
     pub native_check_permits: Arc<Semaphore>,
     /// Tests only: holds blocking checks until opened, to observe them running. `None` when
     /// deployed.

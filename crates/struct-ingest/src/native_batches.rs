@@ -62,8 +62,9 @@ pub enum Wait {
     /// The path is on, but the last check found [`TOPIC`] missing or not visible to ingest, or
     /// none has succeeded yet ([`watch_topic`]).
     TopicUnavailable,
-    /// The batch needs the blocking pool and [`BLOCKING_CHECKS`] checks are already running:
-    /// overload, so the batch is sent again shortly.
+    /// The batch needs the blocking pool and the state's configured number of checks
+    /// ([`BLOCKING_CHECKS`] unless [`crate::state::Ingest::with_blocking_checks`] set another) are
+    /// already running: overload, so the batch is sent again shortly.
     CheckBusy,
     /// The sink is the collector (the rollback path), which has no consumer to read a batch.
     NoQueue,
