@@ -26,17 +26,19 @@ const crates = join(sdk, "..", "native", "native");
  * withdrawal) or `hang` (accepted, never answered; `GET /__control/hung` counts those still
  * open). The first package omits `initialWithout` Observation IDs. POST to
  * `/__control/package?which=b` for a package omitting `alternateWithout` instead.
- * Return true from onExport to handle an export response in the test.
+ * Return true from onExport to handle an export response in the test. `revision` is the first
+ * package's revision; `owners` maps an Observation ID to its membership owner (baseline when
+ * absent), and `rows` are extra package lines (an overlay's, say) in both packages.
  */
-export async function startStandIn({ work, definitions, service, environment, keepBatches = true, initialWithout = [], alternateWithout = [], onExport }) {
+export async function startStandIn({ work, definitions, service, environment, keepBatches = true, initialWithout = [], alternateWithout = [], onExport, revision = 1, owners = {}, rows = [] }) {
   const helper = cargoArtifact({ cwd: crates, args: ["-q", "-p", "struct-observation-wasm", "--example", "node_fixtures", "--locked"], target: "node_fixtures" });
   const recordsPath = join(work, "records.json");
   writeFileSync(join(work, "definitions.json"), JSON.stringify(definitions));
   execFileSync(helper, ["compile", join(work, "definitions.json"), recordsPath]);
   const records = JSON.parse(readFileSync(recordsPath, "utf8"));
   const packages = {
-    a: { id: "art_1", revision: 1, ...configPackage(records.filter(({ observation }) => !initialWithout.includes(observation))) },
-    b: { id: "art_2", revision: 2, ...configPackage(records.filter(({ observation }) => !alternateWithout.includes(observation))) },
+    a: { id: "art_1", revision, ...configPackage(records.filter(({ observation }) => !initialWithout.includes(observation)), { owners, rows }) },
+    b: { id: "art_2", revision: revision + 1, ...configPackage(records.filter(({ observation }) => !alternateWithout.includes(observation)), { owners, rows }) },
   };
   let pkg = packages.a;
   let config = "ok";
@@ -159,9 +161,13 @@ export async function startStandIn({ work, definitions, service, environment, ke
   return { api, requests, batches, counts, records, decode, openConnections, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
-/** A full configuration package: every definition record, and a baseline Observation for each. */
-function configPackage(records) {
+/**
+ * A full configuration package: every definition record, `rows`, and an Observation for each
+ * record, owned by `owners[observation]` (the baseline when absent).
+ */
+export function configPackage(records, { owners = {}, rows = [] } = {}) {
   const lines = records.map(({ record }) => JSON.stringify(record));
+  for (const row of rows) lines.push(JSON.stringify(row));
   for (const { observation, record } of records) {
     lines.push(
       JSON.stringify({
@@ -169,9 +175,9 @@ function configPackage(records) {
         observationId: observation,
         incarnation: "inc_1",
         stopSerial: 0,
-        baselineRevision: 1,
+        baselineRevision: owners[observation] === undefined ? 1 : 0,
         enabled: true,
-        memberships: [{ token: `tok_${observation}`, retirementGeneration: 0, owner: { kind: "baseline" }, definitionId: record.artifact.definition_id }],
+        memberships: [{ token: `tok_${observation}`, retirementGeneration: 0, owner: owners[observation] ?? { kind: "baseline" }, definitionId: record.artifact.definition_id }],
       })
     );
   }

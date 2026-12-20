@@ -277,6 +277,7 @@ jobs:
           package-manager-cache: false
       - run: ./node_modules/.bin/vitest run test/observations
       - run: node scripts/observations-packed-smoke/run.mjs
+      - run: node scripts/observations-packed-deferred/run.mjs
       - run: node scripts/observations-post-build-smoke/run.mjs
       - run: node scripts/observations-vite-smoke/run.mjs
       - name: Test the Node capture core on the host and in WebAssembly

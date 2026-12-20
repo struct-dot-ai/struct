@@ -404,6 +404,8 @@ pub fn decode_batch(batch: &[u8], records: &[Json]) -> Result<Json, String> {
         events.push(json!({
             "event": definition.event_name(),
             "observation": entry.binding.observation_id,
+            "overlay": entry.binding.overlay_id,
+            "publication_revision": entry.binding.publication_revision,
             "definition": definition.definition_id(),
             "time_unix_nano": event.time_unix_nano.to_string(),
             "trace_id": event.trace.map(|trace| hex(&trace.trace_id)),
