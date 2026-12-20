@@ -209,6 +209,36 @@ esac
         verify = JOBS["verify"]["strategy"]["matrix"]["include"]
         self.assertFalse([entry for entry in verify if entry["runner"].startswith("macos")])
 
+    def test_intel_cache_is_separate_per_build_and_off_for_releases(self):
+        for job, root, profiles, build in (
+            ("native", "/tmp/repo/sdks/native/native", ["release"], "Build the macOS cp312, cp313 and cp314 wheels"),
+            ("qualify", "sdks/native/native", ["debug", "release"], "Qualify on macOS"),
+        ):
+            with self.subTest(job=job):
+                steps = JOBS[job]["steps"]
+                cache, = [s for s in steps if s.get("uses", "").startswith("actions/cache@")]
+                self.assertEqual(
+                    cache["if"],
+                    "matrix.runner == 'macos-15-intel' && (github.event_name == 'pull_request' || "
+                    "github.event_name == 'push' || github.event_name == 'merge_group')",
+                )
+                self.assertEqual(cache["with"]["path"].splitlines(), [f"{root}/target/{p}" for p in profiles])
+                self.assertNotIn("restore-keys", cache["with"])
+                key = cache["with"]["key"]
+                self.assertIn("hashFiles('rust-toolchain.toml', 'sdks/native/native/Cargo.lock')", key)
+                self.assertEqual("matrix.python" in key, job == "qualify")
+                clean, = [s for s in steps if s.get("working-directory") == root]
+                self.assertLess(steps.index(cache), steps.index(step(job, build)))
+                self.assertLess(steps.index(step(job, build)), steps.index(clean))
+                self.assertEqual(clean["run"].splitlines(), [
+                    f"cargo clean --locked {'--release ' if p == 'release' else ''}--workspace -p sil-core -p struct-observation-codec"
+                    for p in profiles
+                ])
+                self.assertEqual(
+                    clean["if"],
+                    f"steps.{cache['id']}.outcome == 'success' && steps.{cache['id']}.outputs.cache-hit != 'true'",
+                )
+
     def test_mac_wheel_installs(self):
         install = step("native", "Install from the macOS and fallback wheels and check the wheel each Python picked")
         versions = ("3.12", "3.13", "3.14")

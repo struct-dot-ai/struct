@@ -26,6 +26,12 @@ for the platform qualification suite.
 
 ## Native package checks
 
+In CI, the Intel Mac wheel build and each Intel Python qualification job cache
+compiled Rust dependencies separately. The cache key includes the runner, pinned
+Rust toolchain and native `Cargo.lock`. CI rebuilds local crates and runs the same
+checks on a cache hit. Native releases and manual runs, including release rehearsals,
+neither read nor write this cache.
+
 The [native workflow](../.github/workflows/native-wheels.yml) accepts two boolean
 inputs, `python` and `ruby`. Both default to `true`. Direct manual runs and the release
 workflow run both suites. Callers can set `ruby: false` for wheels only or
