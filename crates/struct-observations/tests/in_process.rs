@@ -9619,6 +9619,7 @@ async fn events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused()
     };
     let writer = ClickHouse::with_inserts(settings.clone(), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(100)));
     let db = &settings.database;
     writer
@@ -9723,6 +9724,7 @@ async fn a_wide_event_after_leading_columns_of_quoted_types_is_stored_in_one_ins
     let settings = store_settings("wide_quoted");
     let writer = ClickHouse::with_inserts(settings.clone(), 8)
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(20)));
     let db = settings.database.clone();
     writer
@@ -10823,6 +10825,7 @@ async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_i
             BUDGET,
         )
         .unwrap()
+        .capping_deadlines(TEST_DEADLINES)
         .combining(waiting(Duration::from_millis(500)).within(BUDGET)),
         catalogs: CatalogCache::default(),
     });
