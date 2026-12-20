@@ -1136,7 +1136,7 @@ where
         };
         let sql = attempt_query(&query_id, fence);
         crate::run::until_ok_since(Instant::now(), "wait for an uncertain insert", || async {
-            let held = clickhouse.select(&sql).await?;
+            let held = clickhouse.select_settling(&sql).await?;
             if held.trim() == "0" {
                 Ok(())
             } else {

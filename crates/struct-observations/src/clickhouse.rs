@@ -173,6 +173,10 @@ pub struct ClickHouse {
     settings: Settings,
     permits: Arc<Semaphore>,
     reads: Arc<Semaphore>,
+    /// Reads that settle a sent events attempt ([`ClickHouse::select_settling`]), apart from
+    /// [`ClickHouse::select`]'s: a revocation waits for that settling, and the reads that hold the
+    /// shared permits can belong to the task the revocation blocks.
+    settling: Arc<Semaphore>,
     /// [`INSERT_BYTES_IN_FLIGHT`] in KiB, and how many there are.
     kib: Arc<Semaphore>,
     kib_total: u32,
@@ -232,6 +236,7 @@ impl ClickHouse {
             settings,
             permits: Arc::new(Semaphore::new(permits)),
             reads: Arc::new(Semaphore::new(permits.clamp(1, 4))),
+            settling: Arc::new(Semaphore::new(permits.clamp(1, 4))),
             kib: Arc::new(Semaphore::new(kib_total as usize)),
             kib_total,
             flush: Flush::FixedWindow,
@@ -400,6 +405,19 @@ impl ClickHouse {
     pub async fn select(&self, sql: &str) -> Result<String, String> {
         // Bound recovery reads independently of inserts, including after a restart.
         let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
+        self.read(sql).await
+    }
+
+    /// [`ClickHouse::select`] for a read that settles a sent events attempt, in a lane of its own.
+    /// Only the attempts' own tasks take its permits, and each gives its permit back when its read
+    /// ends, so a revocation waiting for an attempt to settle never waits on a read that a task it
+    /// blocks holds.
+    pub(crate) async fn select_settling(&self, sql: &str) -> Result<String, String> {
+        let _read = self.settling.acquire().await.map_err(|e| e.to_string())?;
+        self.read(sql).await
+    }
+
+    async fn read(&self, sql: &str) -> Result<String, String> {
         let response = self
             .client
             .post(format!("{}/", self.settings.endpoint))

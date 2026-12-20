@@ -8894,6 +8894,134 @@ async fn a_revocation_does_not_wait_for_an_events_group_queued_for_a_permit() {
         .unwrap();
 }
 
+/// A slow read holds the writer's only read permit, as a batch's reads of stored positions can hold
+/// all of them, and a leased events group is sent and answered `504` by a proxy that keeps it, so
+/// the group must ask ClickHouse whether its attempt can still commit. The group's partition is
+/// taken from the writer while that read cannot finish, as when the consumer's task that drives
+/// those reads is the one blocked in the revocation. The revocation returns once the attempt has
+/// settled, past its deadline and with nothing in ClickHouse, without waiting for the slow read;
+/// the kept request, dropped then, stores nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_revocation_settles_a_sent_attempt_while_reads_hold_every_read_permit() {
+    use struct_observations::fence::Fence;
+
+    let direct = store_settings("read_revoke");
+    let admin = ClickHouse::with_inserts(direct.clone(), 8).unwrap();
+    observation_tables(&admin).await;
+    let db = direct.database.clone();
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    // Requests may take 30 s, so the slow read keeps its permit; attempts' deadlines are 2 s.
+    let relayed = Settings {
+        endpoint,
+        timeout: Duration::from_secs(30),
+        ..direct.clone()
+    };
+    let writer = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(relayed, 1, LEASED_BYTES)
+            .unwrap()
+            .capping_deadlines(Duration::from_secs(2))
+            .combining(waiting(Duration::from_millis(20))),
+        catalogs: CatalogCache::default(),
+    });
+    within_long(store_typed(writer.clone(), seeded(185, &[1]), &[ONE_INT])).await;
+    let fence = Fence::for_writer(&writer.clickhouse).unwrap();
+    fence.assign([0]);
+    let marker = format!("slow_read_{db}");
+    let slow = {
+        let (writer, marker) = (writer.clone(), marker.clone());
+        tokio::spawn(async move {
+            writer
+                .clickhouse
+                .select(&format!(
+                    "SELECT '{marker}', sleepEachRow(1) FROM numbers(60) SETTINGS \
+                     max_block_size = 1, function_sleep_max_microseconds_per_block = 0 FORMAT TSV"
+                ))
+                .await
+        })
+    };
+    let running = format!(
+        "SELECT count() FROM system.processes WHERE position(query, '{marker}') > 0 \
+         AND position(query, 'system.processes') = 0 FORMAT TSV"
+    );
+    within(async {
+        while admin.select(&running).await.unwrap().trim() == "0" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    relay.hold_requests_answering_504(0, 1);
+    let leased = {
+        let (writer, lease) = (writer.clone(), fence.lease(0));
+        tokio::spawn(async move {
+            let batch = seeded(186, &[201]);
+            let processed = checked_with(&batch, &[ONE_INT]);
+            run::write_typed_leased(&writer, &processed, Instant::now(), Some(&lease)).await;
+        })
+    };
+    within(async {
+        while relay.holding() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let held = Instant::now();
+    let revoking = tokio::task::spawn_blocking({
+        let fence = fence.clone();
+        move || fence.revoke(&[0])
+    });
+    let revoked = tokio::time::timeout(Duration::from_secs(15), revoking).await;
+    let took = held.elapsed();
+    if revoked.is_err() {
+        admin
+            .select(&format!(
+                "KILL QUERY WHERE position(query, '{marker}') > 0 SYNC FORMAT TSV"
+            ))
+            .await
+            .unwrap();
+        relay.release(false);
+        panic!("the revocation waits for a read permit the slow read holds");
+    }
+    revoked.unwrap().unwrap();
+    assert!(
+        took >= Duration::from_millis(1_500),
+        "let go only once the attempt's 2 s deadline passed: {took:?}"
+    );
+    assert_eq!(
+        admin.select(&running).await.unwrap().trim(),
+        "1",
+        "the slow read still holds the read permit"
+    );
+    leased.abort();
+    relay.release(false);
+    admin
+        .select(&format!(
+            "KILL QUERY WHERE position(query, '{marker}') > 0 SYNC FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let _ = within(slow).await;
+    within(async {
+        while writer.clickhouse.free() != (1, LEASED_BYTES / 1024) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(stored_rows(&admin, 186).await, "");
+    assert_eq!(stored_rows(&admin, 185).await, once_each(1));
+    writeln!(
+        std::io::stdout().lock(),
+        "every read permit held: partition 0 let go {} ms after the 504, once the attempt settled; \
+         seed 186 stored nowhere",
+        took.as_millis()
+    )
+    .unwrap();
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 /// Events queued as an asynchronous insert before a writer starts are flushed only after its start
 /// (3 s after they were queued), through a view that makes the flush take about two seconds. The writer's startup waits for that
 /// flush, reads the stored seeds after it ends, and finds the batch stored when it arrives again
