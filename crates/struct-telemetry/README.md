@@ -55,11 +55,12 @@ later the minute rollups store its values as `__overflow__`, and queries on it r
 
 1. It creates the database and the state table `struct_migrations` if they don't exist.
 2. If every migration is recorded there with the checksum of its file, and the deduplication
-   window and the statistics setting (below) are in place, it changes nothing and returns.
+   window (below) is in place, it changes nothing and returns.
 3. Otherwise it takes the lock, reads the state again, and applies each missing migration in
    order, statement by statement, then records it with its file's SHA-256.
-4. It sets the deduplication window where it is missing, switches automatic statistics off on
-   `observation_events` where the server builds them, and releases the lock.
+4. It sets the deduplication window where it is missing, and releases the lock.
+5. Then, without the lock, it switches automatic statistics off on `observation_events` where
+   the server builds them (below). That step never fails the run.
 
 It refuses, before changing anything, a database that records a migration whose file has since
 changed, a migration this binary doesn't have (a newer Struct applied it), or a gap.
@@ -77,10 +78,8 @@ gives up and names the holder. Nothing takes over another process's lock: ClickH
 rename a table only if it is still a given one, so a takeover could remove a slow holder's lock
 while both run. A lock left by a process that died stays until `Runner::unlock` drops it, given the
 holder's name (the timeout's message and `Runner::status` show it); unlock only a process that is
-gone. A process's own lock is another matter: when the replies to its last statement and to the
-lock's release are lost, the lock stays under its name, and its next attempt takes it over or, with
-nothing left to do, drops it. Before each statement the holder checks the lock is still the one it
-created, and stops if it isn't. A process that is asked to stop, as a container is, runs `Runner::migrate_unless`: it stops
+gone. Before each statement the holder checks the lock is still the one it created, and stops if it
+isn't. A process that is asked to stop, as a container is, runs `Runner::migrate_unless`: it stops
 waiting at once, or stops before its next statement and releases the lock, so it leaves nothing for
 the next start to wait on.
 
@@ -118,15 +117,14 @@ the setting at its next start, parts already written keep the statistics they ha
 drops them from the part it writes. Until then the planner still uses the statistics of the parts
 that have them. The setting is changed the same way on every MergeTree engine: it was tested on
 `MergeTree` and on `ReplicatedMergeTree` with ClickHouse Keeper, and not on ClickHouse Cloud's
-`SharedMergeTree`. Switching the statistics off only saves CPU, so it never stops a start. When
-ClickHouse refuses the change (a login that may not change the table's settings, code 497, or an
-engine that won't take it), the runner logs a warning, reports the table in `statistics_kept`
-with its statistics still on, and carries on, as on 25.8. The next start tries again. A refusal is
-an answer carrying a ClickHouse error code. A connection lost before ClickHouse answers, or a
-gateway's 502, 503 or 504 without such a code, is still an error, because ClickHouse may have
-applied the change: Struct's server tries again, and the next attempt finds out. Its probe treats
-a gateway's uncoded 502, 503 or 504 the same way, and keeps trying until `STRUCT_STORE_WAIT_SECONDS`
-runs out.
+`SharedMergeTree`. Switching the statistics off only saves CPU, so it runs after the migration
+lock is released, takes no lock, and never stops a start. The statement sets the same value however
+often or concurrently it is sent, and every start checks the table again. When the change fails
+(ClickHouse refuses it, as for a login that may not change the table's settings, code 497, or an
+engine that won't take it; no answer within 10 seconds; a lost reply; or a gateway's error), the
+runner logs a warning, reports the table in `statistics_kept` with its statistics still on, and
+carries on, as on 25.8. The next start tries again, and finds the setting in place if a change
+whose reply was lost had applied it.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
@@ -150,8 +148,8 @@ the planner using them, and with `use_statistics = 0` and `use_statistics_for_pa
 create, alter and drop tables and views in the database, insert into and select from them, and read
 `system.tables`, `system.databases`, `system.view_refreshes`, `system.parts` and
 `system.parts_columns`. With `SELECT` on `system.merge_tree_settings` too, it can tell that a server
-has no automatic statistics without trying: without it, on such a server (ClickHouse 25.8) it takes
-the lock at every start to try the setting, and ClickHouse refuses it. The refreshable views run as the login that created them.
+has no automatic statistics without trying: without it, on such a server (ClickHouse 25.8) it tries
+the setting at every start, and takes ClickHouse's refusal of an unknown setting as the answer. The refreshable views run as the login that created them.
 
 `examples/migrate.rs` runs the runner from the command line:
 

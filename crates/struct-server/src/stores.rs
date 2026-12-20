@@ -23,7 +23,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::{PgConnection, PgPoolOptions};
@@ -40,67 +40,26 @@ use crate::config::{self, Config};
 /// store does not answer, or while another process holds a migration lock, ends the start at
 /// once. Nothing that is changing a database is cut short.
 #[derive(Clone, Debug)]
-pub struct Stopping {
-    stopped: Option<watch::Receiver<bool>>,
-    /// When the stop was asked for, and how long after it start-up may take to return.
-    deadline: Option<(Arc<Mutex<Option<Instant>>>, Duration)>,
-}
+pub struct Stopping(Option<watch::Receiver<bool>>);
 
 impl Stopping {
     /// Set when `stopped` holds `true`.
     pub fn new(stopped: watch::Receiver<bool>) -> Stopping {
-        Stopping {
-            stopped: Some(stopped),
-            deadline: None,
-        }
-    }
-
-    /// Set when `stopped` holds `true`, after `asked_at` records when; start-up then returns
-    /// within `budget` of that moment.
-    pub fn within(
-        stopped: watch::Receiver<bool>,
-        asked_at: Arc<Mutex<Option<Instant>>>,
-        budget: Duration,
-    ) -> Stopping {
-        Stopping {
-            stopped: Some(stopped),
-            deadline: Some((asked_at, budget)),
-        }
+        Stopping(Some(stopped))
     }
 
     /// Never set; for tests.
     pub fn never() -> Stopping {
-        Stopping {
-            stopped: None,
-            deadline: None,
-        }
+        Stopping(None)
     }
 
     pub fn is_set(&self) -> bool {
-        self.stopped
-            .as_ref()
-            .is_some_and(|stopped| *stopped.borrow())
-    }
-
-    /// Resolves once a stop was asked for and start-up's time after it has run out; never
-    /// without a [`Stopping::within`] budget.
-    pub async fn out_of_time(&self) {
-        self.wait().await;
-        match &self.deadline {
-            Some((asked_at, budget)) => {
-                let asked = asked_at
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .unwrap_or_else(Instant::now);
-                tokio::time::sleep_until((asked + *budget).into()).await;
-            }
-            None => std::future::pending().await,
-        }
+        self.0.as_ref().is_some_and(|stopped| *stopped.borrow())
     }
 
     /// Resolves once a stop is asked for; never, for [`Stopping::never`].
     pub async fn wait(&self) {
-        match &self.stopped {
+        match &self.0 {
             Some(stopped) => {
                 let mut stopped = stopped.clone();
                 if stopped.wait_for(|stop| *stop).await.is_err() {
@@ -511,17 +470,19 @@ pub async fn migrate_postgres(
     Ok(())
 }
 
-/// Whether a migration failed only because ClickHouse did not answer, or a gateway in front of it
-/// answered instead: worth trying again with the same runner, whose lock, if it took one and could
-/// not let it go, is still its own.
+/// Whether a migration failed only because ClickHouse did not answer: worth trying again with the
+/// same runner, whose lock, if it took one and could not let it go, is still its own.
 fn transient(error: &struct_telemetry::MigrateError) -> bool {
-    use struct_telemetry::{LockError, MigrateError};
-    match error {
-        MigrateError::ClickHouse(error)
-        | MigrateError::Lock(LockError::ClickHouse(error))
-        | MigrateError::Statement { error, .. } => error.unanswered(),
-        _ => false,
-    }
+    use struct_telemetry::{Error, LockError, MigrateError};
+    matches!(
+        error,
+        MigrateError::ClickHouse(Error::Transport(_))
+            | MigrateError::Lock(LockError::ClickHouse(Error::Transport(_)))
+            | MigrateError::Statement {
+                error: Error::Transport(_),
+                ..
+            }
+    )
 }
 
 /// struct-telemetry's tables, applied to the configured database.
@@ -550,126 +511,101 @@ pub async fn migrate_clickhouse(
     })?;
     let started = Instant::now();
     let mut attempts = 0;
-    let mut may_hold_lock = false;
-    let result: Result<(), StartError> = async {
-        loop {
-            stopping.check()?;
-            attempts += 1;
-            let left = wait.saturating_sub(started.elapsed());
-            let limit = left.clamp(Duration::from_secs(1), CONNECT_ATTEMPT);
-            let asked = unless_stopped(stopping, async {
-                Ok(tokio::time::timeout(limit, probe.probe()).await)
-            })
-            .await?;
-            let error = match asked {
-                Ok(Ok(())) => {
-                    wait_for_lock(&runner, clickhouse, lock_wait, stopping).await?;
-                    // Asked to stop, the runner gives up its wait or stops before its next statement
-                    // and releases the lock, so a stop never leaves one behind.
-                    match runner.migrate_unless(&|| stopping.is_set()).await {
-                        Ok(report) => {
-                            tracing::info!(
-                                url = %clickhouse.url,
-                                database = %clickhouse.database,
-                                applied = ?report.applied,
-                                deduplication_set = report.deduplication_set.len(),
-                                statistics_off = report.statistics_off.len(),
-                                statistics_kept = report.statistics_kept.len(),
-                                attempts,
-                                ms = started.elapsed().as_millis() as u64,
-                                "ClickHouse is at head"
-                            );
-                            return Ok(());
-                        }
-                        Err(struct_telemetry::MigrateError::Lock(
-                            struct_telemetry::LockError::Timeout { holder, waited },
-                        )) => {
-                            return Err(StartError::ClickHouseLocked {
-                                url: clickhouse.url.clone(),
-                                database: clickhouse.database.clone(),
-                                holder,
-                                since: lock_since(clickhouse).await,
-                                waited,
-                            });
-                        }
-                        Err(struct_telemetry::MigrateError::Stopped) => {
-                            return Err(StartError::Stopped)
-                        }
-                        Err(error) if transient(&error) => {
-                            may_hold_lock = true;
-                            error.to_string()
-                        }
-                        Err(error) => {
-                            return Err(StartError::ClickHouseMigrations {
-                                url: clickhouse.url.clone(),
-                                database: clickhouse.database.clone(),
-                                error: error.to_string(),
-                            })
-                        }
+    loop {
+        stopping.check()?;
+        attempts += 1;
+        let left = wait.saturating_sub(started.elapsed());
+        let limit = left.clamp(Duration::from_secs(1), CONNECT_ATTEMPT);
+        let asked = unless_stopped(stopping, async {
+            Ok(tokio::time::timeout(limit, probe.probe()).await)
+        })
+        .await?;
+        let error = match asked {
+            Ok(Ok(())) => {
+                wait_for_lock(&runner, clickhouse, lock_wait, stopping).await?;
+                // Asked to stop, the runner gives up its wait or stops before its next statement
+                // and releases the lock, so a stop never leaves one behind.
+                match runner.migrate_unless(&|| stopping.is_set()).await {
+                    Ok(report) => {
+                        tracing::info!(
+                            url = %clickhouse.url,
+                            database = %clickhouse.database,
+                            applied = ?report.applied,
+                            deduplication_set = report.deduplication_set.len(),
+                            statistics_off = report.statistics_off.len(),
+                            statistics_kept = report.statistics_kept.len(),
+                            attempts,
+                            ms = started.elapsed().as_millis() as u64,
+                            "ClickHouse is at head"
+                        );
+                        return Ok(());
+                    }
+                    Err(struct_telemetry::MigrateError::Lock(
+                        struct_telemetry::LockError::Timeout { holder, waited },
+                    )) => {
+                        return Err(StartError::ClickHouseLocked {
+                            url: clickhouse.url.clone(),
+                            database: clickhouse.database.clone(),
+                            holder,
+                            since: lock_since(clickhouse).await,
+                            waited,
+                        });
+                    }
+                    Err(struct_telemetry::MigrateError::Stopped) => {
+                        return Err(StartError::Stopped)
+                    }
+                    Err(error) if transient(&error) => error.to_string(),
+                    Err(error) => {
+                        return Err(StartError::ClickHouseMigrations {
+                            url: clickhouse.url.clone(),
+                            database: clickhouse.database.clone(),
+                            error: error.to_string(),
+                        })
                     }
                 }
-                Ok(Err(ProbeError::Unanswered(unanswered))) if unanswered.certificate_refused => {
-                    return Err(StartError::ClickHouseCertificate {
-                        url: clickhouse.url.clone(),
-                        ca_file: clickhouse.ca_file.clone(),
-                        error: unanswered.causes,
-                    })
-                }
-                Ok(Err(ProbeError::Unanswered(unanswered))) => unanswered.causes,
-                Ok(Err(ProbeError::Answered(error))) if error.unanswered() => error.to_string(),
-                Ok(Err(ProbeError::Answered(error))) => {
-                    return Err(StartError::ClickHouseMigrations {
-                        url: clickhouse.url.clone(),
-                        database: clickhouse.database.clone(),
-                        error: error.to_string(),
-                    })
-                }
-                Err(_) => format!("no answer within {}s", limit.as_secs()),
-            };
-            let waited = started.elapsed();
-            if waited >= wait {
-                return Err(StartError::ClickHouseUnreachable {
+            }
+            Ok(Err(ProbeError::Unanswered(unanswered))) if unanswered.certificate_refused => {
+                return Err(StartError::ClickHouseCertificate {
+                    url: clickhouse.url.clone(),
+                    ca_file: clickhouse.ca_file.clone(),
+                    error: unanswered.causes,
+                })
+            }
+            Ok(Err(ProbeError::Unanswered(unanswered))) => unanswered.causes,
+            Ok(Err(ProbeError::Answered(error))) => {
+                return Err(StartError::ClickHouseMigrations {
                     url: clickhouse.url.clone(),
                     database: clickhouse.database.clone(),
-                    user: clickhouse.user.clone(),
-                    attempts,
-                    waited,
-                    last: error,
-                });
+                    error: error.to_string(),
+                })
             }
-            let next = pause(attempts, wait - waited);
-            tracing::warn!(
-                url = %clickhouse.url,
-                attempt = attempts,
-                error = %error,
-                retry_in_ms = next.as_millis() as u64,
-                "ClickHouse does not answer yet"
-            );
-            unless_stopped(stopping, async {
-                tokio::time::sleep(next).await;
-                Ok(())
-            })
-            .await?;
-        }
-    }
-    .await;
-    // An attempt whose lock's release went unanswered may have left this runner's lock; a start
-    // that ends without another attempt drops it, if it is still this runner's, within a bound
-    // and before a stop's deadline.
-    if result.is_err() && may_hold_lock {
-        let dropped = tokio::select! {
-            dropped = tokio::time::timeout(CONNECT_ATTEMPT, runner.unlock(runner.holder())) => {
-                matches!(dropped, Ok(Ok(true)))
-            }
-            () = stopping.out_of_time() => false,
+            Err(_) => format!("no answer within {}s", limit.as_secs()),
         };
-        tracing::info!(
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(StartError::ClickHouseUnreachable {
+                url: clickhouse.url.clone(),
+                database: clickhouse.database.clone(),
+                user: clickhouse.user.clone(),
+                attempts,
+                waited,
+                last: error,
+            });
+        }
+        let next = pause(attempts, wait - waited);
+        tracing::warn!(
             url = %clickhouse.url,
-            dropped,
-            "dropping this start's own ClickHouse migration lock, if it is still there"
+            attempt = attempts,
+            error = %error,
+            retry_in_ms = next.as_millis() as u64,
+            "ClickHouse does not answer yet"
         );
+        unless_stopped(stopping, async {
+            tokio::time::sleep(next).await;
+            Ok(())
+        })
+        .await?;
     }
-    result
 }
 
 /// While another process holds ClickHouse's migration lock, wait here, a stop ending the wait,
@@ -689,9 +625,7 @@ async fn wait_for_lock(
             // Read again by the migration, which says what is wrong.
             Err(_) => return Ok(()),
         };
-        // This runner's own lock, left by an attempt whose last replies were lost, is taken
-        // over or dropped by the runner itself.
-        let Some(holder) = holder.filter(|holder| holder != runner.holder()) else {
+        let Some(holder) = holder else {
             return Ok(());
         };
         let waited = started.elapsed();
@@ -818,33 +752,6 @@ mod tests {
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
-    }
-
-    #[test]
-    fn a_migration_clickhouse_did_not_answer_is_tried_again_and_one_it_refused_is_not() {
-        use struct_telemetry::{Error, LockError, MigrateError};
-        let server = |code, status| Error::Server {
-            code,
-            name: None,
-            status,
-            message: String::new(),
-        };
-        let gateway = || server(None, 502);
-        assert!(transient(&MigrateError::ClickHouse(gateway())));
-        assert!(transient(&MigrateError::Lock(LockError::ClickHouse(
-            server(None, 504)
-        ))));
-        assert!(transient(&MigrateError::Statement {
-            migration: "0001_baseline".into(),
-            index: 1,
-            total: 2,
-            error: Error::Transport("connection closed".into()),
-        }));
-        assert!(!transient(&MigrateError::ClickHouse(server(
-            Some(497),
-            500
-        ))));
-        assert!(!transient(&MigrateError::ClickHouse(server(None, 500))));
     }
 
     #[test]

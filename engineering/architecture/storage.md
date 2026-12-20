@@ -74,14 +74,10 @@ Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 Creating `struct_migrations_lock` elects a single writer. The table comment identifies the holder.
 Recheck ownership before each statement and stop if the lock disappears. A waiter cannot safely replace
 an old lock based only on age because the original holder may resume. On an orderly stop release the
-lock so the next runner can finish. A runner's own lock, left when the replies to its last statement
-and to the release were lost, is not waited for: its next attempt takes it over, or drops it when the
-database is already at the head.
+lock so the next runner can finish.
 
-See `a_lock_dropped_from_under_its_holder_stops_it`,
-`a_run_asked_to_stop_part_way_releases_the_lock_and_the_next_finishes`, and in the server's
-[stores.rs](../../crates/struct-server/tests/stores.rs)
-`a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_the_head`.
+See `a_lock_dropped_from_under_its_holder_stops_it` and
+`a_run_asked_to_stop_part_way_releases_the_lock_and_the_next_finishes`.
 
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 
@@ -102,12 +98,17 @@ From ClickHouse 26.x a MergeTree table builds column statistics while it merges 
 migrations the runner sets `auto_statistics_types = ''` on `observation_events` where the server
 knows the setting and the table's settings don't already name it, so an operator's choice is kept.
 ClickHouse 25.8 doesn't know the setting and builds no such statistics; there the runner changes
-nothing. The setting only saves CPU, so a change ClickHouse refuses (permissions, or an engine that
-won't take it) leaves the statistics on, is reported and logged as a warning, and never stops the
-start. Existing parts keep their statistics until a merge rewrites them.
+nothing. The setting only saves CPU, so it runs outside the migration lock, after the lock is
+released, as a best-effort step: the statement is the same however often or concurrently it is sent,
+and every start checks again. A change that fails (ClickHouse refuses it, gives no answer within
+10 seconds, loses the reply, or a gateway answers instead) leaves the statistics on, is reported and
+logged as a warning, and never stops the start. Existing parts keep their statistics until a merge
+rewrites them.
 
-See `the_statistics_setting_is_restored_and_an_operators_choice_kept` and
-`a_refused_statistics_change_keeps_them_on_and_the_run_finishes`.
+See `the_statistics_setting_is_restored_and_an_operators_choice_kept`,
+`a_refused_statistics_change_keeps_them_on_and_the_run_finishes`, and in the server's
+[stores.rs](../../crates/struct-server/tests/stores.rs)
+`a_start_whose_statistics_change_fails_in_any_way_still_finishes`.
 
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 

@@ -2,18 +2,23 @@
 //!
 //! From ClickHouse 26.x a MergeTree table builds `minmax` and `uniq` statistics for every column
 //! while it merges parts (`auto_statistics_types`). On `observation_events`, the table with the
-//! most rows, they are a large share of the CPU its merges use. After applying the migrations, the
-//! runner switches them off there. That lowers merge CPU, and it can change the plans and latency
+//! most rows, they are a large share of the CPU its merges use. After applying the migrations and
+//! releasing the migration lock, the runner switches them off there. That lowers merge CPU, and it can change the plans and latency
 //! of reads of the table, Struct QL's included: the planner uses the statistics to order filters
 //! and skip parts. Parts already written keep theirs, and reads still use them, until a merge
 //! rewrites those parts. The runner leaves a server that doesn't know the setting (ClickHouse 25.8
 //! builds no such statistics), and a table whose settings already name it, so an operator's own
-//! choice stays. Where ClickHouse refuses the change, for a login without the grant or an engine
-//! that won't take it, the statistics stay on, the runner warns and the start carries on.
+//! choice stays. The change needs no lock: sending it twice, or from two runners at once, gives the
+//! same table. It is best-effort. Where it fails (ClickHouse refuses it, for a login without the
+//! grant or an engine that won't take it, gives no answer within [`WAIT`], or a gateway answers
+//! instead), the statistics stay on, the runner warns and the start carries on; every start checks
+//! again, so a change whose reply was lost needs no recovery.
 //!
 //! It learns whether the server knows the setting from `system.merge_tree_settings`. A login that
 //! may not read that table still works: the runner then tries the setting, and takes ClickHouse's
 //! refusal of an unknown setting as the answer.
+
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -23,6 +28,9 @@ use crate::client::{quote, ClickHouse, Error};
 pub const TABLES: [&str; 1] = ["observation_events"];
 
 const SETTING: &str = "auto_statistics_types";
+
+/// How long the runner waits for each statement of this step before it gives up on it.
+pub const WAIT: Duration = Duration::from_secs(10);
 
 /// ClickHouse's code for a login that may not read a table.
 const ACCESS_DENIED: u32 = 497;
@@ -97,15 +105,6 @@ pub fn unsupported(error: &Error) -> bool {
     error.code() == Some(UNKNOWN_SETTING)
 }
 
-/// Whether ClickHouse answered the change with an error code of its own, such as a login that may
-/// not change table settings or an engine that won't take it. Statistics off is a performance
-/// setting, so such a refusal leaves them on and never stops a start. A connection that failed
-/// before an answer, or a gateway's answer without a ClickHouse error code, is not a refusal:
-/// ClickHouse may have applied the change.
-pub fn refused(error: &Error) -> bool {
-    matches!(error, Error::Server { code: Some(_), .. })
-}
-
 /// The statement that switches automatic statistics off on `table`.
 pub fn statement(database: &str, table: &str) -> String {
     format!("ALTER TABLE {database}.{table} MODIFY SETTING {SETTING} = ''")
@@ -153,24 +152,6 @@ mod tests {
         assert!(unsupported(&refused(UNKNOWN_SETTING)));
         assert!(!unsupported(&refused(ACCESS_DENIED)));
         assert!(!unsupported(&Error::Transport("timed out".into())));
-    }
-
-    #[test]
-    fn an_error_code_from_clickhouse_is_a_refusal_and_a_gateway_or_lost_connection_is_not() {
-        let answered = |code, status| Error::Server {
-            code,
-            name: None,
-            status,
-            message: String::new(),
-        };
-        assert!(refused(&answered(Some(ACCESS_DENIED), 500)));
-        assert!(refused(&answered(Some(48), 500)));
-        for status in [502, 503, 504] {
-            let gateway = answered(None, status);
-            assert!(!refused(&gateway) && gateway.unanswered(), "{status}");
-        }
-        let lost = Error::Transport("connection closed".into());
-        assert!(!refused(&lost) && lost.unanswered());
     }
 
     #[test]

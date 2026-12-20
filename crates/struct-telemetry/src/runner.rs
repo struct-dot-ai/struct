@@ -118,8 +118,9 @@ pub struct Report {
     pub deduplication_set: Vec<String>,
     /// The tables it switched automatic statistics off on.
     pub statistics_off: Vec<String>,
-    /// The tables whose automatic statistics stay on because ClickHouse refused the change, such as
-    /// for a login that may not change table settings. The run carries on without them.
+    /// The tables whose automatic statistics stay on because the change failed: ClickHouse refused
+    /// it, gave no answer in time, or a gateway answered instead. The run carries on without it,
+    /// and the next run tries again.
     pub statistics_kept: Vec<String>,
 }
 
@@ -154,11 +155,6 @@ impl Runner {
         })
     }
 
-    /// The name this runner takes the migration lock under, unique to the process.
-    pub fn holder(&self) -> &str {
-        &self.holder
-    }
-
     /// This runner, its client trusting `authorities` as well as the public certificate
     /// authorities ([`ClickHouse::trusting`]).
     pub fn trusting(mut self, authorities: &Authorities) -> Result<Runner, MigrateError> {
@@ -167,10 +163,9 @@ impl Runner {
     }
 
     /// Bring the database to the head: apply every migration it lacks, in order, under the lock,
-    /// then make sure the tables writers insert into drop a retried insert, and that
-    /// [`statistics::TABLES`] build no automatic statistics. A database already at the head is
-    /// only read, except that a lock this runner left behind, when the replies to its last
-    /// statements were lost, is dropped. Another process's lock is never touched.
+    /// then make sure the tables writers insert into drop a retried insert. A database already at
+    /// the head is only read. Then, outside the lock, make sure [`statistics::TABLES`] build no
+    /// automatic statistics: a best-effort step whose failure is reported and never fails the run.
     pub async fn migrate(&self) -> Result<Report, MigrateError> {
         self.migrate_unless(&|| false).await
     }
@@ -191,17 +186,14 @@ impl Runner {
             && dedup::missing(&self.clickhouse, &self.database)
                 .await?
                 .is_empty()
-            && statistics::missing(&self.clickhouse, &self.database)
-                .await?
-                .is_empty()
         {
-            // A run of this process whose last replies were lost may have left its own lock.
-            lock::unlock(&self.clickhouse, &self.database, &self.holder).await?;
             tracing::info!(
                 database = self.database,
                 "the telemetry schema is at its head"
             );
-            return Ok(Report::default());
+            let mut report = Report::default();
+            self.switch_statistics_off(&mut report, stopped).await?;
+            return Ok(report);
         }
         let lock = lock::acquire_unless(
             &self.clickhouse,
@@ -213,9 +205,78 @@ impl Runner {
         .await?;
         let result = self.migrate_locked(&built_in, &lock, stopped).await;
         let released = lock.release(&self.clickhouse).await;
-        let report = result?;
+        let mut report = result?;
         released?;
+        self.switch_statistics_off(&mut report, stopped).await?;
         Ok(report)
+    }
+
+    /// Switch automatic statistics off on [`statistics::TABLES`] that still build them, without
+    /// the lock: the change is the same however often or concurrently it is sent, and every run
+    /// checks again. Statistics off only saves merge CPU, so any failure (a refusal, no answer
+    /// within [`statistics::WAIT`], a lost reply or a gateway's error) is logged, the table is
+    /// reported in [`Report::statistics_kept`], and the run carries on. Only a stop asked for
+    /// before a change ends it, with [`MigrateError::Stopped`].
+    async fn switch_statistics_off(
+        &self,
+        report: &mut Report,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), MigrateError> {
+        let missing = tokio::time::timeout(
+            statistics::WAIT,
+            statistics::missing(&self.clickhouse, &self.database),
+        )
+        .await;
+        let tables = match missing {
+            Ok(Ok(tables)) => tables,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not check automatic statistics; the next start tries again");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "no answer while checking automatic statistics; the next start tries again"
+                );
+                return Ok(());
+            }
+        };
+        for table in tables {
+            if stopped() {
+                return Err(MigrateError::Stopped);
+            }
+            let sent = tokio::time::timeout(
+                statistics::WAIT,
+                self.clickhouse
+                    .execute(&statistics::statement(&self.database, &table), &[]),
+            )
+            .await;
+            let error = match sent {
+                Ok(Ok(())) => {
+                    report.statistics_off.push(table);
+                    continue;
+                }
+                Ok(Err(error)) if statistics::unsupported(&error) => {
+                    tracing::info!("this ClickHouse builds no automatic statistics");
+                    break;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("no answer within {}s", statistics::WAIT.as_secs()),
+            };
+            tracing::warn!(
+                table,
+                error,
+                "could not switch automatic statistics off; they stay on, and the next start \
+                 tries again"
+            );
+            report.statistics_kept.push(table);
+        }
+        if !report.statistics_off.is_empty() {
+            tracing::info!(
+                tables = report.statistics_off.join(", "),
+                "switched automatic statistics off"
+            );
+        }
+        Ok(())
     }
 
     async fn migrate_locked(
@@ -247,39 +308,6 @@ impl Runner {
                 tables = report.deduplication_set.join(", "),
                 window = dedup::WINDOW,
                 "set the deduplication window"
-            );
-        }
-        for table in statistics::missing(&self.clickhouse, &self.database).await? {
-            if stopped() {
-                return Err(MigrateError::Stopped);
-            }
-            lock.check(&self.clickhouse).await?;
-            match self
-                .clickhouse
-                .execute(&statistics::statement(&self.database, &table), &[])
-                .await
-            {
-                Ok(()) => report.statistics_off.push(table),
-                Err(error) if statistics::unsupported(&error) => {
-                    tracing::info!("this ClickHouse builds no automatic statistics");
-                    break;
-                }
-                Err(error) if statistics::refused(&error) => {
-                    tracing::warn!(
-                        table,
-                        %error,
-                        "ClickHouse refused to switch automatic statistics off; they stay on, and \
-                         the next start tries again"
-                    );
-                    report.statistics_kept.push(table);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if !report.statistics_off.is_empty() {
-            tracing::info!(
-                tables = report.statistics_off.join(", "),
-                "switched automatic statistics off"
             );
         }
         Ok(report)
