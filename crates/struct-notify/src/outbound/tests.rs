@@ -325,6 +325,61 @@ async fn a_send_checks_again_and_its_lookup_counts_against_its_time() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+#[tokio::test]
+async fn a_redirect_is_returned_and_never_followed() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    /// Answers one request on `listener` with `reply`, and returns the request's head.
+    async fn answer_once(listener: TcpListener, reply: String) -> String {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(read, 0, "the request ended before its headers did");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        stream.write_all(reply.as_bytes()).await.unwrap();
+        String::from_utf8(request).unwrap()
+    }
+
+    // The redirect points inside the job's networks, so only the redirect policy keeps the request
+    // from reaching it.
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let location = format!("http://{}/elsewhere", target.local_addr().unwrap());
+    let reached = tokio::spawn(answer_once(
+        target,
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+    ));
+    let redirecting = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = redirecting.local_addr().unwrap().port();
+    let answered = tokio::spawn(answer_once(
+        redirecting,
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    ));
+    let http = JobHttp::new(networks(&["127.0.0.1/32"]), None).unwrap();
+    let names = Answers::of(&[("checks.example", &["127.0.0.1"])]);
+    let answer = http
+        .send(
+            Method::GET,
+            &format!("http://checks.example:{port}/"),
+            HeaderMap::new(),
+            Duration::from_secs(5),
+            &names,
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 302);
+    assert_eq!(answer.headers()["location"], location.as_str());
+    let request = answered.await.unwrap();
+    assert!(request.starts_with("GET / HTTP/1.1\r\n"), "{request}");
+    assert!(!reached.is_finished(), "the redirect's target was reached");
+    reached.abort();
+}
+
 #[test]
 fn origins_compare_as_requests_read_them() {
     let origin = |url: &str| Origin::of(url).unwrap();
