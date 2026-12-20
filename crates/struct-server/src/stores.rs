@@ -470,19 +470,17 @@ pub async fn migrate_postgres(
     Ok(())
 }
 
-/// Whether a migration failed only because ClickHouse did not answer: worth trying again with the
-/// same runner, whose lock, if it took one and could not let it go, is still its own.
+/// Whether a migration failed only because ClickHouse did not answer, or a gateway in front of it
+/// answered instead: worth trying again with the same runner, whose lock, if it took one and could
+/// not let it go, is still its own.
 fn transient(error: &struct_telemetry::MigrateError) -> bool {
-    use struct_telemetry::{Error, LockError, MigrateError};
-    matches!(
-        error,
-        MigrateError::ClickHouse(Error::Transport(_))
-            | MigrateError::Lock(LockError::ClickHouse(Error::Transport(_)))
-            | MigrateError::Statement {
-                error: Error::Transport(_),
-                ..
-            }
-    )
+    use struct_telemetry::{LockError, MigrateError};
+    match error {
+        MigrateError::ClickHouse(error)
+        | MigrateError::Lock(LockError::ClickHouse(error))
+        | MigrateError::Statement { error, .. } => error.unanswered(),
+        _ => false,
+    }
 }
 
 /// struct-telemetry's tables, applied to the configured database.
@@ -754,6 +752,33 @@ mod tests {
     fn closed_port() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_migration_clickhouse_did_not_answer_is_tried_again_and_one_it_refused_is_not() {
+        use struct_telemetry::{Error, LockError, MigrateError};
+        let server = |code, status| Error::Server {
+            code,
+            name: None,
+            status,
+            message: String::new(),
+        };
+        let gateway = || server(None, 502);
+        assert!(transient(&MigrateError::ClickHouse(gateway())));
+        assert!(transient(&MigrateError::Lock(LockError::ClickHouse(
+            server(None, 504)
+        ))));
+        assert!(transient(&MigrateError::Statement {
+            migration: "0001_baseline".into(),
+            index: 1,
+            total: 2,
+            error: Error::Transport("connection closed".into()),
+        }));
+        assert!(!transient(&MigrateError::ClickHouse(server(
+            Some(497),
+            500
+        ))));
+        assert!(!transient(&MigrateError::ClickHouse(server(None, 500))));
     }
 
     #[test]

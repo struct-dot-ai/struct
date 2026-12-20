@@ -80,6 +80,19 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether ClickHouse itself never answered: the request got no answer, or a gateway in front
+    /// of ClickHouse answered instead (HTTP 502, 503 or 504 with no ClickHouse error code). The
+    /// statement may or may not have run.
+    pub fn unanswered(&self) -> bool {
+        match self {
+            Error::Transport(_) => true,
+            Error::Server {
+                code: None, status, ..
+            } => matches!(status, 502..=504),
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Debug for Error {

@@ -91,12 +91,13 @@ pub fn unsupported(error: &Error) -> bool {
     error.code() == Some(UNKNOWN_SETTING)
 }
 
-/// Whether ClickHouse answered the change with an error of its own, such as a login that may not
-/// change table settings or an engine that won't take it. Statistics off is a performance setting,
-/// so such a refusal leaves them on and never stops a start. A connection that failed before an
-/// answer is not a refusal: ClickHouse may have applied the change.
+/// Whether ClickHouse answered the change with an error code of its own, such as a login that may
+/// not change table settings or an engine that won't take it. Statistics off is a performance
+/// setting, so such a refusal leaves them on and never stops a start. A connection that failed
+/// before an answer, or a gateway's answer without a ClickHouse error code, is not a refusal:
+/// ClickHouse may have applied the change.
 pub fn refused(error: &Error) -> bool {
-    matches!(error, Error::Server { .. })
+    matches!(error, Error::Server { code: Some(_), .. })
 }
 
 /// The statement that switches automatic statistics off on `table`.
@@ -141,17 +142,21 @@ mod tests {
     }
 
     #[test]
-    fn any_answered_error_is_a_refusal_and_a_lost_connection_is_not() {
-        let answered = |code| Error::Server {
+    fn an_error_code_from_clickhouse_is_a_refusal_and_a_gateway_or_lost_connection_is_not() {
+        let answered = |code, status| Error::Server {
             code,
             name: None,
-            status: 500,
+            status,
             message: String::new(),
         };
-        assert!(refused(&answered(Some(ACCESS_DENIED))));
-        assert!(refused(&answered(Some(48))));
-        assert!(refused(&answered(None)));
-        assert!(!refused(&Error::Transport("connection closed".into())));
+        assert!(refused(&answered(Some(ACCESS_DENIED), 500)));
+        assert!(refused(&answered(Some(48), 500)));
+        for status in [502, 503, 504] {
+            let gateway = answered(None, status);
+            assert!(!refused(&gateway) && gateway.unanswered(), "{status}");
+        }
+        let lost = Error::Transport("connection closed".into());
+        assert!(!refused(&lost) && lost.unanswered());
     }
 
     #[test]
