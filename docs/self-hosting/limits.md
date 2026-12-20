@@ -54,6 +54,11 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
 
 - **No OTLP over gRPC.** Struct takes OTLP over HTTP only. Use an OpenTelemetry Collector in front
   of it for gRPC: see [Sending data](sending-data.md#otlp-over-grpc).
+- **Observation events and spans of at most 121 fields.** Struct stores the first eight fields
+  of a record in fixed columns and the rest in array columns. A record whose definition has more
+  than 121 fields is not stored: it is refused as `signature_mismatch` and kept as a dead letter.
+  121 is the 128 attributes a record can carry, less the 7 that every record also carries for its
+  code location and capture details.
 - **No SDK release reads this server's Observation configuration yet** (`invalid_descriptor`), so
   Observations do not run in your applications yet. The configuration names this installation in
   `scope.scopeId` (`STRUCT_INSTALLATION_ID`), which the SDKs released so far do not read. Their
