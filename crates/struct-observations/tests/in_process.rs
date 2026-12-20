@@ -1058,7 +1058,7 @@ async fn with_no_window_the_unpacked_bound_holds_a_burst_to_the_batches_it_has_r
                 .unwrap(),
         );
     }
-    until(|| stand.holding() == 5).await;
+    until(|| stand.holding() >= 5).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         stand.most_held(),
@@ -1833,8 +1833,9 @@ async fn a_group_of_one_layout_rolls_over_on_record_days_without_closing_the_oth
     assert_eq!(rest, [vec![40, 44], vec![42, 43]]);
 }
 
-/// Two layouts' groups whose batches hold most of a shared 1 MiB budget: neither group finds room
-/// to join, so each batch goes alone, without waiting for room. While the inserts are held, no
+/// Two layouts' groups whose batches hold most of a shared 1 MiB budget: the narrow group finds no
+/// room to join, so each narrow batch goes alone, without waiting for room, while the two small
+/// wide batches still join. While the inserts are held, no
 /// batch is acknowledged; the first answer is an error, retried. Once released, every batch is
 /// stored, each seed in exactly one stored insert, and the whole budget is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1882,7 +1883,8 @@ async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_
         }));
         seeds.push(seed);
     }
-    until(|| stand.holding() == seeds.len()).await;
+    // Four narrow inserts, each alone, and one of the two small wide batches, which find room.
+    until(|| stand.holding() >= 5).await;
     assert!(
         free_kib(&writer, KIB) < KIB / 5,
         "the batches hold the budget"
@@ -1927,6 +1929,10 @@ async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_
             "a narrow batch goes alone: {stored:?}"
         );
     }
+    assert!(
+        stored.contains(&vec![50, 53]),
+        "the wide batches join: {stored:?}"
+    );
     // Every insert permit and every byte is back once the inserts have ended.
     until(|| writer.free() == initial).await;
 }
