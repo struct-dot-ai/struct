@@ -45,7 +45,13 @@ fn unset(engine_full: &str) -> bool {
     engine_full
         .split(" SETTINGS ")
         .nth(1)
-        .is_none_or(|settings| !settings.contains(SETTING))
+        .is_none_or(|settings| {
+            !settings.split(',').any(|setting| {
+                setting
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == SETTING)
+            })
+        })
 }
 
 /// The tables in `database` whose merges still build automatic statistics.
@@ -116,6 +122,10 @@ mod tests {
              SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1"
         ));
         assert!(unset("MergeTree ORDER BY a"));
+        assert!(unset(
+            "MergeTree ORDER BY a SETTINGS storage_policy = 'auto_statistics_types', \
+             index_granularity = 8192"
+        ));
     }
 
     #[test]
@@ -125,6 +135,10 @@ mod tests {
         ));
         assert!(!unset(
             "MergeTree ORDER BY a SETTINGS auto_statistics_types = 'minmax'"
+        ));
+        assert!(!unset(
+            "MergeTree ORDER BY a SETTINGS auto_statistics_types = 'minmax, uniq', \
+             index_granularity = 8192"
         ));
     }
 

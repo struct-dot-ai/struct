@@ -570,6 +570,7 @@ pub async fn migrate_clickhouse(
                 })
             }
             Ok(Err(ProbeError::Unanswered(unanswered))) => unanswered.causes,
+            Ok(Err(ProbeError::Answered(error))) if error.unanswered() => error.to_string(),
             Ok(Err(ProbeError::Answered(error))) => {
                 return Err(StartError::ClickHouseMigrations {
                     url: clickhouse.url.clone(),

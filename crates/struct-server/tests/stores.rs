@@ -2032,6 +2032,14 @@ struct Losses {
     /// Once a request that drops the migration lock arrives, close the connection without sending
     /// it, and every such request after it, until the next probe arrives.
     lock_drops: bool,
+    /// Answer the next statistics `ALTER` with a gateway's HTTP 502 and no ClickHouse error code,
+    /// after sending it to ClickHouse (`Some(true)`) or without sending it (`Some(false)`).
+    statistics_gateway: Option<bool>,
+    /// Probes answered with a gateway's HTTP 502 once the statistics `ALTER` got one.
+    probes_after_gateway: u32,
+    /// Probes still to be answered with a gateway's HTTP 502.
+    gateway_probes: u32,
+    gateway_answers: u32,
     lost_replies: u32,
     failed_drops: u32,
 }
@@ -2076,23 +2084,45 @@ async fn lossy_clickhouse(losses: Arc<Mutex<Losses>>) -> String {
                 }
                 let body = request[header_end..header_end + length].to_vec();
                 let sql = String::from_utf8_lossy(&body).to_string();
-                let (lose_reply, fail) = {
+                let (lose_reply, fail, gateway, forward_first) = {
                     let mut losses = losses.lock().unwrap();
-                    if sql.trim() == "SELECT 1" && losses.failed_drops > 0 {
-                        losses.lock_drops = false;
+                    let probe = sql.trim() == "SELECT 1";
+                    if probe && losses.gateway_probes > 0 {
+                        losses.gateway_probes -= 1;
+                        losses.gateway_answers += 1;
+                        (false, false, true, false)
+                    } else {
+                        if probe && losses.failed_drops > 0 {
+                            losses.lock_drops = false;
+                        }
+                        let alter = sql.contains("MODIFY SETTING auto_statistics_types");
+                        let gateway = if alter {
+                            losses.statistics_gateway.take()
+                        } else {
+                            None
+                        };
+                        if gateway.is_some() {
+                            losses.gateway_answers += 1;
+                            losses.gateway_probes = losses.probes_after_gateway;
+                        }
+                        let lose_reply = alter && std::mem::take(&mut losses.statistics_reply);
+                        let lose_request = alter && std::mem::take(&mut losses.statistics_request);
+                        let fail = lose_request
+                            || (losses.lock_drops
+                                && sql.starts_with("DROP TABLE")
+                                && sql.contains("struct_migrations_lock"));
+                        losses.lost_replies += u32::from(lose_reply || lose_request);
+                        losses.failed_drops += u32::from(fail && !lose_request);
+                        (lose_reply, fail, gateway.is_some(), gateway == Some(true))
                     }
-                    let alter = sql.contains("MODIFY SETTING auto_statistics_types");
-                    let lose_reply = alter && std::mem::take(&mut losses.statistics_reply);
-                    let lose_request = alter && std::mem::take(&mut losses.statistics_request);
-                    let fail = lose_request
-                        || (losses.lock_drops
-                            && sql.starts_with("DROP TABLE")
-                            && sql.contains("struct_migrations_lock"));
-                    losses.lost_replies += u32::from(lose_reply || lose_request);
-                    losses.failed_drops += u32::from(fail && !lose_request);
-                    (lose_reply, fail)
                 };
                 if fail {
+                    return;
+                }
+                let gateway_answer = b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Gateway";
+                if gateway && !forward_first {
+                    socket.write_all(gateway_answer).await.unwrap();
+                    socket.shutdown().await.unwrap();
                     return;
                 }
                 let mut forward = reqwest::Client::new()
@@ -2121,6 +2151,11 @@ async fn lossy_clickhouse(losses: Arc<Mutex<Losses>>) -> String {
                     .map(|code| code.to_str().unwrap().to_string());
                 let text = response.bytes().await.unwrap();
                 if lose_reply {
+                    return;
+                }
+                if gateway {
+                    socket.write_all(gateway_answer).await.unwrap();
+                    socket.shutdown().await.unwrap();
                     return;
                 }
                 let mut answer = format!(
@@ -2232,6 +2267,113 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
         .await
         .unwrap();
     assert_eq!(fresh.clickhouse(&setting).await.trim(), "1");
+    assert_eq!(fresh.clickhouse(&ledger).await, recorded);
+    assert_eq!(fresh.clickhouse(&lock).await.trim(), "0");
+    fresh.finish().await;
+}
+
+/// A start whose statistics `ALTER` a gateway answers with HTTP 502 and no ClickHouse error code,
+/// whether or not the gateway sent it on, and whose next probe gets a 502 too, with and without
+/// the lock's release lost, waits and still reaches the head: the setting is in place, the
+/// ledger is unchanged and no lock is left. A gateway that keeps answering every probe with 502
+/// ends the start once the wait runs out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
+async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_the_head() {
+    use std::time::{Duration, Instant};
+    use struct_server::stores::{migrate_clickhouse, StartError};
+
+    let fresh = Fresh::new("struct_server_gateway").await;
+    let never = Stopping::never();
+    let direct = fresh.config("one", "http://127.0.0.1:1");
+    let lock_wait = Duration::from_secs(60);
+    migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+        .await
+        .unwrap();
+    let supported = fresh
+        .clickhouse(
+            "SELECT count() FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+        )
+        .await;
+    if supported.trim() == "0" {
+        fresh.finish().await;
+        return;
+    }
+    let db = fresh.name.clone();
+    let setting = format!(
+        "SELECT engine_full LIKE '%auto_statistics_types = \\'\\'%' FROM system.tables \
+         WHERE database = '{db}' AND name = 'observation_events'"
+    );
+    let ledger = format!("SELECT count() FROM {db}.struct_migrations");
+    let lock = format!(
+        "SELECT count() FROM system.tables WHERE database = '{db}' \
+         AND name = 'struct_migrations_lock'"
+    );
+    let recorded = fresh.clickhouse(&ledger).await;
+    let losses = Arc::new(Mutex::new(Losses::default()));
+    let mut lossy = direct.clone();
+    lossy.clickhouse.url = lossy_clickhouse(losses.clone()).await;
+    for forwarded in [false, true] {
+        for release_lost in [false, true] {
+            let case = format!("forwarded: {forwarded}, release lost: {release_lost}");
+            fresh
+                .clickhouse(&format!(
+                    "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
+                ))
+                .await;
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), "0");
+            {
+                let mut losses = losses.lock().unwrap();
+                *losses = Losses {
+                    statistics_gateway: Some(forwarded),
+                    probes_after_gateway: 1,
+                    lock_drops: release_lost,
+                    ..Losses::default()
+                };
+            }
+            let started = Instant::now();
+            migrate_clickhouse(
+                &lossy.clickhouse,
+                Duration::from_secs(60),
+                lock_wait,
+                &never,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let took = started.elapsed();
+            {
+                let losses = losses.lock().unwrap();
+                assert_eq!(losses.gateway_answers, 2, "{case}");
+                assert_eq!(losses.failed_drops > 0, release_lost, "{case}");
+            }
+            assert!(took < Duration::from_secs(20), "{case}: {took:?}");
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), "1", "{case}");
+            assert_eq!(fresh.clickhouse(&ledger).await, recorded, "{case}");
+            assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{case}");
+        }
+    }
+    {
+        let mut losses = losses.lock().unwrap();
+        *losses = Losses {
+            gateway_probes: u32::MAX,
+            ..Losses::default()
+        };
+    }
+    let wait = Duration::from_secs(3);
+    let started = Instant::now();
+    let error = migrate_clickhouse(&lossy.clickhouse, wait, lock_wait, &never)
+        .await
+        .unwrap_err();
+    let took = started.elapsed();
+    assert!(
+        matches!(error, StartError::ClickHouseUnreachable { .. }),
+        "{error}"
+    );
+    assert!(
+        took >= wait && took < wait + Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(losses.lock().unwrap().gateway_answers > 1);
     assert_eq!(fresh.clickhouse(&ledger).await, recorded);
     assert_eq!(fresh.clickhouse(&lock).await.trim(), "0");
     fresh.finish().await;

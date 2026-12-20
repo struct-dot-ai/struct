@@ -124,7 +124,9 @@ engine that won't take it), the runner logs a warning, reports the table in `sta
 with its statistics still on, and carries on, as on 25.8. The next start tries again. A refusal is
 an answer carrying a ClickHouse error code. A connection lost before ClickHouse answers, or a
 gateway's 502, 503 or 504 without such a code, is still an error, because ClickHouse may have
-applied the change: Struct's server tries again, and the next attempt finds out.
+applied the change: Struct's server tries again, and the next attempt finds out. Its probe treats
+a gateway's uncoded 502, 503 or 504 the same way, and keeps trying until `STRUCT_STORE_WAIT_SECONDS`
+runs out.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
