@@ -118,9 +118,10 @@ pub struct Report {
     pub deduplication_set: Vec<String>,
     /// The tables it switched automatic statistics off on.
     pub statistics_off: Vec<String>,
-    /// The tables whose automatic statistics stay on because the change failed: ClickHouse refused
-    /// it, gave no answer in time, or a gateway answered instead. The run carries on without it,
-    /// and the next run tries again.
+    /// The tables whose change failed or went unconfirmed: ClickHouse refused it, gave no answer
+    /// in time, the reply was lost, or a gateway answered instead. Their automatic statistics may
+    /// still be on (after a lost reply or a gateway's answer, ClickHouse may have applied the
+    /// change); the run carries on, and the next run checks again.
     pub statistics_kept: Vec<String>,
 }
 
@@ -215,8 +216,9 @@ impl Runner {
     /// Switch automatic statistics off on [`statistics::TABLES`] that still build them, without
     /// the lock: the change is the same however often or concurrently it is sent, and every run
     /// checks again. Statistics off only saves merge CPU, so any failure (a refusal, no answer
-    /// within [`statistics::WAIT`], a lost reply or a gateway's error) is logged, the table is
-    /// reported in [`Report::statistics_kept`], and the run carries on. A stop ends it with
+    /// within [`statistics::WAIT`], a lost reply or a gateway's error) is logged, and the run
+    /// carries on. A failed check changes nothing and reports no table; a failed change reports
+    /// its table in [`Report::statistics_kept`]. A stop ends it with
     /// [`MigrateError::Stopped`], abandoning a check or change still waiting for its answer.
     async fn switch_statistics_off(
         &self,
@@ -266,8 +268,8 @@ impl Runner {
             tracing::warn!(
                 table,
                 error,
-                "could not switch automatic statistics off; they stay on, and the next start \
-                 tries again"
+                "could not confirm automatic statistics were switched off; they may still be on, \
+                 and the next start checks again"
             );
             report.statistics_kept.push(table);
         }

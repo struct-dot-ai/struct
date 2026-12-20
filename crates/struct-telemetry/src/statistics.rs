@@ -10,9 +10,9 @@
 //! builds no such statistics), and a table whose settings already name it, so an operator's own
 //! choice stays. The change needs no lock: sending it twice, or from two runners at once, gives the
 //! same table. It is best-effort. Where it fails (ClickHouse refuses it, for a login without the
-//! grant or an engine that won't take it, gives no answer within [`WAIT`], or a gateway answers
-//! instead), the statistics stay on, the runner warns and the start carries on; every start checks
-//! again, so a change whose reply was lost needs no recovery.
+//! grant or an engine that won't take it, gives no answer within [`WAIT`], the reply is lost, or a
+//! gateway answers instead), the statistics may still be on, the runner warns and the start
+//! carries on; every start checks again, so a change whose reply was lost needs no recovery.
 //!
 //! It learns whether the server knows the setting from `system.merge_tree_settings`. A login that
 //! may not read that table still works: the runner then tries the setting, and takes ClickHouse's

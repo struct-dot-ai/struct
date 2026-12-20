@@ -100,15 +100,16 @@ knows the setting and the table's settings don't already name it, so an operator
 ClickHouse 25.8 doesn't know the setting and builds no such statistics; there the runner changes
 nothing. The setting only saves CPU, so it runs outside the migration lock, after the lock is
 released, as a best-effort step: the statement is the same however often or concurrently it is sent,
-and every start checks again. A change that fails (ClickHouse refuses it, gives no answer within
-10 seconds, loses the reply, or a gateway answers instead) leaves the statistics on, is reported and
-logged as a warning, and never stops the start. Existing parts keep their statistics until a merge
+and every start checks again. A change that fails or goes unconfirmed (ClickHouse refuses it, gives
+no answer within 10 seconds, loses the reply, or a gateway answers instead) is reported in
+`statistics_kept` and logged as a warning, and never stops the start; the statistics may still be
+on, and the next start checks again. A check that fails changes nothing and is only logged. Existing parts keep their statistics until a merge
 rewrites them.
 
 See `the_statistics_setting_is_restored_and_an_operators_choice_kept`,
 `a_refused_statistics_change_keeps_them_on_and_the_run_finishes`, and in the server's
 [stores.rs](../../crates/struct-server/tests/stores.rs)
-`a_start_whose_statistics_change_fails_in_any_way_still_finishes`.
+`a_start_whose_statistics_step_fails_in_any_way_still_finishes`.
 
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 

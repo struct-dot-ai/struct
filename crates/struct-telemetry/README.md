@@ -120,11 +120,14 @@ that have them. The setting is changed the same way on every MergeTree engine: i
 `SharedMergeTree`. Switching the statistics off only saves CPU, so it runs after the migration
 lock is released, takes no lock, and never stops a start. The statement sets the same value however
 often or concurrently it is sent, and every start checks the table again. When the change fails
-(ClickHouse refuses it, as for a login that may not change the table's settings, code 497, or an
-engine that won't take it; no answer within 10 seconds; a lost reply; or a gateway's error), the
-runner logs a warning, reports the table in `statistics_kept` with its statistics still on, and
-carries on, as on 25.8. The next start tries again, and finds the setting in place if a change
-whose reply was lost had applied it.
+or goes unconfirmed (ClickHouse refuses it, as for a login that may not change the table's
+settings, code 497, or an engine that won't take it; no answer within 10 seconds; a lost reply; or a
+gateway's error), the runner logs a warning, reports the table in `statistics_kept`, and carries
+on, as on 25.8. The table's statistics may still be on: after a lost reply or a gateway's answer
+ClickHouse may have applied the change. The next start checks again and finds the setting in place,
+or tries again. When the check itself fails (the look at `system.merge_tree_settings` or at the
+table's settings), the runner warns, changes nothing, reports neither list, and the next start
+checks again.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
