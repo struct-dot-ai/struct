@@ -1647,6 +1647,379 @@ async fn interleaved_narrow_and_wide_batches_each_join_the_group_of_their_column
     within(consumer).await.unwrap();
 }
 
+/// A wide batch's event rows under `seed`: one event of nine fields, as `Processed::event_rows`
+/// builds them, with the tail columns.
+fn wide_rows(seed: u8) -> struct_observations::combine::Rows {
+    let (batch, definitions) = wide_events(seed, &[9]);
+    let known: Vec<&str> = definitions.iter().map(String::as_str).collect();
+    let processed = checked_with(&batch, &known);
+    assert_eq!(
+        processed.event_columns(),
+        struct_observations::typed::EVENT_TAIL_COLUMNS
+    );
+    processed.event_rows().unwrap()
+}
+
+/// The seeds whose rows each stored `observation_events` insert holds, in the order the stand
+/// received them. Every body is RowBinary, so a seed's 16 bytes appear in it as written.
+fn insert_seeds(stand: &Stand, seeds: &[u8]) -> Vec<Vec<u8>> {
+    stand
+        .inserts_into("observation_events")
+        .iter()
+        .map(|insert| {
+            assert!(insert.target.contains("FORMAT RowBinaryWithNamesAndTypes"));
+            seeds
+                .iter()
+                .copied()
+                .filter(|seed| insert.body.windows(16).any(|w| w == [*seed; 16]))
+                .collect()
+        })
+        .collect()
+}
+
+/// A combining writer on the stand, its seeds already loaded, writing RowBinary.
+async fn warmed(endpoint: &str, combine: Combine) -> ClickHouse {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let writer = ClickHouse::with_inserts(settings(endpoint), 64)
+        .unwrap()
+        .combining(Combine {
+            native: false,
+            ..combine
+        });
+    let warm = writer
+        .combiner()
+        .unwrap()
+        .write(&EVENT_COLUMNS, mixed_events(1, 1, 0))
+        .await;
+    assert!(matches!(warm, Written::Stored));
+    writer
+}
+
+/// Each layout's group keeps the wait it opened with. A narrow group opens at 0 ms and a wide one
+/// at 200 ms, with a 600 ms wait; wide batches keep arriving past the narrow group's end. The
+/// narrow group closes at 600 ms with its one batch, and the wide one at 800 ms with all three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_layout_keeps_its_own_wait_while_the_other_keeps_arriving() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    const WAIT: Duration = Duration::from_millis(600);
+    let (stand, endpoint) = stand().await;
+    let writer = warmed(&endpoint, waiting(WAIT)).await;
+    let start = tokio::time::Instant::now();
+    let timed = |columns: &'static [(&'static str, &'static str)],
+                 rows: struct_observations::combine::Rows| {
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            let written = writer.combiner().unwrap().write(columns, rows).await;
+            assert!(matches!(written, Written::Stored));
+            start.elapsed()
+        })
+    };
+    let narrow = timed(&EVENT_COLUMNS, mixed_events(10, 4, 0));
+    let mut wide = Vec::new();
+    for (at, seed) in [(200, 11), (400, 12), (700, 13)] {
+        tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+        wide.push(timed(&EVENT_TAIL_COLUMNS, wide_rows(seed)));
+    }
+    let narrow = within(narrow).await.unwrap();
+    assert!(narrow >= WAIT, "{narrow:?}");
+    assert!(narrow < Duration::from_millis(800), "{narrow:?}");
+    for wide in wide {
+        let wide = within(wide).await.unwrap();
+        assert!(wide >= Duration::from_millis(800), "{wide:?}");
+    }
+    let seeds = insert_seeds(&stand, &[1, 10, 11, 12, 13]);
+    assert_eq!(seeds, [vec![1], vec![10], vec![11, 12, 13]]);
+}
+
+/// A narrow group that fills while a wide one is open is sent at once and the next narrow batch
+/// starts a group of its own; the wide group keeps collecting until its wait ends. Every insert
+/// keeps to the byte cap, the header included, and no batch is split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_group_of_one_layout_rolls_over_without_closing_the_others() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    let (stand, endpoint) = stand().await;
+    let narrow_bytes = mixed_events(20, 200, 0).bytes;
+    // Room for exactly two narrow batches under the narrow header.
+    let max_bytes = events_header_len() + 2 * narrow_bytes;
+    let writer = warmed(
+        &endpoint,
+        Combine {
+            max_bytes,
+            ..waiting(Duration::from_millis(600))
+        },
+    )
+    .await;
+    let mut written = Vec::new();
+    let mut send = |columns: &'static [(&'static str, &'static str)],
+                    rows: struct_observations::combine::Rows| {
+        let writer = writer.clone();
+        written.push(tokio::spawn(async move {
+            writer.combiner().unwrap().write(columns, rows).await
+        }));
+    };
+    send(&EVENT_TAIL_COLUMNS, wide_rows(30));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for seed in [20, 21, 22] {
+        send(&EVENT_COLUMNS, mixed_events(seed, 200, 0));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The first two narrow batches fill their group: it goes without waiting.
+    until(|| stand.inserts_into("observation_events").len() == 2).await;
+    send(&EVENT_TAIL_COLUMNS, wide_rows(31));
+    for written in written {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    let seeds = insert_seeds(&stand, &[1, 20, 21, 22, 30, 31]);
+    assert_eq!(seeds[..2], [vec![1], vec![20, 21]]);
+    let mut rest = seeds[2..].to_vec();
+    rest.sort();
+    assert_eq!(rest, [vec![22], vec![30, 31]]);
+    for insert in stand.inserts_into("observation_events") {
+        assert!(insert.body.len() <= max_bytes, "{}", insert.body.len());
+    }
+}
+
+/// A narrow batch that would take its group past 100 record days starts a new narrow group, while
+/// the wide group stays open; a later narrow batch whose days overlap the new group's joins it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_of_one_layout_rolls_over_on_record_days_without_closing_the_others() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS, MAX_INSERT_DAYS};
+
+    let (stand, endpoint) = stand().await;
+    let writer = warmed(&endpoint, waiting(Duration::from_millis(600))).await;
+    let days = |range: std::ops::Range<u64>| -> std::collections::BTreeSet<u64> {
+        range.map(|day| 20_000 + day).collect()
+    };
+    let narrow = |seed: u8, range: std::ops::Range<u64>| {
+        let mut rows = mixed_events(seed, 4, 0);
+        rows.days = days(range);
+        rows
+    };
+    assert_eq!(MAX_INSERT_DAYS, 100);
+    let mut written = Vec::new();
+    for (columns, rows) in [
+        (&EVENT_TAIL_COLUMNS[..], wide_rows(40)),
+        (&EVENT_COLUMNS[..], narrow(41, 0..60)),
+        // With the first: 110 days, so it starts a new group.
+        (&EVENT_COLUMNS[..], narrow(42, 50..110)),
+        // Within the new group's days.
+        (&EVENT_COLUMNS[..], narrow(43, 60..100)),
+        (&EVENT_TAIL_COLUMNS[..], wide_rows(44)),
+    ] {
+        let writer = writer.clone();
+        written.push(tokio::spawn(async move {
+            writer.combiner().unwrap().write(columns, rows).await
+        }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for written in written {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    let seeds = insert_seeds(&stand, &[1, 40, 41, 42, 43, 44]);
+    assert_eq!(
+        seeds[..2],
+        [vec![1], vec![41]],
+        "the first narrow group, at once"
+    );
+    let mut rest = seeds[2..].to_vec();
+    rest.sort();
+    assert_eq!(rest, [vec![40, 44], vec![42, 43]]);
+}
+
+/// Two layouts' groups whose batches hold most of a shared 1 MiB budget: neither group finds room
+/// to join, so each batch goes alone, without waiting for room. While the inserts are held, no
+/// batch is acknowledged; the first answer is an error, retried. Once released, every batch is
+/// stored, each seed in exactly one stored insert, and the whole budget is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_byte() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{names_and_types, EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    const BUDGET: usize = 1 << 20;
+    const KIB: usize = BUDGET / 1024;
+    let (stand, endpoint) = stand().await;
+    let writer = ClickHouse::with_bounds(settings(&endpoint), 16, BUDGET)
+        .unwrap()
+        .combining(Combine {
+            native: false,
+            ..waiting(Duration::from_millis(300))
+        });
+    let warm = writer
+        .combiner()
+        .unwrap()
+        .write(&EVENT_COLUMNS, mixed_events(1, 1, 0))
+        .await;
+    assert!(matches!(warm, Written::Stored));
+    let initial = writer.free();
+    assert_eq!(initial, (16, KIB));
+    stand.hold("observation_events");
+    stand.fail_next("observation_events", 1);
+    // Each batch reserves its insert's bytes, as run.rs does; four narrow and two wide take
+    // nearly all of the budget, so no group can reserve room to join.
+    let narrow_bytes = mixed_events(50, 1, 0).bytes;
+    let rows_each = (BUDGET / 5 - events_header_len()) / narrow_bytes;
+    let mut written = Vec::new();
+    let mut seeds = Vec::new();
+    for seed in 50..56 {
+        let wide = seed % 3 == 2;
+        let (columns, mut rows): (&'static [(&'static str, &'static str)], _) = if wide {
+            (&EVENT_TAIL_COLUMNS, wide_rows(seed))
+        } else {
+            (&EVENT_COLUMNS, mixed_events(seed, rows_each, 0))
+        };
+        let bytes = names_and_types(&[], columns).len() + rows.bytes;
+        rows.held = Some(writer.reserve(bytes).await.unwrap());
+        let writer = writer.clone();
+        written.push(tokio::spawn(async move {
+            writer.combiner().unwrap().write(columns, rows).await
+        }));
+        seeds.push(seed);
+    }
+    until(|| stand.holding() == seeds.len()).await;
+    assert!(
+        free_kib(&writer, KIB) < KIB / 5,
+        "the batches hold the budget"
+    );
+    for written in &written {
+        assert!(!written.is_finished(), "acknowledged before stored");
+    }
+    stand.release();
+    for written in written {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    assert_eq!(stand.failures_left("observation_events"), 0);
+    // A held insert is sent again with the same body once its attempt's deadline passes, which
+    // ClickHouse drops by the body's hash: count each distinct body once.
+    let mut bodies: Vec<Vec<u8>> = stand
+        .inserts_into("observation_events")
+        .into_iter()
+        .skip(1)
+        .map(|insert| insert.body)
+        .collect();
+    bodies.sort();
+    bodies.dedup();
+    let stored: Vec<Vec<u8>> = bodies
+        .iter()
+        .map(|body| {
+            seeds
+                .iter()
+                .copied()
+                .filter(|seed| body.windows(16).any(|w| w == [*seed; 16]))
+                .collect()
+        })
+        .collect();
+    let mut each: Vec<u8> = stored.iter().flatten().copied().collect();
+    each.sort_unstable();
+    assert_eq!(
+        each, seeds,
+        "each seed in exactly one distinct body: {stored:?}"
+    );
+    for seeds in &stored {
+        assert!(
+            seeds.len() == 1 || seeds.iter().all(|seed| seed % 3 == 2),
+            "a narrow batch goes alone: {stored:?}"
+        );
+    }
+    // Every insert permit and every byte is back once the inserts have ended.
+    until(|| writer.free() == initial).await;
+}
+
+/// Against ClickHouse: four narrow and four wide batches written interleaved, as mixed traffic
+/// arrives, are stored in two inserts, one of the narrow batches without the tail columns and one
+/// of the wide batches with them, every position of every batch once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn interleaved_layouts_are_stored_once_in_one_insert_each_in_clickhouse() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    let settings = store_settings("interleaved");
+    let writer = ClickHouse::with_inserts(settings.clone(), 8)
+        .unwrap()
+        .combining(waiting(Duration::from_millis(500)));
+    let db = &settings.database;
+    writer
+        .select(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    let columns = EVENT_TAIL_COLUMNS
+        .iter()
+        .map(|(name, ty)| format!("{name} {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writer
+        .select(&format!(
+            "CREATE TABLE {db}.observation_events ({columns}, \
+             IngestedAt DateTime64(9) DEFAULT now64(9), \
+             INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
+             ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             ORDER BY (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+             EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
+        ))
+        .await
+        .unwrap();
+    // Load the (empty) stored seeds before timing anything.
+    writer.combiner().unwrap();
+    let mut written = Vec::new();
+    for seed in 60u8..68 {
+        let (columns, rows): (&'static [(&'static str, &'static str)], _) = if seed % 2 == 0 {
+            (&EVENT_COLUMNS, mixed_events(seed, 3, 0))
+        } else {
+            (&EVENT_TAIL_COLUMNS, wide_rows(seed))
+        };
+        let writer = writer.clone();
+        written.push(tokio::spawn(async move {
+            writer.combiner().unwrap().write(columns, rows).await
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for written in written {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    let stored = writer
+        .select(&format!(
+            "SELECT hex(BatchSeed), count(), uniqExact(Position), max(length(TailStates)) \
+             FROM {db}.observation_events GROUP BY BatchSeed ORDER BY BatchSeed FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let expected: String = (60u8..68)
+        .map(|seed| {
+            let (rows, tail) = if seed % 2 == 0 { (3, 0) } else { (1, 1) };
+            format!(
+                "{}\t{rows}\t{rows}\t{tail}\n",
+                hex::encode_upper([seed; 16])
+            )
+        })
+        .collect();
+    assert_eq!(stored, expected, "every position of every batch once");
+    writer.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let inserts = writer
+        .select(&format!(
+            "SELECT position(query, 'TailStates') > 0, written_rows FROM system.query_log \
+             WHERE type = 'QueryFinish' \
+             AND query_kind = 'Insert' AND position(query, '`{db}`.`observation_events`') > 0 \
+             ORDER BY 1 FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        inserts, "0\t12\n1\t4\n",
+        "one insert per layout, the narrow one without the tail columns"
+    );
+    writer
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_unpacked_room_for_one_batch_each_group_closes_on_its_wait() {
     let (stand, endpoint) = stand().await;
