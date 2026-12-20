@@ -588,6 +588,7 @@ mod tests {
             serde_json::json!({"start": "2026-10-28T11:45:00Z", "end": "2026-10-28T12:00:00Z"});
         let deployed = serde_json::json!({"deployment": {"id": deployment_id}, "before": "15m"});
         let tier = "customer.tier = 'pro'";
+        let named = "span.name = 'charge' AND customer.tier = 'pro'";
         let completed = "log.event_name = 'checkout.completed'";
         let present = "customer.tier EXISTS";
         let service = "service.name = 'svc.1'";
@@ -598,6 +599,7 @@ mod tests {
         for (signal, aggregation, filter, having, mixed, block_size) in [
             ("traces", "p99(duration)", tier, None, false, percentile),
             ("traces", "p99(duration)", tier, None, true, percentile),
+            ("traces", "p99(duration)", named, None, true, percentile),
             ("traces", "count()", present, p95, false, percentile),
             ("traces", "count()", present, p95, true, percentile),
             ("traces", "count()", present, nested, true, percentile),
@@ -616,6 +618,14 @@ mod tests {
                 completed,
                 None,
                 false,
+                map,
+            ),
+            (
+                "logs",
+                "sum(order.amount_cents)",
+                completed,
+                None,
+                true,
                 map,
             ),
             ("traces", "count()", present, None, false, map),
@@ -660,7 +670,11 @@ mod tests {
                 }
                 if mixed {
                     run.resume(QueryAnswer::Reply(QueryReply::EncodingVersion(1)));
-                    let encoding = r#"{"kind":"span","definition_id":"def_checkout","output_id":"out_order","span_name":{"literal":"order"},"span_kind":"server","fields":[{"name":"customer.tier","type":"string"}],"version":1}"#;
+                    let encoding = if signal == "logs" {
+                        r#"{"kind":"event","event_name":"checkout.completed","fields":[{"name":"order.amount_cents","type":"int"}]}"#
+                    } else {
+                        r#"{"kind":"span","definition_id":"def_checkout","output_id":"out_charge","span_name":{"literal":"charge"},"span_kind":"server","fields":[{"name":"customer.tier","type":"string"}],"version":1}"#
+                    };
                     step = run.resume(QueryAnswer::Reply(QueryReply::Encodings(vec![(
                         "ab".repeat(32),
                         encoding.into(),
@@ -671,6 +685,12 @@ mod tests {
                 };
                 let mut read = bound(&request);
                 assert_eq!(read.sql.contains("UNION ALL"), mixed);
+                let name_first = mixed && (filter == completed || filter == named);
+                assert_eq!(
+                    read.sql.contains(" FROM logs WHERE EventName = {p")
+                        || read.sql.contains(" FROM traces WHERE SpanName = {p"),
+                    name_first
+                );
                 assert_eq!(read.sql.contains("Timestamp >= {p"), range != &relative);
                 assert_eq!(read.sql.contains("Timestamp < {p"), range != &relative);
                 if having.is_some() {
@@ -714,6 +734,95 @@ mod tests {
                 reader.fixed.push(("max_block_size".into(), "512".into()));
                 assert_eq!(sizes(&reader, &read), ["512"]);
                 reader.fixed.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_required_nonempty_name_equality_is_tested_first_and_every_placeholder_is_bound() {
+        use struct_ql::contract::QueryDoc;
+        use struct_ql::results::{QueryAnswer, QueryOptions, QueryReply, QueryRun, QueryStep};
+        use struct_ql::{TextParser, Timestamp};
+
+        let event = r#"{"kind":"event","event_name":"checkout.completed","fields":[{"name":"order.amount_cents","type":"int"}]}"#;
+        let span = r#"{"kind":"span","definition_id":"def_checkout","output_id":"out_charge","span_name":{"literal":"charge"},"span_kind":"server","fields":[{"name":"customer.tier","type":"string"}],"version":1}"#;
+        let now = Timestamp::parse_iso("2026-10-28T12:00:00Z").unwrap();
+        for (signal, filter, first) in [
+            ("logs", "log.event_name = 'checkout.completed'", true),
+            (
+                "logs",
+                "order.amount_cents >= 1 AND log.event_name = 'checkout.completed'",
+                true,
+            ),
+            (
+                "logs",
+                "log.event_name = 'checkout.completed' OR order.amount_cents >= 1",
+                false,
+            ),
+            ("logs", "log.event_name != 'checkout.completed'", false),
+            ("logs", "order.amount_cents >= 1", false),
+            (
+                "traces",
+                "span.name = 'charge' AND customer.tier = 'pro'",
+                true,
+            ),
+            (
+                "traces",
+                "span.name = 'charge' OR customer.tier = 'pro'",
+                false,
+            ),
+            ("traces", "customer.tier = 'pro'", false),
+        ] {
+            for group_by in [serde_json::json!([]), serde_json::json!(["service.name"])] {
+                let doc = serde_json::json!({
+                    "kind": "query", "version": "struct-condition/1", "result": "scalar",
+                    "range": {"last": "15m"},
+                    "queries": [{"name":"A", "signal":signal, "filter":filter, "aggregation":"count()",
+                        "groupBy":group_by}]
+                });
+                let doc = QueryDoc::from_text(&doc.to_string()).unwrap();
+                let options = QueryOptions {
+                    encodings: true,
+                    ..QueryOptions::default()
+                };
+                let scope = ReadScope::single("default");
+                let mut run =
+                    QueryRun::new(doc, now, scope, "local", options, TextParser::shared());
+                run.start();
+                run.resume(QueryAnswer::Reply(QueryReply::EncodingVersion(1)));
+                let encoding = if signal == "logs" { event } else { span };
+                let step = run.resume(QueryAnswer::Reply(QueryReply::Encodings(vec![(
+                    "ab".repeat(32),
+                    encoding.into(),
+                )])));
+                let QueryStep::NeedRead(request) = step else {
+                    panic!("{step:?}")
+                };
+                let read = bound(&request);
+                let case = format!("{signal} {filter} {group_by}");
+                assert!(read.sql.contains("UNION ALL"), "{case}");
+                assert_eq!(
+                    read.sql.contains(" FROM logs WHERE EventName = {p")
+                        || read.sql.contains(" FROM traces WHERE SpanName = {p"),
+                    first,
+                    "{case}: {}",
+                    read.sql
+                );
+                for (at, _) in read.sql.match_indices("{p") {
+                    let name = &read.sql[at + 1..at + read.sql[at..].find(':').unwrap()];
+                    assert!(
+                        read.parameters.iter().any(|(n, _)| n == name),
+                        "{case}: {name} is unbound"
+                    );
+                }
+                assert_eq!(
+                    read.settings
+                        .iter()
+                        .filter(|(n, v)| n == "allow_reorder_prewhere_conditions" && v == "0")
+                        .count(),
+                    1,
+                    "{case}"
+                );
             }
         }
     }

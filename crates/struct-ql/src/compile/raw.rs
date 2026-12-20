@@ -64,15 +64,26 @@ pub fn attribute_aggregate_source<T>(sql: &str, settings: &[(String, T)]) -> Opt
     {
         return None;
     }
-    let direct = |source: &str| {
-        sql.split_once(source)
-            .is_some_and(|(_, bound)| bound.starts_with("> {p") || bound.starts_with(">= {p"))
+    // Today's view tests its time first, or, in a statement over typed records too, the event
+    // or span name the filter requires and then its time.
+    let direct = |source: &str, name: &str| {
+        sql.split_once(source).is_some_and(|(_, rest)| {
+            let rest = rest
+                .strip_prefix(name)
+                .and_then(|r| r.strip_prefix(" = {p"))
+                .and_then(|r| {
+                    r.trim_start_matches(|c: char| c.is_ascii_digit())
+                        .strip_prefix(":String} AND ")
+                })
+                .unwrap_or(rest);
+            rest.starts_with("Timestamp > {p") || rest.starts_with("Timestamp >= {p")
+        })
     };
-    if direct(" FROM traces WHERE Timestamp ")
+    if direct(" FROM traces WHERE ", "SpanName")
         && (sql.contains("SpanAttributes['") || sql.contains("mapContains(SpanAttributes, '"))
     {
         Some("traces")
-    } else if direct(" FROM logs WHERE Timestamp ")
+    } else if direct(" FROM logs WHERE ", "EventName")
         && (sql.contains("LogAttributes['") || sql.contains("mapContains(LogAttributes, '"))
     {
         Some("logs")
