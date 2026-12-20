@@ -785,15 +785,16 @@ async fn serve(
                     .iter()
                     .position(|group| group.jobs[0].columns == job.columns)
                 {
-                    Some(index) => match open[index].add(job, combine.max_bytes) {
-                        Ok(()) => index,
-                        Err(job) => {
-                            let full =
-                                std::mem::replace(&mut open[index], Collecting::new(job, combine));
-                            send_group(&clickhouse, &seen, combine, shared, full).await;
-                            index
-                        }
-                    },
+                    Some(index) if open[index].join(&job, combine.max_bytes) => {
+                        open[index].push(job);
+                        index
+                    }
+                    Some(index) => {
+                        let full =
+                            std::mem::replace(&mut open[index], Collecting::new(job, combine));
+                        send_group(&clickhouse, &seen, combine, shared, full).await;
+                        index
+                    }
                     None => {
                         open.push(Collecting::new(job, combine));
                         open.len() - 1
@@ -827,18 +828,15 @@ impl Collecting {
         }
     }
 
-    /// Join `job` (of the same columns) when it fits the group's bytes and record days, or give it
-    /// back.
-    fn add(&mut self, job: Job, max_bytes: usize) -> Result<(), Job> {
-        if self.bytes + job.rows.bytes <= max_bytes
+    /// Whether `job` (of the same columns) fits the group's bytes and record days; if so, it joins.
+    fn join(&mut self, job: &Job, max_bytes: usize) -> bool {
+        self.bytes + job.rows.bytes <= max_bytes
             && typed::try_add_days(&mut self.days, &job.rows.days)
-        {
-            self.bytes += job.rows.bytes;
-            self.jobs.push(job);
-            Ok(())
-        } else {
-            Err(job)
-        }
+    }
+
+    fn push(&mut self, job: Job) {
+        self.bytes += job.rows.bytes;
+        self.jobs.push(job);
     }
 }
 
