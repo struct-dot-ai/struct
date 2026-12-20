@@ -59,9 +59,13 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   event, span or span update has more than 121 captured attributes fails with `422` and the code
   `too_many_fields`, which names the output and its field count; a span name taken from a capture
   counts as one, and literal attributes don't count. An output of more than 128 attributes is
-  still published, without the compact encoding, as before. Restoring a stopped Observation is not
-  checked again. Packages built after an upgrade leave out the encoding of an output of more than
-  121 fields published before, so SDKs don't send that definition's records. A record that still
+  still published, without the compact encoding, as before, and the SDKs capture nothing for it.
+  Restoring a stopped Observation is not checked again. Packages built after an upgrade leave out
+  the encoding of an output of more than 121 fields published before, so SDKs don't send that
+  output's records. The Node SDK also sends none of the other records of that Observation
+  definition and reports `encoding_missing`. The Python SDK still sends the definition's narrow
+  events, and reports `encoding_unavailable` for a wide event or `spans_unavailable` for a wide
+  span. A record that still
   arrives with more than 121 fields, such as from an SDK holding an older package, is not stored: it
   is refused as `signature_mismatch` and kept as a dead letter. 121 is the 128 attributes a record can carry, less the 7 that every record also
   carries for its code location and capture details.

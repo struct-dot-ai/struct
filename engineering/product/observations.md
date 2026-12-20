@@ -185,14 +185,21 @@ no scope, publication, membership or outbox row. The limit is the typed writer's
 ID and package bytes as before.
 
 Two cases keep their earlier behavior. An output past the encoding format's own limits, such as more
-than 128 attributes, is published without an encoding and keeps the ordinary path. Restoring an
+than 128 attributes, is published without an encoding. The current Python and Node SDKs capture
+nothing for an output without an encoding, so such an output sends no records. Restoring an
 Observation offers no new definition, so it is not checked again.
 
 A definition published before this check with a wider output keeps its definition record and its
 other encodings, and loses only that output's encoding in later packages. Its stored encodings stay,
-so batches already sent still read. An SDK then binds none of the definition's outputs. Node's core
-reports `encoding_missing` when an event output has no encoding and `encoding_refused` when a span
-or span update output has none.
+so batches already sent still read. What the SDKs then do differs:
+
+- The Node SDK's core leaves the whole definition unbound, with its site dormant, and reports
+  `encoding_missing`, for an event, span or span update output alike. None of the definition's
+  records are sent, including those of its narrow outputs.
+- The Python SDK registers each signal of the definition separately. A wide event output is not
+  captured, and its binding reports `encoding_unavailable`. A wide span or span update output is
+  not captured, and the Observation reports `spans_unavailable`; the definition's narrow event
+  outputs are still captured and sent.
 
 See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
 
