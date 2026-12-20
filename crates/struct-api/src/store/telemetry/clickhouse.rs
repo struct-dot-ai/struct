@@ -685,7 +685,7 @@ mod tests {
                 };
                 let mut read = bound(&request);
                 assert_eq!(read.sql.contains("UNION ALL"), mixed);
-                let name_first = mixed && (filter == completed || filter == named);
+                let name_first = mixed && filter == named;
                 assert_eq!(
                     read.sql.contains(" FROM logs WHERE EventName = {p")
                         || read.sql.contains(" FROM traces WHERE SpanName = {p"),
@@ -748,11 +748,11 @@ mod tests {
         let span = r#"{"kind":"span","definition_id":"def_checkout","output_id":"out_charge","span_name":{"literal":"charge"},"span_kind":"server","fields":[{"name":"customer.tier","type":"string"}],"version":1}"#;
         let now = Timestamp::parse_iso("2026-10-28T12:00:00Z").unwrap();
         for (signal, filter, first) in [
-            ("logs", "log.event_name = 'checkout.completed'", true),
+            ("logs", "log.event_name = 'checkout.completed'", false),
             (
                 "logs",
                 "order.amount_cents >= 1 AND log.event_name = 'checkout.completed'",
-                true,
+                false,
             ),
             (
                 "logs",
@@ -761,6 +761,7 @@ mod tests {
             ),
             ("logs", "log.event_name != 'checkout.completed'", false),
             ("logs", "order.amount_cents >= 1", false),
+            ("logs", "log.event_name = ''", false),
             (
                 "traces",
                 "span.name = 'charge' AND customer.tier = 'pro'",
@@ -772,6 +773,7 @@ mod tests {
                 false,
             ),
             ("traces", "customer.tier = 'pro'", false),
+            ("traces", "span.name != 'charge'", false),
         ] {
             for group_by in [serde_json::json!([]), serde_json::json!(["service.name"])] {
                 let doc = serde_json::json!({
@@ -800,7 +802,7 @@ mod tests {
                 };
                 let read = bound(&request);
                 let case = format!("{signal} {filter} {group_by}");
-                assert!(read.sql.contains("UNION ALL"), "{case}");
+                let typed = read.sql.contains("UNION ALL");
                 assert_eq!(
                     read.sql.contains(" FROM logs WHERE EventName = {p")
                         || read.sql.contains(" FROM traces WHERE SpanName = {p"),
@@ -820,7 +822,7 @@ mod tests {
                         .iter()
                         .filter(|(n, v)| n == "allow_reorder_prewhere_conditions" && v == "0")
                         .count(),
-                    1,
+                    usize::from(typed && signal == "traces"),
                     "{case}"
                 );
             }

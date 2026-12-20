@@ -91,13 +91,12 @@ const MENDED: &str = r#"{"kind": "event", "event_name": "loom.thread_mended",
     "fields": [{"name": "thread", "type": "string"}]}"#;
 
 const SNAPS_SQL: &str = "SELECT count() AS value FROM (SELECT Timestamp FROM logs \
-    WHERE EventName = {p3:String} \
-    AND Timestamp > {p0:DateTime64(9, 'UTC')} AND Timestamp <= {p1:DateTime64(9, 'UTC')} \
+    WHERE Timestamp > {p0:DateTime64(9, 'UTC')} AND Timestamp <= {p1:DateTime64(9, 'UTC')} \
     AND TimestampTime >= toDateTime({p0:DateTime64(9, 'UTC')}) \
     AND TimestampTime <= toDateTime({p1:DateTime64(9, 'UTC')}) AND EventName = {p2:String} \
-    UNION ALL SELECT Timestamp FROM obs_events WHERE EncodingId = {p6:UInt64} \
-    AND Timestamp > {p4:DateTime64(9, 'UTC')} AND Timestamp <= {p5:DateTime64(9, 'UTC')} \
-    AND Timestamp >= now64(9) - INTERVAL 30 DAY) WHERE 1";
+    UNION ALL SELECT Timestamp FROM obs_events \
+    WHERE Timestamp > {p3:DateTime64(9, 'UTC')} AND Timestamp <= {p4:DateTime64(9, 'UTC')} \
+    AND Timestamp >= now64(9) - INTERVAL 30 DAY AND EncodingId = {p5:UInt64}) WHERE 1";
 
 const BUSIEST: &str = r#"{
     "kind": "query",
@@ -435,17 +434,7 @@ fn an_event_count_adds_the_typed_rows_of_the_one_encoding_that_names_the_event()
     };
     let (steps, outcome) = drive(SNAPS, at(15), options, answers);
     let event = ParamValue::str("loom.thread_snapped");
-    let mut snaps = read(
-        SNAPS_SQL,
-        &[event.clone(), event, ts(0), ts(15), ParamValue::Int(42)],
-    );
-    snaps.settings.insert(
-        0,
-        (
-            "allow_reorder_prewhere_conditions".into(),
-            SettingValue::Int(0),
-        ),
-    );
+    let snaps = read(SNAPS_SQL, &[event, ts(0), ts(15), ParamValue::Int(42)]);
     assert_eq!(
         steps,
         [

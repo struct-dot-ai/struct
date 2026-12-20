@@ -101,7 +101,9 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
     let params = Params::new();
     let mut typed = observation_side(request, &params, None)?;
     let guard = if let Some(typed) = &mut typed {
-        typed.pin_filter_order();
+        if q.signal == Signal::Traces {
+            typed.pin_filter_order();
+        }
         required_log_key(request, typed)?
     } else {
         None
@@ -130,7 +132,7 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
         Vec::new()
     };
     let mut settings = settings;
-    if typed.is_some() {
+    if typed.as_ref().is_some_and(TypedRead::pinned) {
         settings.push((PINNED_ORDER.to_string(), SettingValue::Int(0)));
     }
     Ok(CompiledQuery {
@@ -220,9 +222,11 @@ pub fn source_where(
 }
 
 /// The setting that makes ClickHouse test a statement's conditions in the order it writes them.
-/// Every read over the typed relation and today's view sets it, so that the encoding and the event
-/// or span name come first whatever ClickHouse's column statistics estimate. The views refuse an
-/// explicit PREWHERE.
+/// Every trace read over typed spans and today's traces sets it, so that the encoding and the span
+/// name come first whatever ClickHouse's column statistics estimate. The views refuse an explicit
+/// PREWHERE. Log reads keep ClickHouse's order: a log attribute lookup reads only that key's
+/// values, and with checkout events spread through ordinary logs, a rare attribute value tested
+/// first skips more of the logs than the event name does.
 const PINNED_ORDER: &str = "allow_reorder_prewhere_conditions";
 
 /// Today's side of a pinned statement: the event-name or span-name equality its filter requires,
