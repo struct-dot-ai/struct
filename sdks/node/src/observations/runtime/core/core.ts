@@ -324,8 +324,8 @@ interface Rule {
   plain: boolean;
   /**
    * For a rule that only emits events, with plain path reads and no condition or required field:
-   * its untyped reads and each field's type check, so the call reads values and the rest runs
-   * after it (`settlePending`). Null for every other rule.
+   * its untyped reads and each field's type check, so a point call reads values and the rest runs
+   * after it (`settlePending`). Null for every other rule; a pair's rules always run in the call.
    */
   deferred: { readers: Read[]; convert: ((value: unknown) => unknown)[] } | null;
 }
@@ -343,9 +343,10 @@ interface PendingEvent {
 
 /**
  * Bounds on what waits between a call and `settlePending`, which runs at the end of the task that
- * made the call (the runtime queues it as a microtask). A read text longer than `STRING_LIMIT`,
- * an event past `MAX_PENDING_EVENTS`, or text past `MAX_PENDING_CHARS` in all is typed and queued
- * in the call instead, after everything already waiting.
+ * made the call (the runtime queues it as a microtask), so an app string a call read stays
+ * reachable until then at most. A read text longer than `STRING_LIMIT`, events past
+ * `MAX_PENDING_EVENTS`, or text past `MAX_PENDING_CHARS` in all are typed and queued in the call
+ * instead, after everything already waiting.
  */
 export const MAX_PENDING_EVENTS = 1024;
 export const MAX_PENDING_CHARS = 1 << 20;
@@ -876,7 +877,7 @@ export class Core {
         const binding = bound[i];
         if (binding.deadline !== undefined && !binding.deadline.permits(sample(this.clocks))) continue;
         if (!binding.paired) {
-          if (binding.enter !== null) this.run(binding.enter, scope, at, null);
+          if (binding.enter !== null) this.run(binding.enter, scope, at, null, undefined, true);
           if (frame === null && (binding.ret !== null || binding.unwind !== null)) frame = new Frame(bound, self, args, async, at);
           continue;
         }
@@ -1120,7 +1121,7 @@ export class Core {
             scope.raised = kind === 1 ? value : undefined;
             scope.start = pair === null ? null : pair.start;
             scope.elapsedNs = pair === null ? 0 : at - pair.startedAt;
-            this.run(rules, scope, at, pair === null ? null : pair.span, pair?.publication);
+            this.run(rules, scope, at, pair === null ? null : pair.span, pair?.publication, !binding.paired);
           }
           if (pair !== null && pair.span !== null) {
             // A pair whose end events don't include this one leaves its span unwritten.
@@ -1269,40 +1270,53 @@ export class Core {
     return links;
   }
 
-  /** Calls whose events wait for `settlePending`, oldest first, and the text they hold. */
+  /** Calls whose events wait for `settlePending`, oldest first, the events they make and their text. */
   private pendingEvents: PendingEvent[] = [];
+  private pendingCount = 0;
   private pendingChars = 0;
   private settling = false;
-  /** Called when the first event starts waiting: the runtime runs `settlePending` after the task. */
+  /** True from asking the runtime for a settlement until that settlement runs (`settleScheduled`). */
+  private scheduled = false;
+  /** Asks the runtime to run `settleScheduled` once the task ends; at most one request is outstanding. */
   onPending: (() => void) | undefined;
-  /** Called for each waiting event whose typing or queueing faulted: the runtime counts a fault. */
+  /** Called for each waiting rule whose typing or queueing faulted: the runtime counts a fault. */
   onDeferredFault: (() => void) | undefined;
 
   /** Events waiting for `settlePending`. */
   get pending(): number {
-    return this.pendingEvents.length;
+    return this.pendingCount;
+  }
+
+  /** The settlement `onPending` asked for: a later call may ask again. */
+  settleScheduled(): void {
+    this.scheduled = false;
+    this.settlePending();
   }
 
   /**
    * Types, copies and queues every waiting event, oldest first. Anything that reads or changes the
    * queue runs it first, so a waiting event is queued before anything that came after it. A fault
-   * in one event drops that event only and is reported through `onDeferredFault`.
+   * in one rule drops that rule's events only and is reported through `onDeferredFault`.
    */
   settlePending(): void {
     if (this.settling || this.pendingEvents.length === 0) return;
     const pending = this.pendingEvents;
     this.pendingEvents = [];
+    this.pendingCount = 0;
     this.pendingChars = 0;
     this.settling = true;
     try {
       for (let p = 0; p < pending.length; p++) {
-        try {
-          this.emitPending(pending[p]);
-        } catch {
+        const item = pending[p];
+        for (let r = 0; r < item.rules.length; r++) {
           try {
-            this.onDeferredFault?.();
+            this.emitRule(item, r);
           } catch {
-            // The runtime contains its own fault handling.
+            try {
+              this.onDeferredFault?.();
+            } catch {
+              // The runtime contains its own fault handling.
+            }
           }
         }
       }
@@ -1311,41 +1325,50 @@ export class Core {
     }
   }
 
-  private emitPending(item: PendingEvent): void {
-    for (let r = 0; r < item.rules.length; r++) {
-      const rule = item.rules[r], raw = item.raws[r], convert = (rule.deferred as NonNullable<Rule['deferred']>).convert;
-      const fields = blank(raw.length);
-      // primordials: blank() made every element an own data property, so no inherited setter runs
-      for (let i = 0; i < raw.length; i++) fields[i] = convert[i](raw[i]);
-      const events = rule.events;
-      for (let e = 0; e < events.length; e++) {
-        const event = events[e];
-        const values = event.map === null ? fields : outputFields(fields, event.map);
-        const entry = overlayEntry(event.entry, item.revision);
-        event.entry = entry;
-        this.offer(new EventRecord(entry, item.at, item.traceId, item.spanId, item.flags, values, null), 24 + (item.traceId === null ? 0 : 48) + fieldBytes(values));
-      }
+  private emitRule(item: PendingEvent, r: number): void {
+    const rule = item.rules[r], raw = item.raws[r], convert = (rule.deferred as NonNullable<Rule['deferred']>).convert;
+    const fields = blank(raw.length);
+    // primordials: blank() made every element an own data property, so no inherited setter runs
+    for (let i = 0; i < raw.length; i++) fields[i] = typeof raw[i] === 'string' ? convert[i](raw[i]) : raw[i];
+    const events = rule.events;
+    for (let e = 0; e < events.length; e++) {
+      const event = events[e];
+      const values = event.map === null ? fields : outputFields(fields, event.map);
+      const entry = overlayEntry(event.entry, item.revision);
+      event.entry = entry;
+      this.offer(new EventRecord(entry, item.at, item.traceId, item.spanId, item.flags, values, null), 24 + (item.traceId === null ? 0 : 48) + fieldBytes(values));
     }
   }
 
   /**
-   * An event-only call: reads its values now (a value it reads can't change afterwards: an
-   * object's properties are read here, and what remains is a string, number, boolean or BigInt)
-   * and the caller's trace context, then leaves typing, copying and queueing to `settlePending`.
-   * False when a rule can't wait, and `run` does it all in the call.
+   * An event-only point call: reads its values and the caller's trace context now, and leaves
+   * typing, copying and queueing of its text to `settlePending`. Every value other than text is
+   * typed here, so what waits holds no app object; a string can't change, so typing it later
+   * gives the same field. The text waits at most until the task ends, which bounds how long an
+   * app string (and the larger string a slice of it keeps alive) stays reachable. False when a
+   * rule can't wait, and `run` does it all in the call.
    */
   private runDeferred(rules: Rule[], scope: Scope, at: number): boolean {
-    for (let r = 0; r < rules.length; r++) if (rules[r].deferred === null) return false;
+    let count = 0;
+    for (let r = 0; r < rules.length; r++) {
+      const deferred = rules[r].deferred;
+      if (deferred === null) return false;
+      count += rules[r].events.length;
+    }
     const raws = blank(rules.length) as unknown[][];
     let chars = 0;
     for (let r = 0; r < rules.length; r++) {
-      const readers = (rules[r].deferred as NonNullable<Rule['deferred']>).readers;
+      const { readers, convert } = rules[r].deferred as NonNullable<Rule['deferred']>;
       const raw = blank(readers.length);
       for (let i = 0; i < readers.length; i++) {
         const value = readers[i](scope);
-        if (typeof value === 'string') chars += value.length > STRING_LIMIT ? MAX_PENDING_CHARS + 1 : value.length;
+        let kept: unknown;
+        if (typeof value === 'string' && convert[i] === asString) {
+          chars += value.length > STRING_LIMIT ? MAX_PENDING_CHARS + 1 : value.length;
+          kept = value;
+        } else kept = convert[i](value);
         // primordials: blank() made every element an own data property, so no inherited setter runs
-        raw[i] = value;
+        raw[i] = kept;
       }
       // primordials: blank() made every element an own data property, so no inherited setter runs
       raws[r] = raw;
@@ -1353,21 +1376,25 @@ export class Core {
     const context = this.readTrace();
     const item: PendingEvent = { rules, raws, at, traceId: context === null ? null : context.traceId, spanId: context === null ? null : context.spanId,
       flags: context === null ? 0 : context.flags, revision: this.ready?.revision };
-    if (this.onPending === undefined || this.settling || this.pendingEvents.length >= MAX_PENDING_EVENTS || this.pendingChars + chars > MAX_PENDING_CHARS) {
+    if (this.onPending === undefined || this.settling || this.pendingCount + count > MAX_PENDING_EVENTS || this.pendingChars + chars > MAX_PENDING_CHARS) {
       this.settlePending();
-      this.emitPending(item);
+      for (let r = 0; r < rules.length; r++) this.emitRule(item, r);
       return true;
     }
     append(this.pendingEvents, item);
+    this.pendingCount += count;
     this.pendingChars += chars;
-    if (this.pendingEvents.length === 1) this.onPending();
+    if (!this.scheduled) {
+      this.scheduled = true;
+      this.onPending();
+    }
     return true;
   }
 
   /** Runs one event's rules: each gate, then its outputs. A pair's end rules update its span. */
-  private run(rules: Rule[], scope: Scope, at: number, span: OpenSpan | null, publication?: number): void {
+  private run(rules: Rule[], scope: Scope, at: number, span: OpenSpan | null, publication?: number, point = false): void {
     this.ran++;
-    if (span === null && publication === undefined && this.runDeferred(rules, scope, at)) return;
+    if (point && this.runDeferred(rules, scope, at)) return;
     let traceRead = false;
     let traceId: string | null = null;
     let spanId: string | null = null;

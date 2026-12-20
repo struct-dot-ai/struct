@@ -327,17 +327,19 @@ Verified by: [poll-interval.test.ts](../../sdks/node/test/observations/poll-inte
 
 ## SDK-TS-75 — Event fields are typed after the call, within the same task
 
-For an Observation that only emits an event from plain reads, with no condition or required field,
-read the values and the trace context in the call, and type, copy and queue the event after the
-call: in a microtask, or sooner when anything reads or changes the queue (a flush, a tick, a drain,
-a new configuration or another capture). Until then, keep the app's values the call read, at most
-until the end of the task. Bound what waits to 1,024 events and 1,048,576 characters of text, and
-type text longer than 4,096 characters in the call. The records, their order and every refusal
-count match typing in the call. A fault while settling drops that event only and counts toward the
-ten-fault limit.
+For a point Observation (not a pair) that only emits events from plain reads, with no condition or
+required field, read the values and the trace context in the call and type every value except text
+there. Copy the text and queue the events after the call: in one microtask per core, or sooner when
+anything reads or changes the queue (a flush, a tick, a drain, a new configuration or another
+capture). Until then, keep the app's text the call read, at most until the end of the task; keep
+no app object, function or BigInt. Bound what waits to 1,024 events and 1,048,576 characters of
+text, and type text longer than 4,096 characters in the call. The records, their order and every
+refusal count match typing in the call. A fault while settling drops that rule's events only and
+counts toward the ten-fault limit.
 
-See the tests `records the same events, in call order, as typing them in the call`,
+See the tests `records the same events, in call order, as the in-call path`,
+`runs every ending of a pair in the call`,
 `lets go of the app's sliced text once the waiting events settle` and
-`drops only the event whose queueing faulted, and reports each fault`.
+`drops only the rule whose queueing faulted, and reports each fault`.
 
 Verified by: [deferred-events.test.ts](../../sdks/node/test/observations/deferred-events.test.ts)

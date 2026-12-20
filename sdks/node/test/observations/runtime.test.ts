@@ -3878,9 +3878,9 @@ describe('Observations runtime: events typed after the call', () => {
     const { runtime, health } = await start();
     const { Planner } = loadPlanner();
     await runtime.pollNow();
-    const core = (runtime as unknown as { core: Core & { emitPending(item: unknown): void } }).core;
+    const core = (runtime as unknown as { core: Core & { emitRule(item: unknown, rule: number): void } }).core;
     let failures = 0;
-    core.emitPending = () => {
+    core.emitRule = () => {
       failures++;
       throw new Error('typing failed');
     };

@@ -1378,8 +1378,9 @@ export class ObservationsRuntime {
 
   /**
    * Types, copies and queues the events the core's calls left waiting, once the task that made
-   * them ends: in a microtask, so the app's strings they hold are let go within that task. A
-   * core that has stopped or been replaced since keeps them for its final drain.
+   * them ends: in a microtask, so the app's strings they hold are let go within that task. The
+   * core asks once until this runs. A core that has stopped or been replaced since keeps them for
+   * its final drain.
    */
   private schedulePending(core: Core): void {
     saved.queueMicrotask(() => {
@@ -1390,7 +1391,7 @@ export class ObservationsRuntime {
       }
       this.inCore = true;
       try {
-        core.settlePending();
+        core.settleScheduled();
       } catch {
         this.fault();
       } finally {
