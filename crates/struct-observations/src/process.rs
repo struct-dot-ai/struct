@@ -11,8 +11,9 @@
 //!    its instrument (`check_point`), and a span's contributions against their roles, a creator
 //!    then updates (`check_span`), else `signature_mismatch`;
 //! 5. the accepted events and spans written as capped inserts of typed rows (a span one row per
-//!    contribution), where one the typed tables cannot store, more fields than `StatePack` holds,
-//!    is `signature_mismatch`; records under the codec's built-in health definitions into capped
+//!    contribution), the first eight fields in the head columns and `StatePack` and later ones in
+//!    the tail columns, where one of more fields than `typed::MAX_FIELDS` is `signature_mismatch`;
+//!    records under the codec's built-in health definitions into capped
 //!    logs requests and metric points into capped metrics requests (both stay OTLP); one over its
 //!    cap alone is `output_too_large`.
 //!
@@ -389,18 +390,28 @@ impl<'b> Processed<'b> {
     }
 
     /// The batch's seed and its accepted events' rows by column, for the combined writer: only
-    /// when they are one insert, within the insert cap. `None` when the batch has no typed events
-    /// or its events are more than one insert, which keep their own inserts.
+    /// when they are one insert, within the insert cap. Rows with the tail columns stay whole
+    /// RowBinary rows, sent as written. `None` when the batch has no typed events or its events are
+    /// more than one insert, which keep their own inserts.
     pub fn event_rows(&self) -> Option<crate::combine::Rows> {
         let context = self.context.as_ref()?;
         let plan = self.event_plan.as_ref()?;
         if plan.insert_count() != 1 {
             return None;
         }
-        let header = typed::names_and_types(context.prefix.columns, &typed::EVENT_COLUMNS);
+        let columns = typed::event_columns(plan.layout());
+        let header = typed::names_and_types(context.prefix.columns, columns);
         let inputs = self.typed_inputs();
         let positions = plan.positions(&inputs);
-        let events = typed::write_event_columns(context, &inputs, plan, 0);
+        let events = match plan.layout() {
+            typed::Layout::Head => typed::write_event_columns(context, &inputs, plan, 0),
+            typed::Layout::Tail => {
+                let mut rows = typed::write_events(context, &inputs, plan, 0);
+                debug_assert!(rows.starts_with(&header));
+                rows.drain(..header.len());
+                crate::native::EventColumns::whole_rows(positions.len(), rows)
+            }
+        };
         Some(crate::combine::Rows {
             seed: context.seed,
             count: positions.len(),
@@ -433,6 +444,25 @@ impl<'b> Processed<'b> {
                 stored.contains(&position)
             });
         (rows > 0).then_some(body)
+    }
+
+    /// The columns of the batch's event inserts: the tail columns too when an event has fields
+    /// after the eighth.
+    pub fn event_columns(&self) -> &'static [(&'static str, &'static str)] {
+        typed::event_columns(
+            self.event_plan
+                .as_ref()
+                .map_or_else(Default::default, InsertPlan::layout),
+        )
+    }
+
+    /// The columns of the batch's span inserts, as [`Self::event_columns`] gives the events'.
+    pub fn span_columns(&self) -> &'static [(&'static str, &'static str)] {
+        typed::span_columns(
+            self.span_plan
+                .as_ref()
+                .map_or_else(Default::default, InsertPlan::layout),
+        )
     }
 
     /// How many `observation_spans` inserts the accepted spans make.

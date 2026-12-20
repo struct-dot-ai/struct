@@ -140,6 +140,8 @@ pub struct EventColumns {
     prefix: Vec<u8>,
     data: Vec<u8>,
     columns: Vec<Stored>,
+    /// Whether `data` is whole RowBinary rows, [`EventColumns::whole_rows`].
+    whole: bool,
 }
 
 impl EventColumns {
@@ -176,7 +178,19 @@ impl EventColumns {
             prefix,
             data,
             columns,
+            whole: false,
         })
+    }
+
+    /// `count` RowBinary rows, without their header, kept whole: for columns a block cannot hold,
+    /// such as arrays, they are only ever sent as these same bytes.
+    pub fn whole_rows(count: usize, rows: Vec<u8>) -> Self {
+        Self {
+            count,
+            data: rows,
+            whole: true,
+            ..Self::default()
+        }
     }
 
     /// How many rows the columns hold.
@@ -234,6 +248,9 @@ impl EventColumns {
     /// The RowBinary rows these columns hold, as [`crate::typed::write_events`] writes them
     /// after its header.
     pub fn to_rowbinary(&self, columns: &[(&str, &str)]) -> Vec<u8> {
+        if self.whole {
+            return self.data.clone();
+        }
         let mut rows = Rows::new(columns, self).expect("columns written for these types");
         let mut out = Vec::new();
         while rows.next_row(&mut out) {}
@@ -242,6 +259,9 @@ impl EventColumns {
 
     /// The length of [`EventColumns::to_rowbinary`], counted without writing it.
     pub fn rowbinary_len(&self, columns: &[(&str, &str)]) -> Option<usize> {
+        if self.whole {
+            return Some(self.data.len());
+        }
         let kinds = kinds_of(columns, self)?;
         let mut per_row = self.prefix.len();
         let mut total = 0usize;
@@ -267,6 +287,9 @@ impl EventColumns {
 /// Each column's kind, or `None` unless `columns` names the prefix's columns then one column for
 /// each of `events`' values.
 fn kinds_of(columns: &[(&str, &str)], events: &EventColumns) -> Option<Vec<Kind>> {
+    if events.whole {
+        return None;
+    }
     let prefix = columns.len().checked_sub(events.columns.len())?;
     let kinds: Vec<Kind> = columns[prefix..]
         .iter()
@@ -340,6 +363,10 @@ pub(crate) fn rowbinary_body(
     let mut body = Vec::with_capacity(len);
     body.extend_from_slice(header);
     for part in parts {
+        if part.whole {
+            body.extend_from_slice(&part.data);
+            continue;
+        }
         let mut rows = Rows::new(columns, part).expect("columns of these types");
         while rows.next_row(&mut body) {}
     }
@@ -460,7 +487,7 @@ type SortKey = (u32, u32, i64, u64, i64, u32, u32);
 /// and indexes, at most one of each per row. Every vector is sized before it is filled and the
 /// sort is in place.
 pub(crate) fn reservation(columns: &[(&str, &str)], parts: &[&EventColumns]) -> Option<usize> {
-    if !supports(columns) {
+    if !supports(columns) || parts.iter().any(|part| part.whole) {
         return None;
     }
     let count = parts
@@ -589,7 +616,7 @@ pub(crate) fn block(
     parts: &[&EventColumns],
     limit: usize,
 ) -> Option<(Vec<u8>, Vec<usize>)> {
-    if !supports(columns) {
+    if !supports(columns) || parts.iter().any(|part| part.whole) {
         return None;
     }
     let kinds: Vec<Kind> = columns

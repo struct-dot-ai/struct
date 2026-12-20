@@ -672,8 +672,8 @@ pub async fn write_typed_leased(
             }
         }
     }
-    let event_columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
-    let span_columns = typed::columns(prefix.columns, &typed::SPAN_COLUMNS);
+    let event_columns = typed::columns(prefix.columns, processed.event_columns());
+    let span_columns = typed::columns(prefix.columns, processed.span_columns());
     let (event_columns, span_columns) = (&event_columns, &span_columns);
     let spans = (0..processed.span_insert_count()).map(|index| {
         until_ok_since(started, "insert into observation_spans", move || {

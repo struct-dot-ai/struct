@@ -45,6 +45,11 @@
 //!   field null returns the second's field states and refs, as span metadata takes the last
 //!   encoding with a number, and `EXISTS` and `NOT EXISTS` count it 1 and 0, in reads with an
 //!   expression a name and from lists.
+//! - A nine-field span encoding, named by its first field, and a two-field event encoding whose IDs
+//!   share their first eight bytes: events take the span's refs and field states (the first
+//!   encoding with the number), including a ninth state read from the tail, and spans take the
+//!   event's (the last). Raw reads, each-new-row checks from a cursor and `EXISTS` and `NOT EXISTS`
+//!   agree, each record once, in reads with an expression a name and from lists.
 //! - A catalog of 65,537 span encodings, one of long names whose field states could pass 16 KiB:
 //!   spans of a fieldless creator and an update at the 65,535th, 65,536th or 65,537th place,
 //!   sending `short` missing, read `{"short":"missing"}`, and `EXISTS` and `NOT EXISTS` count each
@@ -3478,6 +3483,321 @@ async fn span_field_states_read_past_65_536_encodings() {
         "{} reads, the slowest {largest} ms, the most memory {memory} bytes",
         logged.len()
     );
+
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The one field state a record's metadata names, by name and code, if any.
+type Stated = Option<(&'static str, u8)>;
+
+/// Eight string fields of 1,200-byte names, of an event or of a span named by a literal: enough of
+/// them take a read past 64 KiB, so it reads from lists, with no field after the eighth.
+fn narrow_long_names(label: &'static str, kind: &'static str, seed: u8) -> Encoding {
+    let names: Vec<String> = (0..8)
+        .map(|index| format!("{label}{index}.{}", "n".repeat(1_200)))
+        .collect();
+    let named: Vec<(usize, &str)> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.as_str()))
+        .collect();
+    let mut encoding = Encoding::new(seed, label, kind, 8, &named, None);
+    for field in &mut encoding.fields {
+        field.1 = "string";
+    }
+    if kind == "span" {
+        encoding.literal = Some("narrow filler");
+    }
+    encoding
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_wide_span_and_a_narrow_event_sharing_a_number_read_each_others_metadata() {
+    // A nine-field span named by its first field, with an ordinary ninth, then a two-field event
+    // whose ID shares its first eight bytes: one `EncodingId`. An event's refs and field states
+    // come from the first encoding with its number, the span, so an event read reads the ninth
+    // state from the tail though no event encoding has a ninth field; a span's come from the last,
+    // the event.
+    let database = format!("{DATABASE}_mixed");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let ago = |seconds: i64| now - TimeDelta::seconds(seconds);
+    let span = Encoding::new(205, "mxs", "span", 9, &[], Some(0));
+    let mut event = Encoding::new(205, "mxe", "event", 2, &[], None);
+    event.last_byte = Some(0x5c);
+    assert_eq!(span.number(), event.number());
+    assert_ne!(span.id().0, event.id().0);
+    let fillers: Vec<Encoding> = (0..8)
+        .flat_map(|index| {
+            [
+                narrow_long_names(
+                    ["la", "lb", "lc", "ld", "le", "lf", "lg", "lh"][index],
+                    "event",
+                    210 + index as u8,
+                ),
+                narrow_long_names(
+                    ["sa", "sb", "sc", "sd", "se", "sf", "sg", "sh"][index],
+                    "span",
+                    220 + index as u8,
+                ),
+            ]
+        })
+        .collect();
+
+    // Events: all captured; the second field null; a ninth state truncated; a ninth state missing,
+    // stored 5 seconds ago. A ninth state sits in `TailStates[1]`, past six padding slots.
+    let tailed = |row: &str, state: u8| {
+        let mut specs = event.values(&[("mxe.f000", row, 0)]);
+        specs.extend((0..6).map(|_| Spec {
+            kind: "int",
+            text: "0".into(),
+            state: 0,
+        }));
+        specs.push(Spec {
+            kind: "int",
+            text: "77".into(),
+            state,
+        });
+        specs
+    };
+    let events: [(Vec<Spec>, i64, Stated); 4] = [
+        (event.values(&[("mxe.f000", "e0", 0)]), 300, None),
+        (
+            event.values(&[("mxe.f000", "e1", 0), ("mxe.f001", "", 2)]),
+            300,
+            Some(("mxs.f001", 2)),
+        ),
+        (tailed("e2", 8), 300, Some(("mxs.f008", 8))),
+        (tailed("e3", 1), 5, Some(("mxs.f008", 1))),
+    ];
+    let number = event.number();
+    let rows: Vec<String> = events
+        .iter()
+        .enumerate()
+        .map(|(row, (specs, seconds, _))| {
+            let at = ago(*seconds - row as i64);
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {row}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (at - TimeDelta::seconds(1)).timestamp_micros(),
+                slot_values(specs),
+                at.timestamp_micros(),
+            )
+        })
+        .collect();
+    admin
+        .execute(
+            &format!(
+                "INSERT INTO {database}.observation_events ({EVENT_COLUMNS}, {SLOT_COLUMNS}, \
+                 IngestedAt) VALUES {}",
+                rows.join(", ")
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    // Spans: all captured; the ninth null, which the event has no field for; the second missing.
+    let spans_stored: [(Vec<Spec>, Stated); 3] = [
+        (span.values(&[("mxs.f004", "s0", 0)]), None),
+        (
+            span.values(&[("mxs.f004", "s1", 0), ("mxs.f008", "", 2)]),
+            None,
+        ),
+        (
+            span.values(&[("mxs.f004", "s2", 0), ("mxs.f001", "", 1)]),
+            Some(("mxe.f001", 1)),
+        ),
+    ];
+    let span_rows: Vec<String> = spans_stored
+        .iter()
+        .enumerate()
+        .map(|(index, (specs, _))| {
+            span_row(
+                &span,
+                ago(300),
+                0x0e01 + index as u64,
+                0,
+                1,
+                (index as u64 + 1) * 1_000_000,
+                "complete",
+                specs,
+            )
+        })
+        .collect();
+    let mut stored: Vec<&Encoding> = vec![&span, &event];
+    stored.extend(&fillers);
+    store(&admin, &database, &stored, &[], &span_rows).await;
+    let telemetry = |fillers_read: usize| {
+        let definitions: Vec<(String, String)> = [&span, &event]
+            .into_iter()
+            .chain(fillers.iter().take(fillers_read))
+            .map(|e| (e.id().0, e.definition()))
+            .collect();
+        let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+        Telemetry::new(Arc::new(reader))
+            .with_encodings(Arc::new(StoredEncodings::new(1, definitions)))
+    };
+
+    // A record's attributes but its record ID and refs, by the first field's text (events) or
+    // span name (spans), each record once; and the definition its refs name.
+    let keyed = |rows: Vec<(String, BTreeMap<String, String>)>| {
+        let mut out = BTreeMap::new();
+        for (key, mut attributes) in rows {
+            let refs = attributes.remove("struct.capture.refs").unwrap();
+            attributes.remove("log.record.uid");
+            let carrier = ["def_mxs", "def_mxe"]
+                .into_iter()
+                .filter(|d| refs.contains(&format!("\"definition_id\":\"{d}\"")))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert!(
+                out.insert(key.clone(), (carrier, attributes)).is_none(),
+                "{key} twice"
+            );
+        }
+        out
+    };
+    let mut reads = Vec::new();
+    for (fillers_read, lists) in [(2, false), (fillers.len(), true)] {
+        let telemetry = telemetry(fillers_read);
+        let since = server_now(&admin).await;
+        let logs = keyed(
+            raw(&telemetry, now, "logs", "service.name = 'wide-shop'")
+                .await
+                .into_iter()
+                .map(|(_, a)| (a["mxe.f000"].clone(), a))
+                .collect(),
+        );
+        let traces = keyed(
+            raw(&telemetry, now, "traces", "service.name = 'wide-shop'")
+                .await
+                .into_iter()
+                .map(|(name, a)| {
+                    assert_eq!(name.as_deref(), Some("mxs 0"));
+                    (a["mxs.f004"].clone(), a)
+                })
+                .collect(),
+        );
+        let mut cursor = Some(struct_ql::interfaces::RowCursor {
+            ingested_at: micros(ago(900)),
+            row_hash: None,
+        });
+        let mut emitted = Vec::new();
+        for at in [now, now + TimeDelta::seconds(60)] {
+            let result = check_new_rows(&telemetry, at, cursor).await;
+            assert_eq!(result.error, None, "{fillers_read}");
+            let rows = result.new_rows.unwrap();
+            let mut batch: Vec<(Option<String>, String, String)> = rows
+                .rows
+                .iter()
+                .map(row_attributes)
+                .map(|a| {
+                    let uid = a["log.record.uid"].clone();
+                    (
+                        a.get("struct.capture.field_states").cloned(),
+                        a["struct.capture.refs"].clone(),
+                        uid,
+                    )
+                })
+                .collect();
+            batch.sort();
+            emitted.push(batch);
+            cursor = rows.cursor;
+        }
+        let mut counts = Vec::new();
+        for signal in ["logs", "traces"] {
+            for test in ["EXISTS", "NOT EXISTS"] {
+                let filter = format!("struct.capture.field_states {test}");
+                let n = count(&telemetry, now, signal, &filter).await;
+                let found = raw(&telemetry, now, signal, &filter).await;
+                assert_eq!(
+                    found.len() as f64,
+                    n,
+                    "{fillers_read}: raw {signal} {filter}"
+                );
+                counts.push(n);
+            }
+        }
+        let logged = reads_since(&admin, &database, &since).await;
+        assert_within_limits(&logged);
+        let listed: Vec<Since> = admin
+            .rows(
+                &format!(
+                    "SELECT toString(count()) AS at FROM system.query_log \
+                     WHERE type = 'QueryFinish' AND has(databases, '{database}') \
+                     AND event_time_microseconds >= toDateTime64('{since}', 6) \
+                     AND position(query, 'arraySlice(') > 0"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed[0].at != "0", lists, "{fillers_read}: {logged:#?}");
+        reads.push((logs, traces, emitted, counts));
+    }
+    assert_eq!(reads[0], reads[1]);
+    let (logs, traces, emitted, counts) = &reads[0];
+
+    // Each event once, with the span's refs and its own two fields, but a null one; its field
+    // states name the span's fields, the ninth's from the tail.
+    assert_eq!(logs.len(), events.len(), "{logs:#?}");
+    for (row, (key, (carrier, attributes))) in logs.iter().enumerate() {
+        let (specs, _, states) = &events[row];
+        assert_eq!(carrier, "def_mxs", "{key}");
+        assert_eq!(attributes.get("mxe.f000"), Some(&specs[0].text), "{key}");
+        let second = (specs[1].state == 0).then(|| specs[1].text.clone());
+        assert_eq!(attributes.get("mxe.f001").cloned(), second, "{key}");
+        assert_eq!(
+            attributes.get("struct.capture.field_states").cloned(),
+            states.map(|s| states_text(&[s])),
+            "{key}"
+        );
+    }
+    // Each span once, with the event's refs: the ninth null has no event field, the second
+    // missing is the event's second.
+    assert_eq!(traces.len(), spans_stored.len(), "{traces:#?}");
+    for ((key, (carrier, attributes)), (_, states)) in traces.iter().zip(&spans_stored) {
+        assert_eq!(carrier, "def_mxe", "{key}");
+        assert_eq!(
+            attributes.get("struct.capture.field_states").cloned(),
+            states.map(|s| states_text(&[s])),
+            "{key}"
+        );
+        assert_eq!(attributes.contains_key("mxs.f008"), key != "s1", "{key}");
+        assert_eq!(attributes.contains_key("mxs.f001"), key != "s2", "{key}");
+    }
+    // The rows stored 5 minutes ago, then from the returned cursor the one stored 5 seconds ago,
+    // each with the span's refs and the states its raw read has.
+    assert_eq!(emitted[0].len(), 3, "{emitted:#?}");
+    assert_eq!(emitted[1].len(), 1, "{emitted:#?}");
+    assert_eq!(emitted[1][0].0, Some(states_text(&[("mxs.f008", 1)])));
+    let mut uids: Vec<&String> = emitted.iter().flatten().map(|(_, _, uid)| uid).collect();
+    uids.sort();
+    uids.dedup();
+    assert_eq!(uids.len(), events.len());
+    assert!(emitted
+        .iter()
+        .flatten()
+        .all(|(_, refs, _)| refs.contains("\"definition_id\":\"def_mxs\"")));
+    let mut emitted_states: Vec<Option<String>> = emitted
+        .iter()
+        .flatten()
+        .map(|(s, _, _)| s.clone())
+        .collect();
+    let mut event_states: Vec<Option<String>> = events
+        .iter()
+        .map(|(_, _, s)| s.map(|s| states_text(&[s])))
+        .collect();
+    emitted_states.sort();
+    event_states.sort();
+    assert_eq!(emitted_states, event_states);
+    // Three events and one span have field states; the counts complement each other.
+    assert_eq!(counts, &[3.0, 1.0, 1.0, 2.0]);
 
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])

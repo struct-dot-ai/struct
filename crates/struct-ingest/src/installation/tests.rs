@@ -182,6 +182,38 @@ fn compact_batch(json: &str, values: &[i64]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+/// Text that gzip barely shrinks: `len` letters from a fixed pseudo-random sequence.
+fn noise(len: usize, seed: u64) -> String {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect()
+}
+
+/// The smallest `n` for which `size(n)` passes `limit`, searched between `low` and `high`.
+fn first_past(
+    limit: usize,
+    mut low: usize,
+    mut high: usize,
+    size: impl Fn(usize) -> usize,
+) -> usize {
+    assert!(size(low) <= limit && size(high) > limit);
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if size(mid) > limit {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    high
+}
+
 /// An all-native (`SOC2`) batch of `records` one-integer events.
 fn native_batch(records: usize) -> Vec<u8> {
     let resource = [(
@@ -1246,4 +1278,96 @@ async fn with_one_gzip_body_a_held_forward_turns_the_next_gzip_or_compact_batch_
             StatusCode::OK
         );
     }
+}
+
+#[tokio::test]
+async fn gzip_bodies_either_side_of_the_inline_sizes_arrive_whole_or_are_refused_as_before() {
+    use crate::limits::{INLINE_GUNZIP_MAX_BYTES, INLINE_GUNZIP_OUTPUT_MAX_BYTES};
+
+    let collector = accepting_collector().await;
+    let harness = installation(&collector, 64).await;
+    let logs = |pad: &str| {
+        format!(
+            r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"pad","value":{{"stringValue":"{pad}"}}}}]}}}}]}}"#
+        )
+        .into_bytes()
+    };
+    let post_gzip = |compressed: Vec<u8>| {
+        post(
+            "/v1/logs",
+            "application/json",
+            &[("x-struct-ingest-key", KEY), ("content-encoding", "gzip")],
+            compressed,
+        )
+    };
+
+    // Exactly the inline compressed size, and one byte past it: expanded on the request's own
+    // task, then on a blocking thread.
+    let past = first_past(
+        INLINE_GUNZIP_MAX_BYTES,
+        1,
+        4 * INLINE_GUNZIP_MAX_BYTES,
+        |len| gzip(&logs(&noise(len, 11))).len(),
+    );
+    let mut sent = Vec::new();
+    for len in [past - 1, past] {
+        let plain = logs(&noise(len, 11));
+        let compressed = gzip(&plain);
+        assert_eq!(compressed.len() > INLINE_GUNZIP_MAX_BYTES, len == past);
+        let response = send(&harness, post_gzip(compressed)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sent.push(plain);
+    }
+    // Small bodies that expand to exactly the inline output, one byte past it, and nearly the
+    // whole decompressed limit: the first on the request's own task, the others again, whole, on
+    // a blocking thread.
+    let fixed = logs("").len();
+    for pad in [
+        INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed,
+        INLINE_GUNZIP_OUTPUT_MAX_BYTES - fixed + 1,
+        crate::limits::MAX_DECOMPRESSED_BODY_SIZE - fixed - 1,
+    ] {
+        let plain = logs(&"a".repeat(pad));
+        let compressed = gzip(&plain);
+        assert!(compressed.len() <= INLINE_GUNZIP_MAX_BYTES);
+        let response = send(&harness, post_gzip(compressed)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        sent.push(plain);
+    }
+    // Two members, and thousands of empty members before a small payload: never expanded on the
+    // request's own task, so on a blocking thread.
+    let plain = logs(&"b".repeat(INLINE_GUNZIP_OUTPUT_MAX_BYTES));
+    let (head, tail) = plain.split_at(100);
+    let response = send(&harness, post_gzip([gzip(head), gzip(tail)].concat())).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sent.push(plain.clone());
+    let small = logs("after empty members");
+    let mut members = gzip(b"").repeat(3_000);
+    members.extend(gzip(&small));
+    assert!(members.len() <= INLINE_GUNZIP_MAX_BYTES);
+    let response = send(&harness, post_gzip(members)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    sent.push(small);
+
+    // A damaged checksum and a trailer that states the wrong size: 400 after the blocking retry,
+    // with nothing forwarded.
+    let mut bad_crc = gzip(&logs("checked"));
+    let at = bad_crc.len() - 8;
+    bad_crc[at] ^= 1;
+    let mut forged = gzip(&plain);
+    let at = forged.len() - 4;
+    forged[at..].copy_from_slice(&1_000u32.to_le_bytes());
+    for body in [bad_crc, forged] {
+        let response = send(&harness, post_gzip(body)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    let forwarded = collector.received_requests().await.unwrap();
+    let bodies: Vec<&Vec<u8>> = forwarded.iter().map(|request| &request.body).collect();
+    assert_eq!(bodies, sent.iter().collect::<Vec<_>>());
+    // Every gzip permit is back once the requests are answered.
+    assert_eq!(
+        harness.state.gzip_permits.available_permits(),
+        crate::limits::MAX_CONCURRENT_GZIP_BODIES
+    );
 }

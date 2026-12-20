@@ -327,6 +327,12 @@ impl QueryRun {
         self.poll()
     }
 
+    /// Every read the run has planned so far (`capture_plans`), in order: what a caller that stops
+    /// the run before its end still has of it.
+    pub fn planned(&self) -> Vec<PlannedRead> {
+        self.planned.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
     fn poll(&mut self) -> QueryStep {
         let Some(task) = self.task.as_mut() else {
             return QueryStep::Refused(Refusal::invalid("the run has finished"));

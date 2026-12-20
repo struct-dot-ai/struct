@@ -112,7 +112,7 @@ fn create_known() -> Vec<&'static str> {
 
 fn update_known() -> Vec<&'static str> {
     let mut known = create_known();
-    known.push("monitor_id");
+    known.extend(["monitor_id", "expectedUpdatedAt", "expected_updated_at"]);
     known
 }
 
@@ -1337,6 +1337,14 @@ async fn update(ctx: Ctx) -> Result<Response, Refused> {
             // the monitor changed after this read, and the next attempt compares again.
             return Err(ownership::changed_meanwhile());
         }
+        // Checked again on each attempt, so a save that lands while this one is planned is never
+        // overwritten with what the caller read.
+        if input
+            .expected_updated_at
+            .is_some_and(|expected| expected != existing.updated_at)
+        {
+            return Err(ownership::changed_meanwhile());
+        }
         let planned = plan_update(&ctx, &monitoring, &keys, &existing, &input, &actor).await?;
         if let Some(query) = &planned.query {
             if Some(checks::query_identity(query)) != checked {
@@ -1356,6 +1364,7 @@ async fn update(ctx: Ctx) -> Result<Response, Refused> {
         };
         let change = MonitorChange {
             expected: &existing,
+            expected_updated_at: input.expected_updated_at,
             changed: planned.changed,
             groups,
             retire_holds: planned.retire_holds,
@@ -1457,7 +1466,10 @@ async fn unsilence(ctx: Ctx) -> Result<Response, Refused> {
         .await
         .map_err(store_failed)?
     {
-        SilenceChanged::Done(_) => ok(StatusCode::OK, &json!({ "unsilenced": true })),
+        SilenceChanged::Done(ended) => ok(
+            StatusCode::OK,
+            &json!({ "unsilenced": true, "ended": ended }),
+        ),
         SilenceChanged::NotFound => Err(not_found()),
         SilenceChanged::Busy => Err(write_busy()),
     }

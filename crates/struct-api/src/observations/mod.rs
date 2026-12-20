@@ -30,6 +30,7 @@ pub mod preview;
 pub mod preview_status;
 pub mod publication;
 pub mod request;
+pub mod restriction;
 mod ruby_preview;
 pub mod runtime;
 pub mod service;

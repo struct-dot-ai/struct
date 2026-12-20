@@ -28,6 +28,7 @@ use struct_ql::compile::spans::{Span, DT64};
 use struct_ql::compile::sql::Params;
 use struct_ql::contract::Signal;
 use struct_ql::evaluate::monitor_history_settings;
+use struct_ql::limits::ReadBudget;
 use struct_ql::rollups::{RollupSpec, RAW};
 use struct_ql::scope::ReadScope;
 use struct_ql::{ParamValue, ReadRequest, RowValue, Timestamp};
@@ -103,6 +104,21 @@ pub async fn first_held(
     reaches: &[Reach],
     budget_seconds: f64,
 ) -> BTreeMap<Reach, Option<Timestamp>> {
+    first_held_under(clock, reader, scope, catalog, reaches, budget_seconds, None).await
+}
+
+/// [`first_held`], each read carrying `budget`'s limits when a dashboard viewer's read gives one
+/// (`history.first_held(budget=...)`), its rows included, since this read keeps none
+/// of the query's filter; a read the budget stops is left out too.
+pub(super) async fn first_held_under(
+    clock: Arc<dyn Clock>,
+    reader: &dyn TelemetryReader,
+    scope: &ReadScope,
+    catalog: &[RollupSpec],
+    reaches: &[Reach],
+    budget_seconds: f64,
+    budget: Option<&ReadBudget>,
+) -> BTreeMap<Reach, Option<Timestamp>> {
     // A part the answer goes without, left unchecked: each read tried once at the login's query cap.
     super::room::advisory(async move {
         let deadline = Deadline::new(clock, budget_seconds);
@@ -139,6 +155,13 @@ pub async fn first_held(
                     .into_iter()
                     .chain(scope.settings())
                     .collect(),
+            };
+            let request = match budget {
+                Some(budget) => ReadRequest {
+                    settings: budget.query_settings(&request.settings, None),
+                    ..request
+                },
+                None => request,
             };
             let rows = match deadline.read(reader, request).await {
                 Ok(rows) => rows,
