@@ -96,6 +96,14 @@ impl<A: Admission> Ingest<A> {
         self
     }
 
+    /// The same state with `checks` all-native batches framed on the blocking pool at once in
+    /// place of [`native_batches::BLOCKING_CHECKS`]. The open-source server sizes it from its
+    /// machine.
+    pub fn with_blocking_checks(mut self, checks: usize) -> Self {
+        self.native_check_permits = Arc::new(Semaphore::new(checks));
+        self
+    }
+
     /// The same state, refusing an Observation batch request with 503 before its body is read
     /// while `queue` holds at least [`crate::limits::QUEUE_ADMISSION_PERCENT`] of its bytes.
     /// OTLP requests are admitted as before.

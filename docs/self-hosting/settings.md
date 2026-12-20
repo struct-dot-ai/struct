@@ -227,6 +227,13 @@ memory:
 
 For example, on 8 cores and 32 GiB of memory the queue holds 512 MiB, and Struct serves 256
 requests and unpacks 32 gzip bodies at once. On 2 cores and 8 GiB the values are 128 MiB, 64 and 8.
+
+Struct also checks the structure of each Observation batch larger than 16 KiB on a separate
+thread, two batches a CPU core at once and never fewer than 4: 16 on 8 cores. One more gets `503`
+with `Retry-After: 2`. Each check takes microseconds, but on a machine where ClickHouse is busy
+merging it can wait much longer for a core, so the extra places keep those pauses from refusing
+batches. Each place holds one batch of at most 1 MiB, so at most 2 MiB of memory a core. There is
+no setting for this count.
 The queue is what lets Struct ride out a few seconds when ClickHouse writes slowly without refusing
 data. The consumer keeps a batch charged to the queue until all its required writes finish,
 including OTLP requests and dead letters. For event batches at about 73 bytes an event, 512 MiB

@@ -9,9 +9,15 @@
 //! | Queue of Observation batches | 32 MiB | 1/64 of memory | 1/32 of memory | 64 MiB |
 //! | Requests in flight | 32 | | 1/32 of memory at 2 MiB (the largest body read) each | 64 |
 //! | Gzip bodies at once | 4 | | 1/16 of memory at 34 MiB each | 8 |
+//! | All-native batches checked at once | 2 | | | 4 |
 //!
-//! On 8 cores and 32 GiB that is a 512 MiB queue, 256 requests and 32 gzip bodies. On 2 cores
-//! and 8 GiB it is 128 MiB, 64 and 8.
+//! On 8 cores and 32 GiB that is a 512 MiB queue, 256 requests, 32 gzip bodies and 16 batch
+//! checks. On 2 cores and 8 GiB it is 128 MiB, 64, 8 and 4.
+//!
+//! A batch larger than 16 KiB is checked on the blocking pool and holds one batch check, with its
+//! batch of at most 1 MiB, until the check ends; one more gets a retryable `503`. The check takes
+//! microseconds of CPU, but while ClickHouse merges on the same cores it can wait far longer for a
+//! thread and a core, so two a core keep short stalls from refusing batches. At most 2 MiB a core.
 //!
 //! The queue rides out a stall of the writer: a full queue answers `503`, and the consumer keeps a
 //! batch charged to the queue until all its required writes finish, including OTLP requests and
@@ -37,6 +43,7 @@
 use struct_ingest::limits::{
     GZIP_PERMIT_BYTES, MAX_CONCURRENT_GZIP_BODIES, MAX_IN_FLIGHT, WIRE_BODY_LIMIT,
 };
+use struct_ingest::native_batches::BLOCKING_CHECKS;
 
 use std::path::{Path, PathBuf};
 
@@ -50,6 +57,8 @@ pub const MIN_SIZED_QUEUE_BYTES: u64 = 64 * MIB;
 pub const IN_FLIGHT_PER_CORE: u64 = 32;
 /// Gzip bodies each core adds.
 pub const GZIP_BODIES_PER_CORE: u64 = 4;
+/// All-native Observation batches checked at once on the blocking pool each core adds.
+pub const BATCH_CHECKS_PER_CORE: u64 = 2;
 /// Unpacked copies of Observation batches each core adds.
 pub const UNPACKED_BYTES_PER_CORE: u64 = 256 * MIB;
 /// The smallest bound on unpacked copies a size gives.
@@ -110,6 +119,14 @@ impl Machine {
         (GZIP_BODIES_PER_CORE.saturating_mul(self.cores))
             .min(self.memory_bytes / 16 / GZIP_PERMIT_BYTES as u64)
             .max(MAX_CONCURRENT_GZIP_BODIES as u64)
+    }
+
+    /// All-native Observation batches ingest checks at once on the blocking pool by default. Each
+    /// holds its batch, at most 1 MiB, while it is checked.
+    pub fn ingest_blocking_checks(&self) -> u64 {
+        BATCH_CHECKS_PER_CORE
+            .saturating_mul(self.cores)
+            .max(BLOCKING_CHECKS as u64)
     }
 
     /// What the Observation consumer's unpacked copies of batches being written hold by default.
@@ -316,6 +333,18 @@ mod tests {
         assert_eq!(m.ingest_queue_bytes(), 512 * MIB);
         assert_eq!(m.ingest_max_in_flight(), 256);
         assert_eq!(m.ingest_gzip_bodies(), 32);
+    }
+
+    #[test]
+    fn batch_checks_are_two_a_core_and_never_fewer_than_the_fixed_four() {
+        for (cores, checks) in [(1, 4), (2, 4), (3, 6), (6, 12), (8, 16), (64, 128)] {
+            assert_eq!(
+                machine(cores, 4).ingest_blocking_checks(),
+                checks,
+                "{cores} cores"
+            );
+        }
+        assert_eq!(machine(u64::MAX, 32).ingest_blocking_checks(), u64::MAX);
     }
 
     #[test]

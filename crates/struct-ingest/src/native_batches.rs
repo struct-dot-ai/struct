@@ -135,10 +135,13 @@ impl Waiting {
     }
 }
 
-/// Batches framed on the blocking pool at once per replica. Each check owns one of these
-/// permits until it ends, even after its sender hangs up, so cancelled requests cannot pile up
-/// checks (and their batches, up to 1 MiB each) beyond this. A check takes well under a
-/// millisecond, so more are rarely needed; past it a batch gets a retryable `503`.
+/// Batches framed on the blocking pool at once per replica, unless the state is given another
+/// count ([`crate::state::Ingest::with_blocking_checks`]). Each check owns one of these permits
+/// until it ends, even after its sender hangs up, so cancelled requests cannot pile up checks
+/// (and their batches, up to 1 MiB each) beyond this. A check takes well under a millisecond of
+/// CPU, but it holds its permit while it waits for a blocking thread and a core, which on a
+/// machine shared with a busy ClickHouse can take far longer; past the count a batch gets a
+/// retryable `503`.
 pub const BLOCKING_CHECKS: usize = 4;
 
 /// Holds blocking checks until opened. Tests only, to observe checks still running after their
