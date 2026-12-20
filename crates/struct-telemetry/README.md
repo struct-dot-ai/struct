@@ -130,11 +130,11 @@ median latencies were the same or lower.
 
 Reads were also measured on one server with statistics built on every part. Each query ran with
 the planner using them, and with `use_statistics = 0` and `use_statistics_for_part_pruning = 0`:
-- Struct QL's filters on typed Observation fields, at 100 million and 1 billion rows, were 1.4 to
-  3 times faster without them. With them, the planner tested the field conditions before the
-  encoding, event name and time, and read about three times as much data.
-- Counts of a rare value on wide typed events (37 and 121 fields), at 20 million rows, were about
-  1.4 times slower without them.
+- Struct QL's filters on typed Observation events, which read `observation_events`, at 10 million,
+  100 million and 1 billion rows, showed no measurable difference: time without statistics divided
+  by time with them was 0.83 to 1.12.
+- Typed span filters and counts of a rare value on wide typed events read `observation_spans`,
+  which the runner does not change.
 - Every other query shape measured, at 10 million to 1 billion rows, stayed within the noise.
 
 ## Configuration

@@ -79,7 +79,8 @@ and to the release were lost, is not waited for: its next attempt takes it over,
 database is already at the head.
 
 See `a_lock_dropped_from_under_its_holder_stops_it`,
-`a_run_asked_to_stop_part_way_releases_the_lock_and_the_next_finishes` and the server's
+`a_run_asked_to_stop_part_way_releases_the_lock_and_the_next_finishes`, and in the server's
+[stores.rs](../../crates/struct-server/tests/stores.rs)
 `a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_the_head`.
 
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
