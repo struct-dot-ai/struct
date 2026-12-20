@@ -14,7 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, statistics, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, statistics, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Report,
+    Runner,
 };
 
 fn connection() -> Connection {
@@ -385,10 +386,8 @@ async fn runners_started_together_apply_each_migration_once() {
         runner(&database, LockSettings::default()),
     );
     let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
-    let applied: Vec<usize> = [a, b, c]
-        .into_iter()
-        .map(|report| report.unwrap().applied.len())
-        .collect();
+    let reports = [a.unwrap(), b.unwrap(), c.unwrap()];
+    let applied: Vec<usize> = reports.iter().map(|report| report.applied.len()).collect();
     assert_eq!(
         applied.iter().sum::<usize>(),
         every_migration().len(),
@@ -396,7 +395,84 @@ async fn runners_started_together_apply_each_migration_once() {
     );
     assert_eq!(records(&database).await, every_migration().len() as u64);
     assert_eq!(objects(&database).await, AT_HEAD);
+    let statistics = builds_statistics().await;
+    statistics_switched_off_together(&database, &reports, statistics).await;
+
+    // At the head, with the statistics setting reset, all three send their statistics change
+    // outside the lock, at about the same time.
+    if statistics {
+        let reset = format!(
+            "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+        );
+        clickhouse().execute(&reset, &[]).await.unwrap();
+        let (a, b, c) = (
+            runner(&database, LockSettings::default()),
+            runner(&database, LockSettings::default()),
+            runner(&database, LockSettings::default()),
+        );
+        let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+        let reports = [a.unwrap(), b.unwrap(), c.unwrap()];
+        assert!(reports.iter().all(|report| report.applied.is_empty()));
+        statistics_switched_off_together(&database, &reports, true).await;
+
+        // An operator's explicit choice is left alone by all three.
+        clickhouse()
+            .execute(
+                &format!(
+                    "ALTER TABLE {database}.observation_events \
+                     MODIFY SETTING auto_statistics_types = 'minmax'"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let (a, b, c) = (
+            runner(&database, LockSettings::default()),
+            runner(&database, LockSettings::default()),
+            runner(&database, LockSettings::default()),
+        );
+        let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+        for report in [a.unwrap(), b.unwrap(), c.unwrap()] {
+            assert!(report.statistics_off.is_empty() && report.statistics_kept.is_empty());
+        }
+        assert_eq!(statistics_setting(&database).await, (true, false));
+    }
+    assert_eq!(records(&database).await, every_migration().len() as u64);
+    assert_eq!(
+        lock::holder(&clickhouse(), &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
     drop_database(&database).await;
+}
+
+/// What runners started together report about automatic statistics: none fails, each that
+/// switched them off names exactly [`statistics::TABLES`], at least one did where the server
+/// builds them (and none where it doesn't), the table ends with `''`, and a later run has nothing
+/// to change.
+async fn statistics_switched_off_together(database: &str, reports: &[Report], statistics: bool) {
+    for report in reports {
+        assert!(report.statistics_kept.is_empty(), "{report:?}");
+        assert!(
+            report.statistics_off.is_empty() || report.statistics_off == statistics::TABLES,
+            "{report:?}"
+        );
+    }
+    let switched = reports
+        .iter()
+        .filter(|report| !report.statistics_off.is_empty())
+        .count();
+    if statistics {
+        assert!(switched >= 1, "{reports:?}");
+        assert_eq!(statistics_setting(database).await, (true, true));
+    } else {
+        assert_eq!(switched, 0, "{reports:?}");
+    }
+    let later = runner(database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(later.statistics_off.is_empty() && later.statistics_kept.is_empty());
 }
 
 #[tokio::test]

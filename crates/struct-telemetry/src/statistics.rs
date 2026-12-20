@@ -50,16 +50,52 @@ struct Known {
 
 /// Whether a table's settings leave automatic statistics to the server's default.
 fn unset(engine_full: &str) -> bool {
-    engine_full
-        .split(" SETTINGS ")
-        .nth(1)
-        .is_none_or(|settings| {
-            !settings.split(',').any(|setting| {
-                setting
-                    .split_once('=')
-                    .is_some_and(|(name, _)| name.trim() == SETTING)
-            })
-        })
+    !setting_names(engine_full).contains(&SETTING)
+}
+
+/// The names the `SETTINGS` clause of a table's `engine_full` assigns. Quoted text (an engine
+/// argument such as a Keeper path, or a setting's value) and parenthesised text are skipped, so a
+/// ` SETTINGS ` or a comma inside them is not taken for the clause or a separator.
+fn setting_names(engine_full: &str) -> Vec<&str> {
+    // Byte offsets, outside quotes and parentheses, of each ` SETTINGS ` and each comma.
+    let (mut clause, mut commas) = (None, Vec::new());
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0usize);
+    for (at, c) in engine_full.char_indices() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '\'' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '\'' => quoted = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 && clause.is_some() => commas.push(at),
+            ' ' if depth == 0
+                && clause.is_none()
+                && engine_full[at..].starts_with(" SETTINGS ") =>
+            {
+                clause = Some(at + " SETTINGS ".len());
+            }
+            _ => {}
+        }
+    }
+    let Some(start) = clause else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut from = start;
+    for end in commas.into_iter().chain([engine_full.len()]) {
+        if let Some((name, _)) = engine_full[from..end].split_once('=') {
+            names.push(name.trim());
+        }
+        from = end + 1;
+    }
+    names
 }
 
 /// The tables in `database` whose merges still build automatic statistics.
@@ -138,6 +174,23 @@ mod tests {
         assert!(!unset(
             "MergeTree ORDER BY a SETTINGS auto_statistics_types = 'minmax, uniq', \
              index_granularity = 8192"
+        ));
+        // A Keeper path that holds ` SETTINGS ` and a comma, before the real clause.
+        let keeper = "ReplicatedMergeTree('/clickhouse/t SETTINGS x = 1, y/{shard}', '{replica}') \
+                      ORDER BY a SETTINGS index_granularity = 8192";
+        assert!(unset(keeper));
+        assert!(!unset(&format!(
+            "{keeper}, auto_statistics_types = 'minmax'"
+        )));
+        assert!(unset(
+            "ReplicatedMergeTree('/p/ SETTINGS auto_statistics_types = x', 'r') ORDER BY a"
+        ));
+        assert!(!unset(
+            "MergeTree ORDER BY a SETTINGS storage_policy = 'it\\'s, auto_statistics_types = 1', \
+             auto_statistics_types = ''"
+        ));
+        assert!(unset(
+            "MergeTree ORDER BY a SETTINGS storage_policy = 'it\\'s, auto_statistics_types = 1'"
         ));
     }
 

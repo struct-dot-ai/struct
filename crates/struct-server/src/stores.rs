@@ -38,7 +38,10 @@ use crate::config::{self, Config};
 
 /// Whether a stop has been asked for: start-up's waits watch it, so a signal that comes while a
 /// store does not answer, or while another process holds a migration lock, ends the start at
-/// once. Nothing that is changing a database is cut short.
+/// once. Required work that is changing a database, a migration or deduplication change, is not
+/// cut short. The optional request that switches automatic statistics off, sent after the
+/// migration lock is released, may be abandoned: its outcome is then unknown, and the next start
+/// checks again.
 #[derive(Clone, Debug)]
 pub struct Stopping(Option<watch::Receiver<bool>>);
 
