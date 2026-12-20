@@ -45,7 +45,7 @@ async fn main() -> ExitCode {
         Ok(report) => {
             println!(
                 "applied {:?}; deduplication window set on {:?}; automatic statistics off on {:?}, \
-                 kept on {:?}; {} ms",
+                 failed or unconfirmed adjustments on {:?}; {} ms",
                 report.applied,
                 report.deduplication_set,
                 report.statistics_off,
