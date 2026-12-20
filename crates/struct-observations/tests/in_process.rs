@@ -7905,7 +7905,7 @@ fn unusable_wide_events(seed: u8, widths: &[usize]) -> (Vec<u8>, Vec<String>, Ve
 }
 
 /// The combined writer, as the open-source consumer runs it: two batches with fields after the
-/// eighth, holding null, cut and missing tail fields, arrive together with a narrow batch. The two
+/// eighth, holding null, cut and missing tail fields, arrive together, then a narrow batch. The two
 /// wide batches are stored in one RowBinary insert of both batches' rows as written, the narrow one
 /// in its own `Native` insert, each position once with exact head and tail values and states, and
 /// each batch acknowledged once stored. When the answer to a joined wide insert is lost after
@@ -8018,8 +8018,9 @@ async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_i
         }
     };
 
-    // Two wide batches and a narrow one together: one RowBinary insert of the seven wide rows,
-    // one Native insert of the two narrow ones.
+    // Two wide batches together: one RowBinary insert of the seven wide rows. The consumer hands
+    // batches to the writer in any order, and a group closes at a batch of other columns, so the
+    // narrow batch follows once both are stored: one Native insert of its two rows.
     let (a, _, _) = unusable_wide_events(0x71, FIRST);
     let (b, _, _) = unusable_wide_events(0x72, SECOND);
     let (n, _, _) = unusable_wide_events(0x73, NARROW);
@@ -8027,11 +8028,12 @@ async fn wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_i
     let acks = [
         sender.send(a.clone(), 1_800_000_000_000).await.unwrap(),
         sender.send(b, 1_800_000_000_000).await.unwrap(),
-        sender.send(n, 1_800_000_000_000).await.unwrap(),
     ];
     for ack in acks {
         assert_eq!(within(ack).await, Ok(()));
     }
+    let ack = sender.send(n, 1_800_000_000_000).await.unwrap();
+    assert_eq!(within(ack).await, Ok(()));
     check(0x71, FIRST).await;
     check(0x72, SECOND).await;
     check(0x73, NARROW).await;
