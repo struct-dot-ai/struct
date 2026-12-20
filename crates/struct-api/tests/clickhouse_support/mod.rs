@@ -13,6 +13,7 @@ use struct_telemetry::{ClickHouse, Config, Connection, Runner};
 /// the time before it: the database is made again until none has run, up to five times.
 pub async fn fresh(connection: &Connection, database: &str, stop_rollups: bool) -> ClickHouse {
     let client = ClickHouse::new(connection.clone()).unwrap();
+    let mut refreshed = Vec::new();
     for _ in 0..5 {
         client
             .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
@@ -27,28 +28,37 @@ pub async fn fresh(connection: &Connection, database: &str, stop_rollups: bool) 
         .migrate()
         .await
         .unwrap();
-        if !stop_rollups || stop_refreshes(&client, database).await {
+        if !stop_rollups {
             return client;
         }
-        println!("a rollup of {database} refreshed before its stop: making it again");
+        refreshed = stop_refreshes(&client, database).await;
+        if refreshed.is_empty() {
+            return client;
+        }
+        println!("{refreshed:?} of {database} refreshed before their stop: making it again");
     }
-    panic!("a rollup of {database} refreshed before its stop at each of five tries");
+    panic!("a rollup of {database} refreshed before its stop at each of five tries: {refreshed:?}");
 }
 
-/// Stop every rollup's scheduled refresh in `database`, and say whether none ran before its stop.
-async fn stop_refreshes(client: &ClickHouse, database: &str) -> bool {
+/// Stop every rollup's scheduled refresh in `database`: the views that ran or are running anyway,
+/// none when each was stopped before its first refresh.
+pub async fn stop_refreshes(client: &ClickHouse, database: &str) -> Vec<String> {
     let views = format!("SELECT view FROM system.view_refreshes WHERE database = '{database}'");
-    for view in client.rows::<Value>(&views, &[]).await.unwrap() {
+    let all = client.rows::<Value>(&views, &[]).await.unwrap();
+    assert!(!all.is_empty(), "{database} has no rollup refresh to stop");
+    for view in all {
         let view = view["view"].as_str().unwrap();
         client
-            .execute(&format!("SYSTEM STOP VIEW {database}.{view}"), &[])
+            .execute(&format!("SYSTEM STOP VIEW {database}.`{view}`"), &[])
             .await
             .unwrap();
     }
-    let refreshed = format!("{views} AND last_success_time IS NOT NULL");
+    let refreshed = format!("{views} AND (last_success_time IS NOT NULL OR status = 'Running')");
     client
         .rows::<Value>(&refreshed, &[])
         .await
         .unwrap()
-        .is_empty()
+        .into_iter()
+        .map(|view| view["view"].as_str().unwrap().to_string())
+        .collect()
 }

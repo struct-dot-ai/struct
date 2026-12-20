@@ -311,10 +311,11 @@ _OPENAI_COMPATIBLE_HOSTS: dict[str, str] = {
     #   AI/ML API. "OpenAI-compatible base URL https://api.aimlapi.com/v1". It
     #   also documents an Anthropic-protocol path on the SAME host
     #   (ANTHROPIC_BASE_URL=https://api.aimlapi.com), so this host can carry
-    #   either protocol. This rule covers the OpenAI protocol only: the
-    #   anthropic integration's host table does NOT list this host, so an
-    #   Anthropic-protocol call here still reports `anthropic` (both SDKs,
-    #   verified 2026-12-05). Deprecation matching is unaffected (model literal).
+    #   either protocol. This rule covers the OpenAI protocol only. Python's
+    #   anthropic.py lists the same host for Anthropic-protocol calls, so those
+    #   also report `aimlapi`. The Node SDK does not list it yet, so Node still
+    #   reports `anthropic` for them. Deprecation matching is unaffected
+    #   (model literal).
     "api.aimlapi.com": "aimlapi",
     #   StepFun and Hyperbolic, added with their catalog rows. Both exist only
     #   as rule-9 collision-safety bearers (they publish no model retirement of

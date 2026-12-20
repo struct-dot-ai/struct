@@ -780,8 +780,8 @@ class _InStructExportScope:
         _safe(_warn_if_otlp_certificate_ignored, site="export.otlp_certificate_hint")
         # OpenTelemetry >= 1.45 merges the host's OTEL_EXPORTER_OTLP_*HEADERS
         # into the headers passed in, which would send another vendor's
-        # credentials (or a Content-Encoding that doesn't match Struct's
-        # uncompressed body) to Struct's ingest. Rebuild them from the
+        # credentials (or a Content-Encoding that doesn't match the body
+        # Struct sends) to Struct's ingest. Rebuild them from the
         # protocol's fixed values plus Struct's own.
         sent = getattr(getattr(self, "_client", None), "_headers", None)
         if isinstance(sent, dict):
@@ -1268,7 +1268,10 @@ def _log_processor(endpoint: str, headers: dict[str, str]) -> BatchLogRecordProc
             endpoint=f"{endpoint.rstrip('/')}/v1/logs",
             headers=headers,
             timeout=_EXPORT_TIMEOUT_SECONDS,
-            compression=Compression.NoCompression,
+            # Log bodies repeat field names and values, so gzip sends about a tenth of the bytes.
+            # It runs on the export thread, never the logging call. Set here so the host's
+            # OTEL_EXPORTER_OTLP_*COMPRESSION never changes it.
+            compression=Compression.Gzip,
         )
     return _StructBatchLogRecordProcessor(
         exporter,

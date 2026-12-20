@@ -6758,7 +6758,9 @@ async fn server_millis(admin: &ClickHouse) -> u64 {
 /// starts past its deadline: ClickHouse refuses it with code 395 and stores no row. With the
 /// writer ahead, a request held before ClickHouse makes the attempt wait until ClickHouse's clock
 /// passes the deadline, 5 s after sending rather than 2 s; the seed is given back only after that,
-/// and every position is stored once.
+/// and every position is stored once. Catalog rows are flushed within 200 ms: the fixed 3 s
+/// window would outlast the 2 s timeout, so their inserts would be retried until one joined an
+/// earlier buffer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock() {
@@ -6785,6 +6787,10 @@ async fn a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock() {
             .unwrap()
             .skewing_deadlines(skew)
             .capping_deadlines(TEST_DEADLINES)
+            .flushing(Flush::Adaptive {
+                max_ms: 200,
+                max_bytes: 64 << 20,
+            })
             .combining(waiting(Duration::from_millis(20)))
             .sharing(shared.clone()),
             catalogs: CatalogCache::default(),

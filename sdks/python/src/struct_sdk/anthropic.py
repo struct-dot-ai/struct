@@ -117,6 +117,21 @@ _CLASS_NAME_RULES: tuple[tuple[frozenset[str], str], ...] = (
 #     MiniMax calls its Anthropic-compatible endpoint the "recommended" one,
 #     verbatim "https://api.minimax.io/anthropic" (examples post to
 #     .../anthropic/v1/messages); the China platform serves it on api.minimax.cn.
+# Added 2026-12-18. ``openai.py`` already maps each of these hosts to its
+# vendor, so without an entry here an Anthropic-SDK call to the same host was
+# reported as ``anthropic``. Each vendor documents the host as an Anthropic
+# base URL:
+#   Together, docs.together.ai/docs/inference/messages-api: "Together AI
+#   implements the Anthropic Messages API at `POST /v1/messages`", with
+#   base_url="https://api.together.ai".
+#   Novita, docs.novita.ai/guides/llm-anthropic-compatibility:
+#   ANTHROPIC_BASE_URL="https://api.novita.ai/anthropic".
+#   AI/ML API, docs.aimlapi.com/integrations/claude-code:
+#   ANTHROPIC_BASE_URL=https://api.aimlapi.com.
+#   Ollama Cloud, docs.ollama.com/integrations/claude-code:
+#   ANTHROPIC_BASE_URL=https://ollama.com. Local Ollama uses
+#   http://localhost:11434, a loopback host that names no platform, so it
+#   stays ``anthropic``.
 _ANTHROPIC_COMPATIBLE_HOSTS: dict[str, str] = {
     "inference.baseten.co": "baseten",
     "api.deepseek.com": "deepseek",
@@ -124,6 +139,10 @@ _ANTHROPIC_COMPATIBLE_HOSTS: dict[str, str] = {
     "api.moonshot.cn": "moonshot_ai",
     "api.minimax.io": "minimax",
     "api.minimax.cn": "minimax",
+    "api.together.ai": "together",
+    "api.novita.ai": "novita",
+    "api.aimlapi.com": "aimlapi",
+    "ollama.com": "ollama",
 }
 
 _HOST_RULES: tuple[tuple[Callable[[str], bool], str], ...] = (
