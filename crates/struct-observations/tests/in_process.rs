@@ -1591,6 +1591,62 @@ async fn a_group_closes_after_the_open_source_wait() {
     within(consumer).await.unwrap();
 }
 
+/// Narrow and wide batches arriving interleaved, as mixed traffic sends them: each joins the open
+/// group of its own columns, so the four narrow batches go as one `Native` insert and the four
+/// wide ones as one RowBinary insert with the tail columns, and every batch is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_narrow_and_wide_batches_each_join_the_group_of_their_columns() {
+    let (stand, endpoint) = stand().await;
+    let (_, definitions) = wide_events(0, &[9]);
+    let known = [ONE_INT, definitions[0].as_str()];
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        combining(&endpoint, waiting(Duration::from_millis(500))),
+        std::future::pending(),
+        &known,
+    );
+    let mut written = Vec::new();
+    for seed in 90..98 {
+        let batch = if seed % 2 == 0 {
+            seeded(seed, &[i64::from(seed)])
+        } else {
+            wide_events(seed, &[9]).0
+        };
+        written.push(tokio::spawn(
+            sender.send(batch, 1_800_000_000_000).await.unwrap(),
+        ));
+    }
+    for written in written {
+        assert_eq!(within(written).await.unwrap(), Ok(()));
+    }
+    let mut formats: Vec<(bool, bool)> = stand
+        .inserts_into("observation_events")
+        .iter()
+        .map(|insert| {
+            let native = insert.target.contains("FORMAT Native&");
+            let tail = if native {
+                insert.target.contains("TailStates")
+            } else {
+                column_names(&insert.body)
+                    .iter()
+                    .any(|name| name == "TailStates")
+            };
+            (native, tail)
+        })
+        .collect();
+    formats.sort_unstable();
+    assert_eq!(
+        formats,
+        [(false, true), (true, false)],
+        "one RowBinary insert with the tail columns and one Native insert without them"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_unpacked_room_for_one_batch_each_group_closes_on_its_wait() {
     let (stand, endpoint) = stand().await;
