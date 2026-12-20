@@ -2031,51 +2031,69 @@ async fn a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_posi
     drop(elsewhere);
     until(|| writer.free() == initial).await;
 
-    // Rows of each seed in the stored inserts, plus position 0 of each seed in the failed one.
-    // A row's BatchSeed is followed by its Position, whose low byte can equal the seed's: count a
-    // seed only where it starts.
-    let count = |body: &[u8], seed: u8| {
-        body.windows(17)
-            .filter(|w| w[0] != seed && w[1..] == [seed; 16])
-            .count()
+    // Each row's BatchSeed is followed by its Position (UInt16, little-endian), whose bytes can
+    // equal the seed's: decode a row only where its seed starts.
+    let positions = |body: &[u8], seed: u8| -> Vec<u16> {
+        body.windows(19)
+            .filter(|w| w[0] != seed && w[1..17] == [seed; 16])
+            .map(|w| u16::from_le_bytes([w[17], w[18]]))
+            .collect()
     };
     let refused = stand.refused.lock().unwrap().clone();
-    assert_eq!(refused.len(), 1);
-    let stored = stand.inserts_into("observation_events");
-    for (seed, _, rows) in &batches {
-        let written: usize = stored.iter().map(|insert| count(&insert.body, *seed)).sum();
-        let committed = usize::from(count(&refused[0].body, *seed) > 0);
-        assert_eq!(
-            written + committed,
-            *rows,
-            "seed {seed}: every position once"
-        );
-    }
+    assert_eq!(refused.len(), 1, "one insert failed");
     let failed: Vec<u8> = batches
         .iter()
         .map(|(seed, _, _)| *seed)
-        .filter(|seed| count(&refused[0].body, *seed) > 0)
+        .filter(|seed| !positions(&refused[0].body, *seed).is_empty())
         .collect();
     assert_eq!(
         failed,
         [NARROW[0]],
-        "the failed insert is the first narrow batch alone"
+        "the failed insert is the first narrow batch's alone"
     );
-    // The failed insert is repaired once, with only its missing positions: the one stored insert
-    // carrying its seed holds those rows and no other batch's.
+    let every: Vec<u16> = (0..100).collect();
+    assert_eq!(positions(&refused[0].body, NARROW[0]), every);
+    // ClickHouse stored position 0 of the failed insert; the stored inserts hold the rest. Every
+    // position of every batch appears exactly once.
+    let stored = stand.inserts_into("observation_events");
+    for (seed, _, rows) in &batches {
+        let mut held: Vec<u16> = stored
+            .iter()
+            .flat_map(|insert| positions(&insert.body, *seed))
+            .collect();
+        if *seed == NARROW[0] {
+            held.push(0);
+        }
+        held.sort_unstable();
+        let expected: Vec<u16> = (0..u16::try_from(*rows).unwrap()).collect();
+        assert_eq!(held, expected, "seed {seed}: every position once");
+    }
+    // The failed insert is repaired once, with only its missing positions 1-99: the one stored
+    // insert carrying its seed holds those rows and no other batch's.
     let repairs: Vec<&Request> = stored
         .iter()
-        .filter(|insert| count(&insert.body, NARROW[0]) > 0)
+        .filter(|insert| !positions(&insert.body, NARROW[0]).is_empty())
         .collect();
     assert_eq!(repairs.len(), 1, "one repair");
     assert!(repairs[0]
         .target
         .contains("FORMAT RowBinaryWithNamesAndTypes"));
-    for (seed, _, rows) in &batches {
-        let repaired = count(&repairs[0].body, *seed);
-        let expected = if *seed == NARROW[0] { rows - 1 } else { 0 };
-        assert_eq!(repaired, expected, "seed {seed}: repaired rows");
+    assert_eq!(positions(&repairs[0].body, NARROW[0]), every[1..]);
+    for (seed, _, _) in &batches[1..] {
+        assert!(
+            positions(&repairs[0].body, *seed).is_empty(),
+            "seed {seed}: not repaired"
+        );
     }
+    writeln!(
+        std::io::stdout().lock(),
+        "failed seed {failed:?}; repaired positions 1..=99 of seed {}; {} batches acknowledged; \
+         free {:?}",
+        NARROW[0],
+        batches.len(),
+        writer.free()
+    )
+    .unwrap();
 }
 
 /// The combining writer with `shared`, its seeds loaded, writing RowBinary.
