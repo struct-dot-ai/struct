@@ -38,6 +38,8 @@ beforeAll(() => {
     { observation: 'gated', definition: { target, at: { event: 'enter' },
       when: { eq: [1, 2] }, emit: event('gated') } },
     { observation: 'missing', definition: { target: { ...target, symbol: 'notLoaded' }, at: { event: 'enter' }, emit: event('missing') } },
+    { observation: 'later', definition: { target, at: { event: 'enter' }, capture: { value: { read: "args['value']", type: 'string' } },
+      emit: { event: { name: 'later', severity: 'info', attributes: { value: { field: 'value' } } } } } },
   ]);
 });
 afterAll(cleanupHarness);
@@ -319,6 +321,31 @@ it('keeps the overlay owner and capture-time publication on queued events across
     const entry = Buffer.concat([Buffer.from(encoding.id, 'hex'), Buffer.from([0, 0, 5]), Buffer.from('extra'), Buffer.from([1, 5]), Buffer.from('extra'), Buffer.from([revision])]);
     expect(bytes.includes(entry)).toBe(true);
   }
+});
+
+it('keeps the overlay owner and capture-time publication on events waiting for settlement across a same-task publication', async () => {
+  const r = setup();
+  const row = observation('extra', 0, [[8, owner]]);
+  expect(await r.install(10, [r.overlay, row])).toBe(true);
+  const next = await r.stage(11, [r.overlay, row]);
+  expect(typeof next).not.toBe('string');
+  r.core.onPending = () => undefined;
+  r.exit(r.enter(0, 'before' as unknown as number));
+  expect(r.core.pending).toBe(2);
+  expect(r.core.publishPrepared(next as Exclude<typeof next, string>)).toBe(true);
+  expect(r.core.pending).toBe(0);
+  r.exit(r.enter(0, 'after' as unknown as number));
+  expect(r.core.pending).toBe(2);
+  const bytes = Buffer.from(r.core.drain()!);
+  expect(decodeAll(bytes, definitions).events.map(e => [e.event, e.fields.value])).toEqual([
+    ['base', undefined], ['later', { string: 'before' }], ['base', undefined], ['later', { string: 'after' }],
+  ]);
+  const encoding = (definitions[8].record.encodings as { id: string; definition: { kind: string } }[]).find(e => e.definition.kind === 'event')!;
+  // The event's entry: its encoding, then the overlay owner and the revision it was captured under.
+  const entry = (revision: number) => Buffer.concat([Buffer.from(encoding.id, 'hex'), Buffer.from([0, 1, 3, 5]), Buffer.from('extra'), Buffer.from([1, 5]), Buffer.from('extra'), Buffer.from([revision])]);
+  expect(bytes.indexOf(entry(10))).toBeGreaterThanOrEqual(0);
+  expect(bytes.indexOf(entry(11))).toBeGreaterThan(bytes.indexOf(entry(10)));
+  expect(typeof next !== 'string' && r.core.publishPrepared(next)).toBe(false);
 });
 
 it('refuses a changed retained token, decreasing stop serial, and a superseded staged end', async () => {

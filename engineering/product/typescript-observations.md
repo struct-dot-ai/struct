@@ -332,7 +332,7 @@ required field, read the values and the trace context in the call and type every
 there. Copy the text and queue the events after the call: in one microtask per core, or sooner when
 anything reads or changes the queue (a flush, a tick, a drain, a new configuration or another
 capture). Until then, keep the app's text the call read, at most until the end of the task; keep
-no app object, function or BigInt. Bound what waits to 1,024 events and 1,048,576 characters of
+no app object, function or out-of-range BigInt. Bound what waits to 1,024 events and 1,048,576 characters of
 text, and type text longer than 4,096 characters in the call. The records, their order and every
 refusal count match typing in the call. A fault while settling drops that rule's events only and
 counts toward the ten-fault limit.

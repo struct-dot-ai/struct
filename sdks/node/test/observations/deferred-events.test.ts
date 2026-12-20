@@ -131,19 +131,29 @@ describe('events typed after the call', () => {
     ];
     let active: unknown = null;
     const reference = fixture({ reference: true, trace: () => active }), after = fixture({ trace: () => active });
+    const used = new Set<number>();
     for (let round = 0; round < 3; round++) {
-      for (const [input, site] of inputs) {
-        active = contexts[(round + inputs.indexOf([input, site] as never)) % 3];
+      for (let i = 0; i < inputs.length; i++) {
+        const [input, site] = inputs[i];
+        const context = (round + i) % 3;
+        used.add(context);
+        active = contexts[context];
         reference.call(input, site);
         after.call(input, site);
       }
     }
+    expect(used).toEqual(new Set([0, 1, 2]));
+    // Both valid contexts wait together, and the active context is gone before they settle.
+    expect(after.core.pending).toBeGreaterThan(0);
+    active = null;
     reference.raise({ text: 'raised' });
     after.raise({ text: 'raised' });
     expect(reference.core.pending).toBe(0);
     const expected = reference.events();
     expect(expected.length).toBeGreaterThan(inputs.length * 3);
-    expect(expected.some(event => event.trace_id !== null)).toBe(true);
+    expect(new Set(expected.map(event => `${event.trace_id}/${event.span_id}/${event.flags}`))).toEqual(new Set([
+      'null/null/null', '0af7651916cd43dd8448eb211c80319c/b7ad6b7169203331/1', '1af7651916cd43dd8448eb211c80319c/c7ad6b7169203331/0',
+    ]));
     expect(comparable(after.events())).toEqual(comparable(expected));
     expect(after.requests.count).toBeGreaterThan(0);
     expect(after.core.health()).toEqual(reference.core.health());
@@ -302,7 +312,7 @@ describe('events typed after the call', () => {
       expect(f.events()).toHaveLength(2);
     });
 
-    it('keeps no app object, function or BigInt a field read, only its field state', async () => {
+    it('keeps no app object, function or out-of-range BigInt a field read, only its field state', async () => {
       const f = fixture();
       const capture = (): WeakRef<object> => {
         const graph = { payload: new Array(size / 8).fill(0) };

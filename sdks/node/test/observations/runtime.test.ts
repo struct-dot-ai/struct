@@ -128,6 +128,15 @@ const DEFINITIONS = [
     },
   },
   {
+    observation: 'obs_late_enter',
+    definition: {
+      target: { module: '@acme/agent/src/late.ts', symbol: 'late' },
+      at: { event: 'enter' },
+      capture: {},
+      emit: event('late.entered', {}),
+    },
+  },
+  {
     observation: 'obs_late_count',
     definition: {
       target: { module: '@acme/agent/src/late.ts', symbol: 'late' },
@@ -3871,6 +3880,24 @@ describe('Observations runtime: events typed after the call', () => {
     runtime.stop();
     await null;
     expect(api.batches.flatMap((batch) => decode(batch, records)).map((e) => e.fields['planner.mode'])).toEqual([{ string: 'last' }]);
+  });
+
+  it.each([
+    ['as the only binding (the terminal guard)', ['obs_late_return']],
+    ['beside an enter binding (the general guard)', ['obs_late_return', 'obs_late_enter']],
+  ])('defers a return event on a synchronous function %s', async (_, observations) => {
+    serve(observations);
+    const { runtime } = await start();
+    const late = evaluate(guard('export function late(body: () => unknown) { return body(); }', 'src/late.ts').code, 'src/late.ts')
+      .late as (body: () => unknown) => unknown;
+    await runtime.pollNow();
+    const value = { total: 41 };
+    expect(late(() => value)).toBe(value);
+    expect(pendingOf(runtime)).toBe(observations.length);
+    await null;
+    expect(pendingOf(runtime)).toBe(0);
+    const events = await delivered();
+    expect(events.filter((e) => e.event === 'late.result').map((e) => [e.fields['late.total'], e.trace_id])).toEqual([[{ int: '41' }, null]]);
   });
 
   it('counts each fault while settling against the fault budget', async () => {

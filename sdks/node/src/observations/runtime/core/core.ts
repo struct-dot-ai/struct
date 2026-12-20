@@ -1174,7 +1174,7 @@ export class Core {
     scope.start = null;
     scope.elapsedNs = 0;
     try {
-      this.run(rules, scope, at, null);
+      this.run(rules, scope, at, null, undefined, !binding.paired);
     } finally {
       this.clearScope();
     }
