@@ -533,6 +533,7 @@ pub async fn migrate_clickhouse(
                             applied = ?report.applied,
                             deduplication_set = report.deduplication_set.len(),
                             statistics_off = report.statistics_off.len(),
+                            statistics_kept = report.statistics_kept.len(),
                             attempts,
                             ms = started.elapsed().as_millis() as u64,
                             "ClickHouse is at head"

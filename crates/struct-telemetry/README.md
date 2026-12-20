@@ -118,9 +118,12 @@ the setting at its next start, parts already written keep the statistics they ha
 drops them from the part it writes. Until then the planner still uses the statistics of the parts
 that have them. The setting is changed the same way on every MergeTree engine: it was tested on
 `MergeTree` and on `ReplicatedMergeTree` with ClickHouse Keeper, and not on ClickHouse Cloud's
-`SharedMergeTree`. Where the login may not change the table's settings, ClickHouse refuses the
-change (code 497) and the start fails with that error, leaving the statistics setting unchanged.
-Migrations and deduplication changes made before the refusal stay applied.
+`SharedMergeTree`. Switching the statistics off only saves CPU, so it never stops a start. When
+ClickHouse refuses the change (a login that may not change the table's settings, code 497, or an
+engine that won't take it), the runner logs a warning, reports the table in `statistics_kept`
+with its statistics still on, and carries on, as on 25.8. The next start tries again. A connection
+lost before ClickHouse answers is still an error, because ClickHouse may have applied the change;
+the next attempt finds out.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none

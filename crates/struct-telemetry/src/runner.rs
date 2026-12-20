@@ -118,6 +118,9 @@ pub struct Report {
     pub deduplication_set: Vec<String>,
     /// The tables it switched automatic statistics off on.
     pub statistics_off: Vec<String>,
+    /// The tables whose automatic statistics stay on because ClickHouse refused the change, such as
+    /// for a login that may not change table settings. The run carries on without them.
+    pub statistics_kept: Vec<String>,
 }
 
 /// Where a database stands, read without changing anything.
@@ -260,6 +263,15 @@ impl Runner {
                 Err(error) if statistics::unsupported(&error) => {
                     tracing::info!("this ClickHouse builds no automatic statistics");
                     break;
+                }
+                Err(error) if statistics::refused(&error) => {
+                    tracing::warn!(
+                        table,
+                        %error,
+                        "ClickHouse refused to switch automatic statistics off; they stay on, and \
+                         the next start tries again"
+                    );
+                    report.statistics_kept.push(table);
                 }
                 Err(error) => return Err(error.into()),
             }

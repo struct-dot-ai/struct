@@ -44,10 +44,12 @@ async fn main() -> ExitCode {
     match runner.migrate().await {
         Ok(report) => {
             println!(
-                "applied {:?}; deduplication window set on {:?}; automatic statistics off on {:?}; {} ms",
+                "applied {:?}; deduplication window set on {:?}; automatic statistics off on {:?}, \
+                 kept on {:?}; {} ms",
                 report.applied,
                 report.deduplication_set,
                 report.statistics_off,
+                report.statistics_kept,
                 started.elapsed().as_millis()
             );
             ExitCode::SUCCESS

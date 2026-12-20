@@ -8,7 +8,8 @@
 //! and skip parts. Parts already written keep theirs, and reads still use them, until a merge
 //! rewrites those parts. The runner leaves a server that doesn't know the setting (ClickHouse 25.8
 //! builds no such statistics), and a table whose settings already name it, so an operator's own
-//! choice stays.
+//! choice stays. Where ClickHouse refuses the change, for a login without the grant or an engine
+//! that won't take it, the statistics stay on, the runner warns and the start carries on.
 //!
 //! It learns whether the server knows the setting from `system.merge_tree_settings`. A login that
 //! may not read that table still works: the runner then tries the setting, and takes ClickHouse's
@@ -90,6 +91,14 @@ pub fn unsupported(error: &Error) -> bool {
     error.code() == Some(UNKNOWN_SETTING)
 }
 
+/// Whether ClickHouse answered the change with an error of its own, such as a login that may not
+/// change table settings or an engine that won't take it. Statistics off is a performance setting,
+/// so such a refusal leaves them on and never stops a start. A connection that failed before an
+/// answer is not a refusal: ClickHouse may have applied the change.
+pub fn refused(error: &Error) -> bool {
+    matches!(error, Error::Server { .. })
+}
+
 /// The statement that switches automatic statistics off on `table`.
 pub fn statement(database: &str, table: &str) -> String {
     format!("ALTER TABLE {database}.{table} MODIFY SETTING {SETTING} = ''")
@@ -129,6 +138,20 @@ mod tests {
         assert!(unsupported(&refused(UNKNOWN_SETTING)));
         assert!(!unsupported(&refused(ACCESS_DENIED)));
         assert!(!unsupported(&Error::Transport("timed out".into())));
+    }
+
+    #[test]
+    fn any_answered_error_is_a_refusal_and_a_lost_connection_is_not() {
+        let answered = |code| Error::Server {
+            code,
+            name: None,
+            status: 500,
+            message: String::new(),
+        };
+        assert!(refused(&answered(Some(ACCESS_DENIED))));
+        assert!(refused(&answered(Some(48))));
+        assert!(refused(&answered(None)));
+        assert!(!refused(&Error::Transport("connection closed".into())));
     }
 
     #[test]

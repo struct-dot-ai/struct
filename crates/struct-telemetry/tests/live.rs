@@ -264,12 +264,13 @@ async fn at_head_with_statistics(name: &str) -> Option<String> {
 }
 
 /// A login that may do everything in `database` except change `observation_events`' settings:
-/// the run fails at the statistics step with ClickHouse's refusal, leaves the setting and the
-/// ledger as they were and releases the lock. With the grant back, the same login's next run
-/// repairs it and the one after changes nothing.
+/// ClickHouse refuses the statistics change, and the run still finishes. It reports the table as
+/// kept, leaves the setting and the ledger as they were and releases the lock; so does the next.
+/// With the grant back, the same login's next run switches the statistics off and the one after
+/// changes nothing.
 #[tokio::test]
 #[ignore]
-async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
+async fn a_refused_statistics_change_keeps_them_on_and_the_run_finishes() {
     let Some(database) = at_head_with_statistics("statistics_refused").await else {
         return;
     };
@@ -296,12 +297,12 @@ async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
         })
         .unwrap()
     };
-    let refused = login().migrate().await;
-    match refused {
-        Err(MigrateError::ClickHouse(error)) => assert_eq!(error.code(), Some(497), "{error}"),
-        other => panic!("expected ClickHouse's refusal, got {other:?}"),
+    for _ in 0..2 {
+        let refused = login().migrate().await.unwrap();
+        assert!(refused.applied.is_empty() && refused.statistics_off.is_empty());
+        assert_eq!(refused.statistics_kept, statistics::TABLES);
+        assert_eq!(statistics_setting(&database).await, (false, false));
     }
-    assert_eq!(statistics_setting(&database).await, (false, false));
     assert_eq!(
         records(&database).await,
         recorded,
@@ -325,6 +326,7 @@ async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
     assert_eq!(statistics_setting(&database).await, (true, true));
     let again = login().migrate().await.unwrap();
     assert!(again.applied.is_empty() && again.statistics_off.is_empty());
+    assert!(again.statistics_kept.is_empty());
     assert_eq!(objects(&database).await, AT_HEAD);
     clickhouse
         .execute(&format!("DROP USER {user}"), &[])

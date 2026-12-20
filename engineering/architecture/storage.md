@@ -102,9 +102,12 @@ From ClickHouse 26.x a MergeTree table builds column statistics while it merges 
 migrations the runner sets `auto_statistics_types = ''` on `observation_events` where the server
 knows the setting and the table's settings don't already name it, so an operator's choice is kept.
 ClickHouse 25.8 doesn't know the setting and builds no such statistics; there the runner changes
-nothing. Existing parts keep their statistics until a merge rewrites them.
+nothing. The setting only saves CPU, so a change ClickHouse refuses (permissions, or an engine that
+won't take it) leaves the statistics on, is reported and logged as a warning, and never stops the
+start. Existing parts keep their statistics until a merge rewrites them.
 
-See `the_statistics_setting_is_restored_and_an_operators_choice_kept`.
+See `the_statistics_setting_is_restored_and_an_operators_choice_kept` and
+`a_refused_statistics_change_keeps_them_on_and_the_run_finishes`.
 
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 
