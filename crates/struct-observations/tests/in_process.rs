@@ -108,6 +108,8 @@ struct Stand {
     busy: Arc<Mutex<Vec<String>>>,
     /// Answers to the stored-positions read, in turn; the last repeats.
     positions: Arc<Mutex<Vec<String>>>,
+    /// Fail the next insert whose rows carry this batch seed, once.
+    fail_seed: Arc<Mutex<Option<u8>>>,
 }
 
 impl Stand {
@@ -128,6 +130,7 @@ impl Stand {
             seed_reads: Arc::default(),
             busy: Arc::default(),
             positions: Arc::default(),
+            fail_seed: Arc::default(),
         }
     }
 
@@ -176,6 +179,24 @@ impl Stand {
             }
             _ => false,
         }
+    }
+
+    /// Answer the next insert carrying rows of batch `seed` with an error, whichever handler
+    /// receives it.
+    fn fail_insert_of(&self, seed: u8) {
+        *self.fail_seed.lock().unwrap() = Some(seed);
+    }
+
+    /// Whether to fail `request` as the insert set by [`Stand::fail_insert_of`], counting it.
+    fn fails_insert(&self, request: &Request) -> bool {
+        let mut fail = self.fail_seed.lock().unwrap();
+        let carries = fail.is_some_and(|seed| {
+            request.table().is_some() && request.body.windows(16).any(|window| window == [seed; 16])
+        });
+        if carries {
+            *fail = None;
+        }
+        carries
     }
 
     /// Hold every request for `key` until [`Stand::release`].
@@ -315,7 +336,7 @@ async fn serve(listener: TcpListener, stand: Stand) {
                 } else {
                     String::new()
                 };
-                let (status, text) = if !stand.fails(&key) {
+                let (status, text) = if !stand.fails_insert(&request) && !stand.fails(&key) {
                     stand.received.lock().unwrap().push(request);
                     ("200 OK", text)
                 } else if request.table().is_some() {
@@ -1913,7 +1934,7 @@ async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_
 /// Through the consumer, both layouts under a budget held almost full: four narrow batches that
 /// would fit one group together and two small wide ones, with most of the writer's budget held
 /// elsewhere so no narrow group can reserve room to join. Every events insert is held, and the
-/// first one sent answers an error after ClickHouse stored position 0 of each of its batches. A
+/// first narrow batch's insert answers an error after ClickHouse stored its position 0. A
 /// stop is requested while all of it is held. No batch is acknowledged and the consumer keeps
 /// draining until released. Then every batch is acknowledged, the failed insert is repaired with
 /// only its missing rows, every position of every batch is stored exactly once, the consumer
@@ -1986,7 +2007,7 @@ async fn a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_posi
     // ClickHouse counts some rows of the failed insert stored: position 0 of each batch in it.
     *stand.stored_rows.lock().unwrap() = vec!["1".into()];
     *stand.positions.lock().unwrap() = vec!["0\n".into()];
-    stand.fail_next("observation_events", 1);
+    stand.fail_insert_of(NARROW[0]);
     stand.hold("observation_events");
     let mut acknowledged = Vec::new();
     for (_, batch, _) in &batches {
@@ -2035,12 +2056,26 @@ async fn a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_posi
         .map(|(seed, _, _)| *seed)
         .filter(|seed| count(&refused[0].body, *seed) > 0)
         .collect();
-    writeln!(
-        std::io::stdout().lock(),
-        "failed insert held {failed:?}; stored inserts {}",
-        stored.len()
-    )
-    .unwrap();
+    assert_eq!(
+        failed,
+        [NARROW[0]],
+        "the failed insert is the first narrow batch alone"
+    );
+    // The failed insert is repaired once, with only its missing positions: the one stored insert
+    // carrying its seed holds those rows and no other batch's.
+    let repairs: Vec<&Request> = stored
+        .iter()
+        .filter(|insert| count(&insert.body, NARROW[0]) > 0)
+        .collect();
+    assert_eq!(repairs.len(), 1, "one repair");
+    assert!(repairs[0]
+        .target
+        .contains("FORMAT RowBinaryWithNamesAndTypes"));
+    for (seed, _, rows) in &batches {
+        let repaired = count(&repairs[0].body, *seed);
+        let expected = if *seed == NARROW[0] { rows - 1 } else { 0 };
+        assert_eq!(repaired, expected, "seed {seed}: repaired rows");
+    }
 }
 
 /// The combining writer with `shared`, its seeds loaded, writing RowBinary.
