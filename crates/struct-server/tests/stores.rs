@@ -2275,8 +2275,9 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
 /// A start whose statistics `ALTER` a gateway answers with HTTP 502 and no ClickHouse error code,
 /// whether or not the gateway sent it on, and whose next probe gets a 502 too, with and without
 /// the lock's release lost, waits and still reaches the head: the setting is in place, the
-/// ledger is unchanged and no lock is left. A gateway that keeps answering every probe with 502
-/// ends the start once the wait runs out.
+/// ledger is unchanged and no lock is left. Asked to stop while it waits to try again, such a
+/// start drops the lock its lost release left. A gateway that keeps answering every probe with
+/// 502 ends the start once the wait runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
 async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_the_head() {
@@ -2352,6 +2353,64 @@ async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_t
             assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{case}");
         }
     }
+    // Stopped while it waits to try again, the start drops the lock its lost release left.
+    fresh
+        .clickhouse(&format!(
+            "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
+        ))
+        .await;
+    {
+        let mut losses = losses.lock().unwrap();
+        *losses = Losses {
+            statistics_gateway: Some(true),
+            probes_after_gateway: u32::MAX,
+            lock_drops: true,
+            ..Losses::default()
+        };
+    }
+    let (ask, asked) = tokio::sync::watch::channel(false);
+    let stopping = {
+        let clickhouse = lossy.clickhouse.clone();
+        tokio::spawn(async move {
+            migrate_clickhouse(
+                &clickhouse,
+                Duration::from_secs(60),
+                lock_wait,
+                &Stopping::new(asked),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        })
+    };
+    let failed = Instant::now();
+    while losses.lock().unwrap().failed_drops == 0 {
+        assert!(failed.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while losses.lock().unwrap().gateway_answers < 2 {
+        assert!(failed.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fresh.clickhouse(&lock).await.trim(), "1");
+    losses.lock().unwrap().lock_drops = false;
+    let asked_at = Instant::now();
+    ask.send(true).unwrap();
+    assert_eq!(
+        stopping.await.unwrap(),
+        Err("a stop was asked for before the start finished".to_string())
+    );
+    assert!(
+        asked_at.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        asked_at.elapsed()
+    );
+    assert_eq!(fresh.clickhouse(&lock).await.trim(), "0");
+    assert_eq!(fresh.clickhouse(&ledger).await, recorded);
+    migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+        .await
+        .unwrap();
+    assert_eq!(fresh.clickhouse(&setting).await.trim(), "1");
+
     {
         let mut losses = losses.lock().unwrap();
         *losses = Losses {

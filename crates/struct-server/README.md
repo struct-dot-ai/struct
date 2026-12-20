@@ -256,7 +256,9 @@ Run it, with the same settings, only once that process is gone. It clears the lo
 holder named still holds it, and the next start applies the interrupted migration again from its
 first statement. Nothing clears another process's lock by itself: another copy starting at the
 same moment may hold it. A process's own lock, left when the replies to its last statements were
-lost, is taken back by its next attempt, or dropped once the database is at the head. In the image with a bundled store, `docker exec` cannot run this command: the image gives the
+lost, is taken back by its next attempt, or dropped once the database is at the head. A start
+that stops, or gives up, before another attempt drops that lock on its way out, waiting at most
+10 seconds for ClickHouse to answer. In the image with a bundled store, `docker exec` cannot run this command: the image gives the
 bundled stores' settings to its own processes only.
 [Backups and upgrades](../../docs/self-hosting/backups-and-upgrades.md#clear-a-migration-lock-left-behind) gives
 the two ClickHouse statements that clear the lock there instead, and says when that is safe.
