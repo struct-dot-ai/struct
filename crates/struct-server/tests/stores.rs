@@ -2027,6 +2027,8 @@ async fn the_evaluator_is_ready_once_its_first_round_of_checks_has_run() {
 struct Losses {
     /// Send the next statistics `ALTER` to ClickHouse and close the connection without its reply.
     statistics_reply: bool,
+    /// Close the connection on the next statistics `ALTER` without sending it.
+    statistics_request: bool,
     /// Once a request that drops the migration lock arrives, close the connection without sending
     /// it, and every such request after it, until the next probe arrives.
     lock_drops: bool,
@@ -2081,11 +2083,13 @@ async fn lossy_clickhouse(losses: Arc<Mutex<Losses>>) -> String {
                     }
                     let alter = sql.contains("MODIFY SETTING auto_statistics_types");
                     let lose_reply = alter && std::mem::take(&mut losses.statistics_reply);
-                    let fail = losses.lock_drops
-                        && sql.starts_with("DROP TABLE")
-                        && sql.contains("struct_migrations_lock");
-                    losses.lost_replies += u32::from(lose_reply);
-                    losses.failed_drops += u32::from(fail);
+                    let lose_request = alter && std::mem::take(&mut losses.statistics_request);
+                    let fail = lose_request
+                        || (losses.lock_drops
+                            && sql.starts_with("DROP TABLE")
+                            && sql.contains("struct_migrations_lock"));
+                    losses.lost_replies += u32::from(lose_reply || lose_request);
+                    losses.failed_drops += u32::from(fail && !lose_request);
                     (lose_reply, fail)
                 };
                 if fail {
@@ -2138,8 +2142,9 @@ async fn lossy_clickhouse(losses: Arc<Mutex<Losses>>) -> String {
 
 /// A start whose statistics `ALTER` ClickHouse applied but whose reply was lost, once with the
 /// lock released and once with the lock's release lost too, still reaches the head: the retry
-/// takes over its own lock instead of waiting for it, finds the setting in place and drops the
-/// lock. The ledger is unchanged and a later start changes nothing.
+/// doesn't wait for its own lock, finds the setting in place and drops the lock. A start whose
+/// `ALTER` never reached ClickHouse, its lock's release lost too, takes its own lock back and
+/// applies the setting under it. The ledger is unchanged and a later start changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
 async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_the_head() {
@@ -2176,7 +2181,7 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
     let losses = Arc::new(Mutex::new(Losses::default()));
     let mut lossy = direct.clone();
     lossy.clickhouse.url = lossy_clickhouse(losses.clone()).await;
-    for release_lost in [false, true] {
+    for (applied, release_lost) in [(true, false), (true, true), (false, true)] {
         fresh
             .clickhouse(&format!(
                 "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
@@ -2186,7 +2191,8 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
         {
             let mut losses = losses.lock().unwrap();
             *losses = Losses {
-                statistics_reply: true,
+                statistics_reply: applied,
+                statistics_request: !applied,
                 lock_drops: release_lost,
                 ..Losses::default()
             };
@@ -2203,20 +2209,23 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
         let took = started.elapsed();
         {
             let losses = losses.lock().unwrap();
-            assert_eq!(losses.lost_replies, 1, "release lost: {release_lost}");
+            assert_eq!(
+                losses.lost_replies, 1,
+                "applied: {applied}, release lost: {release_lost}"
+            );
             assert_eq!(losses.failed_drops > 0, release_lost);
         }
         assert!(took < Duration::from_secs(20), "{took:?}");
         assert_eq!(
             fresh.clickhouse(&setting).await.trim(),
             "1",
-            "release lost: {release_lost}"
+            "applied: {applied}, release lost: {release_lost}"
         );
         assert_eq!(fresh.clickhouse(&ledger).await, recorded);
         assert_eq!(
             fresh.clickhouse(&lock).await.trim(),
             "0",
-            "release lost: {release_lost}"
+            "applied: {applied}, release lost: {release_lost}"
         );
     }
     migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)

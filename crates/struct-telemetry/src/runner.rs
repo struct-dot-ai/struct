@@ -166,7 +166,8 @@ impl Runner {
     /// Bring the database to the head: apply every migration it lacks, in order, under the lock,
     /// then make sure the tables writers insert into drop a retried insert, and that
     /// [`statistics::TABLES`] build no automatic statistics. A database already at the head is
-    /// only read.
+    /// only read, except that a lock this runner left behind, when the replies to its last
+    /// statements were lost, is dropped. Another process's lock is never touched.
     pub async fn migrate(&self) -> Result<Report, MigrateError> {
         self.migrate_unless(&|| false).await
     }

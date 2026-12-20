@@ -119,7 +119,8 @@ drops them from the part it writes. Until then the planner still uses the statis
 that have them. The setting is changed the same way on every MergeTree engine: it was tested on
 `MergeTree` and on `ReplicatedMergeTree` with ClickHouse Keeper, and not on ClickHouse Cloud's
 `SharedMergeTree`. Where the login may not change the table's settings, ClickHouse refuses the
-change (code 497) and the start fails with that error, changing nothing.
+change (code 497) and the start fails with that error, leaving the statistics setting unchanged.
+Migrations and deduplication changes made before the refusal stay applied.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none
