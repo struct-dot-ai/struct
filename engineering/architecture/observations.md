@@ -423,7 +423,8 @@ goes straight to RowBinary without waiting for more batches.
 A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. A group
 holds batches of the same columns. Each column layout (OBS-READ-9) has its own open group with its
 own wait and size, so narrow and wide batches arriving interleaved each join their own group
-rather than closing the other's. With no
+rather than closing the other's. A group whose wait has ended takes no more batches, even when
+sending another group delayed it. With no
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
 retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
@@ -436,6 +437,9 @@ to grow: when no more batches fit those bounds, it closes on its wait.
 
 See `the_open_source_group_closes_after_a_second_or_64_mib`,
 `interleaved_narrow_and_wide_batches_each_join_the_group_of_their_columns`,
+`each_layout_keeps_its_own_wait_while_the_other_keeps_arriving`,
+`a_group_whose_wait_ended_while_another_was_sent_takes_no_more_batches`,
+`a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_position_is_stored`,
 `a_group_closes_on_its_bytes_and_never_on_a_row_count`,
 `a_group_closes_after_the_open_source_wait`,
 `with_unpacked_room_for_one_batch_each_group_closes_on_its_wait` and

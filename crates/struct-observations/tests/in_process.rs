@@ -1834,10 +1834,10 @@ async fn a_group_of_one_layout_rolls_over_on_record_days_without_closing_the_oth
 }
 
 /// Two layouts' groups whose batches hold most of a shared 1 MiB budget: the narrow group finds no
-/// room to join, so each narrow batch goes alone, without waiting for room, while the two small
-/// wide batches still join. While the inserts are held, no
-/// batch is acknowledged; the first answer is an error, retried. Once released, every batch is
-/// stored, each seed in exactly one stored insert, and the whole budget is free again.
+/// room to join, so each of its four batches goes alone, without waiting for room, while the two
+/// small wide batches find room and join. That is five inserts, all held: none of the six batches
+/// is acknowledged while they are. Once released, every batch is stored, each seed in exactly one
+/// insert, and every insert permit and byte of the budget is free again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_byte() {
     use struct_observations::combine::Written;
@@ -1861,34 +1861,37 @@ async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_
     let initial = writer.free();
     assert_eq!(initial, (16, KIB));
     stand.hold("observation_events");
-    stand.fail_next("observation_events", 1);
-    // Each batch reserves its insert's bytes, as run.rs does; four narrow and two wide take
-    // nearly all of the budget, so no group can reserve room to join.
+    // Built first, so the burst arrives well within one wait. Each batch reserves its insert's
+    // bytes, as run.rs does; the four narrow ones take nearly all of the budget.
     let narrow_bytes = mixed_events(50, 1, 0).bytes;
     let rows_each = (BUDGET / 5 - events_header_len()) / narrow_bytes;
-    let mut written = Vec::new();
-    let mut seeds = Vec::new();
-    for seed in 50..56 {
+    let seeds: Vec<u8> = (50..56).collect();
+    let mut batches = Vec::new();
+    for &seed in &seeds {
         let wide = seed % 3 == 2;
-        let (columns, mut rows): (&'static [(&'static str, &'static str)], _) = if wide {
+        let (columns, rows): (&'static [(&'static str, &'static str)], _) = if wide {
             (&EVENT_TAIL_COLUMNS, wide_rows(seed))
         } else {
             (&EVENT_COLUMNS, mixed_events(seed, rows_each, 0))
         };
+        batches.push((columns, rows));
+    }
+    let mut written = Vec::new();
+    for (columns, mut rows) in batches {
         let bytes = names_and_types(&[], columns).len() + rows.bytes;
         rows.held = Some(writer.reserve(bytes).await.unwrap());
         let writer = writer.clone();
         written.push(tokio::spawn(async move {
             writer.combiner().unwrap().write(columns, rows).await
         }));
-        seeds.push(seed);
     }
-    // Four narrow inserts, each alone, and one of the two small wide batches, which find room.
-    until(|| stand.holding() >= 5).await;
+    until(|| stand.holding() == 5).await;
     assert!(
         free_kib(&writer, KIB) < KIB / 5,
         "the batches hold the budget"
     );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(stand.holding(), 5, "five inserts, and no more");
     for written in &written {
         assert!(!written.is_finished(), "acknowledged before stored");
     }
@@ -1896,45 +1899,208 @@ async fn two_layouts_under_a_full_budget_send_each_batch_alone_and_return_every_
     for written in written {
         assert!(matches!(within(written).await.unwrap(), Written::Stored));
     }
-    assert_eq!(stand.failures_left("observation_events"), 0);
-    // A held insert is sent again with the same body once its attempt's deadline passes, which
-    // ClickHouse drops by the body's hash: count each distinct body once.
-    let mut bodies: Vec<Vec<u8>> = stand
-        .inserts_into("observation_events")
-        .into_iter()
-        .skip(1)
-        .map(|insert| insert.body)
-        .collect();
-    bodies.sort();
-    bodies.dedup();
-    let stored: Vec<Vec<u8>> = bodies
-        .iter()
-        .map(|body| {
-            seeds
-                .iter()
-                .copied()
-                .filter(|seed| body.windows(16).any(|w| w == [*seed; 16]))
-                .collect()
-        })
-        .collect();
-    let mut each: Vec<u8> = stored.iter().flatten().copied().collect();
-    each.sort_unstable();
+    let mut stored = insert_seeds(&stand, &seeds);
+    assert_eq!(stored.remove(0), Vec::<u8>::new(), "the warm-up insert");
+    stored.sort();
     assert_eq!(
-        each, seeds,
-        "each seed in exactly one distinct body: {stored:?}"
+        stored,
+        [vec![50, 53], vec![51], vec![52], vec![54], vec![55]],
+        "each narrow batch alone, the wide ones joined, each seed once"
     );
-    for seeds in &stored {
-        assert!(
-            seeds.len() == 1 || seeds.iter().all(|seed| seed % 3 == 2),
-            "a narrow batch goes alone: {stored:?}"
+    until(|| writer.free() == initial).await;
+}
+
+/// Through the consumer, both layouts under a budget held almost full: four narrow batches that
+/// would fit one group together and two small wide ones, with most of the writer's budget held
+/// elsewhere so no narrow group can reserve room to join. Every events insert is held, and the
+/// first one sent answers an error after ClickHouse stored position 0 of each of its batches. A
+/// stop is requested while all of it is held. No batch is acknowledged and the consumer keeps
+/// draining until released. Then every batch is acknowledged, the failed insert is repaired with
+/// only its missing rows, every position of every batch is stored exactly once, the consumer
+/// stops, and every byte and insert permit is free again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_position_is_stored() {
+    const BUDGET: usize = 1 << 20;
+    const KIB: usize = BUDGET / 1024;
+    const NARROW: [u8; 4] = [90, 91, 92, 93];
+    const WIDE: [u8; 2] = [94, 95];
+    let (stand, endpoint) = stand().await;
+    let (_, definitions) = wide_events(0, &[9]);
+    let known = [ONE_INT, definitions[0].as_str()];
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(settings(&endpoint), 16, BUDGET)
+            .unwrap()
+            .combining(Combine {
+                native: false,
+                ..waiting(Duration::from_millis(300)).within(BUDGET)
+            }),
+        catalogs: CatalogCache::default(),
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (sender, source) = channel(1 << 22);
+    let consumer = consume_knowing(
+        &endpoint,
+        source,
+        run::Window::UNBOUNDED,
+        typed.clone(),
+        async {
+            let _ = stopped.await;
+        },
+        &known,
+    );
+    // Warm the catalogs and the seeds with one batch of each layout.
+    for batch in [seeded(1, &[1]), wide_events(2, &[9]).0] {
+        let warm = sender.send(batch, 1_800_000_000_000).await.unwrap();
+        assert_eq!(within(warm).await, Ok(()));
+    }
+    let writer = &typed.clickhouse;
+    let initial = writer.free();
+    assert_eq!(initial, (16, KIB));
+    let statuses: Vec<i64> = (0..100).collect();
+    let mut batches: Vec<(u8, Vec<u8>, usize)> = NARROW
+        .iter()
+        .map(|&seed| (seed, seeded(seed, &statuses), statuses.len()))
+        .collect();
+    batches.extend(
+        WIDE.iter()
+            .map(|&seed| (seed, wide_events(seed, &[9]).0, 1)),
+    );
+    let inputs: usize = batches
+        .iter()
+        .map(|(_, batch, _)| {
+            let processed = checked_with(batch, &known);
+            processed.event_insert_bytes(0).div_ceil(1024)
+        })
+        .sum();
+    let narrow_group: usize = batches[..4]
+        .iter()
+        .map(|(_, batch, _)| checked_with(batch, &known).event_insert_bytes(0))
+        .sum();
+    assert!(
+        narrow_group < BUDGET / 4,
+        "the narrow batches fit one group"
+    );
+    // Hold all but the batches' inputs and 16 KiB: room for the small wide group, not the narrow.
+    let elsewhere = writer.reserve((KIB - inputs - 16) * 1024).await.unwrap();
+    *stand.refusal.lock().unwrap() = "gateway timeout".into();
+    // ClickHouse counts some rows of the failed insert stored: position 0 of each batch in it.
+    *stand.stored_rows.lock().unwrap() = vec!["1".into()];
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    stand.fail_next("observation_events", 1);
+    stand.hold("observation_events");
+    let mut acknowledged = Vec::new();
+    for (_, batch, _) in &batches {
+        acknowledged.push(tokio::spawn(
+            sender.send(batch.clone(), 1_800_000_000_000).await.unwrap(),
+        ));
+    }
+    // Four narrow inserts, each alone, and one wide insert of both wide batches.
+    until(|| stand.holding() == 5).await;
+    stop.send(()).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(stand.holding(), 5);
+    assert!(acknowledged.iter().all(|ack| !ack.is_finished()));
+    assert!(!consumer.is_finished(), "the stop waits for the batches");
+    stand.release();
+    for ack in acknowledged {
+        assert_eq!(within(ack).await.unwrap(), Ok(()));
+    }
+    within(consumer).await.unwrap();
+    drop(sender);
+    drop(elsewhere);
+    until(|| writer.free() == initial).await;
+
+    // Rows of each seed in the stored inserts, plus position 0 of each seed in the failed one.
+    // A row's BatchSeed is followed by its Position, whose low byte can equal the seed's: count a
+    // seed only where it starts.
+    let count = |body: &[u8], seed: u8| {
+        body.windows(17)
+            .filter(|w| w[0] != seed && w[1..] == [seed; 16])
+            .count()
+    };
+    let refused = stand.refused.lock().unwrap().clone();
+    assert_eq!(refused.len(), 1);
+    let stored = stand.inserts_into("observation_events");
+    for (seed, _, rows) in &batches {
+        let written: usize = stored.iter().map(|insert| count(&insert.body, *seed)).sum();
+        let committed = usize::from(count(&refused[0].body, *seed) > 0);
+        assert_eq!(
+            written + committed,
+            *rows,
+            "seed {seed}: every position once"
         );
     }
-    assert!(
-        stored.contains(&vec![50, 53]),
-        "the wide batches join: {stored:?}"
-    );
-    // Every insert permit and every byte is back once the inserts have ended.
-    until(|| writer.free() == initial).await;
+    let failed: Vec<u8> = batches
+        .iter()
+        .map(|(seed, _, _)| *seed)
+        .filter(|seed| count(&refused[0].body, *seed) > 0)
+        .collect();
+    writeln!(
+        std::io::stdout().lock(),
+        "failed insert held {failed:?}; stored inserts {}",
+        stored.len()
+    )
+    .unwrap();
+}
+
+/// The combining writer with `shared`, its seeds loaded, writing RowBinary.
+async fn warmed_sharing(endpoint: &str, combine: Combine, shared: Arc<MemorySeeds>) -> ClickHouse {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::EVENT_COLUMNS;
+
+    let writer = ClickHouse::with_inserts(settings(endpoint), 64)
+        .unwrap()
+        .combining(Combine {
+            native: false,
+            ..combine
+        })
+        .sharing(shared);
+    let warm = writer
+        .combiner()
+        .unwrap()
+        .write(&EVENT_COLUMNS, mixed_events(1, 1, 0))
+        .await;
+    assert!(matches!(warm, Written::Stored));
+    writer
+}
+
+/// A group whose wait ends while another group is being sent takes no more batches. With a 300 ms
+/// wait and shared-seed answers that take 400 ms, a narrow group opens at 0 ms and a wide one at
+/// 100 ms. The narrow group closes at 300 ms and waits for its answer until about 700 ms, past
+/// the wide group's end at 400 ms. A wide batch sent at 500 ms then starts a new group: the
+/// earlier wide group is sent with its one batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_whose_wait_ended_while_another_was_sent_takes_no_more_batches() {
+    use struct_observations::combine::Written;
+    use struct_observations::typed::{EVENT_COLUMNS, EVENT_TAIL_COLUMNS};
+
+    let (stand, endpoint) = stand().await;
+    let shared = Arc::new(MemorySeeds::default());
+    let writer = warmed_sharing(
+        &endpoint,
+        waiting(Duration::from_millis(300)),
+        shared.clone(),
+    )
+    .await;
+    *shared.replying.lock().unwrap() = Some(Duration::from_millis(400));
+    let start = tokio::time::Instant::now();
+    let mut written = Vec::new();
+    for (at, columns, rows) in [
+        (0, &EVENT_COLUMNS[..], mixed_events(70, 2, 0)),
+        (100, &EVENT_TAIL_COLUMNS[..], wide_rows(71)),
+        (500, &EVENT_TAIL_COLUMNS[..], wide_rows(72)),
+    ] {
+        tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+        let writer = writer.clone();
+        written.push(tokio::spawn(async move {
+            writer.combiner().unwrap().write(columns, rows).await
+        }));
+    }
+    for written in written {
+        assert!(matches!(within(written).await.unwrap(), Written::Stored));
+    }
+    let seeds = insert_seeds(&stand, &[1, 70, 71, 72]);
+    assert_eq!(seeds, [vec![1], vec![70], vec![71], vec![72]]);
 }
 
 /// Against ClickHouse: four narrow and four wide batches written interleaved, as mixed traffic
@@ -2254,6 +2420,8 @@ async fn a_lost_acknowledgement_checks_committed_positions_before_retrying() {
 async fn partial_commit_hands_back_the_claim_and_repairs_only_missing_positions() {
     let (stand, endpoint) = stand().await;
     *stand.refusal.lock().unwrap() = "gateway timeout".into();
+    // ClickHouse counts some rows of the failed insert stored: position 0 of each batch in it.
+    *stand.stored_rows.lock().unwrap() = vec!["1".into()];
     *stand.positions.lock().unwrap() = vec!["0\n".into()];
     stand.fail_next("observation_events", 1);
     let (sender, source) = channel(1 << 20);

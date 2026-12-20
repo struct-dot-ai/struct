@@ -785,7 +785,12 @@ async fn serve(
                     .iter()
                     .position(|group| group.jobs[0].columns == job.columns)
                 {
-                    Some(index) if open[index].join(&job, combine.max_bytes) => {
+                    // A group whose wait ended while another was being sent takes no more
+                    // batches: it goes now and this batch starts the next one.
+                    Some(index)
+                        if open[index].deadline > tokio::time::Instant::now()
+                            && open[index].join(&job, combine.max_bytes) =>
+                    {
                         open[index].push(job);
                         index
                     }
