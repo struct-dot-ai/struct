@@ -503,6 +503,6 @@ The default is `TailColumns::Available`.
 
 See `records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_columns` and,
 against ClickHouse at migrations 0001 to 0041,
-`before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_acknowledged`.
+`wide_records_are_dead_lettered_whole_before_the_tail_columns`.
 
 Verified by: [tail_columns_absent.rs](../../crates/struct-observations/tests/tail_columns_absent.rs)

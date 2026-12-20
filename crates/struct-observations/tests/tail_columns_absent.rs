@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use struct_observation_codec::format2::{
-    AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event, Scope, Span,
-    StatusCode, Trailer,
+    AttributeValue, BatchEncoder, BatchHeader, Completion, Contribution, Event, RecordKind, Scope,
+    Span, StatusCode, Trailer,
 };
 use struct_observation_codec::{
     Binding, Definition, EncodingDefinition, FieldValue, SpanDefinition, Value,
@@ -20,6 +20,7 @@ use struct_observations::channel::channel;
 use struct_observations::clickhouse::{CatalogCache, ClickHouse, Settings, INSERTS_IN_FLIGHT};
 use struct_observations::collector::CollectorSink;
 use struct_observations::dead_letter_table::ClickHouseDeadLetters;
+use struct_observations::deadletter::{self, Kept};
 use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::process::{self, Origin, Processed};
 use struct_observations::run::{self, TypedWriter};
@@ -208,12 +209,17 @@ fn checked<'a>(batch: &'a [u8], known: &[String]) -> Processed<'a> {
 
 /// Events and span contributions of one to eight fields are planned in the head columns alone. An
 /// event of nine or 121 fields is refused as `signature_mismatch`, and so is a span with a
-/// contribution of nine, whole: its narrow creator writes no row either. Neither adds a tail column
+/// contribution of nine, whole, under its creator's encoding: its narrow contributions write no row
+/// either. Neither adds a tail column
 /// to the inserts of the others, and a span of two narrow contributions is written.
 #[test]
 fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_columns() {
     set_tail_columns(TailColumns::Absent);
-    let (bytes, known) = batch(11, &[1, 9, 8, 121], &[&[2], &[9], &[8], &[2, 9], &[2, 3]]);
+    let (bytes, known) = batch(
+        11,
+        &[1, 9, 8, 121],
+        &[&[2], &[9], &[8], &[2, 9], &[2, 3], &[9, 3]],
+    );
     let processed = checked(&bytes, &known);
     let id = |text: &String| {
         Definition::from_json(text.as_bytes())
@@ -227,8 +233,8 @@ fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_colu
         .collect();
     assert_eq!(
         refused,
-        [1, 3, 5, 7].map(|i| (Some(id(&known[i])), "signature_mismatch")),
-        "the nine- and 121-field events, the nine-field span and the span with a nine-field update"
+        [1, 3, 5, 7, 11].map(|i| (Some(id(&known[i])), "signature_mismatch")),
+        "the nine- and 121-field events, and each span with a nine-field contribution, by its creator"
     );
     assert_eq!(processed.event_columns(), EVENT_COLUMNS);
     assert_eq!(processed.event_insert_count(), 1);
@@ -238,14 +244,16 @@ fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_colu
     assert!(processed.span_insert(0).windows(4).all(|w| w != b"Tail"));
 }
 
-/// Against ClickHouse at migrations 0001 to 0041 (no tail column), through the real loop: a batch
-/// of a nine-field event between two narrow ones, a span whose narrow creator has a nine-field
-/// update, and a span of two narrow contributions is acknowledged. The narrow events and both
-/// contributions of the narrow span are stored; the wide event and the whole span with the wide
-/// update are dead-lettered as `signature_mismatch`, and no insert names a tail column or fails.
+/// Against ClickHouse at migrations 0001 to 0041 (no tail column), through the real loop. One batch:
+/// a nine-field event between two narrow ones, then four spans of two contributions each: a narrow
+/// creator with a nine-field update, two narrow ones, a nine-field creator with a narrow update
+/// and two narrow ones again. The batch is acknowledged. The narrow events and every contribution
+/// of the narrow spans are stored with their values; each refused record is one
+/// `signature_mismatch` dead letter that keeps the whole record, and the refused spans write no
+/// row. No insert names a tail column or fails.
 #[tokio::test]
 #[ignore = "scripts/store-tests.sh --quick"]
-async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_acknowledged() {
+async fn wide_records_are_dead_lettered_whole_before_the_tail_columns() {
     set_tail_columns(TailColumns::Absent);
     let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
     assert!(endpoint.starts_with("http://127.0.0.1:"));
@@ -283,7 +291,7 @@ async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_ack
         .unwrap();
     assert_eq!(tail.trim(), "0", "no tail column before 0042");
 
-    let (bytes, known) = batch(12, &[1, 9, 8], &[&[2, 9], &[2, 3]]);
+    let (bytes, known) = batch(12, &[1, 9, 8], &[&[2, 9], &[2, 3], &[9, 3], &[2, 3]]);
     let store = MemoryEncodings::new();
     for text in &known {
         store.insert(text).unwrap();
@@ -333,24 +341,49 @@ async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_ack
     );
     let letters = admin
         .select(&format!(
-            "SELECT Reason, count() FROM {db}.observation_dead_letters GROUP BY Reason FORMAT TSV"
+            "SELECT Reason, hex(Envelope) FROM {db}.observation_dead_letters FORMAT TSV"
         ))
         .await
         .unwrap();
+    let mut kept: Vec<(u64, RecordKind, usize)> = letters
+        .lines()
+        .map(|line| {
+            let (reason, envelope) = line.split_once('\t').unwrap();
+            assert_eq!(reason, "signature_mismatch");
+            let envelope = hex::decode(envelope).unwrap();
+            let letter = deadletter::decode(&envelope).unwrap();
+            assert_eq!(letter.reason, "signature_mismatch");
+            let Kept::Record(record) = letter.kept else {
+                panic!("a record, not a batch");
+            };
+            (record.position, record.kind, record.entries.len())
+        })
+        .collect();
+    kept.sort_by_key(|(position, _, _)| *position);
     assert_eq!(
-        letters, "signature_mismatch\t2\n",
-        "the nine-field event and the span with a nine-field update"
+        kept,
+        [
+            (1, RecordKind::Event, 1),
+            (3, RecordKind::Span, 2),
+            (5, RecordKind::Span, 2),
+        ],
+        "the nine-field event, and each span with a nine-field contribution with both its entries"
     );
     let spans = admin
         .select(&format!(
-            "SELECT hex(SpanId), Contribution, Contributions FROM {db}.observation_spans \
+            "SELECT hex(SpanId), Contribution, Contributions, Int1 FROM {db}.observation_spans \
              ORDER BY SpanId, Contribution FORMAT TSV"
         ))
         .await
         .unwrap();
+    let narrow = ["02", "04"].map(|id| {
+        let id = id.repeat(8);
+        format!("{id}\t0\t2\t100\n{id}\t1\t2\t100\n")
+    });
     assert_eq!(
-        spans, "0202020202020202\t0\t2\n0202020202020202\t1\t2\n",
-        "both contributions of the narrow span, none of the other"
+        spans,
+        narrow.concat(),
+        "both contributions of each narrow span, none of the others"
     );
 
     admin.select("SYSTEM FLUSH LOGS").await.unwrap();
