@@ -77,8 +77,10 @@ gives up and names the holder. Nothing takes over another process's lock: ClickH
 rename a table only if it is still a given one, so a takeover could remove a slow holder's lock
 while both run. A lock left by a process that died stays until `Runner::unlock` drops it, given the
 holder's name (the timeout's message and `Runner::status` show it); unlock only a process that is
-gone. Before each statement the holder checks the lock is still the one it created, and stops if it
-isn't. A process that is asked to stop, as a container is, runs `Runner::migrate_unless`: it stops
+gone. A process's own lock is another matter: when the replies to its last statement and to the
+lock's release are lost, the lock stays under its name, and its next attempt takes it over or, with
+nothing left to do, drops it. Before each statement the holder checks the lock is still the one it
+created, and stops if it isn't. A process that is asked to stop, as a container is, runs `Runner::migrate_unless`: it stops
 waiting at once, or stops before its next statement and releases the lock, so it leaves nothing for
 the next start to wait on.
 
@@ -114,7 +116,10 @@ statistics. A table whose settings already name `auto_statistics_types` is left 
 operator can choose otherwise. No migration rewrites existing data: an existing installation gets
 the setting at its next start, parts already written keep the statistics they have, and a merge
 drops them from the part it writes. Until then the planner still uses the statistics of the parts
-that have them.
+that have them. The setting is changed the same way on every MergeTree engine: it was tested on
+`MergeTree` and on `ReplicatedMergeTree` with ClickHouse Keeper, and not on ClickHouse Cloud's
+`SharedMergeTree`. Where the login may not change the table's settings, ClickHouse refuses the
+change (code 497) and the start fails with that error, changing nothing.
 
 Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
 second, three runs each way: with the statistics off, every run took the whole load against none

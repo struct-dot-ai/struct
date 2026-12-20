@@ -265,8 +265,8 @@ async fn at_head_with_statistics(name: &str) -> Option<String> {
 
 /// A login that may do everything in `database` except change `observation_events`' settings:
 /// the run fails at the statistics step with ClickHouse's refusal, leaves the setting and the
-/// ledger as they were and releases the lock. With the grant back, the next run repairs it and
-/// the one after changes nothing.
+/// ledger as they were and releases the lock. With the grant back, the same login's next run
+/// repairs it and the one after changes nothing.
 #[tokio::test]
 #[ignore]
 async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
@@ -284,18 +284,19 @@ async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
         clickhouse.execute(&statement, &[]).await.unwrap();
     }
     let recorded = records(&database).await;
-    let refused = Runner::new(Config {
-        connection: Connection {
-            user: user.clone(),
-            password: String::new(),
-            ..connection()
-        },
-        database: database.clone(),
-        lock: LockSettings::default(),
-    })
-    .unwrap()
-    .migrate()
-    .await;
+    let login = || {
+        Runner::new(Config {
+            connection: Connection {
+                user: user.clone(),
+                password: String::new(),
+                ..connection()
+            },
+            database: database.clone(),
+            lock: LockSettings::default(),
+        })
+        .unwrap()
+    };
+    let refused = login().migrate().await;
     match refused {
         Err(MigrateError::ClickHouse(error)) => assert_eq!(error.code(), Some(497), "{error}"),
         other => panic!("expected ClickHouse's refusal, got {other:?}"),
@@ -313,21 +314,22 @@ async fn a_refused_statistics_change_fails_the_run_and_releases_the_lock() {
     );
 
     clickhouse
+        .execute(
+            &format!("GRANT ALTER MODIFY SETTING ON {database}.observation_events TO {user}"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let repaired = login().migrate().await.unwrap();
+    assert_eq!(repaired.statistics_off, statistics::TABLES);
+    assert_eq!(statistics_setting(&database).await, (true, true));
+    let again = login().migrate().await.unwrap();
+    assert!(again.applied.is_empty() && again.statistics_off.is_empty());
+    assert_eq!(objects(&database).await, AT_HEAD);
+    clickhouse
         .execute(&format!("DROP USER {user}"), &[])
         .await
         .unwrap();
-    let repaired = runner(&database, LockSettings::default())
-        .migrate()
-        .await
-        .unwrap();
-    assert_eq!(repaired.statistics_off, statistics::TABLES);
-    assert_eq!(statistics_setting(&database).await, (true, true));
-    let again = runner(&database, LockSettings::default())
-        .migrate()
-        .await
-        .unwrap();
-    assert!(again.applied.is_empty() && again.statistics_off.is_empty());
-    assert_eq!(objects(&database).await, AT_HEAD);
     drop_database(&database).await;
 }
 

@@ -151,6 +151,11 @@ impl Runner {
         })
     }
 
+    /// The name this runner takes the migration lock under, unique to the process.
+    pub fn holder(&self) -> &str {
+        &self.holder
+    }
+
     /// This runner, its client trusting `authorities` as well as the public certificate
     /// authorities ([`ClickHouse::trusting`]).
     pub fn trusting(mut self, authorities: &Authorities) -> Result<Runner, MigrateError> {
@@ -186,6 +191,8 @@ impl Runner {
                 .await?
                 .is_empty()
         {
+            // A run of this process whose last replies were lost may have left its own lock.
+            lock::unlock(&self.clickhouse, &self.database, &self.holder).await?;
             tracing::info!(
                 database = self.database,
                 "the telemetry schema is at its head"

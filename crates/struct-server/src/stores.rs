@@ -624,7 +624,9 @@ async fn wait_for_lock(
             // Read again by the migration, which says what is wrong.
             Err(_) => return Ok(()),
         };
-        let Some(holder) = holder else {
+        // This runner's own lock, left by an attempt whose last replies were lost, is taken
+        // over or dropped by the runner itself.
+        let Some(holder) = holder.filter(|holder| holder != runner.holder()) else {
             return Ok(());
         };
         let waited = started.elapsed();
