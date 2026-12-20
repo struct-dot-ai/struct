@@ -331,14 +331,18 @@ interface Rule {
 }
 
 /** One call's untyped reads, waiting to be typed, copied and queued after the call. */
+/** One rule's reads from one call, waiting to be typed, copied and queued after the call. */
 interface PendingEvent {
-  rules: Rule[];
-  raws: unknown[][];
+  rule: Rule;
+  /** The rule's fields: typed, except text, which `emitRule` types in place. */
+  raw: unknown[];
   at: number;
   traceId: string | null;
   spanId: string | null;
   flags: number;
   revision: number | undefined;
+  /** The next waiting rule, oldest first: a chain, so queueing one writes no array element. */
+  next: PendingEvent | null;
 }
 
 /**
@@ -1270,8 +1274,9 @@ export class Core {
     return links;
   }
 
-  /** Calls whose events wait for `settlePending`, oldest first, the events they make and their text. */
-  private pendingEvents: PendingEvent[] = [];
+  /** Rules whose events wait for `settlePending`, oldest first, the events they make and their text. */
+  private pendingHead: PendingEvent | null = null;
+  private pendingTail: PendingEvent | null = null;
   private pendingCount = 0;
   private pendingChars = 0;
   private settling = false;
@@ -1299,37 +1304,36 @@ export class Core {
    * in one rule drops that rule's events only and is reported through `onDeferredFault`.
    */
   settlePending(): void {
-    if (this.settling || this.pendingEvents.length === 0) return;
-    const pending = this.pendingEvents;
-    this.pendingEvents = [];
+    if (this.settling || this.pendingHead === null) return;
+    let item: PendingEvent | null = this.pendingHead;
+    this.pendingHead = this.pendingTail = null;
     this.pendingCount = 0;
     this.pendingChars = 0;
     this.settling = true;
     try {
-      for (let p = 0; p < pending.length; p++) {
-        const item = pending[p];
-        for (let r = 0; r < item.rules.length; r++) {
+      while (item !== null) {
+        const next: PendingEvent | null = item.next;
+        item.next = null;
+        try {
+          this.emitRule(item);
+        } catch {
           try {
-            this.emitRule(item, r);
+            this.onDeferredFault?.();
           } catch {
-            try {
-              this.onDeferredFault?.();
-            } catch {
-              // The runtime contains its own fault handling.
-            }
+            // The runtime contains its own fault handling.
           }
         }
+        item = next;
       }
     } finally {
       this.settling = false;
     }
   }
 
-  private emitRule(item: PendingEvent, r: number): void {
-    const rule = item.rules[r], raw = item.raws[r], convert = (rule.deferred as NonNullable<Rule['deferred']>).convert;
-    const fields = blank(raw.length);
-    // primordials: blank() made every element an own data property, so no inherited setter runs
-    for (let i = 0; i < raw.length; i++) fields[i] = typeof raw[i] === 'string' ? convert[i](raw[i]) : raw[i];
+  private emitRule(item: PendingEvent): void {
+    const rule = item.rule, fields = item.raw, convert = (rule.deferred as NonNullable<Rule['deferred']>).convert;
+    // primordials: blank() made every element of the reads an own data property, so no inherited setter runs
+    for (let i = 0; i < fields.length; i++) if (typeof fields[i] === 'string') fields[i] = convert[i](fields[i]);
     const events = rule.events;
     for (let e = 0; e < events.length; e++) {
       const event = events[e];
@@ -1351,14 +1355,15 @@ export class Core {
   private runDeferred(rules: Rule[], scope: Scope, at: number): boolean {
     let count = 0;
     for (let r = 0; r < rules.length; r++) {
-      const deferred = rules[r].deferred;
-      if (deferred === null) return false;
+      if (rules[r].deferred === null) return false;
       count += rules[r].events.length;
     }
-    const raws = blank(rules.length) as unknown[][];
+    const revision = this.ready?.revision;
+    let first: PendingEvent | null = null, last: PendingEvent | null = null;
     let chars = 0;
     for (let r = 0; r < rules.length; r++) {
-      const { readers, convert } = rules[r].deferred as NonNullable<Rule['deferred']>;
+      const rule = rules[r];
+      const { readers, convert } = rule.deferred as NonNullable<Rule['deferred']>;
       const raw = blank(readers.length);
       for (let i = 0; i < readers.length; i++) {
         const value = readers[i](scope);
@@ -1370,18 +1375,29 @@ export class Core {
         // primordials: blank() made every element an own data property, so no inherited setter runs
         raw[i] = kept;
       }
-      // primordials: blank() made every element an own data property, so no inherited setter runs
-      raws[r] = raw;
+      const item: PendingEvent = { rule, raw, at, traceId: null, spanId: null, flags: 0, revision, next: null };
+      if (last === null) first = item;
+      else last.next = item;
+      last = item;
     }
+    if (first === null || last === null) return true;
+    // After the reads, as the in-call path reads it.
     const context = this.readTrace();
-    const item: PendingEvent = { rules, raws, at, traceId: context === null ? null : context.traceId, spanId: context === null ? null : context.spanId,
-      flags: context === null ? 0 : context.flags, revision: this.ready?.revision };
+    if (context !== null) {
+      for (let item: PendingEvent | null = first; item !== null; item = item.next) {
+        item.traceId = context.traceId;
+        item.spanId = context.spanId;
+        item.flags = context.flags;
+      }
+    }
     if (this.onPending === undefined || this.settling || this.pendingCount + count > MAX_PENDING_EVENTS || this.pendingChars + chars > MAX_PENDING_CHARS) {
       this.settlePending();
-      for (let r = 0; r < rules.length; r++) this.emitRule(item, r);
+      for (let item: PendingEvent | null = first; item !== null; item = item.next) this.emitRule(item);
       return true;
     }
-    append(this.pendingEvents, item);
+    if (this.pendingTail === null) this.pendingHead = first;
+    else this.pendingTail.next = first;
+    this.pendingTail = last;
     this.pendingCount += count;
     this.pendingChars += chars;
     if (!this.scheduled) {
@@ -1739,7 +1755,7 @@ export class Core {
   }
 
   private offer(record: EventRecord | SpanRecord, bytes: number): void {
-    if (this.pendingEvents.length !== 0) this.settlePending();
+    if (this.pendingHead !== null) this.settlePending();
     if (this.queueBytes + bytes > QUEUE_BYTES) {
       const id = record instanceof SpanRecord ? record.contributions[0].entry.id : record.entry.id;
       this.refuseFor(id, hexOf32(id), 'queue_full');
