@@ -175,19 +175,31 @@ Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observ
 
 ## OBS-10 — Refuse an event or span wider than Struct stores
 
-Publication refuses a definition with an event, span or span update output of more than 121 fields,
-counting a span's name carrier as the typed writer does. It answers 422 `too_many_fields` and names
-the definition, the output and its field count, so the author learns at publication rather than from
-dead letters. The limit is the typed writer's (`struct_observations::typed::MAX_FIELDS`). An output of
-at most 121 fields keeps the same encoding, ID and package bytes as before. A definition already
-published with a wider output gets no encoding in later packages, so SDKs report it as
-`encoding_missing` instead of sending records Struct refuses.
+Publication checks the definitions a draft offers. It refuses one with an event, span or span update
+output of more than 121 captured fields that the encoding format could otherwise express, counting a
+span name taken from a capture as one field, as the typed writer does, and leaving literal
+attributes out. It answers 422 `too_many_fields` and names the definition, the output and its field
+count, so the author learns at publication rather than from dead letters. The refused draft changes
+no scope, publication, membership or outbox row. The limit is the typed writer's
+(`struct_observations::typed::MAX_FIELDS`). An output of at most 121 fields keeps the same encoding,
+ID and package bytes as before.
+
+Two cases keep their earlier behavior. An output past the encoding format's own limits, such as more
+than 128 attributes, is published without an encoding and keeps the ordinary path. Restoring an
+Observation offers no new definition, so it is not checked again.
+
+A definition published before this check with a wider output keeps its definition record and its
+other encodings, and loses only that output's encoding in later packages. Its stored encodings stay,
+so batches already sent still read. An SDK then binds none of the definition's outputs. Node's core
+reports `encoding_missing` when an event output has no encoding and `encoding_refused` when a span
+or span update output has none.
 
 See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
 
 Verified by: [encoding.rs](../../crates/struct-api/src/observations/encoding.rs)
 
-See `an_event_of_more_fields_than_struct_stores_is_refused_at_publication`.
+See `an_event_of_more_fields_than_struct_stores_is_refused_at_publication` and
+`publication_counts_the_captured_fields_of_every_event_and_span_output`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 
