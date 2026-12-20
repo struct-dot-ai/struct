@@ -3,7 +3,10 @@ it, and the installed checks that passed on its platform, one per supported Ruby
 every platform gem holds exactly one extension per minor (`lib/struct_sdk_native/<minor>/`) and
 every gem, the generic one included, passed its check on every minor with that minor's extension.
 
-    python3 struct_sdk_native_gem_receipt.py <gems dir> <checks dir> > RECEIPT.json
+    python3 struct_sdk_native_gem_receipt.py <gems dir> <checks dir> [<unchecked platform>...] > RECEIPT.json
+
+A run that did not check a platform names it after the directories. Its gem must still be
+complete, the receipt lists it under `unchecked_platforms`, and no gem of it is marked checked.
 """
 
 from __future__ import annotations
@@ -57,7 +60,10 @@ def platform_of(gem: Path) -> str:
     return "ruby"
 
 
-def main(gems_dir: str, checks_dir: str) -> int:
+def main(gems_dir: str, checks_dir: str, *unchecked: str) -> int:
+    unknown = sorted(set(unchecked) - set(PLATFORMS))
+    if unknown:
+        raise SystemExit(f"unknown platforms: {', '.join(unknown)}")
     gems = sorted(Path(gems_dir).glob("*.gem"))
     checks = {
         path.stem: json.loads(path.read_text())
@@ -88,7 +94,7 @@ def main(gems_dir: str, checks_dir: str) -> int:
                     f"missing {missing or 'none'}, unexpected {sorted(set(built) - expected) or 'none'}"
                 )
         installed = {}
-        for minor in MINORS:
+        for minor in () if platform in unchecked else MINORS:
             check = checks.get(
                 f"{'generic' if platform == 'ruby' else platform}-{minor}"
             )
@@ -130,6 +136,7 @@ def main(gems_dir: str, checks_dir: str) -> int:
         {
             "source_sha": os.environ.get("SOURCE_SHA"),
             "run_id": os.environ.get("RUN_ID"),
+            "unchecked_platforms": sorted(set(unchecked)),
             "gems": entries,
         },
         sys.stdout,
@@ -141,4 +148,4 @@ def main(gems_dir: str, checks_dir: str) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(*sys.argv[1:3]))
+    sys.exit(main(*sys.argv[1:]))
