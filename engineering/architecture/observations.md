@@ -493,10 +493,11 @@ Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.r
 
 A writer whose tables have not yet run migration 0042 calls
 `struct_observations::typed::set_tail_columns(TailColumns::Absent)` once at startup, as a reader
-of those tables does in `struct-ql`. It then writes as before the tail existed: an event or span
-contribution of more than eight fields is refused alone as `signature_mismatch` and
-dead-lettered, the records beside it are stored in the head layout and their batch is acknowledged,
-and no insert names a tail column. Without the setting, such a writer would name the tail columns,
+of those tables does in `struct-ql`. It then writes as before the tail existed: an event of more
+than eight fields is refused as `signature_mismatch` and dead-lettered, and so is a span with any
+contribution of more than eight fields, whole, its narrow contributions included. The records
+beside them are stored in the head layout, their batch is acknowledged, and no insert names a tail
+column. Without the setting, such a writer would name the tail columns,
 ClickHouse would refuse every attempt of that insert, and the batch would never be acknowledged.
 The default is `TailColumns::Available`.
 

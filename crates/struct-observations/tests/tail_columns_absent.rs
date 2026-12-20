@@ -79,10 +79,30 @@ fn event_definition(width: usize) -> String {
     )
 }
 
-fn span_definition(width: usize) -> String {
+/// A span creator of `width` fields, or an update of `width` fields whose first is its name.
+fn span_definition(id: &str, width: usize, update: bool) -> String {
+    let (kind, name, fields) = if update {
+        let rest = fields(width - 1);
+        let named = r#"{"name":"struct.span.name","type":"string"}"#;
+        let fields = if rest.is_empty() {
+            named.to_string()
+        } else {
+            format!("{named},{rest}")
+        };
+        (
+            "null".to_string(),
+            r#"{"field":"struct.span.name"}"#.to_string(),
+            fields,
+        )
+    } else {
+        (
+            r#""internal""#.to_string(),
+            format!(r#"{{"literal":"op{id}"}}"#),
+            fields(width),
+        )
+    };
     format!(
-        r#"{{"version":1,"kind":"span","definition_id":"def_s{width}","output_id":"out_s{width}","span_kind":"internal","span_name":{{"literal":"op{width}"}},"fields":[{}],"static":[]}}"#,
-        fields(width)
+        r#"{{"version":1,"kind":"span","definition_id":"def_s{id}","output_id":"out_s{id}","span_kind":{kind},"span_name":{name},"fields":[{fields}],"static":[]}}"#
     )
 }
 
@@ -97,9 +117,10 @@ fn values(width: usize) -> Vec<FieldValue<'static>> {
         .collect()
 }
 
-/// A batch of one event under each of `events`' widths, then one span under each of `spans`',
-/// with the definitions the store holds for them.
-fn batch(seed: u8, events: &[usize], spans: &[usize]) -> (Vec<u8>, Vec<String>) {
+/// A batch of one event under each of `events`' widths, then one span for each of `spans`: a
+/// creator of its first width and an update of each later one. With the definitions the store
+/// holds for them.
+fn batch(seed: u8, events: &[usize], spans: &[&[usize]]) -> (Vec<u8>, Vec<String>) {
     let mut encoder = BatchEncoder::new(&header(seed)).unwrap();
     let mut known = Vec::new();
     for width in events {
@@ -119,13 +140,35 @@ fn batch(seed: u8, events: &[usize], spans: &[usize]) -> (Vec<u8>, Vec<String>) 
             .unwrap();
         known.push(text);
     }
-    for (id, width) in spans.iter().enumerate() {
-        let text = span_definition(*width);
-        let definition = SpanDefinition::from_json(text.as_bytes()).unwrap();
-        let slot = encoder
-            .add_span_definition(&definition, &binding())
-            .unwrap();
-        let fields = values(*width);
+    for (id, widths) in spans.iter().enumerate() {
+        let mut slots = Vec::new();
+        let mut fields = Vec::new();
+        for (j, width) in widths.iter().enumerate() {
+            let text = span_definition(&format!("{id}_{j}"), *width, j > 0);
+            let definition = SpanDefinition::from_json(text.as_bytes()).unwrap();
+            slots.push(
+                encoder
+                    .add_span_definition(&definition, &binding())
+                    .unwrap(),
+            );
+            fields.push(if j > 0 {
+                let mut named = vec![FieldValue::Value(Value::Str("renamed"))];
+                named.extend(values(width - 1));
+                named
+            } else {
+                values(*width)
+            });
+            known.push(text);
+        }
+        let contributions: Vec<Contribution<'_>> = slots
+            .iter()
+            .zip(&fields)
+            .map(|(slot, fields)| Contribution {
+                slot: *slot,
+                completion: Completion::Ended,
+                fields,
+            })
+            .collect();
         encoder
             .add_span(&Span {
                 trace_id: [7; 16],
@@ -139,14 +182,9 @@ fn batch(seed: u8, events: &[usize], spans: &[usize]) -> (Vec<u8>, Vec<String>) 
                 status_message: "",
                 completion: Completion::Ended,
                 links: &[],
-                contributions: &[Contribution {
-                    slot,
-                    completion: Completion::Ended,
-                    fields: &fields,
-                }],
+                contributions: &contributions,
             })
             .unwrap();
-        known.push(text);
     }
     (encoder.finish(&Trailer::default()).unwrap(), known)
 }
@@ -168,13 +206,14 @@ fn checked<'a>(batch: &'a [u8], known: &[String]) -> Processed<'a> {
     )
 }
 
-/// Events and spans of one to eight fields are planned in the head columns alone; one of nine or
-/// of 121 is refused as `signature_mismatch`, at its own position, and adds no tail column to the
-/// inserts of the others.
+/// Events and span contributions of one to eight fields are planned in the head columns alone. An
+/// event of nine or 121 fields is refused as `signature_mismatch`, and so is a span with a
+/// contribution of nine, whole: its narrow creator writes no row either. Neither adds a tail column
+/// to the inserts of the others, and a span of two narrow contributions is written.
 #[test]
 fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_columns() {
     set_tail_columns(TailColumns::Absent);
-    let (bytes, known) = batch(11, &[1, 9, 8, 121], &[2, 9, 8]);
+    let (bytes, known) = batch(11, &[1, 9, 8, 121], &[&[2], &[9], &[8], &[2, 9], &[2, 3]]);
     let processed = checked(&bytes, &known);
     let id = |text: &String| {
         Definition::from_json(text.as_bytes())
@@ -188,8 +227,8 @@ fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_colu
         .collect();
     assert_eq!(
         refused,
-        [1, 3, 5].map(|i| (Some(id(&known[i])), "signature_mismatch")),
-        "the nine- and 121-field events and the nine-field span"
+        [1, 3, 5, 7].map(|i| (Some(id(&known[i])), "signature_mismatch")),
+        "the nine- and 121-field events, the nine-field span and the span with a nine-field update"
     );
     assert_eq!(processed.event_columns(), EVENT_COLUMNS);
     assert_eq!(processed.event_insert_count(), 1);
@@ -200,9 +239,10 @@ fn records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_colu
 }
 
 /// Against ClickHouse at migrations 0001 to 0041 (no tail column), through the real loop: a batch
-/// of a nine-field event between two narrow ones is acknowledged, the narrow events are stored,
-/// the wide one is dead-lettered as `signature_mismatch`, and no insert names a tail column or
-/// fails.
+/// of a nine-field event between two narrow ones, a span whose narrow creator has a nine-field
+/// update, and a span of two narrow contributions is acknowledged. The narrow events and both
+/// contributions of the narrow span are stored; the wide event and the whole span with the wide
+/// update are dead-lettered as `signature_mismatch`, and no insert names a tail column or fails.
 #[tokio::test]
 #[ignore = "scripts/store-tests.sh --quick"]
 async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_acknowledged() {
@@ -243,7 +283,7 @@ async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_ack
         .unwrap();
     assert_eq!(tail.trim(), "0", "no tail column before 0042");
 
-    let (bytes, known) = batch(12, &[1, 9, 8], &[]);
+    let (bytes, known) = batch(12, &[1, 9, 8], &[&[2, 9], &[2, 3]]);
     let store = MemoryEncodings::new();
     for text in &known {
         store.insert(text).unwrap();
@@ -298,8 +338,19 @@ async fn before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_ack
         .await
         .unwrap();
     assert_eq!(
-        letters, "signature_mismatch\t1\n",
-        "the nine-field event alone"
+        letters, "signature_mismatch\t2\n",
+        "the nine-field event and the span with a nine-field update"
+    );
+    let spans = admin
+        .select(&format!(
+            "SELECT hex(SpanId), Contribution, Contributions FROM {db}.observation_spans \
+             ORDER BY SpanId, Contribution FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        spans, "0202020202020202\t0\t2\n0202020202020202\t1\t2\n",
+        "both contributions of the narrow span, none of the other"
     );
 
     admin.select("SYSTEM FLUSH LOGS").await.unwrap();

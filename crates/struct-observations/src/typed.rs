@@ -593,8 +593,9 @@ pub enum TailColumns {
     /// The tables have them: records of up to [`MAX_FIELDS`] fields are written.
     #[default]
     Available,
-    /// The tables predate them: as before the tail existed, a record of more than
-    /// [`HEAD_FIELDS`] fields is `signature_mismatch`, and no insert names a tail column.
+    /// The tables predate them: as before the tail existed, an event of more than
+    /// [`HEAD_FIELDS`] fields, or a span with a contribution of more, is `signature_mismatch`
+    /// whole, and no insert names a tail column.
     Absent,
 }
 
