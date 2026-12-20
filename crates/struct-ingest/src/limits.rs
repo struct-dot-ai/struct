@@ -43,6 +43,17 @@ pub const MAX_IN_FLIGHT: usize = 64;
 
 /// Bodies larger than this are checked on a blocking thread.
 pub const INLINE_CHECK_MAX_BYTES: usize = 1024 * 1024;
+/// Gzip bodies up to this size, compressed, are expanded on the request's own task first; larger
+/// ones on a blocking thread. Expanding a small body takes less than handing it to a blocking
+/// thread and waking the task again.
+pub const INLINE_GUNZIP_MAX_BYTES: usize = 64 * 1024;
+/// The most a body expands to on the request's own task. Only a body that is one plain gzip
+/// member stating at most this size is expanded there, in one pass into a buffer of that size, and
+/// only if it fills it exactly and matches its checksum. Anything else (several members, a larger
+/// stated size, a trailer that does not match the data, damaged data) stops there and is expanded
+/// again, whole, on a blocking thread, which gives the answer. A bomb or a body made of many
+/// members therefore never keeps the worker past this much output.
+pub const INLINE_GUNZIP_OUTPUT_MAX_BYTES: usize = 256 * 1024;
 /// How full the in-process queue of Observation batches may be, in percent, before `admit`
 /// refuses the next batch request with 503 before its body is read, where the server sets the
 /// queue ([`crate::state::Ingest::refuse_batches_while_queue_full`]). Past it, a native batch
@@ -100,6 +111,31 @@ pub fn body_too_large() -> Response {
         .into_response()
 }
 
+/// What `blocking(input, owned)` makes, tried first as `on_task(&input)` on this task when the
+/// input is at most `inline_max` bytes long. When that gives nothing, or for a longer input, it
+/// runs on a blocking thread. `owned` goes with the work and comes back with its result, so
+/// whatever it holds is held until the work ends.
+pub async fn on_task_or_blocking<I, O, T>(
+    input: I,
+    len: usize,
+    inline_max: usize,
+    owned: O,
+    on_task: impl FnOnce(&I) -> Option<T>,
+    blocking: impl FnOnce(I, O) -> (T, O) + Send + 'static,
+) -> Result<(T, O), tokio::task::JoinError>
+where
+    I: Send + 'static,
+    O: Send + 'static,
+    T: Send + 'static,
+{
+    if len <= inline_max {
+        if let Some(output) = on_task(&input) {
+            return Ok((output, owned));
+        }
+    }
+    tokio::task::spawn_blocking(move || blocking(input, owned)).await
+}
+
 pub fn service_unavailable(message: &'static str) -> Response {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -107,4 +143,104 @@ pub fn service_unavailable(message: &'static str) -> Response {
         message,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread::{self, ThreadId};
+
+    use super::{on_task_or_blocking, INLINE_GUNZIP_MAX_BYTES};
+
+    const MAX: usize = INLINE_GUNZIP_MAX_BYTES;
+
+    /// Where the work ran for an input of `len` bytes whose attempt on the task gives
+    /// `on_task_gives`, and what each run held.
+    async fn run_work(len: usize, on_task_gives: bool) -> (&'static str, Vec<ThreadId>) {
+        on_task_or_blocking(
+            len,
+            len,
+            MAX,
+            Vec::new(),
+            |_| on_task_gives.then_some("on task"),
+            |_, mut runs: Vec<ThreadId>| {
+                runs.push(thread::current().id());
+                ("blocking", runs)
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn small_inputs_run_on_the_task_and_large_ones_on_a_blocking_thread() {
+        let here = thread::current().id();
+        for len in [0, MAX] {
+            assert_eq!(run_work(len, true).await, ("on task", vec![]));
+        }
+        let (made, runs) = run_work(MAX + 1, true).await;
+        assert_eq!(made, "blocking");
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0], here);
+    }
+
+    #[tokio::test]
+    async fn a_small_input_the_task_gives_up_on_runs_on_a_blocking_thread() {
+        let here = thread::current().id();
+        let (made, runs) = run_work(MAX, false).await;
+        assert_eq!(made, "blocking");
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0], here);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_keeps_its_permit_until_the_blocking_work_ends() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+
+        let permits = Arc::new(Semaphore::new(1));
+        let permit = permits.clone().try_acquire_owned().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let waiter = tokio::spawn(on_task_or_blocking(
+            (),
+            MAX,
+            MAX,
+            permit,
+            |_| None::<()>,
+            move |_, permit| {
+                started_tx.send(()).unwrap();
+                gate_rx.recv().unwrap();
+                ((), permit)
+            },
+        ));
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the blocking work starts");
+
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(
+            permits.clone().try_acquire_owned().is_err(),
+            "the permit stays with the blocking work after its waiter is cancelled"
+        );
+
+        gate_tx.send(()).unwrap();
+        let back = tokio::time::timeout(Duration::from_secs(10), permits.clone().acquire_owned())
+            .await
+            .expect("the permit returns once the blocking work ends")
+            .unwrap();
+        let (made, _) = on_task_or_blocking(
+            (),
+            MAX,
+            MAX,
+            back,
+            |_| Some("on task"),
+            |_, permit| ("blocking", permit),
+        )
+        .await
+        .unwrap();
+        assert_eq!(made, "on task");
+    }
 }

@@ -204,7 +204,11 @@ definition table's signatures, and each histogram bucket a metric point declares
 row repeats: the service name in every event and span row, and a span's trace state and status
 message in each of its contribution rows (metric points and a span's contributions are counted by a walk that allocates nothing, each counting its whole signature once its slot is read, so a span that fails partway counts what decoding it holds). Measured, a batch held 420 to 510 bytes
 a record, about 26 bytes a missing metric attribute, and up to 160 bytes of decoded span for each
-packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. It keeps the
+packed byte of a span with many contributions; a 73-byte event holds about 820 bytes. Spans of up
+to 121 fields keep every contribution's tail arrays while the batch is planned, and the 32 bytes a
+value covers them: a batch just under 1 MiB of spans, each a creator and 255 updates of 121 missing
+or null string fields, held 27.8 MB while it was processed with its span inserts built, within its
+35.8 MB charge. It keeps the
 reservation through its typed inserts and OTLP requests and their retries. All of its OTLP requests,
 retries included, finish before any of its dead letters is submitted, so an OTLP outage delays the
 batch's dead letters, with Kafka too. It then drops what it decoded and keeps only what its dead
@@ -224,10 +228,13 @@ several times larger than the compact batches the queue counts, so every body re
 before it is built. Bytes are always taken before an insert permit. With Kafka, the window, 64
 inserts and 64 MiB stay in place, and the unpacked bound does not apply.
 
-The writer reserves space for parsed columns, string offsets, dictionaries and sorting arrays
-before conversion. When it cannot reserve workspace immediately it sends RowBinary instead.
-Queued batches, request bodies and other process allocations use additional memory. Allow for these
-when sizing the server. Neither byte setting bounds total process memory.
+Each batch's event columns stay within the bytes reserved for its RowBinary insert. The writer
+reserves the Native block, string spans, dictionaries and sorting arrays before building a block.
+When it cannot reserve that workspace immediately it sends RowBinary instead, written once from the
+same columns: a joined group's body within the room it took to join, a single batch's beside its
+columns until they are dropped. Queued batches, request bodies and other process allocations use
+additional memory. Allow for these when sizing the server. Neither byte setting bounds total
+process memory.
 
 See `with_no_window_and_a_raised_insert_cap_every_queued_batch_waits_in_clickhouse_at_once`,
 `with_no_window_the_insert_cap_bounds_the_inserts_in_clickhouse`,
@@ -278,8 +285,8 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   Once the cache may omit stored seeds, check each new group against that index in chunks of
   at most 1,000 seeds. Verify matches individually before combining the remaining batches.
   This costs an extra read but avoids treating a silent duplicate as a new write.
-- Charge the destination buffer while copying a group. If there is no room, restore each batch's
-  header in its original allocation and send it individually.
+- Charge a joined group's room, its rows' RowBinary bytes, before joining its batches. If there is
+  no room, send each batch as its own insert.
 - Each events insert attempt, grouped or repair, is a direct insert with a `query_id` of its own
   and a deadline: its rows pass through `input()` under `throwIf(now64() > deadline)`, the
   statement built from its parts with the deadline written only into that condition, so
@@ -402,11 +409,16 @@ Send the group in ClickHouse's `Native` column format, sorted by the table's key
 keep their arrival order, so the same rows always produce the same block. A writer whose rows start
 with one `LowCardinality(String)` column of its own, before the table's columns, writes to a table
 whose key starts with that column: its rows sort by that column first, then by the four above, and
-keep their arrival order where the whole key ties. ClickHouse then neither
-parses rows nor sorts the part. Reserve the output and sorting workspace before building a block.
-Keep the output charged through retries. When space is unavailable, a column type is unsupported
-or parsing fails, send RowBinary directly. A single batch above the grouping threshold goes
-straight to RowBinary without waiting for more batches.
+keep their arrival order where the whole key ties. ClickHouse then neither parses rows nor sorts the
+part. Each batch's events are written by column as they are decoded, so the block gathers values
+without parsing rows. A column at its type's default (zero or the empty string) in every row of the
+group is left out of the block and of the insert's column list, and ClickHouse fills it with that
+same default; the events table declares no other default for these columns. The sort key's columns
+and a writer's own leading columns are always sent. Reserve the output and sorting workspace before
+building a block. Keep the output charged through retries. When space is unavailable, a column type
+is unsupported or a time is past the sort key's range, send the group as RowBinary, written once
+from the same columns and shared by every attempt. A single batch above the grouping threshold
+goes straight to RowBinary without waiting for more batches.
 
 A group closes after 1 s or at 64 MiB, whichever comes first, and never on a row count. With no
 backlog and healthy dependencies, grouping adds up to one second; queueing, lookups, writes and
@@ -430,7 +442,9 @@ Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.r
 
 See `rows_come_out_by_column_in_the_tables_order`,
 `a_leading_column_before_the_tables_own_leads_the_order`,
-`pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_come_back_unchanged` and `a_dictionary_past_256_values_takes_wider_indexes`.
+`pieces_give_the_block_their_joined_rows_give`, `rows_that_do_not_parse_are_refused`,
+`a_dictionary_past_256_values_takes_wider_indexes`, `columns_default_in_every_batch_are_left_out`
+and `the_rowbinary_body_is_the_header_and_rows_at_their_exact_length`.
 
 Verified by: [native.rs](../../crates/struct-observations/src/native.rs)
 
@@ -453,11 +467,27 @@ Name the tail columns only in a batch where some record has more than eight fiel
 batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
 extra and keep the `Native` insert (OBS-READ-8). A batch with the tail goes as RowBinary, because
 the `Native` block has no array columns, and it is grouped only with batches of the same columns.
+The combined writer keeps such a batch's rows whole, as the RowBinary written for it, and joins them
+into the group's body unchanged, whatever types a deployment's leading columns have.
 
 See `fields_after_the_eighth_go_to_the_tail_up_to_121`.
 
 Verified by: [typed.rs](../../crates/struct-observations/src/typed.rs)
 
-See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused`.
+See `events_of_up_to_121_fields_are_stored_with_a_tail_and_122_are_refused` and
+`wide_batches_joined_in_one_insert_beside_a_native_one_are_stored_once_in_clickhouse`: two wide
+batches arriving together are stored in one RowBinary insert beside the narrow batch's Native
+insert, each position once. A lost answer leaves both batches unacknowledged until the attempt has
+settled and stored positions confirm every row, or any missing rows have been repaired.
+
+Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+A writer without a combiner, the one the consumer on Kafka runs, keeps the planned inserts' limits of
+16 MiB, 65,536 rows and 100 record days. The writer sends each planned insert whole and retries that
+insert with the same bytes; it acknowledges the batch after all its inserts are stored. A batch whose
+narrow events an earlier version stored in the head layout is a different insert, so those events
+are stored again, as [the upgrade guide](../../docs/self-hosting/backups-and-upgrades.md) says.
+
+See `without_a_combiner_wide_event_batches_are_resent_whole_in_the_same_bytes`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)

@@ -2,15 +2,18 @@
 //! `max_query_size`, over catalogs at the definition limits: up to 121 fields of every type,
 //! names as long as a 64 KiB definition allows, 20-digit encoding numbers, disjoint and shared
 //! names, span creators with updates and mixes of events, some with statics and some read through
-//! a scope that stamps a field every encoding captures, and 4,096 and 16,384 events of nine shared
-//! names. A fixed seed makes the catalogs.
+//! a scope that stamps a field every encoding captures, and 4,096, 16,384, 32,768 and 65,537 events
+//! of nine shared names. A fixed seed makes the catalogs. Every statement also stays under the
+//! 72,000 bytes the documentation states.
 //!
 //! Each statement is measured as ClickHouse counts it: as the ClickHouse reader would send it, after
 //! the read's sources are joined and an each-new-row check's wait is added, with its answer's
 //! format, its large array parameters moved into the request body and the `EXPLAIN ESTIMATE ` an
-//! estimate of it adds. The reader answers nothing and keeps every statement. The query route reads raw spans and
-//! events, unfiltered, by event name and by `EXISTS`; counts filtered and grouped by attributes and
-//! by field states; and each-new-row checks of events from a cursor.
+//! estimate of it adds. The reader answers nothing and keeps every statement. The query route
+//! reads raw spans and events, unfiltered (some fields, and every field with `*`), by event name
+//! and by `EXISTS`; counts filtered and grouped by attributes and by field states; and
+//! each-new-row checks of events from a cursor. A parameter longer than 4 KiB must have a type
+//! the reader moves into the request body.
 
 mod wide_support;
 
@@ -33,6 +36,13 @@ use wide_support::{check_new_rows, micros};
 
 /// ClickHouse's default `max_query_size`: the most bytes of a statement it accepts.
 const MAX_QUERY_SIZE: usize = 262_144;
+/// The most bytes the documentation says a typed read's statement takes, under [`MAX_QUERY_SIZE`].
+const DOCUMENTED_BYTES: usize = 72_000;
+const _: () = assert!(DOCUMENTED_BYTES <= MAX_QUERY_SIZE);
+/// The array types the reader sends in the request body when a read's parameters are large.
+const MOVED_TYPES: [&str; 3] = ["Array(String)", "Array(UInt64)", "Array(Float64)"];
+/// A parameter longer than this must be one of [`MOVED_TYPES`].
+const LARGE_PARAMETER_BYTES: usize = 4 * 1024;
 /// What an estimate of a statement puts before it.
 const ESTIMATE: &str = "EXPLAIN ESTIMATE ";
 /// The longest definition an encoding may have.
@@ -423,6 +433,7 @@ fn documents(catalog: &Catalog) -> Vec<Value> {
         let spans = json!(["span.name", "attributes"]);
         out.extend([
             raw("traces", spans.clone(), None),
+            raw("traces", json!(["*"]), None),
             raw("traces", spans.clone(), Some(format!("{update} EXISTS"))),
             raw(
                 "traces",
@@ -441,6 +452,7 @@ fn documents(catalog: &Catalog) -> Vec<Value> {
         let events = json!(["log.event_name", "attributes"]);
         out.extend([
             raw("logs", events.clone(), None),
+            raw("logs", json!(["*"]), None),
             raw(
                 "logs",
                 events.clone(),
@@ -454,8 +466,8 @@ fn documents(catalog: &Catalog) -> Vec<Value> {
     out
 }
 
-#[tokio::test]
-async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size() {
+/// Every catalog the tests measure, from one seed.
+fn catalogs() -> Vec<Catalog> {
     let mut rng = Seeded(0x005e_ed0f_57a7_e3e7);
     let mut catalogs = vec![
         float_spans(&mut rng),
@@ -467,6 +479,41 @@ async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_
     for n in 0..24 {
         catalogs.push(generated(&mut rng, n));
     }
+    catalogs.push(many_events(&mut rng, 32_768, false));
+    catalogs.push(many_events(&mut rng, 65_537, false));
+    catalogs
+}
+
+// The largest catalogs are measured in tests of their own, which run beside the others.
+
+#[tokio::test]
+async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings < 16_384).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_16_384_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 16_384).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_32_768_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 32_768).await;
+}
+
+#[tokio::test]
+async fn typed_reads_of_65_537_event_encodings_stay_under_clickhouse_s_query_size() {
+    measure(|encodings| encodings == 65_537).await;
+}
+
+/// Every typed statement of the catalogs whose encoding counts `measured` selects stays under the
+/// documented size, and every large parameter is one the reader moves into the request body.
+async fn measure(measured: impl Fn(usize) -> bool) {
+    let catalogs: Vec<Catalog> = catalogs()
+        .into_iter()
+        .filter(|catalog| measured(catalog.definitions.len()))
+        .collect();
+    assert!(!catalogs.is_empty());
     let at = DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -554,12 +601,31 @@ async fn typed_reads_of_catalogs_at_the_definition_limits_stay_under_clickhouse_
             };
             let bytes = measuring.statement_bytes(&estimate).unwrap();
             assert!(
-                bytes <= MAX_QUERY_SIZE,
+                bytes < DOCUMENTED_BYTES,
                 "{}: a statement of {bytes} bytes: {}",
                 catalog.what,
                 &read.sql[..200]
             );
             assert!(!read.sql.contains("multiIf(, "), "{}", catalog.what);
+            // A large parameter must be one the reader moves into the request body: one left in
+            // the URL would pass the 64 KiB a URL may have.
+            for (name, value) in &read.parameters {
+                if value.len() <= LARGE_PARAMETER_BYTES {
+                    continue;
+                }
+                let kind = read
+                    .sql
+                    .split(&format!("{{{name}:"))
+                    .nth(1)
+                    .and_then(|rest| rest.split('}').next())
+                    .unwrap_or_default();
+                assert!(
+                    MOVED_TYPES.contains(&kind),
+                    "{}: a parameter of {} bytes typed {kind}",
+                    catalog.what,
+                    value.len()
+                );
+            }
             if bytes > largest.0 {
                 largest = (bytes, catalog.what.clone());
             }

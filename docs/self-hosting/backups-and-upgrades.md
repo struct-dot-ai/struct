@@ -110,8 +110,8 @@ With Kafka, the step also makes Struct's topics if they are missing, and the lin
 To upgrade:
 
 1. Back up, as above.
-2. Build the new image, from the new version of this repository, as in the
-   [quick start](quick-start.md#1-build-the-image).
+2. Get the new image: pull its new version and tag it `struct`, or build it from the new version
+   of this repository, as in the [quick start](quick-start.md#1-get-the-image).
 3. Remove the old container and start the new image with the same volume and settings. For the
    all-in-one way:
 
@@ -152,8 +152,12 @@ Things to know:
   a batch that the old version was writing when it stopped and that the new version then writes
   again: with Kafka, a batch the old version had not acknowledged; without Kafka, a batch that its
   sender sends again because the old version did not answer. For such a batch, the new version can
-  store its spans of at most eight fields a second time. It also stores the wider records, which the
-  old version had already kept as dead letters. Batches with no record of 9 to 121
+  store its spans of at most eight fields a second time. With Kafka, it can also store the batch's
+  events of at most eight fields a second time, because it writes the batch's events again as a
+  whole; counts and monitors then see those events twice. Without Kafka, the new version first
+  checks which of the batch's events are already stored, by their position in the batch, and writes
+  only the missing ones, so those events are not stored twice. In both cases it also stores the
+  wider records, which the old version had already kept as dead letters. Batches with no record of 9 to 121
   fields are written in the same bytes as before, and ClickHouse drops their repeats as
   usual. To avoid the repeat, before step 3, stop the services that send Observations, and
   then let the old version write and acknowledge everything already queued. Stopping the senders

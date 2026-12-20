@@ -28,9 +28,9 @@ Read them in this order:
 
 ## What you need
 
-- Docker with the Buildx plugin. Docker Desktop includes it. On Linux, check with
-  `docker buildx version`, and install the `docker-buildx-plugin` package if that command fails.
-  There is no published image yet, so you build it once from this repository.
+- Docker. To build the image from this repository instead of pulling the published one, you also
+  need the Buildx plugin. Docker Desktop includes it. On Linux, check with `docker buildx version`,
+  and install the `docker-buildx-plugin` package if that command fails.
 - `curl` and `jq`, for the examples.
 - A `bash` shell, on Linux or macOS.
 

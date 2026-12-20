@@ -25,8 +25,8 @@ use struct_api::observations::model::{
 };
 use struct_api::observations::preview::added_definition_ids;
 use struct_api::observations::store::{
-    MembershipEntry, ObservationStore, ObservationTx, ObservationUpdate, OverlayAdvance,
-    PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult, StoredArtifact,
+    CaptureOrigin, MembershipEntry, ObservationStore, ObservationTx, ObservationUpdate,
+    OverlayAdvance, PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult, StoredArtifact,
 };
 
 use crate::Schema;
@@ -401,6 +401,38 @@ impl PgTx {
             .map_err(failed)?
             .rows_affected())
     }
+
+    /// The rows of a read of where capture began, given at most a second, as the hosted API gives
+    /// it: the timeout is set in a savepoint that ends with the read, so it bounds nothing else.
+    async fn origin_rows(
+        &mut self,
+        query: sqlx::query::Query<'_, Postgres, sqlx::postgres::PgArguments>,
+    ) -> StoreResult<Vec<PgRow>> {
+        self.run(query!("SAVEPOINT capture_origins")).await?;
+        self.run(query!(
+            "SELECT set_config('statement_timeout', '1000ms', true)"
+        ))
+        .await?;
+        let rows = self.rows(query).await?;
+        self.run(query!("ROLLBACK TO SAVEPOINT capture_origins"))
+            .await?;
+        self.run(query!("RELEASE SAVEPOINT capture_origins"))
+            .await?;
+        Ok(rows)
+    }
+}
+
+/// A row of [`PgTx::origin_rows`]: the change's Observation, and the publication and draft that
+/// committed it.
+fn capture_origin(row: &PgRow) -> Result<CaptureOrigin, sqlx::Error> {
+    Ok(CaptureOrigin {
+        observation_id: row.try_get("observation_id")?,
+        publisher: row.try_get("publisher")?,
+        published_by: row.try_get("published_by")?,
+        operations: row.try_get("operations")?,
+        target_overlay_id: row.try_get("target_overlay_id")?,
+        ..CaptureOrigin::default()
+    })
 }
 
 fn decode<T>(
@@ -968,6 +1000,104 @@ impl ObservationTx for PgTx {
             .await?;
         row.map(|row| Ok((row.try_get("publisher")?, row.try_get("published_by")?)))
             .transpose()
+            .map_err(failed)
+    }
+
+    async fn removed_observation_ids(
+        &mut self,
+        scope_id: &str,
+        observation_ids: &[String],
+    ) -> StoreResult<HashSet<String>> {
+        let rows = self
+            .rows(
+                query!(
+                    "SELECT DISTINCT record->>'observationId' AS observation_id FROM observation_history_records \
+                     WHERE scope_id = $1 AND entry_kind = 'change' AND record->>'kind' = 'removeObservation' \
+                       AND record->>'observationId' = ANY($2)"
+                )
+                .bind(scope_id)
+                .bind(observation_ids),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get("observation_id").map_err(failed))
+            .collect()
+    }
+
+    async fn lifetime_origins(
+        &mut self,
+        scope_id: &str,
+        lifetimes: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>> {
+        let ids: Vec<String> = lifetimes.keys().cloned().collect();
+        let incarnations: Vec<String> = lifetimes.values().cloned().collect();
+        let rows = self
+            .origin_rows(
+                query!(
+                    "SELECT DISTINCT ON (h.record->>'incarnation') h.record->>'observationId' AS observation_id, \
+                            h.record->>'incarnation' AS incarnation, p.publisher, p.published_by, d.operations, \
+                            d.target_overlay_id \
+                       FROM observation_history_records h \
+                       LEFT JOIN observation_publications p ON p.scope_id = $1 AND p.revision = h.revision \
+                       LEFT JOIN observation_drafts d ON d.scope_id = $1 AND d.id = p.draft_id \
+                      WHERE h.scope_id = $1 AND h.entry_kind = 'change' AND h.record->>'kind' = 'observation' \
+                        AND h.record->>'observationId' = ANY($2) AND h.record->>'incarnation' = ANY($3) \
+                      ORDER BY h.record->>'incarnation', h.revision, h.sequence"
+                )
+                .bind(scope_id)
+                .bind(&ids)
+                .bind(&incarnations),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(CaptureOrigin {
+                    incarnation: row.try_get("incarnation")?,
+                    ..capture_origin(row)?
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map_err(failed)
+    }
+
+    async fn membership_origins(
+        &mut self,
+        scope_id: &str,
+        tokens: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>> {
+        let ids: Vec<String> = tokens
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let wanted: Vec<String> = tokens.keys().cloned().collect();
+        let rows = self
+            .origin_rows(
+                query!(
+                    "SELECT DISTINCT ON (m.member->>'token') h.record->>'observationId' AS observation_id, \
+                            m.member, p.publisher, p.published_by, d.operations, d.target_overlay_id \
+                       FROM observation_history_records h \
+                       LEFT JOIN observation_publications p ON p.scope_id = $1 AND p.revision = h.revision \
+                       LEFT JOIN observation_drafts d ON d.scope_id = $1 AND d.id = p.draft_id \
+                       JOIN LATERAL jsonb_array_elements(h.record->'memberships') AS m(member) ON true \
+                      WHERE h.scope_id = $1 AND h.entry_kind = 'change' AND h.record->>'kind' = 'observation' \
+                        AND h.record->>'observationId' = ANY($2) AND m.member->>'token' = ANY($3) \
+                      ORDER BY m.member->>'token', h.revision, h.sequence"
+                )
+                .bind(scope_id)
+                .bind(&ids)
+                .bind(&wanted),
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(CaptureOrigin {
+                    membership: row.try_get("member")?,
+                    ..capture_origin(row)?
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()
             .map_err(failed)
     }
 

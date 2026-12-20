@@ -43,6 +43,7 @@ use crate::dashboards::routes::handlers as dashboards;
 pub(crate) use monitors_condition::goldens as condition_goldens;
 pub(crate) use monitors_condition::{card_summary, resolve_no_data_behavior};
 pub use monitors_history::{band_evidence, chart_series, group_chart_series};
+pub use telemetry_query::answer_dashboard_read;
 
 use std::sync::OnceLock;
 

@@ -26,6 +26,11 @@ _ADMISSION_CAUSES = frozenset({
     "queue_full", "queue_bytes_full", "snapshot_failed", "after_shutdown", "oversized",
     "queue_unprovisioned", "record_too_large", "queue_reentrant", "compact_off",
 })
+# How the native health lane counts a health record it refused, or lost before export.
+_HEALTH_CAUSES = (
+    "queue_full", "queue_bytes_full", "record_too_large", "after_shutdown", "snapshot_failed",
+    "encode_failed", "shutdown_abandoned",
+)
 # The processor and exporter components the standard series name: the native queue, and Rust
 # delivery's OTLP/HTTP export.
 _PROCESSOR = "struct_sdk_native._native.ObservationEvents"
@@ -33,7 +38,8 @@ _EXPORTER = "otlp_http_log_exporter"
 
 
 def _export_counts(stats: Mapping[str, int], delivered: Mapping[str, Any]) -> tuple[dict[str, int], dict[str, int]]:
-    """The ring's events, spans, span updates and health records by processor and export outcome.
+    """The ring's events, spans and span updates, and the health lane's records, by processor and
+    export outcome.
     An empty processor outcome means the record reached export. Metric points use a separate
     handoff and are counted apart (`point_outcomes` and `metric_<cause>`)."""
     processed: dict[str, int] = {}
@@ -54,6 +60,18 @@ def _export_counts(stats: Mapping[str, int], delivered: Mapping[str, Any]) -> tu
     # Rust delivery's outcomes: each batch it took was handed to export, so every record is
     # processed, and exported under its outcome or its last failure's error type.
     for (outcome, cause), count in delivered.get("outcomes", {}).items():
+        add(processed, "", count)
+        add(exported, cause or outcome, count)
+    # Health records wait in a lane of their own and have their own sender: the same counts,
+    # from the lane's refusals and that sender's outcomes.
+    for cause in _HEALTH_CAUSES:
+        if count := stats.get(f"health_{cause}", 0):
+            if cause == "encode_failed":
+                add(exported, cause, count)
+                add(processed, "", count)
+            else:
+                add(processed, cause, count)
+    for (outcome, cause), count in delivered.get("health", {}).get("outcomes", {}).items():
         add(processed, "", count)
         add(exported, cause or outcome, count)
     return processed, exported

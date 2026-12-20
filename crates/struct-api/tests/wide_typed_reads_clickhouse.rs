@@ -56,6 +56,13 @@
 //! its map with an expression a name; beside 20 more, from lists. Raw reads and each-new-row checks
 //! from a cursor return the same names and values both ways: each name from the first encoding
 //! that carries it, the names only the second carries included, and each event once.
+//!
+//! 16,384 event encodings of nine shared string names, each with one of the six severities, and
+//! an event of every 31st and of the last, so each severity has events, at early and late
+//! positions of the bound lists. An unfiltered raw read binds the encodings' severity numbers with their
+//! IDs, as listing them would put the statement past 64 KiB, and returns every event once with its
+//! exact severity number, severity text and attributes; a count filtered on each severity number
+//! counts exactly that severity's events, each count above zero.
 
 #[path = "clickhouse_support/mod.rs"]
 mod clickhouse_support;
@@ -2022,7 +2029,8 @@ fn pair_id(suffix: usize) -> (String, u64) {
 }
 
 /// The eight string fields of the first pair encoding, the second's, and filler `n`'s. The pair
-/// share `pair.shared`, the first's eighth field and the second's first.
+/// share `pair.shared`, the first's eighth field and the second's first. The second's eighth,
+/// `pair.captured`, the first holds static.
 fn pair_names(suffix: usize) -> Vec<String> {
     match suffix {
         1 => (0..7)
@@ -2031,7 +2039,8 @@ fn pair_names(suffix: usize) -> Vec<String> {
             .collect(),
         2 => ["pair.shared".to_string()]
             .into_iter()
-            .chain((1..8).map(|i| format!("pair.second.{i}")))
+            .chain((1..7).map(|i| format!("pair.second.{i}")))
+            .chain(["pair.captured".to_string()])
             .collect(),
         n => (0..8)
             .map(|i| {
@@ -2042,10 +2051,27 @@ fn pair_names(suffix: usize) -> Vec<String> {
     }
 }
 
+/// The static values of pair encoding `suffix`: the first holds `pair.captured`, which the second
+/// captures, and both hold `pair.static`, which none captures, the first with empty text.
+fn pair_statics(suffix: usize) -> Vec<(&'static str, &'static str)> {
+    match suffix {
+        1 => vec![
+            ("pair.captured", "static of the first"),
+            ("pair.static", ""),
+        ],
+        2 => vec![("pair.static", "static of the second")],
+        _ => Vec::new(),
+    }
+}
+
 fn pair_definition(suffix: usize) -> String {
     let fields: Vec<Value> = pair_names(suffix)
         .into_iter()
         .map(|name| json!({"name": name, "type": "string"}))
+        .collect();
+    let statics: Vec<Value> = pair_statics(suffix)
+        .into_iter()
+        .map(|(name, value)| json!({"name": name, "type": "string", "value": value}))
         .collect();
     json!({
         "definition_id": format!("def_pair_{suffix}"),
@@ -2054,7 +2080,7 @@ fn pair_definition(suffix: usize) -> String {
         "kind": "event",
         "output_id": format!("out_pair_{suffix}"),
         "severity": "info",
-        "static": [],
+        "static": statics,
         "version": 1,
     })
     .to_string()
@@ -2067,7 +2093,8 @@ const FILLERS: usize = 20;
 async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_from_lists() {
     // Two encodings of eight string fields whose IDs differ only past the eighth byte, so their
     // rows share one `EncodingId`, and 20 more whose 160 names of 150 bytes take a read's
-    // statement past 64 KiB.
+    // statement past 64 KiB. The first holds `pair.captured` static and the second captures it in
+    // its eighth slot; both hold `pair.static`, which none captures, the first with empty text.
     let database = format!("{DATABASE}_sharing");
     let admin = clickhouse_support::fresh(&connection(), &database, true).await;
     let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
@@ -2075,19 +2102,28 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
     let (_, number) = pair_id(1);
     assert_eq!(pair_id(2).1, number);
     assert_ne!(pair_id(1).0, pair_id(2).0);
-    // Rows of the shared number, one stored 5 minutes ago and one 5 seconds ago, and one of the
-    // third encoding. Each holds `value(row, slot)` in its eight string slots.
+    // Rows of the shared number, one stored 5 minutes ago and one 5 seconds ago, one of the third
+    // encoding, and three more of the shared number stored 5 minutes ago whose eighth slot is
+    // null, missing and truncated. Each holds `value(row, slot)` in its eight string slots, the
+    // eighth with the state given.
     let value = |row: usize, slot: usize| format!("row {row} slot {slot}");
-    let stored: [(u64, i64); 3] = [(number, 300), (number, 5), (pair_id(3).1, 300)];
+    let stored: [(u64, i64, u8); 6] = [
+        (number, 300, 0),
+        (number, 5, 0),
+        (pair_id(3).1, 300, 0),
+        (number, 300, 2),
+        (number, 300, 1),
+        (number, 300, 8),
+    ];
     let rows: Vec<String> = stored
         .iter()
         .enumerate()
-        .map(|(row, (number, seconds))| {
+        .map(|(row, (number, seconds, eighth))| {
             let specs: Vec<Spec> = (1..=8)
                 .map(|slot| Spec {
                     kind: "string",
                     text: value(row, slot),
-                    state: 0,
+                    state: if slot == 8 { *eighth } else { 0 },
                 })
                 .collect();
             let at = ago(*seconds - row as i64);
@@ -2101,7 +2137,7 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             )
         })
         .collect();
-    let numbers: std::collections::BTreeSet<u64> = stored.iter().map(|(n, _)| *n).collect();
+    let numbers: std::collections::BTreeSet<u64> = stored.iter().map(|(n, ..)| *n).collect();
     let bindings: Vec<String> = numbers
         .iter()
         .map(|n| format!("({n}, {n}, 'pair.obs.{n}', '', 1, NULL, NULL, NULL, now())"))
@@ -2124,19 +2160,34 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         admin.execute(&statement, &[]).await.unwrap();
     }
 
-    // Each name of the shared number reads the slot of the first encoding that carries it: the
-    // first's seven own names and `pair.shared` its eight slots, the second's seven own names its
-    // last seven.
-    let expected = |row: usize| -> BTreeMap<String, String> {
-        let mut attributes: BTreeMap<String, String> = (1..=8)
+    // Each name of the shared number reads the slot of the first encoding that captures it: the
+    // first's seven own names and `pair.shared` its eight slots, the second's six own names and
+    // `pair.captured` its last seven, over the first's static `pair.captured`. A null or missing
+    // eighth slot leaves both eighth names out, never the static; a truncated one keeps its
+    // text. `pair.static`, which none captures, is the first's static, empty.
+    let expected = |row: usize, eighth: u8| -> BTreeMap<String, String> {
+        let mut attributes: BTreeMap<String, String> = (1..=7)
             .map(|slot| (pair_names(1)[slot - 1].clone(), value(row, slot)))
-            .chain((2..=8).map(|slot| (pair_names(2)[slot - 1].clone(), value(row, slot))))
+            .chain((2..=7).map(|slot| (pair_names(2)[slot - 1].clone(), value(row, slot))))
             .collect();
+        if matches!(eighth, 0 | 8) {
+            attributes.insert("pair.shared".into(), value(row, 8));
+            attributes.insert("pair.captured".into(), value(row, 8));
+        }
+        attributes.insert("pair.static".into(), String::new());
         attributes.insert("struct.capture.metadata_version".into(), "1".into());
+        if eighth != 0 {
+            attributes.insert(
+                "struct.capture.field_states".into(),
+                json!({"pair.shared": state_name(eighth)}).to_string(),
+            );
+        }
         attributes
     };
-    assert_eq!(expected(0)["pair.shared"], value(0, 8));
-    assert_eq!(expected(0)["pair.second.1"], value(0, 2));
+    assert_eq!(expected(0, 0)["pair.shared"], value(0, 8));
+    assert_eq!(expected(0, 0)["pair.second.1"], value(0, 2));
+    assert_eq!(expected(0, 0)["pair.captured"], value(0, 8));
+    assert!(!expected(3, 2).contains_key("pair.captured"));
 
     // A read of the pair and one filler builds its map a name at a time; one of every filler
     // builds it from lists.
@@ -2195,7 +2246,14 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             emitted.push(by_uid(rows.rows.iter().map(row_attributes).collect()));
             cursor = rows.cursor;
         }
-        (raw, emitted)
+        let mut counts = Vec::new();
+        for name in ["pair.captured", "pair.shared", "pair.static"] {
+            for filter in [format!("{name} EXISTS"), format!("{name} NOT EXISTS")] {
+                let n = count(&telemetry, now, &filter).await;
+                counts.push((filter, n));
+            }
+        }
+        (raw, emitted, counts)
     };
 
     let since = |rows: Vec<ServerNow>| rows[0].at.clone();
@@ -2205,7 +2263,7 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             .await
             .unwrap(),
     );
-    let (named_raw, named_emitted) = reads(telemetry(1)).await;
+    let (named_raw, named_emitted, named_counts) = reads(telemetry(1)).await;
     let named_sent = assert_statements_fit(&admin, &database, &named_since).await;
     assert!(named_sent.iter().all(|s| s.lists == 0), "{named_sent:#?}");
     let listed_since = since(
@@ -2214,33 +2272,51 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
             .await
             .unwrap(),
     );
-    let (listed_raw, listed_emitted) = reads(telemetry(FILLERS)).await;
+    let (listed_raw, listed_emitted, listed_counts) = reads(telemetry(FILLERS)).await;
     let listed_sent = assert_statements_fit(&admin, &database, &listed_since).await;
     assert!(listed_sent.iter().any(|s| s.lists == 1), "{listed_sent:#?}");
 
     assert_eq!(listed_raw, named_raw);
     assert_eq!(listed_emitted, named_emitted);
-    assert_eq!(named_raw.len(), 3);
+    assert_eq!(listed_counts, named_counts);
+    assert_eq!(named_raw.len(), 6);
     let pair_rows: Vec<&BTreeMap<String, String>> = named_raw
         .values()
-        .filter(|a| a.contains_key("pair.shared"))
+        .filter(|a| a.contains_key("pair.first.0"))
         .collect();
     let mut seen: Vec<usize> = pair_rows
         .iter()
         .map(|a| {
-            let row = (0..2)
+            let row = [0, 1, 3, 4, 5]
+                .into_iter()
                 .find(|row| a["pair.first.0"] == value(*row, 1))
                 .unwrap();
-            assert_eq!(**a, expected(row));
+            assert_eq!(**a, expected(row, stored[row].2), "row {row}");
             row
         })
         .collect();
     seen.sort();
-    assert_eq!(seen, [0, 1]);
+    assert_eq!(seen, [0, 1, 3, 4, 5]);
+    // Captured in rows 0, 1 and 5 (truncated), null in 3, missing in 4; every row of the shared
+    // number holds `pair.static`; the third encoding's row holds none of them.
+    let want: Vec<(String, f64)> = [
+        ("pair.captured", 3.0),
+        ("pair.shared", 3.0),
+        ("pair.static", 5.0),
+    ]
+    .into_iter()
+    .flat_map(|(name, n)| {
+        [
+            (format!("{name} EXISTS"), n),
+            (format!("{name} NOT EXISTS"), 6.0 - n),
+        ]
+    })
+    .collect();
+    assert_eq!(named_counts, want);
     let [first, second] = named_emitted.as_slice() else {
         panic!("{named_emitted:?}");
     };
-    assert_eq!(first.len(), 2);
+    assert_eq!(first.len(), 5);
     assert_eq!(second.len(), 1);
     let all: BTreeMap<String, BTreeMap<String, String>> = first
         .iter()
@@ -2248,7 +2324,182 @@ async fn encodings_sharing_their_first_eight_id_bytes_read_alike_by_name_and_fro
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     assert_eq!(all, named_raw);
-    assert!(second.values().all(|a| *a == expected(1)));
+    assert!(second.values().all(|a| *a == expected(1, 0)));
+    admin
+        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+        .await
+        .unwrap();
+}
+
+/// The encodings of [`a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly`].
+const SEVERITY_ENCODINGS: usize = 16_384;
+/// Each encoding's severity, by its number modulo six, and the number it reads as.
+const SEVERITIES: [(&str, u8); 6] = [
+    ("trace", 1),
+    ("debug", 5),
+    ("info", 9),
+    ("warn", 13),
+    ("error", 17),
+    ("fatal", 21),
+];
+
+#[tokio::test]
+#[ignore]
+async fn a_raw_read_of_16_384_event_encodings_returns_each_severity_exactly() {
+    // 16,384 encodings of nine shared string names, each with a severity of its own, and one event
+    // of every 31st and of the last, so each of the six severities has events, stored a minute ago,
+    // each a millisecond apart: an unfiltered read of every
+    // field binds the severity numbers with the encoding numbers, as a statement listing them would
+    // be past 64 KiB.
+    let database = format!("{DATABASE}_severity");
+    let admin = clickhouse_support::fresh(&connection(), &database, true).await;
+    let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+    let ids: Vec<(String, u64)> = (0..SEVERITY_ENCODINGS)
+        .map(|n| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = (n % 256) as u8;
+            bytes[1] = (n / 256) as u8;
+            bytes[2] = 0x5e;
+            bytes[31] = 0x5a;
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let mut first = [0u8; 8];
+            first.copy_from_slice(&bytes[..8]);
+            (hex, u64::from_le_bytes(first))
+        })
+        .collect();
+    let stored: Vec<usize> = (0..SEVERITY_ENCODINGS)
+        .step_by(31)
+        .chain([SEVERITY_ENCODINGS - 1])
+        .collect();
+    let ingested = |n: usize| now - TimeDelta::seconds(60) + TimeDelta::milliseconds(n as i64);
+    let fields = |n: usize| -> Vec<Spec> {
+        (0..9)
+            .map(|i| Spec {
+                kind: "string",
+                text: format!("event {n} field {i}"),
+                state: 0,
+            })
+            .collect()
+    };
+    let rows: Vec<String> = stored
+        .iter()
+        .map(|&n| {
+            let number = ids[n].1;
+            format!(
+                "('wide-shop', {number}, {number}, 7, fromUnixTimestamp64Micro({}, 'UTC'), \
+                 unhex('00112233445566778899aabbccddeeff'), {n}, {}, \
+                 fromUnixTimestamp64Micro({}, 'UTC'))",
+                (ingested(n) - TimeDelta::seconds(1)).timestamp_micros(),
+                slot_values(&fields(n)),
+                ingested(n).timestamp_micros(),
+            )
+        })
+        .collect();
+    let bindings: Vec<String> = stored
+        .iter()
+        .map(|&n| {
+            let number = ids[n].1;
+            format!("({number}, {number}, 'severity.obs.{n}', '', 1, NULL, NULL, NULL, now())")
+        })
+        .collect();
+    for statement in [
+        format!(
+            "INSERT INTO {database}.observation_events (ServiceName, EncodingId, BindingId, \
+             ResourceId, Timestamp, BatchSeed, Position, {SLOT_COLUMNS}, IngestedAt) VALUES {}",
+            rows.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_bindings VALUES {}",
+            bindings.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_resources VALUES \
+             (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+        ),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let encodings: Vec<(String, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(n, (id, _))| {
+            let fields: Vec<Value> = (0..9)
+                .map(|i| json!({"name": format!("shared.f{i}"), "type": "string"}))
+                .collect();
+            let definition = json!({
+                "definition_id": format!("def_severity_{n}"),
+                "event_name": format!("severity.{n}"),
+                "fields": fields,
+                "kind": "event",
+                "output_id": format!("out_severity_{n}"),
+                "severity": SEVERITIES[n % SEVERITIES.len()].0,
+                "static": [],
+                "version": 1,
+            });
+            (id.clone(), definition.to_string())
+        })
+        .collect();
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), &database);
+    let telemetry = Telemetry::new(Arc::new(reader))
+        .with_encodings(Arc::new(StoredEncodings::new(1, encodings)));
+
+    let page = answer(
+        &telemetry,
+        now,
+        json!({"result": "raw", "queries": [{"name": "rows", "signal": "logs", "limit": 1000,
+                                             "select": ["*"]}]}),
+    )
+    .await;
+    let rows = page["result"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), stored.len(), "{page}");
+    let mut seen = std::collections::BTreeSet::new();
+    for row in rows {
+        let fields = &row["fields"];
+        let n: usize = fields["EventName"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("severity."))
+            .unwrap_or_else(|| panic!("{row}"))
+            .parse()
+            .unwrap();
+        let (text, number) = SEVERITIES[n % SEVERITIES.len()];
+        let read = match &fields["SeverityNumber"] {
+            Value::String(text) => text.parse::<f64>().unwrap(),
+            other => other.as_f64().unwrap(),
+        };
+        assert_eq!(read, f64::from(number), "event {n}: {row}");
+        assert_eq!(
+            fields["SeverityText"],
+            json!(text.to_uppercase()),
+            "event {n}"
+        );
+        assert_eq!(
+            fields["LogAttributes"]["shared.f8"],
+            json!(format!("event {n} field 8")),
+            "event {n}"
+        );
+        assert!(seen.insert(n), "event {n} twice");
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), stored);
+
+    // A filter on the severity number counts the events of that severity.
+    for (text, number) in SEVERITIES {
+        let page = answer(
+            &telemetry,
+            now,
+            json!({"result": "table", "queries": [{"name": "q", "signal": "logs",
+                   "aggregation": "count()", "filter": format!("severity_number = {number}")}]}),
+        )
+        .await;
+        let want = stored
+            .iter()
+            .filter(|n| SEVERITIES[*n % SEVERITIES.len()].1 == number)
+            .count();
+        assert!(want > 0, "{text} is stored");
+        let got = page["result"]["rows"][0]["values"]["q"]
+            .as_f64()
+            .unwrap_or(0.0);
+        assert_eq!(got, want as f64, "{text}: {page}");
+    }
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
         .await

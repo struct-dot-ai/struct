@@ -50,6 +50,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_adapter_decode_observation_batch, module)?)?;
     module.add_class::<WeakProbe>()?;
     module.add_class::<crate::event_queue::PyEventBatch>()?;
+    module.add_class::<crate::event_queue::PyHealthBatch>()?;
     Ok(())
 }
 

@@ -85,10 +85,7 @@ jobs:
           - { name: linux-aarch64, runner: ubuntu-24.04-arm, arch: aarch64, platform: manylinux_2_28 }
           - { name: musllinux-x86_64, runner: ubuntu-latest, arch: x86_64, platform: musllinux_1_2 }
           - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, arch: aarch64, platform: musllinux_1_2 }
-          - { name: macos-arm64, runner: macos-15 }
-          # Build and test the Intel wheel on Intel hardware.
-          - { name: macos-x86_64, runner: macos-15-intel }
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -148,11 +145,65 @@ jobs:
         run: |
           python .github/scripts/struct_sdk_native_wheels.py check-hygiene /tmp/repo/sdks/native/native/dist
           python .github/scripts/release_archives.py native /tmp/repo/sdks/native/native/dist/*.whl
+      # Macs are scarce, so the Mac that built the wheels also installs them, beside the
+      # fallback wheel as in the full set, in a fresh environment per interpreter.
+      # Linux and musl wheels install on separate runners below.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: runner.os == 'macOS'
+        with:
+          name: struct-sdk-native-wheels-fallback
+          path: ${{ runner.temp }}/candidates
+      - name: Install from the macOS and fallback wheels and check the wheel each Python picked
+        if: runner.os == 'macOS'
+        env:
+          CANDIDATES: ${{ runner.temp }}/candidates
+          DIST: /tmp/repo/sdks/native/native/dist
+        run: |
+          set -euo pipefail
+          cp "$DIST"/*.whl "$CANDIDATES"
+          ls "$CANDIDATES"
+          failed=0
+          for version in 3.12 3.13 3.14; do
+            echo "::group::Python $version"
+            venv="$RUNNER_TEMP/verify-$version"
+            # Read dependencies from our built wheel, never resolve our package from PyPI.
+            if "python$version" -m venv "$venv" && "$venv/bin/python" -VV \
+              && "$venv/bin/pip" download --disable-pip-version-check --only-binary :all: \
+                --dest "$RUNNER_TEMP/dependencies-$version" "$CANDIDATES"/*-py3-none-any.whl \
+              && "$venv/bin/pip" install --disable-pip-version-check --no-index --find-links "$CANDIDATES" \
+                --find-links "$RUNNER_TEMP/dependencies-$version" --only-binary :all: struct-sdk-native \
+              && "$venv/bin/python" -I .github/scripts/struct_sdk_native_wheels.py check-installed --expect native
+            then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::The installed check failed on Python $version"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: struct-sdk-native-wheels-${{ matrix.name }}
           path: /tmp/repo/sdks/native/native/dist/*.whl
           if-no-files-found: error
+
+  # Macs are scarce: each macOS job starts only after the same work passes on Linux,
+  # so a change that fails there never holds a Mac. These jobs repeat the Linux job's steps.
+  native-macos:
+    name: native (${{ matrix.name }}, ${{ matrix.runner }})
+    needs: [fallback, native]
+    if: toJSON(inputs.python) != 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15, arch: '', platform: '' }
+          # Build and test the Intel wheel on Intel hardware.
+          - { name: macos-x86_64, runner: macos-15-intel, arch: '', platform: '' }
+    steps: *native-steps
 
   verify:
     needs: [fallback, native]
@@ -164,16 +215,10 @@ jobs:
         include:
           - { runner: ubuntu-latest, python: '3.12', expect: native }
           - { runner: ubuntu-24.04-arm, python: '3.12', expect: native }
-          - { runner: macos-15, python: '3.12', expect: native }
-          - { runner: macos-15-intel, python: '3.12', expect: native }
           - { runner: ubuntu-latest, python: '3.13', expect: native }
           - { runner: ubuntu-24.04-arm, python: '3.13', expect: native }
-          - { runner: macos-15, python: '3.13', expect: native }
-          - { runner: macos-15-intel, python: '3.13', expect: native }
           - { runner: ubuntu-latest, python: '3.14', expect: native }
           - { runner: ubuntu-24.04-arm, python: '3.14', expect: native }
-          - { runner: macos-15, python: '3.14', expect: native }
-          - { runner: macos-15-intel, python: '3.14', expect: native }
           - { runner: ubuntu-latest, python: '3.14t', expect: fallback }
           - { runner: ubuntu-latest, python: '3.15', expect: fallback }
           - { runner: ubuntu-latest, python: '3.10', expect: fallback }
@@ -250,7 +295,7 @@ jobs:
           EOF
 
   check-dist:
-    needs: [fallback, native]
+    needs: [fallback, native, native-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -337,16 +382,13 @@ jobs:
         include:
           - { name: musllinux-x86_64, runner: ubuntu-latest, python: '3.12', image: 'alpine:3.22', interpreter: /usr/bin/python3 }
           - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, python: '3.12', image: 'alpine:3.22', interpreter: /usr/bin/python3 }
-          - { name: macos-x86_64, runner: macos-15-intel, python: '3.12' }
           # CPython 3.13 on musl: Docker's python.org build, which ships its headers.
           - { name: musllinux-x86_64-cp313, runner: ubuntu-latest, python: '3.13', image: 'python:3.13-alpine', interpreter: /usr/local/bin/python3 }
           - { name: musllinux-aarch64-cp313, runner: ubuntu-24.04-arm, python: '3.13', image: 'python:3.13-alpine', interpreter: /usr/local/bin/python3 }
-          - { name: macos-x86_64-cp313, runner: macos-15-intel, python: '3.13' }
           # CPython 3.14 likewise; the image's current 3.14 is past the 3.14.5 minimum.
           - { name: musllinux-x86_64-cp314, runner: ubuntu-latest, python: '3.14', image: 'python:3.14-alpine', interpreter: /usr/local/bin/python3 }
           - { name: musllinux-aarch64-cp314, runner: ubuntu-24.04-arm, python: '3.14', image: 'python:3.14-alpine', interpreter: /usr/local/bin/python3 }
-          - { name: macos-x86_64-cp314, runner: macos-15-intel, python: '3.14' }
-    steps:
+    steps: &qualify-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -390,6 +432,23 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: uv==0.13.5
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           sh sdks/native/scripts/qualify_platform.sh "$PYTHON"
+
+  qualify-macos:
+    name: qualify (${{ matrix.name }}, ${{ matrix.runner }}, ${{ matrix.python }})
+    needs: qualify
+    if: toJSON(inputs.python) != 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-x86_64, runner: macos-15-intel, python: '3.12', image: '', interpreter: '' }
+          - { name: macos-x86_64-cp313, runner: macos-15-intel, python: '3.13', image: '', interpreter: '' }
+          - { name: macos-x86_64-cp314, runner: macos-15-intel, python: '3.14', image: '', interpreter: '' }
+    steps: *qualify-steps
 
   ruby-tests:
     needs: checks
@@ -502,11 +561,9 @@ jobs:
           - { name: aarch64-linux-gnu, runner: ubuntu-24.04-arm, image: bookworm, expect: native }
           - { name: x86_64-linux-musl, runner: ubuntu-latest, image: alpine, expect: native }
           - { name: aarch64-linux-musl, runner: ubuntu-24.04-arm, image: alpine, expect: native }
-          - { name: arm64-darwin, runner: macos-15, expect: native }
-          - { name: x86_64-darwin, runner: macos-15-intel, expect: native }
           # Ruby without a platform gem for it takes the generic gem.
           - { name: generic, runner: ubuntu-latest, image: bookworm, expect: generic }
-    steps:
+    steps: &verify-gems-steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -515,24 +572,41 @@ jobs:
           pattern: struct-sdk-native-gem-*
           path: repo/gems
           merge-multiple: true
+      # One step per entry in RUBY_MINORS. Each Ruby keeps its own prefix, gems and Bundler.
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        id: ruby-3-3
         if: runner.os == 'macOS'
         with:
-          ruby-version: ${{ matrix.ruby }}
+          ruby-version: '3.3'
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        id: ruby-3-4
+        if: runner.os == 'macOS'
+        with:
+          ruby-version: '3.4'
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
+        id: ruby-4-0
+        if: runner.os == 'macOS'
+        with:
+          ruby-version: '4.0'
       # Every gem sits in one local source, as a registry would serve them: RubyGems must pick
       # the platform gem for this machine (or the generic one), never compile anything. The index
       # covers repo/gems/, where `gem generate_index` looks for them.
       - name: Install from the full gem set and run the installed check
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/public-images
-          IMAGE: ${{ matrix.target.image && format('ruby:{0}-{1}', matrix.ruby, matrix.target.image) || '' }}
+          MINORS: ${{ matrix.ruby == 'all' && env.RUBY_MINORS || matrix.ruby }}
+          TARGET: ${{ matrix.target.name }}
+          TARGET_IMAGE: ${{ matrix.target.image }}
           EXPECT: ${{ matrix.target.expect }}
-          NAME: ${{ matrix.target.name }}-${{ matrix.ruby }}
+          RUBY_3_3: ${{ steps.ruby-3-3.outputs.ruby-prefix }}
+          RUBY_3_4: ${{ steps.ruby-3-4.outputs.ruby-prefix }}
+          RUBY_4_0: ${{ steps.ruby-4-0.outputs.ruby-prefix }}
         run: |
           mkdir -p receipts
           script='
             set -eu
             export BUNDLE_DISABLE_VERSION_CHECK=true
+            ruby --version
             cd "$(mktemp -d)"
             if [ "$EXPECT" = generic ]; then
               gem install --local --no-document --platform ruby "$GEMS"/gems/struct-sdk-native-*[0-9].gem
@@ -546,16 +620,29 @@ jobs:
             bundle lock
             bundle install
             bundle exec ruby "$CHECK" --expect "$EXPECT"
-            mkdir -p "$OUT/lock" && cp Gemfile Gemfile.lock "$OUT/lock/"
+            mkdir -p "$OUT/lock/$MINOR" && cp Gemfile Gemfile.lock "$OUT/lock/$MINOR/"
           '
-          if [ -n "$IMAGE" ]; then
-            docker run --rm -e EXPECT -e NAME -e GEMS=/gems -e CHECK=/check.rb -e OUT=/out \
-              -v "$PWD/repo:/gems" -v "$PWD/$GEM_DIR/test/installed_check.rb:/check.rb:ro" -v "$PWD/receipts:/out" \
-              "$IMAGE" sh -c "gem generate_index --directory /gems >/dev/null; $script"
-          else
-            gem generate_index --directory "$PWD/repo" >/dev/null
-            GEMS="$PWD/repo" CHECK="$PWD/$GEM_DIR/test/installed_check.rb" OUT="$PWD/receipts" sh -c "$script"
-          fi
+          failed=0
+          for MINOR in ${MINORS//,/ }; do
+            export MINOR NAME="$TARGET-$MINOR"
+            echo "::group::$NAME"
+            if [ -n "$TARGET_IMAGE" ]; then
+              docker run --rm -e EXPECT -e NAME -e MINOR -e GEMS=/gems -e CHECK=/check.rb -e OUT=/out \
+                -v "$PWD/repo:/gems" -v "$PWD/$GEM_DIR/test/installed_check.rb:/check.rb:ro" -v "$PWD/receipts:/out" \
+                "ruby:$MINOR-$TARGET_IMAGE" sh -euc "gem generate_index --directory /gems >/dev/null; $script"
+            else
+              prefix="RUBY_${MINOR//./_}"
+              test -n "${!prefix}" &&
+                PATH="${!prefix}/bin:$PATH" GEMS="$PWD/repo" CHECK="$PWD/$GEM_DIR/test/installed_check.rb" OUT="$PWD/receipts" \
+                  sh -euc "gem generate_index --directory \"\$GEMS\" >/dev/null; $script"
+            fi && status=0 || status=$?
+            echo "::endgroup::"
+            if [ "$status" != 0 ]; then
+              echo "::error::The installed check failed for $NAME"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: struct-sdk-native-check-${{ matrix.target.name }}-${{ matrix.ruby }}
@@ -564,14 +651,28 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: runner.os == 'macOS'
         with:
-          name: struct-sdk-native-lockfile-${{ matrix.target.name }}-${{ matrix.ruby }}
+          name: struct-sdk-native-lockfile-${{ matrix.target.name }}
           path: receipts/lock/
           if-no-files-found: error
+
+  verify-gems-macos:
+    name: verify (${{ matrix.target.name }}, Ruby ${{ matrix.ruby }})
+    needs: verify-gems
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each Mac checks every minor in turn, each with its own Ruby.
+        include:
+          - { ruby: all, target: { name: arm64-darwin, runner: macos-15, image: '', expect: native } }
+          - { ruby: all, target: { name: x86_64-darwin, runner: macos-15-intel, image: '', expect: native } }
+    steps: *verify-gems-steps
 
   # An app's lockfile written on a Mac must install unchanged on Linux, frozen as in deployment.
   lockfile:
     name: macOS lockfiles on Linux (${{ matrix.target.runner }} ${{ matrix.target.image }}, Ruby ${{ matrix.ruby }})
-    needs: verify-gems
+    needs: verify-gems-macos
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 15
     strategy:
@@ -594,7 +695,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: struct-sdk-native-lockfile-*-${{ matrix.ruby }}
+          pattern: struct-sdk-native-lockfile-*
           path: locks
           merge-multiple: false
       # The lockfile names the Mac's gem source path; the same gems are mounted at that path.
@@ -612,7 +713,7 @@ jobs:
           # inside it. Propagate each preparation failure and return Docker's status.
           check_lock() {
             local mac="$1" lock src
-            lock="locks/struct-sdk-native-lockfile-$mac-$RUBY_MINOR"
+            lock="locks/struct-sdk-native-lockfile-$mac/$RUBY_MINOR"
             test -s "$lock/Gemfile" || return 1
             test -s "$lock/Gemfile.lock" || return 1
             python3 - "$lock/Gemfile.lock" repo/gems/*.gem <<'PY' || return 1
@@ -646,7 +747,7 @@ jobs:
           exit "$failed"
 
   receipt:
-    needs: [ruby-tests, verify-gems, lockfile]
+    needs: [ruby-tests, verify-gems, verify-gems-macos, lockfile]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

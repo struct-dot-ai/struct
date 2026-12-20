@@ -21,8 +21,8 @@ use super::model::{
     OutboxRow, OverlayRow, PublicationRow, ReservationRow, ScopeRow,
 };
 use super::store::{
-    MembershipEntry, ObservationStore, ObservationTx, ObservationUpdate, OverlayAdvance,
-    PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult, StoredArtifact,
+    CaptureOrigin, MembershipEntry, ObservationStore, ObservationTx, ObservationUpdate,
+    OverlayAdvance, PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult, StoredArtifact,
 };
 use crate::time::Clock;
 
@@ -143,6 +143,48 @@ impl MemoryTx {
                         && o.completed_at.is_some()
                 })
             })
+    }
+}
+
+impl MemoryTx {
+    /// A scope's `observation` changes, by revision then sequence.
+    fn observation_changes(&self, scope_id: &str) -> Vec<&HistoryRow> {
+        let mut changes: Vec<&HistoryRow> = self
+            .guard
+            .history
+            .iter()
+            .filter(|h| {
+                h.scope_id == scope_id
+                    && h.entry_kind == "change"
+                    && h.record.get("kind").and_then(Value::as_str) == Some("observation")
+            })
+            .collect();
+        changes.sort_by_key(|h| (h.revision, h.sequence));
+        changes
+    }
+
+    /// What committed a change of `revision`: its publication's publisher, and that publication's
+    /// draft.
+    fn origin(&self, scope_id: &str, revision: i64, observation_id: &str) -> CaptureOrigin {
+        let state = &*self.guard;
+        let publication = state
+            .publications
+            .iter()
+            .find(|p| p.scope_id == scope_id && p.revision == revision);
+        let draft = publication.and_then(|p| {
+            state
+                .drafts
+                .iter()
+                .find(|d| d.scope_id == scope_id && d.id == p.draft_id)
+        });
+        CaptureOrigin {
+            observation_id: observation_id.to_owned(),
+            publisher: publication.and_then(|p| p.publisher.clone()),
+            published_by: publication.and_then(|p| p.published_by.clone()),
+            operations: draft.map(|d| d.operations.clone()),
+            target_overlay_id: draft.and_then(|d| d.target_overlay_id.clone()),
+            ..CaptureOrigin::default()
+        }
     }
 }
 
@@ -683,6 +725,81 @@ impl ObservationTx for MemoryTx {
                 })
             })
             .map(|p| (p.publisher.clone(), p.published_by.clone())))
+    }
+
+    async fn removed_observation_ids(
+        &mut self,
+        scope_id: &str,
+        observation_ids: &[String],
+    ) -> StoreResult<HashSet<String>> {
+        Ok(self
+            .guard
+            .history
+            .iter()
+            .filter(|h| {
+                h.scope_id == scope_id
+                    && h.entry_kind == "change"
+                    && h.record.get("kind").and_then(Value::as_str) == Some("removeObservation")
+            })
+            .filter_map(|h| h.record.get("observationId").and_then(Value::as_str))
+            .filter(|id| observation_ids.iter().any(|wanted| wanted == id))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn lifetime_origins(
+        &mut self,
+        scope_id: &str,
+        lifetimes: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>> {
+        let incarnations: HashSet<&str> = lifetimes.values().map(String::as_str).collect();
+        let mut first: BTreeMap<String, CaptureOrigin> = BTreeMap::new();
+        for change in self.observation_changes(scope_id) {
+            let text = |key: &str| change.record.get(key).and_then(Value::as_str);
+            let (Some(id), Some(incarnation)) = (text("observationId"), text("incarnation")) else {
+                continue;
+            };
+            if !lifetimes.contains_key(id)
+                || !incarnations.contains(incarnation)
+                || first.contains_key(incarnation)
+            {
+                continue;
+            }
+            let mut origin = self.origin(scope_id, change.revision, id);
+            origin.incarnation = Some(incarnation.to_owned());
+            first.insert(incarnation.to_owned(), origin);
+        }
+        Ok(first.into_values().collect())
+    }
+
+    async fn membership_origins(
+        &mut self,
+        scope_id: &str,
+        tokens: &BTreeMap<String, String>,
+    ) -> StoreResult<Vec<CaptureOrigin>> {
+        let ids: HashSet<&str> = tokens.values().map(String::as_str).collect();
+        let mut first: BTreeMap<String, CaptureOrigin> = BTreeMap::new();
+        for change in self.observation_changes(scope_id) {
+            let Some(id) = change.record.get("observationId").and_then(Value::as_str) else {
+                continue;
+            };
+            if !ids.contains(id) {
+                continue;
+            }
+            let members = change.record.get("memberships").and_then(Value::as_array);
+            for member in members.into_iter().flatten() {
+                let Some(token) = member.get("token").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !tokens.contains_key(token) || first.contains_key(token) {
+                    continue;
+                }
+                let mut origin = self.origin(scope_id, change.revision, id);
+                origin.membership = Some(member.clone());
+                first.insert(token.to_owned(), origin);
+            }
+        }
+        Ok(first.into_values().collect())
     }
 
     async fn preview_attempts(

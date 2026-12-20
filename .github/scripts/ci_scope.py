@@ -37,6 +37,7 @@ def scope(paths, event="pull_request"):
         if path.startswith(("engineering/", ".github/reviewer/")) or path in {
             "AGENTS.md", "SECURITY.md", ".github/REVIEW.md", ".github/VERIFYING.md",
             ".github/PR_REVIEW_POLICY.md", ".github/RELEASING.md", ".github/pull_request_template.md",
+            ".github/CODEOWNERS",
         }:
             continue
         if path.startswith("docs-tests/") or path in {"README.md", "CONTRIBUTING.md"}:
@@ -73,7 +74,9 @@ def scope(paths, event="pull_request"):
             return ALL
         elif path.startswith("crates/struct-api/"):
             selected.update(("rust", "stores", "licenses", "cli"))
-        elif path.startswith("crates/"):
+        elif path.startswith("crates/") or path == "Cargo.lock":
+            # sdks/native/native is its own workspace with its own lock, so the root lock
+            # reaches only the crates' suites.
             selected.update(("rust", "stores", "licenses"))
         elif path.startswith("image/"):
             selected.update(("stores", "licenses"))

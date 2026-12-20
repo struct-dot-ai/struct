@@ -992,6 +992,7 @@ fn change<'a>(
 ) -> MonitorChange<'a> {
     MonitorChange {
         expected,
+        expected_updated_at: None,
         changed,
         groups: None,
         retire_holds: false,
@@ -1248,6 +1249,28 @@ async fn an_update_writes_what_the_api_owns_and_keeps_what_the_evaluator_wrote()
             .await
             .unwrap(),
         MonitorChanged::Changed
+    ));
+    // A change naming the updatedAt its caller read is refused once the monitor was saved since,
+    // even when no authoring column moved; at the stored updatedAt it applies.
+    let held_at = |at_time, changed| MonitorChange {
+        expected_updated_at: Some(at_time),
+        ..change(&same, changed, at(42))
+    };
+    let mut described = same.clone();
+    described.description = Some("named".into());
+    assert!(matches!(
+        store
+            .update_monitor("m1", held_at(at(41), described))
+            .await
+            .unwrap(),
+        MonitorChanged::Changed
+    ));
+    assert!(matches!(
+        store
+            .update_monitor("m1", held_at(at(42), same.clone()))
+            .await
+            .unwrap(),
+        MonitorChanged::Updated(_)
     ));
     // Another live monitor's name is taken; an unknown monitor is not found.
     let mut clash = same.clone();

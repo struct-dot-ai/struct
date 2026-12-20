@@ -356,6 +356,7 @@ fn publisher(key_id: &str) -> Publisher {
         actor: ObservationActor::key(key_id),
         key_id: key_id.into(),
         api_key: false,
+        restriction: None,
     }
 }
 

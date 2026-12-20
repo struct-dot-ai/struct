@@ -65,10 +65,10 @@ to, silencing it, and resolving or re-sending its firings stay open.
 | `POST /monitors/` | `monitors:write` | Creates a monitor: validates the body, admits a condition (decodes it, refuses what the evaluator cannot run, derives its window, cadence, group keys and threshold copy, and stores its canonical document), refuses one Struct can't check (this server's own refusal, below), holds it to the policy limits on what one check may read and, when it is enabled, runs one real check of it (below), checks the webhook addresses and the notification groups it attaches, and saves it with its first check jittered within a minute | reads `monitors`, `notification_groups`, ClickHouse; writes `monitors` | Returns 422 if `noDataThresholdSeconds` exceeds 2147483647. |
 | `GET /monitors/` | `monitors:read` | Lists live monitors, newest first; `q` keeps those whose name, description or targeted service contains it. With `include_review_reasons=true` each monitor's `reviewReasons` says why it may need a look, from stored facts only: 20 or more firings started in the last 7 days (`fired_often`), unhealthy for 3 days or more (`cannot_run`), a message failed for good or given up on in the last 7 days (`delivery_failed`), on, 90 days old and silent for 90 days (`quiet`), off and unchanged for 14 days (`off`); without it they are null | `monitors`, `monitor_anomaly_band_trainings`, `monitor_firings` | |
 | `GET /monitors/{monitor_id}` | `monitors:read` | One live monitor | `monitors` | |
-| `PUT /monitors/{monitor_id}` | `monitors:write` | Changes a monitor, turns it on or off. A changed condition is admitted again, refused when Struct can't check it, and held to the policy limits; an update that changes what an enabled monitor reads, or turns it back on, runs one real check before anything is written, and is refused with `409 monitor_changed_during_check` when another write changed the monitor meanwhile. Turning it off closes its open firings and queues each announced firing's all-clear | `monitors`, `notification_groups`, `monitor_firings`, `monitor_notifications`, `monitor_anomaly_bands`, `monitor_row_cursors`, ClickHouse; writes `monitors`, `monitor_firings`, `monitor_delivery` | Returns 422 if `noDataThresholdSeconds` exceeds 2147483647. |
+| `PUT /monitors/{monitor_id}` | `monitors:write` | Changes a monitor, turns it on or off. A changed condition is admitted again, refused when Struct can't check it, and held to the policy limits; an update that changes what an enabled monitor reads, or turns it back on, runs one real check before anything is written, and is refused with `409 monitor_changed_during_check` when another write changed the monitor meanwhile. With `expectedUpdatedAt`, a monitor changed since it was read is refused with 409 and nothing is saved; the store compares it again when it saves, under the same lock as the save. Turning it off closes its open firings and queues each announced firing's all-clear | `monitors`, `notification_groups`, `monitor_firings`, `monitor_notifications`, `monitor_anomaly_bands`, `monitor_row_cursors`, ClickHouse; writes `monitors`, `monitor_firings`, `monitor_delivery` | Returns 422 if `noDataThresholdSeconds` exceeds 2147483647. |
 | `DELETE /monitors/{monitor_id}` | admin | Soft-deletes a monitor after closing its open firings and queueing their all-clears | as `PUT`, and sets `deleted_at` | |
 | `POST /monitors/{monitor_id}/silence` | admin | Mutes a monitor until a time | writes `monitor_silences`, `monitors.silenced_until` | |
-| `DELETE /monitors/{monitor_id}/silence` | admin | Ends every active silence | `monitor_silences`, `monitors` | |
+| `DELETE /monitors/{monitor_id}/silence` | admin | Ends every active silence; `ended` says whether this call ended one | `monitor_silences`, `monitors` | |
 | `GET /monitors/templates` | `monitors:read` | The template catalog and its create-form defaults: Struct's own (`src/routes/monitors_catalog.json`, excluding `deprecated_model_usage`), or the one the server is given (`App::with_monitor_catalog`) | none | |
 | `GET /monitors/presets` | admin | The condition presets, their versions and forms, from the same catalog (Struct's has no `deprecated_model_usage` preset) | none | |
 | `POST /monitors/presets/expand` | admin | Expands a preset's form into the condition a monitor stores; a threshold of NaN or an infinity is refused (`400 invalid_preset`), and so is a preset the catalog doesn't list, naming the ones it does | none | Returns 422 for a JSON number outside the supported range, such as `1e309`. |
@@ -322,7 +322,7 @@ immediately by a resolve with the same `dedup_key`. See `tests/group_test_sends.
 | `POST /telemetry/metric-labels` | `telemetry:read` | One metric's labels over a window and a filter, each with its distinct values in the rolled-up hours; with `valuesOf`, that label's most common values | ClickHouse: `metric_series_1h`, `rollup_refreshes`, `metrics_*` | |
 | `GET /telemetry/guide` | `telemetry:read` | The Struct QL guide, or one worked example | none | |
 | `GET /telemetry/sessions/filter-options` | admin | Distinct session filter values (`agent_name`, `model`, `tool`, `provider`, span and resource `struct.metadata.*` keys and values) ordered by frequency | ClickHouse: `traces` | |
-| `POST /telemetry/query` | `telemetry:read` | Checks a Struct QL query document, runs it, and says how it read | ClickHouse: the views, the typed Observation views, the rollups and the rollup catalog; the Observation encodings | The server ignores the optional `dashboard` field. |
+| `POST /telemetry/query` | `telemetry:read` | Checks a Struct QL query document, runs it, and says how it read | ClickHouse: the views, the typed Observation views, the rollups and the rollup catalog; the Observation encodings | The route ignores the optional `dashboard` field; the dashboard-read operation honours it (below). |
 
 **The reader** decides where every read goes (`store::telemetry::TelemetryReader`). Its read scope
 (`TelemetryReader::scope`: the database the views are read in and that the reads naming a database
@@ -367,7 +367,8 @@ from the start of its first read. Another request can recheck after 2 seconds or
 whichever comes first. This never advances a coverage end or changes which dimensions or source
 semantics are allowed. A different overflow or coverage answer before a refusal disqualifies the
 old catalog. With no verified coverage, a refusal gives no rollups and the next request tries
-again. Other failures and invalid catalogs still give no rollups for 60 seconds.
+again. Other failures and invalid catalogs still give no rollups for 60 seconds. A read under a
+dashboard read budget shares no read of the catalog (the dashboard-read operation, below).
 
 **The guide** (`src/routes/condition_guide.json`) derives its version from the served text.
 The installation supplies no named sets, so `topic=named_set` returns an unknown-topic error.
@@ -472,8 +473,52 @@ reads that name a database name the configured one. Row estimates and the histor
 budgets measured with the server's clock.
 
 The query route ignores `dashboard` regardless of its shape. Name checks, row estimates and
-request budgets still apply. The server does not widen the step or add dashboard-specific
+request budgets still apply. The route does not widen the step or add dashboard-specific
 plan fields. `budgetStop` and `stepWidened` remain null.
+
+**The dashboard-read operation.** `routes::answer_dashboard_read` answers the same request with the
+mark honoured, for a caller that has a reader for dashboard reads. It checks the request as the
+route does, and the mark too: null, or an object of an `id` and an optional `panel`, each a text of
+1 to 200 characters without NUL, and no other key. Its problems come in the model's order, then each
+other key in the order it was sent; beside variables they are listed without the values sent. A
+request without a mark is answered as the route answers it. A marked read differs in these ways:
+
+- its name lookups start, but none is waited for: a name whose lookup hasn't answered yet is
+  `pending` in `namesUnchecked`, and the read runs anyway;
+- its run's own reads go through the reader the caller gives, which must read the telemetry's own
+  scope (another is refused with a 500 before any read), under the read budget the caller gives
+  (`struct_ql::limits::ReadBudget`). Each statement stops at the budget's seconds, a traces or logs
+  statement also at its rows read, and the whole read stops its call seconds after the caller says it
+  started, the rollup catalog read and the waits for room included. It waits for room at its login's
+  query cap only while those seconds still leave a whole statement. The standard budget,
+  `DASHBOARD_READ_BUDGET`, is 10 seconds and 10,000,000 rows a statement and 15 seconds in all, so at
+  most 5 seconds of waiting. A budget whose seconds or rows aren't positive is refused with a 500
+  before any read, since ClickHouse takes a limit of 0 for none;
+- a time series with more than 1,500 buckets per series is read at the finest wider step of the
+  heatmap's ladder that fits, and `stepWidened` says which;
+- a read the budget stopped answers 200 with `error` and `budgetStop` (`telemetry_query_over_budget`,
+  the limit, `rows` or `time`, and the same message, naming the budget's numbers), and a plan of every
+  read it planned before the stop, also when the stop came at the Observation encodings' version read
+  after its reads. A run that raised straight after a statement the budget stopped is answered as
+  that stop; a raise after anything else is the document's to fix (`ok: false`), as for a read
+  without a mark;
+- no row estimate runs, so every `estimatedRows` is null. The plan adds `readRows`, the rows
+  ClickHouse reported the run's reads read (null when none reported any), and on each entry that read
+  a rollup `rollupsFrom`, from when the rollups it read hold its query's data
+  (`struct_ql::rollups::rollups_from`).
+
+The rollup catalog, the name lookups and the first hour each rollup holds are read by the
+telemetry's own reader, with its caches. Their statements carry the budget's limits: a cold
+catalog's three statements and the first-hour reads stop at the budget's seconds, cut to what is
+left of the call, and at its rows, whatever the read's signal, and none is sent with less than a
+second left. A kept catalog, before its recheck, answers a marked read with no statement. Otherwise
+the marked read reads the catalog itself: no other request joins its reads, and it joins none. A
+catalog read the budget stops, at ClickHouse's time or rows or at the call's end, is the read's
+stop, with a plan of no read, and keeps nothing, so the next request reads the catalog again. A
+whole read is kept for every request after it. `tests/telemetry_dashboard_read.rs` covers the mark's
+checks, the budget's stops and words under two budgets, a cold catalog's limits, stops and what it
+keeps, the wait for room each budget leaves, the wider step, `readRows` and `rollupsFrom`, and that
+a read without a mark is answered as the route answers it.
 
 **Dashboard variables.** A request that carries `variables` beside `document`, even an empty list,
 binds selections into the filters before validation (`struct_ql::dashboards::variables`).
@@ -564,8 +609,11 @@ minute, and the last takes the rest when that is at most half as wide again, so 
 3 GB. The time ClickHouse says the estimate took, planning the same statements without reading
 data, is that planning time. Subtract the estimate's planning time before calculating time per row.
 If the window's elapsed time after subtracting planning time is no greater than that planning time, ignore its timing sample.
-When every sample so far is ignored and less than a window's 6 seconds is left, the next window is
-still no wider than the time left allows at the pace the timed windows took, planning included.
+When every timing sample is ignored, ordinary windows still use elapsed time, including planning, to
+target 6 seconds or half the remaining budget, whichever is less. A rest-of-range read chosen
+because its estimated row count is small is read at once only if the estimate's planning time plus
+the first window's time past planning, scaled to the rest's rows, fits that target; otherwise it
+uses the same fallback. The minute floor and remainder slack still apply.
 An estimate ClickHouse doesn't give leaves the walk sizing from the summaries alone. Without the
 estimate's time, a window narrower than the last, as when the time left runs down, is sized by a
 fixed cost and a rate drawn through the narrowest and widest windows the walk timed, so the
