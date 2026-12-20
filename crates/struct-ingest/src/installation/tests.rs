@@ -1364,3 +1364,114 @@ async fn gzip_bodies_either_side_of_the_inline_sizes_arrive_whole_or_are_refused
         crate::limits::MAX_CONCURRENT_GZIP_BODIES
     );
 }
+
+/// Wait until `state` has `free` batch-check permits, at most 5 s.
+async fn until_check_permits(state: &Ingest<Installation>, free: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while state.native_check_permits.available_permits() != free {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} free check permits, want {free}",
+            state.native_check_permits.available_permits()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_configured_number_of_blocking_checks_admits_that_many_and_recovers_after_hang_ups() {
+    const CHECKS: usize = 12;
+    let unconfigured = installation(&accepting_collector().await, 64).await;
+    assert_eq!(
+        unconfigured.state.native_check_permits.available_permits(),
+        native_batches::BLOCKING_CHECKS
+    );
+
+    let collector = accepting_collector().await;
+    let (queue, mut records) = in_process::channel(64 * 1024 * 1024, Duration::from_millis(200));
+    let sink = Sink::CollectorAndBatches {
+        http_client: http_client(),
+        collector_url: collector.uri(),
+        batches: Arc::new(queue),
+    };
+    let gate = Arc::new(native_batches::CheckGate::default());
+    let mut state = Ingest::new(
+        Installation::new(Arc::new(InMemoryKeys::new([KEY]))),
+        sink,
+        Definitions::new(definitions(), None),
+        64,
+        true,
+    )
+    .with_blocking_checks(CHECKS);
+    state.native_check_gate = Some(gate.clone());
+    let state = Arc::new(state);
+    native_batches::check_topic(
+        state.sink.batch_queue().unwrap().as_ref(),
+        &state.native_topic_ready,
+    )
+    .await;
+    let app = router(state.clone());
+    let large = native_batch(4_000);
+    assert!(
+        large.len() > native_batches::INLINE_CHECK_MAX_BYTES && large.len() <= 1024 * 1024,
+        "{} bytes",
+        large.len()
+    );
+    let request = |body: Vec<u8>| {
+        post(
+            BATCHES_PATH,
+            "application/octet-stream",
+            &[("x-struct-ingest-key", KEY)],
+            body,
+        )
+    };
+
+    // Twelve large batches hold every permit at the gate.
+    let held: Vec<_> = (0..CHECKS)
+        .map(|_| tokio::spawn(app.clone().oneshot(request(large.clone()))))
+        .collect();
+    until_check_permits(&state, 0).await;
+
+    // The thirteenth is answered at once, retryably.
+    let busy = app.clone().oneshot(request(large.clone())).await.unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()[ERROR_HEADER], "check_busy");
+    assert_eq!(busy.headers()["retry-after"], "2");
+    // A small batch is checked inline and needs no permit.
+    let small = app.clone().oneshot(request(native_batch(1))).await.unwrap();
+    assert_eq!(small.status(), StatusCode::ACCEPTED);
+
+    // Senders that hang up do not free their permits: the checks still own them.
+    for sender in &held {
+        sender.abort();
+    }
+    for sender in held {
+        assert!(sender.await.unwrap_err().is_cancelled());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state.native_check_permits.available_permits(), 0);
+
+    // Once the checks end, every permit comes back and a fresh large batch is accepted.
+    gate.open();
+    until_check_permits(&state, CHECKS).await;
+    let fresh = app.clone().oneshot(request(large.clone())).await.unwrap();
+    assert_eq!(fresh.status(), StatusCode::ACCEPTED);
+
+    // A malformed large batch is refused, queues nothing, and gives its permit back.
+    let malformed = app
+        .clone()
+        .oneshot(request(large[..large.len() - 1].to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    until_check_permits(&state, CHECKS).await;
+
+    // Only the small batch and the fresh one were queued; the hung-up senders queued nothing.
+    let mut queued = Vec::new();
+    while let Some(record) = records.try_recv() {
+        queued.push(record.body().len());
+    }
+    assert_eq!(queued, vec![native_batch(1).len(), large.len()]);
+    let (_, _, check_busy, _) = state.native_waiting.take();
+    assert_eq!(check_busy, 1);
+}

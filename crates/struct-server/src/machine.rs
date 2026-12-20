@@ -9,15 +9,17 @@
 //! | Queue of Observation batches | 32 MiB | 1/64 of memory | 1/32 of memory | 64 MiB |
 //! | Requests in flight | 32 | | 1/32 of memory at 2 MiB (the largest body read) each | 64 |
 //! | Gzip bodies at once | 4 | | 1/16 of memory at 34 MiB each | 8 |
-//! | All-native batches checked at once | 2 | | | 4 |
+//! | All-native (`SOC2`) batches checked at once | 2 | | | 4 |
 //!
 //! On 8 cores and 32 GiB that is a 512 MiB queue, 256 requests, 32 gzip bodies and 16 batch
 //! checks. On 2 cores and 8 GiB it is 128 MiB, 64, 8 and 4.
 //!
-//! A batch larger than 16 KiB is checked on the blocking pool and holds one batch check, with its
-//! batch of at most 1 MiB, until the check ends; one more gets a retryable `503`. The check takes
-//! microseconds of CPU, but while ClickHouse merges on the same cores it can wait far longer for a
-//! thread and a core, so two a core keep short stalls from refusing batches. At most 2 MiB a core.
+//! An all-native (`SOC2`) batch larger than 16 KiB is checked on the blocking pool and holds one
+//! batch check, with its batch of at most 1 MiB, until the check ends; one more gets a retryable
+//! `503`. Compact (`SOC1`) batches take gzip-body places instead. The check takes microseconds of
+//! CPU, but while ClickHouse merges on the same cores it can wait far longer for a thread and a
+//! core, so two a core keep short stalls from refusing batches. The batches held come to at most
+//! max(4, 2 × cores) MiB.
 //!
 //! The queue rides out a stall of the writer: a full queue answers `503`, and the consumer keeps a
 //! batch charged to the queue until all its required writes finish, including OTLP requests and
