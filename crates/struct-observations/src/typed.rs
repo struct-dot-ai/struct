@@ -586,6 +586,40 @@ pub enum Layout {
     Tail,
 }
 
+/// Whether the typed tables a writer inserts into have the tail columns, which migration 0042
+/// adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TailColumns {
+    /// The tables have them: records of up to [`MAX_FIELDS`] fields are written.
+    #[default]
+    Available,
+    /// The tables predate them: as before the tail existed, a record of more than
+    /// [`HEAD_FIELDS`] fields is `signature_mismatch`, and no insert names a tail column.
+    Absent,
+}
+
+static TAIL_COLUMNS_ABSENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set, for this process, whether the tables have the tail columns. A writer whose tables have not
+/// run migration 0042 sets [`TailColumns::Absent`] once at startup; the default is
+/// [`TailColumns::Available`].
+pub fn set_tail_columns(columns: TailColumns) {
+    TAIL_COLUMNS_ABSENT.store(
+        columns == TailColumns::Absent,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// What [`set_tail_columns`] last set, [`TailColumns::Available`] by default.
+pub fn tail_columns() -> TailColumns {
+    if TAIL_COLUMNS_ABSENT.load(std::sync::atomic::Ordering::Relaxed) {
+        TailColumns::Absent
+    } else {
+        TailColumns::Available
+    }
+}
+
 /// The tail columns, after every other column of a `Tail` insert.
 pub const TAIL_COLUMNS: [(&str, &str); 5] = [
     ("TailStates", "Array(UInt8)"),
@@ -1084,6 +1118,15 @@ fn plan_layout(
     };
     if !(0..count).any(&wide) {
         return head(&|index| measure(index, Layout::Head));
+    }
+    if tail_columns() == TailColumns::Absent {
+        return head(&|index| {
+            if wide(index) {
+                None
+            } else {
+                measure(index, Layout::Head)
+            }
+        });
     }
     let tail = plan_inserts(
         header(Layout::Tail),

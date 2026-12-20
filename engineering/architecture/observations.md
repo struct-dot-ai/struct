@@ -490,3 +490,18 @@ are stored again, as [the upgrade guide](../../docs/self-hosting/backups-and-upg
 See `without_a_combiner_wide_event_batches_are_resent_whole_in_the_same_bytes`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+A writer whose tables have not yet run migration 0042 calls
+`struct_observations::typed::set_tail_columns(TailColumns::Absent)` once at startup, as a reader
+of those tables does in `struct-ql`. It then writes as before the tail existed: an event or span
+contribution of more than eight fields is refused alone as `signature_mismatch` and
+dead-lettered, the records beside it are stored in the head layout and their batch is acknowledged,
+and no insert names a tail column. Without the setting, such a writer would name the tail columns,
+ClickHouse would refuse every attempt of that insert, and the batch would never be acknowledged.
+The default is `TailColumns::Available`.
+
+See `records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_columns` and,
+against ClickHouse at migrations 0001 to 0041,
+`before_the_tail_columns_a_wide_event_is_dead_lettered_and_its_batch_acknowledged`.
+
+Verified by: [tail_columns_absent.rs](../../crates/struct-observations/tests/tail_columns_absent.rs)
