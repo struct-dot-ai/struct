@@ -97,6 +97,9 @@ Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 From ClickHouse 26.x a MergeTree table builds column statistics while it merges parts. After the
 migrations the runner sets `auto_statistics_types = ''` on `observation_events` where the server
 knows the setting and the table's settings don't already name it, so an operator's choice is kept.
+It does so only on `MergeTree` and `ReplicatedMergeTree`, the engines it was tested on; on any other,
+such as ClickHouse Cloud's `SharedMergeTree`, it leaves the table alone and logs it, and the operator
+sets the setting.
 ClickHouse 25.8 doesn't know the setting and builds no such statistics; there the runner changes
 nothing. The setting only saves CPU, so it runs outside the migration lock, after the lock is
 released, as a best-effort step: the statement is the same however often or concurrently it is sent,

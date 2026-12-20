@@ -115,9 +115,11 @@ statistics. A table whose settings already name `auto_statistics_types` is left 
 operator can choose otherwise. No migration rewrites existing data: an existing installation gets
 the setting at its next start, parts already written keep the statistics they have, and a merge
 drops them from the part it writes. Until then the planner still uses the statistics of the parts
-that have them. The setting is changed the same way on every MergeTree engine: it was tested on
-`MergeTree` and on `ReplicatedMergeTree` with ClickHouse Keeper, and not on ClickHouse Cloud's
-`SharedMergeTree`. Switching the statistics off only saves CPU, so it runs after the migration
+that have them. The setting is changed only on `MergeTree` and `ReplicatedMergeTree`, the engines it
+was tested on (the second with ClickHouse Keeper). On any other engine, such as ClickHouse Cloud's
+`SharedMergeTree`, the runner leaves the table alone and logs it at info level: there the operator
+sets the setting on the table, for example
+`ALTER TABLE observation_events MODIFY SETTING auto_statistics_types = ''`. Switching the statistics off only saves CPU, so it runs after the migration
 lock is released, takes no lock, and never stops a start. The statement sets the same value however
 often or concurrently it is sent, and every start checks the table again. When the change fails
 or goes unconfirmed (ClickHouse refuses it, as for a login that may not change the table's

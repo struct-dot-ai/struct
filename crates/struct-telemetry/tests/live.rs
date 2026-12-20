@@ -9,7 +9,9 @@
 //! Use a server of your own that nothing else needs: each test creates a database named
 //! `struct_live_<test>` and drops it, before and after.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
@@ -39,6 +41,95 @@ fn runner(database: &str, lock: LockSettings) -> Runner {
         lock,
     })
     .unwrap()
+}
+
+/// A runner that reaches the test server through `endpoint`.
+fn runner_through(endpoint: &str, database: &str) -> Runner {
+    Runner::new(Config {
+        connection: Connection {
+            endpoint: endpoint.to_string(),
+            ..connection()
+        },
+        database: database.to_string(),
+        lock: LockSettings::default(),
+    })
+    .unwrap()
+}
+
+/// A stand-in in front of the test server that holds each statement switching automatic
+/// statistics off until `parties` of them have arrived, or `hold` has passed, and then sends it on.
+/// Everything else passes straight through.
+struct StatisticsBarrier {
+    endpoint: String,
+    /// The statements switching automatic statistics off that it received.
+    seen: Arc<AtomicUsize>,
+    /// Those it held until all `parties` had arrived.
+    together: Arc<AtomicUsize>,
+}
+
+async fn statistics_barrier(parties: usize, hold: Duration) -> StatisticsBarrier {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = connection()
+        .endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let barrier = Arc::new(tokio::sync::Barrier::new(parties));
+    let (seen, together) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counts = (seen.clone(), together.clone());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let (barrier, (seen, together)) = (barrier.clone(), counts.clone());
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                });
+                let marker = b"MODIFY SETTING auto_statistics_types";
+                let (mut recent, mut chunk) = (Vec::new(), [0u8; 8192]);
+                loop {
+                    let n = match from_client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    recent.extend_from_slice(&chunk[..n]);
+                    if recent.windows(marker.len()).any(|w| w == marker) {
+                        recent.clear();
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        if tokio::time::timeout(hold, barrier.wait()).await.is_ok() {
+                            together.fetch_add(1, Ordering::SeqCst);
+                        }
+                    } else {
+                        let older = recent.len().saturating_sub(marker.len());
+                        recent.drain(..older);
+                    }
+                    if to_server.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = to_server.shutdown().await;
+            });
+        }
+    });
+    StatisticsBarrier {
+        endpoint,
+        seen,
+        together,
+    }
+}
+
+/// `observation_events`' rows.
+async fn events(database: &str) -> u64 {
+    count(&format!(
+        "SELECT count() AS n FROM {database}.observation_events"
+    ))
+    .await
 }
 
 /// A fresh database for one test.
@@ -398,22 +489,48 @@ async fn runners_started_together_apply_each_migration_once() {
     let statistics = builds_statistics().await;
     statistics_switched_off_together(&database, &reports, statistics).await;
 
-    // At the head, with the statistics setting reset, all three send their statistics change
-    // outside the lock, at about the same time.
+    // At the head, with rows stored and the statistics setting reset, each of three runners
+    // finds the setting unset, and a stand-in holds each one's change until all three have sent
+    // theirs: the three changes reach ClickHouse together, outside the lock.
     if statistics {
+        clickhouse()
+            .execute(
+                &format!(
+                    "INSERT INTO {database}.observation_events (ServiceName, EncodingId, Timestamp) \
+                     VALUES ('checkout', 1, now64(9)), ('checkout', 2, now64(9)), \
+                     ('billing', 1, now64(9))"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
         let reset = format!(
             "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
         );
         clickhouse().execute(&reset, &[]).await.unwrap();
+        let barrier = statistics_barrier(3, statistics::WAIT / 2).await;
         let (a, b, c) = (
-            runner(&database, LockSettings::default()),
-            runner(&database, LockSettings::default()),
-            runner(&database, LockSettings::default()),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
         );
+        let started = Instant::now();
         let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+        let elapsed = started.elapsed();
         let reports = [a.unwrap(), b.unwrap(), c.unwrap()];
-        assert!(reports.iter().all(|report| report.applied.is_empty()));
+        assert_eq!(barrier.seen.load(Ordering::SeqCst), 3, "{reports:?}");
+        assert_eq!(
+            barrier.together.load(Ordering::SeqCst),
+            3,
+            "the three changes were held until all three had been sent"
+        );
+        assert!(elapsed < statistics::WAIT, "{elapsed:?}");
+        for report in &reports {
+            assert!(report.applied.is_empty(), "{report:?}");
+            assert_eq!(report.statistics_off, statistics::TABLES, "{report:?}");
+        }
         statistics_switched_off_together(&database, &reports, true).await;
+        assert_eq!(events(&database).await, 3);
 
         // An operator's explicit choice is left alone by all three.
         clickhouse()
@@ -426,16 +543,19 @@ async fn runners_started_together_apply_each_migration_once() {
             )
             .await
             .unwrap();
+        let barrier = statistics_barrier(3, statistics::WAIT / 2).await;
         let (a, b, c) = (
-            runner(&database, LockSettings::default()),
-            runner(&database, LockSettings::default()),
-            runner(&database, LockSettings::default()),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
         );
         let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
         for report in [a.unwrap(), b.unwrap(), c.unwrap()] {
             assert!(report.statistics_off.is_empty() && report.statistics_kept.is_empty());
         }
+        assert_eq!(barrier.seen.load(Ordering::SeqCst), 0, "no change was sent");
         assert_eq!(statistics_setting(&database).await, (true, false));
+        assert_eq!(events(&database).await, 3);
     }
     assert_eq!(records(&database).await, every_migration().len() as u64);
     assert_eq!(

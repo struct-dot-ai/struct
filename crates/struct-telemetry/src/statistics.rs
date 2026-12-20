@@ -29,6 +29,10 @@ pub const TABLES: [&str; 1] = ["observation_events"];
 
 const SETTING: &str = "auto_statistics_types";
 
+/// The engines the setting is changed on, the ones it was tested on. On any other, such as
+/// ClickHouse Cloud's `SharedMergeTree`, the operator sets it.
+const ENGINES: [&str; 2] = ["MergeTree", "ReplicatedMergeTree"];
+
 /// How long the runner waits for each statement of this step before it gives up on it.
 pub const WAIT: Duration = Duration::from_secs(10);
 
@@ -40,12 +44,18 @@ const UNKNOWN_SETTING: u32 = 115;
 #[derive(Debug, Deserialize)]
 struct Table {
     name: String,
+    engine: String,
     engine_full: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct Known {
     n: u64,
+}
+
+/// Whether the setting is changed on tables of `engine`.
+fn tested(engine: &str) -> bool {
+    ENGINES.contains(&engine)
 }
 
 /// Whether a table's settings leave automatic statistics to the server's default.
@@ -120,7 +130,7 @@ pub async fn missing(clickhouse: &ClickHouse, database: &str) -> Result<Vec<Stri
     let tables: Vec<Table> = clickhouse
         .rows(
             &format!(
-                "SELECT name, engine_full FROM system.tables \
+                "SELECT name, engine, engine_full FROM system.tables \
                  WHERE database = {} AND name IN ({}) ORDER BY name",
                 quote(database),
                 names.join(", ")
@@ -131,6 +141,18 @@ pub async fn missing(clickhouse: &ClickHouse, database: &str) -> Result<Vec<Stri
     Ok(tables
         .into_iter()
         .filter(|table| unset(&table.engine_full))
+        .filter(|table| {
+            let tested = tested(&table.engine);
+            if !tested {
+                tracing::info!(
+                    table = table.name,
+                    engine = table.engine,
+                    "automatic statistics are left to the operator on this engine: set \
+                     auto_statistics_types on the table to choose"
+                );
+            }
+            tested
+        })
         .map(|table| table.name)
         .collect())
 }
@@ -149,6 +171,20 @@ pub fn statement(database: &str, table: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_tested_engines_get_the_setting() {
+        assert!(tested("MergeTree"));
+        assert!(tested("ReplicatedMergeTree"));
+        for engine in [
+            "SharedMergeTree",
+            "ReplacingMergeTree",
+            "SharedReplacingMergeTree",
+            "Memory",
+        ] {
+            assert!(!tested(engine), "{engine}");
+        }
+    }
 
     #[test]
     fn a_table_that_names_no_statistics_setting_gets_one() {

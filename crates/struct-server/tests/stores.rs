@@ -2037,7 +2037,7 @@ impl At {
     fn statement(self) -> &'static str {
         match self {
             At::SettingsCheck => "FROM system.merge_tree_settings",
-            At::TablesCheck => "SELECT name, engine_full FROM system.tables",
+            At::TablesCheck => "name IN ('observation_events')",
             At::Alter => "MODIFY SETTING auto_statistics_types",
         }
     }
