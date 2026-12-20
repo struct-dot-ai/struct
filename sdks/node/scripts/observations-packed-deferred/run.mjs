@@ -394,7 +394,11 @@ async function run(name, deferred) {
   // Batches sent during shutdown arrive just after the child exits.
   await new Promise((resolve) => setTimeout(resolve, 300));
   const result = JSON.parse(/^RESULT (.*)$/m.exec(out.stdout)?.[1] ?? "null");
-  const decoded = standIn.batches.slice(fromBatch).map((batch, i) => standIn.decode(batch.body, `${name}-${deferred}-${i}`));
+  // Batches can arrive out of order: order them by their sequence in the stream.
+  const decoded = standIn.batches
+    .slice(fromBatch)
+    .map((batch, i) => standIn.decode(batch.body, `${name}-${deferred}-${i}`))
+    .sort((a, b) => (BigInt(a.sequence) < BigInt(b.sequence) ? -1 : BigInt(a.sequence) > BigInt(b.sequence) ? 1 : 0));
   const events = decoded.flatMap((batch) => batch.events ?? []).filter((e) => e.event.startsWith("deferred."));
   const reasons = {};
   for (const batch of decoded) for (const [reason, count] of Object.entries(batch.reasons ?? {})) reasons[reason] = (reasons[reason] ?? 0) + count;
