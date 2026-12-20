@@ -694,7 +694,20 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         .event_insert_bytes(0);
         assert_eq!(whole * width + last, limit);
 
-        let mut total = 0;
+        // The padding batch names another service: write its catalog rows first, so it reaches the
+        // writer as soon as the batches it fills a group with, not after a catalog insert that can
+        // take longer than the group's wait.
+        let warm = support::native_batch_for(1, &padding, 3).0;
+        let sent = queue.send("observation-batches", &[], &warm);
+        sent.await.unwrap();
+        timeout(Duration::from_secs(90), async {
+            while queue.queued_bytes() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut total = 1;
         let mut seed = 10;
         // Warm the catalogs, time an isolated batch, then exceed the cap by one batch.
         let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows), (fit, rows)];
@@ -738,7 +751,10 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
                 sleep(Duration::from_millis(250)).await;
                 assert_eq!(queue.queued_bytes(), queued);
                 assert!(queued > 0);
-                assert_eq!(fresh.clickhouse(&totals).await.trim(), "1\t1");
+                assert_eq!(
+                    fresh.clickhouse(&totals).await.trim(),
+                    format!("{total}\t{total}")
+                );
                 let active = format!(
                     "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
                      AND elapsed > 0.1 AND position(replaceAll(query, '`', ''), \
@@ -795,7 +811,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             ))
             .await;
         writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
-        let mut expected = [1, rows, rows, rows * fit, whole + 1]
+        let mut expected = [1, 1, rows, rows, rows * fit, whole + 1]
             .map(|n| format!("{n}\tNative\n"))
             .concat();
         if budget == 16 << 20 {
