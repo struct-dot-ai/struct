@@ -774,14 +774,28 @@ mod tests {
             ),
             ("traces", "customer.tier = 'pro'", false),
             ("traces", "span.name != 'charge'", false),
+            ("traces", "span.name = 'charge'", true),
+            ("traces", "span.name = ''", false),
+            (
+                "traces",
+                "span.name = 'charge' OR span.name = 'refund'",
+                false,
+            ),
+            ("traces", "#op = 'pay'", false),
+            ("traces", "#op = 'pay' AND span.name = 'charge'", true),
         ] {
             for group_by in [serde_json::json!([]), serde_json::json!(["service.name"])] {
-                let doc = serde_json::json!({
+                let mut doc = serde_json::json!({
                     "kind": "query", "version": "struct-condition/1", "result": "scalar",
                     "range": {"last": "15m"},
                     "queries": [{"name":"A", "signal":signal, "filter":filter, "aggregation":"count()",
                         "groupBy":group_by}]
                 });
+                if filter.contains("#op") {
+                    doc["derived"] = serde_json::json!([{"name": "#op", "signal": "traces",
+                        "field": "span.name", "kind": "map", "values": {"charge": "pay"},
+                        "default": "other"}]);
+                }
                 let doc = QueryDoc::from_text(&doc.to_string()).unwrap();
                 let options = QueryOptions {
                     encodings: true,

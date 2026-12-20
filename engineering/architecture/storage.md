@@ -398,8 +398,9 @@ span in the range before the narrow span name, encoding and time tests run. The 
 explicit `PREWHERE`, so such a statement is sent with `allow_reorder_prewhere_conditions = 0` and
 writes its conditions in the order they should run:
 
-- today's view tests the filter's `span.name` equality first, then the time range, then the whole
-  filter;
+- today's view tests `span.name` first only when the filter requires a positive, nonempty
+  top-level equality; it then tests the time range and the complete filter. Other filters start
+  with the time;
 - the typed relation tests the encoding first, then a span's contribution, then the filter, and
   the time range last. The primary key and partitions already limit the read to the range, so the
   row test of the time removes few rows. A span merged from several contributions keeps the time
