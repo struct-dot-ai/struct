@@ -2004,6 +2004,28 @@ def test_struct_exports_never_carry_the_hosts_otlp_headers(
     assert "orders" in receiver.metric_names
 
 
+@pytest.mark.parametrize("host_compression", ["none", "deflate", "gzip"])
+def test_struct_sends_logs_gzipped_and_other_signals_plain_whatever_the_hosts_otlp_compression(
+    sdk: StructSDK, real_otlp_export: None, monkeypatch: pytest.MonkeyPatch, host_compression: str
+) -> None:
+    receiver = _OtlpReceiver()
+    for name in ("", "TRACES_", "LOGS_", "METRICS_"):
+        monkeypatch.setenv(f"OTEL_EXPORTER_OTLP_{name}COMPRESSION", host_compression)
+    try:
+        sdk.init(ingest_key="pk-test", service_name="checkout-api", endpoint=receiver.endpoint)
+        with trace.get_tracer("host.app").start_as_current_span("charge"):
+            logging.getLogger("tests.app").warning("card declined", extra={"order_id": "ord-1"})
+        metrics.get_meter("host.app").create_counter("orders").add(1)
+        _flush(sdk)
+    finally:
+        receiver.server.shutdown()
+
+    encodings = {(path, headers.get("content-encoding")) for path, headers, _ in receiver.requests}
+    assert encodings == {("/v1/traces", None), ("/v1/logs", "gzip"), ("/v1/metrics", None)}
+    assert all(status == 200 for _, _, status in receiver.requests)
+    assert "card declined" in [lr.body.string_value for lr in receiver.logs]
+
+
 @pytest.mark.parametrize("compression", ["gzip", "deflate", "none"])
 def test_log_export_uses_its_configured_compression(
     real_otlp_export: None, monkeypatch: pytest.MonkeyPatch, compression: str
@@ -2052,8 +2074,8 @@ def test_log_export_uses_its_configured_compression(
 
 class _OtlpReceiver:
     """Local OTLP/HTTP endpoint that decodes what Struct's exporters send and,
-    like struct-ingest, answers 415 without a protobuf Content-Type. Struct
-    never compresses, so any Content-Encoding is refused too."""
+    like struct-ingest, answers 415 without a protobuf Content-Type. It reads
+    gzip bodies and refuses any other Content-Encoding."""
 
     def __init__(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

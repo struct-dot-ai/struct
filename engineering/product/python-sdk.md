@@ -178,9 +178,11 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 
 Build exporters with explicit endpoints, headers, timeout and transport settings. Ignore unrelated
 OTLP exporter environment overrides so another backend’s destinations, credentials and compression
-cannot affect these requests.
+cannot affect these requests. Compress log exports with gzip and send span and metric exports
+uncompressed, whatever the host’s `OTEL_EXPORTER_OTLP_*COMPRESSION` settings say.
 
-See the test `test_host_metric_export_env_cannot_break_full_app_setup`.
+See the tests `test_host_metric_export_env_cannot_break_full_app_setup` and
+`test_struct_sends_logs_gzipped_and_other_signals_plain_whatever_the_hosts_otlp_compression`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
 
