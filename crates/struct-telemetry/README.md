@@ -55,12 +55,12 @@ later the minute rollups store its values as `__overflow__`, and queries on it r
 
 1. It creates the database and the state table `struct_migrations` if they don't exist.
 2. If every migration is recorded there with the checksum of its file, and the deduplication
-   window (below) is in place, it changes nothing and returns.
+   window (below) is in place, it skips steps 3 and 4, takes no lock, and goes on to step 5.
 3. Otherwise it takes the lock, reads the state again, and applies each missing migration in
    order, statement by statement, then records it with its file's SHA-256.
 4. It sets the deduplication window where it is missing, and releases the lock.
 5. Then, without the lock, it switches automatic statistics off on `observation_events` where
-   the server builds them (below). That step never fails the run.
+   the server builds them (below). That step never fails the run; a stop abandons it at once.
 
 It refuses, before changing anything, a database that records a migration whose file has since
 changed, a migration this binary doesn't have (a newer Struct applied it), or a gap.

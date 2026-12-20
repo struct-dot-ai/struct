@@ -2035,6 +2035,8 @@ enum Loss {
     Gateway,
     /// Hold it for a minute, then close the connection without sending it.
     Stall,
+    /// Hold the next look at `system.merge_tree_settings` the same way.
+    StallCheck,
 }
 
 /// A stand-in for ClickHouse over plain HTTP/1.1, one request per connection, that applies
@@ -2078,14 +2080,21 @@ async fn lossy_clickhouse(loss: Arc<Mutex<Loss>>) -> String {
                 }
                 let body = request[header_end..header_end + length].to_vec();
                 let sql = String::from_utf8_lossy(&body).to_string();
-                let this = if sql.contains("MODIFY SETTING auto_statistics_types") {
-                    std::mem::replace(&mut *loss.lock().unwrap(), Loss::None)
-                } else {
-                    Loss::None
+                let this = {
+                    let mut loss = loss.lock().unwrap();
+                    let applies = match *loss {
+                        Loss::StallCheck => sql.contains("system.merge_tree_settings"),
+                        _ => sql.contains("MODIFY SETTING auto_statistics_types"),
+                    };
+                    if applies {
+                        std::mem::replace(&mut *loss, Loss::None)
+                    } else {
+                        Loss::None
+                    }
                 };
                 match this {
                     Loss::Request => return,
-                    Loss::Stall => {
+                    Loss::Stall | Loss::StallCheck => {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                         return;
                     }
@@ -2150,7 +2159,7 @@ async fn lossy_clickhouse(loss: Arc<Mutex<Loss>>) -> String {
 /// A start whose statistics `ALTER` loses its reply, never reaches ClickHouse, gets a gateway's
 /// 502 or no answer at all still finishes: the statistics step takes no lock and its failure only
 /// warns. No lock is left, the ledger is unchanged, and the next start finds the setting in place
-/// or applies it.
+/// or applies it. A stop while the check or the change waits for its answer ends the start at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
 async fn a_start_whose_statistics_change_fails_in_any_way_still_finishes() {
@@ -2234,6 +2243,51 @@ async fn a_start_whose_statistics_change_fails_in_any_way_still_finishes() {
         .unwrap();
         assert_eq!(fresh.clickhouse(&setting).await.trim(), "1", "{case:?}");
         assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{case:?}");
+    }
+    // A stop while the statistics check or change waits for its answer ends the start at once.
+    for case in [Loss::StallCheck, Loss::Stall] {
+        fresh
+            .clickhouse(&format!(
+                "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
+            ))
+            .await;
+        *loss.lock().unwrap() = case;
+        let (ask, asked) = tokio::sync::watch::channel(false);
+        let starting = {
+            let clickhouse = lossy.clickhouse.clone();
+            tokio::spawn(async move {
+                migrate_clickhouse(
+                    &clickhouse,
+                    Duration::from_secs(60),
+                    lock_wait,
+                    &Stopping::new(asked),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        };
+        let held = Instant::now();
+        while *loss.lock().unwrap() != Loss::None {
+            assert!(held.elapsed() < Duration::from_secs(20), "{case:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked_at = Instant::now();
+        ask.send(true).unwrap();
+        assert_eq!(
+            starting.await.unwrap(),
+            Err("a stop was asked for before the start finished".to_string()),
+            "{case:?}"
+        );
+        let took = asked_at.elapsed();
+        assert!(took < Duration::from_millis(500), "{case:?}: {took:?}");
+        assert_eq!(fresh.clickhouse(&setting).await.trim(), "0", "{case:?}");
+        assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{case:?}");
+        assert_eq!(fresh.clickhouse(&ledger).await, recorded, "{case:?}");
+        migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+            .await
+            .unwrap();
+        assert_eq!(fresh.clickhouse(&setting).await.trim(), "1", "{case:?}");
     }
     fresh.finish().await;
 }

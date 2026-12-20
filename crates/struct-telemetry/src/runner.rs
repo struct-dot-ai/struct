@@ -163,9 +163,10 @@ impl Runner {
     }
 
     /// Bring the database to the head: apply every migration it lacks, in order, under the lock,
-    /// then make sure the tables writers insert into drop a retried insert. A database already at
-    /// the head is only read. Then, outside the lock, make sure [`statistics::TABLES`] build no
-    /// automatic statistics: a best-effort step whose failure is reported and never fails the run.
+    /// then make sure the tables writers insert into drop a retried insert; a database already at
+    /// the head skips this and takes no lock. Then, outside the lock, make sure
+    /// [`statistics::TABLES`] build no automatic statistics: a best-effort step whose failure is
+    /// reported and never fails the run.
     pub async fn migrate(&self) -> Result<Report, MigrateError> {
         self.migrate_unless(&|| false).await
     }
@@ -215,18 +216,18 @@ impl Runner {
     /// the lock: the change is the same however often or concurrently it is sent, and every run
     /// checks again. Statistics off only saves merge CPU, so any failure (a refusal, no answer
     /// within [`statistics::WAIT`], a lost reply or a gateway's error) is logged, the table is
-    /// reported in [`Report::statistics_kept`], and the run carries on. Only a stop asked for
-    /// before a change ends it, with [`MigrateError::Stopped`].
+    /// reported in [`Report::statistics_kept`], and the run carries on. A stop ends it with
+    /// [`MigrateError::Stopped`], abandoning a check or change still waiting for its answer.
     async fn switch_statistics_off(
         &self,
         report: &mut Report,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), MigrateError> {
-        let missing = tokio::time::timeout(
-            statistics::WAIT,
+        let missing = within_unless(
             statistics::missing(&self.clickhouse, &self.database),
+            stopped,
         )
-        .await;
+        .await?;
         let tables = match missing {
             Ok(Ok(tables)) => tables,
             Ok(Err(error)) => {
@@ -244,12 +245,12 @@ impl Runner {
             if stopped() {
                 return Err(MigrateError::Stopped);
             }
-            let sent = tokio::time::timeout(
-                statistics::WAIT,
+            let sent = within_unless(
                 self.clickhouse
                     .execute(&statistics::statement(&self.database, &table), &[]),
+                stopped,
             )
-            .await;
+            .await?;
             let error = match sent {
                 Ok(Ok(())) => {
                     report.statistics_off.push(table);
@@ -489,6 +490,26 @@ fn holder() -> String {
         std::process::id(),
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// `work`'s output, or `Err(Elapsed)` once [`statistics::WAIT`] passes without it. A stop asked
+/// for meanwhile abandons it at once with [`MigrateError::Stopped`]: only for work that is safe to
+/// drop part-way.
+async fn within_unless<T>(
+    work: impl std::future::Future<Output = T>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Result<T, tokio::time::error::Elapsed>, MigrateError> {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + statistics::WAIT;
+    let mut work = std::pin::pin!(tokio::time::timeout_at(deadline, work));
+    loop {
+        if stopped() {
+            return Err(MigrateError::Stopped);
+        }
+        if let Ok(done) = tokio::time::timeout(LOOK, &mut work).await {
+            return Ok(done);
+        }
+    }
 }
 
 #[cfg(test)]
