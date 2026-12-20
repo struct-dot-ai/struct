@@ -26,25 +26,42 @@ const DATABASE: &str = "struct_api_narrow_reads_before_tail";
 /// The first migration whose columns these reads must not need.
 const TAIL_MIGRATION: u32 = 42;
 
-/// `database` at every migration before [`TAIL_MIGRATION`]: no tail column anywhere.
+/// `database` at every migration before [`TAIL_MIGRATION`]: no tail column anywhere. Its rollup
+/// refreshes are stopped before any of them ran. A refresh at its minute's 30th second would mark
+/// the minutes before as covered by a rollup computed before these tests write their rows, and the
+/// reads would then count those minutes from the empty rollup instead of the rows. The database is
+/// made again until none has run, up to five times, as [`clickhouse_support::fresh`] does.
 async fn before_tail_columns(database: &str) -> ClickHouse {
     let admin = ClickHouse::new(connection()).unwrap();
-    admin
-        .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
-        .await
-        .unwrap();
-    admin
-        .execute(&format!("CREATE DATABASE {database}"), &[])
-        .await
-        .unwrap();
-    for migration in struct_telemetry::migrations::all()
-        .into_iter()
-        .filter(|m| m.version < TAIL_MIGRATION)
-    {
-        for statement in migration.statements(database) {
-            admin.execute(&statement, &[]).await.unwrap();
+    let mut refreshed = Vec::new();
+    for _ in 0..5 {
+        admin
+            .execute(&format!("DROP DATABASE IF EXISTS {database} SYNC"), &[])
+            .await
+            .unwrap();
+        admin
+            .execute(&format!("CREATE DATABASE {database}"), &[])
+            .await
+            .unwrap();
+        for migration in struct_telemetry::migrations::all()
+            .into_iter()
+            .filter(|m| m.version < TAIL_MIGRATION)
+        {
+            for statement in migration.statements(database) {
+                admin.execute(&statement, &[]).await.unwrap();
+            }
         }
+        refreshed = clickhouse_support::stop_refreshes(&admin, database).await;
+        if refreshed.is_empty() {
+            return checked(admin, database).await;
+        }
+        println!("{refreshed:?} of {database} refreshed before their stop: making it again");
     }
+    panic!("a rollup of {database} refreshed before its stop at each of five tries: {refreshed:?}");
+}
+
+/// `admin`, once `database` is checked to hold no tail column.
+async fn checked(admin: ClickHouse, database: &str) -> ClickHouse {
     let tail: Vec<Value> = admin
         .rows(
             &format!(

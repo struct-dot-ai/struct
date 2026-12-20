@@ -240,6 +240,59 @@ fn contributor(fields: usize) -> String {
     )
 }
 
+/// A definition contributing `fields` string fields to a span another created.
+fn string_contributor(fields: usize) -> String {
+    format!(
+        r#"{{"version":1,"kind":"span","definition_id":"def_span","output_id":"out_more","span_kind":null,"span_name":null,"fields":[{}],"static":[]}}"#,
+        field_names("s", fields, "string")
+    )
+}
+
+/// As many spans as fit under the 1 MiB a batch may take, each created by [`CREATOR`] with
+/// `contributions - 1` more contributions of [`string_contributor`]'s `fields`, each `state`.
+fn wide_string_spans(contributions: usize, fields: usize, state: FieldState) -> Vec<u8> {
+    let build = |spans: usize| {
+        let creator = SpanDefinition::from_json(CREATOR.as_bytes()).unwrap();
+        let more = SpanDefinition::from_json(string_contributor(fields).as_bytes()).unwrap();
+        let mut encoder = BatchEncoder::new(&header()).unwrap();
+        let first = encoder.add_span_definition(&creator, &BINDING).unwrap();
+        let slot = encoder.add_span_definition(&more, &BINDING).unwrap();
+        let unusable = vec![FieldValue::Unusable(state); fields];
+        let each: Vec<Contribution<'_>> = (0..contributions)
+            .map(|index| Contribution {
+                slot: if index == 0 { first } else { slot },
+                completion: Completion::Ended,
+                fields: if index == 0 { &[] } else { &unusable },
+            })
+            .collect();
+        for index in 0..spans as u64 {
+            let added = encoder.add_span(&Span {
+                trace_id: [7; 16],
+                span_id: (index + 1).to_le_bytes(),
+                parent_span_id: None,
+                flags: 0,
+                trace_state: "",
+                start_unix_nano: BASE,
+                duration_ns: 0,
+                status_code: StatusCode::Unset,
+                status_message: "",
+                completion: Completion::Ended,
+                links: &[],
+                contributions: &each,
+            });
+            if added.is_err() {
+                break;
+            }
+        }
+        finish(encoder)
+    };
+    let (one, two) = (build(1).len(), build(2).len());
+    let spans = ((1 << 20) - one) / (two - one);
+    let payload = build(spans.min(MAX_RECORDS));
+    assert!(payload.len() < 1 << 20, "{} bytes", payload.len());
+    payload
+}
+
 /// As many spans as fit, each created by [`CREATOR`] with `contributions - 1` more contributions
 /// of `fields` missing values each.
 fn span_batch(contributions: usize, fields: usize) -> Vec<u8> {
@@ -556,6 +609,24 @@ fn a_batch_holds_no_more_than_it_reserves_of_the_unpacked_bound() {
             spans_saying(MAX_RECORDS, 129, 0, &FOUR_BYTE_TEXT),
         ),
     ];
+    let wide_strings = || vec![CREATOR.to_string(), string_contributor(121)];
+    let cases = cases.into_iter().chain([
+        (
+            "spans of a creator and 255 updates of 121 missing string fields, under 1 MiB",
+            wide_strings(),
+            wide_string_spans(256, 121, FieldState::Missing),
+        ),
+        (
+            "spans of a creator and 255 updates of 121 null string fields, under 1 MiB",
+            wide_strings(),
+            wide_string_spans(256, 121, FieldState::Null),
+        ),
+        (
+            "spans of 2 contributions, 121 null string fields",
+            wide_strings(),
+            wide_string_spans(2, 121, FieldState::Null),
+        ),
+    ]);
     let all = cases
         .into_iter()
         .map(|(name, known, payload)| (name, known, payload, false))
