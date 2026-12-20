@@ -297,8 +297,10 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   interval if the query overflows. When fewer than 10,000 are recent, it loads the newest 10,000
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
   Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
-  uncached seeds until the retention period ends and the floor has been rebuilt. At most four
-  storage reads run at a time. Migration 0041 adds a Bloom filter on `BatchSeed` for point
+  uncached seeds until the retention period ends and the floor has been rebuilt. A writer runs at
+  most four storage reads at a time, and beside them at most four reads that settle sent events
+  attempts, so up to eight together. The settlement reads keep their own permits: a revocation
+  waits for settlement, and the other reads can belong to the consumer task it blocks. Migration 0041 adds a Bloom filter on `BatchSeed` for point
   lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
   Once the cache may omit stored seeds, check each new group against that index in chunks of
   at most 1,000 seeds. Verify matches individually before combining the remaining batches.
@@ -593,7 +595,8 @@ settled and stored positions confirm every row, or any missing rows have been re
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
 
-A writer without a combiner, the one the consumer on Kafka runs, keeps the planned inserts' limits of
+A writer without a combiner, which a library caller can make (the server's consumers combine, with
+Kafka and without), keeps the planned inserts' limits of
 16 MiB, 65,536 rows and 100 record days. The writer sends each planned insert whole and retries that
 insert with the same bytes; it acknowledges the batch after all its inserts are stored. A batch whose
 narrow events an earlier version stored in the head layout is a different insert, so those events
