@@ -6,6 +6,9 @@
 //! inequality, an empty name, a filter with no name, a grouped count and a derived field over the
 //! name. The trace suite adds spans whose name is a field, spans merged from a creator and an
 //! update, one whose update overwrote a value the filter tests, and one whose update never came.
+//! A third suite requires two values that no one encoding carries, so only spans merged from a
+//! creator and an update can match: it adds a later record overwriting a value, updates written
+//! again, a creator written twice, and spans outside the range or past the 30-day cutoff.
 //! Expected values are worked out by hand from the records.
 
 #[path = "clickhouse_support/mod.rs"]
@@ -387,6 +390,21 @@ impl SpanEncoding {
         }
     }
 
+    /// An encoding of the string fields `fields`: a creator named `literal`, or an update.
+    fn strings(
+        seed: usize,
+        label: &'static str,
+        literal: Option<&'static str>,
+        fields: &[&str],
+    ) -> Self {
+        SpanEncoding {
+            seed,
+            label,
+            fields: fields.iter().map(|f| (f.to_string(), "string")).collect(),
+            literal,
+        }
+    }
+
     fn number(&self) -> u64 {
         encoding_id(self.seed).1
     }
@@ -473,6 +491,64 @@ fn contribution(
     )
 }
 
+/// Write `today` and `typed` rows into `database`'s spans, with the catalog of `encodings`, and
+/// a reader that knows their definitions.
+async fn store_spans(
+    admin: &ClickHouse,
+    database: &str,
+    today: &[String],
+    typed: &[String],
+    encodings: &[&SpanEncoding],
+) -> Telemetry {
+    let bindings: Vec<String> = encodings
+        .iter()
+        .map(|e| {
+            let n = e.number();
+            format!(
+                "({n}, {n}, 'obs.{}', '', 1, NULL, NULL, NULL, now())",
+                e.label
+            )
+        })
+        .collect();
+    let catalog: Vec<String> = encodings.iter().map(|e| e.catalog_row()).collect();
+    for statement in [
+        format!(
+            "INSERT INTO {database}.otel_traces (Timestamp, TraceId, SpanId, ServiceName, \
+             SpanName, SpanAttributes, ResourceAttributes, Duration) VALUES {}",
+            today.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_spans (ServiceName, EncodingId, \
+             BindingId, ResourceId, Contribution, Contributions, Timestamp, Duration, TraceId, \
+             SpanId, ParentSpanId, TraceFlags, StatusCode, StatusMessage, Completion, \
+             ContributionCompletion, {SLOT_COLUMNS}) VALUES {}",
+            typed.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_bindings VALUES {}",
+            bindings.join(", ")
+        ),
+        format!(
+            "INSERT INTO {database}.observation_resources VALUES \
+             (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
+        ),
+        format!(
+            "INSERT INTO {database}.observation_encodings (EncodingId, SpanKind, \
+             SpanNameLiteral, SpanNameField, FieldNames, FieldSlots, StaticAttributes, \
+             LastSeen) VALUES {}",
+            catalog.join(", ")
+        ),
+    ] {
+        admin.execute(&statement, &[]).await.unwrap();
+    }
+    let definitions = encodings
+        .iter()
+        .map(|e| (encoding_id(e.seed).0, e.definition()))
+        .collect();
+    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), database);
+    Telemetry::new(Arc::new(reader)).with_encodings(Arc::new(StoredEncodings::new(1, definitions)))
+}
+
 /// Trace aggregates over today's spans and typed spans of a literal name, a name read from a field
 /// and spans merged from a creator and an update. The query range is `[at - 1 h, at + 1 min)`.
 #[tokio::test]
@@ -541,7 +617,8 @@ async fn typed_trace_reads_in_a_fixed_order_answer_what_their_filters_define() {
     let merged: [Merged; 5] = [
         // M1: the update overwrites the creator's tier `free`; the span reads as pro and 31.
         (("free", 29), vec![(Some("pro"), Some(31))], 2, mid + s(11)),
-        // M2: its update never arrived, so the span is incomplete and never read.
+        // M2: its update never arrived, so the span is incomplete: a filter that needs merged
+        // fields leaves it out, while a filter on the creator's name alone still counts it.
         (("pro", 37), vec![], 2, mid + s(12)),
         // M3: the update misses its tier, so the creator's stays; reads as pro and 43.
         (("pro", 41), vec![(None, Some(43))], 2, mid + s(13)),
@@ -587,55 +664,14 @@ async fn typed_trace_reads_in_a_fixed_order_answer_what_their_filters_define() {
             ));
         }
     }
-    let encodings = [&literal, &variable, &update];
-    let bindings: Vec<String> = encodings
-        .iter()
-        .map(|e| {
-            let n = e.number();
-            format!(
-                "({n}, {n}, 'obs.{}', '', 1, NULL, NULL, NULL, now())",
-                e.label
-            )
-        })
-        .collect();
-    let catalog: Vec<String> = encodings.iter().map(|e| e.catalog_row()).collect();
-    for statement in [
-        format!(
-            "INSERT INTO {TRACES_DATABASE}.otel_traces (Timestamp, TraceId, SpanId, ServiceName, \
-             SpanName, SpanAttributes, ResourceAttributes, Duration) VALUES {}",
-            today_rows.join(", ")
-        ),
-        format!(
-            "INSERT INTO {TRACES_DATABASE}.observation_spans (ServiceName, EncodingId, \
-             BindingId, ResourceId, Contribution, Contributions, Timestamp, Duration, TraceId, \
-             SpanId, ParentSpanId, TraceFlags, StatusCode, StatusMessage, Completion, \
-             ContributionCompletion, {SLOT_COLUMNS}) VALUES {}",
-            typed_rows.join(", ")
-        ),
-        format!(
-            "INSERT INTO {TRACES_DATABASE}.observation_bindings VALUES {}",
-            bindings.join(", ")
-        ),
-        format!(
-            "INSERT INTO {TRACES_DATABASE}.observation_resources VALUES \
-             (7, '', map('service.name', 'wide-shop'), 'wide', '', '', map(), now())"
-        ),
-        format!(
-            "INSERT INTO {TRACES_DATABASE}.observation_encodings (EncodingId, SpanKind, \
-             SpanNameLiteral, SpanNameField, FieldNames, FieldSlots, StaticAttributes, \
-             LastSeen) VALUES {}",
-            catalog.join(", ")
-        ),
-    ] {
-        admin.execute(&statement, &[]).await.unwrap();
-    }
-    let definitions = encodings
-        .iter()
-        .map(|e| (encoding_id(e.seed).0, e.definition()))
-        .collect();
-    let reader = ClickHouseTelemetry::new(ClickHouse::new(connection()).unwrap(), TRACES_DATABASE);
-    let telemetry = Telemetry::new(Arc::new(reader))
-        .with_encodings(Arc::new(StoredEncodings::new(1, definitions)));
+    let telemetry = store_spans(
+        &admin,
+        TRACES_DATABASE,
+        &today_rows,
+        &typed_rows,
+        &[&literal, &variable, &update],
+    )
+    .await;
     let traces = |aggregation: &str, filter: &str| json!({"signal": "traces", "aggregation": aggregation, "filter": filter});
     let charge = "span.name = 'charge'";
 
@@ -741,6 +777,213 @@ async fn typed_trace_reads_in_a_fixed_order_answer_what_their_filters_define() {
     admin
         .execute(
             &format!("DROP DATABASE IF EXISTS {TRACES_DATABASE} SYNC"),
+            &[],
+        )
+        .await
+        .unwrap();
+}
+
+const CROSS_DATABASE: &str = "struct_api_typed_trace_cross_records";
+
+/// Trace reads requiring `a = 'x' AND b = 'y'`, where no encoding carries both fields: a creator
+/// `pay` carries `a` and `tier`, an update carries `b` and `tier`, and a second update can
+/// overwrite `a`. Only a span merged from records of both can match, so the statement looks for
+/// the spans whose records hold each value, then merges each candidate span's contributions and
+/// tests the whole filter. The query range is `[at - 1 h, at + 1 min)`.
+#[tokio::test]
+#[ignore]
+async fn typed_trace_reads_of_two_values_from_different_records_answer_what_the_filter_defines() {
+    let admin = clickhouse_support::fresh(&connection(), CROSS_DATABASE, true).await;
+    let now = Utc::now();
+    let at = now.duration_trunc(TimeDelta::minutes(1)).unwrap() - TimeDelta::minutes(5);
+    let start = at - TimeDelta::hours(1);
+    let end = at + TimeDelta::minutes(1);
+    let mid = at - TimeDelta::minutes(30);
+    let s = TimeDelta::seconds;
+    let creator = SpanEncoding::strings(7, "pay", Some("pay"), &["a", "tier"]);
+    let update = SpanEncoding::strings(8, "pay_update", None, &["b", "tier"]);
+    let rewrite = SpanEncoding::strings(9, "pay_rewrite", None, &["a"]);
+    let text = |value: Option<&str>| Spec {
+        kind: "string",
+        text: value.unwrap_or_default().to_string(),
+        state: if value.is_some() { 0 } else { 1 },
+    };
+
+    // Each span's records in contribution order: (encoding, its values in field order, how many
+    // times the record was written). Every span has one creator, and the count of its
+    // contributions is the number of distinct records listed, or `of` where one never came.
+    type Record<'a> = (&'a SpanEncoding, [Option<&'a str>; 2], usize);
+    struct Cross<'a> {
+        records: Vec<Record<'a>>,
+        of: Option<u16>,
+        time: DateTime<Utc>,
+    }
+    let pay = |a: &'static str, tier: &'static str| (&creator, [Some(a), Some(tier)], 1);
+    let paid = |b: &'static str, tier: Option<&'static str>| (&update, [Some(b), tier], 1);
+    let spans = vec![
+        // C1: a from the creator, b from the update; pro.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: mid,
+        },
+        // C2: the update also sets the tier the creator gave as free; pro.
+        Cross {
+            records: vec![pay("x", "free"), paid("y", Some("pro"))],
+            of: None,
+            time: mid + s(1),
+        },
+        // C3: a later record overwrites a with z, so the merged span doesn't match.
+        Cross {
+            records: vec![
+                pay("x", "pro"),
+                paid("y", None),
+                (&rewrite, [Some("z"), None], 1),
+            ],
+            of: None,
+            time: mid + s(2),
+        },
+        // C4: the creator's a is w and a later record sets it to x; free.
+        Cross {
+            records: vec![
+                pay("w", "free"),
+                paid("y", None),
+                (&rewrite, [Some("x"), None], 1),
+            ],
+            of: None,
+            time: mid + s(3),
+        },
+        // C5: the update never came, so the span is incomplete and left out.
+        Cross {
+            records: vec![pay("x", "pro")],
+            of: Some(2),
+            time: mid + s(4),
+        },
+        // C6: the update, setting pro over free, was written three times; still one span.
+        Cross {
+            records: vec![pay("x", "free"), (&update, [Some("y"), Some("pro")], 3)],
+            of: None,
+            time: mid + s(5),
+        },
+        // C7: the creator was written twice, so the span has two copies, as every typed span whose
+        // creator was written twice; the update written twice adds none. pro.
+        Cross {
+            records: vec![
+                (&creator, [Some("x"), Some("pro")], 2),
+                (&update, [Some("y"), None], 2),
+            ],
+            of: None,
+            time: mid + s(6),
+        },
+        // C8: b is z.
+        Cross {
+            records: vec![pay("x", "pro"), paid("z", None)],
+            of: None,
+            time: mid + s(7),
+        },
+        // C9: a second before the start.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: start - s(1),
+        },
+        // C10: a second before the end; pro.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: end - s(1),
+        },
+        // C11: at the end.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: end,
+        },
+        // C12: 29 days back; pro.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: now - TimeDelta::days(29),
+        },
+        // C13: 31 days back, past the typed relation's 30-day cutoff.
+        Cross {
+            records: vec![pay("x", "pro"), paid("y", None)],
+            of: None,
+            time: now - TimeDelta::days(31),
+        },
+    ];
+    let mut typed_rows = Vec::new();
+    for (i, span) in spans.iter().enumerate() {
+        let of = span.of.unwrap_or(span.records.len() as u16);
+        for (index, (encoding, values, copies)) in span.records.iter().enumerate() {
+            let fields: Vec<Spec> = values[..encoding.fields.len()]
+                .iter()
+                .map(|v| text(*v))
+                .collect();
+            for _ in 0..*copies {
+                typed_rows.push(contribution(
+                    encoding,
+                    span.time,
+                    0x0300 + i as u64,
+                    index as u8,
+                    of,
+                    &fields,
+                ));
+            }
+        }
+    }
+    // Today's spans: T1 matches and is free; T2 has b = z.
+    let today_rows: Vec<String> = [("y", "free", mid + s(8)), ("z", "free", mid + s(9))]
+        .iter()
+        .enumerate()
+        .map(|(i, (b, tier, time))| {
+            format!(
+                "({}, '5bf92f3577b34da6a3ce929d0e0e47{i:02}', '00f067aa0ba903{i:02}', 'wide-shop', \
+                 'pay', map('a', 'x', 'b', '{b}', 'tier', '{tier}'), \
+                 map('service.name', 'wide-shop'), 1000000)",
+                at_micros(*time)
+            )
+        })
+        .collect();
+    let telemetry = store_spans(
+        &admin,
+        CROSS_DATABASE,
+        &today_rows,
+        &typed_rows,
+        &[&creator, &update, &rewrite],
+    )
+    .await;
+    let filter = "a = 'x' AND b = 'y'";
+    let count = json!({"signal": "traces", "aggregation": "count()", "filter": filter});
+
+    // In range and matching: C1, C2, C4, C6, C7 twice, C10 and T1.
+    let page = answer(&telemetry, at, document(count.clone(), None)).await;
+    assert_eq!(rows(&page), one(8.0), "count: {page}");
+    let mut grouped = count.clone();
+    grouped["groupBy"] = json!(["tier"]);
+    let page = answer(&telemetry, at, document(grouped, None)).await;
+    let groups: Vec<f64> = rows(&page)
+        .iter()
+        .map(|(_, v)| v.as_f64().unwrap())
+        .collect();
+    assert_eq!(
+        groups,
+        vec![2.0, 6.0],
+        "grouped by tier, free then pro: {page}"
+    );
+    // Over 40 days, C9 and C12 count too; C13 is past the cutoff and C11 at the end.
+    let page = answer_from(
+        &telemetry,
+        at,
+        at - TimeDelta::days(40),
+        document(count, None),
+    )
+    .await;
+    assert_eq!(rows(&page), one(10.0), "40 days: {page}");
+
+    admin
+        .execute(
+            &format!("DROP DATABASE IF EXISTS {CROSS_DATABASE} SYNC"),
             &[],
         )
         .await
