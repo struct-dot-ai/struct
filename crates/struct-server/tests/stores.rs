@@ -2032,6 +2032,9 @@ struct Losses {
     /// Once a request that drops the migration lock arrives, close the connection without sending
     /// it, and every such request after it, until the next probe arrives.
     lock_drops: bool,
+    /// Hold every request that drops the migration lock for a minute, then close the connection
+    /// without sending it.
+    stall_drops: bool,
     /// Answer the next statistics `ALTER` with a gateway's HTTP 502 and no ClickHouse error code,
     /// after sending it to ClickHouse (`Some(true)`) or without sending it (`Some(false)`).
     statistics_gateway: Option<bool>,
@@ -2084,6 +2087,13 @@ async fn lossy_clickhouse(losses: Arc<Mutex<Losses>>) -> String {
                 }
                 let body = request[header_end..header_end + length].to_vec();
                 let sql = String::from_utf8_lossy(&body).to_string();
+                let stall = sql.starts_with("DROP TABLE")
+                    && sql.contains("struct_migrations_lock")
+                    && losses.lock().unwrap().stall_drops;
+                if stall {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    return;
+                }
                 let (lose_reply, fail, gateway, forward_first) = {
                     let mut losses = losses.lock().unwrap();
                     let probe = sql.trim() == "SELECT 1";
@@ -2276,8 +2286,9 @@ async fn a_start_whose_statistics_reply_and_lock_release_are_lost_still_reaches_
 /// whether or not the gateway sent it on, and whose next probe gets a 502 too, with and without
 /// the lock's release lost, waits and still reaches the head: the setting is in place, the
 /// ledger is unchanged and no lock is left. Asked to stop while it waits to try again, such a
-/// start drops the lock its lost release left. A gateway that keeps answering every probe with
-/// 502 ends the start once the wait runs out.
+/// start drops the lock its lost release left, and returns by the stop's deadline when that drop
+/// stalls; one that gives up when its wait runs out drops it too. A gateway that keeps answering
+/// every probe with 502 ends the start once the wait runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
 async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_the_head() {
@@ -2411,6 +2422,110 @@ async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_t
         .unwrap();
     assert_eq!(fresh.clickhouse(&setting).await.trim(), "1");
 
+    // The same stop, with the lock's drop stalled, still returns by the stop's deadline.
+    fresh
+        .clickhouse(&format!(
+            "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
+        ))
+        .await;
+    {
+        let mut losses = losses.lock().unwrap();
+        *losses = Losses {
+            statistics_gateway: Some(true),
+            probes_after_gateway: u32::MAX,
+            lock_drops: true,
+            ..Losses::default()
+        };
+    }
+    let (ask, asked) = tokio::sync::watch::channel(false);
+    let asked_at = Arc::new(Mutex::new(None));
+    let budget = Duration::from_secs(1);
+    let stopping = {
+        let clickhouse = lossy.clickhouse.clone();
+        let stopping = Stopping::within(asked, asked_at.clone(), budget);
+        tokio::spawn(async move {
+            migrate_clickhouse(&clickhouse, Duration::from_secs(60), lock_wait, &stopping)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    };
+    let failed = Instant::now();
+    while losses.lock().unwrap().gateway_answers < 2 || losses.lock().unwrap().failed_drops == 0 {
+        assert!(failed.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let mut losses = losses.lock().unwrap();
+        losses.lock_drops = false;
+        losses.stall_drops = true;
+    }
+    let stop_at = Instant::now();
+    *asked_at.lock().unwrap() = Some(stop_at);
+    ask.send(true).unwrap();
+    assert_eq!(
+        stopping.await.unwrap(),
+        Err("a stop was asked for before the start finished".to_string())
+    );
+    let took = stop_at.elapsed();
+    assert!(took < budget + Duration::from_millis(500), "{took:?}");
+    assert_eq!(fresh.clickhouse(&ledger).await, recorded);
+    losses.lock().unwrap().stall_drops = false;
+    fresh
+        .clickhouse(&format!("DROP TABLE {db}.struct_migrations_lock"))
+        .await;
+    migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+        .await
+        .unwrap();
+    assert_eq!(fresh.clickhouse(&setting).await.trim(), "1");
+
+    // A start that gives up when its wait runs out drops the lock its lost release left.
+    fresh
+        .clickhouse(&format!(
+            "ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types"
+        ))
+        .await;
+    {
+        let mut losses = losses.lock().unwrap();
+        *losses = Losses {
+            statistics_gateway: Some(true),
+            probes_after_gateway: u32::MAX,
+            lock_drops: true,
+            ..Losses::default()
+        };
+    }
+    let wait = Duration::from_secs(3);
+    let giving_up = {
+        let clickhouse = lossy.clickhouse.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let result = migrate_clickhouse(&clickhouse, wait, lock_wait, &Stopping::never()).await;
+            (result, started.elapsed())
+        })
+    };
+    let failed = Instant::now();
+    while losses.lock().unwrap().gateway_answers < 2 || losses.lock().unwrap().failed_drops == 0 {
+        assert!(failed.elapsed() < wait);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fresh.clickhouse(&lock).await.trim(), "1");
+    losses.lock().unwrap().lock_drops = false;
+    let (result, took) = giving_up.await.unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, StartError::ClickHouseUnreachable { .. }),
+        "{error}"
+    );
+    assert!(
+        took >= wait && took < wait + Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert_eq!(fresh.clickhouse(&lock).await.trim(), "0");
+    assert_eq!(fresh.clickhouse(&ledger).await, recorded);
+    migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+        .await
+        .unwrap();
+    assert_eq!(fresh.clickhouse(&setting).await.trim(), "1");
+
     {
         let mut losses = losses.lock().unwrap();
         *losses = Losses {
@@ -2418,7 +2533,6 @@ async fn a_start_whose_gateway_answers_instead_of_clickhouse_waits_and_reaches_t
             ..Losses::default()
         };
     }
-    let wait = Duration::from_secs(3);
     let started = Instant::now();
     let error = migrate_clickhouse(&lossy.clickhouse, wait, lock_wait, &never)
         .await

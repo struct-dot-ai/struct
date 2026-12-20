@@ -119,7 +119,7 @@ fn run(task: Task) -> ExitCode {
 /// then exit. A signal stops it at its next safe point, holding no migration lock: a run cut short
 /// is carried on by the next.
 async fn migrate(config: &Config) -> u8 {
-    let (stopping, _) = match listen() {
+    let (stopping, _) = match listen(config.shutdown_timeout.saturating_sub(FINISHING)) {
         Ok(listening) => listening,
         Err(error) => {
             tracing::error!(error = %error, "could not listen for SIGTERM and SIGINT");
@@ -215,7 +215,7 @@ async fn serve(
     dropped_lines: tracing_appender::non_blocking::ErrorCounter,
 ) -> (u8, Option<Instant>) {
     // Listening from the first moment, so start-up's waits see a stop too.
-    let (stopping, asked_at) = match listen() {
+    let (stopping, asked_at) = match listen(config.shutdown_timeout.saturating_sub(FINISHING)) {
         Ok(listening) => listening,
         Err(error) => {
             tracing::error!(error = %error, "could not listen for SIGTERM and SIGINT");
@@ -267,8 +267,8 @@ async fn serve(
 
 /// SIGTERM and SIGINT, listened for from creation.
 /// Listen for SIGTERM and SIGINT. The first asks for a stop, which every wait sees, and records
-/// when it came; a second ends the process at once.
-fn listen() -> std::io::Result<(Stopping, Arc<Mutex<Option<Instant>>>)> {
+/// when it came; start-up returns within `budget` of it. A second ends the process at once.
+fn listen(budget: Duration) -> std::io::Result<(Stopping, Arc<Mutex<Option<Instant>>>)> {
     let mut signals = Signals::new()?;
     let (ask, asked) = watch::channel(false);
     let asked_at: Arc<Mutex<Option<Instant>>> = Arc::default();
@@ -282,7 +282,7 @@ fn listen() -> std::io::Result<(Stopping, Arc<Mutex<Option<Instant>>>)> {
         tracing::error!(signal, "a second signal while stopping: exiting now");
         std::process::exit(1);
     });
-    Ok((Stopping::new(asked), asked_at))
+    Ok((Stopping::within(asked, asked_at.clone(), budget), asked_at))
 }
 
 struct Signals {

@@ -23,7 +23,7 @@
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sqlx::postgres::{PgConnection, PgPoolOptions};
@@ -40,26 +40,67 @@ use crate::config::{self, Config};
 /// store does not answer, or while another process holds a migration lock, ends the start at
 /// once. Nothing that is changing a database is cut short.
 #[derive(Clone, Debug)]
-pub struct Stopping(Option<watch::Receiver<bool>>);
+pub struct Stopping {
+    stopped: Option<watch::Receiver<bool>>,
+    /// When the stop was asked for, and how long after it start-up may take to return.
+    deadline: Option<(Arc<Mutex<Option<Instant>>>, Duration)>,
+}
 
 impl Stopping {
     /// Set when `stopped` holds `true`.
     pub fn new(stopped: watch::Receiver<bool>) -> Stopping {
-        Stopping(Some(stopped))
+        Stopping {
+            stopped: Some(stopped),
+            deadline: None,
+        }
+    }
+
+    /// Set when `stopped` holds `true`, after `asked_at` records when; start-up then returns
+    /// within `budget` of that moment.
+    pub fn within(
+        stopped: watch::Receiver<bool>,
+        asked_at: Arc<Mutex<Option<Instant>>>,
+        budget: Duration,
+    ) -> Stopping {
+        Stopping {
+            stopped: Some(stopped),
+            deadline: Some((asked_at, budget)),
+        }
     }
 
     /// Never set; for tests.
     pub fn never() -> Stopping {
-        Stopping(None)
+        Stopping {
+            stopped: None,
+            deadline: None,
+        }
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.as_ref().is_some_and(|stopped| *stopped.borrow())
+        self.stopped
+            .as_ref()
+            .is_some_and(|stopped| *stopped.borrow())
+    }
+
+    /// Resolves once a stop was asked for and start-up's time after it has run out; never
+    /// without a [`Stopping::within`] budget.
+    pub async fn out_of_time(&self) {
+        self.wait().await;
+        match &self.deadline {
+            Some((asked_at, budget)) => {
+                let asked = asked_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .unwrap_or_else(Instant::now);
+                tokio::time::sleep_until((asked + *budget).into()).await;
+            }
+            None => std::future::pending().await,
+        }
     }
 
     /// Resolves once a stop is asked for; never, for [`Stopping::never`].
     pub async fn wait(&self) {
-        match &self.0 {
+        match &self.stopped {
             Some(stopped) => {
                 let mut stopped = stopped.clone();
                 if stopped.wait_for(|stop| *stop).await.is_err() {
@@ -613,12 +654,18 @@ pub async fn migrate_clickhouse(
     }
     .await;
     // An attempt whose lock's release went unanswered may have left this runner's lock; a start
-    // that ends without another attempt drops it, if it is still this runner's, within a bound.
+    // that ends without another attempt drops it, if it is still this runner's, within a bound
+    // and before a stop's deadline.
     if result.is_err() && may_hold_lock {
-        let dropped = tokio::time::timeout(CONNECT_ATTEMPT, runner.unlock(runner.holder())).await;
+        let dropped = tokio::select! {
+            dropped = tokio::time::timeout(CONNECT_ATTEMPT, runner.unlock(runner.holder())) => {
+                matches!(dropped, Ok(Ok(true)))
+            }
+            () = stopping.out_of_time() => false,
+        };
         tracing::info!(
             url = %clickhouse.url,
-            dropped = matches!(dropped, Ok(Ok(true))),
+            dropped,
             "dropping this start's own ClickHouse migration lock, if it is still there"
         );
     }
