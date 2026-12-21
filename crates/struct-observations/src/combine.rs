@@ -1,6 +1,8 @@
 //! The combined event writer, for one installation's server without Kafka: batches' event rows
 //! go into one `observation_events` insert per group, whatever arrived within [`Combine::wait`]
-//! up to [`Combine::max_bytes`], instead of one insert per batch.
+//! up to [`Combine::max_bytes`], instead of one insert per batch. A group holds batches of one
+//! column layout, and each layout has its own open group, so batches of different layouts
+//! arriving interleaved never close each other's group.
 //!
 //! Each group is inserted directly ([`ClickHouse::insert_direct`]): ClickHouse writes it as parts
 //! before it answers, with no asynchronous insert queue, so the group is the part. With
@@ -749,64 +751,141 @@ async fn serve(
 ) {
     load(&clickhouse, &seen, combine, shared.is_some()).await;
     let _ = loaded.send(true);
-    let mut carry: Option<Job> = None;
+    let shared = shared.as_ref();
+    // One open group per column layout, so interleaved batches of different columns each join
+    // their own group instead of closing the other's.
+    let mut open: Vec<Collecting> = Vec::new();
     loop {
-        let first = match carry.take() {
-            Some(job) => job,
-            None => match jobs.recv().await {
-                Some(job) => job,
-                None => return,
-            },
+        // Close every group whose wait has ended before taking the next batch, so a steady stream
+        // of batches never holds a group of another layout past its wait.
+        let now = tokio::time::Instant::now();
+        if open.iter().any(|group| group.deadline <= now) {
+            let (due, kept): (Vec<Collecting>, Vec<Collecting>) =
+                open.into_iter().partition(|group| group.deadline <= now);
+            open = kept;
+            for group in due {
+                send_group(&clickhouse, &seen, combine, shared, group).await;
+            }
+        }
+        let next = open.iter().map(|group| group.deadline).min();
+        let received = match next {
+            Some(deadline) => tokio::time::timeout_at(deadline, jobs.recv()).await.ok(),
+            None => Some(jobs.recv().await),
         };
-        let deadline = tokio::time::Instant::now() + combine.wait;
-        let mut bytes = typed::names_and_types(&[], &first.columns).len() + first.rows.bytes;
-        let mut days = first.rows.days.clone();
-        let mut group = vec![first];
-        while bytes < combine.max_bytes {
-            match tokio::time::timeout_at(deadline, jobs.recv()).await {
-                Ok(Some(job))
-                    if job.columns == group[0].columns
-                        && bytes + job.rows.bytes <= combine.max_bytes
-                        && typed::try_add_days(&mut days, &job.rows.days) =>
+        match received {
+            None => {}
+            Some(None) => {
+                for group in open {
+                    send_group(&clickhouse, &seen, combine, shared, group).await;
+                }
+                return;
+            }
+            Some(Some(job)) => {
+                let index = match open
+                    .iter()
+                    .position(|group| group.jobs[0].columns == job.columns)
                 {
-                    bytes += job.rows.bytes;
-                    group.push(job);
+                    // A group whose wait ended while another was being sent takes no more
+                    // batches: it goes now and this batch starts the next one.
+                    Some(index)
+                        if open[index].deadline > tokio::time::Instant::now()
+                            && open[index].join(&job, combine.max_bytes) =>
+                    {
+                        open[index].push(job);
+                        index
+                    }
+                    Some(index) => {
+                        let full =
+                            std::mem::replace(&mut open[index], Collecting::new(job, combine));
+                        send_group(&clickhouse, &seen, combine, shared, full).await;
+                        index
+                    }
+                    None => {
+                        open.push(Collecting::new(job, combine));
+                        open.len() - 1
+                    }
+                };
+                if open[index].bytes >= combine.max_bytes {
+                    let full = open.swap_remove(index);
+                    send_group(&clickhouse, &seen, combine, shared, full).await;
                 }
-                Ok(Some(job)) => {
-                    carry = Some(job);
-                    break;
-                }
-                _ => break,
             }
         }
-        if let Some((shared, requeue)) = &shared {
-            ask_shared(shared, requeue, &seen, &mut group).await;
-            if group.is_empty() {
-                continue;
-            }
-        }
-        separate_known(&clickhouse, &seen, &mut group).await;
-        if group.is_empty() {
-            continue;
-        }
-        // Never wait while holding input permits. Under pressure, send each batch as its own
-        // insert rather than joining them.
-        let scratch = if group.len() > 1 {
-            let Some(room) = clickhouse.try_reserve(bytes) else {
-                for job in group {
-                    let single = assemble(&clickhouse, None, None, vec![job]).await;
-                    tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
-                }
-                continue;
-            };
-            Some(room)
-        } else {
-            None
-        };
-        let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
-        let group = assemble(&clickhouse, native, scratch, group).await;
-        tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
     }
+}
+
+/// A group still collecting batches of one column layout, until its wait ends or it is full.
+struct Collecting {
+    jobs: Vec<Job>,
+    /// Its insert's bytes so far, header included.
+    bytes: usize,
+    days: BTreeSet<u64>,
+    deadline: tokio::time::Instant,
+}
+
+impl Collecting {
+    fn new(job: Job, combine: Combine) -> Self {
+        Collecting {
+            bytes: typed::names_and_types(&[], &job.columns).len() + job.rows.bytes,
+            days: job.rows.days.clone(),
+            deadline: tokio::time::Instant::now() + combine.wait,
+            jobs: vec![job],
+        }
+    }
+
+    /// Whether `job` (of the same columns) fits the group's bytes and record days; if so, it joins.
+    fn join(&mut self, job: &Job, max_bytes: usize) -> bool {
+        self.bytes + job.rows.bytes <= max_bytes
+            && typed::try_add_days(&mut self.days, &job.rows.days)
+    }
+
+    fn push(&mut self, job: Job) {
+        self.bytes += job.rows.bytes;
+        self.jobs.push(job);
+    }
+}
+
+/// Send a closed group: its seeds checked, then one insert, or each batch alone when there is no
+/// room to join them.
+async fn send_group(
+    clickhouse: &ClickHouse,
+    seen: &Arc<Mutex<Seen>>,
+    combine: Combine,
+    shared: Option<&(Arc<dyn SharedSeeds>, mpsc::WeakUnboundedSender<Job>)>,
+    open: Collecting,
+) {
+    let Collecting {
+        jobs: mut group,
+        bytes,
+        ..
+    } = open;
+    if let Some((shared, requeue)) = shared {
+        ask_shared(shared, requeue, seen, &mut group).await;
+        if group.is_empty() {
+            return;
+        }
+    }
+    separate_known(clickhouse, seen, &mut group).await;
+    if group.is_empty() {
+        return;
+    }
+    // Never wait while holding input permits. Under pressure, send each batch as its own
+    // insert rather than joining them.
+    let scratch = if group.len() > 1 {
+        let Some(room) = clickhouse.try_reserve(bytes) else {
+            for job in group {
+                let single = assemble(clickhouse, None, None, vec![job]).await;
+                tokio::spawn(insert(clickhouse.clone(), seen.clone(), single));
+            }
+            return;
+        };
+        Some(room)
+    } else {
+        None
+    };
+    let native = (combine.native && bytes <= combine.max_bytes).then_some(combine.max_bytes);
+    let group = assemble(clickhouse, native, scratch, group).await;
+    tokio::spawn(insert(clickhouse.clone(), seen.clone(), group));
 }
 
 /// The group's body, built here, one group at a time, and their held bytes become the body's.
