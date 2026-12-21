@@ -469,6 +469,10 @@ later field to the next element of its type's tail array, with its state in `Tai
 [STORE-READ-5](storage.md#store-read-5--read-every-field-of-a-typed-record-up-to-121)). A field the
 record could not read keeps its element as its type's zero value, so later fields of the type stay
 at their own index. A definition of more than 121 fields is refused as `signature_mismatch`.
+Publication refuses such a definition first when a draft offers it, with the same limit
+([OBS-10](../product/observations.md#obs-10--refuse-an-event-or-span-wider-than-struct-stores)); one
+published before that check, or restored, can still reach the writer from an SDK holding an older
+package.
 
 Name the tail columns only in a batch where some record has more than eight fields. Every other
 batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
