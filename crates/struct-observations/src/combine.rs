@@ -74,7 +74,7 @@ pub const GROUP_WAIT: Duration = Duration::from_secs(1);
 /// the writer's budget. A group closes on this or on [`GROUP_WAIT`], whichever comes first, never
 /// on a row count. It bounds what a group collects, not each part ClickHouse writes: a group
 /// spanning several record days makes one part per day.
-pub const GROUP_MAX_BYTES: usize = 64 << 20;
+pub const GROUP_MAX_BYTES: usize = 128 << 20;
 
 impl Combine {
     /// The open-source server's: [`GROUP_WAIT`], [`GROUP_MAX_BYTES`], sorted `Native` blocks,
