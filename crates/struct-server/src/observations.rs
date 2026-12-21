@@ -378,7 +378,7 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
-    /// Publication refuses an event or span the typed writer would refuse: the two limits agree.
+    /// Publication and the typed writer allow an event or span encoding the same number of fields.
     #[test]
     fn publication_and_the_typed_writer_allow_the_same_fields() {
         assert_eq!(

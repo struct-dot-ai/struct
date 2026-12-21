@@ -13,8 +13,10 @@
 //! `contracts/sil/encoding/v1/`. Every event and span output version 1 can express has an encoding;
 //! one it cannot keeps the ordinary path. Every metric output must have one: publication refuses a
 //! definition with a metric output that has none ([`encoding_ids`]). An event or span output of more
-//! than [`MAX_FIELDS`] fields gets no encoding, and publication refuses its definition too: the
-//! typed tables could store none of its records.
+//! than [`MAX_FIELDS`] fields gets no encoding: the typed tables could store none of its records.
+//! Publication refuses a definition a draft offers with such an output when version 1 could
+//! otherwise express it. One it cannot express, such as one with a reserved attribute name, is
+//! accepted without an encoding, and a restored definition is not checked again.
 
 use std::collections::BTreeMap;
 
@@ -103,8 +105,8 @@ pub struct MetricNotEncodable {
     pub reason: String,
 }
 
-/// An event or span output of more than [`MAX_FIELDS`] fields. Its records could not be stored, so
-/// publication refuses the definition.
+/// An event or span output of more than [`MAX_FIELDS`] fields that version 1 could otherwise express.
+/// Its records could not be stored, so publication refuses a definition a draft offers with one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TooManyFields {
     pub definition_id: String,
@@ -773,7 +775,8 @@ pub fn check_metrics(definition_id: &str, artifact_json: &str) -> Result<(), Met
     Ok(())
 }
 
-/// Refuse the first event or span output of an artifact with more than [`MAX_FIELDS`] fields.
+/// Refuse the first event or span output of an artifact with more than [`MAX_FIELDS`] fields that
+/// version 1 could otherwise express. An output it cannot express passes, whatever its width.
 pub fn check_fields(definition_id: &str, artifact_json: &str) -> Result<(), TooManyFields> {
     let Some(artifact) = Json::parse(artifact_json) else {
         return Ok(());
@@ -798,8 +801,8 @@ pub fn check_fields(definition_id: &str, artifact_json: &str) -> Result<(), TooM
 }
 
 /// Each definition's encoding IDs, one per encoded output. Refuses a metric output no encoding can
-/// express, an event or span output of more than [`MAX_FIELDS`] fields, and a definition whose
-/// record with its encodings would be past the SDK's record limit.
+/// express, an event or span output of more than [`MAX_FIELDS`] fields that version 1 could otherwise
+/// express, and a definition whose record with its encodings would be past the SDK's record limit.
 pub fn encoding_ids(
     artifacts: &[(String, String)],
 ) -> Result<BTreeMap<String, Vec<String>>, NotEncodable> {
