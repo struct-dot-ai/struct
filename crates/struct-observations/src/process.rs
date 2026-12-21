@@ -12,7 +12,8 @@
 //!    then updates (`check_span`), else `signature_mismatch`;
 //! 5. the accepted events and spans written as capped inserts of typed rows (a span one row per
 //!    contribution), the first eight fields in the head columns and `StatePack` and later ones in
-//!    the tail columns, where one of more fields than `typed::MAX_FIELDS` is `signature_mismatch`;
+//!    the tail columns, where one of more fields than `typed::MAX_FIELDS` is `signature_mismatch`
+//!    (more than `typed::HEAD_FIELDS` when `typed::set_tail_columns` says the tables have none);
 //!    records under the codec's built-in health definitions into capped
 //!    logs requests and metric points into capped metrics requests (both stay OTLP); one over its
 //!    cap alone is `output_too_large`.
