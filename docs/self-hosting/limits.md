@@ -56,16 +56,21 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   of it for gRPC: see [Sending data](sending-data.md#otlp-over-grpc).
 - **Observation events and spans of at most 121 fields.** Struct stores the first eight fields
   of a record in fixed columns and the rest in array columns. Publishing an Observation whose
-  event, span or span update has more than 121 captured attributes fails with `422` and the code
-  `too_many_fields`, which names the output and its field count; a span name taken from a capture
-  counts as one, and literal attributes don't count. An output of more than 128 attributes is
-  still published, without the compact encoding, as before, and the SDKs capture nothing for it.
+  event, span or span update has more than 121 captured attributes that the compact encoding could
+  otherwise express fails with `422` and the code `too_many_fields`, which names the output and
+  its field count; a span name taken from a capture counts as one, and literal attributes don't
+  count. An output the encoding can't express, such as one of more than 128 attributes or one with
+  an attribute under a reserved name like `code.function.name`, is still published, without the
+  encoding, as before, and the SDKs capture nothing for it.
   Restoring a stopped Observation is not checked again. Packages built after an upgrade leave out
   the encoding of an output of more than 121 fields published before, so SDKs don't send that
   output's records. The Node SDK also sends none of the other records of that Observation
-  definition and reports `encoding_missing`. The Python SDK still sends the definition's narrow
-  events, and reports `encoding_unavailable` for a wide event or `spans_unavailable` for a wide
-  span. A record that still
+  definition and reports `encoding_missing`. The Python SDK treats a definition's events as one
+  group: when one of them has no encoding it sends none of them, and reports
+  `encoding_unavailable`. When only a span or span update has none, it still sends the events, and
+  reports `spans_unavailable`. The Python SDK also counts an event's literal attributes: it sends
+  none of a definition's events when one has more than 121 captured and literal attributes
+  together. A record that still
   arrives with more than 121 fields, such as from an SDK holding an older package, is not stored: it
   is refused as `signature_mismatch` and kept as a dead letter. 121 is the 128 attributes a record can carry, less the 7 that every record also
   carries for its code location and capture details.

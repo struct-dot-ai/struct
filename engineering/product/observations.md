@@ -184,8 +184,9 @@ no scope, publication, membership or outbox row. The limit is the typed writer's
 (`struct_observations::typed::MAX_FIELDS`). An output of at most 121 fields keeps the same encoding,
 ID and package bytes as before.
 
-Two cases keep their earlier behavior. An output past the encoding format's own limits, such as more
-than 128 attributes, is published without an encoding. The current Python and Node SDKs capture
+Two cases keep their earlier behavior. An output the encoding format can't express, such as one of
+more than 128 attributes or one with an attribute under a reserved name like `code.function.name`,
+is published without an encoding. The current Python and Node SDKs capture
 nothing for an output without an encoding, so such an output sends no records. Restoring an
 Observation offers no new definition, so it is not checked again.
 
@@ -196,10 +197,16 @@ so batches already sent still read. What the SDKs then do differs:
 - The Node SDK's core leaves the whole definition unbound, with its site dormant, and reports
   `encoding_missing`, for an event, span or span update output alike. None of the definition's
   records are sent, including those of its narrow outputs.
-- The Python SDK registers each signal of the definition separately. A wide event output is not
-  captured, and its binding reports `encoding_unavailable`. A wide span or span update output is
-  not captured, and the Observation reports `spans_unavailable`; the definition's narrow event
-  outputs are still captured and sent.
+- The Python SDK registers the definition's events apart from its spans, and all its events
+  together: they need an encoding each. When one event output has none, none of the definition's
+  events are captured, narrow ones included, and its binding reports `encoding_unavailable`. When
+  only a span or span update output has none, that output is not captured and the Observation
+  reports `spans_unavailable`; the events are still captured and sent.
+
+The Python SDK already refused a wide event before this check: an event's captured and literal
+attributes, its three code location attributes and the four the decoder adds must total at most 128.
+So it also captures none of a definition's events when one has more than 121 captured and literal
+attributes together, which publication accepts when at most 121 of them are captured.
 
 See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
 
