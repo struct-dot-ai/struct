@@ -748,6 +748,24 @@ impl ClientPolicy {
         };
         let scheme = scheme(client);
         let bound = |text: &str| AnyVersion::parse(text, scheme);
+        if client == "struct-sdk-rust"
+            && rule
+                .min_version
+                .iter()
+                .chain(&rule.max_version)
+                .chain(&rule.blocked_versions)
+                .chain(
+                    rule.native
+                        .as_ref()
+                        .and_then(|n| n.min_module_version.as_ref()),
+                )
+                .any(|text| bound(text).is_none())
+        {
+            return deny(
+                "version_policy_invalid",
+                format!("{client} has an invalid version restriction."),
+            );
+        }
         let Some(version) = AnyVersion::parse(client_version, scheme) else {
             return deny(
                 "version_malformed",
@@ -1433,6 +1451,41 @@ mod tests {
                 code,
                 "{client}"
             );
+        }
+    }
+
+    #[test]
+    fn an_invalid_rust_version_restriction_refuses_the_whole_rule() {
+        let mut policy = ClientPolicy::standard();
+        for mut rule in [
+            ClientRule {
+                min_version: Some("2.0".into()),
+                ..ClientRule::default()
+            },
+            ClientRule {
+                max_version: Some("0.9".into()),
+                ..ClientRule::default()
+            },
+            ClientRule {
+                blocked_versions: vec!["1.5.0".into(), "1.0".into()],
+                ..ClientRule::default()
+            },
+            ClientRule {
+                native: Some(NativeRule {
+                    min_module_version: Some("2.0".into()),
+                    ..NativeRule::default()
+                }),
+                ..ClientRule::default()
+            },
+        ] {
+            rule.private_builds = Some(PrivateBuildRule::default());
+            policy.clients.insert("struct-sdk-rust".into(), rule);
+            for client in ["struct-sdk-rust/1.0.0", "struct-sdk-rust/0.0.0-dev.12"] {
+                let result =
+                    policy.evaluate(&identity(client, Some("example/1.0.0; module=1.0.0"), ""));
+                assert!(!result.allowed);
+                assert_eq!(result.code, "version_policy_invalid");
+            }
         }
     }
 

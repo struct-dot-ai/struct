@@ -101,11 +101,20 @@ If a program embedding the API supplies a rule for that client, versions follow 
 Node. For example, `1.0.0` is a release and `0.0.0-dev.12` requires private-build approval.
 Python's `0.dev12` and the abbreviated `1.0` are not valid Rust client versions.
 
+Before upgrading, check any explicit Rust rule. Its minimum, maximum, blocked versions and
+native module minimum previously used Python version syntax. Write each as a complete SemVer
+version, for example `2.0.0` instead of `2.0`. If any restriction is invalid, the whole Rust
+rule denies delivery, including private builds, until corrected. Configuration returns
+`disabled` and artifact downloads return HTTP 403, both with `client_not_approved`.
+
 See `runtime_descriptors_emit_the_configured_installation_scope_id`,
-`recognizing_the_rust_runtime_does_not_approve_the_client` and `an_explicit_rust_rule_uses_semver`.
+`recognizing_the_rust_runtime_does_not_approve_the_client`, `an_explicit_rust_rule_uses_semver`,
+`an_invalid_rust_rule_withholds_configuration_and_downloads` and
+`only_approved_rust_polls_record_a_runtime_and_a_failed_write_is_retried`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
 Verified by: [runtime.rs](../../crates/struct-api/src/observations/runtime.rs)
+Verified by: [observation_surroundings.rs](../../crates/struct-store/tests/observation_surroundings.rs)
 
 ## OBS-9 — Say whether each process ran a preview's hooks
 
