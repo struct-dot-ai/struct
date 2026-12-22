@@ -257,6 +257,7 @@ Verified by: [unpacked_charge.rs](../../crates/struct-observations/tests/unpacke
 Verified by: [run.rs](../../crates/struct-observations/src/run.rs)
 Verified by: [config.rs](../../crates/struct-server/src/config.rs)
 Verified by: [machine.rs](../../crates/struct-server/src/machine.rs)
+Verified by: [loop_seams.rs](../../crates/struct-observations/tests/loop_seams.rs)
 
 ## OBS-READ-7 — Store each combined batch once by its seed
 
