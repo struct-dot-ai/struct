@@ -81,9 +81,9 @@ async fn records(database: &str) -> u64 {
     .await
 }
 
-/// The migrations' objects (the baseline's 50 and the dead letters' table) and the runner's own
-/// table.
-const AT_HEAD: u64 = 52;
+/// The migrations' objects (the baseline's 50, less `log_counts_1m_source`, and the dead letters'
+/// table) and the runner's own table.
+const AT_HEAD: u64 = 51;
 
 /// Every migration's name, as a run that applies them all reports them.
 fn every_migration() -> Vec<String> {
@@ -662,6 +662,43 @@ async fn old_shop(database: &str) -> Vec<serde_json::Value> {
     out
 }
 
+/// The migrations numbered `version` and up.
+fn migrations_from(version: u32) -> Vec<struct_telemetry::migrations::Migration> {
+    struct_telemetry::migrations::all()
+        .into_iter()
+        .filter(|m| m.version >= version)
+        .collect()
+}
+
+/// A database at the schema before migration `version`, recorded as the runner records it.
+async fn schema_before(database: &str, version: u32) {
+    let clickhouse = clickhouse();
+    let ledger = format!(
+        "CREATE TABLE IF NOT EXISTS {database}.struct_migrations (version UInt32, name String, \
+         checksum String, applied_at DateTime64(3, 'UTC') DEFAULT now64(3), applied_by String) \
+         ENGINE = MergeTree ORDER BY version"
+    );
+    for statement in [format!("CREATE DATABASE {database}"), ledger] {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+    for migration in struct_telemetry::migrations::all()
+        .into_iter()
+        .filter(|m| m.version < version)
+    {
+        for statement in migration.statements(database) {
+            clickhouse.execute(&statement, &[]).await.unwrap();
+        }
+        let record = format!(
+            "INSERT INTO {database}.struct_migrations (version, name, checksum, applied_by) \
+             VALUES ({}, '{}', '{}', 'test')",
+            migration.version,
+            migration.name,
+            migration.checksum()
+        );
+        clickhouse.execute(&record, &[]).await.unwrap();
+    }
+}
+
 /// A database whose typed tables hold rows written before the tail columns, upgraded to the head:
 /// at once, and after a run that stopped once 0042's first statement had succeeded and before the
 /// migration was recorded.
@@ -681,35 +718,10 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
         })
         .await;
         let clickhouse = clickhouse();
-        let (before, tail): (Vec<_>, Vec<_>) = struct_telemetry::migrations::all()
-            .into_iter()
-            .partition(|m| m.version < 42);
-        assert_eq!(
-            tail.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["0042_observation_tail_fields"]
-        );
+        let upgrade = migrations_from(42);
+        assert_eq!(upgrade[0].to_string(), "0042_observation_tail_fields");
         // The schema through 0041, recorded as the runner records it.
-        let ledger = format!(
-            "CREATE TABLE IF NOT EXISTS {database}.struct_migrations (version UInt32, name String, \
-             checksum String, applied_at DateTime64(3, 'UTC') DEFAULT now64(3), applied_by String) \
-             ENGINE = MergeTree ORDER BY version"
-        );
-        for statement in [format!("CREATE DATABASE {database}"), ledger] {
-            clickhouse.execute(&statement, &[]).await.unwrap();
-        }
-        for migration in &before {
-            for statement in migration.statements(&database) {
-                clickhouse.execute(&statement, &[]).await.unwrap();
-            }
-            let record = format!(
-                "INSERT INTO {database}.struct_migrations (version, name, checksum, applied_by) \
-                 VALUES ({}, '{}', '{}', 'test')",
-                migration.version,
-                migration.name,
-                migration.checksum()
-            );
-            clickhouse.execute(&record, &[]).await.unwrap();
-        }
+        schema_before(&database, 42).await;
         for view in ["span_metrics_1m_refresh"] {
             clickhouse
                 .execute(&format!("SYSTEM STOP VIEW {database}.{view}"), &[])
@@ -761,7 +773,7 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
 
         // A run that stopped after 0042's first statement, before recording it.
         if stopped {
-            let first = &tail[0].statements(&database)[0];
+            let first = &upgrade[0].statements(&database)[0];
             assert!(first.contains("ALTER TABLE") && first.contains("observation_events"));
             clickhouse.execute(first, &[]).await.unwrap();
         }
@@ -769,7 +781,10 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             .migrate()
             .await
             .unwrap();
-        assert_eq!(report.applied, ["0042_observation_tail_fields"]);
+        assert_eq!(
+            report.applied,
+            upgrade.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
         assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");
         for table in ["observation_events", "observation_spans"] {
             let empty = count(&format!(
@@ -849,4 +864,156 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
         assert!(again.applied.is_empty());
         drop_database(&database).await;
     }
+}
+
+/// A run of one refresh, from an empty rollup: the counts it stores, as `minutes ago the bucket
+/// started, service, severity, scope, event name, count`.
+async fn log_counts(database: &str, refresh: &str, now: &str) -> Vec<String> {
+    let clickhouse = clickhouse();
+    for statement in [
+        format!("TRUNCATE TABLE {database}.log_counts_1m_mv"),
+        // A stopped view doesn't refresh when asked to.
+        format!("SYSTEM START VIEW {database}.{refresh}"),
+        format!("SYSTEM REFRESH VIEW {database}.{refresh}"),
+        format!("SYSTEM WAIT VIEW {database}.{refresh}"),
+        format!("SYSTEM STOP VIEW {database}.{refresh}"),
+    ] {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+    #[derive(Deserialize)]
+    struct Line {
+        line: String,
+    }
+    clickhouse
+        .rows::<Line>(
+            &format!(
+                "SELECT concat(toString(dateDiff('minute', Minute, toDateTime('{now}'))), ' ', \
+                 ServiceName, ' ', SeverityText, ' ', toString(SeverityNumber), ' ', ScopeName, \
+                 ' ', EventName, ' ', toString(countMerge(Logs))) AS line \
+                 FROM {database}.log_counts_1m GROUP BY Minute, ServiceName, SeverityText, \
+                 SeverityNumber, ScopeName, EventName ORDER BY Minute, ServiceName, EventName, \
+                 ScopeName"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.line)
+        .collect()
+}
+
+/// The minute log refreshes before 0043 and after it store the same counts, for the same rows:
+///
+/// - A log and an Observation event of one service, severity, scope and event name count together,
+///   and so do events of two resources with one scope name.
+/// - A catalog row written twice counts its events once. An event whose encoding or resource the
+///   catalog doesn't hold isn't counted.
+/// - A dimension that overflowed is stored as `__overflow__` from two minutes later.
+///
+/// The upgrade keeps each refresh's last successful time, and the hourly refresh then counts an
+/// event that arrived late.
+#[tokio::test]
+#[ignore]
+async fn the_minute_log_counts_are_the_same_after_the_upgrade() {
+    let database = fresh("log_counts").await;
+    schema_before(&database, 43).await;
+    let clickhouse = clickhouse();
+    let refreshes = ["log_counts_1m_refresh", "log_counts_1m_sweep"];
+    #[derive(Deserialize)]
+    struct Now {
+        at: String,
+    }
+    let now: Vec<Now> = clickhouse
+        .rows("SELECT toString(toStartOfMinute(now())) AS at", &[])
+        .await
+        .unwrap();
+    let now = &now[0].at;
+    let event = |minutes_ago: u32, encoding: u32, resource: u32| {
+        format!(
+            "INSERT INTO {database}.observation_events (ServiceName, EncodingId, ResourceId, \
+             Timestamp) VALUES ('shop', {encoding}, {resource}, \
+             toDateTime64('{now}', 9) - toIntervalMinute({minutes_ago}) + toIntervalSecond(7))"
+        )
+    };
+    let log = |minutes_ago: u32| {
+        format!(
+            "INSERT INTO {database}.otel_logs (Timestamp, ServiceName, SeverityText, \
+             SeverityNumber, ScopeName, EventName) VALUES (toDateTime64('{now}', 9) - \
+             toIntervalMinute({minutes_ago}), 'shop', 'INFO', 9, 'orders', 'order.placed')"
+        )
+    };
+    let catalog = "SETTINGS async_insert = 0 VALUES";
+    let mut rows = vec![
+        format!(
+            "INSERT INTO {database}.observation_encodings (EncodingId, EventName, SeverityText, \
+             SeverityNumber, LastSeen) {catalog} (1, 'order.placed', 'INFO', 9, now()), \
+             (2, 'order.failed', 'ERROR', 17, now())"
+        ),
+        format!(
+            "INSERT INTO {database}.observation_encodings (EncodingId, EventName, SeverityText, \
+             SeverityNumber, LastSeen) {catalog} (1, 'order.placed', 'INFO', 9, now() + 1)"
+        ),
+        format!(
+            "INSERT INTO {database}.observation_resources (ResourceId, ScopeName, LastSeen) \
+             {catalog} (7, 'orders', now()), (8, 'orders', now()), (9, 'jobs', now())"
+        ),
+        format!(
+            "INSERT INTO {database}.rollup_overflow_mv (RollupFamily, Dimension, DistinctValues, \
+             DetectedAt, RecordedAt) {catalog} ('log_counts', 'scope.name', 2001, now(), \
+             toDateTime('{now}') - toIntervalMinute(30))"
+        ),
+    ];
+    for minutes_ago in [70, 2] {
+        rows.push(log(minutes_ago));
+        for (encoding, resource) in [(1, 7), (1, 7), (1, 8), (1, 9), (2, 7), (3, 7), (1, 6)] {
+            rows.push(event(minutes_ago, encoding, resource));
+        }
+    }
+    for statement in refreshes
+        .iter()
+        .map(|view| format!("SYSTEM STOP VIEW {database}.{view}"))
+        .chain(rows)
+    {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+
+    let recent = [
+        "2 shop ERROR 17 __overflow__ order.failed 1",
+        "2 shop INFO 9 __overflow__ order.placed 5",
+    ];
+    let hourly = [
+        &[
+            "70 shop ERROR 17 orders order.failed 1",
+            "70 shop INFO 9 jobs order.placed 1",
+            "70 shop INFO 9 orders order.placed 4",
+        ],
+        &recent[..],
+    ]
+    .concat();
+    assert_eq!(log_counts(&database, refreshes[1], now).await, hourly);
+    // The first run of an installation covers three hours, the next ones the last minutes.
+    assert_eq!(log_counts(&database, refreshes[0], now).await, hourly);
+    assert_eq!(log_counts(&database, refreshes[0], now).await, recent);
+
+    let last = format!(
+        "SELECT toUInt64(sum(toUnixTimestamp(last_success_time))) AS n FROM system.view_refreshes \
+         WHERE database = '{database}' AND startsWith(view, 'log_counts_1m_')"
+    );
+    let last_before = count(&last).await;
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(report.applied, ["0043_log_counts_by_id"]);
+    assert_eq!(count(&last).await, last_before);
+
+    assert_eq!(log_counts(&database, refreshes[1], now).await, hourly);
+    assert_eq!(log_counts(&database, refreshes[0], now).await, recent);
+
+    clickhouse.execute(&event(70, 1, 8), &[]).await.unwrap();
+    let mut late = hourly.clone();
+    late[2] = "70 shop INFO 9 orders order.placed 5";
+    assert_eq!(log_counts(&database, refreshes[1], now).await, late);
+    drop_database(&database).await;
 }
