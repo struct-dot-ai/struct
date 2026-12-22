@@ -10,9 +10,15 @@
  *   endpoint with no API URL never sends the key to a guessed host);
  * - this is the main thread.
  *
+ * Off the main thread it returns before any other check: a worker thread that re-runs the app's
+ * startup (Node passes `--import`/`--require` to workers, as in pino's transport thread) neither
+ * captures nor reports health, so it can't make a working service look unsupported.
+ *
  * It checks the conditions it can without the runtime first, and loads the runtime and its
  * capture core only when they hold.
  */
+import { isMainThread } from 'node:worker_threads';
+
 import type { Clocks } from './freshness.js';
 import type { HealthLogger } from './health.js';
 import type { TraceContextReader } from './core/core.js';
@@ -71,6 +77,7 @@ export type NotStarted =
   | 'not_configured'
   | 'no_api_url'
   | 'unsupported_node'
+  | 'worker_thread'
   | 'not_started';
 
 /**
@@ -118,6 +125,7 @@ export function startObservations(
   options: StartObservationsOptions
 ): { runtime: ObservationsRuntime } | { notStarted: NotStarted } {
   try {
+    if (!isMainThread) return { notStarted: 'worker_thread' };
     // primordials: start-up configuration the app's own init call reads, not a built-in the runtime calls
     const env = options.env ?? process.env;
     if (options.observations === false || observationsSwitchedOff(env.STRUCT_OBSERVATIONS)) return { notStarted: 'disabled' };

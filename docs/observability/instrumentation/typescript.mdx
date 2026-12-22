@@ -622,7 +622,7 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 | **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
 | **`tsc` / compiled plain JS** | `npx struct-sdk transform dist/` | Rewrites non-bundled compiled JS files in place as the final build step (idempotent; composes source maps; refuses bundled output). Supports `--include` and `--exclude`. |
 
-In every mode, guards run only on the main thread (worker threads do not capture).
+In every mode, guards run only on the main thread (worker threads do not capture). Node passes `--import` and `--require` flags to worker threads, so a worker such as a pino transport's runs your startup module and `struct.init()` again. In a worker thread, `struct.init()` starts no Observations, polls nothing and sends no Observation health record; with `STRUCT_SDK_LOG=1` it writes one debug line saying the worker captures nothing. The main thread captures as usual.
 
 ### Configuration polling and freshness
 
