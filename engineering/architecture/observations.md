@@ -280,8 +280,11 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
   Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
   uncached seeds until the retention period ends and the floor has been rebuilt. At most four
-  storage reads run at a time. Migration 0041 adds a Bloom filter on `BatchSeed` for point
-  lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
+  storage reads run at a time. A read of a batch's stored positions is limited to the batch's
+  event-time ranges, including joined gaps, as the group lookup below is, even where rows are not
+  indexed by `BatchSeed`; a batch whose events spread widely still searches widely. Migration 0041 adds a Bloom filter on `BatchSeed`
+  for point lookups and indexes retained parts in the background. A lookup without a write does not
+  refresh an old seed.
   Once the cache may omit stored seeds, look up each new group's seeds together, only in the 10 s
   ranges of event time its batches cover (at most 16; closer ones are joined beyond that). A resent
   batch has the same event times whatever its age, and the table is partitioned and sorted by
@@ -387,6 +390,7 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
 `a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
 `a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse`,
+`a_writer_restarted_over_a_large_table_looks_only_at_each_batchs_event_times`,
 `a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
 `a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
 `a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,

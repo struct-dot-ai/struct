@@ -3570,7 +3570,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
     let saved = writer
         .combiner()
         .unwrap()
-        .stored_positions(&writer, recovery.seed())
+        .stored_positions(&writer, recovery.seed(), &Default::default())
         .await
         .unwrap();
     assert_eq!(saved, [0, 1].into_iter().collect());
@@ -3662,7 +3662,7 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         panic!("overflow must verify an uncached seed before writing it");
     };
     let combiner = writer.combiner().unwrap();
-    let saved = within(combiner.stored_positions(&writer, recovery.seed()))
+    let saved = within(combiner.stored_positions(&writer, recovery.seed(), &Default::default()))
         .await
         .unwrap();
     assert!(saved.is_empty());
@@ -3674,7 +3674,10 @@ async fn combined_writer_round_trips_real_rows_and_reloads_their_positions() {
         .unwrap();
     recovery.stored(true);
     assert!(matches!(send(&writer, 21).await, Written::Stored));
-    let saved = combiner.stored_positions(&writer, [21; 16]).await.unwrap();
+    let saved = combiner
+        .stored_positions(&writer, [21; 16], &Default::default())
+        .await
+        .unwrap();
     assert_eq!(saved, [0, 1].into_iter().collect());
     let actual = writer
         .select(&format!(
@@ -3888,7 +3891,10 @@ async fn native_dictionary_boundaries_match_rowbinary_in_clickhouse() {
     let result = within(combiner.write(&EVENT_COLUMNS, wide)).await;
     assert!(matches!(result, Written::Stored));
     drop(within(limited.reserve(16 << 20)).await.unwrap());
-    let saved = combiner.stored_positions(&limited, [10; 16]).await.unwrap();
+    let saved = combiner
+        .stored_positions(&limited, [10; 16], &Default::default())
+        .await
+        .unwrap();
     assert_eq!(saved, [0, 1].into_iter().collect());
     writer.select("SYSTEM FLUSH LOGS").await.unwrap();
     let direct = writer
@@ -4708,6 +4714,7 @@ async fn events_table(admin: &ClickHouse, leading: &[(&str, &str)]) {
              IngestedAt DateTime64(9) DEFAULT now64(9), \
              INDEX idx_batch_seed BatchSeed TYPE bloom_filter(0.001) GRANULARITY 1) \
              ENGINE = MergeTree PARTITION BY toDate(Timestamp) \
+             PRIMARY KEY ({key}ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND)) \
              ORDER BY ({key}ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
              EncodingId, Timestamp) SETTINGS non_replicated_deduplication_window = 10000"
         ))
@@ -5327,6 +5334,97 @@ impl Relay {
         let _ = client.get_mut().write_all(&answer).await;
         let _ = client.get_mut().shutdown().await;
     }
+}
+
+/// A writer restarted over two million rows it has too many recent seeds to load looks each batch up
+/// where that batch's events are stored. The table has no index on `BatchSeed`, as rows stored
+/// before the index was added have none until ClickHouse builds it, so what a lookup reads is what
+/// it searched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_writer_restarted_over_a_large_table_looks_only_at_each_batchs_event_times() {
+    const HOUR: u64 = 3_600_000_000_000;
+    const ROWS: u64 = 2_000_000;
+    let settings = store_settings("large_restart");
+    let admin = ClickHouse::new(settings.clone()).unwrap();
+    observation_tables(&admin).await;
+    let db = admin.database();
+    // Without ClickHouse dropping an insert it has seen, only the lookups keep a resend out.
+    for change in [
+        "DROP INDEX idx_batch_seed",
+        "MODIFY SETTING non_replicated_deduplication_window = 0",
+    ] {
+        admin
+            .select(&format!("ALTER TABLE {db}.observation_events {change}"))
+            .await
+            .unwrap();
+    }
+    let start = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_inserts(settings.clone(), 8)
+                .unwrap()
+                .combining(waiting(Duration::from_millis(20))),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    // One event a day over more days than one insert takes, so written by several.
+    let days: Vec<u64> = (0..130).map(|day| BASE - (41 + day) * 24 * HOUR).collect();
+    let stored = [
+        (151, from_service(151, "svc", &[BASE, BASE + 1])),
+        (152, from_service(152, "svc", &[BASE - 3 * HOUR])),
+        (153, from_service(153, "svc", &[BASE - 960 * HOUR, BASE])),
+        (155, from_service(155, "svc", &days)),
+    ];
+    let counts = [2, 1, 2, 130];
+    let writer = start();
+    for (_, batch) in &stored {
+        within(store_typed(writer.clone(), batch.clone(), &[ONE_INT])).await;
+    }
+    drop(writer);
+    // One-event batches over the hour before BASE.
+    admin
+        .select(&format!(
+            "INSERT INTO {db}.observation_events (ServiceName, Timestamp, BatchSeed) \
+             SELECT 'svc', fromUnixTimestamp64Nano(toInt64({BASE} - number * {})), \
+             MD5(toString(number)) FROM numbers({ROWS})",
+            HOUR / ROWS
+        ))
+        .await
+        .unwrap();
+
+    let writer = start();
+    let new = (154, from_service(154, "svc", &[BASE]));
+    within(futures::future::join_all(stored.iter().chain([&new]).map(
+        |(_, batch)| store_typed(writer.clone(), batch.clone(), &[ONE_INT]),
+    )))
+    .await;
+    for ((seed, _), count) in stored.iter().zip(counts) {
+        assert_eq!(stored_rows(&admin, *seed).await, once_each(count), "{seed}");
+    }
+    assert_eq!(stored_rows(&admin, new.0).await, once_each(1));
+
+    admin.select("SYSTEM FLUSH LOGS").await.unwrap();
+    let lookups = admin
+        .select(&format!(
+            "SELECT count(), max(read_rows) FROM system.query_log WHERE type = 'QueryFinish' \
+             AND startsWith(query, 'SELECT DISTINCT Position FROM `{db}`') FORMAT TSV"
+        ))
+        .await
+        .unwrap();
+    let (count, most) = lookups.trim().split_once('\t').unwrap();
+    writeln!(
+        std::io::stdout().lock(),
+        "restart over {ROWS} rows: {count} lookups, at most {most} rows read by one"
+    )
+    .unwrap();
+    // A batch of several inserts is looked up on its first write too.
+    assert_eq!(count, "6", "each batch is looked up");
+    // 10 s of the hour is 5,556 rows, in blocks of 8,192.
+    assert!(most.parse::<u64>().unwrap() <= 5 * 8_192, "{lookups}");
+    admin
+        .select(&format!("DROP DATABASE {db} SYNC"))
+        .await
+        .unwrap();
 }
 
 /// The lookup of forgotten seeds fails in each way it can, with a stored batch resent twice beside a

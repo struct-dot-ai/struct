@@ -45,6 +45,7 @@ use struct_observation_codec::format2::{
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
 use crate::deadletter::{DeadLetter, Kept, KeptRecord};
+use crate::event_times::EventTimes;
 use crate::settings;
 use crate::typed::{self, BatchContext, CatalogKey, CatalogRow, InsertPlan, Prefix};
 
@@ -377,10 +378,18 @@ impl<'b> Processed<'b> {
     }
 
     /// Identity of the entire event plan, independent of where its inserts are cut.
-    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>) {
+    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>, EventTimes) {
         let context = self.context.as_ref().expect("event plan has a context");
         let plan = self.event_plan.as_ref().expect("event plan");
-        (context.seed, plan.positions(&self.typed_inputs()))
+        let inputs = self.typed_inputs();
+        let times: Vec<EventTimes> = (0..plan.insert_count())
+            .map(|index| plan.event_times(&inputs, index))
+            .collect();
+        (
+            context.seed,
+            plan.positions(&inputs),
+            EventTimes::union(&times),
+        )
     }
 
     /// Number of positions in this insert's part of the full plan signature.
