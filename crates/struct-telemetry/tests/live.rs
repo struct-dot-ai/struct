@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, ClickHouse, Config, Connection, Error, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -390,6 +390,140 @@ async fn a_migration_that_stopped_part_way_runs_again_to_the_end() {
     assert_eq!(objects(&database).await, AT_HEAD);
     assert_eq!(records(&database).await, every_migration().len() as u64);
     drop_database(&database).await;
+}
+
+/// Array parameters too large for the URL travel in the request's external table, the pieces of a
+/// split array as the one array they make. Empty pieces spelled with only whitespace between their
+/// brackets, first, between others and last, add no item, and a group of only empty pieces reads
+/// as an empty array, as when the same statement's parameters fit in the URL.
+#[tokio::test]
+#[ignore]
+async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_make() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Joined {
+        first: Vec<u64>,
+        middle: Vec<u64>,
+        last: Vec<u64>,
+        none: Vec<u64>,
+        strings: Vec<String>,
+    }
+    let sql = "SELECT arrayConcat({e0:Array(UInt64)}, {n:Array(UInt64)}) AS first, \
+               arrayConcat({n:Array(UInt64)}, {e1:Array(UInt64)}, {n:Array(UInt64)}) AS middle, \
+               arrayConcat({n:Array(UInt64)}, {e2:Array(UInt64)}) AS last, \
+               arrayConcat({e0:Array(UInt64)}, {e1:Array(UInt64)}, {e2:Array(UInt64)}) AS none, \
+               arrayConcat({s0:Array(String)}, {s1:Array(String)}) AS strings";
+    let clickhouse = clickhouse();
+    for count in [3u64, 12_000] {
+        let numbers: Vec<u64> = (0..count).map(|n| n * 7 % 1_000_003).collect();
+        let spelled = format!(
+            "[{}]",
+            numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let settings = [
+            ("param_e0", "[ ]"),
+            ("param_e1", "[  ]"),
+            ("param_e2", "[ ]"),
+            ("param_n", spelled.as_str()),
+            ("param_s0", "[ ]"),
+            ("param_s1", "[' ', ' a ']"),
+        ];
+        // The large array does not fit in the URL, so every array moves into the table.
+        let moves = count > 3;
+        assert_eq!(ClickHouse::text_bytes(sql, &settings) != sql.len(), moves);
+        let rows: Vec<Joined> = clickhouse.rows(sql, &settings).await.unwrap();
+        let twice = [numbers.clone(), numbers.clone()].concat();
+        assert_eq!(
+            rows,
+            [Joined {
+                first: numbers.clone(),
+                middle: twice,
+                last: numbers.clone(),
+                none: Vec::new(),
+                strings: vec![" ".into(), " a ".into()],
+            }],
+            "{count} numbers"
+        );
+    }
+}
+
+/// A numeric array parameter over the URL budget that is not one whole array, its closing bracket
+/// missing or doubled, fails, alone and joined by `arrayConcat` with a whole array the statement
+/// also reads on its own: never an empty or partial answer. Correctly closed, the same arrays
+/// return every element, and so does a long String array whose items hold brackets in quotes.
+#[tokio::test]
+#[ignore]
+async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_reading_empty() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Read {
+        n: u64,
+        joined: Vec<u64>,
+        has: u8,
+    }
+    let numbers: Vec<String> = (0..12_000u64).map(|n| (n * 3).to_string()).collect();
+    let items = numbers.join(",");
+    let whole = format!("[{items}]");
+    let sibling = format!(
+        "[{}]",
+        (0..9_000u64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let alone = "SELECT length({p:Array(UInt64)}) AS n";
+    let joined = "SELECT length({p:Array(UInt64)}) AS n, \
+                  arrayConcat({p:Array(UInt64)}, {v:Array(UInt64)}) AS joined, \
+                  has({v:Array(UInt64)}, 8999) AS has";
+    let clickhouse = clickhouse();
+    for bad in [format!("[{items}"), format!("[{items}]]")] {
+        let settings = [("param_p", bad.as_str()), ("param_v", sibling.as_str())];
+        // Left in the URL as it is, the parameter makes the request too long to send.
+        let answer = clickhouse.text(alone, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "alone: {answer:?}"
+        );
+        let answer = clickhouse.rows::<Read>(joined, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "joined: {answer:?}"
+        );
+    }
+    let settings = [("param_p", whole.as_str()), ("param_v", sibling.as_str())];
+    assert_eq!(clickhouse.text(alone, &settings).await.unwrap(), "12000\n");
+    let expected: Vec<u64> = (0..12_000u64).map(|n| n * 3).chain(0..9_000).collect();
+    assert_eq!(
+        clickhouse.rows::<Read>(joined, &settings).await.unwrap(),
+        [Read {
+            n: 12_000,
+            joined: expected,
+            has: 1
+        }]
+    );
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Strings {
+        strings: Vec<String>,
+    }
+    let quoted: Vec<String> = (0..8_000).map(|n| format!("x]{n}[")).collect();
+    let spelled = format!(
+        "[{}]",
+        quoted
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let settings = [("param_q", spelled.as_str()), ("param_r", "[']', '[']")];
+    let sql = "SELECT arrayConcat({q:Array(String)}, {r:Array(String)}) AS strings";
+    assert_ne!(ClickHouse::text_bytes(sql, &settings), sql.len());
+    let strings = [quoted, vec!["]".into(), "[".into()]].concat();
+    assert_eq!(
+        clickhouse.rows::<Strings>(sql, &settings).await.unwrap(),
+        [Strings { strings }]
+    );
 }
 
 #[tokio::test]
