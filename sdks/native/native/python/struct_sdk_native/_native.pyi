@@ -95,6 +95,7 @@ class ObservationEvents:
         self,
         conditions: list[tuple[str, str, str, str, int, int]],
         ids: list[tuple[str, int, str]],
+        details: list[tuple[str, int, str, str]] = ...,
     ) -> tuple[int, int] | None: ...
     def disable_compact(self) -> None: ...
     def compact_off_reason(self) -> str | None: ...
@@ -200,7 +201,7 @@ class Installer:
         scope: str,
     ) -> tuple[
         list[tuple[str, str, int]],
-        list[tuple[str, str | None, str | None, str | None, str | None]],
+        list[tuple[str, str | None, str | None, str | None, str | None, tuple[str, str] | None]],
         list[tuple[str, str]],
         BaseException | None,
     ]: ...

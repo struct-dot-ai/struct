@@ -860,6 +860,12 @@ function afterPublication(time: string, publishedAt: string): boolean {
   return a.padEnd(width, '0') > b.padEnd(width, '0');
 }
 
+function healthDetail(issue: { reason: string; detailCode?: string; detail?: string }): string {
+  return issue.detailCode && issue.detail
+    ? ` — ${plainText(issue.detailCode)}: ${plainText(issue.detail)}`
+    : '';
+}
+
 export async function verifyObservationsCommand(id: string, options: VerifyOptions): Promise<void> {
   checkId(id);
   const windowSeconds = options.since !== undefined ? sinceSeconds(options.since) : 3600;
@@ -947,7 +953,7 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
       'Process health issues:',
       ...processIssues.map(
         (issue) =>
-          `  ${plainText(issue.conditionKey)}: ${plainText(issue.reason)}${issue.code ? ` (${plainText(issue.code)})` : ''} [stream ${plainText(issue.streamId)}]`
+          `  ${plainText(issue.conditionKey)}: ${plainText(issue.reason)}${issue.code ? ` (${plainText(issue.code)})` : ''} [stream ${plainText(issue.streamId)}]${healthDetail(issue)}`
       )
     );
   }
@@ -970,7 +976,7 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
             (item.healthIssues ?? [])
               .map(
                 (issue) =>
-                  `${plainText(issue.reason)}${issue.code ? `/${plainText(issue.code)}` : ''}`
+                  `${plainText(issue.reason)}${issue.code ? `/${plainText(issue.code)}` : ''}${healthDetail(issue)}`
               )
               .join(', ') || 'ok',
           ];
@@ -1078,7 +1084,7 @@ function previewStatusText(status: ObservationPreviewStatus): string {
   );
   const unavailable = status.unavailable.map(
     (item) =>
-      `Unavailable: ${item.observationId ? plainText(item.observationId) : 'an install that named other Observations (this preview may be among them)'} on ${plainText(item.streamId)}: ${plainText(item.reason)}${item.code ? ` (${plainText(item.code)})` : ''}`
+      `Unavailable: ${item.observationId ? plainText(item.observationId) : 'an install that named other Observations (this preview may be among them)'} on ${plainText(item.streamId)}: ${plainText(item.reason)}${item.code ? ` (${plainText(item.code)})` : ''}${healthDetail(item)}`
   );
   return [
     state,

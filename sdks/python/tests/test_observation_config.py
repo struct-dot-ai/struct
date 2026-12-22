@@ -1137,6 +1137,38 @@ def test_delivery_status_goes_on_config_requests_and_is_answered(server: FakeSer
     assert answered == [1]
 
 
+@pytest.mark.parametrize("supports_detail", [False, True])
+def test_health_detail_requires_explicit_support_on_each_config_poll(server: FakeServer, supports_detail: bool) -> None:
+    respond = serve(fixture("full"))
+    advertised = {"X-Struct-Health-Detail": "1"}
+
+    def config_with_detail(seen: Seen) -> Answer:
+        status, headers, body = respond(seen)
+        if seen.path.endswith("/runtime/config"):
+            headers.update(advertised)
+        return status, headers, body
+
+    server.respond = config_with_detail if supports_detail else respond
+    at_install: list[bool] = []
+    client = client_for(server, on_change=lambda: at_install.append(client.status.supports_health_detail))
+    assert not client.status.supports_health_detail
+    client.poll_once()
+    assert at_install == [supports_detail]
+    server.respond = respond
+    client.poll_once()
+    assert not client.status.supports_health_detail
+    server.respond = config_with_detail
+    client.poll_once()
+    assert client.status.supports_health_detail
+    assert len(server.artifact_requests()) == 1
+    server.respond = lambda _: (503, advertised, b"")
+    client.poll_once()
+    assert not client.status.supports_health_detail
+    server.respond = lambda _: (304, {"X-Struct-Health-Detail": "2"}, b"")
+    client.poll_once()
+    assert not client.status.supports_health_detail
+
+
 def test_a_client_applies_full_then_gets_304_then_applies_changes(server: FakeServer) -> None:
     server.respond = serve(fixture("full"))
     client = client_for(server)

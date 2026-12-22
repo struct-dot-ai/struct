@@ -1,0 +1,105 @@
+{
+  "description": "Optional detail for the condition in this batch. Readers without the detail definition refuse only the middle record, preserving both the condition and its representative ID.",
+  "definitions": [],
+  "builtin_definitions": [
+    {
+      "name": "condition",
+      "canonical": "{\"definition_id\":\"struct.builtin.health.condition\",\"event_name\":\"struct.observations.health\",\"fields\":[{\"name\":\"struct.observations.observation_id\",\"type\":\"string\"},{\"name\":\"struct.observations.condition_key\",\"type\":\"string\"},{\"name\":\"struct.observations.reason\",\"type\":\"string\"},{\"name\":\"struct.observations.code\",\"type\":\"string\"},{\"name\":\"struct.observations.process_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.overflow_count\",\"type\":\"int\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.health\",\"severity\":\"WARN\",\"static\":[],\"version\":1}",
+      "encoding_id": "7cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63"
+    },
+    {
+      "name": "representative_id",
+      "canonical": "{\"definition_id\":\"struct.builtin.health.representative_id\",\"event_name\":\"struct.observations.health.representative_id\",\"fields\":[{\"name\":\"struct.observations.condition_key\",\"type\":\"string\"},{\"name\":\"struct.observations.process_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.observation_id\",\"type\":\"string\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.health\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+      "encoding_id": "d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c8188"
+    },
+    {
+      "name": "detail",
+      "canonical": "{\"definition_id\":\"struct.builtin.health.detail\",\"event_name\":\"struct.observations.health.detail\",\"fields\":[{\"name\":\"struct.observations.condition_key\",\"type\":\"string\"},{\"name\":\"struct.observations.process_sequence\",\"type\":\"int\"},{\"name\":\"struct.observations.detail_code\",\"type\":\"string\"},{\"name\":\"struct.observations.detail\",\"type\":\"string\"}],\"kind\":\"event\",\"output_id\":\"struct.builtin.health\",\"severity\":\"INFO\",\"static\":[],\"version\":1}",
+      "encoding_id": "f791df13771c88e1acc113b1be87a7072d538c8bd62163414709263d678fa926"
+    }
+  ],
+  "batch_hex": "534f4332070707070707070707070707070707072a090909090909090909090909090909090000b49376e2fa1800000e7374727563742e63617074757265000000000000037cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63000603030303000000000000d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c8188000303000300000000f791df13771c88e1acc113b1be87a7072d538c8bd62163414709263d678fa926000403000303000000000003004c00000000000c6f62735f636865636b6f7574001162696e643a6f62735f636865636b6f7574000c696e636f6d70617469626c650013706172616d657465725f6e6f745f666f756e6400180000004e02020000001162696e643a6f62735f636865636b6f757400180013706172616d657465725f6e6f745f666f756e64001e506172616d6574657220636f756e7420776173206e6f7420666f756e642e002701040000001162696e643a6f62735f636865636b6f75740018000c6f62735f636865636b6f7574",
+  "header": {
+    "stream_id": "07070707070707070707070707070707",
+    "sequence": 42,
+    "seed": "09090909090909090909090909090909",
+    "base_time_ns": 1800000000000000000,
+    "tick_age_ns": null,
+    "swap_age_ns": null,
+    "resource": [],
+    "resource_schema_url": "",
+    "scope": {
+      "name": "struct.capture",
+      "version": "",
+      "schema_url": "",
+      "attributes": []
+    },
+    "refusal_reasons": [],
+    "refusal_counters": []
+  },
+  "entries": [
+    {
+      "encoding_id": "7cd08622e7709d2f0e6b89bcaf946230968e77be4ab6d37988fe5c8ebbf96d63",
+      "kind": "event",
+      "signature": ["string", "string", "string", "string", "int", "int"],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    },
+    {
+      "encoding_id": "d80eb18b1777614462bcdc04c07c21e558a717ab18dfe04604a99bb1303c8188",
+      "kind": "event",
+      "signature": ["string", "int", "string"],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    },
+    {
+      "encoding_id": "f791df13771c88e1acc113b1be87a7072d538c8bd62163414709263d678fa926",
+      "kind": "event",
+      "signature": ["string", "int", "string", "string"],
+      "observation_id": "",
+      "overlay_id": null,
+      "publication_revision": 0,
+      "code_function_name": null,
+      "code_file_path": null,
+      "code_line_number": null
+    }
+  ],
+  "traces": [],
+  "records": [
+    {
+      "kind": "event",
+      "slot": 0,
+      "time_unix_nano": 1800000000000000000,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [{"string": "obs_checkout"}, {"string": "bind:obs_checkout"}, {"string": "incompatible"}, {"string": "parameter_not_found"}, {"int": 12}, {"int": 0}]
+    },
+    {
+      "kind": "event",
+      "slot": 2,
+      "time_unix_nano": 1800000000000000001,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [{"string": "bind:obs_checkout"}, {"int": 12}, {"string": "parameter_not_found"}, {"string": "Parameter count was not found."}]
+    },
+    {
+      "kind": "event",
+      "slot": 1,
+      "time_unix_nano": 1800000000000000002,
+      "trace": null,
+      "enclosing_span_id": null,
+      "fields": [{"string": "bind:obs_checkout"}, {"int": 12}, {"string": "obs_checkout"}]
+    }
+  ],
+  "otlp_logs_requests_hex": [
+    "0aef090a0012ea090a100a0e7374727563742e6361707475726512d803090000b49376e2fa18100d1a045741524e32340a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120e0a0c6f62735f636865636b6f757432380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f7574322c0a1a7374727563742e6f62736572766174696f6e732e726561736f6e120e0a0c696e636f6d70617469626c6532310a187374727563742e6f62736572766174696f6e732e636f646512150a13706172616d657465725f6e6f745f666f756e64322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180c32280a227374727563742e6f62736572766174696f6e732e6f766572666c6f775f636f756e741202180032430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203131613633623336653833633433333761363465343064383065626632313636590000b49376e2fa18621a7374727563742e6f62736572766174696f6e732e6865616c7468129803090100b49376e2fa1810091a04494e464f32380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f7574322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180c32380a1f7374727563742e6f62736572766174696f6e732e64657461696c5f636f646512150a13706172616d657465725f6e6f745f666f756e64323e0a1a7374727563742e6f62736572766174696f6e732e64657461696c12200a1e506172616d6574657220636f756e7420776173206e6f7420666f756e642e32430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203630363837663934313032623464353439343736666530333066356464653962590100b49376e2fa1862217374727563742e6f62736572766174696f6e732e6865616c74682e64657461696c12df02090200b49376e2fa1810091a04494e464f32380a217374727563742e6f62736572766174696f6e732e636f6e646974696f6e5f6b657912130a1162696e643a6f62735f636865636b6f7574322a0a247374727563742e6f62736572766174696f6e732e70726f636573735f73657175656e63651202180c32340a227374727563742e6f62736572766174696f6e732e6f62736572766174696f6e5f6964120e0a0c6f62735f636865636b6f757432430a1d7374727563742e6f62736572766174696f6e732e73747265616d5f696412220a20303730373037303730373037303730373037303730373037303730373037303732340a0e6c6f672e7265636f72642e75696412220a203035366438653338393335323439343238386135613634633462366565663336590200b49376e2fa18622c7374727563742e6f62736572766174696f6e732e6865616c74682e726570726573656e7461746976655f6964"
+  ]
+}

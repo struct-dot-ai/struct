@@ -111,7 +111,7 @@ test('doctor scopes traffic and does not infer Observation readiness from ordina
   }
   assert.match(
     calls[1].body.document.queries.find((q) => q.signal === 'logs').filter,
-    /log.event_name NOT IN/
+    /log.event_name NOT IN \([^)]*'struct\.observations\.health\.detail'/
   );
 });
 

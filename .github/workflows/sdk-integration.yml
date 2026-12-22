@@ -163,6 +163,9 @@ jobs:
           uv venv "$RUNNER_TEMP/sdk"
           sdk="$RUNNER_TEMP/sdk/bin/python"
           uv pip install --python "$sdk" -e . -e ../python pytest opentelemetry-instrumentation-requests opentelemetry-instrumentation-urllib3
+          if [[ "${{ matrix.python }}" == 3.12 ]]; then
+            uv pip install --python "$sdk" psycopg2-binary opentelemetry-instrumentation-psycopg2
+          fi
           uv pip check --python "$sdk"
           "$sdk" - <<'PY'
           from pathlib import Path

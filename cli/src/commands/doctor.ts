@@ -38,7 +38,7 @@ function trafficQueries({ service, environment }: Options) {
     count(
       'logs',
       'logs',
-      " AND log.event_name NOT IN ('struct.observations.health', 'struct.observations.health.representative_id')"
+      " AND log.event_name NOT IN ('struct.observations.health', 'struct.observations.health.representative_id', 'struct.observations.health.detail')"
     ),
     count(
       'http',
