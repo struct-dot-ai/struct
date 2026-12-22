@@ -3,10 +3,10 @@
 //! (default 10; count first, then text, a number field's by value), or the fields `select` names,
 //! each with its values' counts and shares of the rows matched. One statement counts the pairs in
 //! ClickHouse, over today's view and, where there are encodings of the signal, the typed
-//! Observation relation together, so a value ranked low in each source can rank first overall. A
-//! selection scans each source once (one `ARRAY JOIN` of every field's pair); the full listing scans
-//! today's view once per standard field, map and the time, and the typed relation once. Both
-//! statements let their grouping and sort spill to disk (`_FIELDS_SPILL`).
+//! Observation relation together, so a value ranked low in each source can rank first overall. Both
+//! a selection and the full listing expand each source once (one `ARRAY JOIN` of every field's
+//! pair). A full listing also reads the typed records' resource IDs to keep the join small.
+//! Both statements let their grouping and sort spill to disk (`_FIELDS_SPILL`).
 //!
 //! The helpers that read a row result's rows (`_base_where`, `_row_view`, `_row_settings`, `_field_sql`,
 //! `_text`, `num_text`) are here too; the distribution result reads them.
@@ -163,6 +163,38 @@ const FIELDS_SPILL: [(&str, i64); 4] = [
     ("collect_hash_table_stats_during_aggregation", 0),
 ];
 
+/// The full listing's own settings, which keep it within its memory limit when its grouping
+/// spills. The grouping spills when the statement's memory passes `_FIELDS_SPILL`'s size, then
+/// reads every spilled file back at once; so the rest of the statement stays small, and so do the
+/// files' buffers:
+/// - Typed records with tail columns expand into many fields per slot array. Read those in
+///   smaller blocks, leaving other reads free to size their blocks by bytes.
+/// - ClickHouse's default share of the memory limit (`max_bytes_ratio_before_external_group_by`)
+///   would spill at a size the blocks alone pass, a file for every block: off.
+/// - The typed relation's joins keep their written order, the records on the left: left to choose,
+///   ClickHouse can build its join table from the records, every matching wide record in memory.
+///   They join by one hash table: with no sizes measured yet, as on a table's first reads,
+///   ClickHouse picks a parallel join, which splits the records into as many more streams, each
+///   grouping its own pairs.
+/// - The query condition cache reads more of a wide record, and needs more memory, for a statement
+///   that reads every matching row once anyway: off.
+/// - Each spilled file's buffer is 64 KiB, not 1 MiB: an hour of wide rows can spill a few hundred.
+fn listing_settings() -> [(&'static str, SettingValue); 5] {
+    [
+        ("join_algorithm", SettingValue::Str("hash".into())),
+        (
+            "max_bytes_ratio_before_external_group_by",
+            SettingValue::Int(0),
+        ),
+        (
+            "query_plan_join_swap_table",
+            SettingValue::Str("false".into()),
+        ),
+        ("temporary_files_buffer_size", SettingValue::Int(65_536)),
+        ("use_query_condition_cache", SettingValue::Int(0)),
+    ]
+}
+
 /// `results._fields_settings`: `{**_row_settings(...), **_FIELDS_SPILL}`.
 fn fields_settings(
     runner: &Runner,
@@ -202,12 +234,22 @@ fn hidden_sql(scope: &crate::scope::ReadScope) -> Option<String> {
     (!tests.is_empty()).then(|| tests.join(" OR "))
 }
 
-/// A map's keys, those the scope holds back left out.
-fn listed_keys(map: &str, hidden: Option<&str>) -> String {
+/// A map without the keys the scope holds back.
+fn listed_map(map: &str, hidden: Option<&str>) -> String {
     match hidden {
-        Some(h) => format!("arrayFilter(key -> NOT ({h}), mapKeys({map}))"),
-        None => format!("mapKeys({map})"),
+        Some(h) => format!("mapFilter((key, value) -> NOT ({h}), {map})"),
+        None => map.to_string(),
     }
+}
+
+/// The values `map[key]` reads for each of `mapKeys(map)`, in their order: the map's values,
+/// unless a key repeats, when each repeat reads its key's first value. Looking each key up in the
+/// map copies the map once per key, so a row of 100 keys takes 100 copies of it: only a row with a
+/// repeated key is read that way.
+fn key_values(map: &str) -> String {
+    format!(
+        "if(arrayUniq(mapKeys({map})) = length(mapKeys({map})), mapValues({map}), arrayMap(x -> {map}[x], mapKeys({map})))"
+    )
 }
 
 /// `str(value)` of a ClickHouse String column.
@@ -310,8 +352,16 @@ pub(crate) async fn fields(
         .copied()
         .filter(|k| standard(q.signal, k).is_some_and(|f| f.kind == FieldKind::Number))
         .collect();
-    let sql = listing_sql(runner, q, span, &params, traces, &numbers, per_field)?;
-    let settings = fields_settings(runner, q, span)?;
+    let (sql, reads_tail) = listing_sql(runner, q, span, &params, traces, &numbers, per_field)?;
+    let mut settings: OMap<String, SettingValue> =
+        fields_settings(runner, q, span)?.into_iter().collect();
+    for (name, value) in listing_settings() {
+        settings.insert(name.to_string(), value);
+    }
+    if reads_tail {
+        settings.insert("max_block_size".into(), SettingValue::Int(1024));
+    }
+    let settings = settings.into_vec();
     let rows = runner.execute(sql, params.into_values(), &settings).await?;
     let mut counted: OMap<String, Vec<Counted>> = OMap::new();
     let mut cut: BTreeSet<String> = BTreeSet::new();
@@ -375,7 +425,7 @@ fn listing_sql(
     traces: bool,
     numbers: &BTreeSet<&str>,
     per_field: i64,
-) -> Result<String, Fail> {
+) -> Result<(String, bool), Fail> {
     let count = if traces { "uniqExact(t)" } else { "count()" };
     // A number's ties order by value: its returned text doesn't sort as ClickHouse's does.
     let by_value = if numbers.is_empty() {
@@ -392,23 +442,24 @@ fn listing_sql(
         let typed = observation_side(request, params, None)?;
         let today = listing_pairs(runner, request, params, None, traces)?;
         let Some(typed) = typed else {
-            return Ok(format!(
+            return Ok((format!(
                 "SELECT k, v, {count} AS c FROM ({today}) WHERE v != '' GROUP BY k, v ORDER BY k ASC, c DESC, {by_value}v ASC LIMIT {limit} BY k"
-            ));
+            ), false));
         };
+        let typed = typed.for_field_listing();
         let typed_pairs = listing_pairs(runner, request, params, Some(&typed), traces)?;
         let t = if traces { ", t" } else { "" };
         // A key listed without values (m = 1) sorts after its values, so it never takes one of them.
-        Ok(format!(
+        Ok((format!(
             "SELECT k, v, m, {count} AS c FROM (SELECT k, v, toUInt8(0) AS m{t} FROM ({today}) UNION ALL {typed_pairs}) WHERE v != '' OR m = 1 GROUP BY k, v, m ORDER BY k ASC, m ASC, c DESC, {by_value}v ASC LIMIT {limit} BY k"
-        ))
+        ), typed.tail()))
     })
 }
 
-/// `_fields`' `pairs`: one source's (key, value) pairs. Today's view reads one `UNION ALL` part per
-/// standard field, then the attribute and resource maps (hidden keys left out) and the row's time
-/// (not a metric point's); the typed relation reads every pair of a record from one `ARRAY JOIN`,
-/// refs and field states listed by key only (`m` 1).
+/// `_fields`' `pairs`: one source's (key, value) pairs, every pair of a row from one `ARRAY JOIN` of
+/// its standard fields, its attribute and resource maps (hidden keys left out) and its time (not a
+/// metric point's); a standard field without a value reads `''`, which isn't counted. On the typed
+/// relation, refs and field states are listed by key only (`m` 1).
 fn listing_pairs(
     runner: &Runner,
     request: &CompileRequest,
@@ -440,58 +491,44 @@ fn listing_pairs(
         let text = text_sql(f.kind, &expr);
         standard_fields.push((k, expr, text));
     }
-    let attrs = attribute_map_sql(q.signal);
-    let resource = resource_map_sql();
     let hidden = hidden_sql(&runner.scope);
-    let kept = |map: &str| listed_keys(map, hidden.as_deref());
-    let not_hidden = hidden
-        .as_ref()
-        .map(|h| format!(" AND NOT ({h})"))
-        .unwrap_or_default();
-    if let Some(typed) = typed {
-        let metadata: Vec<String> = CAPTURE_METADATA.iter().map(|m| format!("'{m}'")).collect();
-        let metadata = metadata.join(", ");
-        let mut listed: Vec<String> = standard_fields
-            .iter()
-            .map(|(k, expr, text)| {
-                format!("tuple('{k}', if(isNotNull({expr}), {text}, ''), toUInt8(0))")
-            })
-            .collect();
-        listed.push(format!("tuple('timestamp', {TIMESTAMP}, toUInt8(0))"));
-        let pairs = format!(
-            "arrayConcat([{}], arrayMap(key -> tuple(concat('attributes.', key), if(key IN ({metadata}), '', {attrs}[key]), toUInt8(key IN ({metadata}))), {}), arrayMap(key -> tuple(concat('resource.', key), {resource}[key], toUInt8(0)), {}))",
-            listed.join(", "),
-            kept(&attrs),
-            kept(&resource)
-        );
-        return typed.bind(
-            &format!(
-                "SELECT pair.1 AS k, pair.2 AS v, pair.3 AS m{trace} FROM {table} ARRAY JOIN {pairs} AS pair WHERE {where_}"
-            ),
-            params,
-        );
-    }
-    let mut parts: Vec<String> = standard_fields
-        .iter()
-        .map(|(k, expr, text)| {
-            format!(
-                "SELECT '{k}' AS k, {text} AS v{trace} FROM {table} WHERE {where_} AND isNotNull({expr})"
+    let attrs = listed_map(&attribute_map_sql(q.signal), hidden.as_deref());
+    let resource = listed_map(&resource_map_sql(), hidden.as_deref());
+    // The typed relation's third element, `m`: refs and field states are listed by key only.
+    let (attr_value, attr_m, m, m_col) = match typed {
+        Some(_) => {
+            let metadata: Vec<String> = CAPTURE_METADATA.iter().map(|m| format!("'{m}'")).collect();
+            let metadata = metadata.join(", ");
+            (
+                format!("if(key IN ({metadata}), '', value)"),
+                format!(", toUInt8(key IN ({metadata}))"),
+                ", toUInt8(0)",
+                ", pair.3 AS m",
             )
-        })
+        }
+        None => ("value".to_string(), String::new(), "", ""),
+    };
+    let mut listed: Vec<String> = standard_fields
+        .iter()
+        .map(|(k, expr, text)| format!("tuple('{k}', if(isNotNull({expr}), {text}, ''){m})"))
         .collect();
-    parts.push(format!(
-        "SELECT concat('attributes.', key) AS k, {attrs}[key] AS v{trace} FROM {table} ARRAY JOIN mapKeys({attrs}) AS key WHERE {where_}{not_hidden}"
-    ));
-    parts.push(format!(
-        "SELECT concat('resource.', key) AS k, {resource}[key] AS v{trace} FROM {table} ARRAY JOIN mapKeys({resource}) AS key WHERE {where_}{not_hidden}"
-    ));
     if q.signal != Signal::Metrics {
         // a point's time isn't a metrics field
-        parts.push(format!(
-            "SELECT 'timestamp' AS k, {TIMESTAMP} AS v{trace} FROM {table} WHERE {where_}"
-        ));
+        listed.push(format!("tuple('timestamp', {TIMESTAMP}{m})"));
     }
-    Ok(parts.join(" UNION ALL "))
+    let pairs = format!(
+        "arrayConcat([{}], arrayMap((key, value) -> tuple(concat('attributes.', key), {attr_value}{attr_m}), mapKeys({attrs}), {}), arrayMap((key, value) -> tuple(concat('resource.', key), value{m}), mapKeys({resource}), {}))",
+        listed.join(", "),
+        key_values(&attrs),
+        key_values(&resource)
+    );
+    let sql = format!(
+        "SELECT pair.1 AS k, pair.2 AS v{m_col}{trace} FROM {table} ARRAY JOIN {pairs} AS pair WHERE {where_}"
+    );
+    match typed {
+        Some(typed) => typed.bind(&sql, params),
+        None => Ok(sql),
+    }
 }
 
 /// `results._selected_fields`: `select`'s fields, in its order, each with its top values, their
