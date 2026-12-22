@@ -640,6 +640,11 @@
       "additionalProperties": false,
       "anyOf": [
         {
+          "properties": {
+            "attributes": {
+              "minProperties": 1
+            }
+          },
           "required": [
             "attributes"
           ]

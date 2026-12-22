@@ -794,6 +794,62 @@ impl Server {
     }
 }
 
+#[tokio::test]
+async fn empty_span_updates_are_refused_before_drafting_and_a_name_change_publishes() {
+    let server = Server::start().await;
+    let document = include_str!("../../../contracts/sil/examples/invalid/empty_span_update.json");
+    let (status, validation) = server
+        .json(
+            "POST",
+            "/api/observations/validate",
+            &server.admin,
+            Some(json!({"document": document})),
+        )
+        .await;
+    assert_eq!(status, 200, "{validation}");
+    assert_eq!(validation["valid"], false);
+    let problem = &validation["diagnostics"][0];
+    assert_eq!(
+        problem["path"],
+        "/observations/0/versions/0/definition/on/0/emit/span_update"
+    );
+    assert_eq!(
+        problem["message"],
+        "A span update must set at least one attribute, change the name or status, or add a link."
+    );
+    let (status, refused) = server
+        .json(
+            "POST",
+            "/api/observations/drafts",
+            &server.admin,
+            Some(json!({
+                "serviceName": "checkout", "environment": "production",
+                "target": {"kind": "baseline"}, "expectedTargetRevision": 0,
+                "document": document,
+                "operations": [{"kind": "addObservation", "observationId": "job.trace"}]
+            })),
+        )
+        .await;
+    assert_eq!(status, 422, "{refused}");
+    assert_eq!(refused["detail"]["code"], "sil_refused");
+    assert_eq!(refused["detail"]["diagnostics"], validation["diagnostics"]);
+
+    let mut document: Value = serde_json::from_str(document).unwrap();
+    let mut definition = document["observations"][0]["versions"][0]["definition"].take();
+    definition["on"][0]["emit"]["span_update"]["name"] = json!("job.completed");
+    let (status, receipt) = server.publish_one(0, "job.trace", definition).await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["publicationRevision"], 1);
+    let package = server.package().await;
+    let record = package.iter().find(|r| r["kind"] == "definition").unwrap();
+    let artifact = &record["artifact"];
+    assert_eq!(
+        artifact["definition"]["on"][0]["emit"]["span_update"]["name"],
+        "job.completed"
+    );
+    sil_core::compile_artifact(artifact.to_string().as_bytes()).unwrap();
+}
+
 /// Publication counts the captured fields of every event, span and span update output, a name
 /// taken from a capture included and literal attributes left out: 121 publish, 122 answer 422
 /// `too_many_fields` naming the output and its count, and the scope stays where it was, so the next
