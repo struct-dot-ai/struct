@@ -694,8 +694,8 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
             rows.held = Some(held);
             combiner.write(event_columns, rows).await
         } else {
-            let (seed, positions) = processed.event_identity();
-            combiner.claim_separate(seed, positions, held).await
+            let (seed, positions, times) = processed.event_identity();
+            combiner.claim_separate(seed, positions, times, held).await
         };
         if let combine::Written::Separately(recovery) = written {
             let inserted = write_missing(
@@ -726,7 +726,7 @@ async fn write_missing(
     let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
     let mut stored = until_ok_since(started, "read stored positions", || {
-        combiner.stored_positions(clickhouse, seed)
+        combiner.stored_positions(clickhouse, seed, &recovery.times)
     })
     .await;
     let mut remaining = recovery.positions.as_slice();
@@ -780,7 +780,7 @@ async fn write_missing(
                         return Ok(None);
                     };
                     let saved = until_ok_since(started, "verify repaired positions", || {
-                        combiner.stored_positions(clickhouse, seed)
+                        combiner.stored_positions(clickhouse, seed, &recovery.times)
                     })
                     .await;
                     if positions.iter().all(|p| saved.contains(p)) {

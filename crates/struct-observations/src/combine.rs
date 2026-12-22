@@ -148,6 +148,8 @@ fn signature(positions: &[u16]) -> Signature {
 pub struct Recovery {
     hold: Arc<Hold>,
     pub(crate) positions: Vec<u16>,
+    /// When the batch's events happened.
+    pub(crate) times: EventTimes,
     _held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     /// The seed, as the writers sharing the table gave it to this one, until the repair and any
     /// insert attempt it started have ended.
@@ -163,6 +165,7 @@ impl Recovery {
         seen: Arc<Mutex<Seen>>,
         claim: watch::Sender<Option<Signature>>,
         positions: Vec<u16>,
+        times: EventTimes,
         held: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
         taken: Option<Arc<Taken>>,
     ) -> Recovery {
@@ -174,6 +177,7 @@ impl Recovery {
                 open: Mutex::new(Some((previous, claim))),
             }),
             positions,
+            times,
             _held: held,
             taken,
         }
@@ -445,6 +449,7 @@ impl Combiner {
         &self,
         seed: [u8; 16],
         positions: Vec<u16>,
+        times: EventTimes,
         held: tokio::sync::OwnedSemaphorePermit,
     ) -> Written {
         let rows = Rows {
@@ -452,7 +457,7 @@ impl Combiner {
             count: positions.len(),
             positions,
             days: BTreeSet::new(),
-            times: EventTimes::default(),
+            times,
             bytes: 0,
             events: crate::native::EventColumns::default(),
             held: Some(held),
@@ -517,6 +522,7 @@ impl Combiner {
                             self.seen.clone(),
                             claim,
                             rows.positions,
+                            rows.times,
                             rows.held.map(Arc::new),
                             None,
                         ))
@@ -551,21 +557,31 @@ impl Combiner {
         }
     }
 
-    /// Recover every stored position, including seeds older than the recent window.
+    /// Recover every stored position whose event happened within `times`, the batch's own, including
+    /// seeds older than the recent window.
     pub async fn stored_positions(
         &self,
         clickhouse: &ClickHouse,
         seed: [u8; 16],
+        times: &EventTimes,
     ) -> Result<HashSet<u16>, String> {
-        positions_for(clickhouse, seed).await
+        positions_for(clickhouse, seed, times).await
     }
 }
 
-async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSet<u16>, String> {
+/// Read only where the table holds the batch's event times, as [`existing`] does. An earlier
+/// copy's event at a position has the time this copy's has.
+async fn positions_for(
+    clickhouse: &ClickHouse,
+    seed: [u8; 16],
+    times: &EventTimes,
+) -> Result<HashSet<u16>, String> {
     let sql = format!(
-        "SELECT DISTINCT Position FROM `{database}`.`{table}` WHERE BatchSeed = unhex('{seed}') FORMAT TSV",
+        "SELECT DISTINCT Position FROM `{database}`.`{table}` \
+         WHERE ({times}) AND BatchSeed = unhex('{seed}') FORMAT TSV",
         database = clickhouse.database(),
         table = typed::EVENTS,
+        times = times.condition(),
         seed = hex::encode(seed),
     );
     clickhouse
@@ -618,6 +634,7 @@ fn hand_back(
         seen.clone(),
         job.claim,
         job.rows.positions,
+        job.rows.times,
         held.or_else(|| job.rows.held.map(Arc::new)),
         job.taken.map(Arc::new),
     );
@@ -1148,7 +1165,7 @@ async fn insert(clickhouse: ClickHouse, seen: Arc<Mutex<Seen>>, group: Group) {
                         let mut all = true;
                         for job in jobs {
                             let saved = crate::run::until_ok_since(started, "verify seed", || {
-                                positions_for(clickhouse, job.rows.seed)
+                                positions_for(clickhouse, job.rows.seed, &job.rows.times)
                             })
                             .await;
                             any |= job.rows.positions.iter().any(|p| saved.contains(p));
