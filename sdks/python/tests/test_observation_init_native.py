@@ -352,6 +352,12 @@ def outcomes(owner):
     return native_outcomes(owner._native_events.native)
 
 
+def health_outcomes(native):
+    from .test_observation_compact_events import health_outcomes as lane_outcomes
+
+    return lane_outcomes(native)
+
+
 @pytest.mark.parametrize("mode", ["owned", "attach", "isolated"])
 def test_public_init_captures_then_stops_without_duplicate_export(
     span_sdk, app, pipeline, monkeypatch, mode
@@ -1524,8 +1530,8 @@ def test_an_unproven_trace_context_sends_the_event_without_context_and_counts_it
     assert flush(owner)
     stats = owner._native_events.native.stats()
     # Sent natively, without trace context, and counted; never sent through the provider. The
-    # native queue also took the `trace_context` health condition the failed proof reported.
-    assert stats["admitted"] == 2
+    # health lane took the `trace_context` health condition the failed proof reported.
+    assert (stats["admitted"], stats["health_admitted"]) == (1, 1)
     assert stats["context_unproven"] == 1
     assert owner._native_events.native.stats()["context_unproven"] == 1
     [record] = [
@@ -1539,7 +1545,8 @@ def test_an_unproven_trace_context_sends_the_event_without_context_and_counts_it
     assert record.trace_id == b"" and record.span_id == b"" and record.flags == 0
     assert {a.key: a.value for a in record.attributes}["value"].int_value == 42
     # The event, and the `trace_context` health condition the failed proof reported.
-    assert outcomes(owner)["accepted"] == 2
+    assert outcomes(owner)["accepted"] == 1
+    assert health_outcomes(owner._native_events.native) == {"accepted": 1}
     assert owner.lifecycle.drain()["entries"] == 0
     assert owner._native_events.budget.outstanding() == (0, 0)
 

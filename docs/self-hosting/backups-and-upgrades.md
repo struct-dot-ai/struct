@@ -110,8 +110,8 @@ With Kafka, the step also makes Struct's topics if they are missing, and the lin
 To upgrade:
 
 1. Back up, as above.
-2. Build the new image, from the new version of this repository, as in the
-   [quick start](quick-start.md#1-build-the-image).
+2. Get the new image: pull its new version and tag it `struct`, or build it from the new version
+   of this repository, as in the [quick start](quick-start.md#1-get-the-image).
 3. Remove the old container and start the new image with the same volume and settings. For the
    all-in-one way:
 
@@ -145,6 +145,32 @@ Things to know:
   [Clear a migration lock left behind](#clear-a-migration-lock-left-behind) says when that is safe,
   and how to clear the lock in the image. The [server's README](https://github.com/struct-dot-ai/struct/blob/main/crates/struct-server/README.md)
   explains the lock.
+- **Observation records of 9 to 121 fields, when you upgrade to the version that stores them.**
+  Older versions refuse such a record as `signature_mismatch`, keep it as a dead letter and store
+  the batch's other records. The new version stores it, so it writes a batch that holds one in
+  different bytes, and ClickHouse cannot recognize those bytes as a repeat. This matters only for
+  a batch that the old version was writing when it stopped and that the new version then writes
+  again: with Kafka, a batch the old version had not acknowledged; without Kafka, a batch that its
+  sender sends again because the old version did not answer. For such a batch, the new version can
+  store its spans of at most eight fields a second time. With Kafka, it can also store the batch's
+  events of at most eight fields a second time, because it writes the batch's events again as a
+  whole; counts and monitors then see those events twice. Without Kafka, the new version first
+  checks which of the batch's events are already stored, by their position in the batch, and writes
+  only the missing ones, so those events are not stored twice. In both cases it also stores the
+  wider records, which the old version had already kept as dead letters. Batches with no record of 9 to 121
+  fields are written in the same bytes as before, and ClickHouse drops their repeats as
+  usual. To avoid the repeat, before step 3, stop the services that send Observations, and
+  then let the old version write and acknowledge everything already queued. Stopping the senders
+  alone is not enough, because batches already queued are still written again by the new version.
+  With Kafka, wait until the `struct-observations` consumer group has no lag on any partition, for
+  example with `rpk group describe struct-observations`: that shows the old version committed its
+  acknowledgements, which writing the rows alone does not. Without Kafka, a sender's `202` answer
+  only says the batch was queued, not that it was written. Stop the old version with its usual
+  stop timeout, and check that its last log lines include
+  `the Observation consumer wrote what was queued and stopped`. If they say instead that it had not
+  written everything queued by the stop deadline, the batches still queued were not written. If the
+  old version was stopped by force, or a write or an acknowledgement failed before it stopped, the
+  repeat above can still happen.
 - **Slack alerts of firings open during an upgrade.** A firing whose Slack alert an older Struct
   posted as the plain message keeps the plain message until it ends: its reminders and its
   all-clear reply in that message's thread. Firings after the upgrade get the

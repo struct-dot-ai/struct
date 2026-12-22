@@ -6,6 +6,11 @@ description: "Make the first admin with the administrator key, then invite peopl
 People sign in to Struct with an email address and a password. Applications, collectors and
 agents use [keys](keys.md) instead.
 
+Check `struct --version` first. The CLI examples require CLI 7 and use a
+[self-hosted profile](quick-start.md#optional-cli-access) named `local`. After signing in,
+check the server with `struct --profile local profile show`. CLI 6.1.0 has no profiles;
+use the web app or HTTP API instead.
+
 | Who | Signs in with | Can do |
 |---|---|---|
 | Admin | Email and password | Everything the administrator key can, including keys, people and notification groups |
@@ -63,8 +68,8 @@ In the web app, an admin opens **Members** from the account menu, chooses **Invi
 link. The page shows it once. Admins also change roles, revoke invitations and remove people there.
 
 The person opens the link and chooses a password. The link works for 7 days.
-`struct members invites list` shows pending invitations and `struct members invites revoke <id>`
-stops one at once.
+`struct --profile local members invites list` shows pending invitations and
+`struct --profile local members invites revoke <id>` stops one at once.
 
 The API routes are the same as Struct Cloud's:
 
@@ -136,7 +141,7 @@ CLI can do what an admin can, and a member's what a member can. The code works f
 The CLI keeps a token of its own, which ends:
 
 - after 30 days without use, or 90 days after sign-in;
-- at `struct logout`, which signs it out on the server;
+- at `struct --profile local logout`, which signs it out on the server;
 - when you are removed, or your password changes or is reset.
 
 Only a person signed in to the web app can approve a code, and only for themselves. Agents and

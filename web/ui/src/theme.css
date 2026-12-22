@@ -241,15 +241,15 @@
   --tooltip-shadow: 0 4px 14px rgba(22, 22, 26, 0.18), var(--raised-ring);
   --knob-shadow: 0 1px 2px rgba(22, 22, 26, 0.2), var(--raised-ring);
   --sheet-shadow: 0 1px 2px rgba(22, 22, 26, 0.04);
-  /* Chart series stay grey; neighbours alternate light and dark. */
-  --series-0: #16161a;
-  --series-1: #8a8a85;
-  --series-2: #c4c4be;
-  --series-3: #5c5c62;
-  --series-4: #a9a9b0;
-  --series-5: #d6d6d1;
-  --series-6: #3b3b43;
-  --series-7: #b8b8b2;
+  /* Chart series keep their hue across themes. Red and green are reserved for explicit outcomes. */
+  --series-0: #007d70;
+  --series-1: #27688d;
+  --series-2: #b46c05;
+  --series-3: #686e78;
+  --series-4: #b04e78;
+  --series-5: #5265ad;
+  --series-6: #a05e45;
+  --series-7: #8751ce;
 }
 
 .dark {
@@ -291,14 +291,14 @@
   /* No shadow in Dark. Written as a zero-size transparent shadow, not `none`, so the
      shadow-sheet utility still combines with a ring in one box-shadow list. */
   --sheet-shadow: 0 0 #0000;
-  --series-0: #f2f2f7;
-  --series-1: #a1a1a5;
-  --series-2: #dddde2;
-  --series-3: #8e8e92;
-  --series-4: #c9c9cd;
-  --series-5: #7b7b7f;
-  --series-6: #b5b5b9;
-  --series-7: #69696d;
+  --series-0: #36d1bd;
+  --series-1: #78b9d9;
+  --series-2: #ffbd57;
+  --series-3: #adb5c4;
+  --series-4: #e593b2;
+  --series-5: #98a9ec;
+  --series-6: #e1a48a;
+  --series-7: #c197ff;
 }
 
 /* The skin: the app's existing roles and Tailwind's type scale, pointed at the

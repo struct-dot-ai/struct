@@ -552,25 +552,27 @@ impl Runner {
     }
 
     /// `estimate_read` of each of `statements` (outside `capture_plans`: no planned read), summed:
-    /// None when there is none, or any of them has no estimate (`TimeWalk.estimated`'s argument).
+    /// None when there is none, or any of them has no estimate; and the seconds ClickHouse took to
+    /// estimate them, when it said (`TimeWalk.estimated`'s arguments).
     pub(crate) async fn estimate(
         &self,
         statements: Vec<ReadRequest>,
-    ) -> Result<Option<i128>, Fail> {
+    ) -> Result<(Option<i128>, Option<f64>), Fail> {
         let asked = statements.len();
         match self.io.ask(QueryAsk::Estimate(statements)).await? {
-            QueryReply::Estimates(rows) if rows.len() == asked => {
+            QueryReply::Estimates { rows, elapsed_ns } if rows.len() == asked => {
+                let seconds = elapsed_ns.map(|ns| ns as f64 / 1e9);
                 let mut total: i128 = 0;
                 for row in &rows {
                     let Some(row) = row else {
-                        return Ok(None);
+                        return Ok((None, seconds));
                     };
                     total += i128::from(*row);
                 }
-                Ok((!rows.is_empty()).then_some(total))
+                Ok(((!rows.is_empty()).then_some(total), seconds))
             }
             // `estimate_read` answers None for any failure.
-            QueryReply::Failed(_) => Ok(None),
+            QueryReply::Failed(_) => Ok((None, None)),
             _ => Err(
                 Refusal::invalid("the answer to an estimate isn't one estimate a statement").into(),
             ),

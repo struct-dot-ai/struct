@@ -7,12 +7,20 @@
 //! - a firing whose page went out as the plain message before this release keeps the plain
 //!   message: its reminders and all-clear reply in its thread, and no card is written;
 //! - an alert this release posts no card for keeps the plain message;
+//! - a monitor whose cards roll up posts one card for its groups: the first group's page posts it,
+//!   a second group's joins it and makes it the several-groups card, and the last all-clear closes
+//!   it;
 //! - each Slack call's failure (`ok: false` with each error the card's caller tells apart, a rate
 //!   limit with `Retry-After`, a 5xx, a timeout) fails the delivery as a plain message's does, keeps
 //!   what the card had, and the next attempt posts or edits once;
 //! - a sender that dies between Slack taking the post and the card's state being stored leaves the
 //!   lease to lapse; until then another attempt posts nothing, and after it the card is posted
 //!   again, as the hosted service does.
+//! - a destination holding its Slack app's signing secret posts the card with its mute menu; a
+//!   click signed by that app within five minutes mutes the card in its channel (a worse reminder
+//!   then edits it and replies nothing) and Unmute lifts it; a click signed otherwise, by another
+//!   destination's app or on another message changes nothing, and with no signing secret held the
+//!   route is not there.
 //!
 //! Ignored by default. It needs a PostgreSQL 16 whose role may create databases, as
 //! `tests/sender_pg.rs` does:
@@ -290,12 +298,17 @@ async fn sent(pool: &PgPool, bucket: &str, minutes_ago: i32) {
 /// Queue a row of `action` for firing `f_1` and lease it for a minute. A firing has one page row
 /// and one all-clear row, so a page or an all-clear queued before is leased anew: its next attempt.
 async fn leased(pool: &PgPool, action: &str) -> ClaimedDelivery {
+    leased_for(pool, "f_1", action).await
+}
+
+/// [`leased`], for firing `firing` of monitor `m_1`.
+async fn leased_for(pool: &PgPool, firing: &str, action: &str) -> ClaimedDelivery {
     let token = uuid::Uuid::new_v4();
     let lease_until = Utc::now() + chrono::TimeDelta::seconds(60);
     let row = unnamed(
         "INSERT INTO struct.monitor_delivery (id, monitor_id, firing_id, action, status, attempts, \
          next_attempt_at, lease_owner, lease_token, lease_until, created_at, updated_at) \
-         VALUES (gen_random_uuid()::text, 'm_1', 'f_1', $1, 'pending', 1, now(), 'test', $2, $3, now(), now()) \
+         VALUES (gen_random_uuid()::text, 'm_1', $4, $1, 'pending', 1, now(), 'test', $2, $3, now(), now()) \
          ON CONFLICT (firing_id, action) WHERE action IN ('DISPATCH_FIRING', 'DISPATCH_RESOLVED') \
          DO UPDATE SET attempts = struct.monitor_delivery.attempts + 1, lease_token = excluded.lease_token, \
          lease_until = excluded.lease_until, updated_at = now() \
@@ -304,13 +317,14 @@ async fn leased(pool: &PgPool, action: &str) -> ClaimedDelivery {
     .bind(action)
     .bind(token)
     .bind(lease_until)
+    .bind(firing)
     .fetch_one(pool)
     .await
     .unwrap();
     ClaimedDelivery {
         id: row.get("id"),
         monitor_id: "m_1".into(),
-        firing_id: "f_1".into(),
+        firing_id: firing.into(),
         action: action.into(),
         attempts: row.get("attempts"),
         lease_token: token,
@@ -524,6 +538,221 @@ async fn a_threshold_cards_life_is_posted_reminded_and_closed_in_place() {
     assert!(bearers.iter().all(|bearer| bearer == true), "{bearers:?}");
 }
 
+/// A form body carrying `payload` as Slack sends an interactivity request.
+fn form(payload: &Value) -> Vec<u8> {
+    let mut body = b"payload=".to_vec();
+    for byte in payload.to_string().bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            body.push(byte);
+        } else {
+            body.extend(format!("%{byte:02X}").bytes());
+        }
+    }
+    body
+}
+
+/// A click on the card's mute menu (`value` its choice's value) or on Unmute (`value` the button's).
+fn click_payload(channel_id: &str, ts: &str, action_id: &str, value: &str) -> Value {
+    let mut action = json!({"action_id": action_id, "action_ts": "1.2"});
+    if action_id == "struct_alert_mute" {
+        action["selected_option"] = json!({"value": value});
+    } else {
+        action["value"] = json!(value);
+    }
+    json!({
+        "type": "block_actions",
+        "team": {"id": "T0TEAM"},
+        "user": {"id": "U0ONCALL"},
+        "channel": {"id": channel_id},
+        "container": {"type": "message", "message_ts": ts, "channel_id": channel_id},
+        "message": {"ts": ts},
+        "actions": [action],
+    })
+}
+
+/// The answer to `payload` signed with `secret` at `at` seconds since the epoch, taken at `now`.
+async fn signed(
+    clicks: &struct_evaluator::delivery::clicks::CardClicks,
+    payload: &Value,
+    secret: &str,
+    at: i64,
+    now: f64,
+) -> (
+    struct_evaluator::delivery::clicks::Answer,
+    Option<struct_evaluator::delivery::clicks::Click>,
+) {
+    let body = form(payload);
+    let timestamp = at.to_string();
+    let signature = struct_notify::slack_signature::signature(
+        &struct_notify::Secret::new(secret),
+        &timestamp,
+        &body,
+    );
+    clicks
+        .answer(Some(&signature), Some(&timestamp), &body, now)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_signed_click_mutes_the_card_in_its_channel_only_and_unmute_lifts_it() {
+    let pool = database().await;
+    seed(&pool, condition(), json!([]), json!({"facts": facts(5.8)})).await;
+    // The channel's destination holds its Slack app's signing secret; another channel's holds
+    // another app's.
+    unnamed("UPDATE struct.monitors SET delivery_configs = $1 WHERE id = 'm_1'")
+        .bind(json!([
+            {"type": "slack", "repeat_interval_seconds": 600,
+             "config": {"channel": CHANNEL, "bot_token": TOKEN, "signing_secret": "secret-one"}},
+            {"type": "slack", "repeat_interval_seconds": 600,
+             "config": {"channel": "C0OTHER", "bot_token": TOKEN, "signing_secret": "secret-two"}},
+        ]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let slack = Slack::start("cards_mute").await;
+    let timeout = Duration::from_secs(10);
+    let clicks = struct_evaluator::delivery::clicks::CardClicks::new(Arc::new(
+        slack.sender(&pool, timeout, None),
+    ));
+
+    // The page posts the card with its menu: Unmute is not on it until it is muted.
+    let page = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_FIRING",
+    )
+    .await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let posted = slack.requests();
+    let post = &posted
+        .iter()
+        .find(|(_, body)| body["channel"] == CHANNEL)
+        .unwrap()
+        .1;
+    assert!(shows_action(post, "struct_alert_mute"), "{post}");
+    assert!(!shows_action(post, "struct_alert_unmute"), "{post}");
+    let stored = details(&pool).await;
+    let ts = card(&stored)["ts"].as_str().unwrap().to_string();
+    let channel_id = card(&stored)["channel_id"].as_str().unwrap().to_string();
+    let now = Utc::now().timestamp();
+    let mute = click_payload(
+        &channel_id,
+        &ts,
+        "struct_alert_mute",
+        r#"{"f":"f_1","m":"4h"}"#,
+    );
+
+    // Signed with no destination's secret, or more than five minutes away: refused, nothing done.
+    for (secret, at) in [
+        ("not-a-secret", now),
+        ("secret-one", now - 301),
+        ("secret-one", now + 301),
+    ] {
+        let (answer, click) = signed(&clicks, &mute, secret, at, now as f64).await;
+        assert_eq!(answer.status, 401, "{secret} {at}");
+        assert_eq!(answer.body, json!({"error": "Unauthorized"}));
+        assert!(click.is_none());
+    }
+    // A signed body that isn't a payload is refused as such.
+    let timestamp = now.to_string();
+    let body = b"payload=not-json".to_vec();
+    let signature = struct_notify::slack_signature::signature(
+        &struct_notify::Secret::new("secret-one"),
+        &timestamp,
+        &body,
+    );
+    let (answer, click) = clicks
+        .answer(Some(&signature), Some(&timestamp), &body, now as f64)
+        .await;
+    assert_eq!((answer.status, click.is_none()), (400, true));
+
+    // Signed by the other channel's app, the click acts on nothing here.
+    let (answer, click) = signed(&clicks, &mute, "secret-two", now, now as f64).await;
+    assert_eq!((answer.status, &answer.body), (200, &json!({"ok": true})));
+    assert_eq!(clicks.click(&click.unwrap()).await, "channel_refused");
+    // A message that isn't the firing's card in that channel is not this card.
+    let elsewhere = click_payload(
+        &channel_id,
+        "1.000001",
+        "struct_alert_mute",
+        r#"{"f":"f_1","m":"4h"}"#,
+    );
+    let (_, click) = signed(&clicks, &elsewhere, "secret-one", now, now as f64).await;
+    assert_eq!(clicks.click(&click.unwrap()).await, "not_this_card");
+    assert_eq!(card(&details(&pool).await).get("mute"), None);
+    let before = slack.requests().len();
+
+    // Signed by the channel's app within five minutes: muted for 4 hours by the clicker, and the
+    // card is edited to say so, with Unmute.
+    let (answer, click) = signed(&clicks, &mute, "secret-one", now - 300, now as f64).await;
+    assert_eq!(answer.status, 200);
+    let clicked_at = Utc::now();
+    assert_eq!(clicks.click(&click.unwrap()).await, "muted");
+    let stored = details(&pool).await;
+    let muted = &card(&stored)["mute"];
+    assert_eq!(muted["by"], "U0ONCALL");
+    assert_eq!(muted["recovers"], false);
+    let until = DateTime::parse_from_rfc3339(muted["until"].as_str().unwrap()).unwrap();
+    let minutes = (until.with_timezone(&Utc) - clicked_at).num_minutes();
+    assert!((239..=240).contains(&minutes), "{muted}");
+    assert_eq!(card(&stored)["lease"], Value::Null);
+    let edited = slack.requests();
+    assert_eq!(edited.len(), before + 1, "{edited:#?}");
+    let (method, edit) = &edited[before];
+    assert_eq!(method, "chat.update");
+    assert_eq!(edit["ts"], ts.as_str());
+    assert!(edit.to_string().contains("🔕"), "{edit}");
+    assert!(shows_action(edit, "struct_alert_unmute"), "{edit}");
+
+    // While muted, a worse reminder edits the card and replies nothing in its thread.
+    unnamed(
+        "UPDATE struct.monitor_firings SET evaluation_details = \
+         evaluation_details || jsonb_build_object('facts', $1::jsonb) WHERE id = 'f_1'",
+    )
+    .bind(facts(7.2))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sent(&pool, "firing", 30).await;
+    let repeat = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_REPEAT",
+    )
+    .await;
+    assert!(matches!(repeat, Ok(SendOutcome::Delivered)), "{repeat:?}");
+    let after = slack.requests();
+    let replies: Vec<&(String, Value)> = after[before + 1..]
+        .iter()
+        .filter(|(method, body)| {
+            method == "chat.postMessage"
+                && body["channel"] == CHANNEL
+                && body.get("thread_ts").is_some()
+        })
+        .collect();
+    assert!(replies.is_empty(), "{replies:#?}");
+
+    // Unmute lifts it, and the card is edited back to the menu.
+    let unmute = click_payload(&channel_id, &ts, "struct_alert_unmute", r#"{"f":"f_1"}"#);
+    let (_, click) = signed(&clicks, &unmute, "secret-one", now, now as f64).await;
+    let before = slack.requests().len();
+    assert_eq!(clicks.click(&click.unwrap()).await, "unmuted");
+    assert_eq!(card(&details(&pool).await)["mute"], Value::Null);
+    let (method, edit) = slack.requests()[before].clone();
+    assert_eq!(method, "chat.update");
+    assert!(!shows_action(&edit, "struct_alert_unmute"), "{edit}");
+    assert!(shows_action(&edit, "struct_alert_mute"), "{edit}");
+
+    // With no Slack destination holding a signing secret, the route isn't there.
+    unnamed("UPDATE struct.monitors SET delivery_configs = '[]'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (answer, click) = signed(&clicks, &mute, "secret-one", now, now as f64).await;
+    assert_eq!((answer.status, click.is_none()), (404, true));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn open_in_struct_links_to_the_web_address_when_there_is_one() {
@@ -602,15 +831,11 @@ async fn a_firing_paged_as_the_plain_message_before_this_release_keeps_it() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs PostgreSQL: see the file's header"]
 async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
-    // A firing without data, a monitor whose cards roll up into one per channel, a condition the
-    // card can't word, and an anomaly and a forecast, whose cards the hosted service posts (its
-    // rule accepts both: the card host's unit tests show it) and this release doesn't.
-    let anomaly = json!({"condition": {
-        "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
-        "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
-                     "filter": "service.name = 'checkout-api' AND kind = 'server'"}],
-        "detect": {"kind": "anomaly", "on": "A", "direction": "both"}
-    }, "preset": null});
+    // A firing without data, a condition the card can't word, and a forecast, whose card the
+    // hosted service posts (its rule accepts it: the card host's unit tests show it) and this
+    // release doesn't. A monitor whose cards roll up gets its card: see
+    // `a_roll_up_monitors_groups_share_one_card_until_the_last_closes`; so does an anomaly: see
+    // `an_anomaly_card_says_how_far_from_normal_and_closes_in_place`.
     let forecast = json!({"condition": {
         "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
         "queries": [{"name": "A", "signal": "metrics",
@@ -625,13 +850,7 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             json!([]),
             json!({"facts": facts(5.8), "no_data_alert": true}),
         ),
-        (
-            condition(),
-            json!(["service.name"]),
-            json!({"facts": facts(5.8)}),
-        ),
         (json!({}), json!([]), json!({})),
-        (anomaly, json!([]), json!({"facts": facts(42.0)})),
         (forecast, json!([]), json!({"facts": facts(42.0)})),
     ];
     for (source_config, group_by_keys, firing_details) in cases {
@@ -654,6 +873,304 @@ async fn an_alert_this_release_posts_no_card_for_keeps_the_plain_message() {
             stored["slack_threads"][format!("slack:{CHANNEL}")]["ts"].is_string(),
             "{stored}"
         );
+    }
+}
+
+/// An anomaly condition: checkout-api's server spans per minute, against their learned band.
+fn anomaly() -> Value {
+    json!({"condition": {
+        "version": "struct-condition/1", "kind": "monitor", "window": "15m", "cadence": "1m",
+        "queries": [{"name": "A", "signal": "traces", "aggregation": "count()",
+                     "filter": "service.name = 'checkout-api' AND kind = 'server'"}],
+        "detect": {"kind": "anomaly", "on": "A", "direction": "both"}
+    }, "preset": null})
+}
+
+/// What the evaluator wrote about an anomaly check: 61.5 spans in the last minute against a band
+/// of 38 to 54 around 46, outside it 13 of the 15 minutes counted.
+fn anomaly_facts() -> Value {
+    json!({
+        "as_of": "2026-12-04T11:58:00Z",
+        "current": 61.5,
+        "leaves": [{"kind": "anomaly", "on": "A", "fires": true, "state": "ready", "value": 61.5,
+                    "center": 46.0, "low": 38.0, "high": 54.0, "left": "above",
+                    "counted": 15, "outside": 13}],
+        "operands": {},
+        "peak": 61.5,
+        "version": 1
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn an_anomaly_card_says_how_far_from_normal_and_closes_in_place() {
+    let pool = database().await;
+    seed(
+        &pool,
+        anomaly(),
+        json!([]),
+        json!({"facts": anomaly_facts()}),
+    )
+    .await;
+    let slack = Slack::start("cards_anomaly").await;
+    let timeout = Duration::from_secs(10);
+
+    // The page posts the unusual-value card: the value, how far it is from normal, and the band
+    // and the minutes outside it on the small line.
+    let page = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_FIRING",
+    )
+    .await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let requests = slack.requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    let (method, post) = &requests[0];
+    assert_eq!(method, "chat.postMessage");
+    assert!(post.get("thread_ts").is_none(), "{post}");
+    assert!(is_card(post), "{post}");
+    let text = post["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Critical · checkout-api 5xx rate: checkout-api had 61.5 server spans"),
+        "{post}"
+    );
+    assert!(text.contains("above normal"), "{post}");
+    assert!(post.to_string().contains("outside 13 of 15"), "{post}");
+    let stored = details(&pool).await;
+    let ts = card(&stored)["ts"]
+        .as_str()
+        .expect("the card's message")
+        .to_string();
+    assert_eq!(card(&stored)["family"]["letter"], "C");
+    assert_eq!(card(&stored)["lease"], Value::Null);
+
+    // The firing ends: the card closes in place.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let clear = deliver(
+        &pool,
+        &slack.sender(&pool, timeout, None),
+        "DISPATCH_RESOLVED",
+    )
+    .await;
+    assert!(matches!(clear, Ok(SendOutcome::Delivered)), "{clear:?}");
+    let closed = slack.requests()[1..].to_vec();
+    assert_eq!(closed.len(), 1, "{closed:#?}");
+    assert_eq!(closed[0].0, "chat.update");
+    assert_eq!(closed[0].1["ts"], ts.as_str());
+    assert_eq!(card(&details(&pool).await)["lease"], Value::Null);
+
+    // One card, never the mute menu, and nothing uploaded without a chart font.
+    for (method, body) in slack.requests() {
+        assert!(!method.starts_with("files."), "{method}");
+        assert!(!shows_action(&body, "struct_alert_mute"), "{body}");
+    }
+}
+
+/// The API's monitor chart as a fake: three routes' series per group, in percent.
+struct ThreeRoutes;
+
+impl struct_evaluator::delivery::cards::ChartSeries for ThreeRoutes {
+    fn read(
+        &self,
+        _monitor_id: &str,
+        _window_seconds: i64,
+        _bucket_seconds: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        Box::pin(async { Err("not asked here".to_string()) })
+    }
+
+    fn read_groups(
+        &self,
+        _monitor_id: &str,
+        _end: Option<DateTime<Utc>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        let group = |route: &str, value: f64| {
+            json!({"groupDimensions": {"http.route": route}, "buckets": [
+                {"at": "2026-12-04T11:55:00Z", "value": value},
+                {"at": "2026-12-04T12:00:00Z", "value": value}
+            ]})
+        };
+        let answer = json!({
+            "buckets": [],
+            "groups": [group("/cart", 5.8), group("/pay", 7.1), group("/items", 1.2)],
+            "groupsTruncated": 0,
+            "unitLabel": "%"
+        });
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn read_band(
+        &self,
+        _monitor_id: &str,
+        _group: &[(String, Value)],
+        _started_at: DateTime<Utc>,
+        _end: DateTime<Utc>,
+        _budget_seconds: f64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+        Box::pin(async { Err("not asked here".to_string()) })
+    }
+}
+
+/// The threshold family's condition per route, whose cards roll up into one per channel.
+fn per_route() -> Value {
+    let mut source = condition();
+    for query in source["condition"]["queries"].as_array_mut().unwrap() {
+        query["groupBy"] = json!(["http.route"]);
+    }
+    source
+}
+
+/// Firing `id` of monitor `m_1` for route `route`, open since `minutes_ago`, at `current` percent.
+async fn route_firing(pool: &PgPool, id: &str, route: &str, minutes_ago: i32, current: f64) {
+    unnamed(
+        "INSERT INTO struct.monitor_firings (id, monitor_id, state, started_at, query_value, \
+         fingerprint, evaluation_details, group_dimensions) VALUES ($1, 'm_1', 'firing', \
+         now() - make_interval(mins => $2), $3, $1, $4, $5) \
+         ON CONFLICT (id) DO UPDATE SET group_dimensions = excluded.group_dimensions",
+    )
+    .bind(id)
+    .bind(minutes_ago)
+    .bind(current)
+    .bind(json!({"facts": facts(current)}))
+    .bind(json!({"http.route": route}))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Firing `id`'s evaluation details as stored now.
+async fn details_of(pool: &PgPool, id: &str) -> Value {
+    unnamed("SELECT evaluation_details FROM struct.monitor_firings WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// One delivery of `action` for firing `firing` by a sender reading the routes' series.
+async fn deliver_route(
+    pool: &PgPool,
+    slack: &Slack,
+    firing: &str,
+    action: &str,
+) -> Result<SendOutcome, SendError> {
+    let sender = slack
+        .sender(pool, Duration::from_secs(10), None)
+        .with_series(Arc::new(ThreeRoutes));
+    let row = leased_for(pool, firing, action).await;
+    sender
+        .send(String::new(), row.clone(), row.lease_until)
+        .await
+}
+
+/// Whether `requests` edit the card `ts` at least once and otherwise only reply in its thread.
+fn on_the_card(requests: &[(String, Value)], ts: &str) -> bool {
+    let edits = requests
+        .iter()
+        .filter(|(method, body)| method == "chat.update" && body["ts"] == ts)
+        .count();
+    let replies = requests
+        .iter()
+        .filter(|(method, body)| method == "chat.postMessage" && body["thread_ts"] == ts)
+        .count();
+    edits > 0 && edits + replies == requests.len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL: see the file's header"]
+async fn a_roll_up_monitors_groups_share_one_card_until_the_last_closes() {
+    let pool = database().await;
+    seed(
+        &pool,
+        per_route(),
+        json!(["http.route"]),
+        json!({"facts": facts(5.8)}),
+    )
+    .await;
+    route_firing(&pool, "f_1", "/cart", 3, 5.8).await;
+    let slack = Slack::start("cards_rollup").await;
+
+    // The first route's page posts the card, which opens the episode on its firing.
+    let page = deliver_route(&pool, &slack, "f_1", "DISPATCH_FIRING").await;
+    assert!(matches!(page, Ok(SendOutcome::Delivered)), "{page:?}");
+    let requests = slack.requests();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(requests[0].0, "chat.postMessage");
+    assert!(is_card(&requests[0].1), "{requests:#?}");
+    let anchor = details_of(&pool, "f_1").await;
+    let ts = card(&anchor)["ts"].as_str().expect("the card").to_string();
+    assert_eq!(card(&anchor)["anchor"], "f_1");
+    assert_eq!(card(&anchor)["members"], json!(["f_1"]));
+
+    // A second route fires: its page joins the card, which now reads as several routes, edited
+    // in place (the higher route's value is said in its thread); nothing new is posted at the top.
+    // Its own state points at the card.
+    route_firing(&pool, "f_2", "/pay", 1, 7.1).await;
+    let join = deliver_route(&pool, &slack, "f_2", "DISPATCH_FIRING").await;
+    assert!(matches!(join, Ok(SendOutcome::Delivered)), "{join:?}");
+    let joined = slack.requests()[1..].to_vec();
+    assert!(on_the_card(&joined, &ts), "{joined:#?}");
+    let last = &joined.last().unwrap().1;
+    assert!(last.to_string().contains("2 of 3"), "{last}");
+    let anchor = details_of(&pool, "f_1").await;
+    assert_eq!(card(&anchor)["members"], json!(["f_1", "f_2"]));
+    assert_eq!(card(&anchor)["family"]["letter"], "B");
+    assert_eq!(card(&anchor)["evidence"]["total"], 3);
+    assert_eq!(card(&anchor)["lease"], Value::Null);
+    let member = details_of(&pool, "f_2").await;
+    assert_eq!(card(&member)["anchor"], "f_1");
+    assert_eq!(card(&member)["ts"], ts.as_str());
+    assert_eq!(member["dispatch_threads"]["slack"][CHANNEL], ts.as_str());
+
+    // The first route recovers: the card is edited and stays open for the second.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = slack.requests().len();
+    let first = deliver_route(&pool, &slack, "f_1", "DISPATCH_RESOLVED").await;
+    assert!(matches!(first, Ok(SendOutcome::Delivered)), "{first:?}");
+    let edited = slack.requests()[before..].to_vec();
+    assert!(on_the_card(&edited, &ts), "{edited:#?}");
+    assert!(card(&details_of(&pool, "f_1").await)
+        .get("closed_at")
+        .is_none());
+
+    // The last route recovers: the card closes in place.
+    unnamed(
+        "UPDATE struct.monitor_firings SET state = 'resolved', ended_at = now() WHERE id = 'f_2'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = slack.requests().len();
+    let last = deliver_route(&pool, &slack, "f_2", "DISPATCH_RESOLVED").await;
+    assert!(matches!(last, Ok(SendOutcome::Delivered)), "{last:?}");
+    let closed = slack.requests()[before..].to_vec();
+    assert!(on_the_card(&closed, &ts), "{closed:#?}");
+    let anchor = details_of(&pool, "f_1").await;
+    assert!(card(&anchor)["closed_at"].is_string(), "{anchor}");
+    assert_eq!(card(&anchor)["lease"], Value::Null);
+
+    // One card: one post, never the mute menu, and nothing uploaded without a chart font.
+    let every = slack.requests();
+    let posts = every
+        .iter()
+        .filter(|(method, body)| method == "chat.postMessage" && body.get("thread_ts").is_none())
+        .count();
+    assert_eq!(posts, 1, "{every:#?}");
+    for (method, body) in &every {
+        assert!(!method.starts_with("files."), "{every:#?}");
+        assert!(!shows_action(body, "struct_alert_mute"), "{body}");
     }
 }
 

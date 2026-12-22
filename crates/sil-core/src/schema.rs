@@ -254,6 +254,7 @@ struct Schema {
     root: usize,
     /// The `observation` definition, which every item of `observations` must match.
     observation: Option<usize>,
+    span_update: Option<usize>,
     legacy_target_explanation: Option<(usize, Vec<usize>)>,
 }
 
@@ -291,6 +292,7 @@ impl Schema {
         let root = compiler.node(&document)?;
         Ok(Schema {
             observation: compiler.definitions.get("observation").copied(),
+            span_update: compiler.definitions.get("spanUpdate").copied(),
             legacy_target_explanation,
             nodes: compiler.nodes,
             root,
@@ -371,7 +373,13 @@ impl Schema {
                 .iter()
                 .any(|branch| self.accepts(*branch, value, path))
         {
-            self.explain(&node.any_of, value, path, out);
+            if self.span_update == Some(node_id) {
+                out.fail(path, || {
+                    "A span update must set at least one attribute, change the name or status, or add a link.".to_owned()
+                });
+            } else {
+                self.explain(&node.any_of, value, path, out);
+            }
         }
     }
 

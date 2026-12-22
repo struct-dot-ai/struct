@@ -110,6 +110,8 @@ pub(crate) struct UpdateMonitor {
     pub no_data_behavior: Option<String>,
     pub no_data_threshold_seconds: Option<i64>,
     pub group_expiry_seconds: Option<i64>,
+    /// Refuse the change when the monitor's `updated_at` is not this one.
+    pub expected_updated_at: Option<DateTime<Utc>>,
 }
 
 /// `POST /monitors/presets/expand`'s body.
@@ -1138,6 +1140,13 @@ pub(crate) fn update_body(
             )
         },
     );
+    let expected_updated_at = optional(
+        object,
+        &root,
+        "expectedUpdatedAt",
+        "expected_updated_at",
+        |here, value| v::datetime(&mut issues, here, value),
+    );
     issues.finish()?;
     let update = (|| {
         Some(UpdateMonitor {
@@ -1159,6 +1168,7 @@ pub(crate) fn update_body(
             no_data_behavior: no_data?,
             no_data_threshold_seconds: no_data_threshold?,
             group_expiry_seconds: group_expiry?,
+            expected_updated_at: expected_updated_at?,
         })
     })()
     .ok_or_else(ApiError::internal)?;

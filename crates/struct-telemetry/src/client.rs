@@ -9,7 +9,7 @@
 //! Over `https://`, ClickHouse's certificate is checked against the public certificate authorities
 //! built into the client, and against [`Authorities`] given to [`ClickHouse::trusting`].
 
-mod arrays;
+pub mod arrays;
 
 use std::fmt;
 use std::time::Duration;
@@ -286,6 +286,15 @@ impl ClickHouse {
         settings: &[(&str, &str)],
     ) -> Result<(String, Option<Summary>), Error> {
         self.answer(sql, settings).await
+    }
+
+    /// The bytes of the statement [`ClickHouse::text`] and [`ClickHouse::text_summarized`] send
+    /// for `sql` with `settings`, after large array parameters move into the request body: what
+    /// ClickHouse's `max_query_size` counts. No request is made.
+    pub fn text_bytes(sql: &str, settings: &[(&str, &str)]) -> usize {
+        let mut query: Vec<(&str, &str)> = ALWAYS.to_vec();
+        query.extend_from_slice(settings);
+        arrays::statement_bytes(sql, &query)
     }
 
     async fn send(&self, sql: &str, settings: &[(&str, &str)]) -> Result<String, Error> {

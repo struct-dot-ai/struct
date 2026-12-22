@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, ClickHouse, Config, Connection, Error, LockError, MigrateError, PlanError, Runner,
 };
 
 fn connection() -> Connection {
@@ -392,6 +392,140 @@ async fn a_migration_that_stopped_part_way_runs_again_to_the_end() {
     drop_database(&database).await;
 }
 
+/// Array parameters too large for the URL travel in the request's external table, the pieces of a
+/// split array as the one array they make. Empty pieces spelled with only whitespace between their
+/// brackets, first, between others and last, add no item, and a group of only empty pieces reads
+/// as an empty array, as when the same statement's parameters fit in the URL.
+#[tokio::test]
+#[ignore]
+async fn empty_pieces_spelled_with_whitespace_join_as_the_arrays_their_pieces_make() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Joined {
+        first: Vec<u64>,
+        middle: Vec<u64>,
+        last: Vec<u64>,
+        none: Vec<u64>,
+        strings: Vec<String>,
+    }
+    let sql = "SELECT arrayConcat({e0:Array(UInt64)}, {n:Array(UInt64)}) AS first, \
+               arrayConcat({n:Array(UInt64)}, {e1:Array(UInt64)}, {n:Array(UInt64)}) AS middle, \
+               arrayConcat({n:Array(UInt64)}, {e2:Array(UInt64)}) AS last, \
+               arrayConcat({e0:Array(UInt64)}, {e1:Array(UInt64)}, {e2:Array(UInt64)}) AS none, \
+               arrayConcat({s0:Array(String)}, {s1:Array(String)}) AS strings";
+    let clickhouse = clickhouse();
+    for count in [3u64, 12_000] {
+        let numbers: Vec<u64> = (0..count).map(|n| n * 7 % 1_000_003).collect();
+        let spelled = format!(
+            "[{}]",
+            numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let settings = [
+            ("param_e0", "[ ]"),
+            ("param_e1", "[  ]"),
+            ("param_e2", "[ ]"),
+            ("param_n", spelled.as_str()),
+            ("param_s0", "[ ]"),
+            ("param_s1", "[' ', ' a ']"),
+        ];
+        // The large array does not fit in the URL, so every array moves into the table.
+        let moves = count > 3;
+        assert_eq!(ClickHouse::text_bytes(sql, &settings) != sql.len(), moves);
+        let rows: Vec<Joined> = clickhouse.rows(sql, &settings).await.unwrap();
+        let twice = [numbers.clone(), numbers.clone()].concat();
+        assert_eq!(
+            rows,
+            [Joined {
+                first: numbers.clone(),
+                middle: twice,
+                last: numbers.clone(),
+                none: Vec::new(),
+                strings: vec![" ".into(), " a ".into()],
+            }],
+            "{count} numbers"
+        );
+    }
+}
+
+/// A numeric array parameter over the URL budget that is not one whole array, its closing bracket
+/// missing or doubled, fails, alone and joined by `arrayConcat` with a whole array the statement
+/// also reads on its own: never an empty or partial answer. Correctly closed, the same arrays
+/// return every element, and so does a long String array whose items hold brackets in quotes.
+#[tokio::test]
+#[ignore]
+async fn an_array_parameter_without_its_one_closing_bracket_fails_instead_of_reading_empty() {
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Read {
+        n: u64,
+        joined: Vec<u64>,
+        has: u8,
+    }
+    let numbers: Vec<String> = (0..12_000u64).map(|n| (n * 3).to_string()).collect();
+    let items = numbers.join(",");
+    let whole = format!("[{items}]");
+    let sibling = format!(
+        "[{}]",
+        (0..9_000u64)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let alone = "SELECT length({p:Array(UInt64)}) AS n";
+    let joined = "SELECT length({p:Array(UInt64)}) AS n, \
+                  arrayConcat({p:Array(UInt64)}, {v:Array(UInt64)}) AS joined, \
+                  has({v:Array(UInt64)}, 8999) AS has";
+    let clickhouse = clickhouse();
+    for bad in [format!("[{items}"), format!("[{items}]]")] {
+        let settings = [("param_p", bad.as_str()), ("param_v", sibling.as_str())];
+        // Left in the URL as it is, the parameter makes the request too long to send.
+        let answer = clickhouse.text(alone, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "alone: {answer:?}"
+        );
+        let answer = clickhouse.rows::<Read>(joined, &settings).await;
+        assert!(
+            matches!(answer, Err(Error::Transport(_))),
+            "joined: {answer:?}"
+        );
+    }
+    let settings = [("param_p", whole.as_str()), ("param_v", sibling.as_str())];
+    assert_eq!(clickhouse.text(alone, &settings).await.unwrap(), "12000\n");
+    let expected: Vec<u64> = (0..12_000u64).map(|n| n * 3).chain(0..9_000).collect();
+    assert_eq!(
+        clickhouse.rows::<Read>(joined, &settings).await.unwrap(),
+        [Read {
+            n: 12_000,
+            joined: expected,
+            has: 1
+        }]
+    );
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Strings {
+        strings: Vec<String>,
+    }
+    let quoted: Vec<String> = (0..8_000).map(|n| format!("x]{n}[")).collect();
+    let spelled = format!(
+        "[{}]",
+        quoted
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let settings = [("param_q", spelled.as_str()), ("param_r", "[']', '[']")];
+    let sql = "SELECT arrayConcat({q:Array(String)}, {r:Array(String)}) AS strings";
+    assert_ne!(ClickHouse::text_bytes(sql, &settings), sql.len());
+    let strings = [quoted, vec!["]".into(), "[".into()]].concat();
+    assert_eq!(
+        clickhouse.rows::<Strings>(sql, &settings).await.unwrap(),
+        [Strings { strings }]
+    );
+}
+
 #[tokio::test]
 #[ignore]
 async fn an_insert_sent_again_is_stored_once() {
@@ -434,4 +568,285 @@ async fn an_insert_sent_again_is_stored_once() {
         2
     );
     drop_database(&database).await;
+}
+
+/// The columns the Observation writer names in an event insert, as it named them before the tail
+/// columns: every column but `IngestedAt`.
+const EVENT_WRITER_COLUMNS: &str = "ServiceName, EncodingId, BindingId, ResourceId, Timestamp, \
+    TraceId, SpanId, TraceFlags, EnclosingSpanId, BatchSeed, Position, StatePack, Int1, Int2, \
+    Int3, Int4, Int5, Int6, Int7, Int8, Float1, Float2, Float3, Float4, Float5, Float6, Float7, \
+    Float8, Bools, Str1, Str2, Str3, Str4, Str5, Str6, Str7, Str8";
+/// The same for a span contribution, without its links.
+const SPAN_WRITER_COLUMNS: &str = "ServiceName, EncodingId, BindingId, ResourceId, Contribution, \
+    Contributions, Timestamp, Duration, TraceId, SpanId, ParentSpanId, TraceFlags, TraceState, \
+    StatusCode, StatusMessage, Completion, ContributionCompletion, StatePack, Int1, Int2, Int3, \
+    Int4, Int5, Int6, Int7, Int8, Float1, Float2, Float3, Float4, Float5, Float6, Float7, Float8, \
+    Bools, Str1, Str2, Str3, Str4, Str5, Str6, Str7, Str8";
+
+/// An event of encoding 1001 as the writer stores it: an order's ID and note in `Str1` and
+/// `Str2`, its total in `Int1` and whether it is paid in bit 0 of `Bools`, with `pack` its states.
+fn old_event(position: u16, id: &str, total: i64, paid: bool, note: &str, pack: u32) -> String {
+    format!(
+        "('old-shop', 1001, 1001, 7, toDateTime64('2026-12-01 10:00:00', 9, 'UTC') + {position}, \
+         unhex('00000000000000000000000000000000'), unhex('0000000000000000'), 0, \
+         unhex('0000000000000000'), unhex('00112233445566778899aabbccddeeff'), {position}, {pack}, \
+         {total}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}, '{id}', '{note}', '', '', '', '', \
+         '', '')",
+        u8::from(paid)
+    )
+}
+
+/// A span contribution: encoding 1002 creates a span named in `Str1` with its route in `Str2` and
+/// status code in `Int1`; encoding 1003 updates its route in `Str1`.
+fn old_span(
+    span: u8,
+    encoding: u64,
+    index: u8,
+    of: u8,
+    duration: u64,
+    strs: [&str; 2],
+    int: i64,
+) -> String {
+    format!(
+        "('old-shop', {encoding}, {encoding}, 7, {index}, {of}, \
+         toDateTime64('2026-12-01 10:00:00', 9, 'UTC'), {duration}, \
+         unhex('5bf92f3577b34da6a3ce929d0e0e4736'), unhex('00000000000000{span:02x}'), \
+         unhex('0000000000000000'), 1, '', 'Unset', '', 'complete', 'complete', 0, {int}, 0, 0, \
+         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '{}', '{}', '', '', '', '', '', '')",
+        strs[0], strs[1]
+    )
+}
+
+/// What the readers' views and the span rollups' source give for `old-shop`, in the columns they
+/// had before the tail columns: fixed-size IDs as hex.
+async fn old_shop(database: &str) -> Vec<serde_json::Value> {
+    let clickhouse = clickhouse();
+    let as_text = |columns: &str| -> String {
+        columns
+            .split(", ")
+            .map(|c| match c {
+                "TraceId" | "SpanId" | "EnclosingSpanId" | "BatchSeed" | "ParentSpanId" => {
+                    format!("hex({c}) AS {c}")
+                }
+                _ => c.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = Vec::new();
+    for sql in [
+        format!(
+            "SELECT {}, Body, IngestedAt FROM {database}.obs_events WHERE ServiceName = 'old-shop' \
+             ORDER BY Position",
+            as_text(EVENT_WRITER_COLUMNS)
+        ),
+        format!(
+            "SELECT {}, DurationMs, CaptureCompletion, IngestedAt FROM {database}.obs_spans \
+             WHERE ServiceName = 'old-shop' ORDER BY SpanId, Contribution",
+            as_text(SPAN_WRITER_COLUMNS)
+        ),
+        format!(
+            "SELECT Timestamp, ServiceName, SpanName, SpanKind, StatusCode, Duration, \
+             CaptureCompletion, SpanAttributes, ResourceAttributes \
+             FROM {database}.span_metrics_1m_source WHERE ServiceName = 'old-shop' \
+             ORDER BY Duration"
+        ),
+    ] {
+        out.extend(
+            clickhouse
+                .rows::<serde_json::Value>(&sql, &[])
+                .await
+                .unwrap(),
+        );
+    }
+    out
+}
+
+/// A database whose typed tables hold rows written before the tail columns, upgraded to the head:
+/// at once, and after a run that stopped once 0042's first statement had succeeded and before the
+/// migration was recorded.
+///
+/// - Every view and the span rollups' source read the old rows as before, and the old rows read
+///   empty tail arrays.
+/// - The writer's old column list still inserts, and the new row reads empty tail arrays too.
+/// - 0042 is recorded once, and every record's checksum is its file's.
+#[tokio::test]
+#[ignore]
+async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgrade() {
+    for stopped in [false, true] {
+        let database = fresh(if stopped {
+            "tail_stopped"
+        } else {
+            "tail_upgrade"
+        })
+        .await;
+        let clickhouse = clickhouse();
+        let (before, tail): (Vec<_>, Vec<_>) = struct_telemetry::migrations::all()
+            .into_iter()
+            .partition(|m| m.version < 42);
+        assert_eq!(
+            tail.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["0042_observation_tail_fields"]
+        );
+        // The schema through 0041, recorded as the runner records it.
+        let ledger = format!(
+            "CREATE TABLE IF NOT EXISTS {database}.struct_migrations (version UInt32, name String, \
+             checksum String, applied_at DateTime64(3, 'UTC') DEFAULT now64(3), applied_by String) \
+             ENGINE = MergeTree ORDER BY version"
+        );
+        for statement in [format!("CREATE DATABASE {database}"), ledger] {
+            clickhouse.execute(&statement, &[]).await.unwrap();
+        }
+        for migration in &before {
+            for statement in migration.statements(&database) {
+                clickhouse.execute(&statement, &[]).await.unwrap();
+            }
+            let record = format!(
+                "INSERT INTO {database}.struct_migrations (version, name, checksum, applied_by) \
+                 VALUES ({}, '{}', '{}', 'test')",
+                migration.version,
+                migration.name,
+                migration.checksum()
+            );
+            clickhouse.execute(&record, &[]).await.unwrap();
+        }
+        for view in ["span_metrics_1m_refresh"] {
+            clickhouse
+                .execute(&format!("SYSTEM STOP VIEW {database}.{view}"), &[])
+                .await
+                .unwrap();
+        }
+
+        // Rows written before the upgrade: events with a null note (state 2 at field 3), a span of
+        // one contribution and a span of a creator and an update.
+        let catalog = [
+            format!(
+                "INSERT INTO {database}.observation_encodings (EncodingId, SpanKind, \
+                 SpanNameLiteral, SpanNameField, FieldNames, FieldSlots, StaticAttributes, \
+                 LastSeen) VALUES \
+                 (1001, '', '', -1, ['order.id', 'order.total', 'order.paid', 'order.note'], \
+                  ['Str1', 'Int1', 'Bools.0', 'Str2'], map(), now()), \
+                 (1002, 'Server', '', 0, ['struct.span.name', 'http.route', \
+                  'http.response.status_code'], ['Str1', 'Str2', 'Int1'], map(), now()), \
+                 (1003, 'Server', '', -1, ['http.route'], ['Str1'], map(), now())"
+            ),
+            format!(
+                "INSERT INTO {database}.observation_bindings VALUES \
+                 (1001, 1001, 'obs.orders', '', 1, NULL, NULL, NULL, now()), \
+                 (1002, 1002, 'obs.requests', '', 1, NULL, NULL, NULL, now()), \
+                 (1003, 1003, 'obs.routes', '', 1, NULL, NULL, NULL, now())"
+            ),
+            format!(
+                "INSERT INTO {database}.observation_resources VALUES \
+                 (7, '', map('service.name', 'old-shop'), 'old', '', '', map(), now())"
+            ),
+            format!(
+                "INSERT INTO {database}.observation_events ({EVENT_WRITER_COLUMNS}) VALUES {}, {}, {}",
+                old_event(0, "o-1", 250, true, "gift", 0),
+                old_event(1, "o-2", -3, false, "", 2 << 12),
+                old_event(2, "o-3", 0, false, "rush", 0),
+            ),
+            format!(
+                "INSERT INTO {database}.observation_spans ({SPAN_WRITER_COLUMNS}) VALUES {}, {}, {}",
+                old_span(1, 1002, 0, 1, 5_000_000, ["GET /orders", "/orders"], 200),
+                old_span(2, 1002, 0, 2, 7_000_000, ["GET /orders/{id}", "/orders/{id}"], 404),
+                old_span(2, 1003, 1, 2, 7_000_000, ["/orders/{id}/items", ""], 0),
+            ),
+        ];
+        for statement in &catalog {
+            clickhouse.execute(statement, &[]).await.unwrap();
+        }
+        let read_before = old_shop(&database).await;
+        assert_eq!(read_before.len(), 3 + 3 + 2, "{read_before:?}");
+
+        // A run that stopped after 0042's first statement, before recording it.
+        if stopped {
+            let first = &tail[0].statements(&database)[0];
+            assert!(first.contains("ALTER TABLE") && first.contains("observation_events"));
+            clickhouse.execute(first, &[]).await.unwrap();
+        }
+        let report = runner(&database, LockSettings::default())
+            .migrate()
+            .await
+            .unwrap();
+        assert_eq!(report.applied, ["0042_observation_tail_fields"]);
+        assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");
+        for table in ["observation_events", "observation_spans"] {
+            let empty = count(&format!(
+                "SELECT countIf(empty(TailStates) AND empty(TailInts) AND empty(TailFloats) \
+                 AND empty(TailBools) AND empty(TailStrs)) AS n FROM {database}.{table}"
+            ))
+            .await;
+            assert_eq!(empty, 3, "{table}, stopped: {stopped}");
+        }
+
+        // The writer's old column list still inserts, and its row has empty tail arrays.
+        clickhouse
+            .execute(
+                &format!(
+                    "INSERT INTO {database}.observation_events ({EVENT_WRITER_COLUMNS}) VALUES {}",
+                    old_event(3, "o-4", 12, true, "late", 0)
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        clickhouse
+            .execute(
+                &format!(
+                    "INSERT INTO {database}.observation_spans ({SPAN_WRITER_COLUMNS}) VALUES {}",
+                    old_span(3, 1002, 0, 1, 9_000_000, ["GET /late", "/late"], 201)
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        for table in ["observation_events", "observation_spans"] {
+            let empty = count(&format!(
+                "SELECT countIf(empty(TailStates) AND empty(TailStrs)) AS n FROM {database}.{table}"
+            ))
+            .await;
+            assert_eq!(empty, 4, "{table}, stopped: {stopped}");
+        }
+        let after = old_shop(&database).await;
+        assert_eq!(after.len(), read_before.len() + 3);
+
+        // One record of 0042, and every checksum the file's.
+        assert_eq!(
+            count(&format!(
+                "SELECT count() AS n FROM {database}.struct_migrations WHERE version = 42"
+            ))
+            .await,
+            1
+        );
+        #[derive(Deserialize)]
+        struct Record {
+            version: u32,
+            checksum: String,
+        }
+        let records: Vec<Record> = clickhouse
+            .rows(
+                &format!(
+                    "SELECT version, checksum FROM {database}.struct_migrations ORDER BY version"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let files: Vec<(u32, String)> = struct_telemetry::migrations::all()
+            .iter()
+            .map(|m| (m.version, m.checksum()))
+            .collect();
+        let recorded: Vec<(u32, String)> = records
+            .into_iter()
+            .map(|r| (r.version, r.checksum))
+            .collect();
+        assert_eq!(recorded, files);
+        let again = runner(&database, LockSettings::default())
+            .migrate()
+            .await
+            .unwrap();
+        assert!(again.applied.is_empty());
+        drop_database(&database).await;
+    }
 }

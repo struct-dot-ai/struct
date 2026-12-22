@@ -66,9 +66,10 @@ HOME_FOLDER = re.compile(rb"/(?:Users|home|root|\.cargo|\.rustup|var/folders)/")
 UNREADABLE = (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error)
 
 
-def expected_wheels(version: str) -> set[str]:
+def expected_wheels(version: str, skip_platforms: tuple[str, ...] = ()) -> set[str]:
     module = PROJECT.replace("-", "_")
-    return {f"{module}-{version}-{tag}.whl" for tag in (*NATIVE_TAGS, FALLBACK_TAG)}
+    tags = [tag for tag in NATIVE_TAGS if tag.split("-", 2)[2] not in skip_platforms]
+    return {f"{module}-{version}-{tag}.whl" for tag in (*tags, FALLBACK_TAG)}
 
 
 def manifest_version(manifest: Path = MANIFEST) -> str:
@@ -80,10 +81,13 @@ def manifest_version(manifest: Path = MANIFEST) -> str:
     return project["version"]
 
 
-def dist_problems(dist: Path, version: str) -> list[str]:
-    """Why this directory is not exactly the wheel set for `version`."""
+def dist_problems(dist: Path, version: str, skip_platforms: tuple[str, ...] = ()) -> list[str]:
+    """Why this directory is not exactly the wheel set for `version`, less any skipped platforms."""
+    unknown = sorted(set(skip_platforms) - {tag.split("-", 2)[2] for tag in NATIVE_TAGS})
+    if unknown:
+        return [f"unknown platform {platform}" for platform in unknown]
     found = {path.name for path in dist.iterdir()}
-    expected = expected_wheels(version)
+    expected = expected_wheels(version, skip_platforms)
     problems = [f"missing {name}" for name in sorted(expected - found)]
     problems += [f"unexpected {name}" for name in sorted(found - expected)]
     for name in sorted(found & expected):
@@ -407,6 +411,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     check_dist = commands.add_parser("check-dist", help="Require the exact, clean wheel set in a directory")
     check_dist.add_argument("dist", type=Path)
+    check_dist.add_argument(
+        "--skip-platform", action="append", default=[], help="Accept a set without this platform's wheels"
+    )
     check_hygiene = commands.add_parser("check-hygiene", help="Require clean members in every wheel here")
     check_hygiene.add_argument("dist", type=Path)
     context = commands.add_parser("build-context", help="Copy the tracked wheel inputs to a new folder")
@@ -444,7 +451,7 @@ def main() -> int:
     else:
         problems = hygiene_problems(args.dist)
         if args.command == "check-dist" and not problems:
-            problems = dist_problems(args.dist, manifest_version())
+            problems = dist_problems(args.dist, manifest_version(), tuple(args.skip_platform))
     for problem in problems:
         print(f"::error::{problem}", file=sys.stderr)
     return 1 if problems else 0

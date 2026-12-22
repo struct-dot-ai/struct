@@ -10,8 +10,9 @@
 //! version changed during it (`evaluate.with_current_encodings`), is the caller's: it passes the
 //! catalog it read ([`ObservationCatalog::from_encodings`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::compile::spans::{Span, DT64};
 use crate::compile::sql::Params;
@@ -55,8 +56,63 @@ const STATES: [&str; 9] = [
 ];
 const STATE_BITS: u32 = 4;
 const TRUNCATED: usize = 8;
-/// `MAX_TYPED_FIELDS`: `StatePack` is a UInt32 with 4 bits a field.
-const MAX_TYPED_FIELDS: usize = 8;
+/// The codec's `MAX_FIELD_STATES_BYTES`: a record's `struct.capture.field_states` text past this
+/// many UTF-8 bytes is left out, as OTLP leaves it out.
+const MAX_FIELD_STATES_BYTES: usize = 16 * 1024;
+/// The most states a span's merged field-state map holds before it is left out.
+const MAX_SPAN_FIELD_STATES: usize = 128;
+/// The fields at the head of an encoding: `StatePack` is a UInt32 with 4 bits a field, and their
+/// values sit in the numbered slot columns.
+const HEAD_FIELDS: usize = 8;
+/// A record's `TailStates` when no read encoding has a field after the eighth: the read then names
+/// no tail column, so it also runs on tables created before the tail columns existed.
+const NO_TAIL_STATES: &str = "CAST([], 'Array(UInt8)')";
+
+/// Whether the telemetry tables a reader queries have the tail columns (`TailStates`,
+/// `TailInts`, `TailFloats`, `TailBools`, `TailStrs`), which migration 0042 adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TailColumns {
+    /// The tables have them: encodings of up to [`MAX_TYPED_FIELDS`] fields are read.
+    #[default]
+    Available,
+    /// The tables predate them: as before the tail existed, an encoding of more than 8 fields is
+    /// left out of the catalog with a warning, and no read names a tail column.
+    Absent,
+}
+
+static TAIL_COLUMNS_ABSENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set, for this process, whether the tables have the tail columns: what
+/// [`ObservationCatalog::from_encodings`] reads catalogs for. A reader whose tables have not run
+/// migration 0042 sets [`TailColumns::Absent`] once at startup; the default is
+/// [`TailColumns::Available`].
+pub fn set_tail_columns(columns: TailColumns) {
+    TAIL_COLUMNS_ABSENT.store(
+        columns == TailColumns::Absent,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// What [`set_tail_columns`] last set, [`TailColumns::Available`] by default.
+pub fn tail_columns() -> TailColumns {
+    if TAIL_COLUMNS_ABSENT.load(std::sync::atomic::Ordering::Relaxed) {
+        TailColumns::Absent
+    } else {
+        TailColumns::Available
+    }
+}
+/// A statement a typed read makes longer than this is built again with its attributes read from
+/// lists of numbers ([`Wide`]): a quarter of ClickHouse's default 256 KiB `max_query_size`, so
+/// what the lists leave (named attributes, catalog joins, the statement around the relation) keeps
+/// it well below.
+const LIST_STATEMENT_BYTES: usize = 256 * 1024 / 4;
+/// The grouped column a wide map's merged entries travel in, by rank.
+const WIDE_COLUMN: &str = "__wide";
+/// `MAX_TYPED_FIELDS`: the most fields a typed row holds. Fields after the head sit in the tail
+/// columns. The codec's 128 attributes, less the 3 code location and 4 capture metadata
+/// attributes every native record also carries.
+pub const MAX_TYPED_FIELDS: usize = 121;
 const ZERO_TRACE: &str = "unhex('00000000000000000000000000000000')";
 const ZERO_SPAN: &str = "unhex('0000000000000000')";
 const MAP: &str = "Map(String, String)";
@@ -73,7 +129,7 @@ const SPECIAL: [&str; 4] = [
 /// `TYPED_ROW_ID`: a typed event's row ID, the same expression shape as today's `ROW_HASH`.
 pub const TYPED_ROW_ID: &str =
     "lower(hex(cityHash64(r.o_EncodingId, r.o_Timestamp, r.o_BatchSeed, r.o_Position)))";
-const RAW_EVENT_COLUMNS: [&str; 13] = [
+const RAW_EVENT_COLUMNS: [&str; 14] = [
     "Timestamp",
     "ServiceName",
     "EncodingId",
@@ -86,9 +142,10 @@ const RAW_EVENT_COLUMNS: [&str; 13] = [
     "BatchSeed",
     "Position",
     "StatePack",
+    "TailStates",
     "IngestedAt",
 ];
-const RAW_SPAN_COLUMNS: [&str; 19] = [
+const RAW_SPAN_COLUMNS: [&str; 20] = [
     "Timestamp",
     "ServiceName",
     "EncodingId",
@@ -107,6 +164,7 @@ const RAW_SPAN_COLUMNS: [&str; 19] = [
     "Completion",
     "ContributionCompletion",
     "StatePack",
+    "TailStates",
     "IngestedAt",
 ];
 const LINK_COLUMNS: [&str; 4] = [
@@ -120,6 +178,9 @@ const SLOT_COLUMNS: [&str; 25] = [
     "Float4", "Float5", "Float6", "Float7", "Float8", "Bools", "Str1", "Str2", "Str3", "Str4",
     "Str5", "Str6", "Str7", "Str8",
 ];
+/// The tail's value columns, one array element per tail field of the type, in field order. Each
+/// tail field's state is its element of `TailStates`.
+const TAIL_COLUMNS: [&str; 4] = ["TailInts", "TailFloats", "TailBools", "TailStrs"];
 const RESOURCE_COLUMNS: [&str; 6] = [
     "ResourceAttributes",
     "ScopeName",
@@ -197,9 +258,11 @@ pub struct EncodedField {
     pub name: String,
     /// `int`, `float`, `bool` or `string`.
     pub kind: String,
-    /// 0-based position in the field order (its state's 4 bits in `StatePack`).
+    /// 0-based position in the field order: its state's 4 bits in `StatePack` for the first 8,
+    /// element `position - 7` of `TailStates` after them.
     pub position: usize,
-    /// `Int3`, `Float1`, `Str2`, or `Bools.2` for bit 2.
+    /// `Int3`, `Float1`, `Str2`, or `Bools.2` for bit 2; after the head, the tail column's
+    /// element, from 1: `TailInts.2`, `TailStrs.1`.
     pub slot: String,
 }
 
@@ -274,15 +337,13 @@ impl ObservationEncoding {
             .any(|n| self.captured(n).is_some() || self.static_value(n).is_some())
     }
 
+    /// The value columns the fields use: the slots, and each tail column holding a field.
     fn slots(&self) -> BTreeSet<String> {
         self.fields
             .iter()
-            .map(|f| {
-                if f.slot.starts_with("Bools.") {
-                    "Bools".to_string()
-                } else {
-                    f.slot.clone()
-                }
+            .map(|f| match f.slot.split_once('.') {
+                Some((column, _)) => column.to_string(),
+                None => f.slot.clone(),
             })
             .collect()
     }
@@ -314,8 +375,11 @@ pub enum SkipReason {
     /// Reading the definition raised `ValueError`, `KeyError` or `TypeError`: Python's `str()` of
     /// it, such as `more than 8 fields of one type` or `unknown field type 'bytes'`.
     Unreadable(String),
-    /// More fields than `StatePack` has states for: how many.
+    /// More fields than a typed row holds: how many.
     TooManyFields(usize),
+    /// More than 8 fields where the tables have no tail columns ([`TailColumns::Absent`]): how
+    /// many.
+    NoTailColumns(usize),
     /// The definition isn't JSON this crate reads: Python's `JSONDecodeError` text where Python
     /// can't read it either. What Python reads and [`Json::parse`] refuses (`NaN`, the infinities, a
     /// lone surrogate, an integer past 128 bits, nesting past 128 levels) has this port's message
@@ -336,6 +400,9 @@ impl SkippedEncoding {
             SkipReason::TooManyFields(n) => format!(
                 "Observation encoding {id} has {n} fields; typed rows hold {MAX_TYPED_FIELDS}"
             ),
+            SkipReason::NoTailColumns(n) => {
+                format!("Observation encoding {id} has {n} fields; typed rows hold {HEAD_FIELDS}")
+            }
         }
     }
 }
@@ -348,8 +415,9 @@ enum Readable {
     Skipped(SkipReason),
 }
 
-/// `observation.assign_slots`: the j-th field of a type goes to slot j of that type (from 1);
-/// booleans use bits 0 to 7 of `Bools`. Err: Python's `ValueError`.
+/// `observation.assign_slots`: among the first 8 fields, the j-th field of a type goes to slot j
+/// of that type (from 1) and booleans use bits 0 to 7 of `Bools`. After them, the j-th of a type
+/// goes to element j of its tail column. Err: Python's `ValueError`.
 pub fn assign_slots(fields: &[(String, String)]) -> Result<Vec<EncodedField>, String> {
     let mut slots = Slots::default();
     fields
@@ -359,18 +427,46 @@ pub fn assign_slots(fields: &[(String, String)]) -> Result<Vec<EncodedField>, St
         .collect()
 }
 
-/// How many fields of each type `assign_slots` has placed.
+/// How many fields of each type `assign_slots` has placed in the head, then in the tail.
 #[derive(Default)]
 struct Slots {
     ints: usize,
     floats: usize,
     bools: usize,
     strings: usize,
+    tail_ints: usize,
+    tail_floats: usize,
+    tail_bools: usize,
+    tail_strings: usize,
+    /// Tables without tail columns ([`TailColumns::Absent`]): every field takes a head slot, as
+    /// before the tail existed.
+    head_only: bool,
 }
 
 impl Slots {
     /// The next field, of type `kind`. Err: Python's `ValueError`.
     fn assign(&mut self, position: usize, name: &str, kind: &str) -> Result<EncodedField, String> {
+        if position >= HEAD_FIELDS && !self.head_only {
+            let (count, column) = match kind {
+                "int" => (&mut self.tail_ints, "TailInts"),
+                "float" => (&mut self.tail_floats, "TailFloats"),
+                "bool" => (&mut self.tail_bools, "TailBools"),
+                "string" => (&mut self.tail_strings, "TailStrs"),
+                other => {
+                    return Err(format!(
+                        "unknown field type {}",
+                        crate::pyfmt::str_repr(other)
+                    ))
+                }
+            };
+            *count += 1;
+            return Ok(EncodedField {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                position,
+                slot: format!("{column}.{count}"),
+            });
+        }
         let count = match kind {
             "int" => &mut self.ints,
             "float" => &mut self.floats,
@@ -561,7 +657,11 @@ fn field_type(kind: &Json) -> Result<&str, String> {
 
 /// `observation.encoding_from_definition` wrapped by `_readable`, step by step in Python's order,
 /// so an encoding left out has the reason Python logs.
-fn readable(encoding_id: &str, definition_json: &str) -> Result<Readable, CatalogReadError> {
+fn readable(
+    encoding_id: &str,
+    definition_json: &str,
+    columns: TailColumns,
+) -> Result<Readable, CatalogReadError> {
     let fail = |class: &str| CatalogReadError {
         class: class.to_string(),
         skipped: Vec::new(),
@@ -594,7 +694,10 @@ fn readable(encoding_id: &str, definition_json: &str) -> Result<Readable, Catalo
         }
     }
     let mut names_are_text = true;
-    let mut slots = Slots::default();
+    let mut slots = Slots {
+        head_only: columns == TailColumns::Absent,
+        ..Slots::default()
+    };
     let mut fields = Vec::with_capacity(pairs.len());
     for (position, (name, kind)) in pairs.into_iter().enumerate() {
         let kind = match field_type(kind) {
@@ -688,6 +791,9 @@ fn readable(encoding_id: &str, definition_json: &str) -> Result<Readable, Catalo
     if e.fields.len() > MAX_TYPED_FIELDS {
         return Ok(Readable::Skipped(SkipReason::TooManyFields(e.fields.len())));
     }
+    if columns == TailColumns::Absent && e.fields.len() > HEAD_FIELDS {
+        return Ok(Readable::Skipped(SkipReason::NoTailColumns(e.fields.len())));
+    }
     if !names_are_text {
         return Err(fail("UnsupportedFieldName"));
     }
@@ -735,9 +841,19 @@ impl ObservationCatalog {
     /// does; a kind the compiler doesn't read is left out quietly. Err: a definition that makes
     /// Python's read raise, by the exception's class (the caller fails the check with
     /// `encodings_unavailable_text_in`), with the encodings left out before it.
+    /// Encodings are read for the tables [`set_tail_columns`] describes.
     pub fn from_encodings(
         version: i64,
         encodings: &[(String, String)],
+    ) -> Result<(ObservationCatalog, Vec<SkippedEncoding>), CatalogReadError> {
+        Self::from_encodings_for(version, encodings, tail_columns())
+    }
+
+    /// [`ObservationCatalog::from_encodings`] for tables with or without the tail columns.
+    pub fn from_encodings_for(
+        version: i64,
+        encodings: &[(String, String)],
+        columns: TailColumns,
     ) -> Result<(ObservationCatalog, Vec<SkippedEncoding>), CatalogReadError> {
         if version == 0 {
             return Ok((ObservationCatalog::empty(), Vec::new()));
@@ -745,7 +861,7 @@ impl ObservationCatalog {
         let mut out = Vec::new();
         let mut skipped = Vec::new();
         for (id, definition) in encodings {
-            match readable(id, definition) {
+            match readable(id, definition, columns) {
                 Ok(Readable::Encoding(e)) => out.push(*e),
                 Ok(Readable::NotTyped) => {}
                 Ok(Readable::Skipped(reason)) => skipped.push(SkippedEncoding {
@@ -837,6 +953,15 @@ fn float_text_sql(value: &str) -> String {
 }
 
 fn slot_text_sql(slot: &str, row: &str) -> String {
+    if let Some((column, element)) = slot.split_once('.').filter(|(c, _)| c.starts_with("Tail")) {
+        let value = format!("{row}.o_{column}[{element}]");
+        return match column {
+            "TailInts" => format!("toString({value})"),
+            "TailFloats" => float_text_sql(&value),
+            "TailBools" => format!("if({value}, 'true', 'false')"),
+            _ => value,
+        };
+    }
     if let Some(bit) = slot.strip_prefix("Bools.") {
         return format!("if(bitTest({row}.o_Bools, {bit}), 'true', 'false')");
     }
@@ -851,11 +976,50 @@ fn slot_text_sql(slot: &str, row: &str) -> String {
 }
 
 fn state_sql(position: usize, row: &str) -> String {
+    if position >= HEAD_FIELDS {
+        return format!(
+            "toUInt32({row}.o_TailStates[{}])",
+            position - HEAD_FIELDS + 1
+        );
+    }
     format!(
         "bitAnd(bitShiftRight({row}.o_StatePack, {}), {})",
         STATE_BITS as usize * position,
         (1u32 << STATE_BITS) - 1
     )
+}
+
+/// The bytes a state's text takes in the field-state map, quotes included, by state code.
+fn state_text_len(code: usize) -> usize {
+    json_string(&STATES.get(code).map_or(code.to_string(), |s| s.to_string())).len()
+}
+
+/// Whether a record's field-state map is within [`MAX_FIELD_STATES_BYTES`], as SQL; `None` when
+/// no combination of the fields' states can pass it. The map is `{` and `}` around one
+/// `"name":"state"` entry per field with a state, joined by commas.
+fn field_states_fit_sql(attributes: &[&EncodedField], row: &str) -> Option<String> {
+    let codes = 1usize << STATE_BITS;
+    let longest = (1..codes).map(state_text_len).max().unwrap_or(0);
+    let entry = |f: &EncodedField| json_string(&f.name).len() + 2;
+    let most: usize = 1 + attributes.iter().map(|f| entry(f) + longest).sum::<usize>();
+    if most <= MAX_FIELD_STATES_BYTES {
+        return None;
+    }
+    let lens: Vec<String> = (0..codes)
+        .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
+        .collect();
+    let lens = format!("[{}]", lens.join(", "));
+    let terms: Vec<String> = attributes
+        .iter()
+        .map(|f| {
+            let state = state_sql(f.position, row);
+            format!("if({state} != 0, {} + {lens}[{state} + 1], 0)", entry(f))
+        })
+        .collect();
+    Some(format!(
+        "(1 + {} <= {MAX_FIELD_STATES_BYTES})",
+        terms.join(" + ")
+    ))
 }
 
 fn has_value_sql(position: usize, row: &str) -> String {
@@ -943,6 +1107,16 @@ impl EncodingArrays<'_> {
         format!("CAST([{}], 'Array(UInt64)')", list.join(", "))
     }
 
+    /// `values` as an `Array(UInt64)`: bound once when the read binds its arrays.
+    fn numbers(&mut self, values: &[usize]) -> String {
+        if let Some(params) = self.params {
+            let values = values.iter().map(|n| ParamValue::Int(*n as i128)).collect();
+            return self.bind(params, values, "Array(UInt64)");
+        }
+        let items: Vec<String> = values.iter().map(usize::to_string).collect();
+        format!("CAST([{}], 'Array(UInt64)')", items.join(", "))
+    }
+
     fn strings(&mut self, texts: impl Iterator<Item = impl AsRef<str>>) -> String {
         if let Some(params) = self.params {
             let values = texts.map(|text| ParamValue::str(text.as_ref())).collect();
@@ -981,8 +1155,16 @@ impl EncodingArrays<'_> {
     }
 }
 
+/// The field holding a span encoding's name, when it names spans by a field.
+fn span_name_field(e: &ObservationEncoding) -> Option<&EncodedField> {
+    e.fields
+        .iter()
+        .find(|f| e.span_name_field >= 0 && f.position as i64 == e.span_name_field)
+}
+
 /// `observation.by_encoding`: the value of `cases` (encoding number, SQL) for a typed row's
-/// encoding, else `default`.
+/// encoding, else `default`. Encodings whose IDs share their first 8 bytes share a number: the
+/// first case for a number is its value.
 fn by_encoding(
     cases: &[(u64, String)],
     default: &str,
@@ -992,8 +1174,14 @@ fn by_encoding(
     if cases.is_empty() {
         return default.to_string();
     }
+    let mut seen = BTreeSet::new();
+    let cases: Vec<&(u64, String)> = cases.iter().filter(|(n, _)| seen.insert(*n)).collect();
     let column = format!("{row}.o_EncodingId");
-    let constants: Vec<&(u64, String)> = cases.iter().filter(|(_, v)| is_constant(v)).collect();
+    let constants: Vec<&(u64, String)> = cases
+        .iter()
+        .copied()
+        .filter(|(_, v)| is_constant(v))
+        .collect();
     let mut shared: Vec<(String, Vec<u64>)> = Vec::new();
     for (n, v) in cases {
         if !is_constant(v) {
@@ -1020,6 +1208,480 @@ fn by_encoding(
         .map(|(expr, ids)| format!("has({}, {column}), {expr}", arrays.ids(ids.iter().copied())))
         .collect();
     format!("multiIf({}, {otherwise})", branches.join(", "))
+}
+
+/// Where a [`Wide`] entry's text comes from: a slot of the row, or the encoding's static value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Int = 1,
+    Float = 2,
+    Str = 3,
+    Bool = 4,
+    TailInt = 5,
+    TailFloat = 6,
+    TailBool = 7,
+    TailStr = 8,
+    Static = 9,
+}
+
+/// A slot's source and its index: the column's number, the bit of `Bools`, or the tail element.
+fn slot_source(slot: &str) -> Option<(Source, usize)> {
+    let (source, index) = if let Some((column, element)) = slot.split_once('.') {
+        let source = match column {
+            "Bools" => Source::Bool,
+            "TailInts" => Source::TailInt,
+            "TailFloats" => Source::TailFloat,
+            "TailBools" => Source::TailBool,
+            "TailStrs" => Source::TailStr,
+            _ => return None,
+        };
+        (source, element)
+    } else if let Some(n) = slot.strip_prefix("Int") {
+        (Source::Int, n)
+    } else if let Some(n) = slot.strip_prefix("Float") {
+        (Source::Float, n)
+    } else {
+        (Source::Str, slot.strip_prefix("Str")?)
+    };
+    let index: usize = index.parse().ok()?;
+    let head = matches!(source, Source::Int | Source::Float | Source::Str);
+    (!head || (1..=HEAD_FIELDS).contains(&index)).then_some((source, index))
+}
+
+/// One [`Wide`] entry: the name's rank, where its text comes from, the index there, and the
+/// field's position ([`NO_FIELD`] for a static).
+type WideEntry = (usize, Source, usize, usize);
+
+/// The attribute map of a span read of many wide encodings, built from arrays: each encoding's
+/// entries (the rank of the name in the map's order, where the text comes from, and the field's
+/// position for its state) are lists of numbers ([`encoding_lists`]), so the statement's size
+/// doesn't grow with its fields.
+struct Wide {
+    /// Per encoding: its number and its entries. A static's index is into `statics`.
+    encodings: Vec<(u64, Vec<WideEntry>)>,
+    /// Every encoding's static texts, in order.
+    statics: Vec<String>,
+}
+
+/// A position no field has: its state reads 0, as a static's does.
+const NO_FIELD: usize = 4096;
+
+/// The list of numbers of the encoding at place `at` (1-based, by [`encoding_places`]; 0 for
+/// none, an empty list). A read that binds its arrays sends every list in one flat parameter
+/// and writes each encoding's start and length; else they are constants.
+fn encoding_lists(lists: &[Vec<usize>], ty: &str, at: &str, arrays: &mut EncodingArrays) -> String {
+    if lists.iter().all(Vec::is_empty) {
+        return format!("CAST([], 'Array({ty})')");
+    }
+    let Some(params) = arrays.params else {
+        let constants: Vec<String> = lists
+            .iter()
+            .map(|list| {
+                let items: Vec<String> = list.iter().map(usize::to_string).collect();
+                format!("[{}]", items.join(", "))
+            })
+            .collect();
+        return format!(
+            "CAST([{}], 'Array(Array({ty}))')[{at}]",
+            constants.join(", ")
+        );
+    };
+    let (mut starts, mut lens, mut flat) = (Vec::new(), Vec::new(), Vec::new());
+    for list in lists {
+        starts.push(flat.len() + 1);
+        lens.push(list.len());
+        flat.extend(list.iter().map(|n| ParamValue::Int(*n as i128)));
+    }
+    // Bound as `Array(UInt64)`, which the client sends as request-local data when it is large.
+    let flat = arrays.bind(params, flat, "Array(UInt64)");
+    let starts = arrays.numbers(&starts);
+    let lens = arrays.numbers(&lens);
+    format!("CAST(arraySlice({flat}, {starts}[{at}], {lens}[{at}]), 'Array({ty})')")
+}
+
+/// `numbers` as a constant `Array(UInt32)`.
+fn uint32_list(numbers: &[usize]) -> String {
+    let items: Vec<String> = numbers.iter().map(usize::to_string).collect();
+    format!("CAST([{}], 'Array(UInt32)')", items.join(", "))
+}
+
+/// One number per encoding, for the row's encoding at place `at` (0 for none).
+fn encoding_numbers(values: &[usize], at: &str, arrays: &mut EncodingArrays) -> String {
+    if values.iter().all(|v| *v == 0) {
+        return "0".into();
+    }
+    format!("{}[{at}]", arrays.numbers(values))
+}
+
+/// The elements of a row's array `values` in the order each encoding's `picks` give, `values`
+/// holding `lens` elements for the row's encoding at place `at`: `picks[e][i]` is the index (from
+/// 0) of the `i`-th element to take. The row's elements are sorted by a key list, never indexed
+/// from a lambda: a lambda copies every array it refers to once per element it maps, so indexing a
+/// row's tail arrays per attribute grows as the attributes times the tail.
+fn gather_sql(
+    values: &str,
+    lens: &[usize],
+    picks: &[Vec<usize>],
+    at: &str,
+    arrays: &mut EncodingArrays,
+) -> String {
+    // An element picked more than once, as when encodings sharing a number read one slot under
+    // two names, is picked from another copy of the values each time.
+    let copies = picks
+        .iter()
+        .flat_map(|pick| {
+            let mut times: BTreeMap<usize, usize> = BTreeMap::new();
+            for j in pick {
+                *times.entry(*j).or_default() += 1;
+            }
+            times.into_values()
+        })
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let keys: Vec<Vec<usize>> = lens
+        .iter()
+        .zip(picks)
+        .map(|(len, pick)| {
+            let mut keys: Vec<usize> = (0..len * copies).map(|j| GATHER_UNPICKED + j).collect();
+            let mut taken: BTreeMap<usize, usize> = BTreeMap::new();
+            for (i, j) in pick.iter().enumerate() {
+                let copy = taken.entry(*j).or_default();
+                if let Some(key) = keys.get_mut(*copy * len + j) {
+                    *key = i;
+                }
+                *copy += 1;
+            }
+            keys
+        })
+        .collect();
+    let counts: Vec<usize> = picks.iter().map(Vec::len).collect();
+    let values = if copies == 1 {
+        values.to_string()
+    } else {
+        format!("arrayFlatten(arrayWithConstant({copies}, {values}))")
+    };
+    format!(
+        "arraySlice(arraySort((v, k) -> k, {values}, {}), 1, {})",
+        encoding_lists(&keys, "UInt32", at, arrays),
+        encoding_numbers(&counts, at, arrays)
+    )
+}
+
+/// A [`gather_sql`] key past every pick.
+const GATHER_UNPICKED: usize = 1 << 20;
+
+/// The states of the fields at `positions` of each encoding, in that order, `Array(UInt8)`, for
+/// the row's encoding at place `at`: [`NO_FIELD`] reads 0, as a static's state does.
+fn states_at_sql(
+    positions: &[Vec<usize>],
+    row: &str,
+    at: &str,
+    arrays: &mut EncodingArrays,
+) -> String {
+    let (mut lens, mut heads, mut tails, mut zeros, mut picks) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for list in positions {
+        let tail = list
+            .iter()
+            .filter(|p| **p != NO_FIELD && **p >= HEAD_FIELDS)
+            .map(|p| p - HEAD_FIELDS + 1)
+            .max()
+            .unwrap_or(0);
+        let head = if list.is_empty() { 0 } else { HEAD_FIELDS };
+        let statics = list.iter().filter(|p| **p == NO_FIELD).count();
+        let mut seen = 0;
+        let pick = list
+            .iter()
+            .map(|p| match *p {
+                NO_FIELD => {
+                    seen += 1;
+                    head + tail + seen - 1
+                }
+                p => p,
+            })
+            .collect();
+        lens.push(head + tail + statics);
+        heads.push(head);
+        tails.push(tail);
+        zeros.push(statics);
+        picks.push(pick);
+    }
+    let head: Vec<String> = (0..HEAD_FIELDS)
+        .map(|p| {
+            format!(
+                "toUInt8(bitAnd(bitShiftRight({row}.o_StatePack, {}), {}))",
+                STATE_BITS as usize * p,
+                (1u32 << STATE_BITS) - 1
+            )
+        })
+        .collect();
+    let tail_states = if tails.iter().any(|tail| *tail > 0) {
+        format!("{row}.o_TailStates")
+    } else {
+        NO_TAIL_STATES.to_string()
+    };
+    let values = format!(
+        "arrayConcat(arraySlice([{}], 1, {}), CAST(arrayResize({tail_states}, {}), 'Array(UInt8)'), arrayWithConstant({}, toUInt8(0)))",
+        head.join(", "),
+        encoding_numbers(&heads, at, arrays),
+        encoding_numbers(&tails, at, arrays),
+        encoding_numbers(&zeros, at, arrays)
+    );
+    gather_sql(&values, &lens, &picks, at, arrays)
+}
+
+/// The right side of `EncodingId IN` for `ids`: a list of the numbers, or past [`LISTED_IDS`] of
+/// them a bound array, so a statement doesn't grow with the encodings it keeps.
+fn id_set(ids: impl Iterator<Item = u64>, params: &Params) -> String {
+    let ids: Vec<u64> = ids.collect();
+    if ids.len() <= LISTED_IDS {
+        let list: Vec<String> = ids.iter().map(u64::to_string).collect();
+        return format!("({})", list.join(", "));
+    }
+    let values = ids
+        .into_iter()
+        .map(|n| ParamValue::Int(i128::from(n)))
+        .collect();
+    params.add(ParamValue::Array(values), "Array(UInt64)")
+}
+
+/// The most encoding numbers an `EncodingId IN` lists in the statement.
+const LISTED_IDS: usize = 64;
+
+/// A row's encoding's place among `numbers` (1-based), else 0: its index in the bound list of
+/// numbers when the read binds its arrays.
+fn encoding_places(numbers: &[u64], row: &str, arrays: &mut EncodingArrays) -> String {
+    if arrays.params.is_some() {
+        let ids = arrays.ids(numbers.iter().copied());
+        return format!("indexOf({ids}, {row}.o_EncodingId)");
+    }
+    let cases: Vec<(u64, String)> = numbers
+        .iter()
+        .enumerate()
+        .map(|(index, number)| (*number, (index + 1).to_string()))
+        .collect();
+    by_encoding(&cases, "0", row, arrays)
+}
+
+/// An empty list of [`Wide`] entries, typed as [`Wide::entries`] writes them.
+const NO_ENTRIES: &str = "CAST([], 'Array(Tuple(UInt32, String))')";
+
+impl Wide {
+    /// A row's set entries, `Array(Tuple(UInt32, String))`: each name's rank and text. Typed and
+    /// empty when no encoding sets a name of the map (a stamp or the record's own columns can
+    /// supply every name).
+    fn entries(&self, row: &str, arrays: &mut EncodingArrays) -> String {
+        if self.encodings.iter().all(|(_, entries)| entries.is_empty()) {
+            return NO_ENTRIES.to_string();
+        }
+        let numbers: Vec<u64> = self.encodings.iter().map(|(n, _)| *n).collect();
+        let at = encoding_places(&numbers, row, arrays);
+        let most = |source: Source| {
+            self.encodings
+                .iter()
+                .flat_map(|(_, entries)| entries.iter())
+                .filter(|e| e.1 == source)
+                .map(|e| e.2)
+                .max()
+                .unwrap_or(0)
+        };
+        // Each row's texts in one array: the head slots, then each tail column as far as an entry
+        // reads it, then the encoding's statics. Each entry picks its text from it.
+        let head = |text: &dyn Fn(usize) -> String, source: Source| -> Vec<String> {
+            (1..=HEAD_FIELDS)
+                .map(|n| {
+                    if n <= most(source) {
+                        text(n)
+                    } else {
+                        "''".into()
+                    }
+                })
+                .collect()
+        };
+        let mut texts = head(&|n| format!("toString({row}.o_Int{n})"), Source::Int);
+        texts.extend(head(
+            &|n| float_text_sql(&format!("{row}.o_Float{n}")),
+            Source::Float,
+        ));
+        texts.extend(head(&|n| format!("{row}.o_Str{n}"), Source::Str));
+        let head_bools = most(Source::Bool) > 0
+            || self
+                .encodings
+                .iter()
+                .any(|(_, entries)| entries.iter().any(|e| e.1 == Source::Bool));
+        texts.extend((0..HEAD_FIELDS).map(|b| {
+            if head_bools {
+                format!("if(bitAnd(bitShiftRight({row}.o_Bools, {b}), 1) = 1, 'true', 'false')")
+            } else {
+                "''".into()
+            }
+        }));
+        let heads = texts.len();
+        let per = |source: Source| -> Vec<usize> {
+            self.encodings
+                .iter()
+                .map(|(_, entries)| {
+                    entries
+                        .iter()
+                        .filter(|e| e.1 == source)
+                        .map(|e| e.2)
+                        .max()
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+        let tails = [
+            (Source::TailInt, "TailInts", "toString(x)".to_string()),
+            (Source::TailFloat, "TailFloats", float_text_sql("x")),
+            (
+                Source::TailBool,
+                "TailBools",
+                "if(x, 'true', 'false')".to_string(),
+            ),
+            (Source::TailStr, "TailStrs", "x".to_string()),
+        ];
+        let mut blocks = vec![format!(
+            "arraySlice([{}], 1, {})",
+            texts.join(", "),
+            encoding_numbers(
+                &self
+                    .encodings
+                    .iter()
+                    .map(|(_, entries)| if entries.is_empty() { 0 } else { heads })
+                    .collect::<Vec<_>>(),
+                &at,
+                arrays
+            )
+        )];
+        for (source, column, text) in &tails {
+            let lens = per(*source);
+            if lens.iter().all(|n| *n == 0) {
+                continue;
+            }
+            let values = format!(
+                "arrayResize({row}.o_{column}, {})",
+                encoding_numbers(&lens, &at, arrays)
+            );
+            blocks.push(if text == "x" {
+                values
+            } else {
+                format!("arrayMap(x -> {text}, {values})")
+            });
+        }
+        let statics: Vec<usize> = self
+            .encodings
+            .iter()
+            .map(|(_, entries)| entries.iter().filter(|e| e.1 == Source::Static).count())
+            .collect();
+        if statics.iter().any(|n| *n > 0) {
+            let starts: Vec<usize> = self
+                .encodings
+                .iter()
+                .map(|(_, entries)| {
+                    entries
+                        .iter()
+                        .filter(|e| e.1 == Source::Static)
+                        .map(|e| e.2)
+                        .min()
+                        .unwrap_or(0)
+                })
+                .collect();
+            blocks.push(format!(
+                "arraySlice({}, {}, {})",
+                arrays.strings(self.statics.iter()),
+                encoding_numbers(&starts, &at, arrays),
+                encoding_numbers(&statics, &at, arrays)
+            ));
+        }
+        let (mut lens, mut picks) = (Vec::new(), Vec::new());
+        for (_, entries) in &self.encodings {
+            if entries.is_empty() {
+                lens.push(0);
+                picks.push(Vec::new());
+                continue;
+            }
+            let width = |source: Source| {
+                entries
+                    .iter()
+                    .filter(|e| e.1 == source)
+                    .map(|e| e.2)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let ints = heads;
+            let floats = ints + width(Source::TailInt);
+            let bools = floats + width(Source::TailFloat);
+            let strs = bools + width(Source::TailBool);
+            let static_start = strs + width(Source::TailStr);
+            let statics = entries.iter().filter(|e| e.1 == Source::Static);
+            let first_static = statics.clone().map(|e| e.2).min().unwrap_or(0);
+            lens.push(static_start + statics.count());
+            picks.push(
+                entries
+                    .iter()
+                    .map(|(_, source, index, _)| match source {
+                        Source::Int => index - 1,
+                        Source::Float => HEAD_FIELDS + index - 1,
+                        Source::Str => 2 * HEAD_FIELDS + index - 1,
+                        Source::Bool => 3 * HEAD_FIELDS + index,
+                        Source::TailInt => ints + index - 1,
+                        Source::TailFloat => floats + index - 1,
+                        Source::TailBool => bools + index - 1,
+                        Source::TailStr => strs + index - 1,
+                        Source::Static => static_start + index - first_static,
+                    })
+                    .collect(),
+            );
+        }
+        let values = if blocks.len() == 1 {
+            blocks.remove(0)
+        } else {
+            format!("arrayConcat({})", blocks.join(", "))
+        };
+        let texts = gather_sql(&values, &lens, &picks, &at, arrays);
+        let positions: Vec<Vec<usize>> = self
+            .encodings
+            .iter()
+            .map(|(_, entries)| entries.iter().map(|e| e.3).collect())
+            .collect();
+        let states = states_at_sql(&positions, row, &at, arrays);
+        let ranks = encoding_lists(
+            &self
+                .encodings
+                .iter()
+                .map(|(_, entries)| entries.iter().map(|e| e.0 + 1).collect())
+                .collect::<Vec<_>>(),
+            "UInt32",
+            &at,
+            arrays,
+        );
+        format!(
+            "arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3 IN (0, {TRUNCATED}), arrayZip({ranks}, {texts}, {states})))"
+        )
+    }
+
+    /// The map from `entries`, a set of `(rank, text)` pairs, and the per-name columns of the
+    /// names not built from them.
+    fn map(&self, entries: &str, names: &str, columns: &[(usize, usize)]) -> String {
+        let all = if columns.is_empty() {
+            entries.to_string()
+        } else {
+            let others: Vec<String> = columns
+                .iter()
+                .map(|(rank, index)| {
+                    format!("tuple(toUInt32({}), a{index}, toUInt8(p{index}))", rank + 1)
+                })
+                .collect();
+            format!(
+                "arrayConcat({entries}, arrayMap(e -> tuple(e.1, e.2), arrayFilter(e -> e.3 = 1, [{}])))",
+                others.join(", ")
+            )
+        };
+        format!(
+            "CAST(arrayMap(es -> mapFromArrays(arrayMap(e -> {names}[e.1], es), arrayMap(e -> e.2, es)), [arraySort(e -> e.1, {all})])[1], '{MAP}')"
+        )
+    }
 }
 
 fn raw_alias(column: &str) -> String {
@@ -1107,6 +1769,9 @@ pub struct TypedRead<'c> {
     pub token: String,
     names: RefCell<Vec<String>>,
     catalogs_joined: RefCell<BTreeSet<&'static str>>,
+    /// Whether the read builds its attributes from lists of numbers whatever their count, as a
+    /// statement past [`LIST_STATEMENT_BYTES`] does.
+    lists: Cell<bool>,
 }
 
 impl<'c> TypedRead<'c> {
@@ -1148,6 +1813,7 @@ impl<'c> TypedRead<'c> {
             token: token.unwrap_or(Self::RELATION).to_string(),
             names: RefCell::new(Vec::new()),
             catalogs_joined: RefCell::new(BTreeSet::new()),
+            lists: Cell::new(false),
         })
     }
 
@@ -1247,7 +1913,7 @@ impl<'c> TypedRead<'c> {
                 if other.slot != field.slot || event.static_value(name).is_some() {
                     return false;
                 }
-                if other.position >= MAX_TYPED_FIELDS {
+                if other.position >= HEAD_FIELDS {
                     return false;
                 }
                 // States 0 and 8 (truncated) alone have the low three bits clear.
@@ -1364,11 +2030,13 @@ impl<'c> TypedRead<'c> {
         let mut joins = String::new();
         for (i, candidate) in self.span_candidates.iter().enumerate() {
             let mut predicates = bounds.to_vec();
-            let ids: Vec<String> = candidate.encodings.iter().map(u64::to_string).collect();
-            predicates.push(format!("EncodingId IN ({})", ids.join(", ")));
+            predicates.push(format!(
+                "EncodingId IN {}",
+                id_set(candidate.encodings.iter().copied(), params)
+            ));
             let rows = self.inner(
                 "obs_spans",
-                &["TraceId", "SpanId", "EncodingId", "StatePack"],
+                &["TraceId", "SpanId", "EncodingId", "StatePack", "TailStates"],
                 &predicates,
             );
             let (text, _) = self.row_value(&candidate.name, "c", arrays, None);
@@ -1506,8 +2174,27 @@ impl<'c> TypedRead<'c> {
         let mut literals = Vec::new();
         let mut texts: Vec<(u64, String)> = Vec::new();
         let mut sets: Vec<(u64, String)> = Vec::new();
-        for e in &self.encodings {
+        // Encodings sharing a number: the first to capture the name supplies it, else the first
+        // to hold it static.
+        let mut carriers: BTreeMap<u64, (usize, bool)> = BTreeMap::new();
+        for (index, e) in self.encodings.iter().enumerate() {
             if allowed.is_some_and(|ids| !ids.contains(&e.number)) {
+                continue;
+            }
+            let captured = e.captured(name).is_some();
+            if !captured && e.static_value(name).is_none() {
+                continue;
+            }
+            match carriers.get(&e.number) {
+                Some((_, true)) => {}
+                Some((_, false)) if !captured => {}
+                _ => {
+                    carriers.insert(e.number, (index, captured));
+                }
+            }
+        }
+        for (index, e) in self.encodings.iter().enumerate() {
+            if carriers.get(&e.number).map(|(at, _)| *at) != Some(index) {
                 continue;
             }
             if let Some(f) = e.captured(name) {
@@ -1531,26 +2218,208 @@ impl<'c> TypedRead<'c> {
         arrays.field(texts, sets, literals, row)
     }
 
-    fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
-        let mut cases: Vec<(u64, String)> = Vec::new();
-        for e in &self.encodings {
+    /// The encodings whose refs and field states a record's metadata writes, one for each number
+    /// of the read's encodings: an event's is the first catalog entry with the number, as
+    /// [`typed_event_metadata`] finds it, and a span's the last, as [`span_metadata`] finds it.
+    /// The field-state checks read these, so they agree with the metadata a read returns.
+    fn metadata_encodings(&self) -> Vec<&'c ObservationEncoding> {
+        let mut written: BTreeMap<u64, &'c ObservationEncoding> = BTreeMap::new();
+        for e in self.catalog.encodings.iter() {
+            if self.signal == Signal::Logs {
+                written.entry(e.number).or_insert(e);
+            } else {
+                written.insert(e.number, e);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        self.encodings
+            .iter()
+            .filter(|e| seen.insert(e.number))
+            .filter_map(|e| written.get(&e.number).copied())
+            .collect()
+    }
+
+    /// Whether a span of several contributions has `struct.capture.field_states`, when an
+    /// encoding's map can pass [`MAX_FIELD_STATES_BYTES`]; `None` when none can, and each
+    /// contribution's own presence decides. As `span_metadata` writes it, the map exists once a
+    /// contribution with states leaves a merged map within the limits. Before then, that map is
+    /// the contribution's own states less those an earlier or the same contribution captured (or
+    /// holds static) since its last truncation, a truncated one named `truncated`. The groups
+    /// hold each contribution's encoding and states only; the read numbers the names.
+    fn merged_field_states_present(&self, arrays: &mut EncodingArrays) -> Option<String> {
+        let encodings = self.metadata_encodings();
+        let reaches_limit = encodings.iter().any(|e| {
             let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
-            if attributes.len() == e.fields.len() {
+            field_states_fit_sql(&attributes, "r").is_some()
+        });
+        if !reaches_limit {
+            return None;
+        }
+        // Each name gets a number for this read, so the grouped contributions hold only their
+        // encoding and states; names and their lengths stay in constants.
+        let mut numbers: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut name_lens: Vec<usize> = Vec::new();
+        let mut ids: Vec<Vec<usize>> = Vec::new();
+        let mut positions: Vec<Vec<usize>> = Vec::new();
+        for e in &encodings {
+            let names = e
+                .attribute_fields()
+                .map(|f| f.name.as_str())
+                .chain(e.statics.iter().map(|(name, _)| name.as_str()));
+            ids.push(
+                names
+                    .map(|name| {
+                        let next = numbers.len() + 1;
+                        *numbers.entry(name).or_insert_with(|| {
+                            name_lens.push(json_string(name).len() + 2);
+                            next
+                        })
+                    })
+                    .collect(),
+            );
+            positions.push(
+                e.attribute_fields()
+                    .map(|f| f.position)
+                    .chain(e.statics.iter().map(|_| NO_FIELD))
+                    .collect(),
+            );
+        }
+        let encoding_numbers: Vec<u64> = encodings.iter().map(|e| e.number).collect();
+        let index = encoding_places(&encoding_numbers, "r", arrays);
+        let (states, ids, name_lens) = if self.wide_fields() {
+            let states = states_at_sql(&positions, "r", &index, arrays);
+            let ids = encoding_lists(&ids, "UInt32", "c.2", arrays);
+            let lens = name_lens
+                .iter()
+                .map(|n| ParamValue::Int(*n as i128))
+                .collect();
+            let name_lens = match arrays.params {
+                Some(params) => format!(
+                    "CAST({}, 'Array(UInt32)')",
+                    arrays.bind(params, lens, "Array(UInt64)")
+                ),
+                None => uint32_list(&name_lens),
+            };
+            (states, ids, name_lens)
+        } else {
+            let states: Vec<(u64, String)> = encodings
+                .iter()
+                .map(|e| {
+                    let codes: Vec<String> = e
+                        .attribute_fields()
+                        .map(|f| format!("toUInt8({})", state_sql(f.position, "r")))
+                        .chain(e.statics.iter().map(|_| "toUInt8(0)".to_string()))
+                        .collect();
+                    (
+                        e.number,
+                        format!("CAST([{}], 'Array(UInt8)')", codes.join(", ")),
+                    )
+                })
+                .collect();
+            let states = by_encoding(&states, "CAST([], 'Array(UInt8)')", "r", arrays);
+            let lists: Vec<String> = ids
+                .iter()
+                .map(|list| {
+                    let items: Vec<String> = list.iter().map(usize::to_string).collect();
+                    format!("[{}]", items.join(", "))
+                })
+                .collect();
+            let ids = format!("CAST([{}], 'Array(Array(UInt32))')[c.2]", lists.join(", "));
+            (states, ids, uint32_list(&name_lens))
+        };
+        let lens: Vec<String> = (0..1usize << STATE_BITS)
+            .map(|code| state_text_len(code).to_string())
+            .collect();
+        let lens = format!("[{}]", lens.join(", "));
+        let truncated = state_text_len(TRUNCATED);
+        // One pass in contribution order over (name number, state) pairs. The accumulator holds
+        // each name's last touch, 2 when a contribution truncated it and 1 when one captured it,
+        // and whether a map was written.
+        let touched = format!("arrayFilter(e -> e.2 = 0 OR e.2 = {TRUNCATED}, es)");
+        let touches = format!(
+            "mapUpdate(acc.1, mapFromArrays(arrayMap(e -> e.1, {touched}), arrayMap(e -> if(arrayExists(f -> f.1 = e.1 AND f.2 = {TRUNCATED}, es), 2, 1), {touched})))"
+        );
+        let kept = "x.2 != 0 AND m[x.1] != 1";
+        let fits = format!(
+            "notEmpty(arrayFilter(x -> x.2 != 0, es)) AND arrayCount(x -> {kept}, es) <= {MAX_SPAN_FIELD_STATES} AND 1 + arraySum(x -> if({kept}, {name_lens}[x.1] + if(m[x.1] = 2, {truncated}, {lens}[x.2 + 1]), 0), es) <= {MAX_FIELD_STATES_BYTES}"
+        );
+        Some(format!(
+            "arrayFold((acc, c) -> arrayMap(es -> arrayMap(m -> tuple(m, toUInt8(acc.2 OR ({fits}))), [{touches}])[1], [arrayZip({ids}, c.3)])[1], arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, toUInt32({index}), {states}))), CAST(tuple(map(), 0), 'Tuple(Map(UInt32, UInt8), UInt8)')).2"
+        ))
+    }
+
+    fn field_states_present(&self, row: &str, arrays: &mut EncodingArrays) -> String {
+        let encodings = self.metadata_encodings();
+        let any = if self.tail() {
+            format!("{row}.o_StatePack != 0 OR arrayExists(s -> s != 0, {row}.o_TailStates)")
+        } else {
+            format!("{row}.o_StatePack != 0")
+        };
+        if self.wide_fields() {
+            // The attributes' positions and entry lengths are lists of numbers: the map exists
+            // when one has a state, within the limit.
+            let numbers: Vec<u64> = encodings.iter().map(|e| e.number).collect();
+            let at = encoding_places(&numbers, row, arrays);
+            let (positions, lens): (Vec<Vec<usize>>, Vec<Vec<usize>>) = encodings
+                .iter()
+                .map(|e| {
+                    e.attribute_fields()
+                        .map(|f| (f.position, json_string(&f.name).len() + 2))
+                        .unzip()
+                })
+                .unzip();
+            let states = states_at_sql(&positions, row, &at, arrays);
+            let lens = encoding_lists(&lens, "UInt32", &at, arrays);
+            let codes: Vec<String> = (0..1usize << STATE_BITS)
+                .map(|code| if code == 0 { 0 } else { state_text_len(code) }.to_string())
+                .collect();
+            return format!(
+                "toUInt8(if({at} = 0, ({any}), arrayExists(s -> s != 0, {states}) AND 1 + arraySum((s, l) -> if(s != 0, l + [{}][s + 1], 0), {states}, {lens}) <= {MAX_FIELD_STATES_BYTES}))",
+                codes.join(", ")
+            );
+        }
+        // A row of a number has a state for each field of its own encoding: any state is one of
+        // the metadata encoding's attributes' only when no other encoding shares the number.
+        let numbers: BTreeSet<u64> = encodings.iter().map(|e| e.number).collect();
+        let mut sharing: BTreeMap<u64, usize> = BTreeMap::new();
+        for e in self.catalog.encodings.iter() {
+            if numbers.contains(&e.number) {
+                *sharing.entry(e.number).or_default() += 1;
+            }
+        }
+        let mut cases: Vec<(u64, String)> = Vec::new();
+        for e in &encodings {
+            let attributes: Vec<&EncodedField> = e.attribute_fields().collect();
+            let fits = field_states_fit_sql(&attributes, row);
+            let alone = sharing.get(&e.number) == Some(&1);
+            if attributes.len() == e.fields.len() && fits.is_none() && alone {
                 continue;
             }
             let mask: u64 = attributes
                 .iter()
+                .filter(|f| f.position < HEAD_FIELDS)
                 .map(|f| ((1u64 << STATE_BITS) - 1) << (STATE_BITS as usize * f.position))
                 .sum();
-            cases.push((e.number, format!("bitAnd({row}.o_StatePack, {mask}) != 0")));
+            let mut present = format!("bitAnd({row}.o_StatePack, {mask}) != 0");
+            let mut parts = 1;
+            for f in attributes.iter().filter(|f| f.position >= HEAD_FIELDS) {
+                write!(present, " OR {} != 0", state_sql(f.position, row)).ok();
+                parts += 1;
+            }
+            if let Some(fits) = fits {
+                present = format!("({present}) AND {fits}");
+                parts += 1;
+            }
+            if parts > 1 {
+                present = format!("({present})");
+            }
+            cases.push((e.number, present));
         }
         if cases.is_empty() {
-            return format!("({row}.o_StatePack != 0)");
+            return format!("({any})");
         }
-        format!(
-            "toUInt8({})",
-            by_encoding(&cases, &format!("{row}.o_StatePack != 0"), row, arrays)
-        )
+        let default = if self.tail() { format!("({any})") } else { any };
+        format!("toUInt8({})", by_encoding(&cases, &default, row, arrays))
     }
 
     /// `_const`: a constant per encoding (`transform(EncodingId, [ids], [values], default)`).
@@ -1566,12 +2435,21 @@ impl<'c> TypedRead<'c> {
         }
         let ids = arrays.ids(self.encodings.iter().map(|e| e.number));
         let values = if matches!(what, Const::SeverityNumber) {
-            let numbers: Vec<_> = self
-                .encodings
-                .iter()
-                .map(|e| e.severity_number.to_string())
-                .collect();
-            format!("[{}]", numbers.join(", "))
+            if arrays.params.is_some() {
+                let numbers: Vec<usize> = self
+                    .encodings
+                    .iter()
+                    .map(|e| usize::try_from(e.severity_number).unwrap_or(0))
+                    .collect();
+                arrays.numbers(&numbers)
+            } else {
+                let numbers: Vec<_> = self
+                    .encodings
+                    .iter()
+                    .map(|e| e.severity_number.to_string())
+                    .collect();
+                format!("[{}]", numbers.join(", "))
+            }
         } else {
             arrays.strings(self.encodings.iter().map(|e| match what {
                 Const::SeverityText => &e.severity_text,
@@ -1591,13 +2469,17 @@ impl<'c> TypedRead<'c> {
     ) -> (String, String) {
         let mut texts: Vec<(u64, String)> = Vec::new();
         let mut sets: Vec<(u64, String)> = Vec::new();
+        // Encodings sharing a number: a name field wins over a literal, as a bound read's
+        // literal is only the default.
+        let fielded: BTreeSet<u64> = self
+            .encodings
+            .iter()
+            .filter(|e| span_name_field(e).is_some())
+            .map(|e| e.number)
+            .collect();
         for e in &self.encodings {
             if e.span_name_field >= 0 {
-                let Some(f) = e
-                    .fields
-                    .iter()
-                    .find(|f| f.position as i64 == e.span_name_field)
-                else {
+                let Some(f) = span_name_field(e) else {
                     continue;
                 };
                 let text = slot_text_sql(&f.slot, row);
@@ -1608,7 +2490,10 @@ impl<'c> TypedRead<'c> {
                 };
                 texts.push((e.number, format!("if({ok}, {text}, '')")));
                 sets.push((e.number, ok));
-            } else if arrays.params.is_none() && !e.span_name_literal.is_empty() {
+            } else if arrays.params.is_none()
+                && !e.span_name_literal.is_empty()
+                && !fielded.contains(&e.number)
+            {
                 texts.push((e.number, lit(&e.span_name_literal)));
                 sets.push((e.number, "1".into()));
             }
@@ -1693,8 +2578,31 @@ impl<'c> TypedRead<'c> {
         params: &Params,
         picker: Option<&dyn Fn() -> Result<Option<String>, Fail>>,
     ) -> Result<String, Fail> {
-        let relation = self.relation(sql, params, picker)?;
-        Ok(sql.replace(&self.token, &format!("({relation})")))
+        self.sized(sql, params, &|| self.relation(sql, params, picker))
+    }
+
+    /// `sql` with this read's token replaced by the relation `build` makes; built again from lists
+    /// of numbers when that statement is longer than [`LIST_STATEMENT_BYTES`].
+    fn sized(
+        &self,
+        sql: &str,
+        params: &Params,
+        build: &dyn Fn() -> Result<String, Fail>,
+    ) -> Result<String, Fail> {
+        let (names, joined, bound) = (
+            self.names.borrow().len(),
+            self.catalogs_joined.borrow().clone(),
+            params.len(),
+        );
+        let mut statement = sql.replace(&self.token, &format!("({})", build()?));
+        if statement.len() > LIST_STATEMENT_BYTES && !self.lists.get() && self.can_list() {
+            self.names.borrow_mut().truncate(names);
+            *self.catalogs_joined.borrow_mut() = joined;
+            params.truncate(bound);
+            self.lists.set(true);
+            statement = sql.replace(&self.token, &format!("({})", build()?));
+        }
+        Ok(statement)
     }
 
     fn relation(
@@ -1717,14 +2625,33 @@ impl<'c> TypedRead<'c> {
         )
     }
 
+    /// The encodings a read's rows can be read with: its own, and those of another signal sharing
+    /// their number that can supply a row's metadata ([`TypedRead::metadata_encodings`]).
+    fn row_encodings(&self) -> impl Iterator<Item = &'c ObservationEncoding> + '_ {
+        self.encodings
+            .iter()
+            .copied()
+            .chain(self.metadata_encodings())
+    }
+
+    /// Whether an encoding a read's rows can be read with has a field after the eighth. Only then
+    /// does the read name a tail column, or select `TailStates` for a record's metadata.
+    pub(crate) fn tail(&self) -> bool {
+        self.row_encodings()
+            .any(|e| e.fields.iter().any(|f| f.position >= HEAD_FIELDS))
+    }
+
     fn inner(&self, view: &str, raw_columns: &[&str], where_: &[String]) -> String {
-        let slots: BTreeSet<String> = self.encodings.iter().flat_map(|e| e.slots()).collect();
+        let slots: BTreeSet<String> = self.row_encodings().flat_map(|e| e.slots()).collect();
+        let tail = self.tail();
         let cols: Vec<String> = raw_columns
             .iter()
+            .filter(|c| tail || **c != "TailStates")
             .map(|c| c.to_string())
             .chain(
                 SLOT_COLUMNS
                     .iter()
+                    .chain(&TAIL_COLUMNS)
                     .filter(|s| slots.contains(**s))
                     .map(|s| s.to_string()),
             )
@@ -1866,7 +2793,7 @@ impl<'c> TypedRead<'c> {
             let field = record.captured(name)?;
             (field.slot.starts_with(prefix)
                 && SLOT_COLUMNS.contains(&field.slot.as_str())
-                && field.position < MAX_TYPED_FIELDS
+                && field.position < HEAD_FIELDS
                 && record.static_value(name).is_none())
             .then_some(field)
         };
@@ -1942,7 +2869,7 @@ impl<'c> TypedRead<'c> {
             event.captured(name).filter(|f| {
                 f.slot.starts_with("Float")
                     && SLOT_COLUMNS.contains(&f.slot.as_str())
-                    && f.position < MAX_TYPED_FIELDS
+                    && f.position < HEAD_FIELDS
                     && event.static_value(name).is_none()
             })
         };
@@ -2041,8 +2968,115 @@ impl<'c> TypedRead<'c> {
         out
     }
 
+    /// Whether `name`'s value comes from an encoding's fields and statics alone
+    /// ([`TypedRead::row_value`]), not from the binding, the record or the catalog's stamp.
+    fn plain_attribute(&self, name: &str) -> bool {
+        let event_record = ["log.record.uid", "struct.capture.enclosing_span_id"];
+        !(code_column(name).is_some()
+            || (self.signal == Signal::Logs && event_record.contains(&name))
+            || [
+                "struct.capture.completion",
+                "struct.capture.completion_reason",
+                "struct.capture.metadata_version",
+                CAPTURE_REFS,
+                FIELD_STATES,
+            ]
+            .contains(&name)
+            || self
+                .catalog
+                .stamp
+                .as_ref()
+                .is_some_and(|s| s.attribute == name))
+    }
+
+    /// Whether the statement outgrew [`LIST_STATEMENT_BYTES`] and every slot is one
+    /// [`slot_source`] reads: the read builds its attribute map and field states from lists of
+    /// numbers, and binds its arrays.
+    fn wide_fields(&self) -> bool {
+        self.lists.get() && self.can_list()
+    }
+
+    /// Whether the read can build its attributes from lists: it reads encodings, and every slot is
+    /// one [`slot_source`] reads.
+    fn can_list(&self) -> bool {
+        !self.encodings.is_empty()
+            && self
+                .encodings
+                .iter()
+                .flat_map(|e| e.attribute_fields())
+                .all(|f| slot_source(&f.slot).is_some())
+    }
+
+    /// The attribute map from arrays, when the read builds from lists ([`Self::wide_fields`]);
+    /// `None` to build it a column a name.
+    fn wide(&self, names: &[String], allowed: Option<&BTreeSet<u64>>) -> Option<Wide> {
+        if !self.wide_fields() {
+            return None;
+        }
+        let names: Vec<(&String, bool)> =
+            names.iter().map(|n| (n, self.plain_attribute(n))).collect();
+        // One list per number: encodings whose IDs share their first 8 bytes merge, each name
+        // from the first of them that captures it, else the first that holds it static, as
+        // `row_value` reads it.
+        type Carried<'a> = BTreeMap<usize, (Source, usize, usize, &'a str)>;
+        let mut numbers: Vec<(u64, Carried)> = Vec::new();
+        let mut places: BTreeMap<u64, usize> = BTreeMap::new();
+        for e in &self.encodings {
+            if allowed.is_some_and(|ids| !ids.contains(&e.number)) {
+                continue;
+            }
+            let place = *places.entry(e.number).or_insert_with(|| {
+                numbers.push((e.number, BTreeMap::new()));
+                numbers.len() - 1
+            });
+            let Some((_, carried)) = numbers.get_mut(place) else {
+                continue;
+            };
+            for (rank, (name, plain)) in names.iter().enumerate() {
+                let open = match carried.get(&rank) {
+                    None => true,
+                    Some((source, ..)) => *source == Source::Static,
+                };
+                if !plain || !open {
+                    continue;
+                }
+                if let Some(f) = e.captured(name) {
+                    let (source, index) = slot_source(&f.slot)?;
+                    carried.insert(rank, (source, index, f.position, ""));
+                } else if let Some(text) = e.static_value(name) {
+                    carried
+                        .entry(rank)
+                        .or_insert((Source::Static, 0, NO_FIELD, text));
+                }
+            }
+        }
+        let (mut encodings, mut statics) = (Vec::new(), Vec::new());
+        for (number, carried) in numbers {
+            let mut entries = Vec::new();
+            for (rank, (source, index, position, text)) in carried {
+                if source == Source::Static {
+                    statics.push(text.to_string());
+                    entries.push((rank, source, statics.len(), position));
+                } else {
+                    entries.push((rank, source, index, position));
+                }
+            }
+            encodings.push((number, entries));
+        }
+        Some(Wide { encodings, statics })
+    }
+
+    /// The names of the attribute map: every name of the signal's encodings, but of an event read
+    /// only those of the encodings it reads, as no other encoding's row is in its relation.
     fn map_names(&self) -> Vec<String> {
-        let names = self.catalog.names(self.signal);
+        let names = match (self.signal, self.events_read()) {
+            (Signal::Logs, Some(read)) => read
+                .iter()
+                .flat_map(|e| e.attribute_names())
+                .map(str::to_owned)
+                .collect(),
+            _ => self.catalog.names(self.signal),
+        };
         let mut out: Vec<String> = names.iter().cloned().collect();
         out.extend(
             typed_record_names(self.signal, self.catalog.stamp.as_ref())
@@ -2053,25 +3087,48 @@ impl<'c> TypedRead<'c> {
         out
     }
 
-    fn prune_where(&self) -> Option<String> {
+    /// The encodings an event read's rows can have, when its pruning or [`TypedRead::narrow_events`]
+    /// left fewer than the catalog's: `None` when it reads every encoding of the signal.
+    fn events_read(&self) -> Option<Vec<&'c ObservationEncoding>> {
+        let read: Vec<&ObservationEncoding> = self
+            .encodings
+            .iter()
+            .copied()
+            .filter(|e| {
+                self.prune
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&e.number))
+            })
+            .collect();
+        (read.len() < self.catalog.of(self.signal).len()).then_some(read)
+    }
+
+    fn prune_where(&self, params: &Params) -> Option<String> {
         self.prune.as_ref().map(|prune| {
-            let list: Vec<String> = prune.iter().map(|n| n.to_string()).collect();
-            let list = if list.is_empty() {
-                "NULL".to_string()
-            } else {
-                list.join(", ")
-            };
-            format!("EncodingId IN ({list})")
+            if prune.is_empty() {
+                return "EncodingId IN (NULL)".to_string();
+            }
+            format!("EncodingId IN {}", id_set(prune.iter().copied(), params))
         })
     }
 
     fn events(&self, needed: &mut BTreeSet<String>, params: &Params) -> String {
         let mut where_ = self.where_(params);
-        where_.extend(self.prune_where());
+        where_.extend(self.prune_where(params));
         let inner = self.inner("obs_events", &RAW_EVENT_COLUMNS, &where_);
-        if needed.contains("LogAttributes") {
-            for name in self.map_names() {
-                self.attr(&name);
+        let map_names = if needed.contains("LogAttributes") {
+            self.map_names()
+        } else {
+            Vec::new()
+        };
+        let wide = if needed.contains("LogAttributes") {
+            self.wide(&map_names, self.prune.as_ref())
+        } else {
+            None
+        };
+        for name in &map_names {
+            if wide.is_none() || !self.plain_attribute(name) {
+                self.attr(name);
             }
         }
         let mut cols: Vec<String> = vec![
@@ -2089,7 +3146,13 @@ impl<'c> TypedRead<'c> {
             "r.o_BatchSeed AS BatchSeed".into(),
             "r.o_Position AS Position".into(),
         ];
-        let mut arrays = EncodingArrays::default();
+        if self.tail() {
+            cols.insert(10, "r.o_TailStates AS TailStates".into());
+        }
+        let mut arrays = EncodingArrays {
+            params: self.wide_fields().then_some(params),
+            ..Default::default()
+        };
         if needed.contains("EventName") {
             cols.push(format!(
                 "{} AS EventName",
@@ -2146,11 +3209,38 @@ impl<'c> TypedRead<'c> {
             cols.push(format!("{text} AS a{index}"));
             cols.push(format!("{is_set} AS p{index}"));
         }
-        if needed.contains("LogAttributes") {
+        if let Some(wide) = &wide {
+            let (names, columns) = self.wide_names(&map_names, params, &mut arrays);
+            let entries = wide.entries("r", &mut arrays);
+            cols.push(format!(
+                "{} AS LogAttributes",
+                wide.map(&entries, &names, &columns)
+            ));
+        } else if needed.contains("LogAttributes") {
             cols.push(format!("{} AS LogAttributes", self.attribute_map()));
         }
         let joins = self.catalog_joins(needed, params);
         format!("SELECT {} FROM ({inner}) AS r{joins}", cols.join(", "))
+    }
+
+    /// A wide map's names, bound as one parameter, and the rank and column of each name it reads
+    /// from its own column ([`Wide::map`]).
+    fn wide_names(
+        &self,
+        map_names: &[String],
+        params: &Params,
+        arrays: &mut EncodingArrays,
+    ) -> (String, Vec<(usize, usize)>) {
+        let texts = map_names.iter().map(ParamValue::str).collect();
+        let names = arrays.bind(params, texts, "Array(String)");
+        let index = |n: &str| self.names.borrow().iter().position(|x| x == n);
+        let columns = map_names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !self.plain_attribute(n))
+            .filter_map(|(rank, n)| index(n).map(|i| (rank, i)))
+            .collect();
+        (names, columns)
     }
 
     fn attribute_map(&self) -> String {
@@ -2224,7 +3314,7 @@ impl<'c> TypedRead<'c> {
         joins: &BTreeSet<&str>,
         merge_keys: bool,
     ) -> Result<String, Fail> {
-        let mut needed = self.needed(sql);
+        let needed = self.needed(sql);
         let seen = self.seen_filter(params);
         let mut extra = Vec::new();
         let mut missing = Vec::new();
@@ -2255,14 +3345,15 @@ impl<'c> TypedRead<'c> {
             ));
         }
         self.raw_where.extend(extra);
-        let relation = self.spans(
-            &mut needed,
-            Some(merge_keys),
-            has_word(sql, "SpanName"),
-            params,
-            None,
-        )?;
-        Ok(sql.replace(&self.token, &format!("({relation})")))
+        self.sized(sql, params, &|| {
+            self.spans(
+                &mut needed.clone(),
+                Some(merge_keys),
+                has_word(sql, "SpanName"),
+                params,
+                None,
+            )
+        })
     }
 
     fn spans(
@@ -2273,9 +3364,17 @@ impl<'c> TypedRead<'c> {
         params: &Params,
         picker: Option<&dyn Fn() -> Result<Option<String>, Fail>>,
     ) -> Result<String, Fail> {
+        let map_names = self.map_names();
+        let wide = if needed.contains("SpanAttributes") {
+            self.wide(&map_names, None)
+        } else {
+            None
+        };
         if needed.contains("SpanAttributes") {
-            for name in self.map_names() {
-                self.attr(&name);
+            for name in &map_names {
+                if wide.is_none() || !self.plain_attribute(name) {
+                    self.attr(name);
+                }
             }
         }
         let merge = merge.unwrap_or_else(|| self.needs_merge(needed, span_name_read));
@@ -2297,7 +3396,7 @@ impl<'c> TypedRead<'c> {
             }
             .into(),
         );
-        single_where.extend(self.prune_where());
+        single_where.extend(self.prune_where(params));
         multi_where.push("Contributions > 1".into());
         // In a large catalog even unused names and kinds repeat the whole encoding
         // ID list. Aggregates and discovery name the columns they need. Keep small,
@@ -2306,7 +3405,7 @@ impl<'c> TypedRead<'c> {
         let bind = (self.span.is_none() || self.trace_result) && large;
         let project_all = !(bind || (large && self.span_aggregate));
         let mut arrays = EncodingArrays {
-            params: bind.then_some(params),
+            params: (bind || self.wide_fields()).then_some(params),
             ..Default::default()
         };
         let mut single: Vec<String> = vec![
@@ -2375,8 +3474,9 @@ impl<'c> TypedRead<'c> {
             );
         }
         if needed.contains("SpanAttributes") {
-            single.push("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion))] AS Contributed".into());
-            grouped.push("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion)))) AS Contributed".into());
+            let tail_states = if self.tail() { ", r.o_TailStates" } else { "" };
+            single.push(format!("[tuple(toUInt8(0), r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion){tail_states})] AS Contributed"));
+            grouped.push(format!("arraySort(x -> x.1, groupUniqArray(tuple(r.o_Contribution, r.o_EncodingId, r.o_StatePack, b.ObservationId, b.Owner, b.PublicationRevision, toString(r.o_ContributionCompletion){tail_states}))) AS Contributed"));
             needed.insert("ObservationIds".into());
         }
         single.extend(self.resource_cols(needed, &|x: &str| x.to_string()));
@@ -2448,10 +3548,29 @@ impl<'c> TypedRead<'c> {
                 grouped.push(format!(
                     "argMaxIf({text}, r.o_Contribution, {is_set} = 1) AS a{index}"
                 ));
-                grouped.push(format!("toUInt8(max({is_set})) AS p{index}"));
+                let merged = (name == FIELD_STATES)
+                    .then(|| self.merged_field_states_present(&mut arrays))
+                    .flatten();
+                match merged {
+                    Some(present) => grouped.push(format!("{present} AS p{index}")),
+                    None => grouped.push(format!("toUInt8(max({is_set})) AS p{index}")),
+                }
             }
         }
-        if needed.contains("SpanAttributes") {
+        // A wide map's names travel as a parameter, its per-name columns only for the others.
+        let wide_map = wide
+            .as_ref()
+            .map(|_| self.wide_names(&map_names, params, &mut arrays));
+        if let (Some(wide), Some((names, columns))) = (&wide, &wide_map) {
+            let entries = wide.entries("r", &mut arrays);
+            single.push(format!(
+                "{} AS SpanAttributes",
+                wide.map(&entries, names, columns)
+            ));
+            grouped.push(format!(
+                "arrayFold((acc, c) -> mapUpdate(acc, mapFromArrays(arrayMap(e -> e.1, c.2), arrayMap(e -> e.2, c.2))), arraySort(y -> y.1, groupArray(tuple(r.o_Contribution, {entries}))), CAST(map(), 'Map(UInt32, String)')) AS {WIDE_COLUMN}"
+            ));
+        } else if needed.contains("SpanAttributes") {
             single.push(format!("{} AS SpanAttributes", self.attribute_map()));
             grouped.push(format!("{} AS SpanAttributes", self.attribute_map()));
         }
@@ -2513,7 +3632,14 @@ impl<'c> TypedRead<'c> {
         many = format!(
             "SELECT * EXCEPT (SpanCopies) FROM ({many}) ARRAY JOIN range(SpanCopies) AS SpanCopy"
         );
-        if needed.contains("SpanAttributes") {
+        if let (Some(wide), Some((names, columns))) = (&wide, &wide_map) {
+            let entries = format!("arrayZip(mapKeys({WIDE_COLUMN}), mapValues({WIDE_COLUMN}))");
+            many = format!(
+                "SELECT * EXCEPT ({WIDE_COLUMN}), {} AS SpanAttributes FROM ({many})",
+                wide.map(&entries, names, columns)
+            );
+            one = format!("SELECT * EXCEPT (SpanAttributes), SpanAttributes FROM ({one})");
+        } else if needed.contains("SpanAttributes") {
             many = format!(
                 "SELECT *, {} AS SpanAttributes FROM ({many})",
                 self.attribute_map()
@@ -2928,11 +4054,28 @@ fn event_refs(
     format!(r#"[{{{identity},"publication_revision":{revision}}}]"#)
 }
 
+/// One record's field states: `StatePack` for the head, `TailStates` after it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct States<'a> {
+    pub pack: i128,
+    pub tail: &'a [i128],
+}
+
+impl States<'_> {
+    /// The state of the field at `position`; 0 (captured) for a tail element the row lacks.
+    fn at(&self, position: usize) -> i128 {
+        if position < HEAD_FIELDS {
+            return (self.pack >> (STATE_BITS as usize * position)) & ((1 << STATE_BITS) - 1);
+        }
+        self.tail.get(position - HEAD_FIELDS).copied().unwrap_or(0)
+    }
+}
+
 /// `observation.field_states`: each field not captured whole, and why.
-fn field_states(encoding: &ObservationEncoding, state_pack: i128) -> BTreeMap<String, String> {
+fn field_states(encoding: &ObservationEncoding, states: States<'_>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for f in encoding.attribute_fields() {
-        let state = (state_pack >> (STATE_BITS as usize * f.position)) & ((1 << STATE_BITS) - 1);
+        let state = states.at(f.position);
         if state != 0 {
             let text = STATES
                 .get(state as usize)
@@ -2959,7 +4102,7 @@ pub fn typed_event_metadata(
     observation_id: &str,
     owner: &str,
     revision: i128,
-    state_pack: i128,
+    states: States<'_>,
 ) -> Vec<(String, String)> {
     let Some(encoding) = catalog
         .encodings
@@ -2972,9 +4115,10 @@ pub fn typed_event_metadata(
         CAPTURE_REFS.to_string(),
         event_refs(encoding, observation_id, owner, revision),
     )];
-    let states = field_states(encoding, state_pack);
-    if !states.is_empty() {
-        out.push((FIELD_STATES.to_string(), field_states_text(&states)));
+    let states = field_states(encoding, states);
+    let text = field_states_text(&states);
+    if !states.is_empty() && text.len() <= MAX_FIELD_STATES_BYTES {
+        out.push((FIELD_STATES.to_string(), text));
     }
     out
 }
@@ -2984,6 +4128,7 @@ pub(crate) struct Contribution {
     pub creator: bool,
     pub encoding_id: i128,
     pub state_pack: i128,
+    pub tail_states: Vec<i128>,
     pub observation_id: String,
     pub owner: String,
     pub revision: i128,
@@ -3011,8 +4156,8 @@ struct SpanStates<'a> {
 }
 
 impl<'a> SpanStates<'a> {
-    fn write(&mut self, encoding: &'a ObservationEncoding, pack: i128) {
-        let own = field_states(encoding, pack);
+    fn write(&mut self, encoding: &'a ObservationEncoding, states: States<'_>) {
+        let own = field_states(encoding, states);
         for f in encoding.attribute_fields() {
             match own.get(&f.name).map(String::as_str) {
                 None => {
@@ -3044,7 +4189,9 @@ impl<'a> SpanStates<'a> {
             }
             None => true,
         });
-        if merged.len() <= 128 && field_states_text(&merged).len() <= 16 * 1024 {
+        if merged.len() <= MAX_SPAN_FIELD_STATES
+            && field_states_text(&merged).len() <= MAX_FIELD_STATES_BYTES
+        {
             self.written = Some(merged);
         }
     }
@@ -3070,7 +4217,13 @@ pub(crate) fn span_metadata(
         else {
             continue;
         };
-        states.write(encoding, c.state_pack);
+        states.write(
+            encoding,
+            States {
+                pack: c.state_pack,
+                tail: &c.tail_states,
+            },
+        );
         let identity = ref_identity(encoding, &c.observation_id, &c.owner);
         if c.creator {
             creator = Some((identity, c.revision));
@@ -3104,6 +4257,56 @@ pub(crate) fn span_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_field_state_size_check_measures_the_text_the_metadata_writes() {
+        let fields: Vec<(String, String)> = [
+            "plain",
+            "quote\"d",
+            "tab\tand\\slash",
+            "caf\u{e9} \u{1f600}",
+            "ctl\u{1}",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), "string".to_string()))
+        .collect();
+        let fields = assign_slots(&fields).unwrap();
+        for codes in [[1, 2, 3, 8, 12], [0, 0, 7, 0, 15], [5, 0, 0, 0, 0]] {
+            let states: BTreeMap<String, String> = fields
+                .iter()
+                .zip(codes)
+                .filter(|(_, code)| *code != 0)
+                .map(|(f, code)| {
+                    let text = STATES.get(code).map_or(code.to_string(), |s| s.to_string());
+                    (f.name.clone(), text)
+                })
+                .collect();
+            let measured: usize = 1 + fields
+                .iter()
+                .zip(codes)
+                .filter(|(_, code)| *code != 0)
+                .map(|(f, code)| json_string(&f.name).len() + 2 + state_text_len(code))
+                .sum::<usize>();
+            assert_eq!(measured, field_states_text(&states).len(), "{codes:?}");
+        }
+        let small: Vec<&EncodedField> = fields.iter().collect();
+        assert_eq!(field_states_fit_sql(&small, "r"), None);
+        let long: Vec<(String, String)> = (0..16)
+            .map(|i| {
+                (
+                    format!("f{i:02}.{}", "a".repeat(1_100)),
+                    "string".to_string(),
+                )
+            })
+            .collect();
+        let long = assign_slots(&long).unwrap();
+        let long: Vec<&EncodedField> = long.iter().collect();
+        let sql = field_states_fit_sql(&long, "r").unwrap();
+        assert!(
+            sql.contains("r.o_TailStates[8]") && sql.ends_with("<= 16384)"),
+            "{sql}"
+        );
+    }
 
     #[test]
     fn span_states_keep_the_last_map_within_the_entry_and_utf8_limits() {
@@ -3141,6 +4344,7 @@ mod tests {
                 creator: i == 0,
                 encoding_id: i.into(),
                 state_pack: if i == 16 { 0x110 } else { 0x1111_1111 },
+                tail_states: Vec::new(),
                 observation_id: format!("obs{i}"),
                 owner: String::new(),
                 revision: 1,
@@ -3200,6 +4404,160 @@ mod tests {
         assert_eq!(carriers(&["tier", "http.status_code"]), [9, 1]);
         assert!(carriers(&[SPAN_NAME_FIELD, "missing"]).is_empty());
         assert!(carriers(&[]).is_empty());
+    }
+
+    #[test]
+    fn encodings_sharing_a_number_merge_their_lists_by_first_carrier() {
+        let strings = |names: &[&str]| -> Vec<EncodedField> {
+            let fields: Vec<(String, String)> = names
+                .iter()
+                .map(|n| (n.to_string(), "string".to_string()))
+                .collect();
+            assign_slots(&fields).unwrap()
+        };
+        let mut first = ObservationEncoding::blank(5, Signal::Logs);
+        first.fields = strings(&["a0", "a1", "a2", "a3", "a4", "a5", "a6", "shared"]);
+        first.statics = vec![("late".into(), "static".into())];
+        let mut second = ObservationEncoding::blank(5, Signal::Logs);
+        second.fields = strings(&["shared", "b1", "b2", "b3", "b4", "b5", "b6", "b7"]);
+        second.statics = vec![("a0".into(), "later".into()), ("b8".into(), "kept".into())];
+        let mut other = ObservationEncoding::blank(6, Signal::Logs);
+        other.fields = strings(&["c0", "shared"]);
+        let mut third = ObservationEncoding::blank(5, Signal::Logs);
+        third.fields = strings(&["late"]);
+        let catalog = ObservationCatalog {
+            version: 1,
+            encodings: std::sync::Arc::new(vec![first, other, second, third]),
+            stamp: None,
+        };
+        let typed = TypedRead::new(
+            Signal::Logs,
+            &catalog,
+            None,
+            None,
+            vec![],
+            vec![],
+            &[],
+            vec![],
+            None,
+        )
+        .unwrap();
+        typed.lists.set(true);
+        let names = typed.map_names();
+        let wide = typed.wide(&names, None).unwrap();
+        assert_eq!(
+            wide.encodings.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            [5, 6]
+        );
+        let (_, entries) = wide.encodings.first().unwrap();
+        let rank = |name: &str| names.iter().position(|n| n == name).unwrap();
+        let carried: BTreeMap<&str, (Source, usize)> = names
+            .iter()
+            .filter_map(|n| {
+                let e = entries.iter().find(|e| e.0 == rank(n))?;
+                Some((n.as_str(), (e.1, e.2)))
+            })
+            .collect();
+        let expected: BTreeMap<&str, (Source, usize)> = (0..7)
+            .map(|i| {
+                (
+                    ["a0", "a1", "a2", "a3", "a4", "a5", "a6"][i],
+                    (Source::Str, i + 1),
+                )
+            })
+            .chain([("shared", (Source::Str, 8))])
+            .chain((1..8).map(|i| {
+                (
+                    ["", "b1", "b2", "b3", "b4", "b5", "b6", "b7"][i],
+                    (Source::Str, i + 1),
+                )
+            }))
+            .chain([("b8", (Source::Static, 1)), ("late", (Source::Str, 1))])
+            .collect();
+        assert_eq!(carried, expected);
+        assert_eq!(wide.statics, ["kept"]);
+        assert!(entries.is_sorted_by_key(|e| e.0));
+        let (late, _) = typed.row_value("late", "r", &mut EncodingArrays::default(), None);
+        assert!(
+            late.contains("r.o_Str1") && !late.contains("'static'"),
+            "{late}"
+        );
+        let first_of_five = catalog.encodings.first().unwrap();
+        let metadata = typed.metadata_encodings();
+        assert_eq!(metadata.len(), 2);
+        assert!(std::ptr::eq(*metadata.first().unwrap(), first_of_five));
+
+        let cases = [
+            (6, "r.o_Str2".to_string()),
+            (5, "r.o_Str8".to_string()),
+            (5, "r.o_Str2".to_string()),
+        ];
+        assert_eq!(
+            by_encoding(&cases, "''", "r", &mut EncodingArrays::default()),
+            "multiIf(has(CAST([6], 'Array(UInt64)'), r.o_EncodingId), r.o_Str2, has(CAST([5], 'Array(UInt64)'), r.o_EncodingId), r.o_Str8, '')"
+        );
+
+        let spans = ObservationCatalog {
+            version: 1,
+            encodings: std::sync::Arc::new(vec![
+                ObservationEncoding::blank(5, Signal::Traces),
+                ObservationEncoding::blank(6, Signal::Traces),
+                ObservationEncoding::blank(5, Signal::Traces),
+            ]),
+            stamp: None,
+        };
+        let span = Span::window(
+            crate::Timestamp::from_unix_micros(1_796_256_000_000_000).unwrap(),
+            3_600,
+        )
+        .unwrap();
+        let typed = TypedRead::new(
+            Signal::Traces,
+            &spans,
+            Some(span),
+            None,
+            vec![],
+            vec![],
+            &[],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let metadata = typed.metadata_encodings();
+        assert_eq!(metadata.len(), 2);
+        assert!(std::ptr::eq(
+            *metadata.first().unwrap(),
+            spans.encodings.last().unwrap()
+        ));
+
+        let mut literal = ObservationEncoding::blank(7, Signal::Traces);
+        literal.span_name_literal = "named by literal".into();
+        let mut fielded = ObservationEncoding::blank(7, Signal::Traces);
+        fielded.fields = assign_slots(&[(SPAN_NAME_FIELD.into(), "string".into())]).unwrap();
+        fielded.span_name_field = 0;
+        let named = ObservationCatalog {
+            version: 1,
+            encodings: std::sync::Arc::new(vec![literal, fielded]),
+            stamp: None,
+        };
+        let typed = TypedRead::new(
+            Signal::Traces,
+            &named,
+            Some(span),
+            None,
+            vec![],
+            vec![],
+            &[],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let (name, set) = typed.span_name_row("r", &mut EncodingArrays::default(), "''");
+        assert!(
+            name.contains("r.o_Str1") && !name.contains("named by literal"),
+            "{name}"
+        );
+        assert!(set.contains("r.o_StatePack"), "{set}");
     }
 
     #[test]

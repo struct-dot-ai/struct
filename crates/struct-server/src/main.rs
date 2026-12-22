@@ -25,6 +25,10 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::watch;
 use tracing::Instrument;
 
+/// mimalloc rather than the system allocator: see the dependency's note in Cargo.toml.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// What a stop keeps of its budget for the runtime's last tasks and the log's last lines.
 const FINISHING: Duration = Duration::from_secs(1);
 

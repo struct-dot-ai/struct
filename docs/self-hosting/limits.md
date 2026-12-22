@@ -8,8 +8,6 @@ by trying. Where something is planned to change, the page says what happens toda
 
 ## Running it
 
-- **No published image.** You build the image from this repository (see the
-  [quick start](quick-start.md#1-build-the-image)).
 - **No web app.** You use Struct through its API, with `curl` or your own tools. `STRUCT_WEB_URL`
   sets where links in alerts point, but this release has no web app for them to open.
 - **The command-line client works with your server** through a self-hosted profile: see
@@ -56,6 +54,26 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
 
 - **No OTLP over gRPC.** Struct takes OTLP over HTTP only. Use an OpenTelemetry Collector in front
   of it for gRPC: see [Sending data](sending-data.md#otlp-over-grpc).
+- **Observation events and spans of at most 121 fields.** Struct stores the first eight fields
+  of a record in fixed columns and the rest in array columns. Publishing an Observation whose
+  event, span or span update has more than 121 captured attributes that the compact encoding could
+  otherwise express fails with `422` and the code `too_many_fields`, which names the output and
+  its field count; a span name taken from a capture counts as one, and literal attributes don't
+  count. An output the encoding can't express, such as one of more than 128 attributes or one with
+  an attribute under a reserved name like `code.function.name`, is still published, without the
+  encoding, as before, and the SDKs capture nothing for it.
+  Restoring a stopped Observation is not checked again. Packages built after an upgrade leave out
+  the encoding of an output of more than 121 fields published before, so SDKs don't send that
+  output's records. The Node SDK also sends none of the other records of that Observation
+  definition and reports `encoding_missing`. The Python SDK treats a definition's events as one
+  group: when one of them has no encoding it sends none of them, and reports
+  `encoding_unavailable`. When only a span or span update has none, it still sends the events, and
+  reports `spans_unavailable`. The Python SDK also counts an event's literal attributes: it sends
+  none of a definition's events when one has more than 121 captured and literal attributes
+  together. A record that still
+  arrives with more than 121 fields, such as from an SDK holding an older package, is not stored: it
+  is refused as `signature_mismatch` and kept as a dead letter. 121 is the 128 attributes a record can carry, less the 7 that every record also
+  carries for its code location and capture details.
 - **No SDK release reads this server's Observation configuration yet** (`invalid_descriptor`), so
   Observations do not run in your applications yet. The configuration names this installation in
   `scope.scopeId` (`STRUCT_INSTALLATION_ID`), which the SDKs released so far do not read. Their
@@ -75,13 +93,14 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   `receiver_not_available`.
 - **Slack channels by ID only.** A name such as `#alerts` is refused with
   `slack_channel_id_required`.
-- **Slack alert cards for plain threshold and template monitors only, without a mute menu.** A
-  firing of a condition monitor whose `detect` is one threshold, or of a monitor made from
-  a template, with no `groupBy`, gets the alert card. Struct's hosted service has more cards
-  (anomaly, forecast, several signals at once, went quiet, new rows, several groups in one card);
-  in this release those firings get the plain message. The card has no `⋯` menu to mute it, and it
-  has a chart only when the Slack app has the `files:write` and `files:read` scopes. See
-  [Slack](monitors-and-alerts.md#slack).
+- **Slack alert cards for plain threshold, template and anomaly monitors only.** A firing of a
+  condition monitor whose `detect` is one threshold or one anomaly, or of a monitor made from a
+  template, gets the alert card; with a `groupBy`, a threshold or template monitor's groups share
+  one card in each channel. Struct's hosted service has more cards (forecast, several signals at
+  once, went quiet, new rows); in this release those firings get the plain message. The card has
+  its `⋯` menu to mute it only where the channel's destination holds its Slack app's signing
+  secret, and it has a chart only when the Slack app has the `files:write` and `files:read` scopes.
+  See [Slack](monitors-and-alerts.md#slack).
 - **No plain message when Slack refuses an alert card.** If Slack refuses a card's post or an edit
   of it (`invalid_blocks`, `invalid_attachments`, `cant_update_message`), Struct tries again for
   24 hours and then drops that alert, without sending the plain message instead.
@@ -184,6 +203,34 @@ refused when it is saved, with `400` and `this server can't check this filter te
 `formula`).
 `POST /api/telemetry/metric-labels` answers `501` when its filter holds one of those syntax errors
 or reads a named set.
+
+### Long statements
+
+Each query reads with one or more ClickHouse statements. Struct keeps them short: in the tested
+catalogs of up to 65,537 Observation event or span definitions, including reads of every field,
+statements stayed below 72 KB (the largest was 71,606 bytes). Reads of up to 32,768 definitions
+were checked against a real ClickHouse. Larger catalogs and other query shapes can produce longer
+statements; ClickHouse enforces the login's `max_query_size`. Reads over much larger catalogs can
+also pass the read's memory limit while ClickHouse plans the query.
+ClickHouse refuses a statement longer than the `max_query_size` setting of the user that sends it,
+262,144 bytes by default. If Struct's ClickHouse login (`STRUCT_CLICKHOUSE_USER`) has a smaller
+`max_query_size`, in its user settings or its settings profile, ClickHouse can refuse a
+statement. The query then fails with this `error`:
+
+```text
+a query failed: ClickHouse refused this read's statement as longer than the max_query_size it
+applies to the telemetry reader's login; filter the query to fewer Observation events or spans,
+select fewer attributes, or raise max_query_size for that login
+```
+
+A monitor check fails in the same way. An each-new-row check returns no rows, and its cursor does
+not move, so it reads the same rows once the statement is accepted. To fix it, do one of these:
+
+- Raise `max_query_size` for Struct's ClickHouse login, in its settings or its settings profile.
+  For a login named `struct`: `ALTER USER struct SETTINGS max_query_size = 262144`. ClickHouse
+  applies the new value to the next query.
+- Filter the query to fewer Observation events or spans, for example by event name.
+- Select fewer attributes.
 
 ## Routes not built yet
 

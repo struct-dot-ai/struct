@@ -89,6 +89,10 @@ pub struct Slack {
     /// A channel ID (`C0123456789`) or a name (`#alerts`).
     pub channel: String,
     pub token: Secret,
+    /// The Slack app's signing secret, when the installer gave one: the alert card then offers its
+    /// mute menu, and Struct takes the app's clicks signed with it ([`crate::slack_signature`]).
+    #[serde(default)]
+    pub signing_secret: Option<Secret>,
 }
 
 /// The installation's Slack settings.

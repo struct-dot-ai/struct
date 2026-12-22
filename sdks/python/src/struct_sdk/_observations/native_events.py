@@ -257,8 +257,9 @@ class NativeEvents:
         self._compact_off: str | None = None
 
     def start_rust_delivery(self, endpoint: str, headers: Mapping[str, str]) -> bool:
-        """Rust delivers the compact ring to ``endpoint``'s batch route from now on, with Struct's
-        own ``headers`` and two threads of its own that never take the GIL. False with a URL or
+        """Rust delivers the compact ring and its health lane to ``endpoint``'s batch route from now
+        on, with Struct's own ``headers``: one data sender and one health-only sender, threads of
+        their own that never take the GIL. False with a URL or
         header that can never be sent, or any failure here: then compact is turned off before
         event registration, so registrations are refused and their captures are dropped without a
         `compact_off` count. Observations still start; Python never sends a batch."""

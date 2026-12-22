@@ -22,6 +22,7 @@ pub mod outcome;
 pub mod pagerduty;
 pub mod receivers;
 pub mod slack;
+pub mod slack_signature;
 pub mod webhook;
 mod words;
 

@@ -10,7 +10,7 @@
  * appends one fixed-shape record; format 2 encoding and compression run in the batcher.
  * Only the main thread calls it, and never reentrantly.
  */
-import { append, byteLength, hasOwn, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
+import { append, blank, byteLength, hasOwn, lowerCase, matches, put, safe, saved, SavedSet, toJson, utf8, viewLength } from '../primordials.js';
 import { systemClocks, type Clocks } from '../freshness.js';
 import type { CutCredit } from '../delivery.js';
 import { Health } from '../health.js';
@@ -3070,8 +3070,9 @@ function captureOf(readers: Read[], count: number): (scope: Scope) => unknown[] 
   const r2 = readers[2];
   if (count === 3) return (scope) => [r0(scope), r1(scope), r2(scope)];
   return (scope) => {
-    const out: unknown[] = [];
-    for (let i = 0; i < count; i++) put(out, i, readers[i](scope));
+    const out = blank(count);
+    // primordials: blank() made every element an own data property, so no inherited setter runs
+    for (let i = 0; i < count; i++) out[i] = readers[i](scope);
     return out;
   };
 }
@@ -3080,10 +3081,12 @@ function captureOf(readers: Read[], count: number): (scope: Scope) => unknown[] 
 function withStart(capture: (scope: Scope) => unknown[], count: number): (scope: Scope) => unknown[] {
   return (scope) => {
     const own = capture(scope);
-    const out: unknown[] = [];
-    for (let i = 0; i < count; i++) put(out, i, own[i]);
     const start = scope.start;
-    if (start !== null) for (let s = 0; s < start.length; s++) put(out, count + s, start[s]);
+    const out = blank(count + (start === null ? 0 : start.length));
+    // primordials: blank() made every element an own data property, so no inherited setter runs
+    for (let i = 0; i < count; i++) out[i] = own[i];
+    // primordials: blank() made every element an own data property, so no inherited setter runs
+    if (start !== null) for (let s = 0; s < start.length; s++) out[count + s] = start[s];
     return out;
   };
 }
@@ -3092,16 +3095,18 @@ function remap(fields: readonly unknown[], map: readonly number[]): unknown[] {
   const count = map.length;
   if (count === 1) return [fields[map[0]]];
   if (count === 2) return [fields[map[0]], fields[map[1]]];
-  const out: unknown[] = [];
-  for (let i = 0; i < count; i++) put(out, i, fields[map[i]]);
+  const out = blank(count);
+  // primordials: blank() made every element an own data property, so no inherited setter runs
+  for (let i = 0; i < count; i++) out[i] = fields[map[i]];
   return out;
 }
 
 function seriesAttributes(masked: readonly boolean[] | null, fields: readonly unknown[], attributes: readonly number[]): unknown[] {
   if (masked === null) return attributes.length === 0 ? EMPTY as unknown[] : remap(fields, attributes);
-  const out: unknown[] = [];
+  const out = blank(masked.length);
   let k = 0;
-  for (let i = 0; i < masked.length; i++) put(out, i, masked[i] ? REDACTED : fields[attributes[k++]]);
+  // primordials: blank() made every element an own data property, so no inherited setter runs
+  for (let i = 0; i < masked.length; i++) out[i] = masked[i] ? REDACTED : fields[attributes[k++]];
   return out;
 }
 
@@ -3109,8 +3114,9 @@ function outputMap(map: number[]): OutputMap {
   for (let i = 0; i < map.length; i++) {
     if (map[i] >= 0) continue;
     return fields => {
-      const out: unknown[] = [];
-      for (let f = 0; f < map.length; f++) put(out, f, map[f] < 0 ? REDACTED : fields[map[f]]);
+      const out = blank(map.length);
+      // primordials: blank() made every element an own data property, so no inherited setter runs
+      for (let f = 0; f < map.length; f++) out[f] = map[f] < 0 ? REDACTED : fields[map[f]];
       return out;
     };
   }

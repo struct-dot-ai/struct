@@ -389,6 +389,9 @@ pub struct MonitorChange<'a> {
     /// The monitor the change was worked out from. The change is refused with
     /// [`MonitorChanged::Changed`] when the stored authoring columns differ from it now.
     pub expected: &'a MonitorRecord,
+    /// The `updated_at` the caller read, when it sent one: the change is refused with
+    /// [`MonitorChanged::Changed`] when the stored monitor's differs, under the same lock.
+    pub expected_updated_at: Option<DateTime<Utc>>,
     /// The monitor after the change: its authoring columns are written, with `updated_by`.
     pub changed: MonitorRecord,
     /// Check the groups again, under the groups' guard, when its groups or deliveries change.

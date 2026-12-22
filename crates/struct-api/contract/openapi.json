@@ -7219,7 +7219,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/UnsilenceMonitorResponse"
+                }
               }
             }
           },
@@ -14347,6 +14349,17 @@
                 "type": "null"
               }
             ]
+          },
+          "expectedUpdatedAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object"
@@ -16029,6 +16042,29 @@
           "observations"
         ]
       },
+      "ObservationPreviewCoverage": {
+        "properties": {
+          "counted": {
+            "type": "integer"
+          },
+          "reportedZero": {
+            "type": "integer"
+          },
+          "unknown": {
+            "type": "integer"
+          },
+          "unavailable": {
+            "type": "integer"
+          }
+        },
+        "type": "object",
+        "required": [
+          "counted",
+          "reportedZero",
+          "unknown",
+          "unavailable"
+        ]
+      },
       "ObservationPreviewList": {
         "properties": {
           "previews": {
@@ -16089,6 +16125,17 @@
           "lastCollectionAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "calls": {
+            "type": "integer"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": [
+              "counted",
+              "reported_zero",
+              "unknown"
+            ]
           }
         },
         "type": "object",
@@ -16098,7 +16145,9 @@
           "matches",
           "matchesPerSecond",
           "windowSeconds",
-          "lastCollectionAt"
+          "lastCollectionAt",
+          "calls",
+          "coverage"
         ]
       },
       "ObservationPreviewRate": {
@@ -16201,6 +16250,9 @@
             },
             "type": "array"
           },
+          "coverage": {
+            "$ref": "#/components/schemas/ObservationPreviewCoverage"
+          },
           "unavailable": {
             "items": {
               "$ref": "#/components/schemas/ObservationPreviewUnavailable"
@@ -16228,6 +16280,7 @@
           "processesReporting",
           "outputs",
           "processes",
+          "coverage",
           "unavailable",
           "notes"
         ]
@@ -21415,6 +21468,21 @@
           "signal",
           "name",
           "reason"
+        ]
+      },
+      "UnsilenceMonitorResponse": {
+        "properties": {
+          "unsilenced": {
+            "type": "boolean",
+            "default": true
+          },
+          "ended": {
+            "type": "boolean"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ended"
         ]
       },
       "UpdateDashboardPanelRequest": {

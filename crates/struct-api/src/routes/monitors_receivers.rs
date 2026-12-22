@@ -38,6 +38,8 @@ pub(crate) const MAX_DELIVERY_CONFIGS: usize = 20;
 /// either.
 const SECRET_KEYS: [&str; 2] = ["hmac_secret", "hmacSecret"];
 const BOT_TOKEN_KEY: &str = "bot_token";
+/// A Slack destination's signing secret, which turns its alert card's mute menu on.
+const SIGNING_SECRET_KEY: &str = "signing_secret";
 const PAGERDUTY_KEY_FIELDS: [&str; 2] = ["routing_key", "routingKey"];
 
 // ── Refusals ──
@@ -84,6 +86,16 @@ pub(crate) fn slack_token_required() -> ApiError {
         "slack_token_required",
         "A Slack destination's bot token is hidden. Enter the token again to change the channel it \
          posts to.",
+    )
+}
+
+/// 400 when a hidden Slack signing secret matches no stored destination of the same channel.
+pub(crate) fn slack_signing_secret_required() -> ApiError {
+    ApiError::typed(
+        StatusCode::BAD_REQUEST,
+        "slack_signing_secret_required",
+        "A Slack destination's signing secret is hidden. Enter the signing secret again to change \
+         the channel it is for.",
     )
 }
 
@@ -225,8 +237,9 @@ fn config_problems(problems: &[(String, String)]) -> String {
     format!("config: {}", joined.join("; "))
 }
 
-/// A Slack destination's config: the channel (required, at most 256 characters, not blank) and
-/// the bot token (required here). Stored as `{"channel", "bot_token"}`.
+/// A Slack destination's config: the channel (required, at most 256 characters, not blank), the
+/// bot token (required here) and the Slack app's signing secret (optional; blank is none). Stored
+/// as `{"channel", "bot_token"}`, with `"signing_secret"` when there is one.
 fn slack_config(config: &Map<String, Value>) -> Result<Map<String, Value>, ConfigProblem> {
     let mut problems: Vec<(String, String)> = Vec::new();
     let channel = match config.get("channel") {
@@ -276,6 +289,18 @@ fn slack_config(config: &Map<String, Value>) -> Result<Map<String, Value>, Confi
             None
         }
     };
+    let signing_secret = match config_field(config, "signingSecret", SIGNING_SECRET_KEY) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if py_strip(text).is_empty() => None,
+        Some(Value::String(text)) => Some(py_strip(text).to_owned()),
+        Some(_) => {
+            problems.push((
+                "signingSecret".into(),
+                "Input should be a valid string".into(),
+            ));
+            None
+        }
+    };
     if !problems.is_empty() {
         return Err(config_problems(&problems));
     }
@@ -285,6 +310,9 @@ fn slack_config(config: &Map<String, Value>) -> Result<Map<String, Value>, Confi
         BOT_TOKEN_KEY.into(),
         Value::String(token.unwrap_or_default()),
     );
+    if let Some(secret) = signing_secret {
+        stored.insert(SIGNING_SECRET_KEY.into(), Value::String(secret));
+    }
     Ok(stored)
 }
 
@@ -1374,11 +1402,7 @@ impl Fingerprints {
                 Some("webhook") if webhook_has_mask(&config) => {
                     self.restore_webhook(config, &stored_webhooks)?
                 }
-                Some("slack")
-                    if config.get(BOT_TOKEN_KEY).and_then(Value::as_str) == Some(MASK) =>
-                {
-                    restore_slack(config, &stored_slack)?
-                }
+                Some("slack") if slack_has_mask(&config) => restore_slack(config, &stored_slack)?,
                 Some("pagerduty") if pagerduty_has_mask(&config) => {
                     self.restore_pagerduty(config, &stored_pagerduty)?
                 }
@@ -1552,14 +1576,23 @@ fn pagerduty_has_mask(config: &Map<String, Value>) -> bool {
 
 fn masked_slack(config: &Map<String, Value>) -> Map<String, Value> {
     let mut masked = config.clone();
-    if truthy(masked.get(BOT_TOKEN_KEY)) {
-        masked.insert(BOT_TOKEN_KEY.into(), Value::String(MASK.into()));
+    for key in [BOT_TOKEN_KEY, SIGNING_SECRET_KEY] {
+        if truthy(masked.get(key)) {
+            masked.insert(key.into(), Value::String(MASK.into()));
+        }
     }
     masked
 }
 
-/// A hidden Slack token back from the stored destination of the same channel; refused when no
-/// stored destination posts there, or several do with different tokens.
+/// Whether a Slack config holds a placeholder for its token or its signing secret.
+fn slack_has_mask(config: &Map<String, Value>) -> bool {
+    [BOT_TOKEN_KEY, SIGNING_SECRET_KEY]
+        .iter()
+        .any(|key| config.get(*key).and_then(Value::as_str) == Some(MASK))
+}
+
+/// A hidden Slack token or signing secret back from the stored destination of the same channel;
+/// refused when no stored destination of that channel holds one, or several hold different ones.
 fn restore_slack(
     mut config: Map<String, Value>,
     stored: &[&Map<String, Value>],
@@ -1568,17 +1601,27 @@ fn restore_slack(
         .get("channel")
         .and_then(Value::as_str)
         .map(|c| py_strip(c).to_owned());
-    let tokens: BTreeSet<&str> = stored
-        .iter()
-        .filter(|s| s.get("channel").and_then(Value::as_str).map(py_strip) == channel.as_deref())
-        .filter_map(|s| s.get(BOT_TOKEN_KEY).and_then(Value::as_str))
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.len() != 1 {
-        return Err(slack_token_required());
+    for (key, refusal) in [
+        (BOT_TOKEN_KEY, slack_token_required as fn() -> ApiError),
+        (SIGNING_SECRET_KEY, slack_signing_secret_required),
+    ] {
+        if config.get(key).and_then(Value::as_str) != Some(MASK) {
+            continue;
+        }
+        let values: BTreeSet<&str> = stored
+            .iter()
+            .filter(|s| {
+                s.get("channel").and_then(Value::as_str).map(py_strip) == channel.as_deref()
+            })
+            .filter_map(|s| s.get(key).and_then(Value::as_str))
+            .filter(|t| !t.is_empty())
+            .collect();
+        if values.len() != 1 {
+            return Err(refusal());
+        }
+        let value = values.into_iter().next().unwrap_or_default().to_owned();
+        config.insert(key.into(), Value::String(value));
     }
-    let token = tokens.into_iter().next().unwrap_or_default().to_owned();
-    config.insert(BOT_TOKEN_KEY.into(), Value::String(token));
     Ok(config)
 }
 
@@ -1608,6 +1651,11 @@ pub(crate) fn refuse_masked(entries: &[Value]) -> Result<(), ApiError> {
             Some("webhook") if webhook_has_mask(config) => return Err(webhook_secret_required()),
             Some("slack") if config.get(BOT_TOKEN_KEY).and_then(Value::as_str) == Some(MASK) => {
                 return Err(slack_token_required())
+            }
+            Some("slack")
+                if config.get(SIGNING_SECRET_KEY).and_then(Value::as_str) == Some(MASK) =>
+            {
+                return Err(slack_signing_secret_required())
             }
             Some("pagerduty") if pagerduty_has_mask(config) => return Err(pagerduty_key_required()),
             _ => {}
@@ -2223,6 +2271,56 @@ mod tests {
         ];
         let error = keys.restore(moved, &stored).unwrap_err();
         assert_eq!(error.body()["detail"]["code"], "slack_token_required");
+    }
+
+    #[test]
+    fn a_slack_signing_secret_is_optional_hidden_and_kept_by_channel() {
+        let config = |value: Value| value.as_object().unwrap().clone();
+        let stored = slack_config(&config(
+            json!({"channel": "C0123ABCDE", "botToken": "xoxb-1", "signingSecret": " s1 "}),
+        ))
+        .unwrap();
+        assert_eq!(stored.get(SIGNING_SECRET_KEY), Some(&json!("s1")));
+        for none in [json!(null), json!(""), json!("  ")] {
+            let without = slack_config(&config(
+                json!({"channel": "C0123ABCDE", "botToken": "xoxb-1", "signingSecret": none}),
+            ))
+            .unwrap();
+            assert_eq!(without.get(SIGNING_SECRET_KEY), None);
+        }
+        let refused = slack_config(&config(
+            json!({"channel": "C0123ABCDE", "botToken": "xoxb-1", "signingSecret": 5}),
+        ))
+        .unwrap_err();
+        assert!(refused.contains("signingSecret"), "{refused}");
+
+        let keys = Fingerprints::new(&[7; 32]);
+        let stored = vec![json!({"type": "slack", "config": {
+            "channel": "C0123ABCDE", "bot_token": "xoxb-1", "signing_secret": "s1"}})];
+        let masked = keys.mask(&stored);
+        assert_eq!(masked[0]["config"]["signing_secret"], "********");
+        assert_eq!(masked[0]["config"]["bot_token"], "********");
+        assert_eq!(keys.restore(masked, &stored).unwrap(), stored);
+        let new_token = vec![json!({"type": "slack", "config": {
+            "channel": "C0123ABCDE", "bot_token": "xoxb-2", "signing_secret": "********"}})];
+        assert_eq!(
+            keys.restore(new_token, &stored).unwrap()[0]["config"]["signing_secret"],
+            "s1"
+        );
+        let moved = vec![json!({"type": "slack", "config": {
+            "channel": "C0999ABCDE", "bot_token": "xoxb-1", "signing_secret": "********"}})];
+        let error = keys.restore(moved, &stored).unwrap_err();
+        assert_eq!(
+            error.body()["detail"]["code"],
+            "slack_signing_secret_required"
+        );
+        let error = refuse_masked(&[json!({"type": "slack", "config": {
+            "channel": "C0123ABCDE", "bot_token": "xoxb-1", "signing_secret": "********"}})])
+        .unwrap_err();
+        assert_eq!(
+            error.body()["detail"]["code"],
+            "slack_signing_secret_required"
+        );
     }
 
     #[test]
