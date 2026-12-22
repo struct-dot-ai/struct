@@ -15,6 +15,7 @@ pub mod dedup;
 pub mod lock;
 pub mod migrations;
 mod runner;
+pub mod statistics;
 
 pub use authorities::{Authorities, CA_FILE_VARIABLE};
 pub use client::{ClickHouse, Connection, Error, ProbeError, Summary, Unanswered};

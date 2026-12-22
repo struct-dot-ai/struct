@@ -9,12 +9,15 @@
 //! Use a server of your own that nothing else needs: each test creates a database named
 //! `struct_live_<test>` and drops it, before and after.
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use struct_telemetry::lock::{self, LockSettings};
 use struct_telemetry::{
-    dedup, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Runner,
+    dedup, statistics, ClickHouse, Config, Connection, LockError, MigrateError, PlanError, Report,
+    Runner,
 };
 
 fn connection() -> Connection {
@@ -38,6 +41,95 @@ fn runner(database: &str, lock: LockSettings) -> Runner {
         lock,
     })
     .unwrap()
+}
+
+/// A runner that reaches the test server through `endpoint`.
+fn runner_through(endpoint: &str, database: &str) -> Runner {
+    Runner::new(Config {
+        connection: Connection {
+            endpoint: endpoint.to_string(),
+            ..connection()
+        },
+        database: database.to_string(),
+        lock: LockSettings::default(),
+    })
+    .unwrap()
+}
+
+/// A stand-in in front of the test server that holds each statement switching automatic
+/// statistics off until `parties` of them have arrived, or `hold` has passed, and then sends it on.
+/// Everything else passes straight through.
+struct StatisticsBarrier {
+    endpoint: String,
+    /// The statements switching automatic statistics off that it received.
+    seen: Arc<AtomicUsize>,
+    /// Those it held until all `parties` had arrived.
+    together: Arc<AtomicUsize>,
+}
+
+async fn statistics_barrier(parties: usize, hold: Duration) -> StatisticsBarrier {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream = connection()
+        .endpoint
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let barrier = Arc::new(tokio::sync::Barrier::new(parties));
+    let (seen, together) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let counts = (seen.clone(), together.clone());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(&upstream).await.unwrap();
+            let (barrier, (seen, together)) = (barrier.clone(), counts.clone());
+            tokio::spawn(async move {
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+                });
+                let marker = b"MODIFY SETTING auto_statistics_types";
+                let (mut recent, mut chunk) = (Vec::new(), [0u8; 8192]);
+                loop {
+                    let n = match from_client.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    recent.extend_from_slice(&chunk[..n]);
+                    if recent.windows(marker.len()).any(|w| w == marker) {
+                        recent.clear();
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        if tokio::time::timeout(hold, barrier.wait()).await.is_ok() {
+                            together.fetch_add(1, Ordering::SeqCst);
+                        }
+                    } else {
+                        let older = recent.len().saturating_sub(marker.len());
+                        recent.drain(..older);
+                    }
+                    if to_server.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = to_server.shutdown().await;
+            });
+        }
+    });
+    StatisticsBarrier {
+        endpoint,
+        seen,
+        together,
+    }
+}
+
+/// `observation_events`' rows.
+async fn events(database: &str) -> u64 {
+    count(&format!(
+        "SELECT count() AS n FROM {database}.observation_events"
+    ))
+    .await
 }
 
 /// A fresh database for one test.
@@ -103,13 +195,38 @@ async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(report.applied, every_migration());
     assert_eq!(report.deduplication_set.len(), dedup::TABLES.len());
+    // ClickHouse 25.8 has no automatic statistics, and no setting to switch them off.
+    let statistics_known = count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        == 1;
+    let expected: &[&str] = if statistics_known {
+        &statistics::TABLES
+    } else {
+        &[]
+    };
+    assert_eq!(report.statistics_off, expected);
     assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+    assert_eq!(
+        count(&format!(
+            "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+             AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = \\'\\'%'"
+        ))
+        .await,
+        u64::from(statistics_known),
+        "observation_events builds no automatic statistics"
+    );
 
     let again = runner(&database, LockSettings::default())
         .migrate()
         .await
         .unwrap();
-    assert!(again.applied.is_empty() && again.deduplication_set.is_empty());
+    assert!(
+        again.applied.is_empty()
+            && again.deduplication_set.is_empty()
+            && again.statistics_off.is_empty()
+    );
     assert_eq!(records(&database).await, every_migration().len() as u64);
     let status = runner(&database, LockSettings::default())
         .status()
@@ -117,6 +234,236 @@ async fn an_empty_server_reaches_the_head_and_a_second_run_changes_nothing() {
         .unwrap();
     assert_eq!(status.pending, Ok(vec![]));
     assert_eq!(status.lock_holder, None);
+    drop_database(&database).await;
+}
+
+/// A database at the head whose events table lost the statistics setting gets it back on the next
+/// run, with nothing else to apply. A table whose settings name `auto_statistics_types` keeps the
+/// operator's value.
+#[tokio::test]
+#[ignore]
+async fn the_statistics_setting_is_restored_and_an_operators_choice_kept() {
+    let database = fresh("statistics").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    // ClickHouse 25.8 has no automatic statistics, and no setting to switch them off.
+    if count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        == 0
+    {
+        drop_database(&database).await;
+        return;
+    }
+    let setting = |value: &str| {
+        format!(
+            "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+             AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = {value}%'"
+        )
+    };
+    let clickhouse = clickhouse();
+    clickhouse
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(&setting("")).await, 0, "the setting is gone");
+    let repaired = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(repaired.applied.is_empty() && repaired.deduplication_set.is_empty());
+    assert_eq!(repaired.statistics_off, statistics::TABLES);
+    assert_eq!(count(&setting("\\'\\'")).await, 1);
+
+    clickhouse
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events \
+                 MODIFY SETTING auto_statistics_types = 'minmax'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let kept = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(kept.statistics_off.is_empty());
+    assert_eq!(
+        count(&setting("\\'minmax\\'")).await,
+        1,
+        "the operator's choice stays"
+    );
+    assert_eq!(objects(&database).await, AT_HEAD, "no lock left behind");
+    drop_database(&database).await;
+}
+
+/// Whether the server builds automatic statistics: ClickHouse 25.8 has none, and no setting.
+async fn builds_statistics() -> bool {
+    count(
+        "SELECT count() AS n FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+    )
+    .await
+        > 0
+}
+
+/// Whether `observation_events` names the statistics setting, and whether it's empty.
+async fn statistics_setting(database: &str) -> (bool, bool) {
+    let named = count(&format!(
+        "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+         AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types%'"
+    ))
+    .await;
+    let empty = count(&format!(
+        "SELECT count() AS n FROM system.tables WHERE database = '{database}' \
+         AND name = 'observation_events' AND engine_full LIKE '%auto_statistics_types = \\'\\'%'"
+    ))
+    .await;
+    (named == 1, empty == 1)
+}
+
+/// An at-head database whose `observation_events` builds automatic statistics again.
+async fn at_head_with_statistics(name: &str) -> Option<String> {
+    let database = fresh(name).await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    if !builds_statistics().await {
+        drop_database(&database).await;
+        return None;
+    }
+    clickhouse()
+        .execute(
+            &format!(
+                "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(statistics_setting(&database).await, (false, false));
+    Some(database)
+}
+
+/// A login that may do everything in `database` except change `observation_events`' settings:
+/// ClickHouse refuses the statistics change, and the run still finishes. It reports the table as
+/// kept, leaves the setting and the ledger as they were and releases the lock; so does the next.
+/// With the grant back, the same login's next run switches the statistics off and the one after
+/// changes nothing.
+#[tokio::test]
+#[ignore]
+async fn a_refused_statistics_change_keeps_them_on_and_the_run_finishes() {
+    let Some(database) = at_head_with_statistics("statistics_refused").await else {
+        return;
+    };
+    let clickhouse = clickhouse();
+    let user = format!("{database}_login");
+    for statement in [
+        format!("DROP USER IF EXISTS {user}"),
+        format!("CREATE USER {user} IDENTIFIED WITH no_password"),
+        format!("GRANT ALL ON {database}.* TO {user}"),
+        format!("REVOKE ALTER MODIFY SETTING ON {database}.observation_events FROM {user}"),
+    ] {
+        clickhouse.execute(&statement, &[]).await.unwrap();
+    }
+    let recorded = records(&database).await;
+    let login = || {
+        Runner::new(Config {
+            connection: Connection {
+                user: user.clone(),
+                password: String::new(),
+                ..connection()
+            },
+            database: database.clone(),
+            lock: LockSettings::default(),
+        })
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let refused = login().migrate().await.unwrap();
+        assert!(refused.applied.is_empty() && refused.statistics_off.is_empty());
+        assert_eq!(refused.statistics_kept, statistics::TABLES);
+        assert_eq!(statistics_setting(&database).await, (false, false));
+    }
+    assert_eq!(
+        records(&database).await,
+        recorded,
+        "the ledger is unchanged"
+    );
+    assert_eq!(
+        lock::holder(&clickhouse, &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
+
+    clickhouse
+        .execute(
+            &format!("GRANT ALTER MODIFY SETTING ON {database}.observation_events TO {user}"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let repaired = login().migrate().await.unwrap();
+    assert_eq!(repaired.statistics_off, statistics::TABLES);
+    assert_eq!(statistics_setting(&database).await, (true, true));
+    let again = login().migrate().await.unwrap();
+    assert!(again.applied.is_empty() && again.statistics_off.is_empty());
+    assert!(again.statistics_kept.is_empty());
+    assert_eq!(objects(&database).await, AT_HEAD);
+    clickhouse
+        .execute(&format!("DROP USER {user}"), &[])
+        .await
+        .unwrap();
+    drop_database(&database).await;
+}
+
+/// A run asked to stop at the statistics step sends no `ALTER`, returns `Stopped` and releases
+/// the lock; the next run switches the statistics off.
+#[tokio::test]
+#[ignore]
+async fn a_run_asked_to_stop_at_the_statistics_step_changes_nothing() {
+    let Some(database) = at_head_with_statistics("statistics_stopped").await else {
+        return;
+    };
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let stopped = || {
+        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        true
+    };
+    assert!(matches!(
+        runner(&database, LockSettings::default())
+            .migrate_unless(&stopped)
+            .await,
+        Err(MigrateError::Stopped)
+    ));
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "asked once, before the statistics statement"
+    );
+    assert_eq!(statistics_setting(&database).await, (false, false));
+    assert_eq!(
+        lock::holder(&clickhouse(), &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
+    let report = runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert_eq!(report.statistics_off, statistics::TABLES);
+    assert_eq!(statistics_setting(&database).await, (true, true));
+    assert_eq!(objects(&database).await, AT_HEAD);
     drop_database(&database).await;
 }
 
@@ -130,10 +477,8 @@ async fn runners_started_together_apply_each_migration_once() {
         runner(&database, LockSettings::default()),
     );
     let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
-    let applied: Vec<usize> = [a, b, c]
-        .into_iter()
-        .map(|report| report.unwrap().applied.len())
-        .collect();
+    let reports = [a.unwrap(), b.unwrap(), c.unwrap()];
+    let applied: Vec<usize> = reports.iter().map(|report| report.applied.len()).collect();
     assert_eq!(
         applied.iter().sum::<usize>(),
         every_migration().len(),
@@ -141,7 +486,113 @@ async fn runners_started_together_apply_each_migration_once() {
     );
     assert_eq!(records(&database).await, every_migration().len() as u64);
     assert_eq!(objects(&database).await, AT_HEAD);
+    let statistics = builds_statistics().await;
+    statistics_switched_off_together(&database, &reports, statistics).await;
+
+    // At the head, with rows stored and the statistics setting reset, each of three runners
+    // finds the setting unset, and a stand-in holds each one's change until all three have sent
+    // theirs: the three changes reach ClickHouse together, outside the lock.
+    if statistics {
+        clickhouse()
+            .execute(
+                &format!(
+                    "INSERT INTO {database}.observation_events (ServiceName, EncodingId, Timestamp) \
+                     VALUES ('checkout', 1, now64(9)), ('checkout', 2, now64(9)), \
+                     ('billing', 1, now64(9))"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let reset = format!(
+            "ALTER TABLE {database}.observation_events RESET SETTING auto_statistics_types"
+        );
+        clickhouse().execute(&reset, &[]).await.unwrap();
+        let barrier = statistics_barrier(3, statistics::WAIT / 2).await;
+        let (a, b, c) = (
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+        );
+        let started = Instant::now();
+        let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+        let elapsed = started.elapsed();
+        let reports = [a.unwrap(), b.unwrap(), c.unwrap()];
+        assert_eq!(barrier.seen.load(Ordering::SeqCst), 3, "{reports:?}");
+        assert_eq!(
+            barrier.together.load(Ordering::SeqCst),
+            3,
+            "the three changes were held until all three had been sent"
+        );
+        assert!(elapsed < statistics::WAIT, "{elapsed:?}");
+        for report in &reports {
+            assert!(report.applied.is_empty(), "{report:?}");
+            assert_eq!(report.statistics_off, statistics::TABLES, "{report:?}");
+        }
+        statistics_switched_off_together(&database, &reports, true).await;
+        assert_eq!(events(&database).await, 3);
+
+        // An operator's explicit choice is left alone by all three.
+        clickhouse()
+            .execute(
+                &format!(
+                    "ALTER TABLE {database}.observation_events \
+                     MODIFY SETTING auto_statistics_types = 'minmax'"
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let barrier = statistics_barrier(3, statistics::WAIT / 2).await;
+        let (a, b, c) = (
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+            runner_through(&barrier.endpoint, &database),
+        );
+        let (a, b, c) = tokio::join!(a.migrate(), b.migrate(), c.migrate());
+        for report in [a.unwrap(), b.unwrap(), c.unwrap()] {
+            assert!(report.statistics_off.is_empty() && report.statistics_kept.is_empty());
+        }
+        assert_eq!(barrier.seen.load(Ordering::SeqCst), 0, "no change was sent");
+        assert_eq!(statistics_setting(&database).await, (true, false));
+        assert_eq!(events(&database).await, 3);
+    }
+    assert_eq!(records(&database).await, every_migration().len() as u64);
+    assert_eq!(
+        lock::holder(&clickhouse(), &database).await.unwrap(),
+        None,
+        "no lock left behind"
+    );
     drop_database(&database).await;
+}
+
+/// What runners started together report about automatic statistics: none fails, each that
+/// switched them off names exactly [`statistics::TABLES`], at least one did where the server
+/// builds them (and none where it doesn't), the table ends with `''`, and a later run has nothing
+/// to change.
+async fn statistics_switched_off_together(database: &str, reports: &[Report], statistics: bool) {
+    for report in reports {
+        assert!(report.statistics_kept.is_empty(), "{report:?}");
+        assert!(
+            report.statistics_off.is_empty() || report.statistics_off == statistics::TABLES,
+            "{report:?}"
+        );
+    }
+    let switched = reports
+        .iter()
+        .filter(|report| !report.statistics_off.is_empty())
+        .count();
+    if statistics {
+        assert!(switched >= 1, "{reports:?}");
+        assert_eq!(statistics_setting(database).await, (true, true));
+    } else {
+        assert_eq!(switched, 0, "{reports:?}");
+    }
+    let later = runner(database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    assert!(later.statistics_off.is_empty() && later.statistics_kept.is_empty());
 }
 
 #[tokio::test]

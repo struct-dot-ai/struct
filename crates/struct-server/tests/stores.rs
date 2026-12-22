@@ -2043,3 +2043,304 @@ async fn the_evaluator_is_ready_once_its_first_round_of_checks_has_run() {
     running.stop().await;
     fresh.finish().await;
 }
+
+/// Which statement of the statistics step the stand-in in front of ClickHouse loses.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    /// The look at whether the server knows the setting.
+    SettingsCheck,
+    /// The look at the table's settings.
+    TablesCheck,
+    /// The `ALTER` that switches the statistics off.
+    Alter,
+}
+
+impl At {
+    fn statement(self) -> &'static str {
+        match self {
+            At::SettingsCheck => "FROM system.merge_tree_settings",
+            At::TablesCheck => "name IN ('observation_events')",
+            At::Alter => "MODIFY SETTING auto_statistics_types",
+        }
+    }
+}
+
+/// What the stand-in does with that statement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Loss {
+    /// Send it on.
+    None,
+    /// Send it to ClickHouse, then close the connection without its reply.
+    Reply,
+    /// Close the connection without sending it.
+    Request,
+    /// Answer HTTP 502 with no ClickHouse error code, without sending it.
+    Gateway,
+    /// Hold it for a minute, then close the connection without sending it.
+    Stall,
+}
+
+/// A stand-in for ClickHouse over plain HTTP/1.1, one request per connection, that applies the
+/// loss to the next statement of the statistics step it names, and passes everything else on.
+async fn lossy_clickhouse(loss: Arc<Mutex<(At, Loss)>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let loss = loss.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let header_end = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&chunk[..n]);
+                    if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..header_end]).to_string();
+                let mut lines = head.split("\r\n");
+                let target = lines.next().unwrap().split(' ').nth(1).unwrap().to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|line| line.split_once(": "))
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+                    .collect();
+                let length: usize = headers
+                    .iter()
+                    .find(|(name, _)| name == "content-length")
+                    .map_or(0, |(_, value)| value.parse().unwrap());
+                while request.len() < header_end + length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let body = request[header_end..header_end + length].to_vec();
+                let sql = String::from_utf8_lossy(&body).to_string();
+                let this = {
+                    let mut loss = loss.lock().unwrap();
+                    if loss.1 != Loss::None && sql.contains(loss.0.statement()) {
+                        std::mem::replace(&mut loss.1, Loss::None)
+                    } else {
+                        Loss::None
+                    }
+                };
+                match this {
+                    Loss::Request => return,
+                    Loss::Stall => {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        return;
+                    }
+                    Loss::Gateway => {
+                        socket
+                            .write_all(
+                                b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 11\r\n\
+                                  connection: close\r\n\r\nBad Gateway",
+                            )
+                            .await
+                            .unwrap();
+                        socket.shutdown().await.unwrap();
+                        return;
+                    }
+                    Loss::None | Loss::Reply => {}
+                }
+                let mut forward = reqwest::Client::new()
+                    .post(format!(
+                        "{}{target}",
+                        var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").trim_end_matches('/')
+                    ))
+                    .body(body);
+                for (name, value) in &headers {
+                    if [
+                        "authorization",
+                        "content-type",
+                        "x-clickhouse-user",
+                        "x-clickhouse-key",
+                    ]
+                    .contains(&name.as_str())
+                    {
+                        forward = forward.header(name, value);
+                    }
+                }
+                let response = forward.send().await.unwrap();
+                let status = response.status().as_u16();
+                let code = response
+                    .headers()
+                    .get("x-clickhouse-exception-code")
+                    .map(|code| code.to_str().unwrap().to_string());
+                let text = response.bytes().await.unwrap();
+                if this == Loss::Reply {
+                    return;
+                }
+                let mut answer = format!(
+                    "HTTP/1.1 {status} Answer\r\ncontent-length: {}\r\nconnection: close\r\n",
+                    text.len()
+                );
+                if let Some(code) = code {
+                    answer.push_str(&format!("x-clickhouse-exception-code: {code}\r\n"));
+                }
+                answer.push_str("\r\n");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.write_all(&text).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A start whose statistics step fails in any way still finishes: its check of the server's or
+/// the table's settings, or its `ALTER`, loses the reply, never reaches ClickHouse, gets a
+/// gateway's 502 or no answer at all. The step takes no lock and its failure only warns. A failed
+/// check changes nothing and reports neither list; a failed `ALTER` reports the table in
+/// `statistics_kept`, though one whose reply was lost has applied the setting. No lock is left, the
+/// ledger is unchanged, and the next start finds the setting in place or applies it. A stop while
+/// the check or the change waits for its answer ends the start at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs PostgreSQL and ClickHouse: README.md, \"Tests that need PostgreSQL and ClickHouse\""]
+async fn a_start_whose_statistics_step_fails_in_any_way_still_finishes() {
+    use std::time::{Duration, Instant};
+    use struct_server::stores::migrate_clickhouse;
+
+    let fresh = Fresh::new("struct_server_statistics_loss").await;
+    let never = Stopping::never();
+    let direct = fresh.config("one", "http://127.0.0.1:1");
+    let lock_wait = Duration::from_secs(60);
+    migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+        .await
+        .unwrap();
+    let supported = fresh
+        .clickhouse(
+            "SELECT count() FROM system.merge_tree_settings WHERE name = 'auto_statistics_types'",
+        )
+        .await;
+    if supported.trim() == "0" {
+        fresh.finish().await;
+        return;
+    }
+    let db = fresh.name.clone();
+    let setting = format!(
+        "SELECT engine_full LIKE '%auto_statistics_types = \\'\\'%' FROM system.tables \
+         WHERE database = '{db}' AND name = 'observation_events'"
+    );
+    let ledger = format!("SELECT count() FROM {db}.struct_migrations");
+    let lock = format!(
+        "SELECT count() FROM system.tables WHERE database = '{db}' \
+         AND name = 'struct_migrations_lock'"
+    );
+    let reset = format!("ALTER TABLE {db}.observation_events RESET SETTING auto_statistics_types");
+    let recorded = fresh.clickhouse(&ledger).await;
+    let loss = Arc::new(Mutex::new((At::Alter, Loss::None)));
+    let mut lossy = direct.clone();
+    lossy.clickhouse.url = lossy_clickhouse(loss.clone()).await;
+    let runner = struct_telemetry::Runner::new(struct_telemetry::Config::new(
+        &lossy.clickhouse.url,
+        &lossy.clickhouse.user,
+        lossy.clickhouse.password.expose(),
+        &db,
+    ))
+    .unwrap();
+    for at in [At::SettingsCheck, At::TablesCheck, At::Alter] {
+        for case in [Loss::Reply, Loss::Request, Loss::Gateway, Loss::Stall] {
+            let what = format!("{at:?} {case:?}");
+            // ClickHouse applied the setting only when it received the `ALTER`.
+            let applied = at == At::Alter && case == Loss::Reply;
+
+            // The runner's report.
+            fresh.clickhouse(&reset).await;
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), "0");
+            *loss.lock().unwrap() = (at, case);
+            let started = Instant::now();
+            let report = runner
+                .migrate()
+                .await
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let took = started.elapsed();
+            assert_eq!(loss.lock().unwrap().1, Loss::None, "{what}: not sent");
+            assert!(took < Duration::from_secs(20), "{what}: {took:?}");
+            assert!(report.applied.is_empty(), "{what}");
+            assert!(report.statistics_off.is_empty(), "{what}");
+            let kept: &[&str] = if at == At::Alter {
+                &["observation_events"]
+            } else {
+                &[]
+            };
+            assert_eq!(report.statistics_kept, kept, "{what}");
+            let expected = if applied { "1" } else { "0" };
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), expected, "{what}");
+            assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{what}");
+
+            // A server start through the same loss finishes, and the next one applies the setting.
+            fresh.clickhouse(&reset).await;
+            *loss.lock().unwrap() = (at, case);
+            migrate_clickhouse(
+                &lossy.clickhouse,
+                Duration::from_secs(60),
+                lock_wait,
+                &never,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+            assert_eq!(loss.lock().unwrap().1, Loss::None, "{what}: not sent");
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), expected, "{what}");
+            assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{what}");
+            assert_eq!(fresh.clickhouse(&ledger).await, recorded, "{what}");
+            migrate_clickhouse(
+                &lossy.clickhouse,
+                Duration::from_secs(60),
+                lock_wait,
+                &never,
+            )
+            .await
+            .unwrap();
+            assert_eq!(fresh.clickhouse(&setting).await.trim(), "1", "{what}");
+            assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{what}");
+        }
+    }
+    // A stop while the statistics check or change waits for its answer ends the start at once.
+    for at in [At::SettingsCheck, At::TablesCheck, At::Alter] {
+        fresh.clickhouse(&reset).await;
+        *loss.lock().unwrap() = (at, Loss::Stall);
+        let (ask, asked) = tokio::sync::watch::channel(false);
+        let starting = {
+            let clickhouse = lossy.clickhouse.clone();
+            tokio::spawn(async move {
+                migrate_clickhouse(
+                    &clickhouse,
+                    Duration::from_secs(60),
+                    lock_wait,
+                    &Stopping::new(asked),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            })
+        };
+        let held = Instant::now();
+        while loss.lock().unwrap().1 != Loss::None {
+            assert!(held.elapsed() < Duration::from_secs(20), "{at:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked_at = Instant::now();
+        ask.send(true).unwrap();
+        assert_eq!(
+            starting.await.unwrap(),
+            Err("a stop was asked for before the start finished".to_string()),
+            "{at:?}"
+        );
+        let took = asked_at.elapsed();
+        assert!(took < Duration::from_millis(500), "{at:?}: {took:?}");
+        assert_eq!(fresh.clickhouse(&setting).await.trim(), "0", "{at:?}");
+        assert_eq!(fresh.clickhouse(&lock).await.trim(), "0", "{at:?}");
+        assert_eq!(fresh.clickhouse(&ledger).await, recorded, "{at:?}");
+        migrate_clickhouse(&direct.clickhouse, direct.store_wait, lock_wait, &never)
+            .await
+            .unwrap();
+        assert_eq!(fresh.clickhouse(&setting).await.trim(), "1", "{at:?}");
+    }
+    fresh.finish().await;
+}
