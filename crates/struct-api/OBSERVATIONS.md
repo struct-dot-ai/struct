@@ -53,6 +53,13 @@ each also checked against the service and environment asked for.
 | `GET /observations/runtime/config` | config_reader | The newest built configuration for a service and environment as a `struct-config/1` descriptor, `304` when the caller holds it, or a `disabled` descriptor for a client the policy refuses or while Observations are withheld | keys, read grants, scopes, artifacts, outbox | client runtimes |
 | `GET /observations/runtime/artifacts/{artifact_id}` | config_reader | The exact stored gzip bytes of a built configuration of that scope | keys, read grants, scopes, artifacts, outbox | nothing |
 
+An indexed read such as `result[0].id` needs SDK support for `read:index-step`. For each indexed
+version in the submitted document, up to 1,000 in document order, a successful validation
+(`valid: true`) includes an `index_step_requires_sdk` diagnostic. Drafts append the same warnings
+to `validation.findings` after any configuration problems. These warnings do not block publication
+and do not indicate which SDKs are running. Publication checks the configuration again, not the
+draft's saved findings.
+
 ### Work behind the routes
 
 | Work | What it does | Reads | Writes |

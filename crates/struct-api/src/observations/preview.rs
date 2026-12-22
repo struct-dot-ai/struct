@@ -250,28 +250,7 @@ fn source_read(value: &Json) -> Result<Json, &'static str> {
         Json::Object(pairs) => {
             let keys: BTreeSet<&str> = pairs.iter().map(|(key, _)| key.as_str()).collect();
             if keys == BTreeSet::from(["root", "steps"]) {
-                if let (Some(Json::String(root)), Some(Json::Array(steps))) =
-                    (value.get("root"), value.get("steps"))
-                {
-                    let mut path = root.clone();
-                    for step in steps {
-                        let Json::Array(parts) = step else {
-                            return Err("a normalized read's step is not a pair");
-                        };
-                        let [Json::String(kind), Json::String(name)] = parts.as_slice() else {
-                            return Err("a normalized read's step is not a pair of names");
-                        };
-                        if kind == "stored" {
-                            path.push('.');
-                            path.push_str(name);
-                        } else if name.contains('\'') {
-                            path.push_str(&format!("[\"{name}\"]"));
-                        } else {
-                            path.push_str(&format!("['{name}']"));
-                        }
-                    }
-                    return Ok(Json::String(path));
-                }
+                return super::definitions::restore_reads(value).map_err(|error| error.0);
             }
             if keys == BTreeSet::from(["literal"]) {
                 return Ok(value.clone());
@@ -1406,6 +1385,7 @@ impl Observations {
         Ok(CompiledDocument {
             identity,
             observations,
+            warnings: Vec::new(),
         })
     }
 
@@ -1652,6 +1632,32 @@ mod tests {
             source.text(),
             r#"{"capture":{"a":{"read":"args.user[\"it's\"]['id']"}},"when":{"literal":{"root":"x","steps":[]}}}"#
         );
+    }
+
+    #[test]
+    fn preview_recompiles_index_steps_in_captures_and_conditions() {
+        use super::super::compiler::compile;
+        let compiled = compile(
+            br#"{"version":"0.1.0","runtime":"python","observations":[{"id":"first",
+                "description":"First result","versions":[{"definition":{
+                "target":{"module":"m","symbol":"f"},"at":{"event":"return"},
+                "capture":{"item":{"read":"result[0].id","type":"int"}},
+                "when":{"present":{"path":"result[1]['0']"}},
+                "emit":{"event":{"name":"done"}}}}]}]}"#,
+        )
+        .unwrap();
+        let version = &compiled.observations[0].versions[0];
+        let (copy, _, _) = built(
+            &[one_change("first", &[&version.definition_id])],
+            &[(version.definition_id.clone(), version.artifact_json.clone())].into(),
+        );
+        let document = &copy.documents[0].1;
+        assert!(document.contains("result[0].id"));
+        assert!(document.contains("result[1]['0']"));
+        let counters = compile(document.as_bytes()).unwrap();
+        assert!(counters.observations[0].versions[0]
+            .artifact_json
+            .contains("read:index-step"));
     }
 
     #[test]

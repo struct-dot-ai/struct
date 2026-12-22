@@ -146,6 +146,75 @@ impl Server {
 }
 
 #[tokio::test]
+async fn indexed_versions_warn_during_authoring_without_blocking_publication() {
+    let server = Server::start().await;
+    let mut document: Value = serde_json::from_str(DOCUMENT).unwrap();
+    let versions = document["observations"][0]["versions"]
+        .as_array_mut()
+        .unwrap();
+    let mut indexed = versions[0].clone();
+    indexed["definition"]["capture"]["status"]["read"] = json!("result[0].id");
+    versions[0]["definition"]["capture"]["status"]["read"] = json!("result['0']");
+    versions.push(indexed);
+    let (status, validated) = server
+        .json(
+            "POST",
+            "/api/observations/validate",
+            &server.admin,
+            Some(json!({"document": document.to_string()})),
+        )
+        .await;
+    assert_eq!(status, 200, "{validated}");
+    assert_eq!(validated["valid"], true, "{validated}");
+    let warnings = validated["diagnostics"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"], "index_step_requires_sdk");
+    assert_eq!(warnings[0]["path"], "/observations/0/versions/1/definition");
+    assert!(warnings[0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("job.done version 2"));
+
+    let (status, draft) = server.json(
+        "POST", "/api/observations/drafts", &server.admin,
+        Some(json!({"serviceName":"checkout", "environment":"production", "target":{"kind":"baseline"},
+            "expectedTargetRevision":0, "document":document.to_string(),
+            "operations":[{"kind":"addObservation", "observationId":"job.done"}]})),
+    ).await;
+    assert_eq!(status, 201, "{draft}");
+    let findings = &draft["validation"]["findings"];
+    assert_eq!(
+        findings,
+        &json!([{"code":"index_step_requires_sdk", "observationId":"job.done",
+        "message":warnings[0]["message"]}])
+    );
+    let path = format!("/api/observations/drafts/{}", draft["id"].as_str().unwrap());
+    let (_, saved) = server.json("GET", &path, &server.admin, None).await;
+    assert_eq!(&saved["validation"]["findings"], findings);
+    let (status, receipt) = server
+        .json("POST", &format!("{path}/publish"), &server.admin, None)
+        .await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["publicationRevision"], 1);
+
+    let mut capable = CLIENT;
+    let capabilities = format!("{} read:index-step", CLIENT[2].1);
+    capable[2].1 = &capabilities;
+    let records = server.package_for(&capable).await;
+    assert_eq!(records, server.package_for(&CLIENT).await);
+    let indexed = records
+        .iter()
+        .find(|record| {
+            record["artifact"]["requirements"]["capabilities"] == json!(["read:index-step"])
+        })
+        .unwrap();
+    assert_eq!(
+        indexed["artifact"]["definition"]["capture"]["status"]["read"]["steps"],
+        json!([["index", 0], ["stored", "id"]])
+    );
+}
+
+#[tokio::test]
 async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
     let server = Server::start().await;
     let admin = server.admin.clone();
@@ -751,6 +820,10 @@ impl Server {
 
     /// The package records an SDK downloads for checkout in production.
     async fn package(&self) -> Vec<Value> {
+        self.package_for(&CLIENT).await
+    }
+
+    async fn package_for(&self, headers: &[(&str, &str)]) -> Vec<Value> {
         self.app.observations().unwrap().builder().drain().await;
         let (_, key) = self
             .json(
@@ -768,7 +841,7 @@ impl Server {
                 &format!("/api/observations/runtime/config?{pair}"),
                 &ingest,
                 None,
-                &CLIENT,
+                headers,
             )
             .await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
@@ -780,7 +853,7 @@ impl Server {
                 &format!("/api/observations/runtime/artifacts/{artifact_id}?{pair}"),
                 &ingest,
                 None,
-                &CLIENT,
+                headers,
             )
             .await;
         assert_eq!(status, 200);
