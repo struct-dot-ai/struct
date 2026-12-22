@@ -77,6 +77,22 @@ function getterOf(target: object | undefined, key: PropertyKey): ((this: unknown
 }
 
 const typedArrayPrototype = getPrototypeOfSaved(Uint8Array.prototype) as object;
+
+/**
+ * The prototypes a list position reads: plain arrays and the built-in typed arrays, never a
+ * subclass of either (its own methods or fields could stand for the elements).
+ */
+const listPrototypes: readonly object[] = (() => {
+  const found: object[] = [Array.prototype];
+  const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+    'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array'];
+  for (let i = 0; i < names.length; i++) {
+    const constructor = (globalThis as Record<string, unknown>)[names[i]];
+    const prototype = typeof constructor === 'function' ? (constructor as { prototype?: unknown }).prototype : undefined;
+    if (typeof prototype === 'object' && prototype !== null) found[found.length] = prototype;
+  }
+  return Object.freeze(found);
+})();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 const PromiseIntrinsic = Promise;
 const promisePrototypeIntrinsic = Promise.prototype;
@@ -117,6 +133,7 @@ export const saved = Object.freeze({
   keys: Object.keys,
   hasOwnProperty: Object.prototype.hasOwnProperty,
   isArray: Array.isArray,
+  listPrototypes,
   isAsyncFunction: types.isAsyncFunction,
   isProxy: types.isProxy,
   isMap: types.isMap,

@@ -186,6 +186,7 @@ export const CAPABILITIES = [
   'package:full',
   'capture:ordinary-functions',
   'remote-disable',
+  'read:index-step',
 ];
 /** Sent once the JS capture core started. */
 export const NATIVE_CAPABILITY = 'native:node-js';

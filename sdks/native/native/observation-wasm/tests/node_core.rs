@@ -35,6 +35,8 @@ enum Js {
     Str(String),
     Object(Vec<(String, Prop)>),
     Map(Vec<(String, Handle)>),
+    /// A plain array or built-in typed array: each slot a value, a getter, or a hole.
+    List(Vec<Option<Prop>>),
     Error {
         name: String,
         message: Option<String>,
@@ -96,6 +98,7 @@ impl Host for FakeHost {
             Js::Str(_) => Kind::String,
             Js::Object(_) => Kind::Object,
             Js::Map(_) => Kind::Map,
+            Js::List(_) => Kind::Array,
             Js::Error { .. } => Kind::Error,
             Js::Proxy => Kind::Proxy,
         }
@@ -148,6 +151,17 @@ impl Host for FakeHost {
                 .find(|(name, _)| name == key)
                 .map_or(MISSING, |(_, value)| *value),
             _ => MISSING,
+        }
+    }
+
+    fn list_element(&mut self, handle: Handle, index: u32) -> Handle {
+        match self.get(handle) {
+            Js::List(slots) => match slots.get(index as usize) {
+                Some(Some(Prop::Data(value))) => *value,
+                Some(Some(Prop::Getter)) => BLOCKED,
+                Some(None) | None => MISSING,
+            },
+            _ => BLOCKED,
         }
     }
 
@@ -839,6 +853,71 @@ fn a_proxy_result_reads_as_blocked() {
     assert_eq!(started["planner.mode"], json!({"state": "blocked_read"}));
     assert_eq!(started["planner.owner"], json!({"state": "blocked_read"}));
 }
+
+/// A list position reads an own element of a plain array or typed array: a hole or a position past
+/// the end is missing, a getter element or any other object (a `Map` here) blocked, and a number
+/// a type mismatch.
+#[test]
+fn a_list_position_reads_an_own_element_and_blocks_anything_else() {
+    let definition = json!({
+        "target": {"module": MODULE, "symbol": SYMBOL},
+        "at": {"event": "return"},
+        "capture": {
+            "first": {"read": "result[0].id", "type": "int"},
+            "hole": {"read": "result[1]", "type": "int"},
+            "getter": {"read": "result[2]", "type": "int"},
+            "past": {"read": "result[9]", "type": "int"},
+            "map": {"read": "args['options'][0]", "type": "int"},
+            "number": {"read": "args['limit'][0]", "type": "int"},
+        },
+        "emit": {"event": {"name": "planner.run.positions", "severity": "info", "attributes": {
+            "first": {"field": "first"}, "hole": {"field": "hole"}, "getter": {"field": "getter"},
+            "past": {"field": "past"}, "map": {"field": "map"}, "number": {"field": "number"},
+        }}},
+    });
+    let record = record(&definition).unwrap();
+    assert_eq!(
+        record["artifact"]["requirements"]["capabilities"],
+        json!(["read:index-step"])
+    );
+    let mut core = Core::new();
+    core.configure(
+        &mut FakeHost::new(),
+        br#"{"resource": [["service.name", "planner"]]}"#,
+    )
+    .unwrap();
+    core.load_artifact("obs_positions", record.to_string().as_bytes())
+        .unwrap();
+    let module = core
+        .register_module(MODULE, &sites(json!(["limit", "options"]), "method"))
+        .unwrap();
+    let mut host = FakeHost::new();
+    let limit = host.add(Js::Number(7.0));
+    let zero = host.add(Js::Number(0.0));
+    let options = host.add(Js::Map(vec![("0".to_owned(), zero)]));
+    let id = host.add(Js::Number(42.0));
+    let item = host.add(Js::Object(vec![("id".to_owned(), Prop::Data(id))]));
+    let result = host.add(Js::List(vec![
+        Some(Prop::Data(item)),
+        None,
+        Some(Prop::Getter),
+    ]));
+    let plan = core.plan_refs(module)[1];
+    assert_ne!(plan, 0);
+    let token = core.on_enter(&mut host, proof(), plan, UNDEFINED_THIS, &[limit, options]);
+    core.on_exit(&mut host, proof(), token, Exit::Return, result);
+    let batch = core.drain(1 << 20).unwrap().expect("a batch");
+    let decoded = decode_batch(&batch, &[record]).unwrap();
+    let fields = &decoded["events"][0]["fields"];
+    assert_eq!(fields["first"], json!({"int": "42"}));
+    assert_eq!(fields["hole"], json!({"state": "missing"}));
+    assert_eq!(fields["getter"], json!({"state": "blocked_read"}));
+    assert_eq!(fields["past"], json!({"state": "missing"}));
+    assert_eq!(fields["map"], json!({"state": "blocked_read"}));
+    assert_eq!(fields["number"], json!({"state": "type_mismatch"}));
+}
+
+const UNDEFINED_THIS: Handle = 0;
 
 #[test]
 fn options_are_set_once_and_a_module_lists_each_symbol_once() {

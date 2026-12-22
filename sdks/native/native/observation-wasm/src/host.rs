@@ -99,9 +99,10 @@ pub enum ErrorField {
     Blocked,
 }
 
-/// The guard runtime, as the core reads it. Handles the core gets back from `own_data_property`
-/// and `map_get_string_key` are the core's to `release`; the runtime owns the handles it passes
-/// in (`this`, the arguments, the returned or thrown value) and releases them itself.
+/// The guard runtime, as the core reads it. Handles the core gets back from `own_data_property`,
+/// `map_get_string_key` and `list_element` are the core's to `release`; the runtime owns the
+/// handles it passes in (`this`, the arguments, the returned or thrown value) and releases them
+/// itself.
 pub trait Host {
     fn value_kind(&mut self, handle: Handle) -> Kind;
     fn read_number(&mut self, handle: Handle) -> f64;
@@ -114,6 +115,10 @@ pub trait Host {
     fn own_data_property(&mut self, handle: Handle, key: &str) -> Handle;
     /// A `Map`'s entry under a string key: a new handle, [`MISSING`] or [`BLOCKED`].
     fn map_get_string_key(&mut self, handle: Handle, key: &str) -> Handle;
+    /// An own data element of a plain `Array` or built-in typed array: a new handle, [`MISSING`]
+    /// for a hole or a position past the end, or [`BLOCKED`] for any other object, a subclass of
+    /// either, or an accessor element.
+    fn list_element(&mut self, handle: Handle, index: u32) -> Handle;
     fn error_field(&mut self, handle: Handle, field: ErrorFieldName, out: &mut [u8]) -> ErrorField;
     /// Nanoseconds on a monotonic clock (`process.hrtime.bigint()`).
     fn now_mono_ns(&mut self) -> u64;

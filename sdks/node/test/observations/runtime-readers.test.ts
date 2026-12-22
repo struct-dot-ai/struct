@@ -17,6 +17,7 @@ import {
   LIMIT,
   LongText,
   MISMATCH,
+  MISMATCH_STEP,
   MISSING,
   type Root,
   type Scope,
@@ -143,6 +144,66 @@ describe('value reads', () => {
     expect(mapEntry({ k: 'v' }, 'k')).toBe('v');
     // A stored step never reads a Map entry.
     expect(property(new Map([['k', 'v']]), 'k')).toBe(MISSING);
+  });
+
+  it('reads list positions only from own data elements of plain arrays and built-in typed arrays', () => {
+    const at = (value: unknown, index: number): unknown => compilePath(ARG, [{ index: true, at: index }])(scope([value]));
+    const items = [{ id: 'first' }, 'second'];
+    expect(at(items, 0)).toEqual({ id: 'first' });
+    expect(compilePath(ARG, [{ index: true, at: 0 }, { name: 'id', keyed: false }])(scope([items]))).toBe('first');
+    expect(at(items, 1)).toBe('second');
+    expect(at(items, 2)).toBe(MISSING);
+    expect(at(items, 2147483647)).toBe(MISSING);
+    // A hole, and an element holding undefined, read as missing; nothing is inherited.
+    const sparse: unknown[] = [];
+    sparse[3] = 'set';
+    expect(at(sparse, 0)).toBe(MISSING);
+    expect(at([undefined], 0)).toBe(MISSING);
+    Reflect.defineProperty(Array.prototype, '5', {
+      configurable: true,
+      get() {
+        touch();
+        return 'inherited';
+      },
+    });
+    try {
+      expect(at([], 5)).toBe(MISSING);
+    } finally {
+      delete (Array.prototype as unknown as Record<string, unknown>)['5'];
+    }
+    // An element defined with a getter is never called.
+    const withGetter: unknown[] = [];
+    Reflect.defineProperty(withGetter, '0', { enumerable: true, get: () => (touch(), 'never') });
+    expect(at(withGetter, 0)).toBe(BLOCKED);
+    // Typed arrays read their elements; past the end or a detached buffer reads as missing.
+    expect(at(new Uint8Array([7, 8]), 1)).toBe(8);
+    expect(at(new Float64Array([1.5]), 0)).toBe(1.5);
+    expect(at(new BigInt64Array([5n]), 0)).toBe(5n);
+    expect(at(new Int32Array(1), 1)).toBe(MISSING);
+    const detached = new Uint8Array(new ArrayBuffer(4));
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    expect(at(detached, 0)).toBe(MISSING);
+    // Subclasses, Proxies, Maps, Sets, iterators, arguments and plain objects are blocked.
+    class Items extends Array<unknown> {}
+    expect(at(Items.from([1]), 0)).toBe(BLOCKED);
+    expect(at(Buffer.from([1]), 0)).toBe(BLOCKED);
+    expect(at(trapped([1]), 0)).toBe(BLOCKED);
+    expect(at(new Map([[0, 'zero']]), 0)).toBe(BLOCKED);
+    expect(at(new Set([1]), 0)).toBe(BLOCKED);
+    expect(at([1][Symbol.iterator](), 0)).toBe(BLOCKED);
+    expect(at((function (..._: unknown[]) {
+      // eslint-disable-next-line prefer-rest-params
+      return arguments;
+    })(1), 0)).toBe(BLOCKED);
+    expect(at({ 0: 'zero' }, 0)).toBe(BLOCKED);
+    expect(at(WITHHELD, 0)).toBe(BLOCKED);
+    // Primitives: null and undefined are missing, the rest a mismatch.
+    expect(at(null, 0)).toBe(MISSING);
+    expect(at(undefined, 0)).toBe(MISSING);
+    expect(at('text', 0)).toBe(MISMATCH_STEP);
+    expect(at(3, 0)).toBe(MISMATCH_STEP);
+    // A quoted '0' is still a key step, which reads an array's own element by name.
+    expect(property(items, '0')).toEqual({ id: 'first' });
   });
 
   it('never coerces: objects with toString, valueOf and Symbol.toPrimitive are not strings, numbers or booleans', () => {

@@ -829,7 +829,7 @@ describe('Observations runtime', () => {
     expect(config.headers['x-struct-client']).toBe('struct-sdk-node/0.0.0-dev.1');
     expect(config.headers['x-struct-native']).toBe('struct-observation-js/0.0.0-dev.1; module=0.0.0-dev.1');
     expect(String(config.headers['x-struct-capabilities']).split(' ')).toEqual(
-      expect.arrayContaining(['config:struct-config/1', 'artifact:sil-definition/1', 'native:node-js', 'remote-disable'])
+      expect.arrayContaining(['config:struct-config/1', 'artifact:sil-definition/1', 'native:node-js', 'remote-disable', 'read:index-step'])
     );
     const batch = api.requests.find((r) => r.path === '/v1/observations/batches')!;
     expect(batch.headers['content-encoding']).toBe('gzip');
@@ -935,6 +935,65 @@ describe('Observations runtime', () => {
       ...(item.event.startsWith('promise.strict.') ? { receiver: { state: 'missing' } } : {}),
     });
     expect(runtime.retained()).toEqual({ invocations: 0, frames: 0 });
+  });
+
+  it('reads list positions, and skips a definition needing a capability or step shape it lacks for the next version', async () => {
+    const file = 'src/positions.ts';
+    const source = `
+      export function rows(kind) {
+        if (kind === 'typed') return new Uint16Array([3, 4]);
+        return [{ id: 42 }, , 'x'];
+      }
+    `;
+    const target = { module: '@acme/agent/' + file, symbol: 'rows' };
+    const definition = (name: string, capture: Record<string, unknown>) => ({
+      target, at: { event: 'return' }, capture,
+      emit: event(name, Object.fromEntries(Object.keys(capture).map(field => [field, field]))),
+    });
+    const compiled = compile([
+      { observation: 'positions', definition: definition('rows.positions', {
+        first: { read: 'result[0].id', type: 'int' }, second: { read: 'result[1]', type: 'int' }, keyed: { read: "result['0']", type: 'int' },
+      }) },
+      { observation: 'future', definition: definition('rows.future', { first: { read: 'result[0]', type: 'int' } }) },
+      { observation: 'negative', definition: definition('rows.negative', { first: { read: 'result[0]', type: 'int' } }) },
+      { observation: 'text_index', definition: definition('rows.text_index', { first: { read: 'result[0]', type: 'int' } }) },
+      { observation: 'args_index', definition: definition('rows.args_index', { kind: { read: "args['kind']", type: 'string' } }) },
+      { observation: 'fallback', definition: definition('rows.fallback', { kind: { read: "args['kind']", type: 'string' } }) },
+    ]);
+    const artifact = (observation: string) => compiled.find(item => item.observation === observation)!.record.artifact as unknown as {
+      requirements: Record<string, unknown>; definition: { capture: Record<string, { read: { steps: unknown[] } }> };
+    };
+    expect(artifact('positions').requirements.capabilities).toEqual(['read:index-step']);
+    expect(artifact('positions').definition.capture.first.read).toEqual({ root: 'result', steps: [['index', 0], ['stored', 'id']] });
+    expect(artifact('positions').definition.capture.keyed.read).toEqual({ root: 'result', steps: [['key', '0']] });
+    expect(artifact('fallback').requirements.capabilities).toBeUndefined();
+    artifact('future').requirements.capabilities = ['read:index-step', 'read:future-step'];
+    artifact('negative').definition.capture.first.read.steps = [['index', -1]];
+    artifact('text_index').definition.capture.first.read.steps = [['index', '0']];
+    artifact('args_index').definition.capture.kind.read.steps = [['index', 0]];
+    const fallback = artifact('fallback') as unknown as { definition_id: string };
+    const offers = (id: string) => ({ id, definitions: [(artifact(id) as unknown as { definition_id: string }).definition_id, fallback.definition_id] });
+    api.serve(compiled, [
+      { id: 'positions', definitions: [(artifact('positions') as unknown as { definition_id: string }).definition_id] },
+      offers('future'), offers('negative'), offers('text_index'), offers('args_index'),
+    ]);
+    const { runtime, health } = await start();
+    const { rows } = evaluate(guard(source, file).code, file);
+    await runtime.pollNow();
+    rows('plain');
+    rows('typed');
+    await runtime.forceFlush();
+    const events = api.batches.flatMap(batch => decode(batch, compiled));
+    const positions = events.filter(item => item.event === 'rows.positions').map(item => item.fields);
+    expect(positions).toEqual([
+      { first: { int: '42' }, second: { state: 'missing' }, keyed: { state: 'type_mismatch' } },
+      { first: { state: 'type_mismatch' }, second: { int: '4' }, keyed: { int: '3' } },
+    ]);
+    // Each Observation whose newer definition this release can't run falls back to the older one.
+    expect(events.filter(item => item.event === 'rows.fallback')).toHaveLength(8);
+    expect(events.some(item => ['rows.future', 'rows.negative', 'rows.text_index', 'rows.args_index'].includes(item.event))).toBe(false);
+    runtime.tickNow();
+    expect(health.records.filter(record => record.key.startsWith('binding:'))).toEqual([]);
   });
 
   it('reports nothing for a pending async ending whose Observation was withdrawn meanwhile', async () => {

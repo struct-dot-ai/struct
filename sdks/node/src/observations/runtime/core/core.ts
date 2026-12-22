@@ -65,6 +65,7 @@ import {
   WITHHELD,
   compileCondition,
   compilePath,
+  type PathStep,
   typed,
 } from './values.js';
 
@@ -474,6 +475,10 @@ interface Checked {
   site: number;
 }
 
+/** The `requirements.capabilities` a definition may name: each one this release reads. */
+export const READ_CAPABILITIES: Record<string, true | undefined> = { __proto__: null, 'read:index-step': true } as unknown as Record<string, true | undefined>;
+/** The largest list position a read may name. */
+const MAX_INDEX = 2147483647;
 const UNREADABLE: Checked = { state: 'incompatible', code: 'install_failed', detail: "the definition couldn't be checked", module: -1, site: -1 };
 const SUPPORTED_POINTS = { __proto__: null, enter: true, return: true, unwind: true } as unknown as Record<string, boolean | undefined>;
 const INTERIOR_EVENTS = { __proto__: null, except: true, before: true, after: true, location: true } as unknown as Record<string, boolean | undefined>;
@@ -2248,6 +2253,15 @@ export class Core {
     // An artifact that names no runtime is Python's.
     const runsOn = runtime ?? 'python';
     if (runsOn !== 'node') return incompatible('unsupported_capability', `the definition is for runtime ${runsOn}, not node`);
+    const needs = isRecord(requirements) ? requirements.capabilities : undefined;
+    if (needs !== undefined) {
+      if (!saved.isArray(needs)) return UNREADABLE;
+      for (let i = 0; i < needs.length; i++) {
+        const need: unknown = needs[i];
+        if (typeof need !== 'string') return UNREADABLE;
+        if (READ_CAPABILITIES[need] !== true) return incompatible('unsupported_capability', `the definition needs ${need}, which this release doesn't have`);
+      }
+    }
     const points = isRecord(requirements) ? list(requirements.points) : [];
     let interior = false;
     let unsupported: unknown = null;
@@ -2427,13 +2441,21 @@ export class Core {
         const steps = list(read.steps);
         const key = cachePaths ? toJson([read.root, steps]) : '';
         if (cachePaths && paths[key] !== undefined) return paths[key];
-        const first = steps.length > 0 ? text((steps[0] as unknown[])[1]) : null;
+        const firstPair = steps.length > 0 ? list(steps[0]) : null;
+        const first = firstPair === null || firstPair[0] === 'index' ? null : text(firstPair[1]);
+        if (firstPair !== null && first === null && (read.root === 'args' || read.root === 'start' || read.root === 'exception')) refused('invalid_plan');
         const root = rootFor(read.root as string, first, event);
         if (steps.length - root.skip > 4) return refused('invalid_plan');
-        const path: { name: string; keyed: boolean }[] = [];
+        const path: PathStep[] = [];
         for (let s = root.skip; s < steps.length; s++) {
           const pair = list(steps[s]);
           const stepKind = text(pair[0]);
+          if (stepKind === 'index') {
+            const at = pair[1];
+            if (typeof at !== 'number' || !saved.numberIsSafeInteger(at) || at < 0 || at > MAX_INDEX) refused('invalid_plan');
+            append(path, { index: true, at: at as number });
+            continue;
+          }
           if (stepKind !== 'key' && stepKind !== 'stored') refused('invalid_plan');
           append(path, { name: text(pair[1]), keyed: stepKind === 'key' });
         }
