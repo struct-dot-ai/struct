@@ -443,8 +443,14 @@ pub fn calls_definition(
     Ok(copy)
 }
 
-/// The `args` and `locals` names `value`'s normalized reads start with, as an SDK binds them.
-fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<(&'a str, &'a str)>) {
+/// A name or capability the SDK needs to bind a normalized read.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Binding<'a> {
+    Name(&'a str, &'a str),
+    IndexStep,
+}
+
+fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<Binding<'a>>) {
     match value {
         Json::Array(items) => items.iter().for_each(|item| bindings(item, names)),
         Json::Object(pairs) => {
@@ -454,7 +460,14 @@ fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<(&'a str, &'a str)>) {
                 if root == "args" || root == "locals" {
                     if let Some(Json::Array(first)) = steps.first() {
                         if let [_, Json::String(name)] = first.as_slice() {
-                            names.insert((root.as_str(), name.as_str()));
+                            names.insert(Binding::Name(root, name));
+                        }
+                    }
+                }
+                for step in steps {
+                    if let Json::Array(pair) = step {
+                        if matches!(pair.first(), Some(Json::String(kind)) if kind == "index") {
+                            names.insert(Binding::IndexStep);
                         }
                     }
                 }
@@ -466,11 +479,10 @@ fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<(&'a str, &'a str)>) {
     }
 }
 
-/// Whether a version's call counter needs the same arguments and locals as its counting copy. An
+/// Whether a call counter needs the same arguments, locals and read capabilities as its copy. An
 /// SDK installs a version only on a function that has every argument and local the version reads,
 /// conditions included, and otherwise falls back to the next version. A call counter drops the
-/// conditions, so it selects the same function only if its captures read every name its conditions
-/// read.
+/// conditions, so its captures must preserve their binding requirements.
 pub fn calls_bind_alike(definition: &Json, action_paths: &[String]) -> bool {
     let start = member(definition, "start").filter(|start| matches!(start, Json::Object(_)));
     let mut conditions: Vec<Json> = Vec::new();
@@ -759,7 +771,7 @@ impl CopyBuilder {
             // zero, so positive matches still show counted and zero matches unknown. A version's `on` rules can read arguments that decide which version
             // an SDK selects; without them the call counter could select another version's hook
             // than the copy, so an Observation with rules gets none, and neither does one whose
-            // conditions read an argument or local its captures don't.
+            // conditions need a binding its captures don't.
             let description = format!("Calls of {source}");
             if !ruled
                 && alike
@@ -1635,6 +1647,37 @@ mod tests {
     }
 
     #[test]
+    fn a_condition_only_index_can_change_the_selected_hook() {
+        let compiled = super::super::compiler::compile(
+            br#"{"version":"0.1.0","runtime":"node","observations":[{"id":"rows",
+                "description":"First row","versions":[
+                {"definition":{"target":{"module":"jobs/src/run.js","symbol":"f"},
+                "at":{"event":"return"},"when":{"present":{"path":"result[0]"}},
+                "emit":{"event":{"name":"done"}}}},
+                {"definition":{"target":{"module":"jobs/src/run.js","symbol":"g"},
+                "at":{"event":"return"},"emit":{"event":{"name":"done"}}}}]}]}"#,
+        )
+        .unwrap();
+        let versions = &compiled.observations[0].versions;
+        let artifacts = versions
+            .iter()
+            .map(|v| (v.definition_id.clone(), v.artifact_json.clone()))
+            .collect();
+        let (copy, _, slots) = built(
+            &[one_change(
+                "rows",
+                &[&versions[0].definition_id, &versions[1].definition_id],
+            )],
+            &artifacts,
+        );
+        assert_eq!(slots, 1);
+        assert_eq!(copy.runtimes.len(), 1);
+        assert_eq!(copy.runtimes[0].1, ["node", "node"]);
+        assert!(copy.documents[0].1.contains("result[0]"));
+        assert!(!copy.documents[0].1.contains("observation_preview.calls"));
+    }
+
+    #[test]
     fn preview_recompiles_index_steps_in_captures_and_conditions() {
         use super::super::compiler::compile;
         let compiled = compile(
@@ -1652,6 +1695,7 @@ mod tests {
             &[(version.definition_id.clone(), version.artifact_json.clone())].into(),
         );
         let document = &copy.documents[0].1;
+        assert!(document.contains("observation_preview.calls"));
         assert!(document.contains("result[0].id"));
         assert!(document.contains("result[1]['0']"));
         let counters = compile(document.as_bytes()).unwrap();

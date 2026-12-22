@@ -127,6 +127,8 @@ The preview leaves the call counter out, and the copy counts as before, when:
   (`args['name']`, `locals['name']`) that none of its captures reads. An SDK installs a version
   only on a function that has every argument and local the version reads, and otherwise selects
   the next version, so a call counter without the condition could bind a function the copy skips;
+- a version uses list positions only in conditions. Dropping those conditions removes the
+  `read:index-step` requirement, so an older SDK could select a different hook for the call counter;
 - the compiler refuses it, for example when its generated definition passes 32 KiB of compact
   JSON: its label is 26 characters longer than the copy's, which can push an otherwise
   identical definition over the limit.

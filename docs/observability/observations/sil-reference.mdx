@@ -71,9 +71,9 @@ A `read` is a safe path, never an arbitrary expression (no function calls, opera
 
 To read the first item, use `result[0]`. You can continue the path, as in `args['rows'][0].id`. Each position counts as one step. Use decimal digits from `0` to `2147483647` without leading zeros. Negative positions, slices and expressions are invalid. `['0']` is still a string key, not a position.
 
-Positions work on built-in Python lists and tuples and Node.js arrays and typed arrays, not subclasses, maps or iterators. Missing slots and out-of-range positions are missing values. Reading a position never invokes getters or proxy traps.
+Positions work on built-in Python lists and tuples, not subclasses, maps or iterators. Out-of-range positions are missing values. The compiler accepts Node.js position reads, but Node runtime support is pending. Use positions only with an SDK that implements and advertises `read:index-step`.
 
-Use SDKs that report `read:index-step`. The `index_step_requires_sdk` warning at validation and drafting is a reminder to check support, not a check of your running SDKs. Upgrade before using positions on a service:
+The `index_step_requires_sdk` warning at validation and drafting is a reminder to check support, not a check of your running SDKs. Older releases handle positions differently:
 
 - Python SDK 0.5.34 with native 0.2.5 reports `invalid_plan` in health and skips the Observation if it selects an indexed version, even when another version could work.
 - Node SDK 0.5.5 tries the next version and reports `unsupported_capability` if no version works.
