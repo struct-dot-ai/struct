@@ -1,0 +1,26 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "job.trace",
+      "description": "Traces a job with an empty update on return.",
+      "versions": [
+        {
+          "definition": {
+            "target": {"module": "acme.jobs", "symbol": "run"},
+            "start": {"at": {"event": "enter"}},
+            "end": {"events": ["return", "unwind"]},
+            "emit": {"span": {"name": "job.run", "kind": "internal", "parent": "current"}},
+            "on": [
+              {
+                "at": {"event": "return"},
+                "emit": {"span_update": {"target": "observation", "attributes": {}}}
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
