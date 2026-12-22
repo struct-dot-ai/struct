@@ -20,6 +20,7 @@ use std::ops::Range;
 
 use sha2::{Digest, Sha256};
 
+use crate::event_times::EventTimes;
 use crate::native;
 use struct_observation_codec::format2::{
     AttributeView, Attributes, Completion, Header, LogInput, TraceInput,
@@ -1052,6 +1053,14 @@ impl InsertPlan {
         self.insert_inputs(index)
             .map(|i| record_day(inputs[i].event.time_unix_nano))
             .collect()
+    }
+
+    /// When the accepted events in one insert happened.
+    pub(crate) fn event_times(&self, inputs: &[LogInput<'_, '_>], index: usize) -> EventTimes {
+        EventTimes::of(
+            self.insert_inputs(index)
+                .map(|i| inputs[i].event.time_unix_nano),
+        )
     }
 
     /// Every input written, across every insert.

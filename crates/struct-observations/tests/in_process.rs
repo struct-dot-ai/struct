@@ -316,7 +316,10 @@ async fn serve(listener: TcpListener, stand: Stand) {
                         seeds.extend_from_slice(&stand.older_seeds.lock().unwrap());
                         seeds.join("\n")
                     }
-                } else if request.body.starts_with(b"SELECT DISTINCT hex(BatchSeed)") {
+                } else if request
+                    .target
+                    .contains("query=SELECT DISTINCT hex(BatchSeed)")
+                {
                     stand.older_seeds.lock().unwrap().join("\n")
                 } else if request.body.starts_with(b"SELECT DISTINCT Position") {
                     let mut positions = stand.positions.lock().unwrap();
@@ -3427,6 +3430,73 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
     within(consumer).await.unwrap();
 }
 
+/// A writer that forgets each seed but the newest as soon as it is stored.
+fn forgetting() -> Combine {
+    Combine {
+        retain: Duration::ZERO,
+        keep: 1,
+        ..waiting(Duration::from_millis(20))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_seed_is_looked_up_only_where_its_batchs_event_times_are_stored() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(&endpoint, source, combining(&endpoint, forgetting()));
+    for seed in [1, 2] {
+        let stored = sender
+            .send(seeded(seed, &[200]), 1_800_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(within(stored).await, Ok(()));
+    }
+    let lookups = |stand: &Stand| -> Vec<Request> {
+        stand
+            .received()
+            .into_iter()
+            .filter(|r| r.target.contains("query=SELECT DISTINCT hex(BatchSeed)"))
+            .collect()
+    };
+    let before = lookups(&stand).len();
+    stand
+        .older_seeds
+        .lock()
+        .unwrap()
+        .push(hex::encode_upper([7u8; 16]));
+    *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
+
+    // One event 40 days old and one current.
+    let old = BASE - 960 * HOUR;
+    let resent = sender
+        .send(from_service(7, "svc", &[old, BASE]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(resent).await, Ok(()));
+
+    let lookups = lookups(&stand);
+    assert_eq!(lookups.len(), before + 1);
+    let lookup = &lookups[before];
+    let within_slot = |from: u64| {
+        format!(
+            "(Timestamp >= fromUnixTimestamp64Nano({from}) \
+             AND Timestamp <= fromUnixTimestamp64Nano({}))",
+            from + 9_999_999_999
+        )
+    };
+    let expected = format!("WHERE ({} OR {})", within_slot(old), within_slot(BASE));
+    assert!(lookup.target.contains(&expected), "{}", lookup.target);
+    assert!(lookup.body.windows(16).any(|window| window == [7; 16]));
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        2,
+        "the resent batch is not inserted again"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
 /// The store suite supplies a fresh loopback ClickHouse with a random password.
 fn store_settings(prefix: &str) -> Settings {
     let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
@@ -3675,6 +3745,7 @@ fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::com
         count,
         positions,
         days: [BASE / 86_400_000_000_000].into_iter().collect(),
+        times: Default::default(),
         bytes: rows.len(),
         events: EventColumns::from_rowbinary(&EVENT_COLUMNS, &rows).unwrap(),
         held: None,
@@ -4847,6 +4918,66 @@ fn from_service(seed: u8, service: &'static str, times: &[u64]) -> Vec<u8> {
             .unwrap();
     }
     encoder.finish(&Trailer::default()).unwrap()
+}
+
+/// Batches resent after the writer has forgotten their seeds, before and after a restart: events
+/// from now, from hours ago, and from both 40 days ago and now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_batch_resent_after_its_seed_is_forgotten_is_stored_once_in_clickhouse() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let settings = store_settings("forgotten");
+    let admin = ClickHouse::new(settings.clone()).unwrap();
+    observation_tables(&admin).await;
+    let start = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_inserts(settings.clone(), 8)
+                .unwrap()
+                .combining(forgetting()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let batches = [
+        (111, from_service(111, "svc", &[BASE, BASE + 1])),
+        (112, from_service(112, "svc", &[BASE - 3 * HOUR])),
+        (113, from_service(113, "svc", &[BASE - 960 * HOUR, BASE])),
+    ];
+    let counts = [2, 1, 2];
+    let mut writer = start();
+    for round in 0..3_u8 {
+        if round == 2 {
+            writer = start();
+        }
+        // Newer batches push the last round's seeds out, and one is new in the same group.
+        for seed in [120 + round, 130 + round] {
+            store_typed(
+                writer.clone(),
+                from_service(seed, "svc", &[BASE]),
+                &[ONE_INT],
+            )
+            .await;
+        }
+        let fresh = (140 + round, from_service(140 + round, "svc", &[BASE]));
+        within(futures::future::join_all(
+            batches
+                .iter()
+                .chain([&fresh])
+                .map(|(_, batch)| store_typed(writer.clone(), batch.clone(), &[ONE_INT])),
+        ))
+        .await;
+        for ((seed, _), count) in batches.iter().zip(counts) {
+            assert_eq!(
+                stored_rows(&admin, *seed).await,
+                once_each(count),
+                "batch {seed} in round {round}"
+            );
+        }
+        assert_eq!(stored_rows(&admin, fresh.0).await, once_each(1));
+    }
+    admin
+        .select(&format!("DROP DATABASE {} SYNC", admin.database()))
+        .await
+        .unwrap();
 }
 
 /// A table whose key starts with a column the writer puts before the table's own: a combined

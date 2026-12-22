@@ -50,7 +50,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
-use crate::clickhouse::ClickHouse;
+use crate::clickhouse::{ClickHouse, SEEDS_TABLE};
+use crate::event_times::EventTimes;
 use crate::shared::{Elsewhere, SharedSeeds, Taken};
 use crate::typed;
 
@@ -111,6 +112,8 @@ pub struct Rows {
     pub positions: Vec<u16>,
     /// Distinct UTC days touched by these rows.
     pub days: std::collections::BTreeSet<u64>,
+    /// When its events happened: where rows an earlier copy stored would be.
+    pub times: EventTimes,
     /// The rows' length as RowBinary, without the `RowBinaryWithNamesAndTypes` header.
     pub bytes: usize,
     /// The rows, by column.
@@ -449,6 +452,7 @@ impl Combiner {
             count: positions.len(),
             positions,
             days: BTreeSet::new(),
+            times: EventTimes::default(),
             bytes: 0,
             events: crate::native::EventColumns::default(),
             held: Some(held),
@@ -579,25 +583,23 @@ async fn positions_for(clickhouse: &ClickHouse, seed: [u8; 16]) -> Result<HashSe
 /// Once the cache starts evicting, an acknowledged batch can still be among
 /// ClickHouse's newest writes. Commits and responses need not be in order,
 /// and a dropped duplicate can look like a successful write. Check the seeds
-/// together against the skipping index before constructing another group.
+/// together before constructing another group, only where the table holds these
+/// batches' event times: a resent batch has the same ones, however late it comes,
+/// so the read grows with the group's times and not with the table.
 async fn existing(clickhouse: &ClickHouse, jobs: &[Job]) -> Result<HashSet<[u8; 16]>, String> {
+    let query = format!(
+        "SELECT DISTINCT hex(BatchSeed) FROM `{}`.`{}` \
+         WHERE ({}) AND BatchSeed IN (SELECT seed FROM {SEEDS_TABLE}) FORMAT TSV",
+        clickhouse.database(),
+        typed::EVENTS,
+        EventTimes::union(jobs.iter().map(|job| &job.rows.times)).condition(),
+    );
+    let seeds: Vec<[u8; 16]> = jobs.iter().map(|job| job.rows.seed).collect();
     let mut found = HashSet::new();
-    for chunk in jobs.chunks(SEEDS_PER_COUNT) {
-        let list = chunk
-            .iter()
-            .map(|job| format!("unhex('{}')", hex::encode(job.rows.seed)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!(
-            "SELECT DISTINCT hex(BatchSeed) FROM `{}`.`{}` WHERE BatchSeed IN ({list}) FORMAT TSV",
-            clickhouse.database(),
-            typed::EVENTS
-        );
-        for line in clickhouse.select(&query).await?.lines() {
-            let mut seed = [0; 16];
-            hex::decode_to_slice(line, &mut seed).map_err(|e| e.to_string())?;
-            found.insert(seed);
-        }
+    for line in clickhouse.select_among(&query, &seeds).await?.lines() {
+        let mut seed = [0; 16];
+        hex::decode_to_slice(line, &mut seed).map_err(|e| e.to_string())?;
+        found.insert(seed);
     }
     Ok(found)
 }
