@@ -1,0 +1,198 @@
+---
+title: 'Pilot Struct alongside Datadog on Kubernetes'
+sidebarTitle: 'Kubernetes pilot'
+description: 'Compare a temporary copy from the Kubernetes Datadog Agent before moving telemetry and alerts to Struct.'
+---
+
+import { SetupPrompt } from '/snippets/setup-prompt.mdx';
+
+<Visibility for="humans">
+<div className="struct-human-content">
+
+<p>Start your <a href="/observability/datadog-migration">migration to Struct</a> with this pilot if your Node.js or Python service already uses the full Datadog Agent on Kubernetes. Keep Datadog tracing and paging while you verify a temporary copy in Struct.</p>
+
+<p>An Agent sends a copy of its own data, not just one service's. Start with an Agent group that sees only the pilot service and approved infrastructure data. Don't enable a copy on shared Agents to try out one service.</p>
+
+<SetupPrompt
+  prompt={
+    'Plan a one-service Kubernetes Datadog Agent pilot using https://docs.struct.ai/observability/instrumentation/datadog-kubernetes-pilot.md. Inspect the existing Agent scope, Datadog settings, data, and critical alerts first. Ask me to confirm which data and Struct workspace are approved before enabling anything. Keep credentials in the existing secret store, preserve Datadog tracing and its original destination, and verify both destinations and rollback. Do not disable the Datadog Agent or alerts as part of the pilot.'
+  }
+/>
+
+</div>
+</Visibility>
+
+<div className="struct-agent-content">
+
+Use this temporary copy to compare data before [moving telemetry and alerts to Struct](/observability/datadog-migration).
+Keep Datadog tracing your Node.js or Python service. Its Agent continues to send
+to your existing Datadog destination and sends a second copy to a Struct
+Collector in the same cluster. The Collector forwards that copy to Struct. No
+application code change or Struct SDK install is needed for this pilot.
+
+## 1. Pick one service and record your baseline
+
+- Use the full Datadog Agent on Kubernetes. Start with the combination tested
+  for this guide: Datadog Agent **7.86.0** and [Struct Collector **v0.166.0-1**](https://github.com/struct-dot-ai/struct-otel-collector/releases/tag/v0.166.0-1).
+  The tests used Node.js `dd-trace` 6.27.0 and Python `ddtrace` 4.17.2. Check
+  your versions and Agent layout in a test environment before expanding.
+- Use an existing test cluster or Agent group that receives only the pilot
+  application's traffic. **The extra destinations apply to the entire Agent,
+  not one Kubernetes namespace or service.** Review all the traces, logs,
+  integration metrics and tags in that scope, not just what you plan to look
+  at. If another application shares those Agents, or if other collected data
+  isn't approved, don't enable the copy there. Choosing a service name in
+  Struct won't stop data from being sent.
+- Confirm the intended Struct workspace and environment, who may view the data,
+  and which signals may be copied. Check whether the same events already reach
+  Struct through another exporter. Don't turn on a second route for the same
+  events in this pilot.
+- Save the current Agent deployment configuration and version so you can restore
+  it. Keep your original Datadog endpoint, credentials, collection settings,
+  sampling, and alerts. This recipe assumes the Agent does not already have
+  other additional destinations. For the log copy, the original Agent must
+  already send logs over HTTP. Do not change its primary log transport as part
+  of this pilot.
+
+For each service, write down what Datadog receives today:
+
+| Signal | What to record |
+| --- | --- |
+| Traces | A normal request, a safe error case, trace and span IDs for samples, service and environment names, trace sampling, and any filters that use operation or dependency names. Note reliance on Datadog APM statistics. |
+| Logs | Sources, levels, a safe test marker, service names, trace links, and any Datadog parsing, redaction or remapping your team relies on. |
+| Metrics | Names, units, tags, expected values, and types: for example, a DogStatsD count and a gauge. Include integration metrics, not just app metrics. |
+| Dashboards and alerts | The owner, query, tags, time window, thresholds, what should happen on missing data or recovery, and who gets notified. Mark which items are critical. |
+
+Before adding the copy, run known requests. Save their status codes and expected
+response values, error rate, usual and slow response times, and the matching data
+in Datadog. Agree up front on the acceptable range for normal variation and the
+resources you can spare. Track application CPU and memory separately from the
+Agent's CPU, memory and network use and the Collector's CPU, memory and disk
+queue. Copying is outside the app, but it adds work to the Agent and Collector.
+
+## 2. Start the Collector and add the copy
+
+1. Follow the pinned Collector's [Kubernetes Deployment and Service example](https://github.com/struct-dot-ai/struct-otel-collector/blob/v0.166.0-1/README.md#1-run-the-collector).
+   Use `docker.io/structai/struct-otel-collector:0.166.0-1`, both config
+   files shown in the example, and two replicas. Supply the approved
+   [Struct Telemetry only key](/observability/instrumentation#create-an-ingest-key)
+   through the Collector's Kubernetes Secret, not through the Datadog Agent.
+2. Wait until both Collector pods are ready and the Service has both endpoints.
+   Use a private Service on port `8226`; do not expose it to the internet. The
+   receiver does not check API keys. Confirm that the intended Agent pods can
+   reach it and that an unapproved pod cannot, using the cluster's network
+   controls. A private Service address alone doesn't restrict which pods can
+   reach it.
+3. Add only the approved signals to the Agent. Use the release's
+   [Agent settings](https://github.com/struct-dot-ai/struct-otel-collector/blob/v0.166.0-1/README.md#2-point-the-agent-at-it)
+   with your Collector Service address; copy the field names and formats as
+   shown. In the Datadog Helm chart, merge them into the existing `datadog.env`
+   list. Keep the primary Datadog destinations exactly as they were. In the
+   copy settings, `struct` is a placeholder API key. Don't put either real
+   key in those settings.
+
+   | Signal | Settings to check on the running Agent |
+   | --- | --- |
+   | Metrics | `DD_ADDITIONAL_ENDPOINTS` points at the Collector. |
+   | Logs | `DD_LOGS_CONFIG_FORCE_USE_HTTP=true`; `DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS` adds the Collector with `is_reliable: false`. This copy can drop logs rather than wait for the receiver. |
+   | Traces | `DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100` and `DD_APM_ADDITIONAL_ENDPOINTS` pointing at the Collector. Set the connection limit before or with the trace copy, never after it. |
+
+   If copying all three, check logs and metrics first. Add the trace copy only
+   after checking the trace settings and rehearsing a stopped receiver and a
+   receiver that accepts a connection but doesn't answer. Keep the Collector
+   close to the Agent; don't point the Agent at a public or distant address.
+
+At 400 spans per second across the tested apps, the larger connection limit
+kept Datadog's data complete through the tested Kubernetes outages. It is not
+isolation: higher rates or larger batches can still fill the Agent's shared
+trace sender, delay the primary path, and make it drop Datadog spans. Rehearse
+at the pilot's busy traffic level in a safe test environment. Struct can still
+miss records or receive some twice during a slowdown or after an outage. The
+example's disk queue is limited, and its contents don't survive deletion of the
+Collector pod. This setup does not import historical data.
+
+## 3. Check both destinations before expanding
+
+Repeat the same requests after the rollout. Compare replies, errors, typical
+and slow response times, and the Agent's health against the baseline. In
+Datadog, check recent traces, logs, metrics and critical monitor queries for
+drops, unexpected repeats or delay. With trace sampling, compare the traces
+the Agent kept and use request totals from a source that counts every request.
+Separate differences in sampling from missing copies.
+
+Use [Struct's signal verification](/observability/instrumentation#verify-instrumentation)
+in the intended workspace. After one full Agent and Collector send cycle,
+look for the test records in the same time window. An accepted upload is not
+proof they can be queried. Check each enabled signal and its service and
+environment labels:
+
+- **Traces:** Match spans from the same run in both destinations by trace and
+  span ID, then check parent IDs and error status. Record the actual span
+  names and service and environment labels in Struct. The Collector can
+  rename spans: `http.request` can become `POST /orders`, and a database span
+  can take its query summary as its name. The Datadog resource is separate,
+  in `dd.span.Resource`. Check that each dashboard or alert that filters or
+  groups by a span name or service finds the intended records in Struct.
+  The copy does not include traces the Agent discarded, Datadog's APM
+  statistics, or span type and host details. A Python child span's special
+  service can be a span attribute rather than the service it appears under.
+  A Node.js child span can lose that special name. Don't use the copy for a
+  required service split until you've verified it.
+- **Logs:** Check the body, severity, service and links to kept traces for your
+  log formats. Datadog's hosted parsers and remappers don't run on the copy.
+  If you rely on those pipelines to remove sensitive fields before storage,
+  don't enable the log copy until you have verified the approved data at the
+  Agent output.
+- **Custom metrics:** The preset copies what the Agent sends, not the raw
+  DogStatsD messages. A count arrives as the increment for a bucket. Add the
+  increments across matching buckets and tags; Datadog may display a per-second
+  rate instead. Gauges are values.
+  Sets arrive as gauges that count distinct values in a bucket. DogStatsD
+  histograms are separate aggregate series, not the original samples.
+  Distributions arrive as exponential histograms. Compare known inputs and
+  aggregates and check each alert query you need. Don't assume identical
+  percentile results or identical metric names. A metric without a service tag
+  can show under `unknown_service`. The preset leaves out metric names with
+  prefixes such as `datadog.`, `system.` and `ntp.` by default, even if you
+  created a custom metric with that prefix. Other integration metrics can
+  still be copied.
+
+If you see `405` on `/intake/` for this destination, that's the unsupported
+host metadata call, not proof that traces, logs or metrics failed. Still check
+each signal and investigate other errors or missing data.
+
+## 4. Stop, roll back, or expand
+
+Stop if you see out-of-scope data, wrong replies, new errors, slower responses
+beyond your agreed range, unexpected gaps or repeats in Datadog, or Agent or
+Collector resource pressure. Also stop expanding if Struct misses an expected
+signal or can't reproduce a critical query.
+
+To roll back, restore the affected Agent group's saved settings through its
+normal deployment process. Remove the added copy destinations and restore any
+changed connection limit or log setting, without removing the original
+Datadog configuration. For a primary-path problem, revert the Agent first;
+shutting down the Collector first can make trace delivery worse. Confirm no
+new events are sent to the copy and Datadog data and app health are back at
+baseline. Allow for already queued data if it is approved. For an out-of-scope
+copy, stop the transfer and follow your data incident process; rolling back
+the Agent doesn't remove data already received.
+
+### Expand the pilot
+
+Expand the pilot one service at a time where its Agent scope is approved. Keep
+Datadog alerts active while you compare dashboards and
+[test Struct monitors](/observability/monitors/create) on
+representative busy and quiet periods. Test a safe breach, missing data and
+recovery where relevant, and confirm the notification reaches the right team.
+
+### Before turning off Datadog
+
+Passing the pilot does not make it safe to remove Datadog. Removing the
+Datadog Agent stops the copy. Before moving alerts or turning off Datadog for
+this service, follow the [migration checks](/observability/datadog-migration#3-verify-collection-without-datadog):
+verify collection and on-call delivery without relying on the components
+you plan to remove, and have each owner sign off on the replacement and its
+rollback. Keep Datadog for any signal or alert you haven't verified.
+
+</div>

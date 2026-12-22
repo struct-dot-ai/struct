@@ -180,7 +180,7 @@ Struct runs beside ddtrace. It leaves the libraries ddtrace traces to ddtrace, a
 
 To get the telemetry Datadog receives into Struct, use one of these routes:
 
-1. **Copy it from the Datadog Agent with the Struct Collector.** A Datadog-copy preset for the [Struct Collector](https://github.com/struct-dot-ai/struct-otel-collector) is coming. It copies what your Agent receives, outside your app's process, so your app does no extra work.
+1. **Copy it from the Datadog Agent on Kubernetes.** The Agent sends a second copy to a Struct Collector, without changing your app. See [Pilot Struct alongside Datadog on Kubernetes](/observability/instrumentation/datadog-kubernetes-pilot).
 2. **No Datadog Agent: send through one Struct Collector.** Point ddtrace's OpenTelemetry export at a Struct Collector, which sends one copy to Datadog and one to Struct. Your app still exports once. See [Datadog without the Datadog Agent](/observability/instrumentation/datadog-otlp).
 3. **Copy it from your app.** Pass `copy_ddtrace_otel=True` to `struct.init()`, or set `STRUCT_COPY_DDTRACE_OTEL=true`, when you can't run a Collector. Struct then uploads its own copy of every log and metric ddtrace exports, which costs CPU in your app: about 9% of one CPU core at 1,000 logs a second in Struct's lab. The `init()` argument wins over the environment variable.
 
