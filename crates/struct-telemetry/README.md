@@ -36,6 +36,12 @@ column, so rows written before it read empty arrays and nothing is rewritten. It
 source reads each Observation span contribution's fields once, in one projection that its spans of
 one contribution and of several both read.
 
+`migrations/0043_log_counts_by_id.sql` replaces the queries of `log_counts_1m_refresh` and
+`log_counts_1m_sweep`. They count Observation events by service, `EncodingId` and `ResourceId`
+first, and look up what those IDs name once per group instead of once per event. They store the
+same counts for the same minutes. They read the tables themselves, so it drops
+`log_counts_1m_source`.
+
 The raw tables hold the columns the exporter of OpenTelemetry Collector contrib 0.165.0 inserts,
 plus Struct's own: `CaptureCompletion` and `IngestedAt` on spans, `IngestedAt`, `EventName` and
 `CaptureEventId` on logs, and `SeriesHash` on gauge, sum, histogram and exponential histogram
