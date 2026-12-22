@@ -64,13 +64,12 @@ pub fn attribute_aggregate_source<T>(sql: &str, settings: &[(String, T)]) -> Opt
     {
         return None;
     }
-    // Today's view tests its time first, or, in a statement over typed records too, the event
-    // or span name the filter requires and then its time.
-    let direct = |source: &str, name: &str| {
+    // Today's view tests its time first, or, in a trace statement over typed spans too, the span
+    // name the filter requires and then its time.
+    let direct = |source: &str| {
         sql.split_once(source).is_some_and(|(_, rest)| {
             let rest = rest
-                .strip_prefix(name)
-                .and_then(|r| r.strip_prefix(" = {p"))
+                .strip_prefix("SpanName = {p")
                 .and_then(|r| {
                     r.trim_start_matches(|c: char| c.is_ascii_digit())
                         .strip_prefix(":String} AND ")
@@ -79,11 +78,11 @@ pub fn attribute_aggregate_source<T>(sql: &str, settings: &[(String, T)]) -> Opt
             rest.starts_with("Timestamp > {p") || rest.starts_with("Timestamp >= {p")
         })
     };
-    if direct(" FROM traces WHERE ", "SpanName")
+    if direct(" FROM traces WHERE ")
         && (sql.contains("SpanAttributes['") || sql.contains("mapContains(SpanAttributes, '"))
     {
         Some("traces")
-    } else if direct(" FROM logs WHERE ", "EventName")
+    } else if direct(" FROM logs WHERE ")
         && (sql.contains("LogAttributes['") || sql.contains("mapContains(LogAttributes, '"))
     {
         Some("logs")
@@ -229,9 +228,9 @@ pub fn source_where(
 /// first skips more of the logs than the event name does.
 const PINNED_ORDER: &str = "allow_reorder_prewhere_conditions";
 
-/// Today's side of a pinned statement: the event-name or span-name equality its filter requires,
-/// tested first, then the span and the filter ([`source_where`]); [`source_where`] unchanged
-/// when the filter requires no such name or the statement isn't pinned.
+/// Today's side of a pinned statement: the span-name equality its filter requires, tested first,
+/// then the span and the filter ([`source_where`]); [`source_where`] unchanged when the filter
+/// requires no such name or the statement isn't pinned.
 fn today_where(
     request: &CompileRequest,
     params: &Params,
@@ -240,22 +239,17 @@ fn today_where(
 ) -> Result<Vec<String>, Fail> {
     let mut where_ = source_where(request, params, None, completed)?;
     if typed.pinned() {
-        if let Some(name) = required_name(request, params)? {
+        if let Some(name) = required_span_name(request, params)? {
             where_.insert(0, name);
         }
     }
     Ok(where_)
 }
 
-/// The filter's top-level `log.event_name` or `span.name` equality to a nonempty text, as today's
-/// view tests it.
-fn required_name(request: &CompileRequest, params: &Params) -> Result<Option<String>, Fail> {
+/// The filter's top-level `span.name` equality to a nonempty text, as today's view tests it.
+fn required_span_name(request: &CompileRequest, params: &Params) -> Result<Option<String>, Fail> {
     let q = request.query;
-    let key = match q.signal {
-        Signal::Logs => "log.event_name",
-        Signal::Traces => "span.name",
-        Signal::Metrics => return Ok(None),
-    };
+    let key = "span.name";
     if q.derived.iter().any(|d| d.name == key) {
         return Ok(None);
     }
@@ -838,7 +832,7 @@ fn event_pair_union(
     else {
         return Ok(None);
     };
-    let today = today_where(request, params, typed, true)?.join(" AND ");
+    let today = source_where(request, params, None, true)?.join(" AND ");
     let select = projection.columns(q.signal, &default_resolver)?.join(", ");
     let native = projection
         .columns(q.signal, &|signal, key| {
@@ -896,7 +890,7 @@ fn mixed_aggregate(
     {
         if let Some(text) = q.filter_text() {
             if let Some(number) = typed.event_number(&call::filter(request.parser, text)?) {
-                let today = today_where(request, params, typed, true)?.join(" AND ");
+                let today = source_where(request, params, None, true)?.join(" AND ");
                 let select = columns(&default_resolver)?.join(", ");
                 let events = typed.event_where(number, params);
                 let union = format!(

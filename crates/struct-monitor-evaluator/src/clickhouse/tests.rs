@@ -142,7 +142,6 @@ fn decimals_and_addresses_print_as_python_prints_them() {
 #[test]
 fn an_attribute_aggregate_defaults_to_smaller_blocks_before_the_query_id() {
     let time_first = "SELECT count() AS value FROM logs WHERE Timestamp > {p0:DateTime64(9, 'UTC')} AND LogAttributes['tier'] = {p1:String}";
-    let event_first = "SELECT count() AS value FROM (SELECT Timestamp FROM logs WHERE EventName = {p2:String} AND Timestamp > {p0:DateTime64(9, 'UTC')} AND LogAttributes['tier'] = {p1:String} UNION ALL SELECT Timestamp FROM obs_events WHERE EncodingId = {p3:UInt64} AND Timestamp > {p0:DateTime64(9, 'UTC')})";
     let span_first = "SELECT quantileExactOrNull(0.99)(n) AS value FROM (SELECT Duration AS n FROM traces WHERE SpanName = {p2:String} AND Timestamp > {p0:DateTime64(9, 'UTC')} AND SpanAttributes['tier'] = {p1:String} UNION ALL SELECT Duration AS n FROM obs_spans WHERE EncodingId = {p3:UInt64} AND Timestamp > {p0:DateTime64(9, 'UTC')})";
     let client = ClientSettings::python_defaults();
     for (sql, settings, want) in [
@@ -152,7 +151,6 @@ fn an_attribute_aggregate_defaults_to_smaller_blocks_before_the_query_id() {
             vec![("max_block_size".into(), "1024".into())],
             "1024",
         ),
-        (event_first, vec![], "8192"),
         (span_first, vec![], "4096"),
         (
             span_first,

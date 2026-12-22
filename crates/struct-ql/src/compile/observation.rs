@@ -2696,11 +2696,11 @@ impl<'c> TypedRead<'c> {
             )
             .map(|c| format!("{c} AS o_{}", raw_alias(&c)))
             .collect();
-        let mut sql = format!("SELECT {} FROM {view}", cols.join(", "));
-        if !where_.is_empty() {
-            sql.push_str(&format!(" WHERE {}", where_.join(" AND ")));
-        }
-        sql
+        format!(
+            "SELECT {} FROM {view} WHERE {}",
+            cols.join(", "),
+            where_.join(" AND ")
+        )
     }
 
     /// A single nonempty event name has an exact inverse only when the catalog
@@ -2794,16 +2794,14 @@ impl<'c> TypedRead<'c> {
             unit: "1",
             present_sql: None,
         };
-        let (mut predicate, bounds) = self.event_id(encoding, params);
+        let events = self.event_where(encoding, params);
         let value = params.add(ParamValue::Str(text.clone()), "String");
         let limit = params.add(ParamValue::Float(bound), "Float64");
-        predicate.extend([
-            format!("{label} = {value}"),
-            format!("bitAnd(StatePack, {mask}) = 0"),
-            format!("{} {op} {limit}", field.num_sql),
-        ]);
-        predicate.extend(bounds);
-        Ok(Some((predicate.join(" AND "), field)))
+        let predicate = format!(
+            "{events} AND {label} = {value} AND bitAnd(StatePack, {mask}) = 0 AND {} {op} {limit}",
+            field.num_sql
+        );
+        Ok(Some((predicate, field)))
     }
 
     /// Two mandatory values from one unambiguous event, with their shared state test.
@@ -2848,31 +2846,10 @@ impl<'c> TypedRead<'c> {
 
     /// Bounds for a native event projection with a proven encoding ID.
     pub(super) fn event_where(&self, number: u64, params: &Params) -> String {
-        let (first, last) = self.event_id(number, params);
-        [first, last].concat().join(" AND ")
-    }
-
-    /// [`TypedRead::event_where`] in two parts: the conditions before the statement's own, and
-    /// the bounds a pinned read tests after them (none for any other read, whose first part holds
-    /// them). Both orders add the same parameters in the same order.
-    fn event_id(&self, number: u64, params: &Params) -> (Vec<String>, Vec<String>) {
-        let mut bounds = self.where_(params);
+        let mut predicates = self.where_(params);
         let id = params.add(ParamValue::Int(number.into()), "UInt64");
-        let id = format!("EncodingId = {id}");
-        if self.pinned {
-            let rows = bounds.split_off(self.bounds_len());
-            let mut first = vec![id];
-            first.extend(rows);
-            (first, bounds)
-        } else {
-            bounds.push(id);
-            (bounds, Vec::new())
-        }
-    }
-
-    /// How many of [`TypedRead::where_`]'s conditions are bounds.
-    fn bounds_len(&self) -> usize {
-        usize::from(self.span.is_some()) * 2 + 1
+        predicates.push(format!("EncodingId = {id}"));
+        predicates.join(" AND ")
     }
 
     /// Positive membership can select a pair of events sharing one Float slot.
@@ -2944,13 +2921,7 @@ impl<'c> TypedRead<'c> {
         let mut predicates = self.where_(params);
         let left = params.add(ParamValue::Int(first.number.into()), "UInt64");
         let right = params.add(ParamValue::Int(second.number.into()), "UInt64");
-        let pair = format!("EncodingId IN ({left}, {right})");
-        if self.pinned {
-            predicates.rotate_left(self.bounds_len());
-            predicates.insert(0, pair);
-        } else {
-            predicates.push(pair);
-        }
+        predicates.push(format!("EncodingId IN ({left}, {right})"));
         // The low three state bits are zero for states 0 and 8.
         let mask = |f: &EncodedField| 7u32 << (STATE_BITS as usize * f.position);
         let (a, b) = (mask(a), mask(b));
@@ -3181,15 +3152,8 @@ impl<'c> TypedRead<'c> {
     }
 
     fn events(&self, needed: &mut BTreeSet<String>, params: &Params) -> String {
-        let where_ = if self.pinned {
-            let mut where_: Vec<String> = self.prune_where(params).into_iter().collect();
-            where_.extend(self.row_where(params));
-            where_
-        } else {
-            let mut where_ = self.where_(params);
-            where_.extend(self.prune_where(params));
-            where_
-        };
+        let mut where_ = self.where_(params);
+        where_.extend(self.prune_where(params));
         let inner = self.inner("obs_events", &RAW_EVENT_COLUMNS, &where_);
         let map_names = if needed.contains("LogAttributes") {
             self.map_names()
