@@ -83,3 +83,21 @@ test("core subset rejects IDs missing from the Rust contract", () => {
   assert.throws(() => coreContract(sample(), ["listItems", "deleteItem"]), /missing.*deleteItem/);
   assert.throws(() => coreContract(sample(), ["listItems", "listItems"]), /duplicate/);
 });
+
+test("core subset rejects a missing response schema", () => {
+  const rust = sample();
+  delete rust.components.schemas.Item;
+  assert.throws(() => coreContract(rust, ["listItems"]), {
+    message: "unresolved reference #/components/schemas/Item",
+  });
+});
+
+test("core subset rejects missing and external references within a schema", () => {
+  for (const ref of ["#/components/schemas/Child", "https://example.com/child.json"]) {
+    const rust = sample();
+    rust.components.schemas.Item.properties.child = { $ref: ref };
+    assert.throws(() => coreContract(rust, ["listItems"]), {
+      message: "unresolved reference " + ref,
+    });
+  }
+});
