@@ -426,6 +426,7 @@ pub fn client_runtime(client: Option<&str>) -> Option<&'static str> {
         "struct-sdk-python" => Some("python"),
         "struct-sdk-node" => Some("node"),
         "struct-sdk-ruby" => Some("ruby"),
+        "struct-sdk-rust" => Some("rust"),
         _ => None,
     }
 }
@@ -438,7 +439,7 @@ enum Scheme {
 }
 
 fn scheme(client: &str) -> Scheme {
-    if client == "struct-sdk-node" {
+    if matches!(client, "struct-sdk-node" | "struct-sdk-rust") {
         Scheme::SemVer
     } else {
         Scheme::Pep440
@@ -1389,6 +1390,50 @@ mod tests {
                 .message,
             "X-Struct-Client is required for Observation delivery."
         );
+    }
+
+    #[test]
+    fn recognizing_the_rust_runtime_does_not_approve_the_client() {
+        assert_eq!(client_runtime(Some("struct-sdk-rust")), Some("rust"));
+        let policy = ClientPolicy::standard();
+        for client in ["struct-sdk-rust/1.0.0", "struct-sdk-rust/0.0.0-dev.12"] {
+            let result = policy.evaluate(&identity(client, None, ""));
+            assert!(!result.allowed);
+            assert_eq!(result.code, "client_unknown");
+        }
+    }
+
+    #[test]
+    fn an_explicit_rust_rule_uses_semver() {
+        let mut policy = ClientPolicy::standard();
+        let private = identity("struct-sdk-rust/0.0.0-dev.12", None, "");
+        policy
+            .clients
+            .insert("struct-sdk-rust".into(), ClientRule::default());
+        assert_eq!(
+            policy.evaluate(&private).code,
+            "version_private_not_approved"
+        );
+
+        policy
+            .clients
+            .get_mut("struct-sdk-rust")
+            .unwrap()
+            .private_builds = Some(PrivateBuildRule::default());
+        for (version, code) in [
+            ("0.0.0-dev.12", "approved"),
+            ("1.0.0", "approved"),
+            ("1.0.0-rc.1", "version_prerelease"),
+            ("0.dev12", "version_malformed"),
+            ("1.0", "version_malformed"),
+        ] {
+            let client = format!("struct-sdk-rust/{version}");
+            assert_eq!(
+                policy.evaluate(&identity(&client, None, "")).code,
+                code,
+                "{client}"
+            );
+        }
     }
 
     #[test]
