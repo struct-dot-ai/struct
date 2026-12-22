@@ -316,7 +316,10 @@ async fn serve(listener: TcpListener, stand: Stand) {
                         seeds.extend_from_slice(&stand.older_seeds.lock().unwrap());
                         seeds.join("\n")
                     }
-                } else if request.body.starts_with(b"SELECT DISTINCT hex(BatchSeed)") {
+                } else if request
+                    .target
+                    .contains("query=SELECT DISTINCT hex(BatchSeed)")
+                {
                     stand.older_seeds.lock().unwrap().join("\n")
                 } else if request.body.starts_with(b"SELECT DISTINCT Position") {
                     let mut positions = stand.positions.lock().unwrap();
@@ -3427,6 +3430,73 @@ async fn batches_resent_while_many_groups_are_combined_and_after_are_each_stored
     within(consumer).await.unwrap();
 }
 
+/// A writer that forgets each seed but the newest as soon as it is stored.
+fn forgetting() -> Combine {
+    Combine {
+        retain: Duration::ZERO,
+        keep: 1,
+        ..waiting(Duration::from_millis(20))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_seed_is_looked_up_only_where_its_batchs_event_times_are_stored() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let (stand, endpoint) = stand().await;
+    let (sender, source) = channel(1 << 20);
+    let consumer = consume_combined(&endpoint, source, combining(&endpoint, forgetting()));
+    for seed in [1, 2] {
+        let stored = sender
+            .send(seeded(seed, &[200]), 1_800_000_000_000)
+            .await
+            .unwrap();
+        assert_eq!(within(stored).await, Ok(()));
+    }
+    let lookups = |stand: &Stand| -> Vec<Request> {
+        stand
+            .received()
+            .into_iter()
+            .filter(|r| r.target.contains("query=SELECT DISTINCT hex(BatchSeed)"))
+            .collect()
+    };
+    let before = lookups(&stand).len();
+    stand
+        .older_seeds
+        .lock()
+        .unwrap()
+        .push(hex::encode_upper([7u8; 16]));
+    *stand.positions.lock().unwrap() = vec!["0\n1\n".into()];
+
+    // One event 40 days old and one current.
+    let old = BASE - 960 * HOUR;
+    let resent = sender
+        .send(from_service(7, "svc", &[old, BASE]), 1_800_000_000_000)
+        .await
+        .unwrap();
+    assert_eq!(within(resent).await, Ok(()));
+
+    let lookups = lookups(&stand);
+    assert_eq!(lookups.len(), before + 1);
+    let lookup = &lookups[before];
+    let within_slot = |from: u64| {
+        format!(
+            "(Timestamp >= fromUnixTimestamp64Nano({from}) \
+             AND Timestamp <= fromUnixTimestamp64Nano({}))",
+            from + 9_999_999_999
+        )
+    };
+    let expected = format!("WHERE ({} OR {})", within_slot(old), within_slot(BASE));
+    assert!(lookup.target.contains(&expected), "{}", lookup.target);
+    assert!(lookup.body.windows(16).any(|window| window == [7; 16]));
+    assert_eq!(
+        stand.inserts_into("observation_events").len(),
+        2,
+        "the resent batch is not inserted again"
+    );
+    drop(sender);
+    within(consumer).await.unwrap();
+}
+
 /// The store suite supplies a fresh loopback ClickHouse with a random password.
 fn store_settings(prefix: &str) -> Settings {
     let endpoint = std::env::var("STRUCT_SERVER_TEST_CLICKHOUSE_URL").unwrap();
@@ -3675,6 +3745,7 @@ fn mixed_events(seed: u8, count: usize, wide: usize) -> struct_observations::com
         count,
         positions,
         days: [BASE / 86_400_000_000_000].into_iter().collect(),
+        times: Default::default(),
         bytes: rows.len(),
         events: EventColumns::from_rowbinary(&EVENT_COLUMNS, &rows).unwrap(),
         held: None,
@@ -4849,6 +4920,66 @@ fn from_service(seed: u8, service: &'static str, times: &[u64]) -> Vec<u8> {
     encoder.finish(&Trailer::default()).unwrap()
 }
 
+/// Batches resent after the writer has forgotten their seeds, before and after a restart: events
+/// from now, from hours ago, and from both 40 days ago and now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_batch_resent_after_its_seed_is_forgotten_is_stored_once_in_clickhouse() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let settings = store_settings("forgotten");
+    let admin = ClickHouse::new(settings.clone()).unwrap();
+    observation_tables(&admin).await;
+    let start = || {
+        Arc::new(TypedWriter {
+            clickhouse: ClickHouse::with_inserts(settings.clone(), 8)
+                .unwrap()
+                .combining(forgetting()),
+            catalogs: CatalogCache::default(),
+        })
+    };
+    let batches = [
+        (111, from_service(111, "svc", &[BASE, BASE + 1])),
+        (112, from_service(112, "svc", &[BASE - 3 * HOUR])),
+        (113, from_service(113, "svc", &[BASE - 960 * HOUR, BASE])),
+    ];
+    let counts = [2, 1, 2];
+    let mut writer = start();
+    for round in 0..3_u8 {
+        if round == 2 {
+            writer = start();
+        }
+        // Newer batches push the last round's seeds out, and one is new in the same group.
+        for seed in [120 + round, 130 + round] {
+            store_typed(
+                writer.clone(),
+                from_service(seed, "svc", &[BASE]),
+                &[ONE_INT],
+            )
+            .await;
+        }
+        let fresh = (140 + round, from_service(140 + round, "svc", &[BASE]));
+        within(futures::future::join_all(
+            batches
+                .iter()
+                .chain([&fresh])
+                .map(|(_, batch)| store_typed(writer.clone(), batch.clone(), &[ONE_INT])),
+        ))
+        .await;
+        for ((seed, _), count) in batches.iter().zip(counts) {
+            assert_eq!(
+                stored_rows(&admin, *seed).await,
+                once_each(count),
+                "batch {seed} in round {round}"
+            );
+        }
+        assert_eq!(stored_rows(&admin, fresh.0).await, once_each(1));
+    }
+    admin
+        .select(&format!("DROP DATABASE {} SYNC", admin.database()))
+        .await
+        .unwrap();
+}
+
 /// A table whose key starts with a column the writer puts before the table's own: a combined
 /// group from two owners reaches ClickHouse as one Native block in the table's whole key order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4974,6 +5105,32 @@ struct Relay {
     sent: Arc<Mutex<Vec<Sent>>>,
     /// The bodies of the requests held so far.
     held_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// How the next lookup of forgotten seeds fails.
+    lookup_fault: Arc<Mutex<Option<LookupFault>>>,
+    /// Each lookup of forgotten seeds and each event insert, in order.
+    log: Arc<Mutex<Vec<Passed>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LookupFault {
+    /// `500` from a proxy, without reaching ClickHouse.
+    Refused,
+    /// No answer until the writer gives up.
+    Unanswered,
+    /// ClickHouse answers, and the connection drops before any of it arrives.
+    Lost,
+    /// The connection drops partway through a seed.
+    CutOff,
+    /// A complete response whose text ends partway through a seed.
+    EndsEarly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Passed {
+    /// A lookup that failed, or was answered, and the seeds it carried.
+    Failed(Vec<u8>),
+    Answered(Vec<u8>),
+    Insert,
 }
 
 #[derive(Clone)]
@@ -5091,6 +5248,37 @@ impl Relay {
                 return;
             }
         }
+        let lookup = target.contains("query=SELECT DISTINCT hex(BatchSeed)");
+        let fault = lookup
+            .then(|| self.lookup_fault.lock().unwrap().take())
+            .flatten();
+        if lookup {
+            let start = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let end = body.windows(4).rposition(|w| w == b"\r\n--").unwrap();
+            let seeds = body[start..end].to_vec();
+            self.log.lock().unwrap().push(match fault {
+                Some(_) => Passed::Failed(seeds),
+                None => Passed::Answered(seeds),
+            });
+        } else if insert {
+            self.log.lock().unwrap().push(Passed::Insert);
+        }
+        match fault {
+            Some(LookupFault::Refused) => {
+                let _ = client
+                    .get_mut()
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            }
+            Some(LookupFault::Unanswered) => {
+                let _ = client.read_u8().await;
+                return;
+            }
+            _ => {}
+        }
         let hold = insert
             && self
                 .armed
@@ -5121,9 +5309,113 @@ impl Relay {
                 return;
             }
         }
+        if let Some(fault) = fault {
+            // The one seed ClickHouse found, after the headers.
+            let is_hex = |w: &[u8]| w.iter().all(u8::is_ascii_hexdigit);
+            let body = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let seed = body + answer[body..].windows(32).position(is_hex).unwrap();
+            answer = match fault {
+                LookupFault::CutOff => answer[..seed + 15].to_vec(),
+                LookupFault::EndsEarly => [
+                    b"HTTP/1.1 200 OK\r\ncontent-length: 15\r\nconnection: close\r\n\r\n",
+                    &answer[seed..seed + 15],
+                ]
+                .concat(),
+                _ => return,
+            };
+        }
         let _ = client.get_mut().write_all(&answer).await;
         let _ = client.get_mut().shutdown().await;
     }
+}
+
+/// The lookup of forgotten seeds fails in each way it can, with a stored batch resent twice beside a
+/// new one. Nothing is inserted or acknowledged until the same lookup is answered; then every
+/// position is stored once, and the writer holds no seed or bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn a_failed_lookup_of_forgotten_seeds_is_repeated_before_any_insert_in_clickhouse() {
+    let direct = store_settings("failed_lookup");
+    let admin = ClickHouse::new(direct.clone()).unwrap();
+    observation_tables(&admin).await;
+    let (relay, endpoint) = Relay::start(&direct.endpoint).await;
+    let typed = Arc::new(TypedWriter {
+        clickhouse: ClickHouse::with_bounds(
+            Settings {
+                endpoint,
+                timeout: Duration::from_secs(2),
+                ..direct
+            },
+            64,
+            16 << 20,
+        )
+        .unwrap()
+        .combining(Combine {
+            // Long enough that batches sent together share a group.
+            wait: Duration::from_millis(300),
+            ..forgetting()
+        }),
+        catalogs: CatalogCache::default(),
+    });
+    let write = |batch: Vec<u8>| tokio::spawn(store_typed(typed.clone(), batch, &[ONE_INT]));
+    let idle = typed.clickhouse.free();
+    let faults = [
+        LookupFault::Refused,
+        LookupFault::Unanswered,
+        LookupFault::Lost,
+        LookupFault::CutOff,
+        LookupFault::EndsEarly,
+    ];
+    for (round, fault) in (0_u8..).zip(faults) {
+        let (stored, new) = (150 + round, 160 + round);
+        let resent = from_service(stored, "svc", &[BASE, BASE + 1]);
+        within(write(resent.clone())).await.unwrap();
+        for newer in [170 + round, 180 + round] {
+            within(write(from_service(newer, "svc", &[BASE])))
+                .await
+                .unwrap();
+        }
+
+        relay.log.lock().unwrap().clear();
+        *relay.lookup_fault.lock().unwrap() = Some(fault);
+        let writes = [
+            write(resent.clone()),
+            write(from_service(new, "svc", &[BASE])),
+            write(resent.clone()),
+        ];
+        until(|| !relay.log.lock().unwrap().is_empty()).await;
+        // The next attempt is at least half a second away.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(writes.iter().all(|write| !write.is_finished()), "{fault:?}");
+        assert_eq!(relay.log.lock().unwrap().len(), 1, "{fault:?}");
+        for write in writes {
+            within(write).await.unwrap();
+        }
+
+        let log = relay.log.lock().unwrap().clone();
+        let Passed::Failed(seeds) = &log[0] else {
+            panic!("{fault:?}: {log:?}");
+        };
+        let mut looked_up: Vec<u8> = seeds.chunks(16).map(|seed| seed[0]).collect();
+        looked_up.sort_unstable();
+        assert_eq!(
+            (seeds.len(), looked_up),
+            (32, vec![stored, new]),
+            "{fault:?}"
+        );
+        assert_eq!(log[1], Passed::Answered(seeds.clone()), "{fault:?}");
+        assert_eq!(log[2..], [Passed::Insert], "{fault:?}: only the new batch");
+        assert_eq!(stored_rows(&admin, stored).await, once_each(2), "{fault:?}");
+        assert_eq!(stored_rows(&admin, new).await, once_each(1), "{fault:?}");
+
+        within(write(resent)).await.unwrap();
+        assert_eq!(stored_rows(&admin, stored).await, once_each(2), "{fault:?}");
+        until(|| typed.clickhouse.free() == idle).await;
+    }
+    admin
+        .select(&format!("DROP DATABASE {} SYNC", admin.database()))
+        .await
+        .unwrap();
 }
 
 /// Each events insert attempt the writer sends, a grouped `Native` insert, a batch's own RowBinary

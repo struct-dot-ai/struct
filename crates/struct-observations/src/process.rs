@@ -418,6 +418,7 @@ impl<'b> Processed<'b> {
             count: positions.len(),
             positions,
             days: plan.event_days(&inputs, 0),
+            times: plan.event_times(&inputs, 0),
             bytes: plan.insert_bytes(0) - header.len(),
             events,
             held: None,

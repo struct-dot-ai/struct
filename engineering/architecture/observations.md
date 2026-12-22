@@ -282,8 +282,11 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   uncached seeds until the retention period ends and the floor has been rebuilt. At most four
   storage reads run at a time. Migration 0041 adds a Bloom filter on `BatchSeed` for point
   lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
-  Once the cache may omit stored seeds, check each new group against that index in chunks of
-  at most 1,000 seeds. Verify matches individually before combining the remaining batches.
+  Once the cache may omit stored seeds, look up each new group's seeds together, only in the 10 s
+  ranges of event time its batches cover (at most 16; closer ones are joined beyond that). A resent
+  batch has the same event times whatever its age, and the table is partitioned and sorted by
+  them, so the lookup grows with the group's own event times and not with the table. Verify
+  matches individually before combining the remaining batches.
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge a joined group's room, its rows' RowBinary bytes, before joining its batches. If there is
   no room, send each batch as its own insert.
