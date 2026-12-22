@@ -8744,5 +8744,105 @@
       "runtime": "python"
     },
     "content_digest": "sha256:2c9c6b653b14d9970b064c990262417d11f0f3dbb6f52db5880ffcede7778e13"
+  },
+  {
+    "name": "integer_index/query.first/0",
+    "runtime": "python",
+    "definition": {
+      "target": {
+        "module": "acme.query",
+        "symbol": "search"
+      },
+      "at": {
+        "event": "return"
+      },
+      "capture": {
+        "first": {
+          "read": "result[0].id",
+          "type": "int"
+        },
+        "label": {
+          "read": "args['labels']['0']",
+          "type": "string"
+        }
+      },
+      "emit": {
+        "event": {
+          "name": "query.first",
+          "attributes": {
+            "query.first": {
+              "field": "first"
+            },
+            "query.label": {
+              "field": "label"
+            }
+          }
+        }
+      }
+    },
+    "normalized": {
+      "definition": {
+        "at": {
+          "event": "return"
+        },
+        "capture": {
+          "first": {
+            "read": {
+              "root": "result",
+              "steps": [
+                [
+                  "index",
+                  0
+                ],
+                [
+                  "stored",
+                  "id"
+                ]
+              ]
+            },
+            "type": "int"
+          },
+          "label": {
+            "read": {
+              "root": "args",
+              "steps": [
+                [
+                  "key",
+                  "labels"
+                ],
+                [
+                  "key",
+                  "0"
+                ]
+              ]
+            },
+            "type": "string"
+          }
+        },
+        "emit": {
+          "event": {
+            "attributes": {
+              "query.first": {
+                "field": "first"
+              },
+              "query.label": {
+                "field": "label"
+              }
+            },
+            "name": "query.first",
+            "requires": [],
+            "severity": "info"
+          }
+        },
+        "target": {
+          "module": "acme.query",
+          "symbol": "search"
+        }
+      },
+      "language_version": "0.1.0",
+      "normalization": "sil-normalized/1",
+      "runtime": "python"
+    },
+    "content_digest": "sha256:904462d17f85a7d989bc63918aa12188df230b0e402154dbd753678d88fbabd9"
   }
 ]

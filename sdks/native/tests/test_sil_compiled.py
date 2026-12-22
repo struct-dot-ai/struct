@@ -490,6 +490,7 @@ def test_a_new_artifact_has_the_contract_shape_with_fresh_opaque_ids(example):
     assert compiled.requirements.runtime == example["requirements"]["runtime"]
     assert compiled.requirements.points == example["requirements"]["points"]
     assert compiled.requirements.read_roots == example["requirements"]["read_roots"]
+    assert compiled.requirements.capabilities == example["requirements"].get("capabilities", [])
     assert compiled.output_paths == [output["action_path"] for output in example["outputs"]]
     assert built.keys() == example.keys()
     assert re.fullmatch("def_[0-9a-f]{32}", first.definition_id)

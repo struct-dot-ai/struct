@@ -79,7 +79,15 @@ SIL is the JSON language agents use to say what a running Python or Node service
   `{"name": "struct.span.name", "type": "string"}`, which carries the name and is never an
   attribute. Parents, links, link attributes, status and an update's `target` are not encoded.
 - **Paths.** A read has at most four steps after its root. Under `args`, `locals` and `start`, the
-  first step names the binding and doesn't count.
+  first step names the binding and doesn't count. Python and Node allow zero-based positions such
+  as `result[0].id` or `args['rows'][1]`. Each position counts as one step. Write decimal digits
+  from `0` to `2147483647` without leading zeros, signs, spaces, slices or expressions. `[0]` saves
+  as `["index", 0]`, distinct from the key `['0']` (`["key", "0"]`). Only built-in Python lists
+  and tuples and Node arrays and typed arrays support positions. An absent slot is missing. A
+  position never calls application code or searches inherited properties.
+  Definitions using a position declare `requirements.capabilities: ["read:index-step"]`.
+  Other definitions omit this field. Older clients can receive the same package but cannot
+  install the indexed definition.
 - **Publication revision.** In a ref, this is the config revision the process had installed when it
   recorded the output, so one process cites one revision at any moment.
 - **Span conflicts.** Two observations can't both create a span on one target. An overlay that needs

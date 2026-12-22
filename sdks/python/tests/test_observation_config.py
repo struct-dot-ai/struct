@@ -2495,6 +2495,7 @@ def test_identity_headers_describe_this_sdk_and_never_a_version_alone() -> None:
     from struct_sdk_native import capability_report
 
     assert ("native:cpython312" in tokens) == bool(capability_report().available)
+    assert ("read:index-step" in tokens) == capability_report().index_step
 
 
 def test_identity_omits_the_native_capability_when_the_module_loaded_but_is_unavailable(
@@ -2511,6 +2512,7 @@ def test_identity_omits_the_native_capability_when_the_module_loaded_but_is_unav
     headers = client_identity_headers()
     assert headers["X-Struct-Native"] == "struct-sdk-native/0.1.13; module=0.1.13"
     assert "native:cpython312" not in headers["X-Struct-Capabilities"].split()
+    assert "read:index-step" not in headers["X-Struct-Capabilities"].split()
 
 
 def test_identity_headers_survive_a_broken_native_package(monkeypatch: pytest.MonkeyPatch) -> None:

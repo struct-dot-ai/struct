@@ -54,5 +54,7 @@ def client_identity_headers() -> dict[str, str]:
         headers[NATIVE_HEADER] = native
         if report.available:
             capabilities.append(NATIVE_CAPABILITY)
+            if getattr(report, "index_step", False):
+                capabilities.append("read:index-step")
     headers[CAPABILITIES_HEADER] = " ".join(capabilities)
     return headers

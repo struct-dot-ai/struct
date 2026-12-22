@@ -15,6 +15,37 @@ fn prepared(definition: &str) -> PreparedDefinition {
 }
 
 #[test]
+fn indexed_reads_round_trip_and_require_an_explicit_capability() {
+    for (runtime, module) in [
+        (Runtime::Python, "acme.jobs"),
+        (Runtime::Node, "jobs/src/run.js"),
+    ] {
+        let source = r#"{"target":{"module":"MODULE","symbol":"run"},"at":{"event":"return"},
+            "emit":{"metrics":[{"type":"counter","name":"jobs","unit":"1","value":1,
+                "when":{"present":{"path":"result[0].id"}}}]}}"#
+            .replace("MODULE", module);
+        let compile =
+            |source: &str| compile_definition(&parse(source.as_bytes()).unwrap(), runtime).unwrap();
+        let indexed = compile(&source);
+        let quoted = compile(&source.replace("[0]", "['0']"));
+        assert_ne!(indexed.content_digest, quoted.content_digest);
+        assert!(quoted.requirements.capabilities.is_empty());
+        assert_eq!(indexed.requirements.capabilities, ["read:index-step"]);
+        let artifact = indexed.new_artifact().unwrap().to_value().to_json();
+        assert_eq!(compile_artifact(artifact.as_bytes()).unwrap(), indexed);
+        prepare_definition(artifact.as_bytes()).unwrap();
+        for invalid in [
+            artifact.replace(r#""capabilities":["read:index-step"],"#, ""),
+            artifact.replace(r#"["index",0]"#, r#"["index","0"]"#),
+            artifact.replace(r#"["index",0]"#, r#"["index",0.0]"#),
+        ] {
+            assert!(compile_artifact(invalid.as_bytes()).is_err());
+            assert!(prepare_definition(invalid.as_bytes()).is_err());
+        }
+    }
+}
+
+#[test]
 fn prepared_span_targets_compare_full_strings_beyond_the_diagnostic_excerpt() {
     let prefix = "a".repeat(200);
     let span = |suffix| {

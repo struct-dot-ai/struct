@@ -18,6 +18,11 @@ from struct_sdk_native import capability_report
 capability_report().available  # True only on a supported, verified native build
 ```
 
+When `capability_report().index_step` is true, the Python SDK advertises `read:index-step`.
+An Observation can then read `result[0].id` from an exact built-in list or tuple. Positions
+start at zero. An out-of-range position is missing. Subclasses and custom containers are
+blocked without calling `__getitem__` or `__len__`. A quoted `'0'` remains a dictionary key.
+
 The internal lifecycle disarms inherited hooks after fork and requires explicit
 `initialize(fresh_consumer)` in each worker. It supplies synchronous `suppress_capture()` scopes
 and `shutdown(deadline)` using an absolute `time.monotonic()` deadline. The native outcome counts

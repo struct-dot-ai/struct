@@ -176,6 +176,15 @@ pub trait ObjectAccess {
         Ok(StoredField::Blocked)
     }
 
+    /// Read one position without dispatching or searching inherited properties.
+    fn indexed_field(
+        &mut self,
+        _object: Self::Object,
+        _index: u32,
+    ) -> Result<StoredField<Self::Object>, CaptureFault> {
+        Ok(StoredField::Blocked)
+    }
+
     fn exception(
         &mut self,
         field: ExceptionField,

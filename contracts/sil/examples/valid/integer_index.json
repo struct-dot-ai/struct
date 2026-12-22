@@ -1,0 +1,28 @@
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "query.first",
+      "description": "Record the first result and an argument stored under a numeric string key.",
+      "versions": [
+        {
+          "definition": {
+            "target": {"module": "acme.query", "symbol": "search"},
+            "at": {"event": "return"},
+            "capture": {
+              "first": {"read": "result[0].id", "type": "int"},
+              "label": {"read": "args['labels']['0']", "type": "string"}
+            },
+            "emit": {
+              "event": {
+                "name": "query.first",
+                "attributes": {"query.first": {"field": "first"}, "query.label": {"field": "label"}}
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

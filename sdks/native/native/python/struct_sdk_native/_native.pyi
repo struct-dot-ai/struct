@@ -6,6 +6,7 @@ from typing import Any, final
 
 __all__ = [
     "SIL_ARTIFACT_FORMAT",
+    "SIL_INDEX_STEP",
     "SIL_LANGUAGE_VERSION",
     "SIL_NORMALIZATION_VERSION",
     "ArtifactOutput",
@@ -78,6 +79,7 @@ __all__ = [
 SIL_LANGUAGE_VERSION: str
 SIL_NORMALIZATION_VERSION: str
 SIL_ARTIFACT_FORMAT: str
+SIL_INDEX_STEP: bool
 
 @final
 class SpanHandle:
@@ -361,6 +363,8 @@ class Requirements:
     def points(self) -> list[str]: ...
     @property
     def read_roots(self) -> list[str]: ...
+    @property
+    def capabilities(self) -> list[str]: ...
 
 @final
 class ArtifactOutput:
