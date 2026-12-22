@@ -300,10 +300,16 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   uncached seeds until the retention period ends and the floor has been rebuilt. A writer runs at
   most four storage reads at a time, and beside them at most four reads that settle sent events
   attempts, so up to eight together. The settlement reads keep their own permits: a revocation
-  waits for settlement, and the other reads can belong to the consumer task it blocks. Migration 0041 adds a Bloom filter on `BatchSeed` for point
-  lookups and indexes retained parts in the background. A lookup without a write does not refresh an old seed.
-  Once the cache may omit stored seeds, check each new group against that index in chunks of
-  at most 1,000 seeds. Verify matches individually before combining the remaining batches.
+  waits for settlement, and the other reads can belong to the consumer task it blocks. A read of a batch's stored positions is limited to the batch's
+  event-time ranges, including joined gaps, as the group lookup below is, even where rows are not
+  indexed by `BatchSeed`; a batch whose events spread widely still searches widely. Migration 0041 adds a Bloom filter on `BatchSeed`
+  for point lookups and indexes retained parts in the background. A lookup without a write does not
+  refresh an old seed.
+  Once the cache may omit stored seeds, look up each new group's seeds together, only in the 10 s
+  ranges of event time its batches cover (at most 16; closer ones are joined beyond that). A resent
+  batch has the same event times whatever its age, and the table is partitioned and sorted by
+  them, so the lookup grows with the group's own event times and not with the table. Verify
+  matches individually before combining the remaining batches.
   This costs an extra read but avoids treating a silent duplicate as a new write.
 - Charge a joined group's room, its rows' RowBinary bytes, before joining its batches. If there is
   no room, send each batch as its own insert.
@@ -366,7 +372,7 @@ With or without Kafka, a group closes at most its wait after the earliest of its
 the writer, not after the loop that builds the groups took the first. Time that loop spends on the
 group before, such as a [`SharedSeeds`](#obs-read-7--store-each-combined-batch-once-by-its-seed)
 check, comes out of the wait, and a batch that waited a whole wait meanwhile closes its group at
-once with what is already queued. A batch put back after another writer was writing its seed keeps
+once with what is already queued of its columns and arrived within that wait. A batch put back after another writer was writing its seed keeps
 that time, so after its backoff it is grouped without waiting again, and closes at once a group a
 fresher batch started. A batch arriving after an idle spell gets the whole wait.
 
@@ -495,6 +501,7 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `a_seed_taken_alone_and_cancelled_while_the_hook_replies_is_stored_once_in_clickhouse`,
 `a_writer_whose_runtime_stops_mid_insert_keeps_that_seed_held_in_clickhouse`,
 `a_request_held_past_its_deadline_is_refused_when_it_reaches_clickhouse`,
+`a_writer_restarted_over_a_large_table_looks_only_at_each_batchs_event_times`,
 `a_proxy_error_for_a_request_it_still_holds_keeps_the_seed_until_the_deadline`,
 `a_writer_clock_3_s_off_is_refused_or_waits_for_clickhouses_clock`,
 `a_timed_out_insert_keeps_its_slot_until_clickhouse_finishes_it`,
@@ -534,8 +541,12 @@ from the same columns and shared by every attempt. A single batch above the grou
 goes straight to RowBinary without waiting for more batches.
 
 Without Kafka, a group closes after 1 s or at 64 MiB, whichever comes first, and never on a row
-count; with Kafka, the wait and size follow OBS-READ-7. With no backlog and healthy dependencies,
-grouping adds up to one second without Kafka; queueing, lookups, writes and
+count; with Kafka, the wait and size follow OBS-READ-7. A group holds batches of the same columns.
+Each column layout (OBS-READ-9) has its own open group with its own wait, size and share of each
+partition, so narrow and wide batches arriving interleaved each join their own group rather than
+closing the other's. A batch that arrived after a group's wait ended never joins it, even when
+sending another group delayed it. With no backlog and healthy dependencies, grouping adds up to
+one second without Kafka; queueing, lookups, writes and
 retries add further delay. A group collects input rows up to the smaller of 64 MiB and a quarter of
 `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`, and at high rates closes on that size. Actual parts
 depend on partitions, encoding and fallback: ClickHouse writes one part per record day a group
@@ -546,6 +557,10 @@ workspace to `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT` (OBS-READ-6). A group ne
 to grow: when no more batches fit those bounds, it closes on its wait.
 
 See `the_open_source_group_closes_after_a_second_or_64_mib`,
+`interleaved_narrow_and_wide_batches_each_join_the_group_of_their_columns`,
+`each_layout_keeps_its_own_wait_while_the_other_keeps_arriving`,
+`a_group_whose_wait_ended_while_another_was_sent_takes_no_more_batches`,
+`a_consumer_with_both_layouts_under_a_full_budget_drains_once_every_position_is_stored`,
 `a_group_closes_on_its_bytes_and_never_on_a_row_count`,
 `a_group_closes_after_the_open_source_wait`,
 `with_unpacked_room_for_one_batch_each_group_closes_on_its_wait` and
@@ -575,6 +590,10 @@ later field to the next element of its type's tail array, with its state in `Tai
 [STORE-READ-5](storage.md#store-read-5--read-every-field-of-a-typed-record-up-to-121)). A field the
 record could not read keeps its element as its type's zero value, so later fields of the type stay
 at their own index. A definition of more than 121 fields is refused as `signature_mismatch`.
+Publication refuses such a definition first when a draft offers it, with the same limit
+([OBS-10](../product/observations.md#obs-10--refuse-an-event-or-span-wider-than-struct-stores)); one
+published before that check, or restored, can still reach the writer from an SDK holding an older
+package.
 
 Name the tail columns only in a batch where some record has more than eight fields. Every other
 batch writes the same columns and bytes as before the tail existed, so narrow events cost nothing
@@ -605,3 +624,19 @@ are stored again, as [the upgrade guide](../../docs/self-hosting/backups-and-upg
 See `without_a_combiner_wide_event_batches_are_resent_whole_in_the_same_bytes`.
 
 Verified by: [in_process.rs](../../crates/struct-observations/tests/in_process.rs)
+
+A writer whose tables have not yet run migration 0042 calls
+`struct_observations::typed::set_tail_columns(TailColumns::Absent)` once at startup, as a reader
+of those tables does in `struct-ql`. It then writes as before the tail existed: an event of more
+than eight fields is refused as `signature_mismatch` and dead-lettered, and so is a span with any
+contribution of more than eight fields, whole, its narrow contributions included. The records
+beside them are stored in the head layout, their batch is acknowledged, and no insert names a tail
+column. Without the setting, such a writer would name the tail columns,
+ClickHouse would refuse every attempt of that insert, and the batch would never be acknowledged.
+The default is `TailColumns::Available`.
+
+See `records_of_more_than_eight_fields_are_refused_and_the_rest_keep_the_head_columns` and,
+against ClickHouse at migrations 0001 to 0041,
+`wide_records_are_dead_lettered_whole_before_the_tail_columns`.
+
+Verified by: [tail_columns_absent.rs](../../crates/struct-observations/tests/tail_columns_absent.rs)

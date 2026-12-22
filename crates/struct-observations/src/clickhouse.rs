@@ -166,6 +166,10 @@ impl Settings {
     }
 }
 
+/// The table of seeds a query sent by [`ClickHouse::select_among`] can read. Its format and
+/// structure are parameters named after it.
+pub(crate) const SEEDS_TABLE: &str = "batch_seeds";
+
 /// The HTTP client, with the in-flight bound. A clone shares the client and the bound.
 #[derive(Clone)]
 pub struct ClickHouse {
@@ -403,9 +407,41 @@ impl ClickHouse {
     /// query ends (`wait_end_of_query`), so a query that fails late answers with an error status
     /// rather than rows followed by the exception.
     pub async fn select(&self, sql: &str) -> Result<String, String> {
-        // Bound recovery reads independently of inserts, including after a restart.
-        let _read = self.reads.acquire().await.map_err(|e| e.to_string())?;
-        self.read(sql).await
+        self.read(&self.reads, |request| request.body(sql.to_string()))
+            .await
+    }
+
+    /// [`Self::select`], where `sql` can also read `seeds`: the table [`SEEDS_TABLE`], one `seed` a
+    /// row, sent beside the query. ClickHouse reads them far faster than as many values written
+    /// into the query, and they do not count towards its largest query.
+    pub(crate) async fn select_among(
+        &self,
+        sql: &str,
+        seeds: &[[u8; 16]],
+    ) -> Result<String, String> {
+        // Random, as the seeds are, so it does not appear among them.
+        let boundary = format!("{:032x}", rand::random::<u128>());
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{SEEDS_TABLE}\"; \
+             filename=\"{SEEDS_TABLE}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(seeds.as_flattened());
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        self.read(&self.reads, |request| {
+            request
+                .query(&[
+                    ("query", sql),
+                    ("batch_seeds_format", "RowBinary"),
+                    ("batch_seeds_structure", "seed FixedString(16)"),
+                ])
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+        })
+        .await
     }
 
     /// [`ClickHouse::select`] for a read that settles a sent events attempt, in a lane of its own.
@@ -413,17 +449,23 @@ impl ClickHouse {
     /// ends, so a revocation waiting for an attempt to settle never waits on a read that a task it
     /// blocks holds.
     pub(crate) async fn select_settling(&self, sql: &str) -> Result<String, String> {
-        let _read = self.settling.acquire().await.map_err(|e| e.to_string())?;
-        self.read(sql).await
+        self.read(&self.settling, |request| request.body(sql.to_string()))
+            .await
     }
 
-    async fn read(&self, sql: &str) -> Result<String, String> {
-        let response = self
+    /// One read in `lane`, which bounds it independently of inserts, including after a restart.
+    async fn read(
+        &self,
+        lane: &Semaphore,
+        query: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<String, String> {
+        let _read = lane.acquire().await.map_err(|e| e.to_string())?;
+        let request = self
             .client
             .post(format!("{}/", self.settings.endpoint))
             .basic_auth(&self.settings.username, Some(&self.settings.password))
-            .query(&[("wait_end_of_query", "1")])
-            .body(sql.to_string())
+            .query(&[("wait_end_of_query", "1")]);
+        let response = query(request)
             .send()
             .await
             .map_err(|error| format!("select: {error}"))?;

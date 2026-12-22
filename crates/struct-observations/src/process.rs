@@ -12,7 +12,8 @@
 //!    then updates (`check_span`), else `signature_mismatch`;
 //! 5. the accepted events and spans written as capped inserts of typed rows (a span one row per
 //!    contribution), the first eight fields in the head columns and `StatePack` and later ones in
-//!    the tail columns, where one of more fields than `typed::MAX_FIELDS` is `signature_mismatch`;
+//!    the tail columns, where one of more fields than `typed::MAX_FIELDS` is `signature_mismatch`
+//!    (more than `typed::HEAD_FIELDS` when `typed::set_tail_columns` says the tables have none);
 //!    records under the codec's built-in health definitions into capped
 //!    logs requests and metric points into capped metrics requests (both stay OTLP); one over its
 //!    cap alone is `output_too_large`.
@@ -44,6 +45,7 @@ use struct_observation_codec::format2::{
 use struct_observation_codec::{Definition, EncodingDefinition, MetricDefinition, SpanDefinition};
 
 use crate::deadletter::{DeadLetter, Kept, KeptRecord};
+use crate::event_times::EventTimes;
 use crate::settings;
 use crate::typed::{self, BatchContext, CatalogKey, CatalogRow, InsertPlan, Prefix};
 
@@ -376,10 +378,18 @@ impl<'b> Processed<'b> {
     }
 
     /// Identity of the entire event plan, independent of where its inserts are cut.
-    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>) {
+    pub(crate) fn event_identity(&self) -> ([u8; 16], Vec<u16>, EventTimes) {
         let context = self.context.as_ref().expect("event plan has a context");
         let plan = self.event_plan.as_ref().expect("event plan");
-        (context.seed, plan.positions(&self.typed_inputs()))
+        let inputs = self.typed_inputs();
+        let times: Vec<EventTimes> = (0..plan.insert_count())
+            .map(|index| plan.event_times(&inputs, index))
+            .collect();
+        (
+            context.seed,
+            plan.positions(&inputs),
+            EventTimes::union(&times),
+        )
     }
 
     /// Number of positions in this insert's part of the full plan signature.
@@ -417,6 +427,7 @@ impl<'b> Processed<'b> {
             count: positions.len(),
             positions,
             days: plan.event_days(&inputs, 0),
+            times: plan.event_times(&inputs, 0),
             bytes: plan.insert_bytes(0) - header.len(),
             events,
             held: None,

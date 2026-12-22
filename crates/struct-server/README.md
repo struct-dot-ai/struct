@@ -430,6 +430,24 @@ batches sent again, and a writer stopped while its insert is held at ClickHouse'
 full budget and with too little room for Native workspace; and that every insert permit and byte
 of the writer's budget is free again afterwards.
 
+### Loading the batch checks
+
+`tests/batch_check_load.sh` loads a real struct-server, on disposable stores, with all-native
+Observation batches large enough for the blocking checks, while ClickHouse writes and merges on the
+same cores. It needs Linux and, with its defaults (736,000 events a second for three minutes), 8
+cores and 32 GiB of memory:
+
+```sh
+cargo build --release --locked -p struct-server
+crates/struct-server/tests/batch_check_load.sh target/release/struct-server
+```
+
+It prints the cores and batch checks the server found, the answers other than `202` by reason, and a
+readback of every accepted event from ClickHouse. It exits 0 only if every batch was accepted, after
+at most two retries, and every event is stored exactly once with its own values. `RATE`,
+`SECONDS_SENT`, `SERVER_CORES` and `SENDER_CORES` change the load; on a smaller machine lower the
+rate, as above what ClickHouse can write the queue fills and the run fails with its reason.
+
 ### The end-to-end proof
 
 `tests/end_to_end.sh` runs one installation from a first start to a restart: an ingest key made
