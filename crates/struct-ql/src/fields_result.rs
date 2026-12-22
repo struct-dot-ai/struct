@@ -4,7 +4,8 @@
 //! each with its values' counts and shares of the rows matched. One statement counts the pairs in
 //! ClickHouse, over today's view and, where there are encodings of the signal, the typed
 //! Observation relation together, so a value ranked low in each source can rank first overall. Both
-//! a selection and the full listing scan each source once (one `ARRAY JOIN` of every field's pair).
+//! a selection and the full listing expand each source once (one `ARRAY JOIN` of every field's
+//! pair). A full listing also reads the typed records' resource IDs to keep the join small.
 //! Both statements let their grouping and sort spill to disk (`_FIELDS_SPILL`).
 //!
 //! The helpers that read a row result's rows (`_base_where`, `_row_view`, `_row_settings`, `_field_sql`,
@@ -166,8 +167,8 @@ const FIELDS_SPILL: [(&str, i64); 4] = [
 /// spills. The grouping spills when the statement's memory passes `_FIELDS_SPILL`'s size, then
 /// reads every spilled file back at once; so the rest of the statement stays small, and so do the
 /// files' buffers:
-/// - Each row read becomes one row per field, so a block of wide rows is as many times larger:
-///   smaller blocks.
+/// - Typed records with tail columns expand into many fields per slot array. Read those in
+///   smaller blocks, leaving other reads free to size their blocks by bytes.
 /// - ClickHouse's default share of the memory limit (`max_bytes_ratio_before_external_group_by`)
 ///   would spill at a size the blocks alone pass, a file for every block: off.
 /// - The typed relation's joins keep their written order, the records on the left: left to choose,
@@ -178,10 +179,9 @@ const FIELDS_SPILL: [(&str, i64); 4] = [
 /// - The query condition cache reads more of a wide record, and needs more memory, for a statement
 ///   that reads every matching row once anyway: off.
 /// - Each spilled file's buffer is 64 KiB, not 1 MiB: an hour of wide rows can spill a few hundred.
-fn listing_settings() -> [(&'static str, SettingValue); 6] {
+fn listing_settings() -> [(&'static str, SettingValue); 5] {
     [
         ("join_algorithm", SettingValue::Str("hash".into())),
-        ("max_block_size", SettingValue::Int(1024)),
         (
             "max_bytes_ratio_before_external_group_by",
             SettingValue::Int(0),
@@ -352,11 +352,14 @@ pub(crate) async fn fields(
         .copied()
         .filter(|k| standard(q.signal, k).is_some_and(|f| f.kind == FieldKind::Number))
         .collect();
-    let sql = listing_sql(runner, q, span, &params, traces, &numbers, per_field)?;
+    let (sql, reads_tail) = listing_sql(runner, q, span, &params, traces, &numbers, per_field)?;
     let mut settings: OMap<String, SettingValue> =
         fields_settings(runner, q, span)?.into_iter().collect();
     for (name, value) in listing_settings() {
         settings.insert(name.to_string(), value);
+    }
+    if reads_tail {
+        settings.insert("max_block_size".into(), SettingValue::Int(1024));
     }
     let settings = settings.into_vec();
     let rows = runner.execute(sql, params.into_values(), &settings).await?;
@@ -422,7 +425,7 @@ fn listing_sql(
     traces: bool,
     numbers: &BTreeSet<&str>,
     per_field: i64,
-) -> Result<String, Fail> {
+) -> Result<(String, bool), Fail> {
     let count = if traces { "uniqExact(t)" } else { "count()" };
     // A number's ties order by value: its returned text doesn't sort as ClickHouse's does.
     let by_value = if numbers.is_empty() {
@@ -439,16 +442,17 @@ fn listing_sql(
         let typed = observation_side(request, params, None)?;
         let today = listing_pairs(runner, request, params, None, traces)?;
         let Some(typed) = typed else {
-            return Ok(format!(
+            return Ok((format!(
                 "SELECT k, v, {count} AS c FROM ({today}) WHERE v != '' GROUP BY k, v ORDER BY k ASC, c DESC, {by_value}v ASC LIMIT {limit} BY k"
-            ));
+            ), false));
         };
+        let typed = typed.for_field_listing();
         let typed_pairs = listing_pairs(runner, request, params, Some(&typed), traces)?;
         let t = if traces { ", t" } else { "" };
         // A key listed without values (m = 1) sorts after its values, so it never takes one of them.
-        Ok(format!(
+        Ok((format!(
             "SELECT k, v, m, {count} AS c FROM (SELECT k, v, toUInt8(0) AS m{t} FROM ({today}) UNION ALL {typed_pairs}) WHERE v != '' OR m = 1 GROUP BY k, v, m ORDER BY k ASC, m ASC, c DESC, {by_value}v ASC LIMIT {limit} BY k"
-        ))
+        ), typed.tail()))
     })
 }
 
