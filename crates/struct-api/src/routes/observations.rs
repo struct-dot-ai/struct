@@ -56,6 +56,7 @@ pub(crate) fn publisher(caller: &Caller) -> Publisher {
         actor: actor(caller),
         key_id: caller.key_id().to_owned(),
         api_key: caller.key_rules(),
+        restriction: None,
     }
 }
 

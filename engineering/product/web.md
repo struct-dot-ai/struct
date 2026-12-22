@@ -13,9 +13,9 @@ proxy `/api` to `STRUCT_API_URL`, or to `http://127.0.0.1:8080`. Its pages are `
 `/monitors/new`, `/monitors/:monitorId`, `/monitors/:monitorId/edit`, `/monitors/slos/new`,
 `/monitors/slos/:sloId`, `/monitors/slos/:sloId/edit`, `/monitors/synthetics/new`,
 `/monitors/synthetics/:checkId/edit`, `/observations`, `/observations/history`,
-`/observations/:scopeId/:observationId`, `/members`, `/device`, `/join`, `/reset-password`,
-`/scrape-endpoints` and `/scrape-endpoints/new`; `/explore/spans` opens Explore. It sends no
-telemetry.
+`/observations/:scopeId/:observationId`, `/members`, `/settings`, `/settings/scrape-endpoints/new`,
+`/device`, `/join` and `/reset-password`; `/explore/spans` opens Explore, and `/scrape-endpoints`
+and `/scrape-endpoints/new` open their Settings addresses. It sends no telemetry.
 
 ## WEB-1 — People sign in with an account; the administrator key only makes the first one
 
@@ -162,17 +162,23 @@ Accepting signs the person in.
 
 Verified by: [Accounts.test.tsx](../../web/app/src/accounts/Accounts.test.tsx)
 
-## WEB-13 — Scrape endpoints: admin role only, and tested before they are added
+## WEB-13 — Settings → Ingestion: scrape endpoints, admin role only, tested before they are added
 
-For a signed-in person with the admin role, the sidebar's Setup group opens `/scrape-endpoints`: the
-endpoints from `GET /api/metric-scrape-endpoints`, read again every minute, each with its preset,
+For a signed-in person with the admin role, the Settings gear in the sidebar's foot opens
+`/settings`, laid out as Struct's hosted Settings: tabs over a reading column, the open tab in the
+link's `?tab=`. Its Ingestion tab (`/settings?tab=ingestion`, which a link naming no tab also
+opens) holds the Scrape endpoints card from the shared `web/ui` ingestion pages, which the hosted
+app renders too. The card lists the endpoints from `GET /api/metric-scrape-endpoints`, read again
+every minute, each with its preset,
 its last scrape and its state (Off, No scrape yet, Failing with the last error, or OK with its
 sample count). An endpoint's name is the `service.name` of everything it scrapes, so each name links
 to `/services/:serviceName`. Turn on and Turn off send `PATCH` with `enabled`; Remove asks first,
-then sends `DELETE`. **Add endpoint** opens `/scrape-endpoints/new`, which reads the presets, asks
-only for what the chosen preset needs, and sends `POST /api/metric-scrape-endpoints/test` before
-`POST /api/metric-scrape-endpoints`: an endpoint whose test scrape failed is not added. A password
-or token goes only in those two requests and is never shown again.
+then sends `DELETE`. **Add endpoint** opens `/settings/scrape-endpoints/new`, which reads the
+presets, asks only for what the chosen preset needs, and sends
+`POST /api/metric-scrape-endpoints/test` before `POST /api/metric-scrape-endpoints`: an endpoint
+whose test scrape failed is not added. A password or token goes only in those two requests and is
+never shown again. Other roles see no Settings gear; `/settings` and its add page tell them that
+only an admin can manage ingestion, and read nothing.
 
 Verified by: [ScrapeEndpointsPage.test.tsx](../../web/app/src/scrape/ScrapeEndpointsPage.test.tsx)
 

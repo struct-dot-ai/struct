@@ -2002,11 +2002,11 @@ pub fn new_rows_sql(
     ))
 }
 
-/// `raw.NEW_ROW_TYPED_EXTRAS`: what a typed event needs for its new-row result.
-pub const NEW_ROW_TYPED_EXTRAS: [&str; 6] = [
+/// `raw.NEW_ROW_TYPED_EXTRAS`: what a typed event needs for its new-row result, with `TailStates`
+/// after `StatePack` when the read has a tail.
+pub const NEW_ROW_TYPED_EXTRAS: [&str; 5] = [
     "EncodingId",
     "StatePack",
-    "TailStates",
     "BindingObservationId",
     "BindingOwner",
     "BindingRevision",
@@ -2101,7 +2101,11 @@ pub fn typed_new_rows_sql(
         params,
         &filter_env(request, &seen_resolver),
     )?;
-    let extras = NEW_ROW_TYPED_EXTRAS.join(", ");
+    let mut extras = NEW_ROW_TYPED_EXTRAS.to_vec();
+    if fresh_read.tail() {
+        extras.insert(2, "TailStates");
+    }
+    let extras = extras.join(", ");
     let fresh_token = &fresh_read.token;
     let seen_token = &seen_read.token;
     let sql = format!(

@@ -42,22 +42,51 @@ class NativeWorkflowTests(unittest.TestCase):
                 self.assertEqual(JOBS[job]["if"], f"toJSON(inputs.{family}) != 'false'")
         for job in ("verify", "verify-musl"):
             self.assertCountEqual(JOBS[job]["needs"], ["fallback", "native"])
-        self.assertCountEqual(JOBS["check-dist"]["needs"], ["fallback", "native", "native-macos"])
-        self.assertCountEqual(JOBS["verify-gems"]["needs"], ["generic", "cross"])
-        self.assertEqual(LOCKS["needs"], "verify-gems-macos")
         self.assertCountEqual(
-            JOBS["receipt"]["needs"], ["ruby-tests", "verify-gems", "verify-gems-macos", "lockfile"]
+            JOBS["check-dist"]["needs"], ["fallback", "native", "native-macos", "native-macos-intel"]
         )
+        self.assertCountEqual(JOBS["verify-gems"]["needs"], ["generic", "cross"])
+        self.assertCountEqual(LOCKS["needs"], ["verify-gems-macos", "verify-gems-macos-intel"])
+        self.assertCountEqual(
+            JOBS["receipt"]["needs"],
+            ["ruby-tests", "verify-gems", "verify-gems-macos", "verify-gems-macos-intel", "lockfile"],
+        )
+        # These also run after a skipped Intel job, but never after a failure or a skipped arm64 job.
+        for job, required in (("check-dist", "native-macos"), ("lockfile", "verify-gems-macos"),
+                              ("receipt", "lockfile")):
+            self.assertEqual(
+                JOBS[job]["if"],
+                f"${{{{ !cancelled() && !failure() && needs.{required}.result == 'success' }}}}",
+            )
+
+    def test_pull_requests_skip_the_intel_mac(self):
+        self.assertEqual(CONFIG["env"]["INTEL_MAC"], "${{ github.event_name != 'pull_request' }}")
+        intel = {job: config for job, config in JOBS.items() if "macos-15-intel" in str(config.get("strategy"))}
+        self.assertEqual(sorted(intel), ["native-macos-intel", "qualify-macos-intel", "verify-gems-macos-intel"])
+        for job, config in intel.items():
+            self.assertTrue(job.endswith("-intel"))
+            self.assertTrue(config["if"].endswith("github.event_name != 'pull_request'"), job)
+        self.assertIn('[ "$INTEL_MAC" = true ] || skip=(--skip-platform macosx_11_0_x86_64)',
+                      step("check-dist", "Require the exact wheel set")["run"])
+        self.assertIn('[ "$INTEL_MAC" = true ] || unchecked=(x86_64-darwin)',
+                      step("receipt", "Write the receipt")["run"])
 
     def test_macs_start_after_the_same_work_passes_on_linux(self):
         for linux, mac, needs in (
             ("native", "native-macos", ["fallback", "native"]),
-            ("qualify", "qualify-macos", "qualify"),
+            ("native", "native-macos-intel", ["fallback", "native"]),
+            ("qualify", "qualify-macos-intel", "qualify"),
             ("verify-gems", "verify-gems-macos", "verify-gems"),
+            ("verify-gems", "verify-gems-macos-intel", "verify-gems"),
         ):
             with self.subTest(job=mac):
                 self.assertEqual(JOBS[mac]["needs"], needs)
-                self.assertEqual(JOBS[mac].get("if"), JOBS[linux].get("if"))
+                event = "github.event_name != 'pull_request'"
+                self.assertEqual(
+                    JOBS[mac].get("if"),
+                    " && ".join(filter(None, (JOBS[linux].get("if"), event))) if mac.endswith("-intel")
+                    else JOBS[linux].get("if"),
+                )
                 self.assertEqual(JOBS[mac].get("env"), JOBS[linux].get("env"))
                 self.assertEqual(JOBS[mac]["timeout-minutes"], JOBS[linux]["timeout-minutes"])
                 self.assertIs(JOBS[mac]["steps"], JOBS[linux]["steps"])
@@ -65,34 +94,17 @@ class NativeWorkflowTests(unittest.TestCase):
                 runners = [entry.get("runner") or entry["target"]["runner"] for entry in matrix["include"]]
                 self.assertTrue(runners and all(runner.startswith("macos-") for runner in runners), runners)
         for job, config in JOBS.items():
-            if job.endswith("-macos"):
+            if job.endswith(("-macos", "-macos-intel")):
                 continue
-            self.assertNotIn("macos-", str({key: value for key, value in config.items() if key != "steps"}), job)
+            self.assertNotIn("macos-", str((config["runs-on"], config.get("strategy"))), job)
 
     def test_mac_jobs_never_start_after_an_unsuccessful_linux_prerequisite(self):
-        # GitHub's rules for these jobs: a job whose `if` uses no status function is skipped when
-        # any job it needs did not succeed, and is skipped when its `if` is false.
-        families = {None: None, "toJSON(inputs.python) != 'false'": "python", "toJSON(inputs.ruby) != 'false'": "ruby"}
-        for job, config in JOBS.items():
-            self.assertIn(config.get("if"), families, job)
-
+        # GitHub's rules for these jobs. Without a status function in its `if`, a job is skipped
+        # unless every job it needs succeeded. With one, failure() and cancelled() look at every
+        # earlier job in its chain. Unknown conditions fail the test instead of being guessed.
         def needs(job):
             value = JOBS[job].get("needs", [])
             return [value] if isinstance(value, str) else value
-
-        def simulate(outcomes=None, disabled=()):
-            results = {}
-            def result(job):
-                if job not in results:
-                    upstream = [result(need) for need in needs(job)]
-                    if any(state != "success" for state in upstream) or families[JOBS[job].get("if")] in disabled:
-                        results[job] = "skipped"
-                    else:
-                        results[job] = (outcomes or {}).get(job, "success")
-                return results[job]
-            for job in JOBS:
-                result(job)
-            return results
 
         def ancestors(job):
             found = set()
@@ -100,28 +112,82 @@ class NativeWorkflowTests(unittest.TestCase):
                 found |= {need} | ancestors(need)
             return found
 
-        macs = [job for job in JOBS if "macos-" in str(JOBS[job].get("strategy"))]
-        self.assertEqual(sorted(macs), ["native-macos", "qualify-macos", "verify-gems-macos"])
-        self.assertEqual(set(simulate().values()), {"success"})
-        for mac in macs:
-            linux = ancestors(mac)
-            self.assertFalse([job for job in linux if job in macs])
-            for prerequisite in linux:
-                for outcome in ("failure", "cancelled"):
-                    with self.subTest(mac=mac, prerequisite=prerequisite, outcome=outcome):
-                        self.assertEqual(simulate({prerequisite: outcome})[mac], "skipped")
-        self.assertTrue({"native-macos", "fallback", "native"} <= ancestors("check-dist"))
-        self.assertTrue({"verify-gems-macos", "lockfile"} <= ancestors("receipt"))
+        def terms(job):
+            condition = JOBS[job].get("if") or ""
+            condition = condition.removeprefix("${{ ").removesuffix(" }}")
+            return [term for term in condition.split(" && ") if term]
 
-        for disabled, family, kept in (("python", "check-dist", "receipt"), ("ruby", "receipt", "check-dist")):
-            with self.subTest(disabled=disabled):
-                results = simulate(disabled=(disabled,))
-                skipped = {job for job, state in results.items() if state == "skipped"}
-                roots = {job for job in JOBS if families[JOBS[job].get("if")] == disabled}
-                self.assertEqual(skipped, roots | {job for job in JOBS if ancestors(job) & roots})
-                self.assertIn(family, skipped)
-                self.assertEqual(results[kept], "success")
-                self.assertFalse({job for job in skipped if families[JOBS[job].get("if")] not in (None, disabled)})
+        def family(job):
+            return next((name for name in ("python", "ruby") if f"toJSON(inputs.{name}) != 'false'" in terms(job)), None)
+
+        def simulate(event, outcomes=None, disabled=()):
+            results = {}
+
+            def result(job):
+                if job in results:
+                    return results[job]
+                upstream = {need: result(need) for need in needs(job)}
+                earlier = {result(other) for other in ancestors(job)}
+                status = any(term.endswith("()") for term in terms(job))
+                passed = status or all(state == "success" for state in upstream.values())
+                for term in terms(job):
+                    if term in ("toJSON(inputs.python) != 'false'", "toJSON(inputs.ruby) != 'false'"):
+                        passed &= family(job) not in disabled
+                    elif term == "github.event_name != 'pull_request'":
+                        passed &= event != "pull_request"
+                    elif term == "!cancelled()":
+                        passed &= "cancelled" not in earlier
+                    elif term == "!failure()":
+                        passed &= "failure" not in earlier
+                    elif term.startswith("needs.") and term.endswith(".result == 'success'"):
+                        passed &= upstream[term.split(".")[1]] == "success"
+                    else:
+                        self.fail(f"{job}: unknown condition {term}")
+                results[job] = (outcomes or {}).get(job, "success") if passed else "skipped"
+                return results[job]
+
+            for job in JOBS:
+                result(job)
+            return results
+
+        macs = [job for job in JOBS if "macos-" in str(JOBS[job].get("strategy"))]
+        intel = [job for job in macs if job.endswith("-intel")]
+        self.assertEqual(sorted(intel), ["native-macos-intel", "qualify-macos-intel", "verify-gems-macos-intel"])
+        self.assertEqual(set(simulate("push").values()), {"success"})
+        pull_request = simulate("pull_request")
+        self.assertEqual({job for job, state in pull_request.items() if state != "success"}, set(intel))
+        for event in ("push", "pull_request"):
+            for mac in macs:
+                linux = ancestors(mac)
+                self.assertFalse(linux & set(macs))
+                for prerequisite in linux:
+                    for outcome in ("failure", "cancelled"):
+                        with self.subTest(event=event, mac=mac, prerequisite=prerequisite, outcome=outcome):
+                            self.assertEqual(simulate(event, {prerequisite: outcome})[mac], "skipped")
+        # On main the Intel jobs are required; consumers never run after one fails or is cancelled.
+        for producer, consumer in (("native-macos-intel", "check-dist"), ("verify-gems-macos-intel", "lockfile"),
+                                   ("verify-gems-macos-intel", "receipt"), ("native-macos", "check-dist"),
+                                   ("verify-gems-macos", "receipt")):
+            for outcome in ("failure", "cancelled"):
+                with self.subTest(producer=producer, consumer=consumer, outcome=outcome):
+                    self.assertEqual(simulate("push", {producer: outcome})[consumer], "skipped")
+                    self.assertEqual(simulate("pull_request", {producer: outcome})[consumer],
+                                     "success" if producer in intel else "skipped")
+        self.assertTrue({"native-macos", "native-macos-intel", "fallback", "native"} <= ancestors("check-dist"))
+        self.assertTrue({"verify-gems-macos", "verify-gems-macos-intel", "lockfile"} <= ancestors("receipt"))
+
+        for disabled, consumer, kept in (("python", "check-dist", "receipt"), ("ruby", "receipt", "check-dist")):
+            for event in ("push", "pull_request"):
+                with self.subTest(disabled=disabled, event=event):
+                    results = simulate(event, disabled=(disabled,))
+                    skipped = {job for job, state in results.items() if state == "skipped"}
+                    roots = {job for job in JOBS if family(job) == disabled}
+                    expected = roots | {job for job in JOBS if ancestors(job) & roots}
+                    if event == "pull_request":
+                        expected |= set(intel)
+                    self.assertEqual(skipped, expected)
+                    self.assertIn(consumer, skipped)
+                    self.assertEqual(results[kept], "success")
 
     def test_both_locks_for_every_linux_target_and_minor(self):
         matrix = LOCKS["strategy"]["matrix"]
@@ -139,11 +205,16 @@ class NativeWorkflowTests(unittest.TestCase):
         self.assertEqual(download["path"], "locks")
 
     def test_frozen_installs(self):
-        cases = [("", "")]
+        cases = [(True, "", "")]
         for failure in ("missing", "remote", "checksum", "install"):
-            cases.extend((failure, mac) for mac in MACS)
-        for failure, broken in cases:
-            with self.subTest(failure=failure, mac=broken), tempfile.TemporaryDirectory() as tmp:
+            cases.extend((True, failure, mac) for mac in MACS)
+        # Without the Intel Mac, only the arm64 lockfile is checked.
+        cases += [(False, "", ""), (False, "missing", "x86_64-darwin"), (False, "install", "x86_64-darwin"),
+                  (False, "missing", "arm64-darwin")]
+        for intel, failure, broken in cases:
+            checked = MACS if intel else ("arm64-darwin",)
+            fails = bool(failure) and broken in checked
+            with self.subTest(intel=intel, failure=failure, mac=broken), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 gems = root / "repo/gems"
                 gems.mkdir(parents=True)
@@ -161,7 +232,7 @@ class NativeWorkflowTests(unittest.TestCase):
                     (lock / "Gemfile.lock").write_text(
                         f"  remote: {remote}\nCHECKSUMS\n  {name} (1)\n"
                     )
-                    if problem in ("", "install"):
+                    if problem in ("", "install") and mac in checked:
                         installs[mac] = lock
 
                 # Record each invocation and simulate failure on either container.
@@ -177,14 +248,15 @@ esac
                     ["bash", "-e", "-c", LOCKS["steps"][-1]["run"]],
                     cwd=root, capture_output=True, text=True,
                     env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", IMAGE="ruby:3.4-alpine",
-                             RUBY_MINOR="3.4", GEM_DIR="ruby", FAIL_MAC=broken if failure == "install" else ""),
+                             RUBY_MINOR="3.4", GEM_DIR="ruby", INTEL_MAC=str(intel).lower(),
+                             FAIL_MAC=broken if failure == "install" else ""),
                 )
-                self.assertEqual(run.returncode == 0, not failure, run.stderr)
+                self.assertEqual(run.returncode == 0, not fails, run.stderr)
                 for mac in MACS:
-                    self.assertIn(f"Checking {mac} on ", run.stdout)
-                if broken:
+                    (self.assertIn if mac in checked else self.assertNotIn)(f"Checking {mac} on ", run.stdout)
+                if fails:
                     self.assertIn(f"failed for {broken} on ", run.stdout)
-                calls = (root / "calls").read_text()
+                calls = (root / "calls").read_text() if (root / "calls").exists() else ""
                 self.assertEqual(calls.count("run --rm"), len(installs))
                 self.assertEqual(calls.count("BUNDLE_FROZEN=true"), len(installs))
                 self.assertEqual(calls.count("bundle exec ruby /check.rb --expect native"), len(installs))
@@ -196,7 +268,8 @@ esac
 
     def test_each_mac_installs_its_own_wheels_on_every_supported_python(self):
         native = JOBS["native-macos"]
-        macs = [entry["runner"] for entry in native["strategy"]["matrix"]["include"]]
+        macs = [entry["runner"] for job in ("native-macos", "native-macos-intel")
+                for entry in JOBS[job]["strategy"]["matrix"]["include"]]
         self.assertEqual(macs, ["macos-15", "macos-15-intel"])
         built = native["steps"][1]["with"]["python-version"].split()
         install = step("native", "Install from the macOS and fallback wheels and check the wheel each Python picked")
@@ -273,7 +346,8 @@ esac
         self.assertEqual(matrix["ruby"], MINORS)
         self.assertFalse([target for target in matrix["target"] if "darwin" in target["name"]])
         self.assertEqual(
-            [(entry["ruby"], entry["target"]["name"]) for entry in MAC_GEMS["strategy"]["matrix"]["include"]],
+            [(entry["ruby"], entry["target"]["name"]) for job in ("verify-gems-macos", "verify-gems-macos-intel")
+             for entry in JOBS[job]["strategy"]["matrix"]["include"]],
             [("all", mac) for mac in MACS],
         )
         rubies = [s for s in GEMS["steps"] if s.get("uses", "").startswith("ruby/setup-ruby@")]

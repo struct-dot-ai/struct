@@ -3,8 +3,8 @@ use std::fs;
 use std::path::Path;
 
 use sil_core::{
-    canonical_bytes, check_document, compile_definition, compile_document, parse, validate_schema,
-    Code, Object, Runtime, Severity, Stage, Value,
+    canonical_bytes, check_document, compile_artifact, compile_definition, compile_document, parse,
+    prepare_definition, validate_schema, Code, Object, Runtime, Severity, Stage, Value,
 };
 
 #[test]
@@ -105,6 +105,31 @@ fn only_compilation_refuses_semantically_invalid_examples() {
             checked.expect(file);
         } else {
             assert_eq!(checked.expect_err(file), errors, "{file}");
+        }
+    }
+}
+
+#[test]
+fn accepted_examples_survive_publication_and_sdk_loading() {
+    for directory in ["valid", "compiler-only", "ruby"] {
+        for entry in fs::read_dir(contracts().join("examples").join(directory)).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let file = path.to_str().unwrap();
+            let input = fs::read(&path).unwrap();
+            compile_document(&input, |observation| {
+                for version in observation.versions {
+                    let definition = version.definition;
+                    let saved = definition.new_artifact().expect(file).to_value().to_json();
+                    prepare_definition(saved.as_bytes()).expect(file);
+                    let loaded = compile_artifact(saved.as_bytes()).expect(file);
+                    assert_eq!(loaded.normalized, definition.normalized, "{file}");
+                    assert_eq!(loaded.content_digest, definition.content_digest, "{file}");
+                }
+            })
+            .expect(file);
         }
     }
 }
