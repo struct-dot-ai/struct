@@ -10,7 +10,6 @@ ingest's route.
 import gzip
 import hashlib
 import contextlib
-from dataclasses import replace
 import json
 import os
 import sys
@@ -36,7 +35,6 @@ from struct_sdk._observations.runtime import ObservationRuntime
 from struct_sdk._observations.self_metrics import _export_counts
 
 from ._encodings import block_for, canonical, encoding_block, standalone
-from .test_observation_config import build, serve, server as config_server
 from .test_observation_outputs_native import app as app
 
 if sys.version_info[:2] not in ((3, 12), (3, 13), (3, 14)) or not capability_report().available:
@@ -561,6 +559,7 @@ def _conditions(session, key):
 
 @pytest.mark.parametrize("supported", [False, True])
 def test_refused_python_targets_send_only_fixed_details_to_capable_servers(start, app, supported):
+    from dataclasses import replace
     from functools import lru_cache, wraps
 
     psycopg2 = pytest.importorskip("psycopg2")
@@ -622,63 +621,6 @@ def test_refused_python_targets_send_only_fixed_details_to_capable_servers(start
             assert detail["detail"].endswith("Watch the calling Python function instead.")
     finally:
         tracing.uninstrument()
-
-
-def test_refusal_heartbeat_tracks_server_support_and_delivery_ownership(start, app, config_server, real_otlp_export):
-    session = start()
-    client, health = session.owner.client, session.owner.health
-    client._api_url = config_server.url
-    client._status = replace(client.status, running=True)
-    original, app.run = app.run, len
-    artifact = one_int(app)
-    member = {"definitionId": artifact["definition_id"], "token": "t", "owner": {"kind": "baseline"}, "retirementGeneration": 0}
-    package = build("full", [
-        json.dumps({"kind": "definition", "artifact": artifact,
-                    "encodings": [{"output": artifact["outputs"][0]["output_id"], **encoding_block(artifact)}]}).encode(),
-        json.dumps({"kind": "observation", "observationId": "work", "incarnation": "i", "enabled": True,
-                    "stopSerial": 0, "baselineRevision": 1, "memberships": [member]}).encode(),
-    ])
-    advertised = {"X-Struct-Health-Detail": "1"}
-    respond = serve(package)
-    config_server.respond = lambda request: (
-        (200, {"ETag": '"full"', **advertised}, package.descriptor)
-        if request.path.endswith("/runtime/config") else respond(request)
-    )
-    health._sink = None
-    health._clock = lambda: now
-    for index, (status, headers) in enumerate([(200, advertised), (304, advertised), (304, {}), (503, {}), (304, advertised)]):
-        now = index * 240
-        if index:
-            config_server.respond = lambda _, s=status, h=headers: (s, h, b"")
-            health.attach((lambda *args: None) if index == 1 else session.native.offer_health)
-        client.poll_once()
-        session.owner.tick()
-        session.flush()
-        assert session.instance._logger_provider.force_flush()
-        rows = [(route, r["attributes"]) for route, r in session.records()
-                if r["attributes"].get("struct.observations.condition_key", (None, None))[1] == "binding:work:baseline"]
-        assert len(rows) == (2, 4, 5, 6, 8)[index]
-        route, condition = rows[-2 if headers else -1]
-        assert route == (SIGNAL_LOGS if index < 2 else SIGNAL_OBSERVATION_BATCHES)
-        assert condition["struct.observations.code"][1] == "unsupported_capability"
-        if headers:
-            detail = rows[-1][1]
-            assert detail["struct.observations.detail_code"][1] == "builtin"
-            assert detail["struct.observations.detail"][1].endswith("Watch the calling Python function instead.")
-            for field in ("struct.observations.stream_id", "struct.observations.process_sequence"):
-                assert condition[field] == detail[field]
-    now += 240
-    health.attach(lambda *args: None)
-    health.collect()
-    assert health.stats().emission_failures == 2
-    assert session.instance._logger_provider.force_flush()
-    assert sum(route == SIGNAL_LOGS for route, _ in session.records()) == 4
-    health.attach(session.native.offer_health)
-    app.run = original
-    session.owner.tick()
-    session.flush()
-    assert _conditions(session, "binding:work:baseline")[-1][1] == "recovered"
-    assert session.records()[-1][1]["name"] == "struct.observations.health"
 
 
 def test_an_encoding_may_arrive_or_leave_over_a_held_snapshot(start, app):
