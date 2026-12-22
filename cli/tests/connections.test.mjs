@@ -1057,12 +1057,15 @@ test('remove needs --yes without a terminal and reports a typed refusal', async 
     unconfirmed.data.error.message,
     /^Removing a connection stops Struct from using it\./
   );
-  // Google Cloud: the stored key stays usable until it is deleted in Google Cloud.
   const google = await json(['connections', 'remove', 'gcp-1']);
   assert.equal(google.code, 2);
   assert.equal(google.data.error.code, 'confirmation_required');
-  assert.match(google.data.error.message, /takes it off Struct's connection list/);
-  assert.match(google.data.error.message, /until you delete the key in Google Cloud\. Pass --yes/);
+  assert.match(
+    google.data.error.message,
+    /deletes its linked service account key unless another connection uses it/
+  );
+  assert.match(google.data.error.message, /Older unlinked connections may leave stored credentials behind/);
+  assert.match(google.data.error.message, /delete the key in Google Cloud\. Pass --yes/);
   assert.ok(!struct.state.requests.some((r) => r.method === 'DELETE'));
   const inUse = await json(['connections', 'remove', 'aws-1', '--yes']);
   assert.equal(inUse.code, 1);
@@ -1070,6 +1073,21 @@ test('remove needs --yes without a terminal and reports a typed refusal', async 
   const removed = await json(['connections', 'remove', 'aws-2', '--yes']);
   assert.equal(removed.code, 0);
   assert.equal(removed.data.removed, true);
+});
+
+test('connections remove confirmation describes exclusive credential deletion for azure, gcloud, and kubernetes', async () => {
+  const { removalNote } = await import('../dist/commands/connections.js');
+  for (const [provider, credential, revoke] of [
+    ['azure', 'client secret', 'Microsoft Entra ID'],
+    ['gcloud', 'service account key', 'Google Cloud'],
+    ['kubernetes', 'token or kubeconfig', 'ServiceAccount token Secret'],
+  ]) {
+    const note = removalNote(provider);
+    assert.match(note, new RegExp(`deletes its linked ${credential} unless another connection uses it`));
+    assert.match(note, /Older unlinked connections may leave stored credentials behind/);
+    assert.match(note, new RegExp(revoke));
+    assert.doesNotMatch(note, /keeps its stored .* so agents and Auto Monitors can still read/);
+  }
 });
 
 test('grant-command prints only the command on stdout and its note on stderr', async () => {

@@ -1023,8 +1023,10 @@ export async function collectRotateFields(
   return rotated;
 }
 
-// Providers whose removal leaves the stored credential until Struct deletes it, and where to revoke it.
-const CREDENTIAL_STAYS: Record<string, { name: string; credential: string; revoke: string }> = {
+const OBSERVABILITY_CREDENTIAL_DELETED: Record<
+  string,
+  { name: string; credential: string; revoke: string }
+> = {
   azure: {
     name: 'an Azure',
     credential: 'client secret',
@@ -1061,12 +1063,11 @@ export function removalNote(provider: string): string {
       'while another connection uses it). Revoke the database user too if Struct no longer needs it.'
     );
   }
-  const stays = CREDENTIAL_STAYS[provider];
-  if (stays) {
+  const obs = OBSERVABILITY_CREDENTIAL_DELETED[provider];
+  if (obs) {
     return (
-      `Removing ${stays.name} connection takes it off Struct's connection list, but Struct keeps its ` +
-      `stored ${stays.credential}, so agents and Auto Monitors can still read with it until you ` +
-      `${stays.revoke}.`
+      `Removing ${obs.name} connection deletes its linked ${obs.credential} unless another connection uses it. ` +
+      `Older unlinked connections may leave stored credentials behind. To revoke access at the provider too, ${obs.revoke}.`
     );
   }
   return 'Removing a connection stops Struct from using it.';
