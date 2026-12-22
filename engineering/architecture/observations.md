@@ -280,9 +280,9 @@ batches by `BatchSeed`, the 16 random bytes an SDK draws once per batch and rese
   seeds across all retained rows. After restart it checks the actual stored positions on a resend.
   Startup limits an aggregation to 100,000 keys and 10 seconds. If it fails twice, check
   uncached seeds until the retention period ends and the floor has been rebuilt. At most four
-  storage reads run at a time. A read of a batch's stored positions looks only in the 10 s ranges
-  of event time that batch covers, like the group lookup below, so it stays small on a large table
-  even where rows are not indexed by `BatchSeed`. Migration 0041 adds a Bloom filter on `BatchSeed`
+  storage reads run at a time. A read of a batch's stored positions is limited to the batch's
+  event-time ranges, including joined gaps, as the group lookup below is, even where rows are not
+  indexed by `BatchSeed`; a batch whose events spread widely still searches widely. Migration 0041 adds a Bloom filter on `BatchSeed`
   for point lookups and indexes retained parts in the background. A lookup without a write does not
   refresh an old seed.
   Once the cache may omit stored seeds, look up each new group's seeds together, only in the 10 s
