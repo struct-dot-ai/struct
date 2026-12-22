@@ -12,6 +12,7 @@ use crate::client::{quote, ClickHouse, Connection, Error};
 use crate::dedup;
 use crate::lock::{self, LockError, LockSettings};
 use crate::migrations::{self, Applied, Migration, PlanError};
+use crate::statistics;
 
 /// The table that records each applied migration.
 pub const STATE_TABLE: &str = "struct_migrations";
@@ -115,6 +116,13 @@ pub struct Report {
     pub applied: Vec<String>,
     /// The tables it set the deduplication window on.
     pub deduplication_set: Vec<String>,
+    /// The tables it switched automatic statistics off on.
+    pub statistics_off: Vec<String>,
+    /// The tables whose change failed or went unconfirmed: ClickHouse refused it, gave no answer
+    /// in time, the reply was lost, or a gateway answered instead. Their automatic statistics may
+    /// still be on (after a lost reply or a gateway's answer, ClickHouse may have applied the
+    /// change); the run carries on, and the next run checks again.
+    pub statistics_kept: Vec<String>,
 }
 
 /// Where a database stands, read without changing anything.
@@ -156,8 +164,10 @@ impl Runner {
     }
 
     /// Bring the database to the head: apply every migration it lacks, in order, under the lock,
-    /// then make sure the tables writers insert into drop a retried insert. A database already at
-    /// the head is only read.
+    /// then make sure the tables writers insert into drop a retried insert; a database already at
+    /// the head skips this and takes no lock. Then, outside the lock, make sure
+    /// [`statistics::TABLES`] build no automatic statistics: a best-effort step whose failure is
+    /// reported and never fails the run.
     pub async fn migrate(&self) -> Result<Report, MigrateError> {
         self.migrate_unless(&|| false).await
     }
@@ -183,7 +193,9 @@ impl Runner {
                 database = self.database,
                 "the telemetry schema is at its head"
             );
-            return Ok(Report::default());
+            let mut report = Report::default();
+            self.switch_statistics_off(&mut report, stopped).await?;
+            return Ok(report);
         }
         let lock = lock::acquire_unless(
             &self.clickhouse,
@@ -195,9 +207,79 @@ impl Runner {
         .await?;
         let result = self.migrate_locked(&built_in, &lock, stopped).await;
         let released = lock.release(&self.clickhouse).await;
-        let report = result?;
+        let mut report = result?;
         released?;
+        self.switch_statistics_off(&mut report, stopped).await?;
         Ok(report)
+    }
+
+    /// Switch automatic statistics off on [`statistics::TABLES`] that still build them, without
+    /// the lock: the change is the same however often or concurrently it is sent, and every run
+    /// checks again. Statistics off only saves merge CPU, so any failure (a refusal, no answer
+    /// within [`statistics::WAIT`], a lost reply or a gateway's error) is logged, and the run
+    /// carries on. A failed check changes nothing and reports no table; a failed change reports
+    /// its table in [`Report::statistics_kept`]. A stop ends it with
+    /// [`MigrateError::Stopped`], abandoning a check or change still waiting for its answer.
+    async fn switch_statistics_off(
+        &self,
+        report: &mut Report,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), MigrateError> {
+        let missing = within_unless(
+            statistics::missing(&self.clickhouse, &self.database),
+            stopped,
+        )
+        .await?;
+        let tables = match missing {
+            Ok(Ok(tables)) => tables,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not check automatic statistics; the next start tries again");
+                return Ok(());
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "no answer while checking automatic statistics; the next start tries again"
+                );
+                return Ok(());
+            }
+        };
+        for table in tables {
+            if stopped() {
+                return Err(MigrateError::Stopped);
+            }
+            let sent = within_unless(
+                self.clickhouse
+                    .execute(&statistics::statement(&self.database, &table), &[]),
+                stopped,
+            )
+            .await?;
+            let error = match sent {
+                Ok(Ok(())) => {
+                    report.statistics_off.push(table);
+                    continue;
+                }
+                Ok(Err(error)) if statistics::unsupported(&error) => {
+                    tracing::info!("this ClickHouse builds no automatic statistics");
+                    break;
+                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => format!("no answer within {}s", statistics::WAIT.as_secs()),
+            };
+            tracing::warn!(
+                table,
+                error,
+                "could not confirm automatic statistics were switched off; they may still be on, \
+                 and the next start checks again"
+            );
+            report.statistics_kept.push(table);
+        }
+        if !report.statistics_off.is_empty() {
+            tracing::info!(
+                tables = report.statistics_off.join(", "),
+                "switched automatic statistics off"
+            );
+        }
+        Ok(())
     }
 
     async fn migrate_locked(
@@ -410,6 +492,26 @@ fn holder() -> String {
         std::process::id(),
         env!("CARGO_PKG_VERSION")
     )
+}
+
+/// `work`'s output, or `Err(Elapsed)` once [`statistics::WAIT`] passes without it. A stop asked
+/// for meanwhile abandons it at once with [`MigrateError::Stopped`]: only for work that is safe to
+/// drop part-way.
+async fn within_unless<T>(
+    work: impl std::future::Future<Output = T>,
+    stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Result<T, tokio::time::error::Elapsed>, MigrateError> {
+    const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+    let deadline = tokio::time::Instant::now() + statistics::WAIT;
+    let mut work = std::pin::pin!(tokio::time::timeout_at(deadline, work));
+    loop {
+        if stopped() {
+            return Err(MigrateError::Stopped);
+        }
+        if let Ok(done) = tokio::time::timeout(LOOK, &mut work).await {
+            return Ok(done);
+        }
+    }
 }
 
 #[cfg(test)]

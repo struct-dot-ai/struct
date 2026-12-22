@@ -55,10 +55,12 @@ later the minute rollups store its values as `__overflow__`, and queries on it r
 
 1. It creates the database and the state table `struct_migrations` if they don't exist.
 2. If every migration is recorded there with the checksum of its file, and the deduplication
-   window (below) is in place, it changes nothing and returns.
+   window (below) is in place, it skips steps 3 and 4, takes no lock, and goes on to step 5.
 3. Otherwise it takes the lock, reads the state again, and applies each missing migration in
    order, statement by statement, then records it with its file's SHA-256.
 4. It sets the deduplication window where it is missing, and releases the lock.
+5. Then, without the lock, it switches automatic statistics off on `observation_events` where
+   the server builds them (below). That step never fails the run; a stop abandons it at once.
 
 It refuses, before changing anything, a database that records a migration whose file has since
 changed, a migration this binary doesn't have (a newer Struct applied it), or a gap.
@@ -101,12 +103,58 @@ and twice without it. On ClickHouse 25.8 the window doesn't cover a table with a
 `DEFAULT now64(9)` that the insert doesn't name (such as `IngestedAt`): there a retry is stored
 twice.
 
+### Automatic statistics during merges
+
+From ClickHouse 26.x a MergeTree table builds `minmax` and `uniq` statistics for every column
+while it merges parts (`auto_statistics_types`), and the query planner may use them to skip data.
+On `observation_events`, the table with the most rows, building them took about 8% of
+ClickHouse's CPU in a load test. After applying the migrations the runner sets
+`auto_statistics_types = ''` on that table. The setting isn't in the SQL files because ClickHouse
+25.8 doesn't know it and refuses it; there the runner does nothing, as 25.8 builds no such
+statistics. A table whose settings already name `auto_statistics_types` is left as it is, so an
+operator can choose otherwise. No migration rewrites existing data: an existing installation gets
+the setting at its next start, parts already written keep the statistics they have, and a merge
+drops them from the part it writes. Until then the planner still uses the statistics of the parts
+that have them. The setting is changed only on `MergeTree` and `ReplicatedMergeTree`, the engines it
+was tested on (the second with ClickHouse Keeper). On any other engine, such as ClickHouse Cloud's
+`SharedMergeTree`, the runner leaves the table alone and logs it at info level: there the operator
+sets the setting on the table, for example
+`ALTER TABLE observation_events MODIFY SETTING auto_statistics_types = ''`. Switching the statistics off only saves CPU, so it runs after the migration
+lock is released, takes no lock, and never stops a start. The statement sets the same value however
+often or concurrently it is sent, and every start checks the table again. When the change fails
+or goes unconfirmed (ClickHouse refuses it, as for a login that may not change the table's
+settings, code 497, or an engine that won't take it; no answer within 10 seconds; a lost reply; or a
+gateway's error), the runner logs a warning, reports the table in `statistics_kept`, and carries
+on, as on 25.8. The table's statistics may still be on: after a lost reply or a gateway's answer
+ClickHouse may have applied the change. The next start checks again and finds the setting in place,
+or tries again. When the check itself fails (the look at `system.merge_tree_settings` or at the
+table's settings), the runner warns, changes nothing, reports neither list, and the next start
+checks again.
+
+Measured on ClickHouse 26.6.8.7, with Struct and ClickHouse on one 8-vCPU host at 736,000 events a
+second, three runs each way: with the statistics off, every run took the whole load against none
+before, and merges cost 1.5 to 1.7 µs of CPU per event against 2.1 to 2.2. The same insert load
+then continued for 15 minutes. In its first five minutes, while both sides kept up, a trace lookup,
+a one-hour filtered count and a five-minute monitor query read comparable numbers of rows, and their
+median latencies were the same or lower.
+
+Reads were also measured on one server with statistics built on every part. Each query ran with
+the planner using them, and with `use_statistics = 0` and `use_statistics_for_part_pruning = 0`:
+- Struct QL's filters on typed Observation events, which read `observation_events`, at 10 million,
+  100 million and 1 billion rows, showed no measurable difference: time without statistics divided
+  by time with them was 0.83 to 1.12.
+- Typed span filters and counts of a rare value on wide typed events read `observation_spans`,
+  which the runner does not change.
+- Every other query shape measured, at 10 million to 1 billion rows, stayed within the noise.
+
 ## Configuration
 
 `Config::new(endpoint, user, password, database)`, then adjust `lock` if needed. The login needs to
 create, alter and drop tables and views in the database, insert into and select from them, and read
 `system.tables`, `system.databases`, `system.view_refreshes`, `system.parts` and
-`system.parts_columns`. The refreshable views run as the login that created them.
+`system.parts_columns`. With `SELECT` on `system.merge_tree_settings` too, it can tell that a server
+has no automatic statistics without trying: without it, on such a server (ClickHouse 25.8) it tries
+the setting at every start, and takes ClickHouse's refusal of an unknown setting as the answer. The refreshable views run as the login that created them.
 
 `examples/migrate.rs` runs the runner from the command line:
 
