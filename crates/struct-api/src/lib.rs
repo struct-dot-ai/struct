@@ -59,3 +59,6 @@ pub use app::{ApiConfig, ApiKeyIssuance, App, AppParts};
 pub use monitor_catalog::MonitorCatalog;
 pub use server::{route_for, router, serve, Limits, RouteRef, Via};
 pub use sign_in::{InstallationKeys, SignIn, SignedIn};
+/// The crates synthetic monitors send through (`struct_notify`) and metric scrapes run with
+/// (`struct_scrape`), so a host that runs their schedules reaches them through this crate.
+pub use {struct_notify, struct_scrape};

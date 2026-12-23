@@ -819,6 +819,8 @@ fn first_difference(expected: &Value, actual: &Value, at: &str) -> Option<String
     }
 }
 
+/// A place where this server knowingly answers otherwise than the recording of a case: the text the
+/// recording holds in strings of the answer's body, and the text this server gives there instead.
 #[derive(Debug, Clone, Copy)]
 pub struct KnownDifference {
     /// The case's route and name.
@@ -830,7 +832,42 @@ pub struct KnownDifference {
     pub here: &'static str,
 }
 
+/// Every known difference: none today.
 pub const KNOWN_DIFFERENCES: &[KnownDifference] = &[];
+
+/// What a recorded case expects once the differences this server makes on purpose are applied,
+/// and the known differences its recording no longer holds. A recorded 422 is compared after
+/// [`crate::validation::mask_secrets_in_body`]: this server never repeats a secret, where the
+/// recording may. A case named in `known` is compared with this server's text in place of the
+/// recorded one, and exactly as recorded everywhere else. A written case is compared as written.
+fn intended(case: &Case, expected: &Value, known: &[KnownDifference]) -> (Value, Vec<String>) {
+    let mut expected = expected.clone();
+    let mut problems = Vec::new();
+    if case.source != "recorded" {
+        return (expected, problems);
+    }
+    if case.response.status == 422 {
+        crate::validation::mask_secrets_in_body(&mut expected);
+    }
+    let known = known
+        .iter()
+        .filter(|known| known.route == case.route && known.case == case.name);
+    for known in known {
+        for pointer in known.at {
+            match expected.pointer_mut(pointer) {
+                Some(Value::String(text)) if text.contains(known.recorded) => {
+                    *text = text.replacen(known.recorded, known.here, 1);
+                }
+                other => problems.push(format!(
+                    "known difference at {pointer}: the recording holds {}, without {:?}",
+                    other.map_or_else(|| "nothing".to_string(), |value| value.to_string()),
+                    known.recorded
+                )),
+            }
+        }
+    }
+    (expected, problems)
+}
 
 /// Every way `answer` departs from what the case expects. Empty when it conforms.
 pub fn compare(case: &Case, answer: &Answer) -> Vec<String> {
@@ -856,7 +893,9 @@ pub fn compare(case: &Case, answer: &Answer) -> Vec<String> {
                 for (pointer, form) in &case.matchers {
                     problems.extend(apply_matcher(&mut actual, pointer, form));
                 }
-                if let Some(difference) = first_difference(expected, &actual, "") {
+                let (expected, unapplied) = intended(case, expected, KNOWN_DIFFERENCES);
+                problems.extend(unapplied);
+                if let Some(difference) = first_difference(&expected, &actual, "") {
                     problems.push(format!("body {difference}"));
                 }
             }
@@ -968,6 +1007,28 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_known_difference_replaces_its_recorded_text_and_must_still_be_recorded() {
+        let case: Case = serde_json::from_value(json!({"name": "refuses", "route": "GET /api/x",
+            "source": "recorded", "credential": "none", "request": {"method": "GET", "path": "/api/x"},
+            "response": {"status": 409, "json": {"detail": {"message": "Old words, kept."}}}}))
+        .unwrap();
+        let expected = case.response.json.clone().unwrap();
+        let known = |recorded| KnownDifference {
+            route: "GET /api/x",
+            case: "refuses",
+            at: &["/detail/message"],
+            recorded,
+            here: "New words",
+        };
+        let (applied, problems) = intended(&case, &expected, &[known("Old words")]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(applied, json!({"detail": {"message": "New words, kept."}}));
+        let (unchanged, problems) = intended(&case, &expected, &[known("Gone words")]);
+        assert_eq!(unchanged, expected);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

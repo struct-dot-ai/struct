@@ -4,6 +4,9 @@
 //! Every request rechecks the key's permission for the pair, then the installation's Observations
 //! switch, then the approved-client policy. A client the policy refuses, and every client while
 //! the switch is off, gets a `disabled` descriptor in place of configuration.
+//!
+//! A server in front of the router that has already decided a pair gets no configuration, before
+//! any store is opened, answers the poll with [`disabled_runtime_poll`].
 
 use axum::body::Body;
 use axum::response::Response;
@@ -58,12 +61,13 @@ struct RuntimeRequest {
 }
 
 fn runtime_request(
-    ctx: &Ctx,
+    query: Option<&str>,
+    headers: &HeaderMap,
     path_issues: Issues,
     conditional: bool,
 ) -> Result<RuntimeRequest, ApiError> {
     let mut issues = path_issues;
-    let values = v::query_values(ctx.query.as_deref());
+    let values = v::query_values(query);
     let text = |issues: &mut Issues, name: &str| match values.get(name) {
         Some(raw) => v::string(
             issues,
@@ -81,17 +85,17 @@ fn runtime_request(
     let environment = text(&mut issues, "environment");
     let (if_none_match, base_artifact) = if conditional {
         (
-            header(&mut issues, &ctx.headers, "if-none-match", 1024),
-            header(&mut issues, &ctx.headers, "x-struct-base-artifact", 64),
+            header(&mut issues, headers, "if-none-match", 1024),
+            header(&mut issues, headers, "x-struct-base-artifact", 64),
         )
     } else {
         (None, None)
     };
-    let client = header(&mut issues, &ctx.headers, CLIENT_HEADER, 128);
-    let native = header(&mut issues, &ctx.headers, NATIVE_HEADER, 128);
-    let capabilities = header(&mut issues, &ctx.headers, CAPABILITIES_HEADER, 1024);
+    let client = header(&mut issues, headers, CLIENT_HEADER, 128);
+    let native = header(&mut issues, headers, NATIVE_HEADER, 128);
+    let capabilities = header(&mut issues, headers, CAPABILITIES_HEADER, 1024);
     let delivery = if conditional {
-        header(&mut issues, &ctx.headers, DELIVERY_HEADER, 512)
+        header(&mut issues, headers, DELIVERY_HEADER, 512)
     } else {
         None
     };
@@ -113,6 +117,36 @@ fn runtime_request(
     }
 }
 
+/// A configuration poll's answer when the caller has already decided that the pair gets no
+/// configuration: the poll's query and headers are checked as the route checks them (422), then a
+/// `disabled` descriptor for `scope_id`, with the `client_not_approved` reason and `message`, is
+/// answered without opening a store. No `ETag` is set: the caller sets one if it compares it.
+pub fn disabled_runtime_poll(
+    scope_id: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    message: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Response {
+    let request = match runtime_request(query, headers, Issues::new(), true) {
+        Ok(request) => request,
+        Err(error) => return input_free_error(error),
+    };
+    let descriptor = Descriptor::disabled(
+        scope_id,
+        &request.pair.service_name,
+        &request.pair.environment,
+        CLIENT_NOT_APPROVED,
+        message,
+        now,
+    );
+    let mut response = Response::new(Body::from(descriptor.body()));
+    response
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    with_runtime_headers(response)
+}
+
 /// Recheck the key's permission for the pair, on every request.
 async fn permitted(ctx: &Ctx, caller: &Caller, pair: &Pair) -> Result<(), ApiError> {
     authorize_observation_read(ctx.app.store(), caller, pair, ctx.app.clock().now()).await
@@ -122,7 +156,8 @@ async fn permitted(ctx: &Ctx, caller: &Caller, pair: &Pair) -> Result<(), ApiErr
 pub(crate) fn runtime_config(ctx: Ctx) -> HandlerFuture {
     Box::pin(async move {
         let caller = ctx.caller()?.clone();
-        let request = match runtime_request(&ctx, Issues::new(), true) {
+        let request = match runtime_request(ctx.query.as_deref(), &ctx.headers, Issues::new(), true)
+        {
             Ok(request) => request,
             Err(error) => return Ok(input_free_error(error)),
         };
@@ -227,7 +262,7 @@ pub(crate) fn runtime_artifact(ctx: Ctx) -> HandlerFuture {
         let mut issues = Issues::new();
         let artifact_id = ctx.param("artifact_id").to_owned();
         id_parameter(&mut issues, "artifact_id", &artifact_id);
-        let request = match runtime_request(&ctx, issues, false) {
+        let request = match runtime_request(ctx.query.as_deref(), &ctx.headers, issues, false) {
             Ok(request) => request,
             Err(error) => return Ok(input_free_error(error)),
         };

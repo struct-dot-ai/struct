@@ -25,6 +25,7 @@ pub(crate) mod observations;
 mod observations_previews;
 mod observations_reads;
 mod observations_runtime;
+pub use observations_runtime::disabled_runtime_poll;
 mod slos;
 mod slos_alerts;
 mod slos_budget;
