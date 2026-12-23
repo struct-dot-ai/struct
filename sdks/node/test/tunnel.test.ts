@@ -1,11 +1,13 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, type IncomingHttpHeaders } from 'node:http';
 import { createServer } from 'node:https';
 import { connect, type AddressInfo, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
+import { decodeLogs, decodeMetrics, decodeTraces, itemsOf } from './helpers/otlp-sink.js';
 
 const run = promisify(execFile);
 const flags = ['--unhandled-rejections=strict', '--import', 'tsx', '--input-type=module', '-e'];
@@ -80,6 +82,101 @@ function identity(directory: string, name: string, alternative: string) {
   );
   return { key: readFileSync(key), cert: readFileSync(cert) };
 }
+
+it('forwards HTTP in absolute form only after verifying the HTTPS proxy identity', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'node-forward-'));
+  const origin = createHttpServer((_, res) => res.end());
+  let direct = 0;
+  origin.on('connection', () => direct++);
+  await new Promise<void>((ok) => origin.listen(0, '127.0.0.1', ok));
+  const host = `127.0.0.1:${(origin.address() as AddressInfo).port}`;
+  const url = `http://${host}`;
+  try {
+    const trusted = identity(dir, 'proxy', 'IP:127.0.0.1');
+    const wrong = identity(dir, 'other', 'DNS:other.test');
+    for (const mode of ['trusted', 'untrusted', 'wrong-name']) {
+      const requests = new Map<string, { headers: IncomingHttpHeaders; body: Buffer }>();
+      const proxy = createServer(mode === 'wrong-name' ? wrong : trusted, (req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+          requests.set(req.url!, { headers: req.headers, body: Buffer.concat(chunks) });
+          res.end();
+        });
+      });
+      let attempts = 0;
+      proxy.on('connection', () => attempts++);
+      await new Promise<void>((ok) => proxy.listen(0, '127.0.0.1', ok));
+      try {
+        await run(
+          process.execPath,
+          [
+            ...flags,
+            `
+          import assert from 'node:assert/strict';
+          import { MeterProvider } from '@opentelemetry/sdk-metrics';
+          import { StructSDK, structMetricReader } from './src/index.ts';
+          import { observationTransport } from './src/observations/runtime/http.ts';
+          const endpoint = process.env.RECEIVER;
+          const target = { endpoint, ingestKey: 'pk-sample' };
+          const sdk = new StructSDK();
+          sdk.init({ ...target, instrumentations: false });
+          sdk.getTracer().startSpan('dispatch').end();
+          sdk.getLogger().emit({ body: 'sent' });
+          const meters = new MeterProvider({ readers: [structMetricReader(target)] });
+          meters.getMeter('app').createCounter('orders').add(4);
+          const send = observationTransport(endpoint, endpoint);
+          for (const method of ['GET', 'POST']) {
+            const result = send({ method, url: endpoint + (method === 'GET' ? '/config?v=1' : '/batch'),
+              headers: method === 'GET' ? { authorization: 'Bearer sample' } : { 'x-struct-ingest-key': target.ingestKey },
+              timeoutMs: 3000, maxBytes: 32, holdProcess: true });
+            if (process.env.MODE === 'trusted') assert.equal((await result).status, 200);
+            else await assert.rejects(result, { code: 'transport_error' });
+          }
+          await Promise.all([sdk.shutdown(), meters.shutdown()]);
+        `,
+          ],
+          {
+            timeout: 16000,
+            env: {
+              PATH: process.env.PATH,
+              MODE: mode,
+              RECEIVER: url,
+              HTTP_PROXY: `https://user:pass@127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+              NODE_EXTRA_CA_CERTS: join(dir, mode === 'trusted' ? 'proxy.pem' : 'other.pem'),
+            },
+          },
+        );
+        expect(attempts).toBeGreaterThan(0);
+        expect(direct).toBe(0);
+        if (mode !== 'trusted') {
+          expect(requests.size).toBe(0);
+          continue;
+        }
+        expect(requests.size).toBe(5);
+        for (const [target, { headers }] of requests) {
+          expect(headers.host).toBe(host);
+          expect(headers['proxy-authorization']).toBe(`Basic ${Buffer.from('user:pass').toString('base64')}`);
+          if (target === `${url}/config?v=1`) expect(headers.authorization).toBe('Bearer sample');
+          else expect(headers['x-struct-ingest-key']).toBe('pk-sample');
+        }
+        expect(requests.has(`${url}/config?v=1`)).toBe(true);
+        expect(requests.has(`${url}/batch`)).toBe(true);
+        const payload = (signal: string) => requests.get(`${url}/v1/${signal}`)!.body;
+        expect(itemsOf(decodeTraces(payload('traces')))[0].name).toBe('dispatch');
+        expect(itemsOf(decodeLogs(payload('logs')))[0].body).toBe('sent');
+        expect(itemsOf(decodeMetrics(payload('metrics')))[0].values).toEqual([4]);
+      } finally {
+        proxy.closeAllConnections();
+        proxy.close();
+      }
+    }
+  } finally {
+    origin.closeAllConnections();
+    origin.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 55000);
 
 it('keeps HTTPS credentials on their own hop and requires Node to trust both peers', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'node-tunnel-'));

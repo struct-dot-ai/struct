@@ -1,10 +1,19 @@
-import { createServer, globalAgent } from 'node:http';
+import { createServer, get as httpGet, globalAgent } from 'node:http';
 import { get } from 'node:https';
 import type { AddressInfo } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { LoggerProvider } from '@opentelemetry/sdk-logs';
 import { MeterProvider } from '@opentelemetry/sdk-metrics';
+import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { StructSDK, structMetricReader } from '../src/index.js';
+import {
+  StructSDK,
+  structLogRecordProcessor,
+  structMetricReader,
+  structSpanProcessor,
+} from '../src/index.js';
 import { routeTo, selectGateway } from '../src/network-route.js';
+import { setFlushTimeoutForTests } from '../src/otel-factories.js';
 import { decodeLogs, decodeMetrics, decodeTraces, itemsOf, OtlpSink } from './helpers/otlp-sink.js';
 
 let collector: OtlpSink;
@@ -130,6 +139,82 @@ it.each([
   });
   expect(route === undefined).toBe(direct);
 });
+
+it.each(['CONNECT', 'TLS'])(
+  'closes pending %s sockets at factory shutdown without closing the host agent',
+  async (stage) => {
+    const peers = new Set<Duplex>();
+    const handshakes: string[] = [];
+    const proxy = createServer((_, res) => res.end('ok'));
+    proxy.on('connect', (req, peer) => {
+      peers.add(peer);
+      peer
+        .on('close', () => peers.delete(peer))
+        .on('end', () => peer.end())
+        .resume();
+      if (stage === 'CONNECT') handshakes.push(req.url!);
+      else {
+        peer.once('data', () => handshakes.push(req.url!));
+        peer.write('HTTP/1.1 200 OK\r\n\r\n');
+      }
+    });
+    await new Promise<void>((ready) => proxy.listen(0, '127.0.0.1', ready));
+    const address = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    vi.stubEnv('HTTPS_PROXY', address);
+    const original = globalAgent;
+    setFlushTimeoutForTests(250);
+    try {
+      for (let i = 0; i < 2; i++) {
+        const opts = { ingestKey: 'sk-v1.synthetic.test', endpoint: 'https://ingest.test' };
+        const spans = structSpanProcessor(opts);
+        const logs = structLogRecordProcessor(opts);
+        const reader = structMetricReader(opts);
+        const tracerProvider = new BasicTracerProvider({ spanProcessors: [spans] });
+        const loggerProvider = new LoggerProvider({ processors: [logs] });
+        const meterProvider = new MeterProvider({ readers: [reader] });
+        const sdk = new StructSDK();
+        sdk.init({
+          ...opts,
+          serviceName: 'warehouse',
+          environment: 'local',
+          apiUrl: 'https://api.test',
+          instrumentations: false,
+          tracerProvider,
+          loggerProvider,
+          meterProvider,
+        });
+        sdk.getTracer().startSpan('shipment').end();
+        sdk.getLogger().emit({ body: 'sent' });
+        meterProvider.getMeter('app').createCounter('orders').add(1);
+        const flushed = Promise.all([spans.forceFlush(), logs.forceFlush(), reader.forceFlush()]);
+        try {
+          await vi.waitFor(() => expect(handshakes).toHaveLength(4), { timeout: 2000 });
+          expect(handshakes.filter((host) => host === 'api.test:443')).toHaveLength(1);
+        } finally {
+          await Promise.all([
+            sdk.shutdown(250),
+            spans.shutdown(),
+            logs.shutdown(),
+            reader.shutdown(),
+            flushed,
+          ]);
+        }
+        await vi.waitFor(() => expect(peers.size).toBe(0));
+        expect(handshakes.splice(0)).toHaveLength(4);
+        expect(globalAgent).toBe(original);
+        await new Promise<void>((resolve, reject) => {
+          httpGet(address, (response) => response.on('end', resolve).resume()).on('error', reject);
+        });
+      }
+    } finally {
+      setFlushTimeoutForTests();
+      for (const peer of peers) peer.destroy();
+      proxy.closeAllConnections();
+      proxy.close();
+    }
+  },
+  10000,
+);
 
 it.each(['CONNECT', 'TLS'])(
   'keeps the request inactivity timeout during %s',
