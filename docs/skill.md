@@ -1,11 +1,11 @@
 ---
 name: struct
-description: Use Struct Cloud or self-hosted Struct to instrument a service, query traces, logs and metrics, investigate incidents, publish live Observations, manage monitors and keys, and verify alert delivery.
+description: Use Struct Cloud or self-hosted Struct to instrument a service, query traces, logs and metrics, investigate incidents, manage monitors and keys, and verify alert delivery. Publish live Observations on compatible setups.
 ---
 
 # Struct
 
-Use this skill for Struct setup, investigations and changes. Start with existing telemetry. If a value is missing, a live Observation can capture it in a running Python or Node.js service without a redeploy. Struct Agent is an optional Cloud teammate for ongoing triage and fixes.
+Use this skill for Struct setup, investigations and changes. Start with existing telemetry. With a compatible SDK and server, a live Observation can capture a missing value in a running Python or Node.js service without a redeploy. Struct Agent is an optional Cloud teammate for ongoing triage and fixes.
 
 ## Choose the target before signing in
 
@@ -32,6 +32,8 @@ struct --profile local profile show
 ```
 
 Confirm the mode is `self-hosted` and the address matches before continuing.
+
+Start with traces, logs and metrics only. The CLI can manage Observation definitions even when the installed SDK cannot read the server's configuration. Unless compatibility is verified for that SDK and server, leave the SDK's `api_url`, `apiUrl` and `STRUCT_API_URL` unset and skip live capture. See [self-hosted SDK compatibility](https://docs.struct.ai/self-hosting/sending-data.md#observations).
 
 **Saving a profile does not select it.** Without overrides, a bare command still targets Cloud. Keep `--profile local` on every command, replacing `local` throughout if your profile has a different name. Do not retry without the profile on error. Self-hosted mode has no `whoami` or `orgs` command.
 
@@ -66,7 +68,11 @@ Append these arguments to the verified command prefix: `struct` for default Clou
 | Stop a baseline Observation | `observations stop ID --scope SCOPE_ID --expected-revision REVISION --json` |
 | Check key permissions before creating a key | `keys api create --help` |
 
-**Cloud only:** Use `connections catalog PROVIDER` and `connect PROVIDER --print-commands` for integrations, `mcp url` or `mcp install --client claude --print` for MCP setup, `telemetry usage --json` for usage, and `synthetic-monitors` for uptime checks. For Struct Agent jobs, CLI 6.1.0 uses `triage`, `automonitors` and `build-agent`; CLI 7 uses `agent jobs triage`, `agent jobs monitoring` and `agent jobs build`. Check the selected command's `--help` before using a subcommand.
+**Cloud only:**
+
+- For integrations, read `connections catalog PROVIDER` and follow the [provider's setup instructions](https://docs.struct.ai/reference/cli-connections.md). Use `connect PROVIDER --print-commands` only when the catalog offers setup commands, for example for AWS. Do not retry without the flag to get a preview: that can save and test a connection.
+- Use `mcp url` or `mcp install --client claude --print` for MCP setup, `telemetry usage --json` for usage, and `synthetic-monitors` for uptime checks.
+- For Struct Agent jobs, CLI 6.1.0 uses `triage`, `automonitors` and `build-agent`; CLI 7 uses `agent jobs triage`, `agent jobs monitoring` and `agent jobs build`. Check the selected command's `--help` before using a subcommand.
 
 ## Workflow and verification
 
@@ -74,9 +80,10 @@ Append these arguments to the verified command prefix: `struct` for default Clou
 2. **Verify ingestion.** A CLI profile does not configure the application. Check the destination before supplying a key.
    - **Struct SDKs:** Python and Node.js default to Cloud. For [self-hosted ingestion](https://docs.struct.ai/self-hosting/sending-data.md), pass the verified ingest base URL directly to `struct.init`: `endpoint="https://struct.example.com"` in Python or `endpoint: "https://struct.example.com"` in Node.js. Replace the example with your server. Use `STRUCT_INGEST_URL` only for startup or exporter paths that read it. Do not rely on `OTEL_EXPORTER_OTLP_ENDPOINT` to redirect a Struct SDK. Check any separate Observation API address before enabling configuration reads.
    - **Standard OTLP exporters:** Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the ingest base URL, use `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` and configure exporter authentication.
-   - Set `OTEL_SERVICE_NAME` and include `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES`. Supply `STRUCT_INGEST_KEY` to the SDK from a secret store. Use `telemetry:write` for ingestion; an SDK reading Observations also needs `observations:read` and a grant for the service and environment. Keep automation credentials separate. Confirm the running process picked up any change. An accepted write is not proof that data is queryable.
+   - **Service identity:** Pass `serviceName` and `environment` directly to Node.js `struct.init`, or `service_name` and `environment` in Python. For Node.js startup and standard OpenTelemetry paths, set `OTEL_SERVICE_NAME` and include `deployment.environment.name` in `OTEL_RESOURCE_ATTRIBUTES`. Verify the service and environment in the received data.
+   - **Credentials:** Supply `STRUCT_INGEST_KEY` to the SDK from a secret store. Use `telemetry:write` for ingestion; an SDK reading Observations also needs `observations:read` and a grant for the service and environment. Keep automation credentials separate. Confirm the running process picked up any change. An accepted write is not proof that data is queryable.
 3. **Investigate with real data.** Check traces, logs and metrics separately. Use discovered field names in a query document with `kind: "query"`, `range`, `result` and `queries`. Check the time window, service and environment before concluding a signal is missing.
-4. **Capture only what is missing.** For permanent coverage use a baseline Observation. During an incident use an overlay with `expiresAfterSeconds`; let it expire or publish an `endOverlay` draft. `stop` acts only on the baseline. Read exact module paths, symbols and parameter names from source. For edits, preserve `content.source` from `observations show`. Validate the SIL, review the draft diff, publish, exercise the code path and verify delivery. `ready` means the artifact was built, not that events arrived.
+4. **Capture only what is missing.** Skip this step if the SDK and server are not known to support live Observations together. For permanent coverage use a baseline Observation. During an incident use an overlay with `expiresAfterSeconds`; let it expire or publish an `endOverlay` draft. `stop` acts only on the baseline. Read exact module paths, symbols and parameter names from source. For edits, preserve `content.source` from `observations show`. Validate the SIL, review the draft diff, publish, exercise the code path and verify delivery. `ready` means the artifact was built, not that events arrived.
 5. **Test monitors before saving.** Use a condition with a `presentation` block, or a `heartbeat` or `freshness` template for a silent job. `{value}` already includes its unit. Check `query.error`, the preview card and healthy traffic. After saving, check `queryError` in the chart. Empty firing history alone does not prove evaluation. If a create response is lost, list first to avoid duplicates.
 6. **Verify delivery separately.** Attach notification groups via `notificationGroupIds`. With permission, send a test and confirm receipt at each destination. A preview does not test notifications.
 7. **Report evidence by stage.** Name the verified target, rollout status, signals found, Observation delivery and health, monitor evaluation and notifications received. Include relevant IDs, any temporary capture still active and what remains unverified.
