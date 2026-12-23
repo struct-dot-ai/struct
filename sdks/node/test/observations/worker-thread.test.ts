@@ -12,6 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
+import { supportsLoadTimeTransform } from '../../src/observations/load-hook.js';
+import { observationsNodeSupported } from '../../src/observations/runtime/index.js';
 import {
   cleanupHarness,
   compile,
@@ -175,12 +177,9 @@ function healthSent(): boolean {
 
 const configPolls = () => api.requests.filter((request) => request.path === '/api/observations/runtime/config').length;
 
-const observationsSupported = (() => {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  return major === 24 || major === 26 || (major === 22 && minor >= 15);
-})();
+const preloadSupported = supportsLoadTimeTransform(process.versions.node);
 
-describe.runIf(observationsSupported)('struct.init() off the main thread', () => {
+describe.runIf(observationsNodeSupported(process.versions.node))('struct.init() off the main thread', () => {
   it('in a Worker starts nothing, polls nothing and sends no health condition', async () => {
     const { report, stdout, stderr } = await run(['src/direct.mjs']);
     expect(report.worker).toEqual({ started: false });
@@ -197,7 +196,7 @@ describe.runIf(observationsSupported)('struct.init() off the main thread', () =>
     expect(stderr).not.toContain('[struct-sdk]');
   });
 
-  it('re-run by inherited --import flags leaves the main thread capturing and healthy', async () => {
+  it.runIf(preloadSupported)('re-run by inherited --import flags leaves the main thread capturing and healthy', async () => {
     const { report, stderr } = await run(['--import', preload, '--import', './init.mjs', 'src/main.mjs']);
     expect(report.main).toEqual({ started: true });
     expect(report.worker).toEqual({ started: false });
