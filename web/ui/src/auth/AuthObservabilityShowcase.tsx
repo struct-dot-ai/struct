@@ -43,13 +43,14 @@ function usePrefersReducedMotion(): boolean {
 
 /**
  * Seconds since the showcase mounted, every animation frame until `SHOWCASE_END_T`, where it stops
- * requesting frames; `SHOWCASE_END_T` throughout with reduced motion. Once playback has reached
- * `SHOWCASE_END_T`, it holds there for the rest of the mount, whatever the preference does next.
+ * requesting frames; `SHOWCASE_END_T` throughout with reduced motion. Once normal playback has
+ * reached `SHOWCASE_END_T`, it holds there for the rest of the mount, whatever the preference does
+ * next; allowing motion before then plays from 0.
  */
 function useShowcaseTime(reducedMotion: boolean): number {
   const [t, setT] = useState(0);
-  // Only normal playback completes the showcase: a reduced-motion mount still plays once when
-  // motion is allowed again.
+  // Only normal playback completes the showcase, so a reduced-motion mount still plays when motion
+  // is allowed.
   const completed = useRef(false);
   useEffect(() => {
     if (reducedMotion || completed.current) {
