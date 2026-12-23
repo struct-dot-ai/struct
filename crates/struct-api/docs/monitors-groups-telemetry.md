@@ -371,7 +371,8 @@ again. Other failures and invalid catalogs still give no rollups for 60 seconds.
 dashboard read budget shares no read of the catalog (the dashboard-read operation, below).
 
 **The guide** (`src/routes/condition_guide.json`) derives its version from the served text.
-The installation supplies no named sets, so `topic=named_set` returns an unknown-topic error.
+The installation supplies no named sets, so the `named_set` example (`topic=named_set`) says to
+list literal values with `IN` instead.
 
 **Services** use the reader's scope. A single installation sends no share setting. Traces and logs are
 read through the condition compiler's sources and metrics over every metric table, whole hours from
