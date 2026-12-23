@@ -1,3 +1,4 @@
+import { resourceFromAttributes } from "@opentelemetry/resources";
 import { LoggerProvider } from "@opentelemetry/sdk-logs";
 import { expect, it, vi } from "vitest";
 import { StructSDK } from "../src/core.js";
@@ -148,6 +149,115 @@ it("bounds pending records and bytes including an active send and releases capac
   } finally {
     release();
     await provider.shutdown();
+  }
+});
+
+it("counts encoded bytes across retries, active sends and fresh records until each batch leaves", async () => {
+  const MiB = 1024 * 1024;
+  let now = 0;
+  const sizes: number[] = [];
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const processor = new HealthLogProcessor(target, async request => {
+    sizes.push(request.body!.length);
+    if (sizes.length === 2) return { ...ok, status: 503, headers: { "retry-after": "45" } };
+    if (sizes.length === 3) {
+      await held;
+      return { ...ok, status: 400 };
+    }
+    return ok;
+  }, () => now);
+  const provider = new LoggerProvider({
+    resource: resourceFromAttributes({ "service.name": "s".repeat(32 * 1024) }),
+    processors: [processor],
+  });
+  try {
+    const logger = provider.getLogger("test");
+    logger.emit({ body: "x".repeat(MiB) });
+    await processor.forceFlush();
+    const overhead = sizes[0] - MiB;
+    const emit = (bytes: number) => logger.emit({ body: "x".repeat(bytes - overhead) });
+
+    emit(MiB);
+    expect(await processor.flushWithin(50)).toBe(false);
+    emit(MiB);
+    expect(await processor.flushWithin(50)).toBe(false);
+    expect(sizes.slice(1)).toEqual([MiB, MiB]);
+    emit(MiB);
+    emit(MiB + 1);
+    emit(MiB);
+    logger.emit({ body: "over limit" });
+    release();
+    expect(await processor.flushWithin(100)).toBe(false);
+    expect(sizes.slice(1)).toEqual([MiB, MiB, 2 * MiB]);
+
+    for (let i = 0; i < 3; i++) emit(MiB);
+    logger.emit({ body: "retry still retained" });
+    expect(await processor.flushWithin(100)).toBe(false);
+    expect(sizes.at(-1)).toBe(3 * MiB);
+    now = 60_000;
+    expect(await processor.flushWithin(500)).toBe(true);
+    for (let i = 0; i < 4; i++) emit(MiB);
+    await processor.forceFlush();
+    expect(sizes.slice(1)).toEqual([MiB, MiB, 2 * MiB, 3 * MiB, 4 * MiB]);
+  } finally {
+    release();
+    await provider.shutdown();
+  }
+});
+
+it("releases capacity when Retry-After exceeds positive remaining time, even across flushes", async () => {
+  let now = 0;
+  const attempts: string[] = [];
+  const processor = new HealthLogProcessor(target, async request => {
+    attempts.push(String(decode(request.body!)[0].body).slice(0, 1));
+    return { ...ok, status: 429, headers: { "retry-after": "60" } };
+  }, () => now);
+  const provider = new LoggerProvider({ processors: [processor] });
+  try {
+    const logger = provider.getLogger("test");
+    for (const marker of ["a", "b"]) {
+      logger.emit({ body: marker.repeat(3 * 1024 * 1024) });
+      expect(await processor.flushWithin(500)).toBe(true);
+    }
+    now = 59_000;
+    await processor.forceFlush();
+    expect(attempts).toEqual(["a", "b"]);
+  } finally {
+    await provider.shutdown();
+  }
+});
+
+it.each(["reset", "trickle"])("recovers after a %s without blocking ordinary logs", async action => {
+  const sink = await OtlpSink.start({ actions: [action] });
+  const sdk = new StructSDK();
+  sdk.init({ ...target, endpoint: sink.endpoint, observations: false, instrumentations: false });
+  try {
+    const health = healthOf(sdk);
+    health.report("configuration", "http_503", "configuration_unavailable");
+    health.collect();
+    const flushing = sdk.flush(6_000);
+    const [first] = await sink.waitFor("/v1/logs");
+    sdk.getLogger("app").emit({ body: "ordinary" });
+    await sdk.flush(200);
+    await flushing;
+    const requests = sink.to("/v1/logs");
+    expect(requests).toHaveLength(3);
+    const [, ordinary, retry] = requests;
+    expect(decode(first.body)[0].eventName).toBe("struct.observations.health");
+    expect(decode(ordinary.body)[0].body).toBe("ordinary");
+    expect(ordinary.answeredAt).toBeLessThan(retry.at);
+    expect(first.socketClosedAt).toBeLessThan(retry.at);
+    if (action === "trickle") {
+      expect(first.socketClosedAt! - first.at).toBeGreaterThan(2.8);
+      expect(first.socketClosedAt! - first.at).toBeLessThan(4);
+      expect(ordinary.answeredAt).toBeLessThan(first.socketClosedAt!);
+    }
+    expect(retry.body.equals(first.body)).toBe(true);
+    expect(retry.answeredAt).toBeDefined();
+  } finally {
+    await sdk.shutdown(100);
+    await sink.close();
   }
 });
 
