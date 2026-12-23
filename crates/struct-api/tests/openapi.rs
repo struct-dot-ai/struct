@@ -22,7 +22,7 @@ fn shape_ref(value: Option<&Value>) -> Option<String> {
 fn the_document_lists_every_served_route_and_no_other() {
     let contract = Contract::get();
     let doc = document();
-    for endpoint in &contract.endpoints {
+    for endpoint in contract.served() {
         let pointer = format!(
             "/paths/{}/{}",
             endpoint.path.replace('~', "~0").replace('/', "~1"),
@@ -121,6 +121,7 @@ fn the_errors_the_contract_documents_are_the_errors_the_server_gives() {
             ApiError::credential_store_unavailable(),
         ),
         ("server_busy", ApiError::server_busy()),
+        ("not_available", ApiError::not_available()),
         ("admin_required", ApiError::admin_required()),
         ("csrf_token_invalid", ApiError::csrf_token_invalid()),
     ] {

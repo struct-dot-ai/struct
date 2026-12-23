@@ -892,11 +892,6 @@ pub(crate) fn own() -> Vec<(Method, &'static str, Handler)> {
     ]
 }
 
-/// Whether the last parameter takes the rest of the path, including slashes.
-pub(crate) fn takes_rest_of_path(path: &str) -> bool {
-    path == "/observations/scopes/{scope_id}/observations/{observation_id}"
-}
-
 /// The latest-evaluation read's path.
 const LATEST_EVALUATIONS: &str = "/monitors/evaluations/latest/query";
 
