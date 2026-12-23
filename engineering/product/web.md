@@ -211,3 +211,16 @@ silence routes. Anyone else reads SLOs, and an SLO's page says how many groups i
 instead of naming them. The new monitor form's **SLO** choice opens the SLO form.
 
 Verified by: [Slos.test.tsx](../../web/app/src/slos/Slos.test.tsx)
+
+## WEB-16 — The sign-in showcase plays once and holds its 10.5 s frame
+
+The sign-in pages' observability showcase shows from 1024 px wide. It plays once per mount, from
+0 to 10.5 s, then stops and holds that frame: the `events/s` dot stops pulsing and no more
+animation frames are requested. With reduced motion it shows only that 10.5 s frame. Turning
+reduced motion on and off again keeps a finished showcase at 10.5 s; a showcase that mounted with
+reduced motion plays once when motion is allowed. Hover on the chart shows the time and rate under
+the pointer during playback, on the held frame and with reduced motion. Narrowing the window below
+1024 px unmounts the showcase and cancels its pending frame; widening it again mounts it, and it
+plays again from 0.
+
+Verified by: [auth.test.tsx](../../web/ui/src/auth/auth.test.tsx)
