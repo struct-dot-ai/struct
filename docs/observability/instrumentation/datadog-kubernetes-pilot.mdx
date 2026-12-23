@@ -13,9 +13,11 @@ import { SetupPrompt } from '/snippets/setup-prompt.mdx';
 
 <p>An Agent sends a copy of its own data, not just one service's. Start with an Agent group that sees only the pilot service and approved infrastructure data. Don't enable a copy on shared Agents to try out one service.</p>
 
+<p>Before sending data, test that only approved pods can reach the Collector. Rehearse a Collector outage in a test cluster: a stalled copy can also interrupt delivery to Datadog.</p>
+
 <SetupPrompt
   prompt={
-    'Plan a one-service Kubernetes Datadog Agent pilot using https://docs.struct.ai/observability/instrumentation/datadog-kubernetes-pilot.md. Inspect the existing Agent scope, Datadog settings, data, and critical alerts first. Ask me to confirm which data and Struct workspace are approved before enabling anything. Keep credentials in the existing secret store, preserve Datadog tracing and its original destination, and verify both destinations and rollback. Do not disable the Datadog Agent or alerts as part of the pilot.'
+    'Plan a one-service Kubernetes Datadog Agent pilot using https://docs.struct.ai/observability/instrumentation/datadog-kubernetes-pilot.md. Inspect the existing Agent scope, Datadog settings, data, and critical alerts first. Ask me to confirm which data and Struct workspace are approved before enabling anything. Verify that approved Agents can connect and an unapproved pod cannot. Rehearse outages and rollback in a test cluster. Keep credentials in the existing secret store, preserve Datadog tracing and its original destination, and verify both destinations. Do not disable the Datadog Agent or alerts as part of the pilot.'
   }
 />
 
@@ -32,10 +34,15 @@ application code change or Struct SDK install is needed for this pilot.
 
 ## 1. Pick one service and record your baseline
 
-- Use the full Datadog Agent on Kubernetes. Start with the combination tested
-  for this guide: Datadog Agent **7.86.0** and [Struct Collector **v0.166.0-1**](https://github.com/struct-dot-ai/struct-otel-collector/releases/tag/v0.166.0-1).
-  The tests used Node.js `dd-trace` 6.27.0 and Python `ddtrace` 4.17.2. Check
-  your versions and Agent layout in a test environment before expanding.
+The [released Collector **v0.166.0-1**](https://github.com/struct-dot-ai/struct-otel-collector/releases/tag/v0.166.0-1)
+was checked locally with Datadog Agent **7.86.0**, Node.js `dd-trace` 6.27.0
+and Python `ddtrace` 4.17.2. That test ran outside Kubernetes and sent data
+to two simulated destinations. A separate Kubernetes outage rehearsal used
+an earlier Collector build and a simulated Datadog destination. Neither test
+proves delivery or network isolation in your cluster.
+
+- Rehearse with your versions, full Datadog Agent configuration and expected
+  peak traffic in a test cluster before copying live data.
 - Use an existing test cluster or Agent group that receives only the pilot
   application's traffic. **The extra destinations apply to the entire Agent,
   not one Kubernetes namespace or service.** Review all the traces, logs,
@@ -77,12 +84,13 @@ queue. Copying is outside the app, but it adds work to the Agent and Collector.
    files shown in the example, and two replicas. Supply the approved
    [Struct Telemetry only key](/observability/instrumentation#create-an-ingest-key)
    through the Collector's Kubernetes Secret, not through the Datadog Agent.
-2. Wait until both Collector pods are ready and the Service has both endpoints.
-   Use a private Service on port `8226`; do not expose it to the internet. The
-   receiver does not check API keys. Confirm that the intended Agent pods can
-   reach it and that an unapproved pod cannot, using the cluster's network
-   controls. A private Service address alone doesn't restrict which pods can
-   reach it.
+2. Use a private Service on port `8226`; never expose it to the internet.
+   The receiver does not check API keys. Restrict access with the cluster's
+   network controls. Wait for two ready Collector endpoints. Before adding
+   any copy, test connections to the Service and both Collector pods on
+   `8226` from the intended Agent pods and from a test pod outside the allowed
+   group. **Stop unless the Agents can connect and the unapproved pod is
+   blocked.** A private Service address alone doesn't restrict access.
 3. Add only the approved signals to the Agent. Use the release's
    [Agent settings](https://github.com/struct-dot-ai/struct-otel-collector/blob/v0.166.0-1/README.md#2-point-the-agent-at-it)
    with your Collector Service address; copy the field names and formats as
@@ -97,19 +105,22 @@ queue. Copying is outside the app, but it adds work to the Agent and Collector.
    | Logs | `DD_LOGS_CONFIG_FORCE_USE_HTTP=true`; `DD_LOGS_CONFIG_ADDITIONAL_ENDPOINTS` adds the Collector with `is_reliable: false`. This copy can drop logs rather than wait for the receiver. |
    | Traces | `DD_APM_CONFIG_TRACE_WRITER_CONNECTION_LIMIT=100` and `DD_APM_ADDITIONAL_ENDPOINTS` pointing at the Collector. Set the connection limit before or with the trace copy, never after it. |
 
-   If copying all three, check logs and metrics first. Add the trace copy only
-   after checking the trace settings and rehearsing a stopped receiver and a
-   receiver that accepts a connection but doesn't answer. Keep the Collector
-   close to the Agent; don't point the Agent at a public or distant address.
+   If copying all three, check logs and metrics first. In the test cluster,
+   enable the trace copy and rehearse two failures: a stopped receiver and a
+   receiver that accepts a connection but doesn't answer. Don't enable the
+   live trace copy until both checks pass. Keep the Collector close to the
+   Agent; don't point the Agent at a public or distant address.
 
-At 400 spans per second across the tested apps, the larger connection limit
-kept Datadog's data complete through the tested Kubernetes outages. It is not
-isolation: higher rates or larger batches can still fill the Agent's shared
-trace sender, delay the primary path, and make it drop Datadog spans. Rehearse
-at the pilot's busy traffic level in a safe test environment. Struct can still
-miss records or receive some twice during a slowdown or after an outage. The
-example's disk queue is limited, and its contents don't survive deletion of the
-Collector pod. This setup does not import historical data.
+The connection limit does not isolate Datadog from a stalled copy. Both
+destinations share the Agent's trace sender. If it fills up, Datadog can
+receive spans late or lose them. During each test outage and after recovery,
+compare the spans the Agent kept with those that arrived in Datadog. Check
+for missing, late or repeated records, application errors and rising memory
+use. Rehearse restoring the Agent settings first, as described in step 4.
+
+Struct can miss records or receive some twice during a slowdown or after an
+outage. The example's disk queue is limited, and its contents don't survive
+deletion of the Collector pod. This setup does not import historical data.
 
 ## 3. Check both destinations before expanding
 
@@ -143,10 +154,11 @@ environment labels:
   If you rely on those pipelines to remove sensitive fields before storage,
   don't enable the log copy until you have verified the approved data at the
   Agent output.
-- **Custom metrics:** The preset copies what the Agent sends, not the raw
-  DogStatsD messages. A count arrives as the increment for a bucket. Add the
-  increments across matching buckets and tags; Datadog may display a per-second
-  rate instead. Gauges are values.
+- **Custom metrics:** Check names, units and tags in Struct against known
+  inputs for each metric type you use. The preset copies what the Agent sends,
+  not the raw DogStatsD messages. A count arrives as the increment for a
+  bucket. Add the increments across matching buckets and tags; Datadog may
+  display a per-second rate instead. Gauges are values.
   Sets arrive as gauges that count distinct values in a bucket. DogStatsD
   histograms are separate aggregate series, not the original samples.
   Distributions arrive as exponential histograms. Compare known inputs and
