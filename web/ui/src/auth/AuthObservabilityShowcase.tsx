@@ -16,8 +16,11 @@ const TLIVE = 4.2;
 const WIN = 12;
 /** The chart's y-axis maximum, in events per second. */
 const YMAX = 30;
-/** The frozen moment shown with reduced motion: the finished terminal, `live` near the middle. */
-const REDUCED_MOTION_T = 10.1;
+/**
+ * When the showcase stops, in seconds: the finished terminal, with `live` just left of the chart's
+ * middle. It plays once to here and holds this frame; reduced motion shows only this frame.
+ */
+const SHOWCASE_END_T = 10.5;
 
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 
@@ -38,7 +41,10 @@ function usePrefersReducedMotion(): boolean {
   );
 }
 
-/** Seconds since the showcase mounted, every animation frame; fixed with reduced motion. */
+/**
+ * Seconds since the showcase mounted, every animation frame until `SHOWCASE_END_T`, where it stops
+ * requesting frames; `SHOWCASE_END_T` throughout with reduced motion.
+ */
 function useShowcaseTime(reducedMotion: boolean): number {
   const [t, setT] = useState(0);
   useEffect(() => {
@@ -47,12 +53,15 @@ function useShowcaseTime(reducedMotion: boolean): number {
     }
     const start = performance.now();
     let frame = requestAnimationFrame(function tick(now) {
-      setT(Math.max(0, (now - start) / 1000));
-      frame = requestAnimationFrame(tick);
+      const next = Math.min(SHOWCASE_END_T, Math.max(0, (now - start) / 1000));
+      setT(next);
+      if (next < SHOWCASE_END_T) {
+        frame = requestAnimationFrame(tick);
+      }
     });
     return () => cancelAnimationFrame(frame);
   }, [reducedMotion]);
-  return reducedMotion ? REDUCED_MOTION_T : t;
+  return reducedMotion ? SHOWCASE_END_T : t;
 }
 
 // The waveform is the approved prototype's: a fixed function of time, so every visit draws the
@@ -284,6 +293,7 @@ function EventRateCard({ t, wallStart }: { t: number; wallStart: number }) {
   const showLive = t >= TLIVE && liveX >= plotLeft;
   const headRate = Math.round(eventRate(Math.floor(t * 4) / 4));
   const live = t >= TLIVE;
+  const pulsing = live && t < SHOWCASE_END_T;
 
   // Clamped on every render, so a pointer kept still while the plot narrows stays on the plot.
   const hoverX = pointerX === null ? null : Math.max(plotLeft, Math.min(plotRight, pointerX));
@@ -313,9 +323,11 @@ function EventRateCard({ t, wallStart }: { t: number; wallStart: number }) {
           <span
             data-testid="events-dot"
             data-live={live ? 'true' : 'false'}
+            data-pulsing={pulsing ? 'true' : 'false'}
             className={cn(
               'h-1.5 w-1.5 rounded-full',
-              live ? 'bg-ink motion-safe:animate-pulse' : 'bg-ink-muted'
+              live ? 'bg-ink' : 'bg-ink-muted',
+              pulsing && 'motion-safe:animate-pulse'
             )}
           />
           {/* Padded with a figure space so the text never moves as the count gains a digit. */}
