@@ -40,6 +40,7 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::preview::PreviewAttemptHook;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::{create_draft, CreateDraftRequest};
+use struct_api::observations::store::DraftAdmission;
 use struct_api::observations::{Failure, Observations, ObservationsConfig};
 use struct_api::store::MemoryStore;
 use struct_api::time::SystemClock;
@@ -982,5 +983,74 @@ async fn the_routes_refuse_while_withheld_and_answer_a_failing_read_of_it_with_t
         published.json().unwrap()["publicationRevision"],
         preview_revision + 1
     );
+    db.finish().await;
+}
+
+// ── A draft's admission ──
+
+/// Surroundings that admit every draft as `.0` says, and let every key publish.
+struct Admitting(DraftAdmission);
+
+#[async_trait]
+impl Surroundings for Admitting {
+    async fn key_permits(
+        &self,
+        _tx: &mut PgConnection,
+        _key_id: &str,
+        _api_key_scope: &str,
+        _now: DateTime<Utc>,
+    ) -> sqlx::Result<bool> {
+        Ok(true)
+    }
+
+    async fn draft_admission(&self, _tx: &mut PgConnection) -> sqlx::Result<DraftAdmission> {
+        Ok(self.0)
+    }
+}
+
+/// A draft's admission is asked in the transaction that writes its first scope. Refused, the draft
+/// answers 403 `publication_forbidden` and no scope is written. Locked, the scope and the draft are
+/// written by that one transaction. Ordinary, the scope commits first, as the installation's
+/// tables have it.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn the_surroundings_admit_a_draft_in_the_transaction_of_its_first_scope() {
+    let db = Database::create("obs_admission").await;
+    let admitted = |admission| {
+        let store = PgObservations::new(db.pool.clone(), schema())
+            .with_surroundings(Arc::new(Admitting(admission)));
+        Observations::new(Arc::new(store), ObservationsConfig::default())
+    };
+    let actor = ObservationActor::key("publisher");
+    let draft = |service: &str| draft_request(&adding(service, 0, "job.done"));
+    // Whether the draft's row and its scope's were written by one transaction.
+    let together = |draft_id: String| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT s.xmin::text = d.xmin::text FROM struct.observation_drafts d \
+             JOIN struct.observation_scopes s ON s.id = d.scope_id WHERE d.id = $1",
+        )
+        .bind(draft_id)
+        .fetch_one(&db.admin)
+    };
+
+    let refused = admitted(DraftAdmission::Forbidden)
+        .create_draft(&actor, &draft("refused"))
+        .await;
+    assert_eq!(code(refused), "403 publication_forbidden");
+    assert_eq!(db.count("struct.observation_scopes").await, 0);
+    assert_eq!(db.count("struct.observation_drafts").await, 0);
+
+    let locked = admitted(DraftAdmission::Locked)
+        .create_draft(&actor, &draft("locked"))
+        .await
+        .unwrap();
+    assert!(together(locked.id).await.unwrap());
+
+    let ordinary = admitted(DraftAdmission::Ordinary)
+        .create_draft(&actor, &draft("ordinary"))
+        .await
+        .unwrap();
+    assert!(!together(ordinary.id).await.unwrap());
+    assert!(db.held().await.is_empty());
     db.finish().await;
 }

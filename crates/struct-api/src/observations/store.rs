@@ -22,6 +22,21 @@ use super::model::{
     PublicationRow, ScopeRow,
 };
 
+/// How a draft is admitted ([`ObservationTx::draft_admission`]), asked before its scope and the
+/// draft are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftAdmission {
+    /// The authority checked when the request came in holds: a first scope commits on its own,
+    /// then the draft is written in a transaction of its own.
+    Ordinary,
+    /// The caller's authority was checked again under a lock that must hold until the draft is
+    /// written: the scope and the draft are written in this one transaction.
+    Locked,
+    /// The caller lost the authority to create drafts: refused 403 `publication_forbidden`, and
+    /// nothing is written.
+    Forbidden,
+}
+
 /// Why the store could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
@@ -422,6 +437,13 @@ pub trait ObservationTx: Send {
     ) -> StoreResult<Vec<String>>;
 
     // ── Drafts, publications and history ──
+
+    /// Whether the caller may still create a draft, asked first in the transaction that creates
+    /// its scope. A store whose callers' authority cannot change while a request runs keeps the
+    /// authority checked when the request came in: [`DraftAdmission::Ordinary`].
+    async fn draft_admission(&mut self) -> StoreResult<DraftAdmission> {
+        Ok(DraftAdmission::Ordinary)
+    }
 
     async fn create_draft(&mut self, row: DraftRow) -> StoreResult<DraftRow>;
 

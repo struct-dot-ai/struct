@@ -25,8 +25,9 @@ use struct_api::observations::model::{
 };
 use struct_api::observations::preview::added_definition_ids;
 use struct_api::observations::store::{
-    CaptureOrigin, MembershipEntry, ObservationStore, ObservationTx, ObservationUpdate,
-    OverlayAdvance, PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult, StoredArtifact,
+    CaptureOrigin, DraftAdmission, MembershipEntry, ObservationStore, ObservationTx,
+    ObservationUpdate, OverlayAdvance, PreviewOverlay, RuntimeSnapshot, StoreError, StoreResult,
+    StoredArtifact,
 };
 
 use crate::Schema;
@@ -72,9 +73,10 @@ impl PgObservations {
 
 /// What the Observation store reads beside its own tables, in its own transaction, whose
 /// `search_path` is the store's schema: the key a publication is checked against again under its
-/// lock, and whether Observations are withheld. [`InstallationTables`] reads the `keys` table of
-/// the store's schema; give another with [`PgObservations::with_surroundings`]. An error is the
-/// store's error for the statement that failed: a lock or statement timeout, or a failure.
+/// lock, whether a draft is admitted, and whether Observations are withheld. [`InstallationTables`]
+/// reads the `keys` table of the store's schema; give another with
+/// [`PgObservations::with_surroundings`]. An error is the store's error for the statement that
+/// failed: a lock or statement timeout, or a failure.
 #[async_trait]
 pub trait Surroundings: Send + Sync + 'static {
     /// Whether a key may still publish: it exists, is of `kind` and has not expired, and an API key
@@ -87,6 +89,14 @@ pub trait Surroundings: Send + Sync + 'static {
         api_key_scope: &str,
         now: DateTime<Utc>,
     ) -> sqlx::Result<bool>;
+
+    /// Whether a draft is admitted ([`ObservationTx::draft_admission`]), asked first in the
+    /// transaction that writes its scope. A lock taken here holds until that transaction ends,
+    /// which for [`DraftAdmission::Locked`] also writes the draft. The installation's tables check
+    /// nothing again: [`DraftAdmission::Ordinary`].
+    async fn draft_admission(&self, _tx: &mut PgConnection) -> sqlx::Result<DraftAdmission> {
+        Ok(DraftAdmission::Ordinary)
+    }
 
     /// Whether the surroundings withhold Observations here ([`ObservationTx::withheld`]): an SDK's
     /// descriptor, a preview's start and a publication then refuse (while publications that only
@@ -1224,6 +1234,13 @@ impl ObservationTx for PgTx {
         Ok(operations
             .map(|operations| added_definition_ids(&operations))
             .unwrap_or_default())
+    }
+
+    async fn draft_admission(&mut self) -> StoreResult<DraftAdmission> {
+        self.surroundings
+            .draft_admission(&mut self.tx)
+            .await
+            .map_err(failed)
     }
 
     async fn create_draft(&mut self, row: DraftRow) -> StoreResult<DraftRow> {

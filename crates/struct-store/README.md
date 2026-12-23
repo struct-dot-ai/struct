@@ -69,11 +69,12 @@ let evaluations = struct_store::PgEvaluationStore::new(pool, schema.clone());
 
 `PgObservations` (`src/observations.rs`) is `struct-api`'s `ObservationStore` over the Observation
 tables. What it reads outside Observations' own tables is the key a publication checks again under
-its lock, and whether Observations are withheld for an outside reason (such as a binary's own
-feature gate). It reads both through its `Surroundings`, in its own transaction: by
-default `InstallationTables`, which reads only the `keys` table of its schema and withholds
-nothing. `with_surroundings` gives it others, for a binary that keeps keys or withholding state
-elsewhere; `with_keys_here(false)` checks no key again, whatever the surroundings. When
+its lock, whether a draft is admitted, and whether Observations are withheld for an outside reason
+(such as a binary's own feature gate). It reads them through its `Surroundings`, in its own
+transaction: by default `InstallationTables`, which reads only the `keys` table of its schema,
+admits every draft and withholds nothing. `with_surroundings` gives it others, for a binary that
+keeps keys, admission or withholding state elsewhere; `with_keys_here(false)` checks no key again,
+whatever the surroundings. When
 `Surroundings::withheld` returns `true`, an SDK's descriptor answers `disabled`, runtime artifacts
 refuse, a preview's start refuses, and a publication (under its lock) refuses any change that adds
 capture while still permitting operations that stop or remove capture.

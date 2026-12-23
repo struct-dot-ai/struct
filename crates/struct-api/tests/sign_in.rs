@@ -4,7 +4,8 @@
 //! The router still holds a key caller to its route, refuses a keyed route that has no caller, and
 //! keeps one set of limits for the whole process, whatever state serves a request. A person under
 //! the rules for API keys changes only the Observations it made. A draft pinned to a review
-//! publishes only by a person, and only while the review still holds.
+//! publishes only by a person (or an MCP client acting for one), and only while the review still
+//! holds.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

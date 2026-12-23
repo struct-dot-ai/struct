@@ -55,7 +55,7 @@ pub(super) fn busy() -> ObservationError {
     )
 }
 
-fn forbidden() -> ObservationError {
+pub(super) fn forbidden() -> ObservationError {
     ObservationError::new(
         403,
         "publication_forbidden",
@@ -73,13 +73,17 @@ pub(super) fn pinned(draft: &DraftRow) -> bool {
     draft.validation.get(REVIEW_PIN).is_some()
 }
 
-/// Only a person publishes a draft pinned to a review: any other caller is refused as one that
-/// may not publish it, before a receipt of it is looked up.
+/// Who publishes a draft pinned to a review: a person, or an MCP client acting for one, which a
+/// dashboard also takes for its person.
+const REVIEW_PUBLISHERS: [&str; 2] = ["person", "mcp_client"];
+
+/// Only a person, or an MCP client acting for one, publishes a draft pinned to a review: any other
+/// caller is refused as one that may not publish it, before a receipt of it is looked up.
 fn require_person_for_review(
     publisher: &Publisher,
     draft: Option<&DraftRow>,
 ) -> Result<(), ObservationError> {
-    if publisher.actor.kind != "person" && draft.is_some_and(pinned) {
+    if !REVIEW_PUBLISHERS.contains(&publisher.actor.kind.as_str()) && draft.is_some_and(pinned) {
         return Err(forbidden());
     }
     Ok(())
@@ -87,7 +91,8 @@ fn require_person_for_review(
 
 /// What a publisher may publish, checked under every lock after the caller and before the receipt
 /// lookup: a publisher restricted to its reviews only its own reviewed drafts
-/// ([`Restriction::Reviewed`]), and any other a pinned draft only as a person.
+/// ([`Restriction::Reviewed`]), and any other a pinned draft only as a person or an MCP client
+/// acting for one.
 fn require_publishable(
     publisher: &Publisher,
     draft: Option<&DraftRow>,
@@ -1629,9 +1634,20 @@ mod tests {
         }
     }
 
-    /// A person's publication of a draft pinned to a review whose deadline is `deadline`, on a
+    /// Ada, acting as `kind`.
+    fn ada(kind: &str) -> ObservationActor {
+        ObservationActor {
+            kind: kind.into(),
+            channel: "web".into(),
+            user_id: Some("ada".into()),
+            ..ObservationActor::default()
+        }
+    }
+
+    /// `by`'s publication of a person's draft pinned to a review whose deadline is `deadline`, on a
     /// clock that moves on at every read: the answer, the service and the scope's ID.
     async fn publish_reviewed(
+        by: ObservationActor,
         deadline: Option<DateTime<Utc>>,
     ) -> (
         Result<ObservationPublication, Failure>,
@@ -1648,19 +1664,16 @@ mod tests {
                 ..ObservationsConfig::default()
             },
         );
-        let person = ObservationActor {
-            kind: "person".into(),
-            channel: "web".into(),
-            user_id: Some("ada".into()),
-            ..ObservationActor::default()
-        };
         let request = request::create_draft(Some(&json!({
             "serviceName": "checkout", "environment": "test", "target": { "kind": "baseline" },
             "expectedTargetRevision": 0, "operations": [{ "kind": "addObservation", "observationId": "work" }],
             "document": DOCUMENT,
         })))
         .unwrap();
-        let view = service.create_draft(&person, &request).await.unwrap();
+        let view = service
+            .create_draft(&ada("person"), &request)
+            .await
+            .unwrap();
         let mut tx = service.store.begin().await.unwrap();
         let mut draft = tx.draft(&view.id).await.unwrap().unwrap();
         let scope = tx.scope(&view.scope_id).await.unwrap().unwrap();
@@ -1675,7 +1688,7 @@ mod tests {
         tx.create_draft(pinned).await.unwrap();
         tx.commit().await.unwrap();
         let publisher = Publisher {
-            actor: person,
+            actor: by,
             key_id: "session-ada".into(),
             api_key: false,
             restriction: None,
@@ -1741,15 +1754,34 @@ mod tests {
         );
     }
 
+    /// A draft pinned to a review publishes for a person and for an MCP client acting for one; any
+    /// other caller, here an administrator key, is refused 403 `publication_forbidden`.
+    #[tokio::test]
+    async fn an_mcp_client_publishes_a_pinned_draft_as_a_person_does_and_a_key_does_not() {
+        for kind in ["person", "mcp_client"] {
+            let (published, _, _) = publish_reviewed(ada(kind), None).await;
+            assert!(published.is_ok(), "{kind}: {:?}", published.err());
+        }
+        let (refused, _, _) = publish_reviewed(ObservationActor::key("admin"), None).await;
+        let Err(Failure::Observation(error)) = refused else {
+            panic!("an administrator key must not publish a pinned draft");
+        };
+        assert_eq!(error.status.as_u16(), 403);
+        assert_eq!(error.code, "publication_forbidden");
+    }
+
     /// Two runs read the clock alike up to the configuration's read under the lock, the time the
     /// first run's receipt records; a deadline half a second after it passes that read and not the
     /// one just before the revision is taken.
     #[tokio::test]
     async fn a_review_s_deadline_is_read_again_just_before_the_revision_is_taken() {
-        let (published, _, _) = publish_reviewed(None).await;
+        let (published, _, _) = publish_reviewed(ada("person"), None).await;
         let read_at = published.unwrap().published_at;
-        let (refused, service, scope_id) =
-            publish_reviewed(Some(read_at + chrono::Duration::milliseconds(500))).await;
+        let (refused, service, scope_id) = publish_reviewed(
+            ada("person"),
+            Some(read_at + chrono::Duration::milliseconds(500)),
+        )
+        .await;
         let Err(Failure::Observation(error)) = refused else {
             panic!("a deadline passed after the configuration's read must refuse the publication");
         };
