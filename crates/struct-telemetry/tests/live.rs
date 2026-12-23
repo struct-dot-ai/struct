@@ -686,7 +686,10 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             .partition(|m| m.version < 42);
         assert_eq!(
             tail.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            ["0042_observation_tail_fields"]
+            [
+                "0042_observation_tail_fields",
+                "0043_minute_timestamp_bounds"
+            ]
         );
         // The schema through 0041, recorded as the runner records it.
         let ledger = format!(
@@ -769,7 +772,13 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
             .migrate()
             .await
             .unwrap();
-        assert_eq!(report.applied, ["0042_observation_tail_fields"]);
+        assert_eq!(
+            report.applied,
+            [
+                "0042_observation_tail_fields",
+                "0043_minute_timestamp_bounds"
+            ]
+        );
         assert_eq!(old_shop(&database).await, read_before, "stopped: {stopped}");
         for table in ["observation_events", "observation_spans"] {
             let empty = count(&format!(
@@ -849,4 +858,83 @@ async fn typed_rows_written_before_the_tail_columns_read_the_same_after_the_upgr
         assert!(again.applied.is_empty());
         drop_database(&database).await;
     }
+}
+
+#[tokio::test]
+#[ignore = "needs ClickHouse"]
+async fn minute_refreshes_and_sweeps_include_the_last_nanosecond_but_not_the_next_minute() {
+    let database = fresh("minute_end").await;
+    runner(&database, LockSettings::default())
+        .migrate()
+        .await
+        .unwrap();
+    let ch = clickhouse();
+    let end = count("SELECT toUInt64(toStartOfMinute(now())) AS n").await;
+    for sql in [
+        "observation_encodings (EncodingId, SpanNameField, LastSeen) VALUES (1, -1, now())",
+        "observation_resources (ResourceId, LastSeen) VALUES (1, now())",
+    ] {
+        ch.execute(&format!("INSERT INTO {database}.{sql}"), &[])
+            .await
+            .unwrap();
+    }
+    for (table, columns, values) in [
+        ("otel_traces", "StatusCode", "if(ns = 1, 'Error', 'Ok')"),
+        (
+            "observation_spans",
+            "EncodingId, ResourceId, Contributions, Completion, StatusCode",
+            "1, 1, 1, 'complete', if(ns = 1, 'Error', 'Ok')",
+        ),
+        ("observation_events", "EncodingId, ResourceId", "1, 1"),
+        ("otel_logs", "SeverityText", "'Info'"),
+    ] {
+        ch.execute(&format!("SYSTEM STOP MERGES {database}.{table}"), &[])
+            .await
+            .unwrap();
+        for (layout, offsets) in [
+            ("split", "60000000000, 1000000000"),
+            ("split", "999999999, 1"),
+            ("split", "0"),
+            ("mixed", "60000000000, 1000000000, 999999999, 1, 0"),
+        ] {
+            ch.execute(&format!(
+                "INSERT INTO {database}.{table} (ServiceName, Timestamp, {columns}) \
+                 SELECT '{table}_{layout}', fromUnixTimestamp64Nano(toInt64({end}) * 1000000000 - toInt64(ns)), {values} \
+                 FROM (SELECT arrayJoin([{offsets}]) AS ns)"
+            ), &[]).await.unwrap();
+        }
+    }
+    #[derive(Deserialize)]
+    struct Writer {
+        name: String,
+        as_select: String,
+    }
+    let writers: Vec<Writer> = ch
+        .rows(
+            &format!(
+                "SELECT name, as_select FROM system.tables WHERE database = '{database}' \
+         AND name IN ('span_metrics_1m_refresh', 'span_metrics_1m_sweep', \
+                      'log_counts_1m_refresh', 'log_counts_1m_sweep')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(writers.len(), 4);
+    for writer in writers {
+        let query = writer
+            .as_select
+            .replace("now()", &format!("toDateTime({end})"));
+        let totals = if writer.name.starts_with("span") {
+            "countMerge(Calls) = 4 AND countMerge(Errors) = 1"
+        } else {
+            "countMerge(Logs) = 4"
+        };
+        let groups = count(&format!(
+            "SELECT count() AS n FROM (SELECT ServiceName FROM ({query}) GROUP BY ServiceName \
+             HAVING {totals} AND min(Minute) = toDateTime({end} - 60) AND max(Minute) = min(Minute))"
+        )).await;
+        assert_eq!(groups, 4, "{}", writer.name);
+    }
+    drop_database(&database).await;
 }
