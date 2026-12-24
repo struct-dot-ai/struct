@@ -51,7 +51,7 @@ and updates the matrix. Both reviews remain comments.
    `STRUCT_REVIEW_CLIENT_ID` and the exact `STRUCT_REVIEW_APP_SLUG` without
    `[bot]`. Store the App key in `STRUCT_REVIEW_PRIVATE_KEY` as an environment secret.
    Confirm the installation owner, identity and repository selection before testing.
-3. Use an approved Azure OpenAI resource with a deployment named `gpt-6.1-sol`.
+3. Use an approved Azure OpenAI resource with a deployment named `gpt-6.3-astra`.
    Set `STRUCT_REVIEW_AZURE_RESOURCE` to the resource name and store its key as
    `STRUCT_REVIEW_AZURE_KEY` in the environment. Actions logs are public and can include Codex's commands, excerpts and final output.
    Use public repository evidence only. Keep private evidence and credentials out of prompts.
