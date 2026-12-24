@@ -421,3 +421,32 @@ Verified by: [external_arrays_clickhouse.rs](../../crates/struct-monitor-evaluat
 Verified by: [live.rs](../../crates/struct-telemetry/tests/live.rs)
 Verified by: [tail_columns.rs](../../crates/struct-ql/tests/tail_columns.rs)
 Verified by: [narrow_reads_before_tail_columns_clickhouse.rs](../../crates/struct-api/tests/narrow_reads_before_tail_columns_clickhouse.rs)
+
+## STORE-READ-6 — Test the encoding and the span name first on trace reads
+
+A Struct QL aggregate over typed Observation spans reads `UNION ALL` of today's `traces` view and
+the typed relation over `obs_spans`. ClickHouse picks the order it tests a statement's conditions
+in. From 26.x it ranks them by column statistics, and a condition it can't estimate, such as a
+computed field of a typed row, ranks as very selective. It then reads the states and slots for every
+span in the range before the narrow span name, encoding and time tests run. The views refuse an
+explicit `PREWHERE`, so such a statement is sent with `allow_reorder_prewhere_conditions = 0` and
+writes its conditions in the order they should run:
+
+- today's view tests `span.name` first only when the filter requires a positive, nonempty
+  top-level equality; it then tests the time range and the complete filter. Other filters start
+  with the time;
+- the typed relation tests the encoding first, then a span's contribution, then the filter, and
+  the time range last. The primary key and partitions already limit the read to the range, so the
+  row test of the time removes few rows. A span merged from several contributions keeps the time
+  test on each contribution as well.
+
+Log reads over typed events keep ClickHouse's own order. A log attribute lookup reads only that
+key's values, so when the event a filter names is spread through ordinary logs, a rare attribute
+value tested first skips more of the logs than the event name does. Raw rows, traces, field
+listings and segment partials keep ClickHouse's own order too.
+
+See `only_a_required_nonempty_name_equality_is_tested_first_and_every_placeholder_is_bound` and
+`typed_reads_in_a_fixed_order_answer_what_their_filters_define`.
+
+Verified by: [clickhouse.rs](../../crates/struct-api/src/store/telemetry/clickhouse.rs)
+Verified by: [typed_filter_order_clickhouse.rs](../../crates/struct-api/tests/typed_filter_order_clickhouse.rs)

@@ -64,15 +64,25 @@ pub fn attribute_aggregate_source<T>(sql: &str, settings: &[(String, T)]) -> Opt
     {
         return None;
     }
+    // Today's view tests its time first, or, in a trace statement over typed spans too, the span
+    // name the filter requires and then its time.
     let direct = |source: &str| {
-        sql.split_once(source)
-            .is_some_and(|(_, bound)| bound.starts_with("> {p") || bound.starts_with(">= {p"))
+        sql.split_once(source).is_some_and(|(_, rest)| {
+            let rest = rest
+                .strip_prefix("SpanName = {p")
+                .and_then(|r| {
+                    r.trim_start_matches(|c: char| c.is_ascii_digit())
+                        .strip_prefix(":String} AND ")
+                })
+                .unwrap_or(rest);
+            rest.starts_with("Timestamp > {p") || rest.starts_with("Timestamp >= {p")
+        })
     };
-    if direct(" FROM traces WHERE Timestamp ")
+    if direct(" FROM traces WHERE ")
         && (sql.contains("SpanAttributes['") || sql.contains("mapContains(SpanAttributes, '"))
     {
         Some("traces")
-    } else if direct(" FROM logs WHERE Timestamp ")
+    } else if direct(" FROM logs WHERE ")
         && (sql.contains("LogAttributes['") || sql.contains("mapContains(LogAttributes, '"))
     {
         Some("logs")
@@ -90,6 +100,9 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
     let params = Params::new();
     let mut typed = observation_side(request, &params, None)?;
     let guard = if let Some(typed) = &mut typed {
+        if q.signal == Signal::Traces {
+            typed.pin_filter_order();
+        }
         required_log_key(request, typed)?
     } else {
         None
@@ -117,6 +130,10 @@ pub fn compile(request: &CompileRequest) -> Result<CompiledQuery, Fail> {
     } else {
         Vec::new()
     };
+    let mut settings = settings;
+    if typed.as_ref().is_some_and(TypedRead::pinned) {
+        settings.push((PINNED_ORDER.to_string(), SettingValue::Int(0)));
+    }
     Ok(CompiledQuery {
         sql,
         parameters: params.into_values(),
@@ -197,7 +214,68 @@ pub fn source_where(
     if q.signal == Signal::Traces && completed {
         where_.push(COMPLETED_SPAN_PREDICATE.to_string());
     }
+    if let Some(typed) = typed {
+        where_.extend(typed.outer_bounds(params));
+    }
     Ok(where_)
+}
+
+/// The setting that makes ClickHouse test a statement's conditions in the order it writes them.
+/// Every trace read over typed spans and today's traces sets it, so that the encoding and the span
+/// name come first whatever ClickHouse's column statistics estimate. The views refuse an explicit
+/// PREWHERE. Log reads keep ClickHouse's order: a log attribute lookup reads only that key's
+/// values, and with checkout events spread through ordinary logs, a rare attribute value tested
+/// first skips more of the logs than the event name does.
+const PINNED_ORDER: &str = "allow_reorder_prewhere_conditions";
+
+/// Today's side of a pinned statement: the span-name equality its filter requires, tested first,
+/// then the span and the filter ([`source_where`]); [`source_where`] unchanged when the filter
+/// requires no such name or the statement isn't pinned.
+fn today_where(
+    request: &CompileRequest,
+    params: &Params,
+    typed: &TypedRead,
+    completed: bool,
+) -> Result<Vec<String>, Fail> {
+    let mut where_ = source_where(request, params, None, completed)?;
+    if typed.pinned() {
+        if let Some(name) = required_span_name(request, params)? {
+            where_.insert(0, name);
+        }
+    }
+    Ok(where_)
+}
+
+/// The filter's top-level `span.name` equality to a nonempty text, as today's view tests it.
+fn required_span_name(request: &CompileRequest, params: &Params) -> Result<Option<String>, Fail> {
+    let q = request.query;
+    let key = "span.name";
+    if q.derived.iter().any(|d| d.name == key) {
+        return Ok(None);
+    }
+    let Some(text) = q.filter_text() else {
+        return Ok(None);
+    };
+    let filter = call::filter(request.parser, text)?;
+    let terms = match &filter {
+        FilterNode::And(terms) => terms.as_slice(),
+        term => std::slice::from_ref(term),
+    };
+    let name = terms.iter().find_map(|term| match term {
+        FilterNode::Cmp {
+            key: k,
+            op,
+            value: Value::Str(name),
+            negated: false,
+        } if k == key && op == "=" && !name.is_empty() => Some(name),
+        _ => None,
+    });
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let column = resolve(q.signal, key)?.sql;
+    let value = params.add(ParamValue::Str(name.clone()), "String");
+    Ok(Some(format!("{column} = {value}")))
 }
 
 /// `raw.observation_side`: the query's Observation side, or None when rule 2 skips it (no
@@ -480,7 +558,7 @@ fn source_union(
     log_key: Option<String>,
 ) -> Result<String, Fail> {
     let q = request.query;
-    let mut today_where = source_where(request, params, None, completed)?;
+    let mut today_where = today_where(request, params, typed, completed)?;
     let guarded = log_key.is_some();
     today_where.extend(log_key);
     let today_derived = DerivedResolver::new(&q.derived, &default_resolver, params);
