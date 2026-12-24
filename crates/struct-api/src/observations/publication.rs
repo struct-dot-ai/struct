@@ -1560,7 +1560,39 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn the_locked_commit_refuses_a_prepared_rust_artifact_before_writing() {
+        let mut document: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/sil/examples/compiler-only/rust-capture-limits.json"
+        )))
+        .unwrap();
+        let observations = document["observations"].as_array_mut().unwrap();
+        observations.retain(|observation| observation["id"] == "acme.backoff.attempt");
+        assert_eq!(observations.len(), 1);
+        assert_locked_refusal_of(
+            &document.to_string(),
+            "acme.backoff.attempt",
+            |artifact| {
+                let entry = compiler::prepare(artifact).unwrap();
+                assert!(entry.is_rust);
+                entry
+            },
+            "rust_not_enrolled",
+        )
+        .await;
+    }
+
     async fn assert_locked_refusal(mark: fn(&str) -> PreparedPublicationDefinition, code: &str) {
+        assert_locked_refusal_of(DOCUMENT, "work", mark, code).await;
+    }
+
+    async fn assert_locked_refusal_of(
+        document: &str,
+        observation_id: &str,
+        mark: fn(&str) -> PreparedPublicationDefinition,
+        code: &str,
+    ) {
         let service = Observations::new(
             Arc::new(MemoryObservations::new(Arc::new(SystemClock))),
             ObservationsConfig {
@@ -1577,8 +1609,8 @@ mod tests {
         };
         let request = request::create_draft(Some(&json!({
             "serviceName": "checkout", "environment": "test", "target": { "kind": "baseline" },
-            "expectedTargetRevision": 0, "operations": [{ "kind": "addObservation", "observationId": "work" }],
-            "document": DOCUMENT,
+            "expectedTargetRevision": 0, "operations": [{ "kind": "addObservation", "observationId": observation_id }],
+            "document": document,
         })))
         .unwrap();
         let view = service.create_draft(&actor, &request).await.unwrap();
