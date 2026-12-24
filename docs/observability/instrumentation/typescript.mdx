@@ -63,6 +63,8 @@ node --import @struct-ai/sdk/start server.js
 
 No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards).
 
+If your platform stops the app with SIGTERM, as Docker and Kubernetes do, add the handler from [Stop your app without losing data](#stop-your-app-without-losing-data). Without it, each stop loses the last data your app recorded.
+
 At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
 
 ### Custom initialization or an SDK without the combined preload
@@ -460,7 +462,7 @@ What `struct.init()` creates and runs:
    - **`ai` (Vercel AI SDK 7+) with `@ai-sdk/otel`** (Node.js 22+) — registers one global `@ai-sdk/otel` integration through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`, emitting `invoke_agent`, `chat {model}`, and `execute_tool {name}` spans (folding step spans and top-level twins inside `struct.agent()`). Works even when `ai` is bundled. AI SDK 5 and 6 are not instrumented.
    - **`@langchain/core` and `@langchain/langgraph`** — hooks `CallbackManager.configure` / `_configureSync` to trace `BaseChatModel` (`chat {model}`), `StructuredTool` (`execute_tool {name}`), `BaseRetriever` (`retrieval {name}`), and `Pregel` graphs (`invoke_agent {name}`).
 3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, `serviceName` and `environment` are set, an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
-4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
+4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down; see [Stop your app without losing data](#stop-your-app-without-losing-data).
 
 ### Disable AI auto-instrumentation
 
@@ -611,6 +613,79 @@ export async function register() {
 - **`"use server"` modules and NFT file tracing:** the guard loader skips `'use client'` modules, `node_modules` (by real path, so local symlinked packages under `node_modules` are still guarded), `.next` output, test files (`__tests__`, `*.test.*`, `*.spec.*`), `.d.ts` files, and `@temporalio/workflow` modules. File-level and inline `"use server"` Server Actions are transformed cleanly: starting in `0.5.3`, their guards pass `void 0` instead of `this` so SWC compiles them without error while keeping them observable (`args['this']` is unavailable on Server Actions). By default (`preserveFileTracing: 'function'`), functions that call or reference NFT-traced Node `fs`/`path` APIs are left unguarded so `.nft.json` traces do not pull in extra files. To skip specific files or functions manually, use `withStruct(config, { exclude: ['src/actions/**'] })` or add a `/* struct-observations:ignore */` comment.
 - **Edge routes and HTTP server metrics:** Edge runtime routes emit no Struct telemetry, and Next.js apps do not emit HTTP server metrics.
 - **Bounded flush on Vercel:** `enableRequestFlush` waits at most 2 seconds after a response; telemetry not sent within that wait can be dropped if Vercel pauses the instance.
+
+## Stop your app without losing data
+
+Docker, Kubernetes and most other platforms stop an app by sending it a signal called SIGTERM. Struct sends spans, logs and Observation events about once a second and metrics once a minute, so your app still holds some data at that moment. Node ends without sending it if your app:
+
+- has no SIGTERM handler, or
+- calls `process.exit()` in its handler.
+
+Each stop then loses the metrics since the last minute's export and, if the app was still serving requests, about the last second of spans, logs and Observation events.
+
+When Node is a container's main process, Linux ignores SIGTERM unless the app handles it. An app with no handler then keeps running until the platform force-kills it, after 10 seconds with `docker stop`. By then it has usually sent everything but its last metrics.
+
+To send everything, close your server when the signal arrives and let Node exit by itself. Use the handler for your setup.
+
+**With the `start` or `register` preload:**
+
+```js
+const server = app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', () => {
+  server.close();
+  // Close connections that clients keep open
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+});
+```
+
+`server.close()` lets running requests finish. The two lines below the comment then close each connection once its request is done. Without them, Node waits for a load balancer or any other client that keeps its connection open, for several seconds or until the platform force-kills the app. When nothing is left to do, the preload sends its data and Node exits.
+
+**If your code calls `struct.init()`,** with or without `register`, also call `struct.shutdown()` once the server has closed. `struct.init()` sends nothing at exit by itself:
+
+```js
+import { struct } from '@struct-ai/sdk';
+
+const server = app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', () => {
+  server.close(() => struct.shutdown());
+  // Close connections that clients keep open
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+});
+```
+
+**On NestJS,** add the handler at the end of `bootstrap()` in `main.ts`. If your code calls `struct.init()`, add `await struct.shutdown()` after `app.close()`:
+
+```ts
+const app = await NestFactory.create(AppModule);
+await app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', async () => {
+  // Close connections that clients keep open
+  const server = app.getHttpServer();
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+  await app.close();
+});
+```
+
+Use it instead of `app.enableShutdownHooks()`. That closes the app and then sends SIGTERM to the process again, which ends Node before Struct has sent its data. `app.close()` still runs your shutdown hooks, such as `onModuleDestroy`.
+
+- **Close everything else that keeps Node running,** such as database pools, queue consumers, timers and WebSockets. If something stays open, the platform force-kills the app and its last metrics are lost.
+- **Call `struct.shutdown()` last,** after your other cleanup. AI spans and Observation events recorded after it aren't sent.
+- **Fastify:** call `app.close()` instead of `server.close()`, and use `app.server` in the two lines below the comment.
+- **Your own OpenTelemetry setup:** also call its `sdk.shutdown()`, which sends what Struct's processors and metric reader hold.
+- **Start Node directly in a container.** In a Dockerfile, use `CMD ["node", "server.js"]`, not `CMD node server.js` or `npm start`. End a start script with `exec node server.js`. Otherwise the shell or npm gets the signal, and Node is killed before it has sent its data.
+- **Leave time for it.** If Struct can't be reached, a preload adds up to 2 seconds to the stop. `struct.shutdown()` and your own `sdk.shutdown()` can add up to 15. Set your platform's stop timeout longer than that plus your slowest request. The default is 10 seconds in Docker and 30 in Kubernetes.
+
+### Self-hosted Next.js
+
+`next start` and the standalone server handle SIGTERM themselves. They let running requests finish and then exit before Struct has sent its data, so each stop loses the data described above, in containers too. The SDK doesn't prevent this yet.
+
+Next.js can leave the signal to your own handler if you set `NEXT_MANUAL_SIG_HANDLE`. We don't recommend it for this: that handler has no way to wait for running requests, so each stop would cut them off.
 
 ## Live Observations on Node
 
