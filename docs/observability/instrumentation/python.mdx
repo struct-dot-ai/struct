@@ -35,7 +35,7 @@ With struct-sdk 0.4.12 or newer the SDK also instruments OpenAI Chat Completions
 pip install "struct-sdk[auto,anthropic]"
 ```
 
-Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) start it in each worker; see [Servers that fork workers](#servers-that-fork-workers):
+Call `struct.init()` once in each service process, before you import framework classes or create your web app or AI clients. Servers that fork workers (Gunicorn, uWSGI, Celery, RQ) start it in each worker; see [Servers that fork workers](#servers-that-fork-workers). Apps on Uvicorn, such as FastAPI apps, also need a step at shutdown; see [Apps on Uvicorn](#apps-on-uvicorn):
 
 ```python
 import os
@@ -59,6 +59,37 @@ opentelemetry-instrument python app.py
 For a Django app, set `DJANGO_SETTINGS_MODULE` in the process environment before it starts, for example `DJANGO_SETTINGS_MODULE=mysite.settings opentelemetry-instrument python manage.py runserver`. An app that calls `django.conf.settings.configure()` before `struct.init()` needs no variable. Django's generated `manage.py` and `wsgi.py` set the variable only once the app runs, after a zero-code start or a `struct.init()` placed above that line. Struct then leaves Django untraced, so your settings stay in effect, and logs one warning on the `struct_sdk.auto` logger saying how to fix it.
 
 By default the SDK covers your whole service. If your service already has its own OpenTelemetry setup, Struct adds its exporters to your tracer and logger providers and still instruments the supported AI libraries, but adds no full-app instrumentation, no logging bridge and no host metrics. Send host metrics through [Any OpenTelemetry SDK](/observability/instrumentation/opentelemetry) or [Your own collector](/observability/instrumentation/opentelemetry#your-own-opentelemetry-collector). Pass `auto_instrument=False` to send only AI agent calls. AI prompt and answer capture is off by default (`ContentCaptureMode.NONE`), including `pydantic-ai` message structure and tool definitions when Struct instruments `pydantic-ai`; opting in with `content_capture` (or `capture_content=True`) emits a one-time `UserWarning` per process. That setting does not filter your app's own log messages, which full-app mode sends.
+
+## Apps on Uvicorn
+
+When Uvicorn 0.29.0 or later is told to stop, it shuts your app down and then ends the process with the same signal, so Struct's exit hook never runs. Each stop by SIGTERM, the signal Docker and Kubernetes send, loses about the last second of spans and logs, and the metrics since the last minute's export. This applies to `uvicorn`, `uvicorn.run()`, `fastapi run` and Gunicorn with Uvicorn workers, and to zero-code launches of Uvicorn. The exception is a single Uvicorn process running as a container's main process, which exits normally.
+
+Call `struct.shutdown()` at the end of your app's lifespan to send that data first. It's safe in all of these setups:
+
+```python
+import os
+from contextlib import asynccontextmanager
+from struct_sdk import struct
+
+struct.init(ingest_key=os.environ["STRUCT_INGEST_KEY"], service_name="checkout-api")
+
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app):
+    # Your startup code
+    yield
+    # Your cleanup code
+    struct.shutdown()
+
+app = FastAPI(lifespan=lifespan)
+```
+
+- **Call it last.** Struct sends nothing your app records after it.
+- **Keep your existing shutdown handlers.** If the app uses `@app.on_event("shutdown")`, call `struct.shutdown()` at the end of the last handler instead. Adding a `lifespan` stops those handlers from running.
+- **Django has no lifespan.** Wrap its ASGI app in one that answers the `lifespan` messages, and call `struct.shutdown()` when `lifespan.shutdown` arrives.
+- **Pass the signal on.** If a start script runs `uvicorn` as a child process, the shell gets the signal and Uvicorn doesn't. The container is then killed with the data unsent. End the script with `exec uvicorn ...`. In a Dockerfile, use `CMD ["uvicorn", "myapp:app"]`, not `CMD uvicorn myapp:app`.
+- **Leave time for it.** If Struct can't be reached, the call gives up after `shutdown_timeout_seconds`, five seconds by default. Set your platform's stop timeout longer than that plus your own cleanup.
 
 ## Servers that fork workers
 
@@ -84,6 +115,8 @@ def post_fork(server, worker):
 def worker_exit(server, worker):
     struct.shutdown()
 ```
+
+`worker_exit` works with Gunicorn's own workers. Uvicorn workers end before Gunicorn calls it, so an app they serve also needs the [lifespan step](#apps-on-uvicorn).
 
 **Celery prefork.** Save the options at the top of the module that defines your Celery app, and start Struct in each pool process with Celery's worker signals. Celery replaces the root logger's handlers when the worker starts (`worker_hijack_root_logger`), so if Struct starts earlier, at import or zero-code, task spans still arrive but task logs don't.
 

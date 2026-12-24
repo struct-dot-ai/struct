@@ -740,7 +740,9 @@ In pre-fork servers (for example `gunicorn --preload`), save options with
 `struct.init(..., defer_start=True)` in the master before it imports decorated
 code, and call `struct.start()` in each worker (`post_fork`), after its host OTel
 setup. Deferred configuration creates no telemetry resources; repeated `init()`
-does not activate it. Call `struct.shutdown()` from the worker's exit hook.
+does not activate it. Call `struct.shutdown()` from the worker's exit hook. Uvicorn
+workers end before Gunicorn runs that hook, so an app they serve calls it at the end
+of its lifespan instead.
 Agent/tool decorators applied after the deferred `init()` activate when the worker
 starts; decorators applied before any `init()` stay no-ops. An app created in the
 master before `start()` needs its framework instrumentor applied in the worker (for
@@ -1028,6 +1030,11 @@ at each site.
 Process exit is bounded by `shutdown_timeout_seconds` and runs in a
 background thread, so a slow or unreachable ingest endpoint cannot hang
 shutdown.
+
+Uvicorn 0.29.0 and later ends the process with the stop signal (SIGTERM), so
+Struct's exit hook never runs and the last data is lost. Call `struct.shutdown()`
+at the end of the app's lifespan. See
+[Apps on Uvicorn](../../docs/observability/instrumentation/python.mdx#apps-on-uvicorn).
 
 ## Troubleshooting
 
