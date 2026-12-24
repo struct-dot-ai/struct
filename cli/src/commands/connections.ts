@@ -42,6 +42,7 @@ import {
   result,
   usageError,
 } from '../cli/runtime.js';
+import { onSelectedServer, selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import {
   collectConnectFields,
@@ -77,7 +78,7 @@ async function call<T>(
       // Struct's own words: an older server's message repeats the provider, which can be a pasted secret.
       throw new ApiError(
         error.code,
-        'No connection catalog entry for this provider. Run `struct connections catalog` to see providers.',
+        `No connection catalog entry for this provider. Run \`${terminalCommand()} connections catalog\` to see providers.`,
         error.status,
         error.detail
       );
@@ -103,7 +104,9 @@ async function call<T>(
 function checkId(id: string): string {
   if (!CONNECTION_ID.test(id)) {
     // Never repeated: a pasted secret (a key given in the id position) can land here.
-    throw usageError('Invalid connection id. Run `struct connections list` to see ids.');
+    throw usageError(
+      `Invalid connection id. Run \`${terminalCommand()} connections list\` to see ids.`
+    );
   }
   return id;
 }
@@ -111,7 +114,9 @@ function checkId(id: string): string {
 function checkProvider(provider: string): string {
   if (!PROVIDER.test(provider)) {
     // Never repeated: a pasted secret can land here.
-    throw usageError('Invalid provider. Run `struct connections catalog` to see providers.');
+    throw usageError(
+      `Invalid provider. Run \`${terminalCommand()} connections catalog\` to see providers.`
+    );
   }
   return provider;
 }
@@ -155,7 +160,7 @@ function describeEntry(entry: ConnectionCatalogEntry): string {
     (OAUTH_CONNECT_PROVIDERS as readonly string[]).includes(entry.provider);
   const lines = [
     `${entry.displayName || entry.provider} (${entry.provider})`,
-    `${connectSupported ? 'Connect command' : 'Planned connect command'}: ${setup.cliCommand}`,
+    `${connectSupported ? 'Connect command' : 'Planned connect command'}: ${onSelectedServer(setup.cliCommand)}`,
     `Available in this workspace: ${entry.available ? 'yes' : 'no'}`,
     `Auth: ${setup.authMethod}${setup.browserRequired ? ' (needs a browser)' : ''}`,
     `Test before saving: ${setup.testSupported ? 'yes' : 'no'}. Test a saved connection: ${setup.savedTestSupported ? 'yes' : 'no'}.`,
@@ -188,7 +193,9 @@ export async function connectionsCatalogCommand(
   options: { provider?: string } = {}
 ): Promise<void> {
   if (positional && options.provider && positional !== options.provider) {
-    throw usageError('Give the provider once: `struct connections catalog <provider>`.');
+    throw usageError(
+      `Give the provider once: \`${terminalCommand()} connections catalog <provider>\`.`
+    );
   }
   const provider = positional ?? options.provider;
   const checked = provider ? { provider: checkProvider(provider) } : undefined;
@@ -211,7 +218,7 @@ export async function connectionsCatalogCommand(
         entry.connection.kind,
         entry.connection.authMethod,
         String(entry.connectionIds?.length ?? 0),
-        entry.connection.cliCommand,
+        onSelectedServer(entry.connection.cliCommand),
       ]),
     ])
   );
@@ -242,7 +249,7 @@ export async function connectionsListCommand(options: { type?: string }): Promis
         ['ID', 'KIND', 'PROVIDER', 'NAME', 'HEALTH'],
         ...list.connections.map((c) => [c.id, c.kind, c.provider, c.name, healthLabel(c)]),
       ])
-    : 'No connections yet. Run `struct connections catalog` to see what you can connect.';
+    : `No connections yet. Run \`${selectedCommand()} connections catalog\` to see what you can connect.`;
   result(list, text);
 }
 
@@ -287,7 +294,7 @@ export async function connectionsShowCommand(
   const missing = missingAccess(detail);
   const noGrantCommand =
     missing.length && !detail.grantInstructions
-      ? `${detail.provider} has no generated grant command. See what it needs: struct connections catalog ${detail.provider}.`
+      ? `${detail.provider} has no generated grant command. See what it needs: ${selectedCommand()} connections catalog ${detail.provider}.`
       : null;
   if (options.grantCommand) {
     // Plain text for piping: stdout carries only the grant text; nothing to grant prints nothing.
@@ -309,11 +316,11 @@ export async function connectionsShowCommand(
               [
                 'Access is missing.',
                 detail.health.detail,
-                `See: struct connections catalog ${detail.provider}.`,
+                `See: ${selectedCommand()} connections catalog ${detail.provider}.`,
               ]
                 .filter(Boolean)
                 .join(' ')
-            : `No missing access recorded. Run \`struct connections test ${detail.id}\` to check again.`
+            : `No missing access recorded. Run \`${selectedCommand()} connections test ${detail.id}\` to check again.`
       );
     }
     return;
@@ -372,7 +379,7 @@ function parseFieldFlags(
     const index = pair.indexOf('=');
     if (index <= 0 || !FIELD_KEY.test(pair.slice(0, index))) {
       throw usageError(
-        `${option} takes key=${valueName}, with a field key from \`struct connections catalog <provider>\`.`
+        `${option} takes key=${valueName}, with a field key from \`${terminalCommand()} connections catalog <provider>\`.`
       );
     }
     values.set(pair.slice(0, index).replace(/^--/, '').replace(/-/g, '_'), pair.slice(index + 1));
@@ -483,7 +490,7 @@ export async function connectionsTestCommand(
       throw new CliError(
         'test_not_supported',
         setup.savedTestSupported
-          ? `${provider} connects in a browser. Test it after connecting: struct connections test <id>.`
+          ? `${provider} connects in a browser. Test it after connecting: ${terminalCommand()} connections test <id>.`
           : `${provider} connects in a browser. Testing saved ${provider} connections is not supported yet.`
       );
     }
@@ -519,7 +526,7 @@ export async function connectionsTestCommand(
   }
   const text = results.length
     ? results.map(describeResult).join('\n\n')
-    : 'No connections to test. Run `struct connections list` to see them.';
+    : `No connections to test. Run \`${selectedCommand()} connections list\` to see them.`;
   result(
     { ok: results.every((test) => test.ok), results, skipped },
     skipped.length ? `${text}\n\nNot testable yet: ${skipped.join(', ')}` : text
@@ -661,8 +668,8 @@ export async function connectionsRotateCommand(
     throw new CliError(
       'rotate_not_supported',
       'An OAuth MCP server gets new tokens by authorizing again: remove it with ' +
-        `\`struct connections remove ${connectionId} --yes\`, then connect it again with ` +
-        '`struct connect custom-mcp --url <url> --auth oauth`.'
+        `\`${terminalCommand()} connections remove ${connectionId} --yes\`, then connect it again with ` +
+        `\`${terminalCommand()} connect custom-mcp --url <url> --auth oauth\`.`
     );
   }
   if (options.printCommands) {
@@ -893,7 +900,7 @@ export async function collectRotateFields(
       setup.provider,
       {
         after: 'the connection id',
-        help: 'struct connections rotate --help',
+        help: `${terminalCommand()} connections rotate --help`,
       }
     );
     if (options.stdin || parsed.switches.size) {
@@ -910,7 +917,7 @@ export async function collectRotateFields(
         '';
       if (!value) {
         throw usageError(
-          `Missing ${field.flag} (or ${field.envVar}): make it with \`struct connections rotate <id> --print-commands\`, ` +
+          `Missing ${field.flag} (or ${field.envVar}): make it with \`${terminalCommand()} connections rotate <id> --print-commands\`, ` +
             'run what it prints, then rotate with it.',
           'missing_fields'
         );
@@ -927,7 +934,7 @@ export async function collectRotateFields(
       new Set(),
       new Set(settings.map((field) => field.flag)),
       setup.provider,
-      { after: 'the connection id', help: 'struct connections rotate --help' }
+      { after: 'the connection id', help: `${terminalCommand()} connections rotate --help` }
     );
     if (options.stdin || parsed.switches.size) {
       throw usageError(
@@ -969,7 +976,7 @@ export async function collectRotateFields(
   ]);
   const parsed = parseOptions(words, stdinFlags, valueFlags, setup.provider, {
     after: 'the connection id',
-    help: 'struct connections rotate --help',
+    help: `${terminalCommand()} connections rotate --help`,
   });
   if (options.stdin) {
     parsed.switches.add('--stdin');

@@ -299,6 +299,46 @@ test('Cloud recovery commands keep the selected profile or explicit custom origi
   }
 });
 
+test('a printed next step, run as printed in a fresh shell, reaches the server it came from', async (t) => {
+  const { api, obs, run } = await fixture(t);
+  const address = ['--mode', 'self-hosted', '--server', api.origin()];
+  await run(['--profile', 'lab', ...address, 'login', '--with-token'], { input: 'fixture-core' });
+  const token = {
+    STRUCT_TOKEN: 'fixture-core',
+    STRUCT_TOKEN_MODE: 'self-hosted',
+    STRUCT_TOKEN_ORIGIN: api.origin(),
+  };
+  for (const [flags, selectors, credential, start] of [
+    [['--profile', 'lab'], {}, {}, '--profile lab'],
+    [[], { STRUCT_PROFILE: 'lab' }, {}, '--profile lab'],
+    [address, {}, token, address.join(' ')],
+    [[], { STRUCT_MODE: 'self-hosted', STRUCT_API_URL: api.origin() }, token, address.join(' ')],
+  ]) {
+    const list = [...flags, 'monitors', 'list'];
+    const text = await run(list, { env: { ...selectors, ...credential }, text: true });
+    const [, command] = /Start from `struct ([^`]+)`/.exec(text);
+    assert.equal(command, `${start} monitors templates`);
+    api.state.requests.length = 0;
+    await run(command.split(' '), { env: credential });
+    assert.deepEqual(
+      api.state.requests.map((request) => request.path),
+      ['/api/monitors/templates']
+    );
+  }
+  assert.equal(obs.state.requests.length, 0);
+});
+
+test('printed commands stay plain on Struct Cloud and never repeat an unusable address', async (t) => {
+  const { run } = await fixture(t);
+  const next = (start) => `Read a guide: ${start} docs <topic>  (for example: ${start} docs `;
+  assert.ok((await run(['docs', 'list'], { text: true })).includes(next('struct')));
+  for (const server of [[], ['--server', 'http://person:hunter2@127.0.0.1:9']]) {
+    const text = await run(['--mode', 'self-hosted', ...server, 'docs', 'list'], { text: true });
+    assert.ok(text.includes(next('struct --mode self-hosted')), text);
+    assert.doesNotMatch(text, /hunter2/);
+  }
+});
+
 test('named Cloud and self-hosted logout leave the default legacy login untouched', async (t) => {
   const { run, api, root } = await fixture(t);
   const file = join(root, '..', 'config.json');

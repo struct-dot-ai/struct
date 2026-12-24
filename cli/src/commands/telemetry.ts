@@ -30,6 +30,7 @@ import { TIMEOUTS } from '../observability/timeouts.js';
 import { type Credential, edition, resolveCredential } from '../observability/edition.js';
 import { CliError, info, isJsonOutput, plainText, result, usageError } from '../cli/runtime.js';
 import { integerOption, parseSince } from '../cli/validation.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 
 const MIN_WINDOW_SECONDS = 60;
 const MAX_WINDOW_SECONDS = 30 * 86_400;
@@ -224,7 +225,7 @@ export function checkedResponse(
       .join(', ');
     info(
       `Struct couldn't check these names against your telemetry: ${names}. ` +
-        'Confirm them with `struct telemetry describe` before trusting an empty result.'
+        `Confirm them with \`${selectedCommand()} telemetry describe\` before trusting an empty result.`
     );
   }
   return response;
@@ -484,7 +485,7 @@ function rowId(kind: string, id: string): string {
   if (!/^[A-Za-z0-9_-]{1,128}$/u.test(id)) {
     throw usageError(
       kind === 'log row'
-        ? 'Give a log row id: the `id` of a raw logs row from `struct telemetry query`.'
+        ? `Give a log row id: the \`id\` of a raw logs row from \`${terminalCommand()} telemetry query\`.`
         : `Give a ${kind} id from a telemetry query result.`,
       'invalid_id'
     );

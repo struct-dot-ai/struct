@@ -44,6 +44,7 @@ import { callSetup } from '../api/setup.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { canPrompt, CliError, info, result, usageError } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
+import { onSelectedServer, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { authorizeCustomMcp } from './custom-mcp-oauth.js';
 /** Providers `struct connect` connects today (for help text; the server decides). */
@@ -104,7 +105,10 @@ export function parseOptions(
   valueFlags: Set<string>,
   provider: string,
   // What a stray word follows and where help is, for the message (connect's by default).
-  usage: { after: string; help: string } = { after: 'the provider', help: 'struct connect --help' }
+  usage: { after: string; help: string } = {
+    after: 'the provider',
+    help: `${terminalCommand()} connect --help`,
+  }
 ): ParsedOptions {
   const values = new Map<string, string>();
   const switches = new Set<string>();
@@ -120,7 +124,7 @@ export function parseOptions(
     if (!SWITCHES.has(name) && !stdinFlags.has(name) && !valueFlags.has(name)) {
       throw usageError(
         `Unknown option for ${provider}. Options: ${[...valueFlags, ...stdinFlags, '--stdin'].join(', ')}. ` +
-          `Run \`struct connections catalog ${provider}\` for each field.`
+          `Run \`${terminalCommand()} connections catalog ${provider}\` for each field.`
       );
     }
     if (SWITCHES.has(name) || stdinFlags.has(name)) {
@@ -330,7 +334,7 @@ export async function collectConnectFields(
     if (!field) {
       throw usageError(
         `Unknown option for ${setup.provider}. Options: ${[...byFlag.keys(), ...byFileFlag.keys(), '--name', '--instructions'].join(', ')}. ` +
-          `Run \`struct connections catalog ${setup.provider}\` for each field.`
+          `Run \`${terminalCommand()} connections catalog ${setup.provider}\` for each field.`
       );
     }
     if (given.has(field.key)) {
@@ -447,7 +451,7 @@ export async function collectConnectFields(
   if (ungenerated.length) {
     throw usageError(
       `Missing ${ungenerated.map((field) => `${field.flag} (or ${field.envVar})`).join(', ')}: Struct ` +
-        `generates it for each new connection. Run \`struct connect ${setup.provider} --print-commands\` for it ` +
+        `generates it for each new connection. Run \`${terminalCommand()} connect ${setup.provider} --print-commands\` for it ` +
         'and the setup commands, run those, then connect with the command it prints.',
       'missing_fields'
     );
@@ -465,7 +469,8 @@ export async function collectConnectFields(
               : `${field.envVar} (or ${field.flag}-stdin)`
             : `${field.flag} (or ${field.envVar})`
         )
-        .join(', ')}. Run \`struct connections catalog ${setup.provider}\` for every field.`,
+        .join(', ')}. ` +
+        `Run \`${terminalCommand()} connections catalog ${setup.provider}\` for every field.`,
       'missing_fields'
     );
   }
@@ -502,7 +507,7 @@ export function describeSetup(material: ConnectionSetupMaterial, then = 'Then co
   for (const [key, value] of Object.entries(material.generated ?? {})) {
     lines.push(`# ${key}: ${value}`);
   }
-  lines.push(`# ${then}`, `# ${material.connectCommand}`);
+  lines.push(`# ${then}`, `# ${onSelectedServer(material.connectCommand)}`);
   return lines.join('\n');
 }
 
@@ -522,7 +527,7 @@ async function printSetupCommands(
   if (!setup.setupCommands) {
     throw new CliError(
       'setup_not_supported',
-      `Struct makes no setup commands for ${setup.provider}. Run \`struct connections catalog ${setup.provider}\` for what it needs.`
+      `Struct makes no setup commands for ${setup.provider}. Run \`${terminalCommand()} connections catalog ${setup.provider}\` for what it needs.`
     );
   }
   // Only what the setup uses (the catalog's setupFields: AWS --region, Google Cloud --project, Kubernetes
@@ -560,8 +565,7 @@ async function printSetupCommands(
   }
 }
 
-const UNKNOWN_PROVIDER =
-  'No connection catalog entry for this provider. Run `struct connect --help` for the providers it connects.';
+const UNKNOWN_PROVIDER = `No connection catalog entry for this provider. Run \`${terminalCommand()} connect --help\` for the providers it connects.`;
 
 /**
  * `rest` holds the words after the provider as Commander kept them; `operands` how many of its last
@@ -576,15 +580,17 @@ export async function connectCommand(
 ): Promise<void> {
   if (operands > 0) {
     throw usageError(
-      'Unexpected argument after `--`. Give values as --flag value after the provider; run `struct connect --help`.'
+      `Unexpected argument after \`--\`. Give values as --flag value after the provider; run \`${terminalCommand()} connect --help\`.`
     );
   }
   if (!provider || rest.some((word) => word.split('=')[0] === '--agent')) {
-    throw usageError('Give the provider first: struct connect <provider> [options]. For MCP use struct mcp install.');
+    throw usageError(
+      `Give the provider first: ${terminalCommand()} connect <provider> [options]. For MCP use ${terminalCommand()} mcp install.`
+    );
   }
   if (!PROVIDER.test(provider)) {
     throw usageError(
-      'Give the provider first: struct connect <provider> [options]. Run `struct connect --help` for providers.'
+      `Give the provider first: ${terminalCommand()} connect <provider> [options]. Run \`${terminalCommand()} connect --help\` for providers.`
     );
   }
 
@@ -608,7 +614,7 @@ export async function connectCommand(
       'provider_not_supported',
       setup.browserRequired
         ? `${setup.provider} connects in a browser. Connect it in the Struct web app for now.`
-        : `\`struct connect ${setup.provider}\` is not available yet. Connect it in the Struct web app for now.`
+        : `\`${terminalCommand()} connect ${setup.provider}\` is not available yet. Connect it in the Struct web app for now.`
     );
   }
 

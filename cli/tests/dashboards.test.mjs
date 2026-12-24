@@ -533,7 +533,7 @@ test('list prints one row per dashboard, the next-page hint, and deleted ones wi
   assert.equal(page.stdout, `${ID}  2026-11-21 10:30  team  v2  4 panels  payments/Checkout\n`);
   assert.match(
     page.stderr,
-    /More: struct dashboards list --search 'it'\\''s' --limit 1 --cursor 1\n/
+    /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ dashboards list --search 'it'\\''s' --limit 1 --cursor 1\n/
   );
   assert.deepEqual(store.seen.at(-1).query, { search: "it's", limit: '1' });
 
@@ -575,7 +575,7 @@ test('delete needs --yes without a terminal, deletes the latest version reviewed
   });
   assert.equal(
     deleted.stdout,
-    `Deleted "Checkout" (${ID}). Restore it within 30 days with \`struct dashboards restore ${ID}\`.\n`
+    `Deleted "Checkout" (${ID}). Restore it within 30 days with \`struct --mode cloud --server ${struct.origin()} dashboards restore ${ID}\`.\n`
   );
 
   const restored = await json(['dashboards', 'restore', ID]);
@@ -649,7 +649,7 @@ test('an id that is not one is refused with fixed text that never repeats it', a
     assert.equal(refused.code, 2);
     assert.equal(
       refused.stderr.trim().split('\n').at(-1),
-      'Error: Not a dashboard id or slug. Run `struct dashboards list` to find one.'
+      `Error: Not a dashboard id or slug. Run \`struct --mode cloud --server ${struct.origin()} dashboards list\` to find one.`
     );
     assert.doesNotMatch(refused.stderr, /eyJ|SECRET/);
     const asJson = await json(args);

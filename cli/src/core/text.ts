@@ -2,6 +2,7 @@
 
 import type { EditionText } from '../observability/edition.js';
 import { SLACK_BOT_TOKEN_ENV } from './slack-token.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 
 export const CORE_TEXT: EditionText = {
   docsDescription: 'Read Struct documentation offline (list, search, or print a topic such as sil)',
@@ -11,7 +12,7 @@ Examples:
   struct docs sil
   struct docs quick-start
   struct docs search overlay`,
-  docsListExamples: 'struct docs sil, struct docs keys',
+  docsListExamples: `${selectedCommand()} docs sil, ${selectedCommand()} docs keys`,
   monitorsHelpBefore: '',
   monitorsHelpAfter: '',
   monitorFirings: 'List open firings across all monitors, or the history of one monitor',
@@ -50,7 +51,7 @@ can't be deleted.
   groupCreateFileOrFlags:
     'Give the group as --file or as flags (--name, --channel, --slack-bot-token-file), not both.',
   groupCreateNeeds:
-    'struct notification-groups create needs --name and at least one --channel <channel-id> ' +
+    `${terminalCommand()} notification-groups create needs --name and at least one --channel <channel-id> ` +
     '(or --file, which can also name webhooks).',
   groupUpdateRepeatNeeds:
     '--repeat sets the interval of the --add-channel destinations; give one with it.',
@@ -69,6 +70,6 @@ with --json). Keep every key out of frontend code and source control.`,
     'Read scope revisions, delivery status, an Observation page or a baseline snapshot',
   observationsHistory:
     'List who changed Observations and when, newest first: publications; --drafts adds unpublished drafts',
-  observationsShowRecipe: 'struct observations guide',
+  observationsShowRecipe: `${selectedCommand()} observations guide`,
   observationsGuideDocs: 'Full offline docs: `struct docs sil`.',
 };

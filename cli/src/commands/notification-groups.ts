@@ -41,6 +41,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { call, readBody } from './monitors.js';
 
@@ -129,7 +130,10 @@ const NO_UPDATE: UpdateDestinations = {
 /** Ids go into the request path as is; real ids come from `struct notification-groups list`. */
 function checkId(id: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(id)) {
-    throw usageError('Give a group id (from `struct notification-groups list`).', 'invalid_id');
+    throw usageError(
+      `Give a group id (from \`${terminalCommand()} notification-groups list\`).`,
+      'invalid_id'
+    );
   }
 }
 
@@ -222,7 +226,7 @@ export async function notificationGroupsListCommand(
     info(
       query
         ? `No notification groups match "${plainText(query)}".`
-        : 'No notification groups yet. Create one with `struct notification-groups create --name <name> --channel <channel-id>`.'
+        : `No notification groups yet. Create one with \`${selectedCommand()} notification-groups create --name <name> --channel <channel-id>\`.`
     );
     return;
   }
@@ -313,7 +317,7 @@ async function createBody(
     return {
       body: await readBody<NotificationGroupCreate>(
         options.file,
-        'struct notification-groups create',
+        `${terminalCommand()} notification-groups create`,
         'group'
       ),
       flagged,
@@ -396,7 +400,7 @@ export async function notificationGroupsUpdateCommand(
     ? {}
     : await readBody<NotificationGroupUpdate>(
         options.file,
-        'struct notification-groups update',
+        `${terminalCommand()} notification-groups update`,
         'group'
       );
   const credential = await resolveCredential();

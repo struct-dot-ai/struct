@@ -210,7 +210,7 @@ test('list prints the page as JSON, and one row per skill with a next-page hint 
 
   const first = await run(['agent', 'skills', 'list', '--limit', '2'], { json: false });
   assert.match(first.stdout, /Restart the pool — 5xx with pool exhaustion/);
-  assert.match(first.stderr, /More: struct agent skills list --page 1 --limit 2/);
+  assert.match(first.stderr, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills list --page 1 --limit 2/);
 });
 
 test('a page past what Struct can list is refused, never answered with another page', async () => {
@@ -247,7 +247,7 @@ test('list says how to create the first skill, and checks --page and --limit', a
   const empty = await run(['agent', 'skills', 'list'], { json: false });
   assert.equal(empty.code, 0);
   assert.equal(empty.stdout, '');
-  assert.match(empty.stderr, /struct agent skills create/);
+  assert.match(empty.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills create/);
 
   calls = [];
   const bad = await run(['agent', 'skills', 'list', '--limit', '500']);

@@ -299,7 +299,7 @@ test('catalog lists providers and shows one provider with its fields and env var
   assert.equal(human.code, 0);
   assert.match(
     human.stdout,
-    /Planned connect command: DATADOG_API_KEY=… DATADOG_APP_KEY=… struct connect datadog/
+    /Planned connect command: DATADOG_API_KEY=… DATADOG_APP_KEY=… struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect datadog/
   );
   assert.match(human.stdout, /--api-key \/ DATADOG_API_KEY {2}API key \(required; secret\)/);
   // The field's hint follows it in text output, as in JSON.
@@ -382,7 +382,7 @@ test('show prints settings and health; --grant-command prints only the grant tex
     noTemplate.stderr,
     /Missing access: Metrics read\. prometheus has no generated grant command/
   );
-  assert.match(noTemplate.stderr, /struct connections catalog prometheus/);
+  assert.match(noTemplate.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections catalog prometheus/);
   assert.doesNotMatch(noTemplate.stderr, /No missing access recorded/);
   const noTemplateJson = await json(['connections', 'show', 'prom-1', '--grant-command']);
   assert.deepEqual(noTemplateJson.data.missingAccess, ['Metrics read']);
@@ -550,7 +550,7 @@ test('missing access without report labels shows the health detail, not "No miss
   assert.doesNotMatch(output.stderr, /No missing access recorded/);
   assert.match(
     output.stderr,
-    /Access is missing\. The database refused the login \(SQLSTATE 42501\)\. See: struct connections catalog postgres\./
+    /Access is missing\. The database refused the login \(SQLSTATE 42501\)\. See: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections catalog postgres\./
   );
 });
 
@@ -1885,7 +1885,7 @@ test('rotate Snowflake: --print-commands makes a key pair for this connection, -
   assert.match(printed.stdout, /SET RSA_PUBLIC_KEY_2 = 'MIIBIjAN'/);
   assert.match(
     printed.stdout,
-    /# Then rotate:\n# struct connections rotate sf-1 --key-pair sfk_rotation0123456789/
+    /# Then rotate:\n# struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections rotate sf-1 --key-pair sfk_rotation0123456789/
   );
   const setups = struct.state.requests.filter((r) => r.path === '/api/connections/setup');
   assert.deepEqual(

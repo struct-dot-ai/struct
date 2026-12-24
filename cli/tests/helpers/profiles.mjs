@@ -19,9 +19,11 @@ export async function profileFixture(t) {
       if (path === '/api/monitors/') return { body: { monitors: [] } };
     };
   }
-  const run = async (args, { env = {}, input = '', code = 0 } = {}) => {
+  // `text` returns what the terminal shows, on both streams.
+  const run = async (args, { env = {}, input = '', code = 0, text = false } = {}) => {
     const bin = process.env.STRUCT_TEST_BIN;
-    const child = spawn(bin || process.execPath, [...(bin ? [] : [cli]), ...args, '--json'], {
+    const words = [...(bin ? [] : [cli]), ...args, ...(text ? [] : ['--json'])];
+    const child = spawn(bin || process.execPath, words, {
       cwd: home,
       env: {
         PATH: process.env.PATH,
@@ -40,7 +42,7 @@ export async function profileFixture(t) {
     const [status] = await once(child, 'close');
     assert.equal(status, code, args.join(' ') + ' ' + stderr + stdout.slice(0, 200));
     assert.doesNotMatch(stdout + stderr, /fixture-(cloud|core|other|wrong)/);
-    return JSON.parse(stdout);
+    return text ? stdout + stderr : JSON.parse(stdout);
   };
   return { run, api, obs, root: join(home, '.struct', 'servers') };
 }

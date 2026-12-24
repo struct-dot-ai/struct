@@ -26,6 +26,7 @@ import { ApiError } from '../api/errors.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { CliError, confirm, info, isJsonOutput, plainText, result } from '../cli/runtime.js';
 import { webhookStateText } from '../cli/webhook-status.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 const STATUS_NAMES: Record<string, string> = {
@@ -75,8 +76,8 @@ async function webhookCall(
       throw new CliError(
         cause.code,
         `${cause.message} Struct may still have saved new webhook credentials: run ` +
-          '`struct github deploy-webhook show` to check, and if they changed, run ' +
-          '`struct github deploy-webhook rotate` to get a fresh secret (it is shown only once).',
+          `\`${terminalCommand()} github deploy-webhook show\` to check, and if they changed, run ` +
+          `\`${terminalCommand()} github deploy-webhook rotate\` to get a fresh secret (it is shown only once).`,
         cause.exitCode,
         cause.details
       );
@@ -123,7 +124,7 @@ export async function githubWebhookShowCommand(): Promise<void> {
   );
   output(setup);
   if (!isJsonOutput() && !setup.secret) {
-    info('Create it with `struct github deploy-webhook create`.');
+    info(`Create it with \`${selectedCommand()} github deploy-webhook create\`.`);
   }
 }
 

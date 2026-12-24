@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } f
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Command } from 'commander';
-import { CliError, ExitCode, result, shellArg, usageError } from '../cli/runtime.js';
+import { CliError, ExitCode, isJsonOutput, result, shellArg, usageError } from '../cli/runtime.js';
 import { API_CONFIG, DEFAULT_API_URL, DEFAULT_OBSERVABILITY_API_URL } from '../constants.js';
 
 type Mode = 'cloud' | 'self-hosted';
@@ -132,24 +132,60 @@ export function configure(input: string[]) {
   args = words;
 }
 
-// A retry can run in a fresh shell. A profile being created has no saved target yet.
-export function selectedCommand(): string {
-  const { name, mode, origin, observability } = target();
-  const named = name !== 'default';
-  const profile = named || (process.env.STRUCT_PROFILE && process.env.STRUCT_PROFILE !== name)
-    ? ` --profile ${name}`
-    : '';
-  const overridden =
-    (process.env.STRUCT_MODE && process.env.STRUCT_MODE !== mode) ||
-    (process.env.STRUCT_API_URL && process.env.STRUCT_API_URL !== origin);
-  if (!overridden && (named ? selection.saved : mode === 'cloud' && origin === DEFAULT_API_URL)) {
-    return `struct${profile}`;
+function usableTarget(): Target | undefined {
+  try {
+    return target();
+  } catch {
+    return undefined;
   }
-  const override =
-    observability && !selection.saved
-      ? `STRUCT_OBSERVABILITY_API_URL=${shellArg(observability)} `
-      : '';
-  return `${override}struct${profile} --mode ${mode} --server ${shellArg(origin)}`;
+}
+
+function overridden(variable: string, value?: string): boolean {
+  return Boolean(process.env[variable]) && process.env[variable] !== value;
+}
+
+/**
+ * The words that start a command for the selected server, even in a fresh shell. Offline commands
+ * also run without a usable server: its address can hold a password, so it is left out.
+ */
+export function selectedWords(): string[] {
+  const { name, mode, origin, saved } = selection;
+  const words = ['struct'];
+  if (name !== 'default' || overridden('STRUCT_PROFILE', name)) words.push('--profile', name);
+  const server = usableTarget()?.origin;
+  // A profile being created has no saved target yet.
+  const implied =
+    name === 'default'
+      ? mode === 'cloud' && (server ?? DEFAULT_API_URL) === DEFAULT_API_URL
+      : saved;
+  if (implied && !overridden('STRUCT_MODE', mode) && !overridden('STRUCT_API_URL', origin)) {
+    return words;
+  }
+  if (mode) words.push('--mode', mode);
+  if (server) words.push('--server', server);
+  return words;
+}
+
+/** The start of every command the CLI prints: run as printed, it reaches the selected server. */
+export function selectedCommand(): string {
+  const command = selectedWords().map(shellArg).join(' ');
+  const observability = selection.saved ? undefined : usableTarget()?.observability;
+  return observability
+    ? `STRUCT_OBSERVABILITY_API_URL=${shellArg(observability)} ${command}`
+    : command;
+}
+
+/** `selectedCommand` for text that `--json` also returns, where a command keeps its plain start. */
+export function terminalCommand(): string {
+  return isJsonOutput() ? 'struct' : selectedCommand();
+}
+
+/** A complete command from the server, such as `API_KEY=… struct connect datadog`. */
+export function onSelectedServer(command: string): string {
+  return command.replace(
+    /^((?:\w+=\S* )*)struct(?= )/,
+    (_start, environment: string) => environment + selectedCommand()
+  );
 }
 
 export function target(): Target {

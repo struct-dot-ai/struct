@@ -34,6 +34,7 @@ import { callSetup } from '../api/setup.js';
 import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { CliError, confirm, info, isJsonOutput, result, usageError } from '../cli/runtime.js';
 import { readTextInput } from '../cli/input.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 
 export const NODE_VERSIONS = ['18', '20', '22', '24'] as const;
 const DEFAULT_NODE_VERSION = '24';
@@ -41,9 +42,8 @@ const DEFAULT_NODE_VERSION = '24';
 /** Extra guidance for the server's typed refusals, in CLI terms. */
 const REFUSAL_HINTS: Record<string, string> = {
   github_not_connected: 'Connect GitHub in Connections in the Struct web app, then try again.',
-  github_repository_not_accessible:
-    'Run `struct agent jobs build repos available` to see the repositories Struct can reach.',
-  repository_already_configured: 'Run `struct agent jobs build repos list` to find it.',
+  github_repository_not_accessible: `Run \`${terminalCommand()} agent jobs build repos available\` to see the repositories Struct can reach.`,
+  repository_already_configured: `Run \`${terminalCommand()} agent jobs build repos list\` to find it.`,
 };
 
 async function call<T>(
@@ -97,7 +97,7 @@ async function resolveConfig(ref: string, credential: Credential): Promise<Agent
   if (byRepo.length > 1) {
     throw new CliError(
       'ambiguous_repo',
-      `${byRepo.length} configurations are for ${wanted}. Use the id from \`struct agent jobs build repos list\`.`
+      `${byRepo.length} configurations are for ${wanted}. Use the id from \`${terminalCommand()} agent jobs build repos list\`.`
     );
   }
   const byName = configs.filter((config) => config.name.toLowerCase() === lower);
@@ -105,12 +105,12 @@ async function resolveConfig(ref: string, credential: Credential): Promise<Agent
   if (byName.length > 1) {
     throw new CliError(
       'ambiguous_repo',
-      `${byName.length} configurations are named "${wanted}". Use the repository (owner/name) or id from \`struct agent jobs build repos list\`.`
+      `${byName.length} configurations are named "${wanted}". Use the repository (owner/name) or id from \`${terminalCommand()} agent jobs build repos list\`.`
     );
   }
   throw new CliError(
     'repo_not_configured',
-    `No configuration for "${wanted}". Run \`struct agent jobs build repos list\`, or add one with \`struct agent jobs build repos add --repo owner/name\`.`
+    `No configuration for "${wanted}". Run \`${terminalCommand()} agent jobs build repos list\`, or add one with \`${terminalCommand()} agent jobs build repos add --repo owner/name\`.`
   );
 }
 
@@ -129,7 +129,7 @@ export async function reposListCommand(): Promise<void> {
     { configurations: configs.map(output) },
     configs.length
       ? configs.map(describe).join('\n')
-      : 'No repository configurations. Add one with `struct agent jobs build repos add --repo owner/name`.'
+      : `No repository configurations. Add one with \`${selectedCommand()} agent jobs build repos add --repo owner/name\`.`
   );
 }
 

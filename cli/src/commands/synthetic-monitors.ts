@@ -46,6 +46,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { resourceId } from '../cli/validation.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { readSecretFile, readStdin } from './connect.js';
 import { ago } from './metric-pulling.js';
@@ -65,8 +66,7 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 
 const NOT_FOUND = {
   code: 'synthetic_monitor_not_found',
-  message:
-    'No synthetic monitor with that id in this workspace. Run `struct synthetic-monitors list` to see ids.',
+  message: `No synthetic monitor with that id in this workspace. Run \`${terminalCommand()} synthetic-monitors list\` to see ids.`,
 };
 
 /**
@@ -89,7 +89,7 @@ async function call<T>(
     if (error.status === 422 && !typed) {
       throw new ApiError(
         error.code,
-        'The server rejected the request as invalid; check the values against `struct synthetic-monitors add --help`.',
+        `The server rejected the request as invalid; check the values against \`${terminalCommand()} synthetic-monitors add --help\`.`,
         422,
         null
       );
@@ -340,8 +340,8 @@ function listText(list: SyntheticMonitorList): string {
   const monitors = list.monitors ?? [];
   if (monitors.length === 0) {
     return (
-      'No synthetic monitors. Check an endpoint with `struct synthetic-monitors test --url …`, ' +
-      'then store it with `struct synthetic-monitors add --name … --url …`.'
+      `No synthetic monitors. Check an endpoint with \`${selectedCommand()} synthetic-monitors test --url …\`, ` +
+      `then store it with \`${selectedCommand()} synthetic-monitors add --name … --url …\`.`
     );
   }
   const lines: string[] = [];
@@ -384,7 +384,7 @@ function monitorText(monitor: SyntheticMonitor): string {
       (monitor.lastError ? `, ${plainText(monitor.lastError)}` : ''),
     `Failed runs in a row: ${monitor.consecutiveFailures} (its alert fires at 2)`,
     monitor.alertMonitorId
-      ? `Alert: monitor ${plainText(monitor.alertMonitorId)} (\`struct monitors get ${plainText(monitor.alertMonitorId)}\`)`
+      ? `Alert: monitor ${plainText(monitor.alertMonitorId)} (\`${selectedCommand()} monitors get ${plainText(monitor.alertMonitorId)}\`)`
       : 'Alert: none',
   ].join('\n');
 }
@@ -491,11 +491,11 @@ export async function syntheticAddCommand(options: DefinitionOptions): Promise<v
       `Added synthetic monitor ${plainText(monitor.name)} (${plainText(monitor.id)})${monitor.enabled ? '' : ' (off)'}.`,
       monitor.enabled
         ? `Struct requests ${plainText(monitor.url)} every ${everyText(monitor.intervalSeconds)}; its first run usually comes within about a minute.`
-        : `It is off: turn it on with \`struct synthetic-monitors enable ${plainText(monitor.id)}\`.`,
+        : `It is off: turn it on with \`${selectedCommand()} synthetic-monitors enable ${plainText(monitor.id)}\`.`,
       monitor.alertMonitorId
         ? `Its alert (monitor ${plainText(monitor.alertMonitorId)}) fires after two failed runs in a row.`
         : 'It has no alert.',
-      'See how its runs go with `struct synthetic-monitors list`.',
+      `See how its runs go with \`${selectedCommand()} synthetic-monitors list\`.`,
     ].join('\n')
   );
 }
@@ -525,7 +525,7 @@ export async function syntheticUpdateCommand(
   };
   if (Object.keys(body).length === 0) {
     throw usageError(
-      'Nothing to change: pass at least one option. See `struct synthetic-monitors update --help`.'
+      `Nothing to change: pass at least one option. See \`${terminalCommand()} synthetic-monitors update --help\`.`
     );
   }
   const credential = await resolveCredential();

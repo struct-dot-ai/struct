@@ -238,7 +238,10 @@ for (const selfHosted of [false, true]) {
     assert.ok(text.stdout.includes('Target preparation: ' + obs.targetPreparation));
     assert.ok(text.stdout.includes('Observation delivery: ' + obs.delivery));
     assert.ok(text.stdout.includes('Observation verification: ' + obs.verification));
-    for (const line of json.data.guidance) assert.ok(text.stdout.includes(line));
+    const start = `struct --mode ${mode} --server ${server.origin()} `;
+    for (const line of json.data.guidance) {
+      assert.ok(text.stdout.includes(line.replace('struct ', () => start)));
+    }
     return json.data;
   };
 
@@ -418,7 +421,7 @@ for (const selfHosted of [false, true]) {
           if (reason === 'busy' || reason === 'pending') {
             assert.equal(stderr.match(/couldn't check these names/g)?.length, 1, stderr);
             assert.ok(stderr.includes(`${field} (${signal}, ${reason})`), stderr);
-            assert.match(stderr, /struct telemetry describe/);
+            assert.ok(stderr.includes(`struct --mode ${mode} --server ${server.origin()} telemetry describe`));
           } else {
             assert.doesNotMatch(stderr, /couldn't check these names/);
           }

@@ -28,6 +28,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { integerOption, pageId, resourceId } from '../cli/validation.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 const MAX_OFFSET = 4 * 1024 * 1024;
@@ -38,7 +39,7 @@ export function parseSkillReference(value: string) {
   const match = REF.exec(value);
   if (!match || (match[1].toLowerCase() === 'notion') !== Boolean(match[3])) {
     throw usageError(
-      'Use a skill reference returned by `struct agent skills search` or `struct agent skills browse`.'
+      `Use a skill reference returned by \`${terminalCommand()} agent skills search\` or \`${terminalCommand()} agent skills browse\`.`
     );
   }
   return {
@@ -87,7 +88,7 @@ export async function sourcesListCommand(options: { offset?: string }): Promise<
       info('External skill sources are unavailable in this workspace.');
     if (!found.sources.length) info('No external sources in this batch.');
     if (found.nextOffset != null)
-      info(`More: struct agent skills sources list --offset ${found.nextOffset}`);
+      info(`More: ${selectedCommand()} agent skills sources list --offset ${found.nextOffset}`);
   }
 }
 
@@ -204,7 +205,7 @@ export async function skillsBrowseCommand(options: BrowseOptions): Promise<void>
       ),
     credential
   );
-  const base = `struct agent skills browse --source ${shellArg(source)}`;
+  const base = `${selectedCommand()} agent skills browse --source ${shellArg(source)}`;
   result(
     found,
     [
@@ -260,7 +261,7 @@ export async function skillsSearchCommand(
     if (!found.skills.length) info('No skills match in this batch.');
     if (found.nextSourceOffset != null)
       info(
-        `More sources (not more hits from these sources): struct agent skills search${(sources ?? []).map((id) => ` --source ${shellArg(id)}`).join('')} --limit ${limit} --source-offset ${found.nextSourceOffset} -- ${shellArg(q)}`
+        `More sources (not more hits from these sources): ${selectedCommand()} agent skills search${(sources ?? []).map((id) => ` --source ${shellArg(id)}`).join('')} --limit ${limit} --source-offset ${found.nextSourceOffset} -- ${shellArg(q)}`
       );
   }
 }
@@ -362,7 +363,7 @@ export async function referencedSkillShowCommand(
     else if (first.complete !== true) info('The provider has not confirmed completeness.');
     if (first.nextOffset != null)
       info(
-        `Continue: struct agent skills show ${shellArg(ref)} --offset ${first.nextOffset} --revision ${shellArg(first.revision)}`
+        `Continue: ${selectedCommand()} agent skills show ${shellArg(ref)} --offset ${first.nextOffset} --revision ${shellArg(first.revision)}`
       );
   }
 }

@@ -127,7 +127,7 @@ test('list in text mode prints one row per report and the next-page hint on stde
     stdout,
     `${ID}  2026-10-02 10:30  investigation  team  v2  Checkout failures, corrected\n`
   );
-  assert.match(stderr, /More: struct agent artifacts list --limit 1 --cursor 1\n/);
+  assert.match(stderr, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent artifacts list --limit 1 --cursor 1\n/);
 });
 
 test('the next-page hint keeps the filters, with a relative --since as its cutoff', async () => {
@@ -153,7 +153,7 @@ test('the next-page hint keeps the filters, with a relative --since as its cutof
   assert.ok(Math.abs(Date.parse(since) - (before - 7 * 86_400_000)) < 60_000, since);
   assert.ok(
     stderr.includes(
-      `More: struct agent artifacts list --search 'it'\\''s down' --kind investigation --since ${since} --limit 1 --cursor 1\n`
+      `More: struct --mode cloud --server ${struct.origin()} agent artifacts list --search 'it'\\''s down' --kind investigation --since ${since} --limit 1 --cursor 1\n`
     ),
     stderr
   );
@@ -223,7 +223,7 @@ test('versions lists history newest first and pages with --before', async () => 
   const hinted = await runCli(['agent', 'artifacts', 'versions', ID, '--limit', '1'], opts());
   assert.match(
     hinted.stderr,
-    new RegExp(`More: struct agent artifacts versions ${ID} --before 2 --limit 1\n`)
+    new RegExp(`More: struct --mode cloud --server ${struct.origin()} agent artifacts versions ${ID} --before 2 --limit 1\n`)
   );
   const older = await runCli(['agent', 'artifacts', 'versions', ID, '--before', '2'], opts());
   assert.equal(older.code, 0);

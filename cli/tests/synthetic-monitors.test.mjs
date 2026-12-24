@@ -130,7 +130,7 @@ test('list prints the answer as is with --json, and a table with each last run w
     }),
   });
   const none = await run(['synthetic-monitors', 'list'], { json: false });
-  assert.match(none.stdout, /No synthetic monitors\..*struct synthetic-monitors test --url/);
+  assert.match(none.stdout, /No synthetic monitors\..*struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ synthetic-monitors test --url/);
 });
 
 test('add sends the definition with headers read from named environment variables, and never prints a value', async () => {
@@ -185,7 +185,7 @@ test('add sends the definition with headers read from named environment variable
     json: false,
     env: { CHECKOUT_API_KEY: SECRET },
   });
-  assert.match(off.stdout, /It is off: turn it on with `struct synthetic-monitors enable sm-1`\./);
+  assert.match(off.stdout, /It is off: turn it on with `struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ synthetic-monitors enable sm-1`\./);
   assert.match(off.stdout, /It has no alert\./);
   routes({ [`POST ${MONITORS}`]: () => ({ status: 201, body: monitor() }) });
   assert.match(

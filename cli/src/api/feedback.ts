@@ -1,4 +1,4 @@
-import { prepare } from '../config/target.js';
+import { prepare, terminalCommand } from '../config/target.js';
 import axios from 'axios';
 import {
   type FeedbackReceipt,
@@ -16,7 +16,7 @@ const NO_AUTH =
 
 export function invalid(): CliError {
   return usageError(
-    'Invalid feedback. See struct feedback --help for the report format.',
+    `Invalid feedback. See ${terminalCommand()} feedback --help for the report format.`,
     'feedback_invalid'
   );
 }

@@ -729,7 +729,7 @@ test('aws --print-commands prints the setup Struct made, with the region, and co
   });
   assert.equal(text.code, 0);
   assert.match(text.stdout, /aws iam create-role/);
-  assert.match(text.stdout, /# Then connect:\n# struct connect aws --role-arn <role-arn>/);
+  assert.match(text.stdout, /# Then connect:\n# struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect aws --role-arn <role-arn>/);
   assert.match(text.stderr, /Struct never runs them/);
   // A provider without setup commands says so; --print-commands takes no secrets.
   const refused = await runCli(['connect', 'datadog', '--print-commands', '--json'], {
@@ -797,7 +797,7 @@ test('snowflake --print-commands sends the user, warehouse and account, and prin
   assert.match(text.stdout, /SET RSA_PUBLIC_KEY = 'MIIBIjAN'/);
   assert.match(
     text.stdout,
-    /# Then connect:\n# struct connect snowflake --account <account-identifier> --user STRUCT_READER --key-pair sfk_/
+    /# Then connect:\n# struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect snowflake --account <account-identifier> --user STRUCT_READER --key-pair sfk_/
   );
   assert.doesNotMatch(text.stdout, /PRIVATE KEY/);
   assert.equal(creates().length, 0);
@@ -1393,7 +1393,7 @@ test('gcp --print-commands sends only the project, from --project or GOOGLE_CLOU
   );
   assert.match(
     text.stdout,
-    /^# Then connect:\n# struct connect gcp --project acme-prod-123 --key-file struct-agent-key\.json$/m
+    /^# Then connect:\n# struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect gcp --project acme-prod-123 --key-file struct-agent-key\.json$/m
   );
   assert.doesNotMatch(text.stdout, /aws|external_id/i);
   const fromEnv = await connect(['gcp', '--print-commands'], {

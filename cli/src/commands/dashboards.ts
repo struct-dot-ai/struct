@@ -40,6 +40,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 export const DASHBOARD_VISIBILITIES = ['team', 'private'] as const;
@@ -81,7 +82,7 @@ export interface DashboardsDeleteOptions {
 function dashboardId(value: string): string {
   if (!DASHBOARD_ID.test(value)) {
     throw usageError(
-      'Not a dashboard id or slug. Run `struct dashboards list` to find one.',
+      `Not a dashboard id or slug. Run \`${terminalCommand()} dashboards list\` to find one.`,
       'invalid_id'
     );
   }
@@ -187,7 +188,7 @@ function nextListCommand(
   cursor: string
 ): string {
   return [
-    'struct dashboards list',
+    `${selectedCommand()} dashboards list`,
     ...(params.search ? [`--search ${shellArg(params.search)}`] : []),
     ...(params.folder ? [`--folder ${shellArg(params.folder)}`] : []),
     ...(params.visibility ? [`--visibility ${params.visibility}`] : []),
@@ -342,14 +343,14 @@ function printSave(outcome: DashboardSaveResult, created: boolean): void {
 }
 
 export async function dashboardsCreateCommand(options: DashboardsCreateOptions): Promise<void> {
-  const document = await readDocument(options.file, 'struct dashboards create');
+  const document = await readDocument(options.file, `${terminalCommand()} dashboards create`);
   const dryRun = options.dryRun === true;
   const credential = await resolveCredential();
   const outcome = await save(
     (request) => createDashboard({ document, dryRun }, request),
     credential,
     dryRun,
-    'check with `struct dashboards list`'
+    `check with \`${terminalCommand()} dashboards list\``
   );
   printSave(outcome, true);
 }
@@ -367,17 +368,17 @@ export async function dashboardsUpdateCommand(
   );
   if (expectedVersion === undefined) {
     throw usageError(
-      '--expected-version is required: the latest version you reviewed (`struct dashboards get <id> --json` shows it).'
+      `--expected-version is required: the latest version you reviewed (\`${terminalCommand()} dashboards get <id> --json\` shows it).`
     );
   }
-  const document = await readDocument(options.file, 'struct dashboards update');
+  const document = await readDocument(options.file, `${terminalCommand()} dashboards update`);
   const dryRun = options.dryRun === true;
   const credential = await resolveCredential();
   const outcome = await save(
     (request) => updateDashboard(target, { document, expectedVersion, dryRun }, request),
     credential,
     dryRun,
-    `check with \`struct dashboards get ${target} --json\``
+    `check with \`${terminalCommand()} dashboards get ${target} --json\``
   );
   printSave(outcome, false);
 }
@@ -412,7 +413,7 @@ export async function dashboardsDeleteCommand(
   );
   result(
     deleted,
-    `Deleted "${plainText(deleted.title)}" (${deleted.id}). Restore it within 30 days with \`struct dashboards restore ${deleted.id}\`.`
+    `Deleted "${plainText(deleted.title)}" (${deleted.id}). Restore it within 30 days with \`${selectedCommand()} dashboards restore ${deleted.id}\`.`
   );
 }
 

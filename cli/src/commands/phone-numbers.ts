@@ -25,6 +25,7 @@ import {
 } from '../generated/cloud.js';
 import { ApiError } from '../api/errors.js';
 import { CliError, info, isJsonOutput, plainText, result, shellArg } from '../cli/runtime.js';
+import { selectedCommand, terminalCommand } from '../config/target.js';
 import { resolveCredential } from '../observability/edition.js';
 import { call, table } from './monitors.js';
 
@@ -90,7 +91,9 @@ export async function phoneNumbersListCommand(
     return;
   }
   if (response.phoneNumbers.length === 0) {
-    info('No verified phone numbers yet. Add one with `struct phone-numbers add +14155550100`.');
+    info(
+      `No verified phone numbers yet. Add one with \`${selectedCommand()} phone-numbers add +14155550100\`.`
+    );
     return;
   }
   result(
@@ -147,7 +150,7 @@ export async function phoneNumbersAddCommand(
   const sent = plainText(started.phoneNumber);
   result(
     started,
-    `Code sent to ${sent}. Run: struct phone-numbers verify ${shellArg(sent)} --code <code>`
+    `Code sent to ${sent}. Run: ${selectedCommand()} phone-numbers verify ${shellArg(sent)} --code <code>`
   );
 }
 
@@ -192,7 +195,7 @@ export async function phoneNumbersRemoveCommand(number: string): Promise<void> {
     if (error instanceof ApiError && error.status === 404 && error.detail !== 'Not found') {
       throw new CliError(
         'phone_number_not_found',
-        `${plainText(phoneNumber)} is not one of your phone numbers (see \`struct phone-numbers list\`); nothing was removed.`
+        `${plainText(phoneNumber)} is not one of your phone numbers (see \`${terminalCommand()} phone-numbers list\`); nothing was removed.`
       );
     }
     throw error;
@@ -231,7 +234,7 @@ export async function phoneNumbersPendingCommand(): Promise<void> {
     ])
   );
   info(
-    'Each link is in --json output, or run `struct phone-numbers add <number> --for <email>` again.'
+    `Each link is in --json output, or run \`${selectedCommand()} phone-numbers add <number> --for <email>\` again.`
   );
 }
 
