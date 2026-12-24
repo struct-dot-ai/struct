@@ -14,7 +14,7 @@ For onboarding, investigations, Observations and monitoring, follow the [struct-
 If using the [CLI](https://docs.struct.ai/reference/cli.md):
 
 - **6.1.0:** Run `struct whoami --json`. There is no `profile` command.
-- **7:** Run `struct profile show` first. Confirm `cloud` and the intended API address, then run `struct whoami --json`. For a named profile, keep it on every command, including `struct --profile work profile show` and `struct --profile work whoami --json`.
+- **7:** Run `struct profile show` first. Confirm `cloud` and the intended API address, then run `struct whoami --json`. For a named profile, make sure every command names it once, including `struct --profile work profile show` and `struct --profile work whoami --json`.
 
 Check the returned workspace before continuing. `STRUCT_TOKEN` overrides saved logins; check [token bindings](https://docs.struct.ai/reference/cli-automation.md#environment) before using it with CLI 7.
 
