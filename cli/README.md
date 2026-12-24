@@ -126,6 +126,10 @@ Recovery commands include the selected profile or the custom server and mode. Fo
 If a new Cloud profile uses a separate observability server, the retry command includes
 `STRUCT_OBSERVABILITY_API_URL` until login saves both server addresses.
 
+Commands inside `--json` output also name the selected profile, or the custom server and mode.
+Run `verification.argv`, which `struct observations publish` and `stop` return, as given. Don't
+pick out its words by position, or add `--profile`, `--mode` or `--server` again, which exits 2.
+
 In the default Cloud profile, `struct logout` and `struct logout --all` also check for earlier
 single-login files (`~/.struct/config.json` and `~/.struct/mcp-config.json`). Only recognized
 Cloud logins for the selected origin are revoked and removed. A failed revocation exits 1 even

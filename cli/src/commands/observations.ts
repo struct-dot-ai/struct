@@ -45,6 +45,7 @@ import {
 } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand, selectedWords } from '../config/target.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { checkRoot, checkTree } from '../observations/check.js';
 import { sinceSeconds } from './telemetry.js';
@@ -66,7 +67,7 @@ type ObservationPreview = Cloud.ObservationPreview | Core.ObservationPreview;
 type StoppedObservationPreview = Cloud.StoppedObservationPreview | Core.StoppedObservationPreview;
 type ObservationPreviewList = Cloud.ObservationPreviewList | Core.ObservationPreviewList;
 
-const COMMAND = 'struct observations';
+const COMMAND = `${selectedCommand()} observations`;
 type PageOptions = { cursor?: string; limit?: string };
 type DiffOptions = PageOptions & { observation?: string[] };
 type StatusOptions = PageOptions & {
@@ -355,7 +356,7 @@ function overlayChangeText(
 // Keep the read explicit. A transient read failure must never obscure a successful write.
 function verificationArgs(receipt: ObservationPublication) {
   return [
-    'struct',
+    ...selectedWords(),
     'observations',
     'verify',
     receipt.scopeId,
@@ -368,13 +369,17 @@ function verificationArgs(receipt: ObservationPublication) {
 }
 
 function publicationResult(receipt: ObservationPublication) {
+  const argv = verificationArgs(receipt);
+  // Only the default Cloud login gets arguments that name no server.
+  const access = argv[1].startsWith('--')
+    ? 'Run argv as given: it already names the server. If this run used STRUCT_TOKEN, set it and its STRUCT_TOKEN_* variables again.'
+    : 'Use the same server and login.';
   return {
     ...receipt,
     verification: {
-      argv: verificationArgs(receipt),
+      argv,
       scope: 'current',
-      guidance:
-        'Use the same server and login. Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.',
+      guidance: `${access} Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.`,
     },
   };
 }

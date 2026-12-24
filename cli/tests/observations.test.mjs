@@ -195,7 +195,7 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   const published = await run(['publish', 'draft-1']);
   assert.equal(calls.length, 1);
   const { argv } = published.data.verification;
-  assert.deepEqual(argv, ['struct', 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
+  assert.deepEqual(argv, ['struct', '--mode', 'cloud', '--server', server.origin(), 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
   const checked = await runCli(argv.slice(1), { home, server: server.origin(), env: { STRUCT_TOKEN: 'at-test' } });
   assert.equal(checked.code, 0, checked.stderr);
   assert.deepEqual(calls.map(({method}) => method), ['POST', 'GET', 'GET']);
@@ -209,11 +209,11 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   live.scope.headRevision = 3;
   live.observations[0].activationExpectation = 'awaiting_code';
   live.since = '2026-11-19T20:58:00.123101+01:00';
-  const superseded = await run(argv.slice(2, -1));
+  const superseded = await run(argv.slice(6, -1));
   assert.equal(superseded.data.publicationComparison.matchesHead, false);
   assert.equal(superseded.data.observations[0].activationExpectation, 'awaiting_code');
   assert.equal(superseded.data.publicationComparison.windowStartsAfterPublication, true);
-  const text = await run(argv.slice(2, -1), { json: false });
+  const text = await run(argv.slice(6, -1), { json: false });
   assert.match(text.stdout, /head changed/);
   assert.match(text.stdout, /old: no newer trace or log confirmed/);
   assert.match(text.stdout, /metric: no newer trace or log confirmed/);
@@ -289,13 +289,13 @@ test(`stop preserves its draft for recovery after a ${failure} publication respo
   assert.equal(output.code, 1);
   assert.equal(output.data.error.code, expectedCode);
   assert.equal(output.data.error.draftId, 'draft-1');
-  assert.match(output.data.error.message, /struct observations publish draft-1/);
+  assert.match(output.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations publish draft-1/);
   assert.equal(calls.length, 3); // No automatic redraft, rebase or publication retry.
   const recovered = await run(['publish', output.data.error.draftId]);
   assert.equal(recovered.code, 0);
   const { verification, ...original } = recovered.data;
   assert.deepEqual(original, receipt);
-  assert.deepEqual(verification.argv.slice(0, 4), ['struct', 'observations', 'verify', 'scope-1']);
+  assert.deepEqual(verification.argv.slice(5, 8), ['observations', 'verify', 'scope-1']);
   assert.equal(calls.filter((call) => call.path.endsWith('/drafts')).length, 1);
 });
 }
@@ -441,7 +441,7 @@ test('diff counts the whole draft and reads named observations field by field wi
   const list = await run(['diff', 'draft-1'], { json: false });
   assert.equal(list.code, 0, list.stderr);
   assert.match(list.stdout, /Whole draft: 2 added, 1 changed, 0 removed\./);
-  assert.match(list.stdout, /Field changes \(at most 50 observations a call\): struct observations diff draft-1 --observation <observation-id>/);
+  assert.match(list.stdout, /Field changes \(at most 50 observations a call\): struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations diff draft-1 --observation <observation-id>/);
   const detail = await run(['diff', 'draft-1', '--observation', 'job', '--observation', 'not.in.draft']);
   assert.equal(detail.code, 0, detail.stderr);
   assert.deepEqual(detail.data.missing, ['not.in.draft']);
@@ -677,7 +677,7 @@ test('history lists one page across the workspace or a scope and keeps its filte
   const text = await run(['history', '--limit', '2'], { json: false });
   assert.match(text.stdout, /revision 14 checkout \/ production overlay debug by mcp_client\/mcp user_1 \(Claude Code, self-declared\); addObservation 2/);
   assert.match(text.stdout, /draft draft-1, unpublished checkout \/ production baseline by person\/web user_2; addObservation 1/);
-  assert.match(text.stdout, /More: struct observations history --cursor next-1 --limit 2/);
+  assert.match(text.stdout, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations history --cursor next-1 --limit 2/);
 
   const scoped = await run(['history', 'scope-1', '--drafts', '--cursor', 'c-1']);
   assert.equal(scoped.code, 0, scoped.stderr);
@@ -790,7 +790,7 @@ test('previews lists running previews and preview-stop ends one, idempotently', 
   const ended = await run(['preview-stop', 'preview-draft-1-1'], { json: false });
   assert.equal(ended.code, 0, ended.stderr);
   assert.match(ended.stdout, /Stopped preview preview-draft-1-1; SDKs remove it on a poll after the configuration is ready\./);
-  assert.match(ended.stdout, /Check whether its counts are final after 2026-11-24T10:07:00Z: struct observations preview-status preview-draft-1-1/);
+  assert.match(ended.stdout, /Check whether its counts are final after 2026-11-24T10:07:00Z: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations preview-status preview-draft-1-1/);
   answer = { ...stopped, publication: null };
   assert.match((await run(['preview-stop', 'preview-draft-1-1'], { json: false })).stdout,
     /Preview preview-draft-1-1 had already ended; nothing was published\./);
