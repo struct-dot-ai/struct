@@ -37,10 +37,12 @@ Auto-applied by ``struct.init()`` when the ``mcp`` package is installed.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
 import logging
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Generator, Optional
 
 from opentelemetry import propagate, trace
@@ -66,6 +68,20 @@ _MAX_TOOL_CONTENT = 8192
 _request_id_wrappers: list[tuple[Any, str, Any]] = []
 
 
+class _Call:
+    """A tool call under way: its span, and the MCP 2 dispatcher that sends it."""
+
+    def __init__(self, span: trace.Span) -> None:
+        self.span = span
+        self.dispatcher: Any = None
+
+
+# The tool call under way in this context, for the request id MCP 2 gives it.
+_call: ContextVar[Optional[_Call]] = ContextVar("struct_mcp_call", default=None)
+# The method of the request MCP 2's in-process dispatcher is handling in this context.
+_in_process_method: ContextVar[Any] = ContextVar("struct_mcp_in_process_method", default=None)
+
+
 def patch(sdk: StructSDK) -> None:
     """Patch ``ClientSession.call_tool``. Raises ImportError if mcp is not installed."""
     from mcp.client.session import ClientSession
@@ -80,64 +96,85 @@ def patch(sdk: StructSDK) -> None:
 
 
 def _record_allocated_request_id(request_id: Any) -> None:
-    """Copy an allocated id onto our current call span, never a host span.
+    """Put the id of this context's tool call on its span. If client middleware
+    sends the call again, the last id stays: its request got the answer."""
+    call = _call.get()
+    if call is None or not call.span.is_recording():
+        return
+    if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+        call.span.set_attribute("jsonrpc.request.id", str(request_id))
 
-    Only the first request belongs to this call; result validation can issue
-    a later ``list_tools`` request before ``call_tool`` returns.
-    """
-    if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
-        return
-    span = trace.get_current_span()
-    scope = getattr(span, "instrumentation_scope", None)
-    if getattr(scope, "name", None) not in (_TRACER_NAME, "struct-sdk"):
-        return
-    attrs = getattr(span, "attributes", None) or {}
-    if not span.is_recording() or attrs.get("mcp.method.name") != _METHOD or "jsonrpc.request.id" in attrs:
-        return
-    span.set_attribute("jsonrpc.request.id", str(request_id))
+
+def _sent_by(dispatcher: Any) -> bool:
+    """Whether ``dispatcher`` sends this context's tool call: the first one to send
+    a call does. An in-process server's tool runs in the same context, and the
+    calls it passes on to other servers go through theirs."""
+    call = _call.get()
+    if call is None:
+        return False
+    if call.dispatcher is None:
+        call.dispatcher = dispatcher
+    return call.dispatcher is dispatcher
 
 
 def _patch_mcp2_request_ids() -> None:
-    """Observe MCP 2's allocation boundaries without predicting or changing ids.
+    """Observe the id MCP 2 gives each tool call, without predicting or changing it.
 
-    The network dispatcher supplies the actual wire id to its native tracing
-    helper before that helper attaches a child span. Direct dispatch supplies
-    its allocated id when creating the request context, after readiness awaits.
+    A network dispatcher writes the id on the call's JSON-RPC message. The
+    in-process one sends no message: it makes a context with the id right after
+    it is asked to dispatch the call. Other requests sent during the call, such
+    as a ``tools/list``, have ids of their own.
     """
     try:
-        from mcp.shared import (  # type: ignore[attr-defined]  # MCP 2.x only
-            direct_dispatcher,
-            jsonrpc_dispatcher,
-        )
+        from mcp.shared.direct_dispatcher import DirectDispatcher
+        from mcp.shared.jsonrpc_dispatcher import JSONRPCDispatcher
     except ImportError:  # MCP 1.x has a session-local counter instead.
         return
 
-    native_span = jsonrpc_dispatcher.otel_span
+    def on_write(dispatcher: Any, message: Any, *_args: Any, **_kwargs: Any) -> None:
+        if getattr(message, "method", None) == _METHOD and _sent_by(dispatcher):
+            _record_allocated_request_id(message.id)
 
-    @functools.wraps(native_span)
-    def with_request_id(*args: Any, **kwargs: Any) -> Any:
-        def record() -> None:
-            attrs = kwargs.get("attributes") or {}
-            if attrs.get("mcp.method.name") == _METHOD:
-                _record_allocated_request_id(attrs.get("jsonrpc.request.id"))
+    def on_dispatch(_dispatcher: Any, method: Any, *_args: Any, **_kwargs: Any) -> None:
+        _in_process_method.set(method)
 
-        _contain(record, site="mcp.request_id.network")
-        return native_span(*args, **kwargs)
+    def on_make_context(
+        dispatcher: Any, on_progress: Any = None, request_id: Any = None, *_args: Any, **_kwargs: Any
+    ) -> None:
+        # A notification has no id.
+        if request_id is not None and _in_process_method.get() == _METHOD and _sent_by(dispatcher):
+            _record_allocated_request_id(request_id)
 
-    make_context = direct_dispatcher.DirectDispatcher._make_context
+    _observe(JSONRPCDispatcher, "_write", on_write)
+    _observe(DirectDispatcher, "_dispatch_request", on_dispatch)
+    _observe(DirectDispatcher, "_make_context", on_make_context)
 
-    @functools.wraps(make_context)
-    def with_context_id(*args: Any, **kwargs: Any) -> Any:
-        result = make_context(*args, **kwargs)
-        _contain(lambda: _record_allocated_request_id(result.request_id), site="mcp.request_id.direct")
-        return result
 
-    for owner, name, original, wrapped in (
-        (jsonrpc_dispatcher, "otel_span", native_span, with_request_id),
-        (direct_dispatcher.DirectDispatcher, "_make_context", make_context, with_context_id),
-    ):
-        setattr(owner, name, wrapped)
-        _request_id_wrappers.append((owner, name, original))
+def _observe(owner: Any, name: str, observer: Any) -> None:
+    """Show ``observer`` each ``owner.name`` call, then make the call as it was."""
+    original = getattr(owner, name, None)
+    if original is None:
+        logger.debug("mcp has no %s.%s to read request ids from", owner.__name__, name)
+        return
+
+    @functools.wraps(original)
+    def observed(self: Any, *args: Any, **kwargs: Any) -> Any:
+        _contain(lambda: observer(self, *args, **kwargs), site=f"mcp.request_id.{name}")
+        return original(self, *args, **kwargs)
+
+    setattr(owner, name, observed)
+    _request_id_wrappers.append((owner, name, original))
+
+
+@contextlib.contextmanager
+def _call_recorded_on(span: trace.Span) -> Generator[None, None, None]:
+    """``span`` gets the request id of the call made in this block."""
+    token = _call.set(_Call(span))
+    try:
+        yield
+    finally:
+        # An abandoned call can be finalized in another context, which refuses the token.
+        _contain(lambda: _call.reset(token), site="mcp.request_id.reset")
 
 
 def _accepts_meta(call_tool: Any) -> bool:
@@ -207,7 +244,8 @@ def _call_tool_telemetry(
 
         _safe(enrich, site="mcp.call_tool.enrich")
         try:
-            result = yield f, args, propagated(outer)
+            with _call_recorded_on(outer):
+                result = yield f, args, propagated(outer)
         except Exception as e:
             exc = e  # ``except ... as e`` unbinds ``e`` before the closure runs
 
@@ -238,7 +276,8 @@ def _call_tool_telemetry(
 
         _safe(lambda: _set_request_attrs(span, sdk, name, arguments, session), site="mcp.call_tool.request_attrs")
         try:
-            result = yield f, args, propagated(span)
+            with _call_recorded_on(span):
+                result = yield f, args, propagated(span)
         except Exception as e:
             # Snapshot outside the lambdas (``except ... as e`` unbinds ``e``).
             # These run on the host's error path, and stringifying a hostile

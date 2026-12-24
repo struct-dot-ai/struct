@@ -277,6 +277,83 @@ async def test_the_wire_request_id_is_recorded(
     assert len(recorded) == 3
 
 
+async def _stdio_request_ids(exporter: _InMemorySpanExporter) -> tuple[list[Any], list[str]]:
+    """The ids on Struct's spans for two calls to a stdio server, and the ids it received."""
+    received = [r["request_id"] for r in await _stdio_round_trip()]
+    spans = [s for s in exporter.get_finished_spans() if s.name == "tools/call echo_meta"]
+    return [s.attributes.get("jsonrpc.request.id") for s in spans], received
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
+async def test_the_request_id_does_not_come_through_mcps_own_tracing(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dispatcher's tracing helper carried the id until mcp 2.4.0 replaced it."""
+    import mcp.shared._otel as mcp_otel
+    from mcp.shared import jsonrpc_dispatcher
+
+    make_sdk()
+    monkeypatch.setattr(jsonrpc_dispatcher, "otel_span", mcp_otel.otel_span, raising=False)
+    recorded, received = await _stdio_request_ids(span_exporter)
+    assert recorded == received
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x has no client middleware")
+async def test_the_request_id_is_the_one_that_was_answered(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """From mcp 2.4.0 client middleware can send other requests during a call, and
+    the call itself again."""
+    from mcp.client.session import ClientSession
+
+    call_tool = ClientSession.call_tool
+
+    async def list_then_call_twice(self: Any, *args: Any, **kwargs: Any) -> Any:
+        await self.list_tools()
+        await call_tool(self, *args, **kwargs)
+        return await call_tool(self, *args, **kwargs)
+
+    monkeypatch.setattr(ClientSession, "call_tool", list_then_call_twice)
+    make_sdk()
+    async with weather.session() as session:
+        await session.call_tool("get_weather", {"city": "Paris"})
+    in_process = _one(span_exporter, "tools/call get_weather")
+    assert in_process.attributes["jsonrpc.request.id"] == weather.request_ids["Paris"]
+
+    recorded, received = await _stdio_request_ids(span_exporter)
+    assert recorded == received
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_MAJOR < 2, reason="mcp 1.x allocates ids from the session's counter")
+async def test_the_request_id_is_not_one_from_a_call_the_tool_passes_on(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, weather: _Weather
+) -> None:
+    """An in-process server's tool runs in the caller's context. Struct gives a
+    call sent with ``send_request`` no span of its own."""
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult
+
+    gateway = _Weather()
+
+    @gateway.server.tool()
+    async def forward(city: str, ctx: Context) -> str:
+        """Pass the call on to another server, twice."""
+        gateway.request_ids[city] = str(ctx.request_context.request_id)
+        params = CallToolRequestParams(name="get_weather", arguments={"city": city})
+        for _ in range(2):
+            await other.send_request(CallToolRequest(params=params), CallToolResult)
+        return city
+
+    make_sdk()
+    async with weather.session() as other, gateway.session() as session:
+        await session.call_tool("forward", {"city": "Paris"})
+    span = _one(span_exporter, "tools/call forward")
+    assert span.attributes["jsonrpc.request.id"] == gateway.request_ids["Paris"]
+    assert weather.request_ids["Paris"] != gateway.request_ids["Paris"]
+
+
 # ---------------------------------------------------------------------------
 # Trace context in params._meta
 # ---------------------------------------------------------------------------
