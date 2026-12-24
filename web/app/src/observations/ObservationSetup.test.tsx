@@ -100,7 +100,9 @@ it('narrows a populated list through Services and the full code point tree befor
 
   fireEvent.click(screen.getByRole('button', { name: 'Add observation' }));
   const panel = await screen.findByRole('dialog', { name: 'Add an observation' });
-  expect(panel).toHaveTextContent(`struct login --server ${window.location.origin}`);
+  expect(panel).toHaveTextContent(
+    `struct login --profile local --mode self-hosted --server ${window.location.origin}`
+  );
   expect(panel).toHaveTextContent('signed-in Struct CLI');
   expect(within(panel).queryByRole('link')).toBeNull();
   fireEvent.click(within(panel).getByRole('button', { name: 'Copy the prompt' }));
@@ -112,10 +114,10 @@ it('narrows a populated list through Services and the full code point tree befor
   expect(write).toHaveBeenNthCalledWith(
     2,
     [
-      'struct observations guide',
-      'struct observations draft --file draft.json --document observations.json',
-      'struct observations preview <draft-id> --for 5m',
-      'struct observations publish <draft-id>',
+      'struct --profile local observations guide',
+      'struct --profile local observations draft --file draft.json --document observations.json',
+      'struct --profile local observations preview <draft-id> --for 5m',
+      'struct --profile local observations publish <draft-id>',
     ].join('\n')
   );
   expect(write).toHaveBeenCalledTimes(2);
@@ -130,7 +132,7 @@ it('offers setup on an empty catalog without treating an opaque origin as a serv
   expect(await screen.findByText('No observations yet')).toBeVisible();
   fireEvent.click(screen.getByRole('button', { name: 'Add observation' }));
   const panel = await screen.findByRole('dialog', { name: 'Add an observation' });
-  expect(panel).toHaveTextContent('struct login --server <url>');
+  expect(panel).toHaveTextContent('struct login --profile local --mode self-hosted --server <url>');
   expect(panel).toHaveTextContent('Add a Struct observation. I want to see');
 });
 

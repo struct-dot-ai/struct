@@ -6,12 +6,15 @@ import { agentPrompt } from './listFilters';
 import { useObservations } from './source';
 import type { CodePick } from './listFilters';
 
-const CLI_STEPS = [
-  'struct observations guide',
-  'struct observations draft --file draft.json --document observations.json',
-  'struct observations preview <draft-id> --for 5m',
-  'struct observations publish <draft-id>',
-].join('\n');
+/** A self-hosted server is a named CLI profile; without one the CLI talks to Struct Cloud. */
+function cliSteps(cli: string) {
+  return [
+    `${cli} observations guide`,
+    `${cli} observations draft --file draft.json --document observations.json`,
+    `${cli} observations preview <draft-id> --for 5m`,
+    `${cli} observations publish <draft-id>`,
+  ].join('\n');
+}
 
 function Way({ title, text, code }: { title: string; text?: string; code: string }) {
   return (
@@ -81,9 +84,9 @@ export function AddObservationPanel({
           text={
             setup === 'connected'
               ? undefined
-              : `If needed, sign in first with a key that can publish observations: struct login --server ${setup.server}`
+              : `If needed, sign in first with a key that can publish observations: struct login --profile local --mode self-hosted --server ${setup.server}`
           }
-          code={CLI_STEPS}
+          code={cliSteps(setup === 'connected' ? 'struct' : 'struct --profile local')}
         />
       </PopoverContent>
     </Popover>
