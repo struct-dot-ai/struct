@@ -255,6 +255,17 @@ See the test `an init() that starts no Observations (%s) loads none of the runti
 
 Verified by: [lazy-runtime.test.ts](../../sdks/node/test/observations/lazy-runtime.test.ts)
 
+## SDK-TS-77 — A traced copy of the app still starts Observations
+
+Next.js standalone output holds only the files a tracer can follow from the app's code. Keep every
+runtime module reachable through a literal `import`, `import()` or `require`. The tracer that webpack
+builds use in Next.js 15.0 to 16.2 does not follow `createRequire()`, which the ESM build uses to load
+the runtime. `load.ts` therefore also names `start.js` in an `import()` it never calls.
+
+See the test `a traced copy of the %s build starts Observations`.
+
+Verified by: [traced-runtime.test.ts](../../sdks/node/test/observations/traced-runtime.test.ts)
+
 ## SDK-TS-64 — An explicit reader selects the Observation host context
 
 Use active OpenTelemetry context by default. A configured reader is authoritative. Missing,
