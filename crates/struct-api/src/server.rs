@@ -755,6 +755,37 @@ mod tests {
         assert_eq!(other.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[tokio::test]
+    async fn an_elsewhere_route_never_polls_its_body() {
+        let contract = crate::contract::sample(serde_json::json!({"method": "POST"})).unwrap();
+        let table = Box::leak(Box::new(RouteTable::of(Box::leak(Box::new(contract)))));
+        let limits = Limits {
+            request_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let router = router_on(table, Unavailable, limits);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = polls.clone();
+        // A JSON body that never finishes: reading it would wait for the time limit.
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
+        }));
+        let request = Request::post("/api/things/reserved")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, "100")
+            .body(body)
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, ApiError::not_available().body());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn a_rest_of_path_route_takes_every_segment_left() {
         let table = sample_table();
