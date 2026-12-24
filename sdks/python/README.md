@@ -109,7 +109,7 @@ For JavaScript and TypeScript services, see
 
 | Library | Span type | Notes |
 |---|---|---|
-| `anthropic` | `chat {model}` | Cache-token accounting; streaming chats with tool-use reconstruction. Bedrock and Vertex variants supported if installed. One span per call, also with `anthropic` 1.14.0 and later, which makes its own. See [Anthropic SDK](#anthropic-sdk-raw). |
+| `anthropic` | `chat {model}` | Cache-token accounting; streaming chats with tool-use reconstruction. Bedrock and Vertex variants supported if installed. `anthropic` 1.14.0 and later also makes its own span for each call. See [Anthropic SDK](#anthropic-sdk-raw). |
 | `openai` (Responses and Chat Completions) | `chat {model}` | `responses.create` and `chat.completions.create` on sync and async clients, streaming or not, including the `.stream()` helpers (Azure and OpenAI-compatible clients such as vLLM, Groq, DeepSeek and xAI included). Raw `create(stream=True)` spans end exactly once on exhaustion, `close()`, `with` exit, error, cancellation or garbage collection; every loop over a stream shares one iteration (LiteLLM starts one per chunk), so a `break` ends the span when it releases the stream. Helper streams that exit early end when the helper is released. Chat Completions streamed usage is recorded when you pass `stream_options={"include_usage": True}`; Responses records terminal usage without that option. The SDK never changes your request. Cached-token accounting from the usage details. Message-content capture at parity with the Anthropic integration: in event modes, one `gen_ai.client.inference.operation.details` record per call (one output message per choice; for a stream, written when the stream ends); in span modes, `gen_ai.input.messages` / `gen_ai.output.messages` on the span. Reasoning items are skipped (`encrypted_content` is never emitted). Non-streaming `chat.completions.parse()` and the older `beta.chat.completions.parse()` entry point are traced on sync and async clients, including Azure. `responses.parse()` is not traced. |
 | `pydantic_ai` | `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}` | pydantic-ai's own instrumentation, turned on with the tracer provider Struct's GenAI spans use. See [pydantic-ai](#pydantic-ai). |
 | `agents` (OpenAI Agents SDK) | `invoke_agent {workflow}`, `invoke_agent {agent}`, `chat {model}`, `execute_tool {tool}` | A `TracingProcessor` added next to the host's: every run, agent, model call (Responses, Chat Completions and LiteLLM models, streamed or not), function tool and handoff. See [OpenAI Agents SDK](#openai-agents-sdk). |
@@ -485,6 +485,11 @@ both have ended. For a stream read through `with_raw_response`, that is when
 your app has read it. Your other OpenTelemetry exporters still receive both
 spans. In [full-app mode](#full-app-mode), a call Struct doesn't trace, such as
 `messages.parse()`, arrives as the package's `anthropic.messages.create` span.
+
+Up to `struct-sdk` 0.5.35, full-app mode sends Struct both spans, so the call
+and its input, output and cache-read tokens count twice. If you can't upgrade,
+add `span.name != 'anthropic.messages.create'` to your queries. That also leaves
+out the calls that Struct doesn't trace.
 
 If you turned on the package's own recording of prompts and answers
 (`ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE=content`), set
