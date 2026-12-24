@@ -137,6 +137,7 @@ See the tests `test_instrumentation_options_disable_a_library`,
 `test_a_warnings_hook_that_exits_costs_only_the_hint`,
 `test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone`,
 `test_the_hint_is_printed_exactly_when_python_would_print_it`,
+`test_a_log_that_captures_warnings_gets_the_hint`,
 `test_a_stream_the_app_put_in_stderr_gets_the_hint` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
 
