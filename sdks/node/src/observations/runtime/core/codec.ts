@@ -27,7 +27,7 @@ const bigWord = new BigUint64Array(1);
 const bigBytes = new Uint8Array(bigWord.buffer);
 float[0] = 1;
 /** Typed arrays use the platform's byte order; the format is little-endian. */
-const LITTLE = floatBytes[7] === 0x3f;
+export const LITTLE = floatBytes[7] === 0x3f;
 
 /** A definition-table entry: what was true when its records were captured. */
 export interface Entry {
@@ -52,6 +52,15 @@ export function addOwners(owners: SavedSet<string>, entry: Entry): void {
   for (let i = 0; i < entry.observations.length; i++) owners.add(entry.observations[i]);
 }
 
+/** Values or links a worker thread already wrote as this format writes them. */
+export class Encoded {
+  constructor(
+    readonly bytes: Uint8Array,
+    readonly at: number,
+    readonly count: number
+  ) {}
+}
+
 /** How many of a batch's records each definition has, so a lost batch is counted record by record. */
 export type BatchContents = readonly { readonly entry: Entry; readonly count: number }[];
 
@@ -62,7 +71,7 @@ export class EventRecord {
     readonly traceId: string | null,
     readonly spanId: string | null,
     readonly flags: number,
-    readonly values: readonly unknown[],
+    readonly values: readonly unknown[] | Encoded,
     readonly enclosing: SharedSpanIds | null = null
   ) {}
 }
@@ -109,6 +118,14 @@ export interface Contribution {
   links?: SpanLink[];
 }
 
+/** A contribution a worker thread encoded. */
+export interface EncodedContribution {
+  entry: Entry;
+  completion: number;
+  values: Encoded;
+  links: Encoded;
+}
+
 export interface SpanLink {
   traceId: Uint8Array;
   spanId: Uint8Array;
@@ -134,7 +151,7 @@ export class SpanRecord {
     /** OTLP's status code: 0 unset, 1 ok, 2 error, and an error's message. */
     readonly statusCode: number,
     readonly statusMessage: string,
-    readonly contributions: readonly Contribution[],
+    readonly contributions: readonly (Contribution | EncodedContribution)[],
     readonly ids: SharedSpanIds | null = null,
     readonly traceState = ''
   ) {}
@@ -605,7 +622,7 @@ function timeOf(record: BatchRecord): number {
   return record instanceof SpanRecord ? record.start : record.time;
 }
 
-function writeEntry(out: Writer, entry: Entry): void {
+export function writeEntry(out: Writer, entry: Entry): void {
   out.raw(entry.id, 32);
   out.u8(entry.kind);
   out.varint(entry.signature.length);
@@ -686,23 +703,7 @@ function writeRecord(
     out.u8(record.statusCode);
     out.text(record.statusMessage);
     out.u8(record.completion);
-    const links = record.contributions[0].links;
-    out.varint(links?.length ?? 0);
-    if (links !== undefined) {
-      for (let l = 0; l < links.length; l++) {
-        const link = links[l];
-        out.raw(link.traceId, 16);
-        out.raw(link.spanId, 8);
-        out.text(link.traceState);
-        out.varint(link.flags);
-        out.varint(link.attributes.length);
-        for (let a = 0; a < link.attributes.length; a++) {
-          const attr = link.attributes[a];
-          out.text(attr.key);
-          scalar(out, attr.type, attr.value);
-        }
-      }
-    }
+    writeLinks(out, record.contributions[0].links);
     out.varint(record.contributions.length);
     for (let i = 0; i < record.contributions.length; i++) {
       const contribution = record.contributions[i];
@@ -743,9 +744,34 @@ function writeRecord(
   return KIND_METRIC;
 }
 
+export function writeLinks(out: Writer, links: readonly SpanLink[] | Encoded | undefined): void {
+  if (links instanceof Encoded) {
+    out.rawAt(links.bytes, links.at, links.count);
+    return;
+  }
+  out.varint(links?.length ?? 0);
+  if (links === undefined) return;
+  for (let l = 0; l < links.length; l++) {
+    const link = links[l];
+    out.raw(link.traceId, 16);
+    out.raw(link.spanId, 8);
+    out.text(link.traceState);
+    out.varint(link.flags);
+    out.varint(link.attributes.length);
+    for (let a = 0; a < link.attributes.length; a++) {
+      const attr = link.attributes[a];
+      out.text(attr.key);
+      scalar(out, attr.type, attr.value);
+    }
+  }
+}
 
 /** One state and value per signature entry; a value not of its entry's type is `type_mismatch`. */
-function fields(out: Writer, signature: readonly number[], values: readonly unknown[], cut: boolean): void {
+export function fields(out: Writer, signature: readonly number[], values: readonly unknown[] | Encoded, cut: boolean): void {
+  if (values instanceof Encoded) {
+    out.rawAt(values.bytes, values.at, values.count);
+    return;
+  }
   for (let i = 0; i < signature.length; i++) {
     const value = values[i];
     if (value instanceof Issue) {

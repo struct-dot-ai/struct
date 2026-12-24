@@ -179,6 +179,16 @@ export const saved = Object.freeze({
   // app can replace after the SDK loads.
   Uint8Array,
   Float64Array,
+  Int32Array,
+  // Memory shared with worker threads. Growable since V8 11, on every line Observations run on.
+  SharedArrayBuffer,
+  sharedLength: getterOf(SharedArrayBuffer.prototype, 'byteLength') as (this: unknown) => number,
+  sharedGrow: (SharedArrayBuffer.prototype as { grow?: (this: unknown, length: number) => void }).grow,
+  atomicsLoad: Atomics.load,
+  atomicsStore: Atomics.store,
+  atomicsAdd: Atomics.add,
+  atomicsExchange: Atomics.exchange,
+  atomicsCompareExchange: Atomics.compareExchange,
   typedArraySet: (Object.getPrototypeOf(Uint8Array.prototype) as { set: (array: ArrayLike<number>, offset?: number) => void }).set,
   // Unlike the constructors above, subarray consults constructor/Symbol.species; built-in tampering is unsupported.
   typedArraySubarray: (Object.getPrototypeOf(Uint8Array.prototype) as { subarray: (begin?: number, end?: number) => Uint8Array }).subarray,
