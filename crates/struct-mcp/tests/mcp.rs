@@ -282,6 +282,90 @@ async fn a_key_sees_and_calls_only_what_its_routes_let_it() {
     assert!(server.monitors.monitors().is_empty());
 }
 
+#[tokio::test]
+async fn the_query_tool_shows_documents_its_route_accepts_and_examples_the_guide_has() {
+    let server = Server::with_telemetry().await;
+    let key = server
+        .key(
+            "api-keys",
+            json!({"name": "telemetry", "scopes": ["telemetry:read"]}),
+        )
+        .await;
+    let (status, listed) = server.modern(&key, "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let tool = |name: &str| {
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+            .clone()
+    };
+    let query = tool("query_telemetry");
+
+    // Each example in the schema passes the route's checks as it is shown and is planned as a read
+    // (the empty store answers no read), and the route still refuses it without its kind, saying
+    // what to add.
+    let examples = query["inputSchema"]["examples"].as_array().unwrap();
+    assert!(!examples.is_empty());
+    for example in examples {
+        let ran = server.call(&key, "query_telemetry", example.clone()).await;
+        assert_eq!(ran["isError"], false, "{ran}");
+        assert_eq!(ran["structuredContent"]["ok"], true, "{example}: {ran}");
+        assert_eq!(ran["structuredContent"]["errors"], json!([]), "{ran}");
+        assert!(
+            ran["structuredContent"]["plan"]["queries"][0]["source"].is_string(),
+            "{ran}"
+        );
+
+        let mut without_kind = example.clone();
+        without_kind["document"]
+            .as_object_mut()
+            .unwrap()
+            .remove("kind");
+        let refused = server.call(&key, "query_telemetry", without_kind).await;
+        assert_eq!(refused["structuredContent"]["ok"], false, "{refused}");
+        assert!(
+            refused["structuredContent"]["errors"]
+                .to_string()
+                .contains("`kind` is missing"),
+            "{refused}"
+        );
+    }
+
+    // The worked examples the two tools name are ones the guide serves by topic.
+    let topic = &tool("condition_guide")["inputSchema"]["properties"]["topic"]["description"];
+    let named = format!("{} {topic}", query["description"]);
+    for name in [
+        "top_n",
+        "multi_output",
+        "paging",
+        "slo_burn",
+        "freshness",
+        "heartbeat",
+        "named_set",
+        "time_to_full",
+        "counter_rate",
+        "histogram",
+        "shift",
+        "per_entity",
+        "distribution",
+        "trace",
+        "each_new_row",
+    ] {
+        assert!(named.contains(name), "the tools don't name {name}");
+        let example = server
+            .call(&key, "condition_guide", json!({"topic": name}))
+            .await;
+        assert_eq!(example["structuredContent"]["example"], name, "{example}");
+        assert!(
+            example["structuredContent"]["text"].is_string(),
+            "{example}"
+        );
+    }
+}
+
 /// The Observation tools, as the hosted MCP server names them; `stop_observation` is not here.
 const OBSERVATION_TOOLS: [&str; 13] = [
     "diff_observations",

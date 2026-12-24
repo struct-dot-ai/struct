@@ -588,28 +588,76 @@ pub fn catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "query_telemetry",
             description: "Run a telemetry query: a Struct query document over traces, logs or \
-                metrics. condition_guide describes the document.",
+                metrics. The document needs \"kind\": \"query\", a range such as \
+                {\"last\": \"1h\"}, a result (scalar, table, time_series, raw, trace, trace_summary, \
+                distribution or fields) and its queries, each with a name and a signal. Write a \
+                traces or logs aggregation as a call: count(), rate(), count_distinct(user.id), \
+                avg(duration) or p95(duration); count() and rate() take no field. A metrics query \
+                takes a metric object instead. A time_series result needs a top-level step, such as \
+                \"5m\". With more than one query and no formula, set output to the name or names to \
+                return; a raw, trace_summary, distribution or fields result over more than one query \
+                needs output to name one query. condition_guide has the language and worked \
+                examples (top_n, multi_output, paging): call it with an example's name as topic for \
+                a complete document to adapt. describe_telemetry lists the field and metric names.",
             method: Method::POST,
             path: "/api/telemetry/query",
             query: &[],
             body: Body::Rest,
-            schema: object(
-                json!({"document": {"type": "object", "description": "The query document"}}),
-                &["document"],
-            ),
+            schema: json!({
+                "type": "object",
+                "properties": {"document": {"type": "object", "description":
+                    "The query document: {\"kind\": \"query\", \"range\": {\"last\": \"1h\"}, \
+                    \"result\": \"table\", \"queries\": [...]}. The route checks it, and each \
+                    refusal says how to fix it."}},
+                "required": ["document"],
+                "examples": [
+                    {"document": {
+                        "kind": "query",
+                        "range": {"last": "15m"},
+                        "result": "raw",
+                        "queries": [{
+                            "name": "errors",
+                            "signal": "logs",
+                            "filter": "severity_number >= 17",
+                            "select": ["timestamp", "service.name", "severity_text", "body"],
+                            "order": [{"by": "timestamp", "direction": "desc"}],
+                            "limit": 20
+                        }]
+                    }},
+                    {"document": {
+                        "kind": "query",
+                        "range": {"last": "1h"},
+                        "result": "time_series",
+                        "step": "5m",
+                        "queries": [{
+                            "name": "spans",
+                            "signal": "traces",
+                            "aggregation": "count()",
+                            "groupBy": ["service.name"]
+                        }]
+                    }}
+                ]
+            }),
             hints: READ,
             alternates: None,
         },
         ToolDef {
             name: "condition_guide",
-            description: "Read the guide to writing Struct conditions and queries: their fields, \
-                operators and examples. Read it before writing a monitor.",
+            description: "The Struct condition language: omit topic to read the guide for writing \
+                condition documents (monitors and queries over traces, logs and metrics) and the \
+                list of worked examples; pass topic for one worked example, a complete document \
+                with a note, to adapt. If your instructions already include the guide, only ask \
+                for examples.",
             method: Method::GET,
             path: "/api/telemetry/guide",
             query: &[("topic", "topic")],
             body: Body::None,
             schema: object(
-                json!({"topic": {"type": "string", "description": "One topic of the guide"}}),
+                json!({"topic": {"type": "string", "description":
+                    "A worked example's name (slo_burn, freshness, heartbeat, named_set, \
+                    time_to_full, counter_rate, histogram, shift, per_entity, top_n, paging, \
+                    multi_output, distribution, trace, each_new_row, ...). Omit it to read the \
+                    whole guide and the list of examples."}}),
                 &[],
             ),
             hints: READ,
