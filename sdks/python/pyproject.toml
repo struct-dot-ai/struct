@@ -257,7 +257,7 @@ openai2 = [
 ]
 # The Django suite (tests/test_django_settings.py): `uv run --no-default-groups
 # --group django pytest tests/test_django_settings.py`. With Django installed and
-# no settings named, every full-app init logs the Django hint, so Django stays out
+# no settings named, every full-app init shows the Django hint, so Django stays out
 # of the shared groups.
 django = [
     {include-group = "test"},

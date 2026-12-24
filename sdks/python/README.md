@@ -811,10 +811,12 @@ Django's instrumentor reads the app's settings when `init()` turns it on. Set
 example `DJANGO_SETTINGS_MODULE=mysite.settings python manage.py runserver`, or
 call `django.conf.settings.configure()` before `init()`. Django's generated
 `manage.py` and `wsgi.py` set the variable only once they run, after an `init()`
-placed above that line or a zero-code start. With neither, Struct leaves Django
-untraced so the app keeps its own settings, and logs one warning on the
-`struct_sdk.auto` logger. Setting the variable after `init()` does not turn
-Django tracing on; restart the process with it set.
+placed above that line or a zero-code start. With neither, from the next release
+Struct leaves Django untraced so the app keeps its own settings, and shows one
+`UserWarning` per process. Setting the variable after `init()` does not turn
+Django tracing on; restart the process with it set. If Django is installed but
+the app doesn't use it, add `django` to `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS`
+to stop the warning.
 
 | Signal | Coverage |
 |---|---|

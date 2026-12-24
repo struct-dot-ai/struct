@@ -4,13 +4,14 @@ OpenTelemetry's Django instrumentor reads the app's settings when it is turned o
 are not there yet, configures Django with empty settings. The app's own settings are then ignored
 and every request fails. Django's generated manage.py and wsgi.py name the settings module only
 once the app starts, after a zero-code start or an early struct.init() already ran, so Struct
-skips Django then and logs one WARNING saying how to fix it. Each test runs a real Django app in
-a fresh process; nothing leaves the machine.
+skips Django then and shows one UserWarning saying how to fix it: the app has usually not set up
+logging by then, so a log record would reach no one. Each test runs a real Django app in a fresh
+process; nothing leaves the machine.
 
 The module skips without Django. CI runs it in the `django` dependency group with
 STRUCT_DJANGO_REQUIRED=1, which turns the skip into a failure:
 `uv run --no-default-groups --group django pytest tests/test_django_settings.py`. Django stays out
-of the shared groups, where every other full-app test would log this hint.
+of the shared groups, where every other full-app test would show this hint.
 """
 
 from __future__ import annotations
@@ -31,10 +32,11 @@ from .test_full_app_mode import _QUIET_THIRD_PARTY_IMPORTS, _OtlpReceiver  # noq
 
 APP = Path(__file__).with_name("django_settings_app.py")
 HINT = (
-    "WARNING:struct_sdk.auto:Struct records no Django spans: DJANGO_SETTINGS_MODULE was not set "
-    "when Struct started, and turning on Django tracing then would replace the app's settings "
-    "with empty ones. Set DJANGO_SETTINGS_MODULE in the process environment before the app "
-    "starts."
+    "UserWarning: Struct records no Django spans in this process: DJANGO_SETTINGS_MODULE was not set "
+    "when Struct started, and turning on Django tracing then would replace the app's settings with "
+    "empty ones. Set DJANGO_SETTINGS_MODULE in the process environment before the app starts. If "
+    "this app doesn't use Django, add django to OTEL_PYTHON_DISABLED_INSTRUMENTATIONS to stop this "
+    "warning."
 )
 
 
@@ -70,16 +72,30 @@ def _django_spans(receiver: _OtlpReceiver) -> list[str]:
     return [s.name for s in receiver.spans if s.name.startswith("GET")]
 
 
+@pytest.mark.parametrize("log", ["0", "1"], ids=["no-logging", "logging-set-up"])
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
-def test_settings_the_app_names_after_struct_starts_are_kept(zero_code: bool) -> None:
+def test_settings_the_app_names_after_struct_starts_are_kept(zero_code: bool, log: str) -> None:
     receiver = _OtlpReceiver()
-    result = _run(receiver, zero_code=zero_code, STRUCT_LOG="1")
+    result = _run(receiver, zero_code=zero_code, STRUCT_LOG=log)
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert _django_spans(receiver) == []
+    lines = result.stderr.splitlines()
+    assert len([line for line in lines if line.endswith(HINT)]) == 1
+    assert result.stderr.count("Struct records no Django spans") == 1
+    assert "INFO:struct_sdk.auto:Auto-instrumented: django" not in lines
+
+
+@pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
+def test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init(zero_code: bool) -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=zero_code, STRUCT_LOG="1", PYTHONWARNINGS="error::UserWarning")
     assert _response(result) == {"status": 200, "body": "hello from django"}
     assert _django_spans(receiver) == []
     if not zero_code:
-        # Zero-code logs before the app could add a handler; the same check ran.
-        assert result.stderr.splitlines().count(HINT) == 1
-        assert "INFO:struct_sdk.auto:Auto-instrumented: django" not in result.stderr.splitlines()
+        # Zero-code starts before the app adds its log handler.
+        lines = result.stderr.splitlines()
+        assert "INFO:struct_sdk.auto:Auto-instrumented: requests" in lines
+        assert [line for line in lines if line.startswith("INFO:struct_sdk:Struct SDK initialized: ")]
 
 
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])

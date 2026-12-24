@@ -32,6 +32,7 @@ import logging
 import os
 import sys
 import threading
+import warnings
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, entry_points, version
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
@@ -706,7 +707,7 @@ def _instrument_one(
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
     if entry_point.name == "django" and _django_settings_missing():
-        logger.warning(_DJANGO_SETTINGS_MISSING)
+        warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning)
         return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())
@@ -729,9 +730,10 @@ def _instrument_one(
 
 
 _DJANGO_SETTINGS_MISSING = (
-    "Struct records no Django spans: DJANGO_SETTINGS_MODULE was not set when Struct started, and "
-    "turning on Django tracing then would replace the app's settings with empty ones. Set "
-    "DJANGO_SETTINGS_MODULE in the process environment before the app starts."
+    "Struct records no Django spans in this process: DJANGO_SETTINGS_MODULE was not set when Struct "
+    "started, and turning on Django tracing then would replace the app's settings with empty ones. "
+    "Set DJANGO_SETTINGS_MODULE in the process environment before the app starts. If this app "
+    "doesn't use Django, add django to OTEL_PYTHON_DISABLED_INSTRUMENTATIONS to stop this warning."
 )
 
 

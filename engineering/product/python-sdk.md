@@ -107,11 +107,14 @@ and `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` so a host can exclude individual lib
 
 Leave `django` off while `DJANGO_SETTINGS_MODULE` is unset and Django's settings are not configured.
 OpenTelemetry's instrumentor would then configure Django with empty settings, and every request
-would fail. Log one WARNING that says to set the variable in the process environment before the
-app starts. A failing check skips only `django` and logs at DEBUG.
+would fail. Show one `UserWarning` per process that says to set the variable in the process
+environment before the app starts, and how an app that doesn't use Django turns the warning off.
+Struct usually starts before the app sets up logging, when a log record would reach no one. A
+failing check, or a warning raised as an error, skips only `django` and logs at DEBUG.
 
 See the tests `test_instrumentation_options_disable_a_library`,
-`test_settings_the_app_names_after_struct_starts_are_kept` and
+`test_settings_the_app_names_after_struct_starts_are_kept`,
+`test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
