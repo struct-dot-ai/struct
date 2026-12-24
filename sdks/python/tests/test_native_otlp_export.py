@@ -14,6 +14,7 @@ import contextlib
 import gzip
 import logging
 import os
+import sys
 import threading
 import types
 from collections.abc import Mapping
@@ -213,6 +214,45 @@ def test_without_the_compiled_module_opentelemetrys_encoder_sends(
     monkeypatch.setattr(core, "_native_encoders", ())
     assert _export(receiver.endpoint, "log", _logs()).name == "SUCCESS"
     assert len(_decoded(receiver, "log").resource_logs[0].scope_logs[0].log_records) == 3
+
+
+@pytest.mark.parametrize("signal", ["span", "log"])
+def test_without_the_compiled_module_a_log_handler_that_raises_does_not_cost_the_batch(
+    monkeypatch: pytest.MonkeyPatch, receiver: _Receiver, failing_log_handler: Callable[..., None], signal: str
+) -> None:
+    """The first export says at DEBUG that the compiled encoder is missing: the app's handler for
+    that message runs before anything is sent."""
+    monkeypatch.setitem(sys.modules, "struct_sdk_native._native", None)  # importing it fails
+    batch = _spans() if signal == "span" else _logs()
+    failing_log_handler("struct_sdk")
+
+    assert _export(receiver.endpoint, signal, batch).name == "SUCCESS"
+    _decoded(receiver, signal)
+
+
+@needs_native
+@pytest.mark.parametrize("dropped", ["too large", "not encodable", "after shutdown"])
+def test_a_dropped_batch_only_fails_its_own_export_when_the_log_handler_raises(
+    monkeypatch: pytest.MonkeyPatch, receiver: _Receiver, failing_log_handler: Callable[..., None], dropped: str
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> bytes:
+        raise ValueError("cannot encode")
+
+    processor = core._span_processor(receiver.endpoint, _HEADERS)
+    exporter = processor._batch_processor._exporter
+    if dropped == "too large":
+        exporter._max_request_size = 1
+    elif dropped == "not encodable":
+        monkeypatch.setattr(core, "_native_encoders", (broken, broken))
+        monkeypatch.setattr(core, "_encode_spans", broken)
+    else:
+        processor.shutdown()
+    failing_log_handler("struct_sdk")
+    try:
+        assert exporter.export(_spans()) is SpanExportResult.FAILURE
+    finally:
+        processor.shutdown()
+    assert receiver.bodies["/v1/traces"] == []
 
 
 @needs_native
@@ -419,6 +459,21 @@ def test_a_control_exception_while_encoding_reaches_the_flush_caller(receiver: _
             processor.force_flush()
         assert body.raised
         assert receiver.bodies["/v1/logs"] == []
+    finally:
+        processor.shutdown()
+
+
+def test_a_ctrl_c_inside_the_apps_log_handler_reaches_the_flush_caller(
+    receiver: _Receiver, failing_log_handler: Callable[..., None]
+) -> None:
+    """Only errors are contained: an interrupt that lands in a handler is the app's, as anywhere else
+    in its code."""
+    processor = core._span_processor(receiver.endpoint, _HEADERS)
+    processor.on_end(_spans()[0])
+    failing_log_handler(None, error=KeyboardInterrupt)  # urllib3 logs each request
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            processor.force_flush()
     finally:
         processor.shutdown()
 

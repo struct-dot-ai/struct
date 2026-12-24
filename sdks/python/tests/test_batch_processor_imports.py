@@ -5,7 +5,7 @@ health records take this path while no native queue runs."""
 import builtins
 import logging
 import threading
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 from opentelemetry._logs import LogRecord
@@ -122,3 +122,27 @@ def test_a_full_queue_or_a_shut_down_processor_reports_at_debug_only(
     moved = [r.getMessage() for r in caplog.records if r.name == "struct_sdk" and r.levelno == logging.DEBUG]
     assert any("full" in message.lower() for message in moved)
     assert any("shutdown" in message.lower() for message in moved)
+
+
+@pytest.mark.parametrize("signal", ["span", "log"])
+def test_a_log_handler_that_raises_on_those_reports_never_fails_the_apps_own_call(
+    signal: str, failing_log_handler: Callable[..., None]
+) -> None:
+    """They are written while the app ends a span or logs a line."""
+    exporter: Any = _BlockingSpanExporter() if signal == "span" else _BlockingLogExporter()
+    cls: Any = _StructBatchSpanProcessor if signal == "span" else _StructBatchLogRecordProcessor
+    processor = cls(exporter, max_queue_size=2, max_export_batch_size=1, schedule_delay_millis=60_000)
+    callback = processor.on_end if signal == "span" else processor.on_emit
+    failing_log_handler("struct_sdk")
+    try:
+        callback(_record(signal))
+        assert exporter.entered.wait(5)
+        for _ in range(4):
+            callback(_record(signal))
+    finally:
+        exporter.release.set()
+        processor.shutdown()
+    callback(_record(signal))
+
+    sent = exporter.get_finished_spans() if signal == "span" else exporter.get_finished_logs()
+    assert len(sent) == 3  # The one being sent when the queue filled, and the two the queue holds.

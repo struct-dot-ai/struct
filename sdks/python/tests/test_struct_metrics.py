@@ -32,7 +32,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 from opentelemetry import metrics, trace
@@ -251,6 +251,33 @@ def test_a_failing_host_callback_logs_through_the_hosts_reader_but_not_structs(
         r.name == "struct_sdk" and "Callback failed for instrument host.work" in r.getMessage()
         for r in caplog.records
     )
+
+
+def test_a_log_handler_that_raises_never_ends_owned_modes_metric_loop(
+    sdk: StructSDK, exported: list[Any], monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+) -> None:
+    """In owned mode OpenTelemetry reports the app's gauges to the app's own log handlers: one that
+    raises, from inside a collection, and one that takes too long, from the reader's loop."""
+
+    def unavailable(options: Any) -> list[Any]:
+        raise OSError("sensor unavailable")
+
+    _init(sdk)
+    meter = metrics.get_meter("host.app")
+    meter.create_observable_gauge("host.work", callbacks=[unavailable])
+    failing_log_handler(None, level=logging.WARNING)
+
+    meter.create_counter("orders.placed").add(3)
+    metrics.get_meter_provider().force_flush()  # type: ignore[attr-defined]
+    assert ("orders.placed", 3) in {(name, value) for name, value, _ in exported}
+
+    [reader] = _struct_readers(metrics.get_meter_provider())  # type: ignore[arg-type]
+    reader._export_timeout_millis = 0  # Any gauge takes too long for the loop's collection.
+    rounds = iter([False, True])  # One of those, then the loop's end, which collects a last time.
+    monkeypatch.setattr(reader._shutdown_event, "wait", lambda timeout: next(rounds))
+    meter.create_counter("orders.shipped").add(2)
+    reader._ticker()
+    assert ("orders.shipped", 2) in {(name, value) for name, value, _ in exported}
 
 
 @pytest.mark.parametrize("host_provider", [True, False], ids=["attach", "owned"])

@@ -51,6 +51,7 @@ from opentelemetry.context import (
 )
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
+from struct_sdk import core
 from struct_sdk._observations.config import (
     CONFIGURATION_FORBIDDEN,
     CONFIGURATION_UNAVAILABLE,
@@ -491,7 +492,9 @@ class ObservationConfigClient:
         scope = otel_context.set_value(_SUPPRESS_HTTP_INSTRUMENTATION_KEY, True, scope)
         token = otel_context.attach(scope)
         try:
-            self._fetch_and_apply(generation)
+            # urllib3 logs each request, and a host log handler that raises must not fail it.
+            with core._struct_export_scope(host_records=True):
+                self._fetch_and_apply(generation)
         except _RequestFailed as failure:
             return self._record_failure(generation, failure)
         except ConfigRejected as rejected:

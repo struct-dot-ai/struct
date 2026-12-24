@@ -2613,6 +2613,16 @@ def test_a_withdrawal_commits_before_any_diagnostic_so_a_raising_host_handler_ca
         struct_logger.setLevel(previous)
 
 
+def test_a_host_log_handler_that_raises_on_urllib3s_records_does_not_fail_the_poll(
+    server: FakeServer, failing_log_handler: Callable[..., None]
+) -> None:
+    server.respond = serve(fixture("full"))
+    client = client_for(server)
+    failing_log_handler(None)  # With everything at DEBUG, urllib3 logs each request.
+    client.poll_once()
+    assert client.current is not None
+
+
 def test_a_disabled_client_is_re_enabled_by_the_next_full_descriptor(server: FakeServer) -> None:
     server.respond = serve_disabled()
     client = client_for(server)

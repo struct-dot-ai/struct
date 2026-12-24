@@ -198,6 +198,53 @@ def test_a_503_waits_its_retry_after_and_a_later_attempt_with_no_answer_is_retri
     assert took < 5.5
 
 
+@pytest.mark.parametrize("logger_name", ["struct_sdk", None], ids=["struct-at-debug", "everything-at-debug"])
+@pytest.mark.parametrize("signal", ["traces", "logs", "metrics"])
+def test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry(
+    signal: str, logger_name: Optional[str], scripted: Callable[..., _ScriptedIngest],
+    failing_log_handler: Callable[..., None],
+) -> None:
+    """urllib3 logs each request and OpenTelemetry each retry, so the app's handlers run in the
+    middle of both."""
+    ingest = scripted("503:0", "ok")
+    failing_log_handler(logger_name)
+
+    delivered, _ = _export(signal, ingest.endpoint)
+
+    assert delivered
+    assert ingest.answered == [503, 200]
+
+
+def test_urllib3s_records_about_an_export_stay_the_apps(
+    scripted: Callable[..., _ScriptedIngest], caplog: pytest.LogCaptureFixture,
+    failing_log_handler: Callable[..., None],
+) -> None:
+    """The app's handlers and filters see them as without Struct, a filter added after the first
+    export too. Outside Struct's exports a handler that raises still raises."""
+    http = logging.getLogger("urllib3.connectionpool")
+    caplog.set_level(logging.DEBUG)
+
+    def answers() -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.name == http.name and "POST" in r.getMessage()]
+
+    assert _export("traces", scripted("ok").endpoint)[0]
+    assert len(answers()) == 1
+
+    def drop(record: logging.LogRecord) -> bool:
+        return "POST" not in record.getMessage()
+
+    http.addFilter(drop)
+    try:
+        assert _export("traces", scripted("ok").endpoint)[0]
+    finally:
+        http.removeFilter(drop)
+    assert len(answers()) == 1
+
+    failing_log_handler(None)
+    with pytest.raises(RuntimeError, match="the app's log handler failed"):
+        http.debug("a request of the app's own")
+
+
 def test_an_answer_that_takes_2_5_s_is_waited_for_not_retried(
     scripted: Callable[..., _ScriptedIngest],
 ) -> None:
