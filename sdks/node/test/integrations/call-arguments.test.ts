@@ -20,11 +20,8 @@ const wrappers: [string, (original: any) => unknown][] = [
   ["OpenAI create()", openai.wrapCreate],
 ];
 
-const brokenTracer = {
-  startSpan() {
-    throw new Error("no span");
-  },
-} as unknown as Tracer;
+const brokenTracer = { startSpan() { throw new Error("no span"); } } as unknown as Tracer;
+const unreadable = { get() { throw new Error("unreadable"); } };
 
 let sdk: StructSDK;
 
@@ -52,19 +49,7 @@ const request = { model: "model-x" };
 const paths: [string, { params?: object; run?: (call: () => void) => void }][] = [
   ["an ordinary call", {}],
   ["a streamed call", { params: { ...request, stream: true } }],
-  [
-    "a request Struct can't read",
-    {
-      params: {
-        get model(): string {
-          throw new Error("unreadable");
-        },
-        get stream(): boolean {
-          throw new Error("unreadable");
-        },
-      },
-    },
-  ],
+  ["a request Struct can't read", { params: Object.defineProperties({}, { model: unreadable, stream: unreadable }) }],
   ["a call LangChain already records", { run: (call) => runWithContext({ suppressGenAi: true }, call) }],
   ["a call whose span can't start", { run: (call) => (record(brokenTracer), call()) }],
   ["a call after Struct is switched off", { run: (call) => (switchOff(), call()) }],
