@@ -1,12 +1,13 @@
 //! Sign-in: who sent a request, and the state that serves it.
 //!
-//! The router is built from a [`SignIn`]. For every request it finds the route and reads and
-//! checks the body, then asks the sign-in. The sign-in answers with a refusal, or with the [`App`]
-//! that serves the request and the caller, together ([`SignedIn`]). The router holds no `App` of
-//! its own: the handler runs on the one the sign-in returned for that request, and on nothing
-//! else. Before the handler runs, the router holds a key caller to what the route takes
-//! ([`auth::authorize`]), whatever signed it in, and refuses a route that takes a key when the
-//! sign-in found no caller.
+//! The router is built from a [`SignIn`]. For every request to a route it serves it finds the
+//! route and reads and checks the body, then asks the sign-in. An `elsewhere` route returns 404
+//! `not_available` before its body is read or the sign-in is asked. The sign-in answers with a
+//! refusal, or with the [`App`] that serves the request and the caller, together ([`SignedIn`]).
+//! The router holds no `App` of its own: the handler runs on the one the sign-in returned for that
+//! request, and on nothing else. Before the handler runs, the router holds a key caller to what
+//! the route takes ([`auth::authorize`]), whatever signed it in, and refuses a route that takes a
+//! key when the sign-in found no caller.
 //!
 //! One installation signs in with its own keys and serves every request from its one state:
 //! [`InstallationKeys`]. A server that signs callers in another way implements [`SignIn`] itself.
@@ -27,8 +28,9 @@ use crate::server::RouteRef;
 #[async_trait]
 pub trait SignIn: Send + Sync + 'static {
     /// Called once per request, after the body is read and checked and before the handler runs;
-    /// for every route the router serves, the server's own included (they take no key). `request`
-    /// holds the method, the URI, the headers and the extensions; the body is not given.
+    /// for every route the router serves, the server's own included (they take no key), and never
+    /// for an `elsewhere` route. `request` holds the method, the URI, the headers and the
+    /// extensions; the body is not given.
     ///
     /// A route that takes no key ([`RouteRef::credential`] is `Credential::None`) still runs on
     /// the state returned: `/readyz` reports whether that state's key store answers.

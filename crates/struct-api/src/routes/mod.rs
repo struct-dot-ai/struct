@@ -1,7 +1,8 @@
 //! The handlers this server has built, and its own routes.
 //!
-//! Every route of the contract is answered: by its handler when it is in [`built`], otherwise by
-//! `not_built_yet` after the same key check. Register new handlers in [`built`].
+//! Every first-release and later route of the contract is answered: by its handler when it is in
+//! [`built`], otherwise by `not_built_yet` after the same key check. An `elsewhere` route returns
+//! 404 `not_available` before reading its body or signing in. Register new handlers in [`built`].
 
 mod health;
 mod keys;
@@ -890,11 +891,6 @@ pub(crate) fn own() -> Vec<(Method, &'static str, Handler)> {
             crate::accounts::device::metadata,
         ),
     ]
-}
-
-/// Whether the last parameter takes the rest of the path, including slashes.
-pub(crate) fn takes_rest_of_path(path: &str) -> bool {
-    path == "/observations/scopes/{scope_id}/observations/{observation_id}"
 }
 
 /// The latest-evaluation read's path.

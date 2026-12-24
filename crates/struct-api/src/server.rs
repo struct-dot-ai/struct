@@ -8,13 +8,19 @@
 //! - When no path matches, a path that matches once a trailing slash is added or removed is
 //!   redirected there with 307, keeping the query.
 //! - Anything else is 404 `{"detail": "Not Found"}`.
+//! - A route whose last parameter takes the rest of the path (`rest_of_path` in the contract)
+//!   matches every segment left, slashes included.
+//! - A route the contract lists as `elsewhere` is found like any other, so it shadows the routes
+//!   after it, and answers `404 not_available` before its body is read or anyone signs in.
 //!
-//! Each route of the contract runs its checks in the hosted API's order: a body that is not JSON
-//! (422) before the key (401, 403), and the key before the parameters and body fields (422).
+//! Each first-release or later route of the contract runs its checks in the hosted API's order: a
+//! body that is not JSON (422) before the key (401, 403), and the key before the parameters and
+//! body fields (422). An `elsewhere` route runs none of them: it returns 404 `not_available`
+//! before reading its body or signing in.
 //!
-//! The router is built from a sign-in ([`crate::sign_in`]), which gives each request the state
-//! that serves it, and from the [`Limits`] that protect the process: one set for the whole router,
-//! however many states its sign-in serves.
+//! The router is built from a sign-in ([`crate::sign_in`]), which gives each request to a served
+//! route the state that serves it, and from the [`Limits`] that protect the process: one set for
+//! the whole router, however many states its sign-in serves.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -35,7 +41,7 @@ use tokio::sync::Semaphore;
 
 use crate::app::App;
 use crate::auth::{self, Caller, KeyKind};
-use crate::contract::{Contract, Credential, Endpoint};
+use crate::contract::{Contract, Credential, Endpoint, Status};
 use crate::error::ApiError;
 use crate::routes::{self, Built};
 use crate::sign_in::SignIn;
@@ -223,8 +229,12 @@ fn leak(text: String) -> &'static str {
 
 fn table() -> &'static RouteTable {
     static TABLE: OnceLock<RouteTable> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let contract = Contract::get();
+    TABLE.get_or_init(|| RouteTable::of(Contract::get()))
+}
+
+impl RouteTable {
+    /// The server's own routes, then the contract's in its order.
+    fn of(contract: &'static Contract) -> RouteTable {
         let built = routes::built();
         let mut table: Vec<Route> = routes::own()
             .into_iter()
@@ -246,11 +256,11 @@ fn table() -> &'static RouteTable {
                 segments: segments(template),
                 template,
                 target: Target::Contract { endpoint, built },
-                tail: routes::takes_rest_of_path(&endpoint.path),
+                tail: endpoint.rest_of_path,
             });
         }
         RouteTable(table)
-    })
+    }
 }
 
 /// Whether a built handler exists for a route of the contract.
@@ -309,9 +319,9 @@ fn percent_decode(input: &[u8]) -> Vec<u8> {
 }
 
 /// The route a request names, found without running anything (no key check, no store).
-fn matched_route(request: &Request) -> Option<&'static str> {
+fn matched_route(table: &'static RouteTable, request: &Request) -> Option<&'static str> {
     let path = decoded_path(request.uri().path());
-    match table().find(request.method(), &path) {
+    match table.find(request.method(), &path) {
         Matched::Route(route, _) => Some(route.template),
         Matched::WrongMethod(route) => Some(route.template),
         Matched::None => None,
@@ -321,7 +331,8 @@ fn matched_route(request: &Request) -> Option<&'static str> {
 /// The route the router runs for `method` and `path` (the path as a request's URI writes it,
 /// percent-encoded), found with no key and no store. `None` when the router answers without
 /// running a route: no route has the method (405), or none has the path (404, or 307 to the same
-/// path with its trailing slash added or removed when that one has a route).
+/// path with its trailing slash added or removed when that one has a route). A route the contract
+/// lists as `elsewhere` is found too; the router answers it `404 not_available` without a sign-in.
 pub fn route_for(method: &Method, path: &str) -> Option<RouteRef> {
     match table().find(method, &decoded_path(path)) {
         Matched::Route(route, _) => Some(route.reference()),
@@ -339,6 +350,7 @@ struct Outcome {
 /// What the router holds: the sign-in and the limits. No state: each request's comes from its
 /// sign-in.
 struct Shared {
+    table: &'static RouteTable,
     sign_in: Box<dyn SignIn>,
     limits: Limits,
     in_flight: Arc<Semaphore>,
@@ -348,7 +360,7 @@ async fn dispatch(shared: &Shared, request: Request, outcome: &mut Outcome) -> R
     let (parts, body) = request.into_parts();
     let raw_path = parts.uri.path().to_owned();
     let path = decoded_path(&raw_path);
-    let table = table();
+    let table = shared.table;
     let (route, params) = match table.find(&parts.method, &path) {
         Matched::Route(route, params) => (route, params),
         Matched::WrongMethod(route) => {
@@ -362,6 +374,9 @@ async fn dispatch(shared: &Shared, request: Request, outcome: &mut Outcome) -> R
     outcome.route = Some(route.template);
     let (handler, body, raw_body) = match route.target {
         Target::Own(handler) => (Some(handler), None, Bytes::new()),
+        Target::Contract { endpoint, .. } if endpoint.status == Status::Elsewhere => {
+            return ApiError::not_available().into_response();
+        }
         Target::Contract { endpoint, built } => {
             let (body, raw_body) = if endpoint.takes_body {
                 match read_body(
@@ -525,7 +540,7 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
     let mut response = match shared.in_flight.clone().try_acquire_owned() {
         Err(_) => {
             // Only the route is looked up, so the answer carries that route's headers.
-            outcome.route = matched_route(&request);
+            outcome.route = matched_route(shared.table, &request);
             ApiError::server_busy().into_response()
         }
         Ok(_permit) => {
@@ -618,12 +633,18 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
     response
 }
 
-/// The router: every route of the contract and the server's own, each request served by the
-/// state `sign_in` returns for it, all of them within `limits`. One installation passes
+/// The router: every route of the contract and the server's own, all of them within `limits`.
+/// Each request to a route it serves runs on the state `sign_in` returns for it; an `elsewhere`
+/// route is answered 404 `not_available` without a sign-in. One installation passes
 /// [`crate::sign_in::InstallationKeys`].
 pub fn router(sign_in: impl SignIn, limits: Limits) -> Router {
+    router_on(table(), sign_in, limits)
+}
+
+fn router_on(table: &'static RouteTable, sign_in: impl SignIn, limits: Limits) -> Router {
     let in_flight = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
     Router::new().fallback(handle).with_state(Arc::new(Shared {
+        table,
         sign_in: Box::new(sign_in),
         limits,
         in_flight,
@@ -657,6 +678,8 @@ pub fn contract_routes() -> Vec<(&'static Endpoint, Option<&'static Built>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sign_in::SignedIn;
+    use tower::ServiceExt;
 
     #[test]
     fn percent_decoding_keeps_what_is_not_an_escape() {
@@ -691,5 +714,94 @@ mod tests {
         let response = not_found_or_redirect(table(), &HeaderMap::new(), &path, None);
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(!response.headers().contains_key(LOCATION));
+    }
+
+    /// The routes of [`crate::contract::sample`].
+    fn sample_table() -> &'static RouteTable {
+        let contract = crate::contract::sample(serde_json::json!({})).unwrap();
+        Box::leak(Box::new(RouteTable::of(Box::leak(Box::new(contract)))))
+    }
+
+    /// A sign-in that fails every request it is asked about.
+    struct Unavailable;
+
+    #[async_trait::async_trait]
+    impl SignIn for Unavailable {
+        async fn sign_in(
+            &self,
+            _: RouteRef,
+            _: &http::request::Parts,
+        ) -> Result<SignedIn, ApiError> {
+            Err(ApiError::credential_store_unavailable())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_elsewhere_route_answers_not_available_before_anyone_signs_in() {
+        let router = router_on(sample_table(), Unavailable, Limits::default());
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let reserved = router
+            .clone()
+            .oneshot(get("/api/things/reserved"))
+            .await
+            .unwrap();
+        assert_eq!(reserved.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(reserved.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, ApiError::not_available().body());
+        let other = router.oneshot(get("/api/things/t1")).await.unwrap();
+        assert_eq!(other.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn an_elsewhere_route_never_polls_its_body() {
+        let contract = crate::contract::sample(serde_json::json!({"method": "POST"})).unwrap();
+        let table = Box::leak(Box::new(RouteTable::of(Box::leak(Box::new(contract)))));
+        let limits = Limits {
+            request_timeout: Duration::from_secs(1),
+            ..Limits::default()
+        };
+        let router = router_on(table, Unavailable, limits);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = polls.clone();
+        // A JSON body that never finishes: reading it would wait for the time limit.
+        let body = Body::from_stream(futures_util::stream::poll_fn(move |_| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::task::Poll::<Option<Result<Bytes, std::io::Error>>>::Pending
+        }));
+        let request = Request::post("/api/things/reserved")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, "100")
+            .body(body)
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body, ApiError::not_available().body());
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_rest_of_path_route_takes_every_segment_left() {
+        let table = sample_table();
+        let Matched::Route(route, params) = table.find(&Method::GET, "/api/files/a/b/c") else {
+            panic!("no route takes the rest of the path");
+        };
+        assert_eq!(route.template, "/api/files/{path}");
+        assert_eq!(params, [("path".to_owned(), "a/b/c".to_owned())]);
+        assert!(matches!(
+            table.find(&Method::GET, "/api/things/a/b"),
+            Matched::None
+        ));
+        let observation = "/api/observations/scopes/s1/observations/a/b";
+        assert_eq!(
+            route_for(&Method::GET, observation).map(|route| route.template),
+            Some("/api/observations/scopes/{scope_id}/observations/{observation_id}")
+        );
     }
 }
