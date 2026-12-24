@@ -119,8 +119,12 @@ that does. `ddtrace-run` runs the app's command in its own place, and there ddtr
 Other processes that answer no requests, such as the parent of several Uvicorn workers, may still
 show the warning.
 
-Show none when stderr is on a full disk or is a pipe that nobody reads. Python would keep the text,
-fail to write it again as the process ends, and exit with status 120 instead of the app's own.
+Write the warning straight to stderr's file, without Python's buffer. The file can refuse the text,
+for example on a full disk. Python would then keep it, fail to write it again as the process ends, and
+exit with status 120 instead of the app's own. Write nothing to a pipe whose reader has gone, because
+an app that restored SIGPIPE's default action would end there. The app's warning filters, its
+`warnings.showwarning` hook and a stream it put in `sys.stderr` still decide what happens to the
+warning.
 
 A failing check, a warning raised as an error, or an app's warnings hook that raises or exits skips
 only `django` and logs at DEBUG.
@@ -131,7 +135,9 @@ See the tests `test_instrumentation_options_disable_a_library`,
 `test_ddtrace_run_leaves_the_hint_to_the_app_it_runs`,
 `test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init`,
 `test_a_warnings_hook_that_exits_costs_only_the_hint`,
-`test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone` and
+`test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone`,
+`test_the_hint_is_printed_exactly_when_python_would_print_it`,
+`test_a_stream_the_app_put_in_stderr_gets_the_hint` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
 
 Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.py)
