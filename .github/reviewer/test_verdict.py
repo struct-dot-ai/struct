@@ -158,6 +158,14 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(output["verdict"], "COMMENT")
                 self.assertIn("Incomplete", output["summary"])
 
+    def test_contract_sync_can_be_trusted_but_cannot_confirm(self):
+        app = "struct-cli-contract-sync[bot]"
+        self.assertEqual(evaluate(self.result, snapshot(author=app))["verdict"], "APPROVE")
+        self.assertEqual(evaluate(self.result, snapshot(author=app, trusted=False))["verdict"], "COMMENT")
+        output = evaluate(self.result, snapshot(author=app, maintainer_description=True))
+        self.assertEqual(output["verdict"], "COMMENT")
+        self.assertIn("Incomplete", output["summary"])
+
     def test_author_must_be_one_github_login(self):
         for accepted, authors in (
             (True, ("contributor", "a" * 39, "sync[bot]", "a" * 39 + "[bot]")),

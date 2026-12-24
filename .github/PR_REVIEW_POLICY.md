@@ -10,7 +10,8 @@ The trusted workflow on main uses the current pull request files and repository 
 The author cannot mark a change as standard. All of these conditions must hold.
 
 - The contributor has Write, Maintain or Admin access and proposes a branch in this
-  repository. Only a maintainer or administrator can request the paid review.
+  repository. Only a maintainer or administrator can request the paid review. The
+  [contract sync](#the-contract-sync) is the one GitHub App treated like a contributor.
 - Allow at most 1,000 additions plus deletions. Exclude only verified prose under
   the repository's top-level `docs/` directory in Markdown, MDX, reStructuredText
   or plain text. For renames and copies both paths and both versions must qualify.
@@ -27,6 +28,23 @@ The author cannot mark a change as standard. All of these conditions must hold.
   discussions on their merits. Informational notes are allowed. A filename or
   ownership rule alone never withholds a bot approval. GitHub enforces human
   code-owner approval separately. Trusted code selects the review event.
+
+## The contract sync
+
+The GitHub App `struct-cli-contract-sync[bot]` opens PRs that refresh the Cloud API
+contract. The reviewer treats one like a maintainer's PR, and can approve it, when all of
+these conditions hold.
+
+- The account that opened the PR has the App's name, numeric ID and type.
+- The branch is in this repository, not in a fork.
+- Every commit has the App as its author and GitHub's own signature, which GitHub adds
+  to commits an App makes through its API. An author name alone can be faked.
+- `contracts/cli/cloud.json` is the only file modified.
+
+Otherwise the PR is an external contribution and needs a human reviewer. One commit by a
+person is enough, including the merge commit that **Update branch** adds. The App cannot
+confirm a decision, so a maintainer still answers each question. PRs opened by any other
+App get comments but never an automated approval.
 
 ## Enforcement and evidence
 
