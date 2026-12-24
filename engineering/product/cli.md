@@ -140,7 +140,7 @@ needs it again. Leave out an address that is not a valid origin because it can h
 
 When the server sends a complete command, such as `cliCommand` or `connectCommand`, change only
 its start. Leave sentences the server wrote alone, even when they name a command. Help and guides
-show plain `struct`.
+keep the commands they were written with.
 
 See `selectedCommand`, `every command printed while the CLI runs takes its start from the selected server`,
 `a printed next step, run as printed in a fresh shell, reaches the server it came from`,
