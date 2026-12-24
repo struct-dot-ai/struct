@@ -336,6 +336,25 @@ class TestSafeHelper:
         core._safe(raises, site="t2")  # The first report, with its traceback.
         core._safe(raises, site="t2")
 
+    def test_safe_contains_it_through_a_handle_the_app_gave_structs_logger(
+        self, failing_log_handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def raises() -> None:
+            raise RuntimeError("nope")
+
+        seen: list[str] = []
+
+        def handle(record: logging.LogRecord) -> None:
+            seen.append(record.getMessage())
+            logging.Logger.handle(core.logger, record)
+
+        monkeypatch.setattr(core.logger, "handle", handle)
+        failing_log_handler("struct_sdk")
+        core._safe(raises, site="t2")
+        core._safe(raises, site="t2")
+
+        assert seen == ["Struct SDK suppressed exception at t2"] * 2
+
     def test_safe_no_exception_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
         called: list[int] = []
 

@@ -250,10 +250,11 @@ def test_urllib3s_records_about_an_export_stay_the_apps(
 def test_a_log_handler_that_raises_is_contained_when_the_app_has_its_own_handle_on_urllib3s_logger(
     scripted: Callable[..., _ScriptedIngest], failing_log_handler: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The app's ``handle`` still gets every record, inside Struct's own, which goes on it once
-    however often Struct looks for new loggers."""
+    """Also when the app puts it there after an export, and adds no logger. It still gets every
+    record, inside Struct's own ``handle``, which goes on it once however often Struct looks."""
     http = logging.getLogger("urllib3.connectionpool")
     assert _export("traces", scripted("ok").endpoint)[0]  # The app wraps the one Struct has put there.
+    loggers = len(logging.Logger.manager.loggerDict)
     answers: list[str] = []
 
     @functools.wraps(http.handle)
@@ -263,16 +264,16 @@ def test_a_log_handler_that_raises_is_contained_when_the_app_has_its_own_handle_
         logging.Logger.handle(http, record)
 
     monkeypatch.setattr(http, "handle", handle)
-    logging.getLogger(f"app.{uuid.uuid4()}")  # A new logger: the next export looks at them all again.
     failing_log_handler(None)
     ingest = scripted("503:0", "ok")
 
     assert _export("traces", ingest.endpoint)[0]
     assert ingest.answered == [503, 200]
     assert len(answers) == 2
+    assert len(logging.Logger.manager.loggerDict) == loggers
 
     contained = http.handle
-    logging.getLogger(f"app.{uuid.uuid4()}")
+    logging.getLogger(f"app.{uuid.uuid4()}")  # A new logger: the next export looks at them all again.
     assert _export("traces", scripted("ok").endpoint)[0]
     assert http.handle is contained
     with pytest.raises(RuntimeError, match="the app's log handler failed"):
