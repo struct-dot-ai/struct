@@ -4,9 +4,9 @@
  * `OtlpSink` records each request's path, headers, body and arrival time, and answers from a
  * script: "ok" answers 200, "ok:0.7" answers 200 after 0.7 s, "400" (any three digits) answers
  * that status, "503:9" answers 503 with `Retry-After: 9`, "hang" reads the request and never answers
- * (until `close()`), "trickle" answers 200 and then sends a byte every second without ending (until
- * `close()`). `hold(path)` keeps the next answer to `path` until released; `delay(path, ms)` answers
- * each request to `path` after `ms`.
+ * (until `close()`), "reset" destroys the socket, "trickle" answers 200 and then sends a byte
+ * every second without ending (until `close()`). `hold(path)` keeps the next answer to `path`
+ * until released; `delay(path, ms)` answers each request to `path` after `ms`.
  * `decodeTraces`, `decodeLogs` and `decodeMetrics` read the OTLP request messages by field
  * number (the opentelemetry-proto collector services), enough to check what Struct received.
  */
@@ -20,6 +20,7 @@ export interface SinkRequest {
   at: number;
   /** When the sink answered it, in seconds; unset while it hasn't. */
   answeredAt?: number;
+  socketClosedAt?: number;
 }
 
 export class OtlpSink {
@@ -109,6 +110,13 @@ export class OtlpSink {
     this.requests.push(request);
     for (const wake of this.waiters.splice(0)) wake();
     const action = this.actions.shift() ?? this.then;
+    if (action === "reset" || action === "trickle") {
+      res.socket!.once("close", () => { request.socketClosedAt = performance.now() / 1000; });
+    }
+    if (action === "reset") {
+      res.socket!.destroy();
+      return;
+    }
     if (action === "hang") {
       this.hung.push(res);
       return;

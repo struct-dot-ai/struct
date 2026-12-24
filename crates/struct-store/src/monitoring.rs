@@ -1476,7 +1476,11 @@ impl MonitorStore for PgMonitorStore {
             tx.rollback().await.map_err(failed)?;
             return Ok(MonitorChanged::NotFound);
         };
-        if !current.same_authoring(change.expected) {
+        if !current.same_authoring(change.expected)
+            || change
+                .expected_updated_at
+                .is_some_and(|at| at != current.updated_at)
+        {
             tx.rollback().await.map_err(failed)?;
             return Ok(MonitorChanged::Changed);
         }

@@ -21,6 +21,9 @@
 //! failed, with what the installation's metric catalog says of the metrics it reads
 //! (`resolve_metric_display`, [`card_labels`]). A template that can't expand answers
 //! `cardPreview: null`.
+//!
+//! The alert cards read their charts here too: the live chart ([`chart_series`]), the same per
+//! group ([`group_chart_series`]), and an anomaly's points and bands ([`band_evidence`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -41,10 +44,10 @@ use struct_ql::estimate::MonitorStatementOptions;
 use struct_ql::interfaces::GroupResult;
 use struct_ql::json::Json;
 use struct_ql::monitor_conditions::{condition_value_unit, decode_condition_source};
-use struct_ql::pyfmt::strip;
+use struct_ql::pyfmt::{format_g, strip};
 use struct_ql::rollups::{route_monitor_in, Routing};
 use struct_ql::units::standard_unit;
-use struct_ql::{ConditionResult, Monitor, Timestamp};
+use struct_ql::{ConditionResult, Monitor, RowValue, Timestamp};
 
 use super::monitors_body as body;
 use super::monitors_checks::{
@@ -61,6 +64,7 @@ use crate::store::telemetry::replay::{self, ReplayConfig};
 use crate::store::telemetry::{named_sets, room, Telemetry};
 use crate::time::format_datetime;
 use crate::validation::{self as v, Issues};
+use crate::App;
 
 /// About this many queries per preview or chart: the point count shrinks as queries grow.
 const HISTORY_QUERY_BUDGET: i64 = 120;
@@ -86,15 +90,15 @@ fn refused(error: ApiError) -> Refused {
     error.into_response()
 }
 
-fn monitoring(ctx: &Ctx) -> Result<Monitoring, Refused> {
-    ctx.app.monitoring().cloned().ok_or_else(|| {
+fn monitoring(app: &App) -> Result<Monitoring, Refused> {
+    app.monitoring().cloned().ok_or_else(|| {
         tracing::error!("monitoring is not configured: the server was built without its stores");
         refused(ApiError::internal())
     })
 }
 
-fn telemetry(ctx: &Ctx) -> Result<Telemetry, Refused> {
-    ctx.app.telemetry().cloned().ok_or_else(|| {
+fn telemetry(app: &App) -> Result<Telemetry, Refused> {
+    app.telemetry().cloned().ok_or_else(|| {
         tracing::error!("telemetry is not configured: the server was built without a reader");
         refused(ApiError::internal())
     })
@@ -231,7 +235,7 @@ impl<'a> Point<'a> {
 /// `_condition_history`: the condition checked at `points` times, `bucket_seconds` apart, ending at
 /// `end`. `Ok(Err(text))`: the first point that failed, in time order.
 async fn condition_history(
-    ctx: &Ctx,
+    app: &App,
     telemetry: &Telemetry,
     doc: &Monitor,
     end: DateTime<Utc>,
@@ -247,13 +251,13 @@ async fn condition_history(
     let named_sets = named_sets::of_queries(
         telemetry.named_sets(),
         &doc.queries,
-        ctx.app.clock().now(),
+        app.clock().now(),
         &*check::parser(),
     )
     .map_err(|reason| not_built_history(NotBuilt(reason)))?;
     let catalog = telemetry.rollup_catalog().await;
-    let now = checks::now(&ctx.app)?;
-    let clock = shared_clock(&ctx.app);
+    let now = checks::now(app)?;
+    let clock = shared_clock(app);
     // Every point's reads share one budget, so a history can't run past it however many points.
     let shared = Deadline::new(clock.clone(), CHECK_BUDGET_SECONDS);
     let known: Arc<Mutex<Vec<(String, LookedUpType)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -532,15 +536,254 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
     issues.finish().map_err(refused)?;
     let now = ctx.app.clock().now();
     let span = time_window(start, end, window_seconds, now)?;
-    let monitoring = monitoring(&ctx)?;
     let id = ctx.param("monitor_id").to_owned();
+    let answer = chart(&ctx.app, &id, window_seconds, bucket_seconds, span, now).await?;
+    Ok(json_response(StatusCode::OK, &answer))
+}
+
+/// The live chart of the saved monitor `monitor_id` as `GET /monitors/{monitor_id}/timeseries`
+/// answers it with `window_seconds` and `bucket_seconds` (each the route's default when `None`), and
+/// no `start` or `end`: its JSON, or the HTTP status the route would refuse with. Struct's alert card
+/// draws its chart from it, as the hosted card draws its chart from `get_timeseries`.
+pub async fn chart_series(
+    app: &App,
+    monitor_id: &str,
+    window_seconds: Option<i64>,
+    bucket_seconds: Option<i64>,
+) -> Result<Value, u16> {
+    let window_ok = window_seconds.is_none_or(|w| (300..=30 * 86_400).contains(&w));
+    let bucket_ok = bucket_seconds.is_none_or(|b| (10..=86_400).contains(&b));
+    if !(window_ok && bucket_ok) {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.as_u16());
+    }
+    let now = app.clock().now();
+    chart(app, monitor_id, window_seconds, bucket_seconds, None, now)
+        .await
+        .map_err(|refused| refused.status().as_u16())
+}
+
+/// The live chart of the saved monitor `monitor_id` per group, as `GET /monitors/{monitor_id}/timeseries`
+/// answers it with `end` alone (none: neither `start` nor `end`): the default window, ending at the
+/// check before `end` (a time after now read as now). Its JSON, or the HTTP status the route would
+/// refuse with. A roll-up alert card reads its groups from it, as the hosted card reads them from
+/// `get_timeseries` with `end`.
+pub async fn group_chart_series(
+    app: &App,
+    monitor_id: &str,
+    end: Option<DateTime<Utc>>,
+) -> Result<Value, u16> {
+    let now = app.clock().now();
+    let span = time_window(None, end, None, now).map_err(|refused| refused.status().as_u16())?;
+    chart(app, monitor_id, None, None, span, now)
+        .await
+        .map_err(|refused| refused.status().as_u16())
+}
+
+/// How far back an anomaly card's chart reads before the latest check, how long before the firing
+/// opened it starts when that is earlier, and how far back it reads at most.
+const BAND_CONTEXT_SECONDS: i64 = 3 * 3600;
+const BAND_LEAD_SECONDS: i64 = 3600;
+const BAND_MOST_SECONDS: i64 = 12 * 3600;
+
+/// What an anomaly monitor's alert card draws its chart from, as the hosted card reads it
+/// (`CardSeries.band_evidence`): the firing's group's per-minute points over [`band_window`] and
+/// the group's bands stored for the monitor's current condition, for the hours shown and one either
+/// side. Its JSON: `kind` (`band`), `window` (start and end), `series` ([`encode_points`]), `bands`
+/// (`[slot, center, spread]` by slot) and `model`. The saved monitor `monitor_id` is read as stored;
+/// one whose condition isn't a single anomaly in aggregate mode answers an empty object. `group` is
+/// the firing's group, `started_at` when it opened and `end` the latest check it is read for. The
+/// reads stop at `budget_seconds`; the error says why nothing was read.
+pub async fn band_evidence(
+    app: &App,
+    monitor_id: &str,
+    group: &[(String, Value)],
+    started_at: DateTime<Utc>,
+    end: DateTime<Utc>,
+    budget_seconds: f64,
+) -> Result<Value, String> {
+    let monitoring = app.monitoring().ok_or("monitoring is not configured")?;
+    let telemetry = app.telemetry().ok_or("telemetry is not configured")?;
+    let monitor = monitoring
+        .store
+        .monitor(monitor_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("the monitor is gone")?;
+    if monitor.source_type != "condition" {
+        return Ok(json!({}));
+    }
+    let Ok(source) = decode_condition_source(&to_ql(&monitor.source_config)) else {
+        return Ok(json!({}));
+    };
+    let doc = source.document;
+    if doc.mode != "aggregate" || !matches!(doc.detect, struct_ql::contract::Detect::Anomaly(_)) {
+        return Ok(json!({}));
+    }
+    let key = firing_group_key(group)?;
+    let (start, read_end, shown_end) = band_window(started_at, end);
+    let hours = (shown_end - start).num_seconds() / 3600 + 2;
+    let wanted: Vec<i64> = (-1..hours)
+        .filter_map(|hour| timestamp(start + Duration::hours(hour)))
+        .map(struct_ql::anomaly::hour_of_week)
+        .collect();
+    let stored = stored_bands(monitoring, &monitor.id, &monitor.source_config).await?;
+    let mut bands: Vec<_> = stored
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|band| band.group_key == key && wanted.contains(&band.slot))
+        .collect();
+    let model = bands.first().map(|band| band.model.clone());
+    bands.sort_by_key(|band| band.slot);
+    let parser = check::parser();
+    let now = app.clock().now();
+    let routing = Routing {
+        catalog: telemetry.rollup_catalog().await,
+        now: timestamp(now).ok_or("the clock is outside the times a check reads")?,
+    };
+    let named_sets = named_sets::of_queries(telemetry.named_sets(), &doc.queries, now, &*parser)?;
+    let (Some(from), Some(to)) = (timestamp(start), timestamp(read_end)) else {
+        return Err("the chart's window is outside the times a check reads".to_owned());
+    };
+    let points = replay::group_points(
+        telemetry,
+        &doc,
+        from,
+        to,
+        &key,
+        !bands.is_empty(),
+        routing,
+        named_sets,
+        parser,
+        budget_seconds,
+    )
+    .await?;
+    let points: Vec<(DateTime<Utc>, f64)> = points
+        .into_iter()
+        .filter_map(|(at, value)| Some((DateTime::from_timestamp_micros(at.unix_micros())?, value)))
+        .collect();
+    Ok(json!({
+        "kind": "band",
+        "window": [iso(start), iso(shown_end)],
+        "series": encode_points(&points),
+        "bands": bands.iter().map(|band| json!([band.slot, band.center, band.spread])).collect::<Vec<_>>(),
+        "model": model,
+    }))
+}
+
+/// The firing's group as checks key it (`k1=v1|k2=v2`, the keys sorted; empty when ungrouped).
+fn firing_group_key(group: &[(String, Value)]) -> Result<String, String> {
+    if group.is_empty() {
+        return Ok(String::new());
+    }
+    let mut keys = Vec::with_capacity(group.len());
+    let mut values = Vec::with_capacity(group.len());
+    for (key, value) in group {
+        keys.push(key.clone());
+        values.push(match value {
+            Value::Null => RowValue::Null,
+            Value::Bool(flag) => RowValue::Bool(*flag),
+            Value::Number(number) => match number.as_i64() {
+                Some(whole) => RowValue::Int(i128::from(whole)),
+                None => RowValue::Float(number.as_f64().unwrap_or(f64::NAN)),
+            },
+            Value::String(text) => RowValue::Str(text.clone()),
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!(
+                    "the firing's group value for {key} isn't a single value"
+                ))
+            }
+        });
+    }
+    let values: Vec<&RowValue> = values.iter().collect();
+    struct_ql::compile::decode::group_key(&keys, &values)
+        .map(|(key, _)| key)
+        .map_err(|fail| format!("{fail:?}"))
+}
+
+/// The anomaly chart's `(start, read_end, shown_end)`: 3 hours of complete minutes up to `end`,
+/// from an hour before the firing opened when that is earlier, at most 12 hours, and shown to the
+/// next whole minute so the firing's mark is on the chart.
+fn band_window(
+    started_at: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>) {
+    let read_end = floor_minute(end);
+    let shown_end = if end == read_end {
+        read_end
+    } else {
+        read_end + Duration::minutes(1)
+    };
+    let start = (shown_end - Duration::seconds(BAND_CONTEXT_SECONDS))
+        .min(started_at - Duration::seconds(BAND_LEAD_SECONDS));
+    let start = start.max(shown_end - Duration::seconds(BAND_MOST_SECONDS));
+    (floor_minute(start), read_end, shown_end)
+}
+
+fn floor_minute(at: DateTime<Utc>) -> DateTime<Utc> {
+    let micros = at.timestamp_micros();
+    DateTime::from_timestamp_micros(micros - micros.rem_euclid(60_000_000)).unwrap_or(at)
+}
+
+/// A time as the card's evidence keeps it: ISO 8601 in UTC, with `Z`, and microseconds only when
+/// it has some.
+fn iso(at: DateTime<Utc>) -> String {
+    if at.timestamp_subsec_micros() == 0 {
+        at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    } else {
+        at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+    }
+}
+
+/// Points as the card's evidence keeps them: `{start, step, values}`, one value every `step`
+/// seconds from the first point (`null` where there is none), the step the shortest gap between
+/// points (60 for one point), each value rounded to 6 significant digits. `null` without a finite
+/// point.
+fn encode_points(points: &[(DateTime<Utc>, f64)]) -> Value {
+    let mut points: Vec<(DateTime<Utc>, f64)> = points
+        .iter()
+        .copied()
+        .filter(|(_, value)| value.is_finite())
+        .collect();
+    points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return Value::Null;
+    };
+    let step = points
+        .windows(2)
+        .map(|pair| (pair[1].0 - pair[0].0).num_seconds())
+        .filter(|gap| *gap > 0)
+        .min()
+        .unwrap_or(60);
+    let start = first.0;
+    let slots = usize::try_from((last.0 - start).num_seconds() / step).unwrap_or(0) + 1;
+    let mut values = vec![Value::Null; slots];
+    for (at, value) in &points {
+        let index = usize::try_from((*at - start).num_seconds() / step).unwrap_or(0);
+        if let Some(slot) = values.get_mut(index) {
+            *slot = json!(format_g(*value).parse::<f64>().unwrap_or(*value));
+        }
+    }
+    json!({"start": iso(start), "step": step, "values": values})
+}
+
+/// The chart's answer: the route's work after its query is read.
+async fn chart(
+    app: &App,
+    id: &str,
+    window_seconds: Option<i64>,
+    bucket_seconds: Option<i64>,
+    span: Option<Window>,
+    now: DateTime<Utc>,
+) -> Result<Value, Refused> {
+    let monitoring = monitoring(app)?;
+    let id = id.to_owned();
     let Some(monitor) = monitoring.store.monitor(&id).await.map_err(internal)? else {
         return Err(refused(ApiError::text(
             StatusCode::NOT_FOUND,
             "Monitor not found",
         )));
     };
-    let telemetry = telemetry(&ctx)?;
+    let telemetry = telemetry(app)?;
     let cadence = if monitor.cadence_seconds == 0 {
         60
     } else {
@@ -597,7 +840,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
         let checked = checks::QueryEntity::of(&monitor);
         match chart_source(&checked) {
             Ok(Ok(doc)) => doc,
-            Ok(Err(error)) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+            Ok(Err(error)) => return Ok(failed(error, bucket)),
             Err(Chart::NotBuilt(why)) => return Err(not_built_history(why)),
             Err(Chart::Raised(error)) => return Err(internal(error)),
         }
@@ -612,14 +855,14 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
         .await
         .map_err(internal)?;
     let history =
-        match condition_history(&ctx, &telemetry, &source, end, bucket, points, bands).await? {
+        match condition_history(app, &telemetry, &source, end, bucket, points, bands).await? {
             Ok(history) => history,
-            Err(error) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+            Err(error) => return Ok(failed(error, bucket)),
         };
     let keys = monitor.group_by_keys.clone();
     let series = match condition_series(&history, &keys) {
         Ok(series) => series,
-        Err(error) => return Ok(json_response(StatusCode::OK, &failed(error, bucket))),
+        Err(error) => return Ok(failed(error, bucket)),
     };
     let unit = unit_label(&source)?;
     let point = |(at, value, _, _): &SeriesPoint| json!({"at": format_datetime(at), "value": number(*value)});
@@ -631,7 +874,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
     if keys.is_empty() {
         let only = ungrouped_series(&series, &history);
         answer["buckets"] = Value::Array(only.iter().map(point).collect());
-        return Ok(json_response(StatusCode::OK, &answer));
+        return Ok(answer);
     }
     let mut ranked = series;
     ranked.sort_by(|(a_id, a), (b_id, b)| {
@@ -663,7 +906,7 @@ async fn timeseries(ctx: Ctx) -> Result<Response, Refused> {
             .collect(),
     );
     answer["groupsTruncated"] = json!(total.saturating_sub(GROUP_CAP));
-    Ok(json_response(StatusCode::OK, &answer))
+    Ok(answer)
 }
 
 /// Why a chart's source can't be checked.
@@ -1165,7 +1408,7 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
     // When the router stops this request (`Limits::request_timeout`, 60 seconds unless set).
     let request_deadline = tokio::time::Instant::now() + ctx.request_timeout;
     let input = body::preview_body(ctx.body.as_ref()).map_err(refused)?;
-    let monitoring = monitoring(&ctx)?;
+    let monitoring = monitoring(&ctx.app)?;
     // What the preview checks, as a save admits it, then what the backtest runs and what its card
     // is drawn from.
     let (source_config, cadence, keys, card) = if input.source_type == "template" {
@@ -1242,23 +1485,23 @@ async fn preview(ctx: Ctx) -> Result<Response, Refused> {
             return Ok(preview_failed(error, 0, 0, drawn));
         }
     };
-    let telemetry = telemetry(&ctx)?;
+    let telemetry = telemetry(&ctx.app)?;
     let bucket = cadence;
     let points = history_points(&doc);
     let window = bucket * points;
     let end = floor_to(ctx.app.clock().now(), bucket);
     // The whole answer fits the history's budget: the plans' estimates get what it left.
     let answer = Deadline::new(shared_clock(&ctx.app), CHECK_BUDGET_SECONDS);
-    let history = match condition_history(&ctx, &telemetry, &doc, end, bucket, points, None).await?
-    {
-        Ok(history) => history,
-        Err(error) => {
-            let drawn = card
-                .drawn(Some(&telemetry), request_deadline, &illustrative)
-                .await;
-            return Ok(preview_failed(error, bucket, window, drawn));
-        }
-    };
+    let history =
+        match condition_history(&ctx.app, &telemetry, &doc, end, bucket, points, None).await? {
+            Ok(history) => history,
+            Err(error) => {
+                let drawn = card
+                    .drawn(Some(&telemetry), request_deadline, &illustrative)
+                    .await;
+                return Ok(preview_failed(error, bucket, window, drawn));
+            }
+        };
     let series = match condition_series(&history, &keys) {
         Ok(series) => series,
         Err(error) => {
@@ -1517,6 +1760,88 @@ mod tests {
         DateTime::parse_from_rfc3339(text)
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn an_anomaly_cards_chart_reads_three_hours_or_from_an_hour_before_it_opened() {
+        // The hosted card's windows for the same firings and checks.
+        let cases = [
+            (
+                "2026-03-09T15:02:00Z",
+                "2026-03-09T15:04:05Z",
+                [
+                    "2026-03-09T12:05:00Z",
+                    "2026-03-09T15:04:00Z",
+                    "2026-03-09T15:05:00Z",
+                ],
+            ),
+            (
+                "2026-03-09T11:30:00Z",
+                "2026-03-09T15:04:00Z",
+                [
+                    "2026-03-09T10:30:00Z",
+                    "2026-03-09T15:04:00Z",
+                    "2026-03-09T15:04:00Z",
+                ],
+            ),
+            (
+                "2026-03-08T20:00:00Z",
+                "2026-03-09T15:04:30.5Z",
+                [
+                    "2026-03-09T03:05:00Z",
+                    "2026-03-09T15:04:00Z",
+                    "2026-03-09T15:05:00Z",
+                ],
+            ),
+        ];
+        for (started, end, expected) in cases {
+            let (start, read_end, shown_end) = band_window(utc(started), utc(end));
+            assert_eq!(
+                [iso(start), iso(read_end), iso(shown_end)],
+                expected.map(String::from)
+            );
+        }
+    }
+
+    #[test]
+    fn an_anomaly_cards_points_are_kept_one_per_step_from_the_first() {
+        // As the hosted card keeps them: the shortest gap is the step, a missing or unreadable
+        // point is null, and each value has 6 significant digits.
+        let points = [
+            (utc("2026-03-09T14:52:00Z"), 43.5),
+            (utc("2026-03-09T14:50:00Z"), 41.0),
+            (utc("2026-03-09T14:56:00Z"), 1.0 / 3.0),
+            (utc("2026-03-09T14:58:00Z"), f64::NAN),
+            (utc("2026-03-09T15:00:00Z"), 1_234_567.0),
+        ];
+        assert_eq!(
+            encode_points(&points),
+            json!({"start": "2026-03-09T14:50:00Z", "step": 120,
+                   "values": [41.0, 43.5, null, 0.333333, null, 1234570.0]})
+        );
+        assert_eq!(
+            encode_points(&[(utc("2026-03-09T14:50:00Z"), 2.0)]),
+            json!({"start": "2026-03-09T14:50:00Z", "step": 60, "values": [2.0]})
+        );
+        assert_eq!(
+            encode_points(&[(utc("2026-03-09T14:50:00Z"), f64::INFINITY)]),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn a_firings_group_is_keyed_as_checks_key_it() {
+        let group = [
+            ("service.name".to_owned(), json!("checkout")),
+            ("http.route".to_owned(), json!("/a|b")),
+            ("shard".to_owned(), json!(5)),
+        ];
+        assert_eq!(
+            firing_group_key(&group).unwrap(),
+            "http.route=/a\\|b|service.name=checkout|shard=5"
+        );
+        assert_eq!(firing_group_key(&[]).unwrap(), "");
+        assert!(firing_group_key(&[("k".to_owned(), json!(["a"]))]).is_err());
     }
 
     #[test]

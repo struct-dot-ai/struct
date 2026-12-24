@@ -15,17 +15,20 @@ import {
   type MonitorFiring,
   type MonitorSource,
 } from 'struct-web-ui/monitors';
+import { SyntheticCheckPage, SyntheticsTab } from 'struct-web-ui/monitors/synthetics';
 import { monitorExploreHref } from 'struct-web-ui/explore';
 import { apiRequest, describeApiError, withParams } from '../api';
 import { useSession } from '../session';
+import { ServerSlos } from '../slos';
 import { NotificationsTab } from './notifications';
 import { firingPath, monitorPath, monitorReads } from './reads';
+import { Synthetics } from './synthetics';
 
 function Monitors({ children }: { children: ReactNode }) {
-  const { key, me, signal } = useSession();
+  const { csrf, me, signal } = useSession();
   const client = useQueryClient();
   const canChange = me.permission === 'admin';
-  const reads = monitorReads(key);
+  const reads = monitorReads(csrf);
 
   async function refreshMonitors(includeGroups = false) {
     if (signal.aborted) return;
@@ -46,7 +49,7 @@ function Monitors({ children }: { children: ReactNode }) {
     (action: 'resolve' | 'redispatch') =>
     async ({ monitorId, firingId, data }: FiringRequest) => {
       const firing = await apiRequest<MonitorFiring>(
-        key,
+        csrf,
         `${firingPath(monitorId, firingId)}/${action}`,
         { method: 'POST', body: data, signal }
       );
@@ -64,9 +67,9 @@ function Monitors({ children }: { children: ReactNode }) {
     useChanges() {
       const changes = useMonitorChanges({
         ...transport,
-        update: (id, body) => apiRequest(key, monitorPath(id), { method: 'PUT', body, signal }),
+        update: (id, body) => apiRequest(csrf, monitorPath(id), { method: 'PUT', body, signal }),
         async remove(id) {
-          const result = await apiRequest<{ deleted: boolean }>(key, monitorPath(id), {
+          const result = await apiRequest<{ deleted: boolean }>(csrf, monitorPath(id), {
             method: 'DELETE',
             signal,
           });
@@ -81,9 +84,9 @@ function Monitors({ children }: { children: ReactNode }) {
       const silence = useMonitorSilence({
         ...transport,
         silence: (id, body) =>
-          apiRequest(key, `${monitorPath(id)}/silence`, { method: 'POST', body, signal }),
+          apiRequest(csrf, `${monitorPath(id)}/silence`, { method: 'POST', body, signal }),
         endSilence: (id) =>
-          apiRequest(key, `${monitorPath(id)}/silence`, { method: 'DELETE', signal }),
+          apiRequest(csrf, `${monitorPath(id)}/silence`, { method: 'DELETE', signal }),
       });
       return canChange ? silence : null;
     },
@@ -115,13 +118,35 @@ function Monitors({ children }: { children: ReactNode }) {
   return <MonitorContext value={source}>{children}</MonitorContext>;
 }
 
-const adminTabs = [...MONITOR_TABS, { ...monitorTabs.notifications, Content: NotificationsTab }];
+const [monitorsTab, slosTab, ...laterTabs] = MONITOR_TABS;
+const tabs = [
+  monitorsTab,
+  slosTab,
+  { ...monitorTabs.synthetics, Content: SyntheticsTab },
+  ...laterTabs,
+];
+const adminTabs = [...tabs, { ...monitorTabs.notifications, Content: NotificationsTab }];
 
 export function MonitorsPage() {
   const { me } = useSession();
   return (
     <Monitors>
-      <List tabs={me.permission === 'admin' ? adminTabs : MONITOR_TABS} />
+      <ServerSlos>
+        <Synthetics>
+          <List tabs={me.permission === 'admin' ? adminTabs : tabs} />
+        </Synthetics>
+      </ServerSlos>
+    </Monitors>
+  );
+}
+
+export function SyntheticPage() {
+  const { checkId } = useParams();
+  return (
+    <Monitors key={checkId ?? 'new'}>
+      <Synthetics>
+        <SyntheticCheckPage />
+      </Synthetics>
     </Monitors>
   );
 }

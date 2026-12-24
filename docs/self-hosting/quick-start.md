@@ -1,16 +1,32 @@
 ---
 title: "Self-hosting quickstart"
-description: "Build the container, start Struct and send your first trace."
+description: "Get the container image, start Struct and send your first trace."
 ---
 
 This page starts Struct on your computer, with everything inside one container. Then it sends one
-trace and reads it back. You need Docker with Buildx, `curl` and `jq` (see
+trace and reads it back. You need Docker, `curl` and `jq` (see
 [What you need](overview.md#what-you-need)).
 
-## 1. Build the image
+## 1. Get the image
 
-There is no published image yet. Build it once, from the root folder of this repository (the
-folder that holds `image/`):
+Pull the published image by its version, and give it the short name `struct` that the commands on
+these pages use:
+
+```bash
+docker pull ghcr.io/struct-dot-ai/struct:0.1.0
+docker tag ghcr.io/struct-dot-ai/struct:0.1.0 struct
+```
+
+The same image is on Docker Hub as `structai/struct:0.1.0`. It runs on `linux/amd64` and
+`linux/arm64`. Both registries serve one image index with the digest
+`sha256:91faea525d015ba51d231a12ff7ff26de8a11e8548003beafdb3b2c6831ab8a0`. To run exactly those
+bytes, pull `ghcr.io/struct-dot-ai/struct@sha256:91faea525d015ba51d231a12ff7ff26de8a11e8548003beafdb3b2c6831ab8a0`
+instead and tag that.
+
+### Build it from source instead
+
+To run your own changes, build the image with Docker Buildx from the root folder of this
+repository (the folder that holds `image/`):
 
 ```bash
 docker buildx build --load -f image/Dockerfile -t struct .
@@ -67,6 +83,9 @@ docker exec struct rm /var/lib/struct/admin-key
 
 Struct stores only a hash of the key, so it cannot show it again. If you lose it, give Struct a new
 one: see [Keys](keys.md#the-administrator-key).
+
+To sign in as yourself, use the key once to make the first admin account: see
+[Accounts](accounts.md#make-the-first-admin).
 
 ## 4. Make an ingest key
 
@@ -185,9 +204,11 @@ The duration is in milliseconds. A query that Struct cannot run answers `"ok": f
 
 ## Open the web app
 
-Open http://localhost:8080 in a browser and sign in with the administrator key from step 3. The
-key stays in the page's memory, so signing in again is needed after a reload. **Services** lists
-`checkout`; **Monitors**, **Observations**, **Dashboards** and **Explore** read the same API.
+Open http://localhost:8080 in a browser. The first time, Struct asks for the administrator key
+from step 3 to make the first admin account: enter it with your name, email address and a
+password. After that, sign in with your email address and password, and invite others from
+**Members** in the account menu (see [Accounts](accounts.md)). **Services** lists `checkout`;
+**Monitors**, **Observations**, **Dashboards** and **Explore** read the same API.
 
 ## Optional CLI access
 
@@ -207,6 +228,8 @@ to the same login command with `--with-token`. Check that the profile shows
 `self-hosted` and your server origin. An empty monitor list is normal on a new server.
 The CLI saves the verified key under the named profile. Run `struct --profile local logout`
 to remove the saved copy. Revoke the key on the server to invalidate it.
+Once you have an [account](accounts.md), add `--device` to the login command instead to sign the
+CLI in as yourself with a code you approve in the web app.
 
 ## Next
 

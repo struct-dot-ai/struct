@@ -33,9 +33,8 @@ preserve the rationale. Contributors need no separate decision record or special
 ## Confirm a decision
 
 Check each changed rule on every review. Look for an explicit statement by a human
-with **Maintain or Admin** access in the PR description or discussion. For a
-maintainer-authored description or a comment covering several rules, put each
-confirmation on its own line. State the exact proposed behavior, for example
+with **Maintain or Admin** access in the PR description or discussion. Use natural
+language. One reply can explicitly confirm several choices. For example
 
 > I confirm the export timeout defaults to five seconds.
 This includes the PR author. Authorship alone grants no authority to confirm a choice.
@@ -87,10 +86,15 @@ ask a maintainer to decide. Resolve the thread after addressing the concern.
 Review is opt-in for every PR, including a maintainer's own branch. Opening a PR,
 marking it ready or pushing commits does not request feedback. For each pass,
 ask someone with Maintain or Admin access to post a new top-level PR comment containing only
-`/review`. Initial authorization selects the head. A later push invalidates the request,
-including while it waits in the per-PR queue. To target a particular revision, use
-`/review <full-head-sha>` with its 40-character commit ID.
-Either form discards stale results. After a push, request another pass if needed.
+`/review`. Initial authorization selects the head. To target a particular revision,
+use `/review <full-head-sha>` with its 40-character commit ID. A push before
+analysis starts requires a new request. Once analysis starts, a push to the PR
+leaves the feedback on the reviewed commit and prevents approval of the new one.
+The first runner tries to add 👀 after checking the requester. If GitHub denies
+the reaction, look for a run link or the PR Review check. If a maintainer's
+request becomes stale or the review is interrupted, check the linked run in
+the status comment. Merges into main during analysis leave the review pinned
+to its original comparison, even when the same files change.
 
 A maintainer can also authorize an App to post the command as their GitHub user.
 The requester must still have Maintain or Admin access at collection and delivery.
@@ -100,7 +104,9 @@ identity, role and decision checks apply regardless of the client used.
 
 The next pass should revisit
 open findings, link relevant replies, update the table and clear findings addressed by
-new evidence. Keep follow-up in existing threads to avoid duplicate comments.
+new evidence. Attach remaining findings inline where the current diff allows.
+In the collapsed verification table, use **Behavior verified** to describe each
+observable change or guarantee the review checked.
 Recheck the head before posting. A push makes the old verdict stale. Review the latest
 revision before relying on the result.
 
@@ -112,7 +118,9 @@ green workflow run. The verdict, required
 conversation resolution are separate. Obtain human code-owner approval for protected
 paths. Check each requirement on the current PR before a maintainer merges it.
 
-The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The delivery code checks the verdict and effective branch rules before approving.
+The [approval policy](PR_REVIEW_POLICY.md) describes the controls. The reviewer reports
+missing evidence and unclear intent as warnings or errors. Delivery uses finding
+severity, including summary findings, and checks decision confirmations.
 Changes from trusted contributors with at most 1,000 counted additions and deletions
 can qualify. Only prose under the top-level `docs/` directory is excluded. Both
 sides of a rename or copy must qualify. Count scripts, executable documentation
@@ -120,4 +128,4 @@ and moved code. Review the entire diff regardless of size.
 The bot may approve before CI finishes, while discussions remain open or when
 a code owner must also approve. Evaluate each concern against the current revision.
 External submissions, warnings, errors, unclear intent, missing
-proof and incomplete reviews prevent approval. A new push dismisses approvals.
+proof and incomplete reviews prevent approval. After a push, verify that the approval names the current commit.

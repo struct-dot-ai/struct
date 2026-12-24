@@ -11,6 +11,7 @@ import {
 } from 'struct-web-ui';
 import { readCatalog } from 'struct-web-ui/services/catalog';
 import { refusedAsAbsent } from 'struct-web-ui/services/documents';
+import { ExploreRejected } from 'struct-web-ui/services';
 import { readOpenFirings } from 'struct-web-ui/monitors';
 import { apiRequest, withParams } from '../api';
 import { useSession } from '../session';
@@ -28,12 +29,12 @@ export type ServiceAnswer = { result: unknown; evalTime: number };
 
 function serviceAnswer(data: TelemetryQueryResponse, optional: readonly string[]): ServiceAnswer {
   if (data.error) {
-    throw new Error(data.error);
+    throw new ExploreRejected([data.error]);
   }
   if (!data.ok) {
     const errors = data.errors ?? [];
     if (refusedAsAbsent(errors, optional)) return { result: null, evalTime: Date.now() };
-    throw new Error(errors.length ? errors.join(' ') : 'The query is not valid.');
+    throw new ExploreRejected(errors.length ? errors : ['The query is not valid.'], true);
   }
   const evalTime = data.evalTime ? Date.parse(data.evalTime) : NaN;
   return { result: data.result, evalTime: Number.isFinite(evalTime) ? evalTime : Date.now() };
@@ -45,13 +46,13 @@ export function useServiceRead(
   enabled = true,
   optional: readonly string[] = []
 ) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['services-read', document],
     enabled: enabled && document !== null,
     queryFn: async ({ signal }) =>
       serviceAnswer(
-        await apiRequest<TelemetryQueryResponse>(key, '/telemetry/query', {
+        await apiRequest<TelemetryQueryResponse>(csrf, '/telemetry/query', {
           method: 'POST',
           body: { document },
           signal,
@@ -80,9 +81,9 @@ export function useInventory(enabled = true) {
 
 type OpenFiring = OpenFiringSource & { id: string };
 
-function fetchOpenFirings(key: string, signal: AbortSignal) {
+function fetchOpenFirings(csrf: string, signal: AbortSignal) {
   return readOpenFirings<OpenFiring>((params) =>
-    apiRequest(key, withParams('/monitors/firings', params), { signal })
+    apiRequest(csrf, withParams('/monitors/firings', params), { signal })
   );
 }
 
@@ -91,17 +92,17 @@ function fetchOpenFirings(key: string, signal: AbortSignal) {
  * and Try again cover both the monitors and their open firings.
  */
 export function useServiceMonitors() {
-  const { key } = useSession();
+  const { csrf } = useSession();
   const monitors = useQuery({
     queryKey: ['services-monitors'],
     staleTime: 30_000,
     queryFn: ({ signal }) =>
-      apiRequest<{ monitors: ServiceMonitorSource[] }>(key, '/monitors/', { signal }),
+      apiRequest<{ monitors: ServiceMonitorSource[] }>(csrf, '/monitors/', { signal }),
   });
   const firings = useQuery({
     queryKey: ['services-open-firings'],
     staleTime: 30_000,
-    queryFn: ({ signal }) => fetchOpenFirings(key, signal),
+    queryFn: ({ signal }) => fetchOpenFirings(csrf, signal),
   });
   const byService = useMemo(
     () =>
@@ -122,7 +123,7 @@ export function useServiceMonitors() {
 }
 
 export function useSentMetrics(service: string) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   return useQuery({
     queryKey: ['services-describe', service],
     queryFn: ({ signal }) =>
@@ -135,9 +136,9 @@ export function useSentMetrics(service: string) {
             page: String(page),
             pageSize: String(pageSize),
           });
-          return apiRequest(key, `/telemetry/describe?${params}`, { signal });
+          return apiRequest(csrf, `/telemetry/describe?${params}`, { signal });
         },
-        (message) => new Error(message)
+        (message) => new ExploreRejected([message])
       ),
   });
 }

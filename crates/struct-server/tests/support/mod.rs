@@ -423,25 +423,36 @@ fn decode(text: &str) -> String {
 /// An all-native Observation batch of `count` events of one definition, the definition's
 /// canonical text, as the SDK would send them.
 pub fn native_batch(count: usize) -> (Vec<u8>, String) {
+    native_batch_for(count, "checkout", 6)
+}
+
+pub fn native_batch_for(count: usize, service: &str, seed: u8) -> (Vec<u8>, String) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    native_batch_at(count, service, [seed; 16], now)
+}
+
+/// [`native_batch_for`] with a whole seed, its events all at `time_ns`.
+pub fn native_batch_at(
+    count: usize,
+    service: &str,
+    seed: [u8; 16],
+    time_ns: u64,
+) -> (Vec<u8>, String) {
     use struct_observation_codec::format2::{
         AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
     };
     use struct_observation_codec::{Binding, EncodingDefinition, FieldValue, Value};
     const DEFINITION: &str = r#"{"version":1,"kind":"event","definition_id":"def_checkout","output_id":"out_checkout","event_name":"checkout.completed","severity":"INFO","fields":[{"name":"status","type":"int"}],"static":[]}"#;
     let definition = EncodingDefinition::from_json(DEFINITION.as_bytes()).unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
     let header = BatchHeader {
         stream_id: [5; 16],
         sequence: 1,
-        seed: [6; 16],
-        base_time_ns: now,
-        resource: &[(
-            "service.name",
-            AttributeValue::Scalar(Value::Str("checkout")),
-        )],
+        seed,
+        base_time_ns: time_ns,
+        resource: &[("service.name", AttributeValue::Scalar(Value::Str(service)))],
         resource_schema_url: "",
         scope: Scope {
             name: "struct.capture",
@@ -467,7 +478,7 @@ pub fn native_batch(count: usize) -> (Vec<u8>, String) {
         encoder
             .add_event(&Event {
                 slot,
-                time_unix_nano: now,
+                time_unix_nano: time_ns,
                 trace: None,
                 enclosing_span_id: None,
                 fields: &fields,

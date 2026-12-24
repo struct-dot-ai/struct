@@ -121,6 +121,8 @@ fn the_errors_the_contract_documents_are_the_errors_the_server_gives() {
             ApiError::credential_store_unavailable(),
         ),
         ("server_busy", ApiError::server_busy()),
+        ("admin_required", ApiError::admin_required()),
+        ("csrf_token_invalid", ApiError::csrf_token_invalid()),
     ] {
         let entry = documented(code);
         assert_eq!(entry.status, error.status.as_u16(), "{code}");

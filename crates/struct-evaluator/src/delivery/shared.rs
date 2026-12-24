@@ -19,6 +19,7 @@ use struct_notify::{
 use struct_ql::parser::TextParser;
 
 pub mod cards;
+pub mod clicks;
 
 /// The time an alert card's operation starts at, and its lease's: the wall clock's, unless a test
 /// sets its own ([`NativeSender::with_clock`]).
@@ -34,6 +35,9 @@ const THREADS_KEY: &str = "slack_threads";
 const REMINDERS_KEY: &str = "reminders_sent";
 /// Where a Slack destination keeps the bot token it posts with.
 const BOT_TOKEN_KEY: &str = "bot_token";
+/// Where a Slack destination keeps its Slack app's signing secret, when it has one: its alert card
+/// then offers the mute menu.
+pub(super) const SIGNING_SECRET_KEY: &str = "signing_secret";
 /// The most reminders a receiver gets for one firing.
 pub const REMINDER_CAP: i64 = 3;
 /// Whatever an offer (a delivery row) already reached stays reached for the offer's life, plus this
@@ -52,6 +56,14 @@ pub struct NativeSender {
     clock: Clock,
     /// How the alert card reads a monitor's conditions.
     parser: TextParser,
+    /// What the alert card's chart is drawn and read with; none draws no chart.
+    charts: Option<std::sync::Arc<cards::Charts>>,
+    /// Where a roll-up card reads its groups' series, whether or not it can draw them; none reads
+    /// nothing, and the card is worded without them.
+    series: Option<std::sync::Arc<dyn cards::ChartSeries>>,
+    /// The display name of each monitor template the installation offers, by its id: a template
+    /// monitor's card is worded with it, and one whose template isn't here keeps the plain message.
+    template_names: std::sync::Arc<BTreeMap<String, String>>,
 }
 
 /// A statement sent unnamed, so nothing of it outlives its transaction (PgBouncer in transaction
@@ -400,10 +412,15 @@ impl NativeSender {
             .collect();
         // A card that replied with this reminder already (its edit failed, or the sender stopped,
         // after the reply) is only refreshed: its own record of the reply is the ledger's here,
-        // measured as the ledger is (the receiver's interval, and no less than this offer's age).
+        // measured as the ledger is (the receiver's interval, and no less than this offer's age). A
+        // card that rolls up spaces its own reminders and records each before its edit, so its
+        // reminder is left to it.
         let offer_age = (Utc::now() - row.created_at).num_seconds().max(0);
+        let rolls_up = card_facts
+            .as_ref()
+            .and_then(|facts| cards::rolls_up(&facts.monitor, &self.parser));
         let reminded: BTreeSet<String> = match (&card_facts, found.action) {
-            (Some(card_facts), Action::Repeat) => planned
+            (Some(card_facts), Action::Repeat) if rolls_up != Some(true) => planned
                 .iter()
                 .filter_map(|p| {
                     let (_, channel) = slack_receivers
@@ -981,6 +998,7 @@ pub fn receivers_with_intervals(entries: &[serde_json::Value]) -> Vec<(Receiver,
                     destination: Destination::Slack(Slack {
                         channel,
                         token: Secret::new(text(&[BOT_TOKEN_KEY]).unwrap_or_default()),
+                        signing_secret: text(&[SIGNING_SECRET_KEY]).map(Secret::new),
                     }),
                 }
             }

@@ -5,18 +5,22 @@ import { usePageTab } from '../redesign/usePageTab';
 
 import { MonitorsTab } from './monitors-tab/MonitorsTab';
 import { FiringsTab } from './firings/FiringsTab';
+import { SlosTab } from '../slos/SlosTab';
 import type { ComponentType, ReactNode } from 'react';
 
 export type MonitorsTabProps = { tabs: ReactNode };
 type MonitorTab = { id: string; label: string; Content: ComponentType<MonitorsTabProps> };
 export const monitorTabs = {
   monitors: { id: 'monitors', label: 'Monitors' },
+  slos: { id: 'slos', label: 'SLOs' },
+  synthetics: { id: 'synthetics', label: 'Synthetics' },
   firings: { id: 'firings', label: 'Firings' },
   notifications: { id: 'notifications', label: 'Notifications' },
 } as const;
 
 export const MONITOR_TABS: readonly MonitorTab[] = [
   { ...monitorTabs.monitors, Content: MonitorsTab },
+  { ...monitorTabs.slos, Content: SlosTab },
   { ...monitorTabs.firings, Content: FiringsTab },
 ];
 

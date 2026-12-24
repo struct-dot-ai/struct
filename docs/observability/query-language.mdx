@@ -684,6 +684,7 @@ The telemetry query tools and CLI accept only query documents. When a question f
 | ------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `ok: false`: the document is invalid                                            | Exit 1, `query_invalid`                | Apply the fix in `errors`, then run it again.                                                                             |
 | `error`: the document is valid, the read failed                                 | Exit 1, `telemetry_query_rejected`     | Narrow the range, add filters, or read fewer rows. Then run it again.                                                     |
+| `error`: ClickHouse refused a read's statement as longer than its `max_query_size` | Exit 1, `telemetry_query_rejected` | Filter to fewer Observation events or spans, or select fewer attributes. Then run it again. |
 | HTTP 429: the workspace is past its [query limits](/observability/query#limits) | Exit 1, `telemetry_query_rate_limited` | Wait `retryAfterSeconds`, then run it again. If the message names the concurrency limit, also send fewer queries at once. |
 | HTTP 503: Struct's telemetry reads are busy for a moment                        | Exit 1, `telemetry_query_busy`         | Wait 5 seconds (`Retry-After`), then run it again unchanged.                                                              |
 

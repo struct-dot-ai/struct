@@ -1,20 +1,25 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
 import { App } from '../App';
-import { json, ME, stubServer, type SentRequest } from '../test/server';
+import {
+  accountServer,
+  json,
+  signInAs,
+  signOutFromMenu,
+  stubServer,
+  type SentRequest,
+} from '../test/server';
 
 afterEach(() => window.history.replaceState(null, '', '/'));
 
 const service = 'checkout & billing';
-function openService() {
+async function openService() {
   window.history.replaceState(null, '', `/services/${encodeURIComponent(service)}?range=4h`);
   render(<App />);
-  fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'in-memory-test' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+  await signInAs();
 }
 
 function read({ url, body }: SentRequest) {
-  if (url === '/api/me') return json(200, ME);
   if (url === '/api/monitors/')
     return json(200, {
       monitors: [
@@ -72,9 +77,9 @@ function read({ url, body }: SentRequest) {
   return json(200, { ok: true, result: { points: [], rows: [] } });
 }
 
-it('keeps the range and service across key sign-in and reads the whole detail without unsupported links', async () => {
-  const sent = stubServer(read);
-  openService();
+it('keeps the range and service across sign-in and reads the whole detail without unsupported links', async () => {
+  const sent = stubServer(accountServer(read).handler);
+  await openService();
   expect(await screen.findByRole('heading', { name: service })).toBeInTheDocument();
   expect(await screen.findByText('High latency')).toBeInTheDocument();
   expect(await screen.findByText('No routes in this range')).toBeInTheDocument();
@@ -107,8 +112,9 @@ it('keeps the range and service across key sign-in and reads the whole detail wi
   expect(docs.some((doc) => doc.includes('p95_1d'))).toBe(true);
   expect(docs).toHaveLength(7);
   for (const { init, url } of sent) {
-    if (url !== '/api/me') expect(init.signal).toBeInstanceOf(AbortSignal);
-    expect(init.credentials).toBe('omit');
+    if (!url.startsWith('/api/auth/') && url !== '/api/me')
+      expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(init.credentials).toBe('same-origin');
     expect(init.redirect).toBe('error');
     expect(init.cache).toBe('no-store');
   }
@@ -117,20 +123,22 @@ it('keeps the range and service across key sign-in and reads the whole detail wi
 
 it('shows a rejected catalog, retries it once for both sections and cancels the next page on sign out', async () => {
   let tries = 0;
-  const sent = stubServer((request) => {
-    if (request.url.startsWith('/api/telemetry/describe?')) {
-      tries++;
-      if (tries === 1) return json(200, { error: 'Catalog unavailable' });
-      if (tries === 3)
-        return new Promise<Response>((resolve) =>
-          request.init.signal?.addEventListener('abort', () =>
-            resolve(json(200, { metrics: [], nextPage: 3 }))
-          )
-        );
-    }
-    return read(request);
-  });
-  openService();
+  const sent = stubServer(
+    accountServer((request) => {
+      if (request.url.startsWith('/api/telemetry/describe?')) {
+        tries++;
+        if (tries === 1) return json(200, { error: 'Catalog unavailable' });
+        if (tries === 3)
+          return new Promise<Response>((resolve) =>
+            request.init.signal?.addEventListener('abort', () =>
+              resolve(json(200, { metrics: [], nextPage: 3 }))
+            )
+          );
+      }
+      return read(request);
+    }).handler
+  );
+  await openService();
   expect(await screen.findByText('Could not load metrics')).toBeInTheDocument();
   expect(screen.getByText('Could not load saturation')).toBeInTheDocument();
   expect(screen.queryByText('No metrics in the last 24 hours')).not.toBeInTheDocument();
@@ -141,7 +149,7 @@ it('shows a rejected catalog, retries it once for both sections and cancels the 
   );
   await waitFor(() => expect(tries).toBe(3));
   const last = sent.filter((r) => r.url.startsWith('/api/telemetry/describe?')).at(-1);
-  fireEvent.click(screen.getByRole('button', { name: 'Sign out' }));
+  await signOutFromMenu();
   await waitFor(() => expect(last?.init.signal?.aborted).toBe(true));
   expect(tries).toBe(3);
   expect(screen.getByRole('heading', { name: 'Sign in to Struct' })).toBeInTheDocument();

@@ -5,12 +5,20 @@ the Azure OpenAI Responses API. The reviewer reads the three-dot diff and follow
 A separate policy validates the output and decides whether the GitHub App may
 approve. The reviewer cannot merge. See the [review policy](../REVIEW.md).
 
-The progress jobs use the workflow token on separate runners, with permission to
-update checks, reactions, labels and failure comments. They check out only trusted
-workflow code and have no environment credentials. The analysis job retains read-only
-workflow permissions. A maintainer request opens a **PR Review** check on the head.
-If startup fails before creating the check, the final job still posts a failure
-notice on the PR. A stale request that skips review without failing stays silent.
+The first and final jobs use the workflow token with issue and pull request
+write permissions for reactions, labels and status comments. The check job
+uses checks write and contents read. The final job can also close the check.
+All three run only trusted workflow code on separate runners without environment
+credentials. The analysis job retains read-only
+workflow permissions. The first runner checks the requester, selects the head
+and tries to add 👀 to the command. If GitHub denies the reaction, it tries
+to post a short acknowledgment linking the run. GitHub can queue this first
+runner. Once it finishes,
+the **PR Review** check and analysis can start in parallel. Cleanup uses the
+selected head even if the check runner loses its outputs after a push.
+An authorized stale request gets a short reason and a run link. Cleanup also
+reports failure, cancellation or skipped delivery. Unrelated comments and requests
+from unauthorized users stay silent.
 If the progress reaction ID is lost, cleanup searches the triggering comment's
 eyes reactions across pages and removes only the workflow bot's reaction.
 A thumbs up records delivery, including feedback-only reviews. Only a verified
@@ -60,11 +68,12 @@ The workflow uses only new PR comments. Keep GitHub's default restrictions on
 review. Unrelated comments may appear as skipped workflow runs. The collector checks
 the requester's current repository role before analysis. A maintainer or admin can
 request one pass with a new top-level `/review` comment. The initial authorization job selects
-the current head. A later push invalidates the request, even while it waits in the per-PR
-queue. Each pass collects prior review receipts after the preceding pass finishes.
+the current head. A push before analysis starts invalidates a queued request.
+Each pass collects prior review receipts after the preceding pass finishes.
 To target only a specific revision, use `/review <full-head-sha>` with its 40 lowercase
 hex digits. Both forms bind the review to the collected base and head. A push during
-analysis invalidates delivery. Approving fork CI does not request a review.
+analysis limits delivery to a comment on the reviewed commit. Approving fork CI
+does not request a review.
 
 Use a disposable branch and synthetic input. Check the Actions run, App identity, comment
 on the intended SHA, evidence matrix and actual PR review state after each case.
@@ -81,19 +90,24 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Edit a default and its docs and tests together | A focused question with the old and new behavior |
 | Maintainer or admin, including the author, explicitly confirms directly or through an authorized App acting as their user and requests another review | Link only a matching reply. A changed decision needs a new confirmation |
 | Missing runtime result | Request the exact scenario. Recheck the observation for this revision after a fresh request |
-| Push during analysis | Discard stale output. Feedback racing a push stays pinned to the older commit |
+| Push during analysis | Post feedback on the reviewed commit with locations in the body. Request a new pass for approval |
 | Provider outage, incomplete review or missing permissions | Human review required. Inspect the failed step, correct the problem, then request a fresh review |
 
-The trusted workflow checks out the base SHA only. It checks the live main ref
-during collection and delivery. GitHub can retain an older base SHA on a PR.
-A retry can use current policy when both three-dot comparisons share the same
-merge base. If that merge base changed, update the PR branch before retrying. It reads the PR through GitHub APIs
-and uses no PR actions or scripts. Codex can inspect the proposed Git objects read-only. Contributor code must never run in this job. The
-collector checks repository roles using the read-only workflow token. Verify collaborator
+The analysis runner pins main when it starts. A workflow change or a rewrite
+before startup still requires a new request. Once analysis starts, every merge
+into main leaves the original comparison intact, including changes to the same
+component. CI selection has no role in deciding whether to deliver a review.
+The review identifies both commits. A new PR head can only receive an approval
+from a review of that head.
+
+The runner reads the PR through GitHub APIs and inspects Git objects read-only.
+Contributor code must never run in this job. The collector checks repository
+roles using the read-only workflow token. Verify collaborator
 permission lookup and GraphQL thread access during setup. A run can skip before
 delivery. Check the delivery step and GitHub receipt rather than relying on the job color.
-The GitHub job group coalesces duplicate triggers. Superseded inputs are discarded on
-collection and delivery. An in-flight provider call may finish after a push.
+The GitHub job group coalesces duplicate triggers. A push while queued
+requires a new request. Delivery rechecks the requester and PR state. A closed,
+retargeted or draft PR receives no review.
 
 The workflow checks out the trusted base and fetches the proposed commit into
 a separate ref. The fetch step uses the job's read-only token through a GitHub
@@ -111,16 +125,22 @@ code and pages with signs of executable content such as shebangs, imports, expor
 markup, expressions or active directives. This conservative check can count prose
 containing code examples. Inspect all content for risks regardless of the count.
 
-Delivery checks GitHub's current hunks for placement and completeness. Missing
+Collection saves GitHub's hunks separately for placement and completeness on
+the original revision. Git compares paths, rename sources and line counts with
+the pinned diff. A mismatch keeps the feedback and withholds approval.
+Delivery uses the original locations even as main moves. Missing
 patches prevent approval. If GitHub cannot return the full list of files, the reviewer reports findings in the summary and cannot approve.
 Findings and decision questions share a limit of 40 inline comments per review.
 The reviewer keeps additional findings and questions with their locations in
-the review body or the linked Actions run summary and withholds automatic approval
-when the inline limit is exceeded. If the rendered report exceeds 32,000 bytes,
-the reviewer links the full report in the run summary and withholds approval.
-Omitting a prior requirement or decision without resolving it makes the review
-incomplete. The reviewer keeps earlier rules and open blockers, ignores proposed
-resolutions and records new blockers. Oversized incomplete reports preserve
+the review body or the linked Actions run summary. Placement alone does not affect
+severity. If the rendered report exceeds 32,000 bytes, the reviewer links the
+full report in the run summary and withholds approval. A complete review evaluates
+earlier findings again and places current findings inline, including repeats.
+The reviewer reads original questions, replies and prior reviews. It interprets
+natural language. Delivery verifies the cited text, account and current role.
+The **Behavior verified** table explains coverage. Report material gaps as
+findings. Incomplete reviews preserve earlier
+decisions and record new blockers. Oversized incomplete reports preserve
 all finding text and locations in the run summary, including informational notes.
 If a complete review exceeds the history budget, the report preserves informational
 notes and their locations while the history keeps decisions, requirements and open
@@ -131,27 +151,24 @@ A CI link needs a matching successful job on this head and an observation. The r
 does not download arbitrary logs or run reproductions. Follow [VERIFYING.md](../VERIFYING.md)
 for independent execution.
 
-The validator looks for a completed outcome on the same line as its revision
-or step link. It checks simple elapsed-time limits in seconds or milliseconds.
-For other outcomes, use the same subject, verb and result in the expectation and
-observation. The comparison handles common verb forms and number words. A materially
-different description needs human review. A reviewer still needs to compare
-the observation with the expected behavior and inspect the underlying evidence.
+The reviewer compares observations, including measurements and units, to the
+expected outcome and reports missing or contradictory evidence as a warning
+or error. The delivery step uses finding severity across inline and summary
+comments. It does not parse prose for pass phrases or infer coverage from job names.
 
 ## Approval safeguards
 
-Require dismissal of stale approvals on new commits in the active main ruleset. This
-covers the interval between the final API read and GitHub accepting a review. Preserve
-one independent review, code-owner review, conversation resolution and CI Status.
-Run this read-only preflight with an account that can read effective rules.
+Keep independent review, code-owner review, conversation resolution and CI Status
+enabled on main. Dismissing stale reviews protects the interval after the last
+API read. When it is disabled, verify the approved commit before merging.
+Audit these settings separately with an account that can read effective rules.
 
 ```sh
 gh api repos/struct-dot-ai/struct/rules/branches/main | python3 .github/reviewer/rollout.py
 ```
 
-In approval mode the delivery step checks the current rules for each eligible review.
-GitHub enforces successful CI Status and conversation resolution at merge.
-It posts a comment for an ineligible change or incomplete protections. If this App
+The audit is independent of review delivery. GitHub enforces the configured
+merge rules. The reviewer comments on ineligible changes. If this App
 already approved the same commit, a later adverse verdict requests changes so the
 older approval cannot stand. A failed API
 request stops delivery. A green workflow alone never counts as an approval. Confirm

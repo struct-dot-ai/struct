@@ -11,6 +11,7 @@ would hide a failure.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import logging
 import os
 import threading
@@ -64,6 +65,8 @@ class _Receiver:
 
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
                 bodies.setdefault(self.path, []).append(body)
                 self.send_response(receiver.status)
                 self.send_header("Content-Length", "0")

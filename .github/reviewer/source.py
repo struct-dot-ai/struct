@@ -109,6 +109,25 @@ def moved_lines(root, base, head, moves):
     return measured
 
 
+def matches_comparison(raw, files):
+    """Compare GitHub placement data with the counts on the reviewed Git objects."""
+    remaining = {f["filename"]: f for f in files}
+    records = iter(raw.rstrip(b"\0").split(b"\0"))
+    try:
+        for entry in records:
+            additions, deletions, name = entry.split(b"\t", 2)
+            previous = None
+            if not name:  # With -z Git gives a rename two separate path fields.
+                previous, name = next(records).decode(), next(records)
+            item = remaining.pop(name.decode())
+            if (item.get("previous_filename") != previous or
+                    (item["additions"], item["deletions"]) != (int(additions), int(deletions))):
+                return False
+    except (KeyError, ValueError, StopIteration):
+        return False
+    return not remaining
+
+
 def prepare_source(root, directory):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root)
@@ -128,6 +147,25 @@ def prepare_source(root, directory):
     paths = raw.decode().rstrip("\0").split("\0")
     if not raw:
         raise ValueError("Empty comparison")
+    # The PR files API follows live main. If it moved during collection,
+    # never use a smaller comparison to qualify this review for approval.
+    placement = directory / "review-placement.json"
+    if placement.exists():
+        saved = json.loads(placement.read_text())
+        data = saved["placement"]
+        captured = {f["filename"] for f in data["files"]}
+        captured.update(f["previous_filename"] for f in data["files"] if "previous_filename" in f)
+        if set(paths) != captured:
+            # A pinned location may have vanished from the live file list.
+            # Preserve all findings and their locations in the review body.
+            data.update(incomplete=True, summary_only=True, files=[], pinned_paths=paths)
+            placement.write_text(json.dumps(saved))
+        elif not data.get("incomplete"):
+            stats = git("diff", "--no-ext-diff", "--no-textconv", "--find-renames",
+                        "--numstat", "-z", comparison, "--")
+            if not matches_comparison(stats, data["files"]):
+                data["incomplete"] = True
+                placement.write_text(json.dumps(saved))
     (directory / "mapping.json").write_text(json.dumps(map_changes(root, paths), indent=2))
     with (directory / "review-prompt.md").open("a") as prompt:
         prompt.write(
@@ -143,6 +181,8 @@ if __name__ == "__main__":
         prepare_source(Path.cwd(), Path(os.environ["RUNNER_TEMP"]))
     except StaleRevision as stale:
         print(stale)
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("skip_code=head", file=output)
     else:
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("current=true", file=output)

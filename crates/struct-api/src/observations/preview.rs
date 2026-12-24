@@ -25,8 +25,9 @@ use super::model::{
     DraftChange, ObservationActor, ObservationExpiry, ObservationPublication, OverlayRow, ScopeRow,
     Target,
 };
-use super::publication::{store_failure, turned_off, PreviewRule, Publisher};
+use super::publication::{busy, store_failure, turned_off, PreviewRule, Publisher};
 use super::request::{CreateDraftRequest, RequestOperation};
+use super::restriction::Restriction;
 use super::service::{
     draft_archive_version, load_draft, read_configuration, record_change, require_archive_version,
     ConfigurationReadError, Observations, MAX_DOCUMENT_BYTES,
@@ -41,6 +42,10 @@ pub const PREVIEW_UNIT: &str = "{match}";
 pub const PREVIEW_ID_ATTRIBUTE: &str = "observation_preview.id";
 pub const OBSERVATION_ATTRIBUTE: &str = "observation_preview.observation_id";
 pub const OUTPUT_ATTRIBUTE: &str = "observation_preview.output";
+/// A call counter's output attribute: the one a Go preview counter must have.
+pub const CALLS_OUTPUT: &str = "/emit/event";
+/// What a call counter's Observation attribute starts with, before its source Observation's ID.
+pub const CALLS_PREFIX: &str = "observation_preview.calls.";
 
 /// How long a preview counts unless asked otherwise, and the shortest and longest it may.
 pub const DEFAULT_SECONDS: i64 = 300;
@@ -164,6 +169,30 @@ pub fn parse_preview_id(preview_id: &str) -> Option<(String, u64)> {
 /// A reserved ID, so a preview never reserves or overrides a real Observation's identity.
 pub fn preview_observation_id(draft_id: &str, attempt: u64, source_id: &str) -> String {
     format!("{PREVIEW_OBSERVATION_PREFIX}{draft_id}.{attempt}.{source_id}")
+}
+
+/// The Observation attribute a call counter's points carry for a source Observation. A source
+/// Observation's ID never starts with the reserved prefix, so it is never a source's own.
+pub fn preview_calls_label(source_id: &str) -> String {
+    format!("{CALLS_PREFIX}{source_id}")
+}
+
+/// The reserved ID of the Observation that counts calls of a source Observation's hook: a preview
+/// Observation ID, as every preview Observation has, for its label in place of the source's ID.
+pub fn preview_calls_id(draft_id: &str, attempt: u64, source_id: &str) -> String {
+    preview_observation_id(draft_id, attempt, &preview_calls_label(source_id))
+}
+
+/// The preview Observation ID a health report names, with a call counter's ID mapped back to the
+/// counting copy of its source Observation.
+pub fn preview_member(observation_id: &str, prefix: &str) -> String {
+    match observation_id
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix(CALLS_PREFIX))
+    {
+        Some(source) => format!("{prefix}{source}"),
+        None => observation_id.to_owned(),
+    }
 }
 
 /// The definitions an overlay's first draft adds: every version of its `addObservation`
@@ -396,6 +425,125 @@ pub fn counter_definition(
     Ok(copy)
 }
 
+/// The SIL source of one version's call counter: the version's target, point and captures, so it
+/// binds as the counting copy does, without its conditions or rules, emitting one counter in the
+/// counting copy's own format whose Observation attribute is `label`. A paired definition counts
+/// each operation it starts.
+pub fn calls_definition(
+    definition: &Json,
+    preview_id: &str,
+    label: &str,
+) -> Result<Json, &'static str> {
+    let mut copy = source_read(definition)?;
+    let Json::Object(pairs) = &mut copy else {
+        return Err("the definition is not an object");
+    };
+    pairs.retain(|(key, _)| key != "when" && key != "on");
+    if let Some((_, Json::Object(start))) = pairs.iter_mut().find(|(key, _)| key == "start") {
+        start.retain(|(key, _)| key != "when");
+    }
+    let counter = Json::Object(vec![
+        ("type".to_owned(), text("counter")),
+        ("name".to_owned(), text(PREVIEW_METRIC)),
+        ("value".to_owned(), Json::Int(1)),
+        ("unit".to_owned(), text(PREVIEW_UNIT)),
+        (
+            "attributes".to_owned(),
+            Json::Object(vec![
+                (PREVIEW_ID_ATTRIBUTE.to_owned(), text(preview_id)),
+                (OBSERVATION_ATTRIBUTE.to_owned(), text(label)),
+                (OUTPUT_ATTRIBUTE.to_owned(), text(CALLS_OUTPUT)),
+            ]),
+        ),
+    ]);
+    set_member(
+        &mut copy,
+        "emit",
+        Json::Object(vec![("metrics".to_owned(), Json::Array(vec![counter]))]),
+    )?;
+    Ok(copy)
+}
+
+/// The `args` and `locals` names `value`'s normalized reads start with, as an SDK binds them.
+fn bindings<'a>(value: &'a Json, names: &mut BTreeSet<(&'a str, &'a str)>) {
+    match value {
+        Json::Array(items) => items.iter().for_each(|item| bindings(item, names)),
+        Json::Object(pairs) => {
+            if let (Some(Json::String(root)), Some(Json::Array(steps))) =
+                (member(value, "root"), member(value, "steps"))
+            {
+                if root == "args" || root == "locals" {
+                    if let Some(Json::Array(first)) = steps.first() {
+                        if let [_, Json::String(name)] = first.as_slice() {
+                            names.insert((root.as_str(), name.as_str()));
+                        }
+                    }
+                }
+            } else {
+                pairs.iter().for_each(|(_, item)| bindings(item, names));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a version's call counter needs the same arguments and locals as its counting copy. An
+/// SDK installs a version only on a function that has every argument and local the version reads,
+/// conditions included, and otherwise falls back to the next version. A call counter drops the
+/// conditions, so it selects the same function only if its captures read every name its conditions
+/// read.
+pub fn calls_bind_alike(definition: &Json, action_paths: &[String]) -> bool {
+    let start = member(definition, "start").filter(|start| matches!(start, Json::Object(_)));
+    let mut conditions: Vec<Json> = Vec::new();
+    conditions.extend(member(definition, "when").cloned());
+    conditions.extend(start.and_then(|start| member(start, "when")).cloned());
+    for path in action_paths {
+        let (prefix, rest) = path.split_once("/emit/").unwrap_or((path.as_str(), ""));
+        if let Ok(Some(emit @ Json::Object(_))) = emit_at(definition, prefix) {
+            if let Ok(Some(when)) = output_when(emit, rest) {
+                conditions.push(when);
+            }
+        }
+    }
+    let mut read = BTreeSet::new();
+    conditions.iter().for_each(|when| bindings(when, &mut read));
+    let mut captured = BTreeSet::new();
+    for phase in [Some(definition), start].into_iter().flatten() {
+        if let Some(capture) = member(phase, "capture") {
+            bindings(capture, &mut captured);
+        }
+    }
+    read.is_subset(&captured)
+}
+
+/// One Observation item of a counting copy's document.
+fn copy_item(id: &str, description: String, versions: Vec<Json>) -> Json {
+    Json::Object(vec![
+        ("id".to_owned(), text(id)),
+        ("description".to_owned(), text(&description)),
+        ("versions".to_owned(), Json::Array(versions)),
+    ])
+}
+
+/// Whether the compiler accepts these call counter versions, each in its runtime's document.
+fn calls_compile(calls_id: &str, description: &str, versions: &[(String, Vec<Json>)]) -> bool {
+    versions.iter().all(|(runtime, listed)| {
+        let document = Json::Object(vec![
+            ("version".to_owned(), text("0.1.0")),
+            ("runtime".to_owned(), text(runtime)),
+            (
+                "observations".to_owned(),
+                Json::Array(vec![copy_item(
+                    calls_id,
+                    description.to_owned(),
+                    listed.clone(),
+                )]),
+            ),
+        ]);
+        super::compiler::validate(python_dumps(&document).as_bytes()).is_ok()
+    })
+}
+
 /// JSON text as Python's `json.dumps` writes it by default: `", "` and `": "` between items,
 /// everything outside printable ASCII escaped. The copy's size is counted in it, as the hosted
 /// service counts it.
@@ -524,11 +672,18 @@ impl CopyBuilder {
                     ),
                 )));
             }
+            let calls_id = preview_calls_id(&self.draft_id, self.attempt, source);
+            let calls_label = preview_calls_label(source);
             let mut versions: Vec<(String, Vec<Json>)> = Vec::new();
             let mut order: Vec<String> = Vec::new();
+            let mut calls: Vec<(String, Vec<Json>)> = Vec::new();
+            let mut calls_order: Vec<String> = Vec::new();
+            let mut calls_seen: HashSet<String> = HashSet::new();
             let mut outputs: Vec<String> = Vec::new();
             let mut counted: Vec<usize> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
+            let mut ruled = false;
+            let mut alike = true;
             for version in &after.versions {
                 let id = &version.definition_id;
                 let raw = artifacts
@@ -566,6 +721,19 @@ impl CopyBuilder {
                 }
                 let definition =
                     member(&artifact, "definition").ok_or_else(|| bad("no definition"))?;
+                ruled |= matches!(member(definition, "on"), Some(Json::Array(rules)) if !rules.is_empty());
+                alike &= calls_bind_alike(definition, &paths);
+                let call =
+                    calls_definition(definition, &self.preview_id, &calls_label).map_err(bad)?;
+                let key = python_dumps(&Json::Array(vec![text(&runtime), call.clone()]).sorted());
+                if calls_seen.insert(key) {
+                    let item = Json::Object(vec![("definition".to_owned(), call)]);
+                    match calls.iter_mut().find(|(known, _)| *known == runtime) {
+                        Some((_, listed)) => listed.push(item),
+                        None => calls.push((runtime.clone(), vec![item])),
+                    }
+                    calls_order.push(runtime.clone());
+                }
                 let definition = counter_definition(definition, &paths, &self.preview_id, source)
                     .map_err(bad)?;
                 // Versions that differ only in what they emit count the same matches: keep the first.
@@ -607,6 +775,34 @@ impl CopyBuilder {
                 }
             }
             self.runtimes.push((derived.clone(), order));
+            // The call counter, an Observation of its own beside the counting copy, so a Go preview
+            // can carry it too. Left out, the copy counts as before: its processes' calls stay
+            // zero, so positive matches still show counted and zero matches unknown. A version's `on` rules can read arguments that decide which version
+            // an SDK selects; without them the call counter could select another version's hook
+            // than the copy, so an Observation with rules gets none, and neither does one whose
+            // conditions read an argument or local its captures don't.
+            let description = format!("Calls of {source}");
+            if !ruled
+                && alike
+                && counted.iter().any(|outputs| *outputs > 0)
+                && calls_id.chars().count() <= MAX_OBSERVATION_ID
+                && calls_compile(&calls_id, &description, &calls)
+            {
+                self.slots += 1;
+                for (runtime, listed) in calls {
+                    let item = copy_item(&calls_id, description.clone(), listed);
+                    self.size += python_dumps(&item).len();
+                    match self
+                        .documents
+                        .iter_mut()
+                        .find(|(known, _)| *known == runtime)
+                    {
+                        Some((_, items)) => items.push(item),
+                        None => self.documents.push((runtime, vec![item])),
+                    }
+                }
+                self.runtimes.push((calls_id, calls_order));
+            }
             // Checked per Observation: many changes can share one stored definition, and so one
             // batch.
             if self.slots > MAX_INSTRUMENTS - SLOT_HEADROOM {
@@ -776,6 +972,27 @@ impl PreviewRule for StillFits<'_> {
     }
 }
 
+/// What a stop by a publisher restricted to its reviews checks under the scope's lock: the overlay
+/// it ends is still the preview it was asked to stop.
+struct GenuinePreview<'a> {
+    scope_id: &'a str,
+    preview_id: &'a str,
+}
+
+#[async_trait::async_trait]
+impl PreviewRule for GenuinePreview<'_> {
+    async fn check(&self, tx: &mut dyn ObservationTx) -> Result<bool, Failure> {
+        let overlay = tx
+            .overlay(self.scope_id, self.preview_id)
+            .await
+            .map_err(store_failure)?;
+        if overlay.is_none_or(|overlay| overlay.preview_id.as_deref() != Some(self.preview_id)) {
+            return Err(not_found().into());
+        }
+        Ok(true)
+    }
+}
+
 /// A preview's place in the list: its state now and when its counts can be final.
 #[allow(clippy::too_many_arguments)]
 fn summary(
@@ -931,6 +1148,7 @@ impl Observations {
                 compiled,
                 true,
                 Some(source_archive_version),
+                publisher.restriction.as_ref().and_then(Restriction::review),
             )
             .await?;
         let mut publication = None;
@@ -1264,9 +1482,28 @@ impl Observations {
             document: None,
             operations: vec![RequestOperation::EndOverlay],
         };
-        let outcome = match self.create_draft(&publisher.actor, &request).await {
-            Ok(draft) => self.publish(publisher, &draft.id).await,
-            Err(failure) => Err(failure),
+        let outcome = match publisher.restriction.as_ref().and_then(Restriction::review) {
+            None => match self.create_draft(&publisher.actor, &request).await {
+                Ok(draft) => self.publish(publisher, &draft.id).await,
+                Err(failure) => Err(failure),
+            },
+            Some(review) => {
+                match self
+                    .create_reviewed_draft(&publisher.actor, &request, review)
+                    .await
+                {
+                    Ok(draft) => {
+                        let rule = GenuinePreview {
+                            scope_id: &scope.id,
+                            preview_id,
+                        };
+                        self.publish_checked(publisher, &draft.id, Some(&rule))
+                            .await
+                            .and_then(|found| found.ok_or_else(|| busy().into()))
+                    }
+                    Err(failure) => Err(failure),
+                }
+            }
         };
         match outcome {
             Ok(publication) => {
@@ -1474,6 +1711,554 @@ mod tests {
         assert!(
             counter_definition(&definition, &["/on/1/emit/event".to_owned()], "p", "o").is_err()
         );
+    }
+
+    fn one_change(id: &str, definitions: &[&str]) -> DraftChange {
+        DraftChange {
+            observation_id: id.to_owned(),
+            operation: "addObservation".to_owned(),
+            before: None,
+            after: Some(super::super::model::ObservationState {
+                enabled: true,
+                description: String::new(),
+                versions: definitions
+                    .iter()
+                    .map(|id| super::super::model::DraftVersion {
+                        definition_id: (*id).to_owned(),
+                        description: None,
+                    })
+                    .collect(),
+            }),
+            findings: Vec::new(),
+        }
+    }
+
+    fn built(
+        changes: &[DraftChange],
+        artifacts: &HashMap<String, String>,
+    ) -> (CountingCopy, Vec<ObservationPreviewObservation>, usize) {
+        let mut builder = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        builder
+            .add(changes, artifacts)
+            .unwrap_or_else(|_| panic!("a copy"));
+        builder.finish()
+    }
+
+    #[test]
+    fn a_call_counter_keeps_the_hook_and_its_captures_without_conditions_or_rules() {
+        let point = parse(
+            r#"{"target": {"module": "m", "symbol": "f"}, "at": {"event": "return"},
+                "capture": {"s": {"read": {"root": "result", "steps": []}, "type": "int"}},
+                "when": {"gt": [{"field": "s"}, 0]},
+                "emit": {"event": {"name": "e"}}}"#,
+        );
+        let copy =
+            calls_definition(&point, "preview-d-1", &preview_calls_label("job.done")).unwrap();
+        // Keys sorted.
+        assert_eq!(
+            copy.sorted().text(),
+            "{\"at\":{\"event\":\"return\"},\"capture\":{\"s\":{\"read\":\"result\",\"type\":\"int\"}},\
+             \"emit\":{\"metrics\":[{\"attributes\":{\"observation_preview.id\":\"preview-d-1\",\
+             \"observation_preview.observation_id\":\"observation_preview.calls.job.done\",\
+             \"observation_preview.output\":\"/emit/event\"},\"name\":\"observation_preview\",\
+             \"type\":\"counter\",\"unit\":\"{match}\",\"value\":1}]},\
+             \"target\":{\"module\":\"m\",\"symbol\":\"f\"}}"
+        );
+        let paired = parse(
+            r#"{"target": {"module": "m", "symbol": "f"},
+                "start": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}},
+                          "when": {"gt": [{"field": "n"}, 0]}},
+                "end": {"events": ["return", "unwind"]}, "emit": {"span": {"name": "s"}},
+                "on": [{"at": {"event": "return"}, "emit": {"event": {"name": "done"}}}]}"#,
+        );
+        let copy = calls_definition(&paired, "p", &preview_calls_label("o")).unwrap();
+        assert!(copy.get("on").is_none());
+        assert!(copy.get("start").unwrap().get("when").is_none());
+        assert!(copy.get("start").unwrap().get("capture").is_some());
+        assert!(copy.get("end").is_some());
+    }
+
+    #[test]
+    fn each_observation_gets_a_call_counter_of_its_own_in_its_runtime_s_document() {
+        let point = r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "RUNTIME"},
+            "outputs": [{"action_path": "/emit/event"}],
+            "definition": {"target": TARGET, "at": {"event": "enter"},
+                "capture": {"n": {"read": "args['n']", "type": "int"}},
+                "when": {"eq": [{"field": "n"}, 1]}, "emit": {"event": {"name": "e"}}}}"#;
+        let artifact = |runtime: &str, target: &str| {
+            point.replace("RUNTIME", runtime).replace("TARGET", target)
+        };
+        let artifacts: HashMap<String, String> = [
+            (
+                "def_go".to_owned(),
+                artifact("go", r#"{"module": "example.com/app", "symbol": "run"}"#),
+            ),
+            (
+                "def_py".to_owned(),
+                artifact("python", r#"{"module": "m", "symbol": "f"}"#),
+            ),
+        ]
+        .into();
+        let (copy, summary, slots) = built(
+            &[
+                one_change("job.go", &["def_go"]),
+                one_change("job.py", &["def_py"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(slots, 4, "a counter and a call counter each");
+        assert_eq!(
+            copy.runtimes,
+            [
+                ("observation_preview.d.1.job.go", "go"),
+                (
+                    "observation_preview.d.1.observation_preview.calls.job.go",
+                    "go"
+                ),
+                ("observation_preview.d.1.job.py", "python"),
+                (
+                    "observation_preview.d.1.observation_preview.calls.job.py",
+                    "python"
+                ),
+            ]
+            .map(|(id, runtime)| (id.to_owned(), vec![runtime.to_owned()]))
+        );
+        assert_eq!(
+            summary
+                .iter()
+                .map(|item| item.preview_observation_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.job.go",
+                "observation_preview.d.1.job.py"
+            ]
+        );
+        let (_, go) = &copy.documents[0];
+        // The Go document the server publishes: its counting copy, then its call counter.
+        assert_eq!(
+            go,
+            r#"{"version": "0.1.0", "runtime": "go", "observations": [{"id": "observation_preview.d.1.job.go", "description": "Preview of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}, "when": {"eq": [{"field": "n"}, 1]}}}]}, {"id": "observation_preview.d.1.observation_preview.calls.job.go", "description": "Calls of job.go", "versions": [{"definition": {"at": {"event": "enter"}, "capture": {"n": {"read": "args['n']", "type": "int"}}, "emit": {"metrics": [{"type": "counter", "name": "observation_preview", "value": 1, "unit": "{match}", "attributes": {"observation_preview.id": "preview-d-1", "observation_preview.observation_id": "observation_preview.calls.job.go", "observation_preview.output": "/emit/event"}}]}, "target": {"module": "example.com/app", "symbol": "run"}}}]}]}"#
+        );
+        for (_, document) in &copy.documents {
+            assert!(super::super::compiler::validate(document.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn an_observation_with_rules_gets_no_call_counter_so_no_counter_can_select_another_hook() {
+        // Version 1 reads `old` only in a rule: where `f` has no `old`, an SDK selects version 2,
+        // on `g`. A call counter without the rule would select version 1, on `f`.
+        let artifacts: HashMap<String, String> = [
+            (
+                "def_f".to_owned(),
+                r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                    "outputs": [{"action_path": "/on/0/emit/event"}],
+                    "definition": {"target": {"module": "m", "symbol": "f"},
+                        "start": {"at": {"event": "enter"}}, "end": {"events": ["return", "unwind"]}, "emit": {},
+                        "on": [{"at": {"event": "return"},
+                                "capture": {"old": {"read": "args['old']", "type": "int"}},
+                                "emit": {"event": {"name": "done"}}}]}}"#
+                    .to_owned(),
+            ),
+            (
+                "def_g".to_owned(),
+                r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                    "outputs": [{"action_path": "/emit/event"}],
+                    "definition": {"target": {"module": "m", "symbol": "g"},
+                        "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                    .to_owned(),
+            ),
+        ]
+        .into();
+        let (copy, _, slots) = built(
+            &[
+                one_change("ruled", &["def_f", "def_g"]),
+                one_change("plain", &["def_g"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.ruled",
+                "observation_preview.d.1.plain",
+                "observation_preview.d.1.observation_preview.calls.plain"
+            ]
+        );
+        assert_eq!(slots, 3, "two counters and one call counter");
+    }
+
+    const OLD: &str = r#"{"root": "args", "steps": [["key", "old"]]}"#;
+
+    /// Version 1, on `f`, reading `old` only in a condition at `place`.
+    fn reads_old(place: &str) -> String {
+        let present = format!(r#"{{"present": {{"path": {OLD}}}}}"#);
+        let body = match place {
+            "when" => format!(
+                r#""outputs": [{{"action_path": "/emit/event"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "when": {present}, "emit": {{"event": {{"name": "e"}}}}}}"#
+            ),
+            "start.when" => format!(
+                r#""outputs": [{{"action_path": "/emit/span"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}},
+                    "start": {{"at": {{"event": "enter"}}, "when": {present}}},
+                    "end": {{"events": ["return", "unwind"]}}, "emit": {{"span": {{"name": "s"}}}}}}"#
+            ),
+            _ => format!(
+                r#""outputs": [{{"action_path": "/emit/metrics/0"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "emit": {{"metrics": [{{"type": "counter", "name": "c", "value": 1, "when": {present}}}]}}}}"#
+            ),
+        };
+        format!(
+            r#"{{"artifact_format": "sil-definition/1", "requirements": {{"runtime": "python"}}, {body}}}"#
+        )
+    }
+
+    #[test]
+    fn a_condition_reading_an_argument_no_capture_reads_leaves_the_call_counter_out() {
+        // Where `f` has no `old`, an SDK skips version 1 and selects version 2, on `g`; a call
+        // counter without the condition would bind `f` and count calls the copy never sees.
+        for place in ["when", "start.when", "metric when"] {
+            let artifacts: HashMap<String, String> = [
+                ("def_f".to_owned(), reads_old(place)),
+                (
+                    "def_g".to_owned(),
+                    r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                        "outputs": [{"action_path": "/emit/event"}],
+                        "definition": {"target": {"module": "m", "symbol": "g"},
+                            "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                        .to_owned(),
+                ),
+            ]
+            .into();
+            let (copy, _, slots) = built(
+                &[
+                    one_change("reads", &["def_f", "def_g"]),
+                    one_change("plain", &["def_g"]),
+                ],
+                &artifacts,
+            );
+            assert_eq!(
+                copy.runtimes
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "observation_preview.d.1.reads",
+                    "observation_preview.d.1.plain",
+                    "observation_preview.d.1.observation_preview.calls.plain"
+                ],
+                "{place}"
+            );
+            assert_eq!(slots, 3, "{place}: two counters and one call counter");
+        }
+    }
+
+    #[test]
+    fn a_condition_reading_an_argument_a_capture_also_reads_keeps_the_call_counter() {
+        let captured = reads_old("when").replacen(
+            r#""at": {"event": "enter"},"#,
+            &format!(r#""at": {{"event": "enter"}}, "capture": {{"old": {{"read": {OLD}, "type": "int"}}}},"#),
+            1,
+        );
+        let artifact = Json::parse(&captured).unwrap();
+        let definition = member(&artifact, "definition").unwrap();
+        assert!(calls_bind_alike(definition, &["/emit/event".to_owned()]));
+        let artifacts: HashMap<String, String> = [("def_f".to_owned(), captured.clone())].into();
+        let (copy, _, slots) = built(&[one_change("reads", &["def_f"])], &artifacts);
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.reads",
+                "observation_preview.d.1.observation_preview.calls.reads"
+            ]
+        );
+        assert_eq!(slots, 2);
+        // A local read only in a condition is a requirement too.
+        let local = Json::parse(&captured.replacen(
+            r#""when": {"present": {"path": {"root": "args""#,
+            r#""when": {"present": {"path": {"root": "locals""#,
+            1,
+        ))
+        .unwrap();
+        assert!(!calls_bind_alike(
+            member(&local, "definition").unwrap(),
+            &["/emit/event".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn a_call_counter_past_the_id_limit_is_left_out_and_the_copy_still_counts() {
+        let artifacts: HashMap<String, String> = [(
+            "def_g".to_owned(),
+            r#"{"artifact_format": "sil-definition/1", "requirements": {"runtime": "python"},
+                "outputs": [{"action_path": "/emit/event"}],
+                "definition": {"target": {"module": "m", "symbol": "g"},
+                    "at": {"event": "enter"}, "emit": {"event": {"name": "e"}}}}"#
+                .to_owned(),
+        )]
+        .into();
+        // The call counter's ID is 50 characters longer than the source's for draft `d`, attempt 1.
+        for (length, counted) in [(205, true), (206, false)] {
+            let source = "a".repeat(length);
+            let (copy, summary, slots) = built(&[one_change(&source, &["def_g"])], &artifacts);
+            let calls = preview_calls_id("d", 1, &source);
+            assert_eq!(calls.chars().count(), 50 + length);
+            assert_eq!(
+                copy.runtimes.iter().any(|(id, _)| *id == calls),
+                counted,
+                "{length}"
+            );
+            assert_eq!(slots, if counted { 2 } else { 1 }, "{length}");
+            assert_eq!(
+                summary[0].preview_observation_id,
+                preview_observation_id("d", 1, &source)
+            );
+        }
+    }
+
+    fn padded(padding: usize) -> String {
+        format!(
+            r#"{{"artifact_format": "sil-definition/1", "requirements": {{"runtime": "python"}},
+                "outputs": [{{"action_path": "/emit/event"}}],
+                "definition": {{"target": {{"module": "m", "symbol": "g"}}, "at": {{"event": "enter"}},
+                    "capture": {{"pad": {{"read": {{"literal": "{}"}}, "type": "string"}}}},
+                    "emit": {{"event": {{"name": "e"}}}}}}}}"#,
+            "x".repeat(padding)
+        )
+    }
+
+    #[test]
+    fn a_call_counter_the_compiler_refuses_is_left_out_and_the_copy_still_counts() {
+        // The compiler refuses a definition over 32 KiB of compact JSON. The call counter is its
+        // copy's definition with the 26-character `observation_preview.calls.` label, so a copy of
+        // exactly 32 KiB fits and its call counter doesn't.
+        let definition = |padding: usize| {
+            member(&Json::parse(&padded(padding)).unwrap(), "definition")
+                .cloned()
+                .unwrap()
+        };
+        let compact = |value: &Json| serde_json::to_string(&value.to_value()).unwrap().len();
+        let copy_size = |padding: usize| {
+            compact(
+                &counter_definition(
+                    &definition(padding),
+                    &["/emit/event".to_owned()],
+                    "preview-d-1",
+                    "big",
+                )
+                .unwrap(),
+            )
+        };
+        let padding = 32 * 1024 - copy_size(0);
+        let call = calls_definition(
+            &definition(padding),
+            "preview-d-1",
+            &preview_calls_label("big"),
+        )
+        .unwrap();
+        assert_eq!(
+            (copy_size(padding), compact(&call)),
+            (32 * 1024, 32 * 1024 + 26)
+        );
+        let document = Json::Object(vec![
+            ("version".to_owned(), text("0.1.0")),
+            ("runtime".to_owned(), text("python")),
+            (
+                "observations".to_owned(),
+                Json::Array(vec![copy_item(
+                    &preview_calls_id("d", 1, "big"),
+                    "Calls of big".to_owned(),
+                    vec![Json::Object(vec![("definition".to_owned(), call)])],
+                )]),
+            ),
+        ]);
+        let refused =
+            super::super::compiler::validate(python_dumps(&document).as_bytes()).unwrap_err();
+        assert_eq!(
+            refused
+                .iter()
+                .map(|problem| problem.code.as_str())
+                .collect::<Vec<_>>(),
+            ["definition_too_large"]
+        );
+        let artifacts: HashMap<String, String> = [
+            ("def_big".to_owned(), padded(padding)),
+            ("def_g".to_owned(), padded(0)),
+        ]
+        .into();
+        let (copy, summary, slots) = built(
+            &[
+                one_change("big", &["def_big"]),
+                one_change("plain", &["def_g"]),
+            ],
+            &artifacts,
+        );
+        assert_eq!(
+            copy.runtimes
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.big",
+                "observation_preview.d.1.plain",
+                "observation_preview.d.1.observation_preview.calls.plain"
+            ]
+        );
+        assert_eq!(
+            slots, 3,
+            "two counters and the plain Observation's call counter"
+        );
+        assert_eq!(
+            summary
+                .iter()
+                .map(|item| item.preview_observation_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "observation_preview.d.1.big",
+                "observation_preview.d.1.plain"
+            ]
+        );
+        for (_, document) in &copy.documents {
+            assert!(super::super::compiler::validate(document.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn call_counters_count_toward_the_document_limit() {
+        // One stored definition with a 30 KB capture, shared by many Observations: the copy and its
+        // call counter each keep it.
+        let compiled = super::super::compiler::compile(
+            format!(
+                r#"{{"version": "0.1.0", "runtime": "python", "observations": [{{"id": "big",
+                    "description": "Big", "versions": [{{"definition": {{
+                    "target": {{"module": "m", "symbol": "f"}}, "at": {{"event": "enter"}},
+                    "capture": {{"weight": {{"read": {{"literal": "{}"}}, "type": "string"}}}},
+                    "emit": {{"event": {{"name": "e"}}}}}}}}]}}]}}"#,
+                "x".repeat(30_000)
+            )
+            .as_bytes(),
+        )
+        .unwrap_or_else(|_| panic!("the definition compiles"));
+        let version = &compiled.observations[0].versions[0];
+        let artifacts: HashMap<String, String> =
+            [(version.definition_id.clone(), version.artifact_json.clone())].into();
+        let changes = |count: usize| -> Vec<DraftChange> {
+            (0..count)
+                .map(|index| one_change(&format!("job{index:03}"), &[&version.definition_id]))
+                .collect()
+        };
+        // 100 fit with their call counters, at about 6 MB.
+        let mut admitted = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        assert!(admitted.add(&changes(100), &artifacts).is_ok());
+        assert!(admitted.size > 100 * 60_000 && admitted.size < MAX_DOCUMENT_BYTES);
+        // 200 copies alone would take about 6 MB, under the limit; with their call counters the
+        // copy passes 8 MiB at about the 140th Observation.
+        let mut refused = CopyBuilder {
+            preview_id: "preview-d-1".to_owned(),
+            draft_id: "d".to_owned(),
+            attempt: 1,
+            ..CopyBuilder::default()
+        };
+        match refused.add(&changes(200), &artifacts) {
+            Err(CopyError::Refused(error)) => {
+                assert_eq!(
+                    (error.status.as_u16(), error.code.as_str()),
+                    (413, "document_too_large")
+                )
+            }
+            other => panic!("{:?}", other.is_ok()),
+        }
+        let made = refused.summary.len();
+        assert!((125..MAX_DOCUMENT_BYTES / 60_000).contains(&made), "{made}");
+    }
+
+    #[test]
+    fn every_valid_example_gets_a_call_counter_and_its_copy_compiles() {
+        let examples = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contracts/sil/examples/valid");
+        let mut paths: Vec<_> = std::fs::read_dir(&examples)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty());
+        for path in paths {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let compiled = super::super::compiler::compile(&std::fs::read(&path).unwrap())
+                .unwrap_or_else(|_| panic!("{name} compiles"));
+            let mut artifacts = HashMap::new();
+            let mut changes = Vec::new();
+            let mut left_out = 0;
+            // A draft previews only Observations that offer versions.
+            for observation in compiled
+                .observations
+                .iter()
+                .filter(|o| !o.versions.is_empty())
+            {
+                let ids: Vec<&str> = observation
+                    .versions
+                    .iter()
+                    .map(|version| version.definition_id.as_str())
+                    .collect();
+                for version in &observation.versions {
+                    artifacts.insert(version.definition_id.clone(), version.artifact_json.clone());
+                }
+                if observation.versions.iter().any(|version| {
+                    let artifact = Json::parse(&version.artifact_json).unwrap();
+                    let definition = member(&artifact, "definition").unwrap();
+                    let paths: Vec<String> = match member(&artifact, "outputs") {
+                        Some(Json::Array(items)) => items
+                            .iter()
+                            .filter_map(|item| match member(item, "action_path") {
+                                Some(Json::String(path)) => Some(path.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    matches!(member(definition, "on"), Some(Json::Array(rules)) if !rules.is_empty())
+                        || !calls_bind_alike(definition, &paths)
+                }) {
+                    left_out += 1;
+                }
+                changes.push(one_change(&observation.id, &ids));
+            }
+            let (copy, _, _) = built(&changes, &artifacts);
+            let calls = copy
+                .runtimes
+                .iter()
+                .filter(|(id, _)| id.starts_with(&preview_calls_id("d", 1, "")))
+                .count();
+            // Observations with rules get none, nor do ones whose conditions read an argument or
+            // local no capture reads.
+            assert_eq!(calls, changes.len() - left_out, "{name}");
+            for (_, document) in &copy.documents {
+                assert!(
+                    super::super::compiler::validate(document.as_bytes()).is_ok(),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

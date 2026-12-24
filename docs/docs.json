@@ -31,6 +31,13 @@
                   "observability/instrumentation/datadog-otlp"
                 ]
               },
+              {
+                "group": "Migrate from Datadog",
+                "pages": [
+                  "observability/datadog-migration",
+                  "observability/instrumentation/datadog-kubernetes-pilot"
+                ]
+              },
               "observability/query",
               "observability/query-language",
               {
@@ -137,6 +144,7 @@
               "self-hosting/quick-start",
               "self-hosting/first-alert",
               "self-hosting/running",
+              "self-hosting/accounts",
               "self-hosting/keys",
               "self-hosting/sending-data",
               "self-hosting/monitors-and-alerts",

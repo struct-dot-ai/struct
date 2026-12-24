@@ -20,6 +20,7 @@
 //! | `STRUCT_WEBHOOK_CA_FILE` | none | PEM certificates that receivers' TLS (webhooks and Slack) is also trusted with |
 //! | `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | none | Networks webhooks may reach although they are not public, comma-separated (`10.0.0.0/8,192.168.1.20/32`) |
 //! | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` | Slack's Web API, when the installation's Slack is elsewhere |
+//! | `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf` | The font the alert card's chart is drawn in (the image installs it); read at the start, and without it cards have no chart |
 //! | `STRUCT_KAFKA_BROKERS` | none | Accepted; the lag is still assumed (reading Kafka's is not built yet) |
 //!
 //! Nothing else is read: no cache, no queue to report to, no service token, no Slack token, since
@@ -74,6 +75,8 @@ pub struct Settings {
     pub webhook_ca_file: Option<PathBuf>,
     pub webhook_allowed_networks: Vec<struct_notify::Network>,
     pub slack_api_url: Option<String>,
+    /// The alert card chart's font file (`STRUCT_SLACK_CHART_FONT`).
+    pub slack_chart_font: PathBuf,
     pub kafka_brokers: Option<String>,
 }
 
@@ -97,6 +100,7 @@ impl std::fmt::Debug for Settings {
             .field("webhook_ca_file", &self.webhook_ca_file)
             .field("webhook_allowed_networks", &self.webhook_allowed_networks)
             .field("slack_api_url", &self.slack_api_url)
+            .field("slack_chart_font", &self.slack_chart_font)
             .field("kafka_brokers", &self.kafka_brokers)
             .finish()
     }
@@ -220,6 +224,10 @@ impl Settings {
             webhook_ca_file,
             webhook_allowed_networks,
             slack_api_url,
+            slack_chart_font: text("STRUCT_SLACK_CHART_FONT").map_or_else(
+                || PathBuf::from(struct_alerts_png::DEFAULT_FONT_PATH),
+                PathBuf::from,
+            ),
             kafka_brokers: text("STRUCT_KAFKA_BROKERS"),
         })
     }

@@ -61,6 +61,7 @@ use crate::logging::LogRole;
 use crate::metrics::OtlpMetricWriter;
 use crate::observations::PgEncodings;
 use crate::readiness::{Readiness, RoleState};
+use crate::slack;
 use crate::stores::{StartError, Stopping, Stores};
 use crate::web::{self, WebApp};
 use crate::{api, evaluator, scrape, synthetic};
@@ -188,6 +189,7 @@ pub async fn start(
     let readiness = Readiness::new(Some(keys.clone()), collector, producer.clone());
     let scrape_producer = producer.clone();
     let mut builder = None;
+    let mut api_app = None;
     let api_router = match (&signing_secret, role.runs_api()) {
         (Some(secret), true) => {
             readiness.set("api", RoleState::Starting);
@@ -200,6 +202,7 @@ pub async fn start(
             )
             .map_err(StartError::Other)?;
             builder = sweeps;
+            api_app = Some(app.clone());
             let router = api::router(config, app);
             Some(match web_app {
                 Some(web_app) => web::serve(router, web_app),
@@ -239,7 +242,9 @@ pub async fn start(
         }
         _ => None,
     };
-    // The evaluator runs on the stores' PostgreSQL; fake stores have none to give it.
+    // The evaluator runs on the stores' PostgreSQL; fake stores have none to give it. Slack's clicks
+    // on its alert cards come where it runs.
+    let clicks = slack::Clicks::default();
     let schedule = match (&evaluator_settings, &postgres.pool) {
         (Some(_), Some(pool)) => {
             Some(synthetic::start(config, pool, schedule_producer).map_err(StartError::Other)?)
@@ -250,7 +255,19 @@ pub async fn start(
         (Some(settings), Some(_)) => {
             // Serving once its first round of checks has run; the evaluator says so itself.
             readiness.set("evaluator", RoleState::Starting);
-            Some(evaluator::start(settings, readiness.clone()))
+            let template_names = evaluator::template_names(api_app.as_ref());
+            let series =
+                evaluator::chart_series(api_app, config, keys.clone(), postgres.pool.as_ref());
+            let sources = struct_evaluator::CardSources {
+                series,
+                template_names,
+            };
+            Some(evaluator::start(
+                settings,
+                readiness.clone(),
+                sources,
+                clicks.clone(),
+            ))
         }
         (Some(_), None) if role == Role::Evaluator => {
             return Err(StartError::NothingToRun(
@@ -293,6 +310,9 @@ pub async fn start(
     }
     if let Some(api) = api_router {
         main = main.merge(api);
+    }
+    if evaluator.is_some() {
+        main = main.merge(slack::router(clicks));
     }
     let addresses = Addresses {
         main: local_address(&main_listener)?,

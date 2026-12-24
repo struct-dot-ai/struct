@@ -49,6 +49,21 @@ jobs:
             --limit 1 --json conclusion,headSha | jq -e --arg sha "$GITHUB_SHA" \
               '.[0] | .headSha == $sha and .conclusion == "success"'
 
+      - name: Require another person's approval in every publishing environment
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for environment in container npm-cli npm-node pypi-native pypi-python; do
+            gh api "repos/$GITHUB_REPOSITORY/environments/$environment" | jq -e '
+              any(.protection_rules[]?; .type == "required_reviewers" and
+                .prevent_self_review == true and (.reviewers | length) > 0)' > /dev/null || {
+              echo "::error::Environment $environment must require reviewers and prevent self-review"
+              exit 1
+            }
+          done
+
       - name: Reject an occupied package version and fail closed on a registry error
         if: github.event_name == 'release' && steps.info.outputs.product != 'image'
         env:
@@ -318,7 +333,6 @@ jobs:
       !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
       github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
       github.event.repository.visibility == 'public' &&
-      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
       (needs.plan.outputs.product == 'node' || needs.plan.outputs.product == 'cli')
     concurrency: publish-${{ needs.plan.outputs.product }}
     runs-on: ubuntu-latest
@@ -352,22 +366,50 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: Publish through npm trusted publishing and verify content before promotion
+      - name: Publish through npm trusted publishing
         run: |
           set -euo pipefail
           npm --version | node -e 'const [a,b,c]=require("fs").readFileSync(0,"utf8").trim().split(".").map(Number);if(!(a>11||a===11&&(b>5||b===5&&c>=1)))process.exit(1)'
-          spec=$(jq -r '.name + "@" + .version' manifest.json)
+          name=$(jq -er .name manifest.json)
+          npm view "$name" dist-tags --json --prefer-online |
+            jq -ce 'select(type == "object") | {latest_before_publish: .latest}' > "$RUNNER_TEMP/before.json"
+          cat "$RUNNER_TEMP/before.json" >> "$GITHUB_STEP_SUMMARY"
+          npm publish ./dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
+      - name: Verify the public npm candidate without publishing again
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          name=$(jq -er .name manifest.json)
+          version=$(jq -er .version manifest.json)
+          latest=$(jq -er 'select(has("latest_before_publish")) | .latest_before_publish // ""' "$RUNNER_TEMP/before.json")
           integrity="sha512-$(openssl dgst -sha512 -binary dist/*.tgz | openssl base64 -A)"
-          name=$(jq -r .name manifest.json)
-          version=$(jq -r .version manifest.json)
-          latest=$(npm view "$name" dist-tags --json --prefer-online | jq -r '.latest // ""')
-          npm publish dist/*.tgz --ignore-scripts --provenance --access public --tag candidate --registry=https://registry.npmjs.org
-          for _ in {1..12}; do
-            if [[ "$(npm view "$spec" dist.integrity --prefer-online)" == "$integrity" ]] &&
-                npm view "$name" dist-tags --json --prefer-online | jq -e --arg latest "$latest" --arg v "$version" \
-                  '.candidate == $v and (.latest // "") == $latest'; then exit 0; fi
-            sleep 5
+          archive="https://registry.npmjs.org/$name/-/${name#*/}-$version.tgz"
+          size=$(stat -c %s dist/*.tgz)
+          for attempt in {1..40}; do
+            if metadata=$(npm view "$name@$version" dist.integrity dist.tarball dist-tags --json \
+                --prefer-online --fetch-retries=0 --fetch-timeout=10000); then
+              jq -e --arg digest "$integrity" --arg url "$archive" --arg latest "$latest" '
+                ."dist.integrity" == $digest and ."dist.tarball" == $url and
+                (."dist-tags".latest // "") == $latest' <<< "$metadata" > /dev/null || {
+                echo "::error::Unexpected npm integrity, tarball URL or latest tag. Do not republish."
+                exit 1
+              }
+              if jq -e --arg v "$version" '."dist-tags".candidate == $v' <<< "$metadata" > /dev/null; then
+                if curl -qfsS --max-time 10 --max-filesize "$size" "$archive" -o "$RUNNER_TEMP/registry.tgz"; then
+                  if ! cmp -s dist/*.tgz "$RUNNER_TEMP/registry.tgz"; then
+                    echo "::error::Registry archive differs from the approved candidate. Do not republish."
+                    exit 1
+                  fi
+                  exit 0
+                elif [[ $? == 63 ]]; then
+                  echo "::error::Registry archive exceeds the candidate size. Do not republish."
+                  exit 1
+                fi
+              fi
+            fi
+            if (( attempt < 40 )); then sleep 15; fi
           done
+          echo "::error::npm accepted the upload but readback is incomplete. Verify the retained candidate; do not republish."
           exit 1
 
   pypi:
@@ -376,7 +418,6 @@ jobs:
       !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
       github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
       github.event.repository.visibility == 'public' &&
-      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
       (needs.plan.outputs.product == 'python' || needs.plan.outputs.product == 'native')
     concurrency: publish-${{ needs.plan.outputs.product }}
     runs-on: ubuntu-latest
@@ -423,7 +464,6 @@ jobs:
       !cancelled() && needs.candidate.result == 'success' && needs.verify.result == 'success' &&
       github.event_name == 'release' && github.repository == 'struct-dot-ai/struct' &&
       github.event.repository.visibility == 'public' &&
-      vars.STRUCT_RELEASE_TAG == github.ref_name && vars.STRUCT_RELEASE_SHA == github.sha &&
       needs.plan.outputs.product == 'image' && vars.DOCKERHUB_REPOSITORY != ''
     concurrency: publish-${{ needs.plan.outputs.product }}
     runs-on: ubuntu-latest
@@ -448,9 +488,10 @@ jobs:
           jq -e --arg sha "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" \
             '.revision == $sha and .tag == $tag' manifest.json
       - run: sudo apt-get update -qq && sudo apt-get install -y skopeo
-      - name: Copy one verified index to both registries without promoting latest
+      - name: Copy one verified index to both registries and move its release tags
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
           HUB: ${{ vars.DOCKERHUB_REPOSITORY }}
           HUB_USER: ${{ vars.DOCKERHUB_USER }}
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -458,13 +499,15 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$HUB" =~ ^[a-z0-9_-]+/struct$ ]]
+          [[ "$PRERELEASE" == false ]]
           auth="$RUNNER_TEMP/registry.json"
           trap 'unlink "$auth"' EXIT
           echo "$HUB_TOKEN" | skopeo login --authfile "$auth" --username "$HUB_USER" --password-stdin docker.io
           echo "$GH_TOKEN" | skopeo login --authfile "$auth" --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           digest=$(jq -r .index manifest.json)
+          repos=(ghcr.io/struct-dot-ai/struct "docker.io/$HUB")
           pending=()
-          for repo in ghcr.io/struct-dot-ai/struct "docker.io/$HUB"; do
+          for repo in "${repos[@]}"; do
             target="docker://$repo:$VERSION"
             if skopeo inspect --authfile "$auth" --raw "$target" > existing.json 2> failure; then
               echo "${digest#sha256:}  existing.json" | sha256sum -c -
@@ -476,7 +519,32 @@ jobs:
           # Both destinations have been inspected before writing either one.
           for target in "${pending[@]}"; do
             skopeo copy --authfile "$auth" --all --preserve-digests oci-archive:dist/struct.oci "$target"
+          done
+          # latest and <major>.<minor> follow the highest stable version, so an older
+          # hotfix moves only its own series. A rerun copies only tags that differ.
+          published=()
+          for repo in "${repos[@]}"; do
+            moving=$(skopeo list-tags --authfile "$auth" "docker://$repo" | jq -r --arg v "$VERSION" '
+              def parse: split(".") | map(tonumber);
+              ($v | parse) as $mine
+              | ([.Tags[] | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) | parse] + [$mine]) as $all
+              | (if ($all | max) == $mine then ["latest"] else [] end)
+                + (if ([$all[] | select(.[0:2] == $mine[0:2])] | max) == $mine
+                   then ["\($mine[0]).\($mine[1])"] else [] end)
+              | .[]')
+            published+=("docker://$repo:$VERSION")
+            for tag in $moving; do
+              target="docker://$repo:$tag"
+              current=$(skopeo inspect --authfile "$auth" --raw "$target" 2> /dev/null | sha256sum) || true
+              if [[ "${current%% *}" != "${digest#sha256:}" ]]; then
+                skopeo copy --authfile "$auth" --all --preserve-digests oci-archive:dist/struct.oci "$target"
+              fi
+              published+=("$target")
+            done
+          done
+          for target in "${published[@]}"; do
             skopeo inspect --authfile "$auth" --raw "$target" > published.json
+            echo "$target"
             echo "${digest#sha256:}  published.json" | sha256sum -c -
           done
 
@@ -494,8 +562,6 @@ jobs:
           BUILT: ${{ needs.candidate.result }}
           VERIFIED: ${{ needs.verify.result }}
           WRITERS: ${{ needs.npm.result }}:${{ needs.pypi.result }}:${{ needs.image.result }}
-          SELECTED_TAG: ${{ vars.STRUCT_RELEASE_TAG }}
-          SELECTED_SHA: ${{ vars.STRUCT_RELEASE_SHA }}
         run: |
           set -euo pipefail
           report() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit "$2"; }
@@ -504,12 +570,6 @@ jobs:
             test "$WRITERS" = skipped:skipped:skipped
             report 'Rehearsal verified. Nothing uploaded to registries.' 0
           fi
-          if [[ -z "$SELECTED_TAG$SELECTED_SHA" ]]; then
-            test "$WRITERS" = skipped:skipped:skipped
-            report 'Publishing disabled. No registry release.' 0
-          fi
-          [[ "$SELECTED_TAG" == "$GITHUB_REF_NAME" && "$SELECTED_SHA" == "$GITHUB_SHA" ]] ||
-            report 'Release selection does not match the published tag and commit' 1
           case "$PRODUCT:$WRITERS" in
             node:success:skipped:skipped|cli:success:skipped:skipped|python:skipped:success:skipped|native:skipped:success:skipped|image:skipped:skipped:success)
               report 'Publication and registry readback verified' 0 ;;

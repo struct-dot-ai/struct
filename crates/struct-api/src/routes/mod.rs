@@ -42,6 +42,8 @@ use crate::dashboards::routes::handlers as dashboards;
 
 pub(crate) use monitors_condition::goldens as condition_goldens;
 pub(crate) use monitors_condition::{card_summary, resolve_no_data_behavior};
+pub use monitors_history::{band_evidence, chart_series, group_chart_series};
+pub use telemetry_query::answer_dashboard_read;
 
 use std::sync::OnceLock;
 
@@ -673,10 +675,205 @@ pub fn built() -> &'static [Built] {
             },
         ];
         built.extend(slos::routes());
+        built.extend(account_routes());
         built.extend(metric_scrape::routes());
         built.extend(synthetic_monitors::routes());
+        built.extend(saved_query_routes());
         built
     })
+}
+
+/// Explore's saved queries ([`crate::saved_queries`]): a signed-in person's only.
+fn saved_query_routes() -> Vec<Built> {
+    use crate::saved_queries::routes::handlers as saved;
+    let person = |body, responses| Declares {
+        credential: Credential::Person,
+        body,
+        responses,
+    };
+    vec![
+        Built {
+            method: Method::GET,
+            path: "/explore/saved-queries",
+            handler: saved::list,
+            declares: person(None, &[(200, "SavedQueryList")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/explore/saved-queries",
+            handler: saved::create,
+            declares: person(Some("SavedQueryCreate"), &[(201, "SavedQuery")]),
+        },
+        Built {
+            method: Method::PATCH,
+            path: "/explore/saved-queries/{query_id}",
+            handler: saved::update,
+            declares: person(Some("SavedQueryUpdate"), &[(200, "SavedQuery")]),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/explore/saved-queries/{query_id}",
+            handler: saved::delete,
+            declares: person(None, &[]),
+        },
+    ]
+}
+
+/// The routes of accounts ([`crate::accounts`]). Their validation errors never repeat the input.
+fn account_routes() -> Vec<Built> {
+    use crate::accounts::device;
+    use crate::accounts::routes as accounts;
+    let declares = |credential, body, responses| Declares {
+        credential,
+        body,
+        responses,
+    };
+    vec![
+        Built {
+            method: Method::GET,
+            path: "/auth/state",
+            handler: |ctx| accounts::input_free(accounts::get_state(ctx)),
+            declares: declares(Credential::None, None, &[(200, "AuthState")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/setup",
+            handler: |ctx| accounts::input_free(accounts::setup(ctx)),
+            declares: declares(
+                Credential::Admin,
+                Some("SetupRequest"),
+                &[(201, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/sign-in",
+            handler: |ctx| accounts::input_free(accounts::sign_in(ctx)),
+            declares: declares(
+                Credential::None,
+                Some("SignInRequest"),
+                &[(200, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/sign-out",
+            handler: |ctx| accounts::input_free(accounts::sign_out(ctx)),
+            declares: declares(Credential::Person, None, &[(200, "SignOutResponse")]),
+        },
+        Built {
+            method: Method::GET,
+            path: "/auth/session",
+            handler: |ctx| accounts::input_free(accounts::get_session(ctx)),
+            declares: declares(Credential::Person, None, &[(200, "SessionResponse")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/password",
+            handler: |ctx| accounts::input_free(accounts::change_password(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("ChangePasswordRequest"),
+                &[(200, "ChangePasswordResponse")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/auth/links/accept",
+            handler: |ctx| accounts::input_free(accounts::accept_link(ctx)),
+            declares: declares(
+                Credential::None,
+                Some("AcceptLinkRequest"),
+                &[(200, "SessionResponse")],
+            ),
+        },
+        Built {
+            method: Method::GET,
+            path: "/members",
+            handler: accounts::list_members,
+            declares: declares(
+                Credential::PersonOrAdmin,
+                None,
+                &[(200, "WorkspaceMemberList")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/members/invitations",
+            handler: accounts::invite,
+            declares: declares(
+                Credential::Admin,
+                Some("InviteMemberRequest"),
+                &[(201, "MemberInvitation")],
+            ),
+        },
+        Built {
+            method: Method::GET,
+            path: "/members/invitations",
+            handler: accounts::list_invitations,
+            declares: declares(Credential::Admin, None, &[(200, "MemberInvitationList")]),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/members/invitations/{invitation_id}",
+            handler: accounts::revoke_invitation,
+            declares: declares(Credential::Admin, None, &[(200, "MemberInvitation")]),
+        },
+        Built {
+            method: Method::PATCH,
+            path: "/members/{user_id}",
+            handler: accounts::set_role,
+            declares: declares(
+                Credential::Admin,
+                Some("UpdateMemberRoleRequest"),
+                &[(200, "WorkspaceMember")],
+            ),
+        },
+        Built {
+            method: Method::DELETE,
+            path: "/members/{user_id}",
+            handler: accounts::remove_member,
+            declares: declares(Credential::Admin, None, &[(200, "RemovedMember")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/members/{user_id}/password-reset",
+            handler: accounts::password_reset,
+            declares: declares(Credential::Admin, None, &[(201, "MemberInvitation")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/authorize",
+            handler: device::authorize,
+            declares: declares(Credential::None, None, &[(200, "DeviceAuthorization")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/token",
+            handler: device::token,
+            declares: declares(Credential::None, None, &[(200, "DeviceTokenResponse")]),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/verify",
+            handler: |ctx| accounts::input_free(device::verify(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("DeviceVerificationRequest"),
+                &[(200, "DeviceVerification")],
+            ),
+        },
+        Built {
+            method: Method::POST,
+            path: "/oauth/device/approve",
+            handler: |ctx| accounts::input_free(device::approve(ctx)),
+            declares: declares(
+                Credential::Person,
+                Some("DeviceApprovalRequest"),
+                &[(200, "DeviceApprovalResult")],
+            ),
+        },
+    ]
 }
 
 /// The server's own routes, tried before the contract's: none takes a key.
@@ -687,6 +884,11 @@ pub(crate) fn own() -> Vec<(Method, &'static str, Handler)> {
         (Method::GET, "/healthz", health::live),
         (Method::GET, "/readyz", health::ready),
         (Method::GET, "/api/openapi.json", health::openapi),
+        (
+            Method::GET,
+            "/.well-known/oauth-authorization-server",
+            crate::accounts::device::metadata,
+        ),
     ]
 }
 
@@ -716,8 +918,8 @@ pub(crate) fn route_header(
 /// input, as the hosted API answers there.
 pub(crate) fn body_error(path: &str, error: crate::error::ApiError) -> axum::response::Response {
     use axum::response::IntoResponse;
-    // The Observation routes never repeat the input.
-    if observations::input_free_validation(path) {
+    // The Observation routes and the routes that take a password never repeat the input.
+    if observations::input_free_validation(path) || crate::accounts::routes::takes_secrets(path) {
         return crate::observations::request::input_free_error(error);
     }
     if path == LATEST_EVALUATIONS {

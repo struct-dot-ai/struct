@@ -168,6 +168,11 @@ See the test `first failure per site logs WARN, subsequent log DEBUG (with the e
 
 Verified by: [safe.test.ts](../../sdks/node/test/fault-isolation/safe.test.ts)
 
+The startup span processor must also contain failures when another tracer ends a
+span without the OpenTelemetry SDK fields. A failed export must not break the app.
+
+Verified by: [dd-trace-provider.test.ts](../../sdks/node/test/otel-vendors/dd-trace-provider.test.ts)
+
 ## SDK-TS-18 — shutdown() returns within its timeout
 
 Resolve shutdown without rejecting, even when an exporter hangs. Prefer the caller’s timeout, then
@@ -385,10 +390,14 @@ Verified by: [cjs-consumer.test.ts](../../sdks/node/test/cjs-consumer.test.ts)
 
 Respect each supplied tracer, logger and meter provider independently. Send matching telemetry
 through the host’s configured destinations. Never flush or shut down a borrowed provider.
+Without a supplied tracer provider, keep Struct's private spans at Struct even if
+another tracer replaces the installed OpenTelemetry provider.
 
 See the test `sends the agent, tool and chat spans through the app's provider only, to every destination it has`.
 
 Verified by: [shared-init.test.ts](../../sdks/node/test/otel-hosts/shared-init.test.ts)
+
+Verified by: [dd-trace-provider.test.ts](../../sdks/node/test/otel-vendors/dd-trace-provider.test.ts)
 
 ## SDK-TS-67 — The app's tracers record nothing for Struct's own requests
 

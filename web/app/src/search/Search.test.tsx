@@ -28,10 +28,10 @@ function renderSearch(links = items) {
 }
 
 function openSearch() {
-  const button = screen.getByRole('button', { name: 'Search' });
+  const button = screen.getByRole('button', { name: 'Search workspace' });
   const mac = button.getAttribute('aria-keyshortcuts') === 'Meta+K';
   fireEvent.keyDown(window, { key: 'k', metaKey: mac, ctrlKey: !mac });
-  return screen.getByRole('combobox', { name: 'Search' });
+  return screen.getByRole('combobox', { name: 'Search workspace' });
 }
 
 function type(input: HTMLElement, value: string) {
@@ -39,6 +39,7 @@ function type(input: HTMLElement, value: string) {
 }
 
 const monitor = { id: 'm1', name: 'Cart latency', currentState: 'firing' };
+const noDashboards = () => json(200, { dashboards: [], nextCursor: null });
 const row = {
   scopeId: 'scope-a',
   observationId: 'cart/finished%2F',
@@ -67,11 +68,12 @@ it('offers only installed jumps and keeps the shortcut usable when collapsed, wi
 });
 
 it('debounces two filtered reads, includes only loaded services and opens their real links', async () => {
-  const sent = stubServer(({ url }) =>
-    url.startsWith('/api/monitors/')
+  const sent = stubServer(({ url }) => {
+    if (url.startsWith('/api/dashboards')) return noDashboards();
+    return url.startsWith('/api/monitors/')
       ? json(200, { monitors: [monitor] })
-      : json(200, { rows: [row], nextCursor: null })
-  );
+      : json(200, { rows: [row], nextCursor: null });
+  });
   const { client } = renderSearch();
   client.setQueryData(['services-read', inventoryDocument()], {
     result: { rows: [{ group: 'service.name=cart\\=blue', values: { spans: 1 } }] },
@@ -84,23 +86,27 @@ it('debounces two filtered reads, includes only loaded services and opens their 
   expect(sent).toHaveLength(0);
   const service = await screen.findByRole('group', { name: 'Loaded services (1)' });
   expect(sent.map(({ url }) => url)).toEqual([
+    '/api/dashboards?q=CART&limit=3',
     '/api/monitors/?q=CART',
     '/api/observations?q=CART&previews=exclude&limit=3',
   ]);
-  expect(sent.every(({ init }) => init.method === 'GET' && init.credentials === 'omit')).toBe(true);
+  expect(
+    sent.every(({ init }) => init.method === 'GET' && init.credentials === 'same-origin')
+  ).toBe(true);
   expect(screen.getByRole('img', { name: 'firing' })).toBeInTheDocument();
   expect(screen.getByRole('img', { name: 'Delivering' })).toBeInTheDocument();
   fireEvent.click(within(service).getByRole('option'));
   expect(screen.getByLabelText('Current path')).toHaveTextContent('/services/cart%3Dblue');
-  expect(sent).toHaveLength(2);
+  expect(sent).toHaveLength(3);
 });
 
 it('adds a service loaded after search settles, without more reads or typing', async () => {
-  const sent = stubServer(({ url }) =>
-    url.startsWith('/api/monitors/')
+  const sent = stubServer(({ url }) => {
+    if (url.startsWith('/api/dashboards')) return noDashboards();
+    return url.startsWith('/api/monitors/')
       ? json(200, { monitors: [monitor] })
-      : json(200, { rows: [], nextCursor: null })
-  );
+      : json(200, { rows: [], nextCursor: null });
+  });
   const { client } = renderSearch();
   type(openSearch(), 'cart');
   expect(await screen.findByRole('option', { name: /Cart latency/ })).toBeVisible();
@@ -109,12 +115,13 @@ it('adds a service loaded after search settles, without more reads or typing', a
     result: { rows: [{ group: 'service.name=cart', values: { spans: 1 } }] },
   });
   expect(await screen.findByRole('group', { name: 'Loaded services (1)' })).toBeVisible();
-  expect(sent).toHaveLength(2);
+  expect(sent).toHaveLength(3);
 });
 
 it('does not infer totals or retry a denied reader, and follows the exact Observation cursor', async () => {
   const cursor = 'next+/=';
   const sent = stubServer(({ url }) => {
+    if (url.startsWith('/api/dashboards')) return noDashboards();
     if (url.startsWith('/api/monitors/')) return json(403, { detail: 'Denied' });
     const last = url.includes('cursor=');
     return json(200, { rows: [row], nextCursor: last ? null : cursor });
@@ -132,7 +139,7 @@ it('does not infer totals or retry a denied reader, and follows the exact Observ
   expect(screen.getByLabelText('Current path')).toHaveTextContent(
     '/observations/scope-a/cart%2Ffinished%252F'
   );
-  expect(sent.slice(2).map(({ url }) => url)).toEqual([
+  expect(sent.slice(3).map(({ url }) => url)).toEqual([
     '/api/observations?q=cart&previews=exclude&limit=20',
     '/api/observations?q=cart&previews=exclude&limit=20&cursor=next%2B%2F%3D',
   ]);
@@ -141,16 +148,17 @@ it('does not infer totals or retry a denied reader, and follows the exact Observ
 it('keeps matches usable after a transient failure and cancels both obsolete reads', async () => {
   const sent = stubServer(({ url }) => {
     if (url.includes('pending')) return new Promise<Response>(() => undefined);
+    if (url.startsWith('/api/dashboards')) return noDashboards();
     if (url.startsWith('/api/observations')) return json(504, {});
     return json(200, { monitors: [monitor] });
   });
   renderSearch();
   const input = openSearch();
   type(input, 'pending');
-  await waitFor(() => expect(sent).toHaveLength(2));
+  await waitFor(() => expect(sent).toHaveLength(3));
   type(input, 'cart');
   await waitFor(() =>
-    expect(sent.slice(0, 2).every(({ init }) => init.signal?.aborted)).toBe(true)
+    expect(sent.slice(0, 3).every(({ init }) => init.signal?.aborted)).toBe(true)
   );
   expect(
     await screen.findByText('Some results unavailable (Observations timed out)')
@@ -162,6 +170,7 @@ it('keeps matches usable after a transient failure and cancels both obsolete rea
 
 it('offers no detail links for invalid results and queries only monitors when expanded', async () => {
   const sent = stubServer(({ url }) => {
+    if (url.startsWith('/api/dashboards')) return noDashboards();
     if (url.startsWith('/api/observations')) {
       return json(200, { rows: [{ ...row, preview: { state: 'active' } }] });
     }
@@ -180,5 +189,28 @@ it('offers no detail links for invalid results and queries only monitors when ex
   expect(screen.queryByRole('option', { name: /Completed jobs/ })).toBeNull();
   fireEvent.click(screen.getByRole('option', { name: 'All 4 Monitors' }));
   expect(await screen.findByRole('group', { name: 'Monitors (4)' })).toBeVisible();
-  expect(sent.slice(2).map(({ url }) => url)).toEqual(['/api/monitors/?q=latency']);
+  expect(sent.slice(3).map(({ url }) => url)).toEqual(['/api/monitors/?q=latency']);
+});
+
+it('finds dashboards by title, names their folder and opens one', async () => {
+  const sent = stubServer(({ url }) => {
+    if (url.startsWith('/api/dashboards')) {
+      return json(200, {
+        dashboards: [{ id: 'd 1', title: 'Checkout overview', folder: 'Payments' }],
+        nextCursor: null,
+      });
+    }
+    return url.startsWith('/api/monitors/')
+      ? json(200, { monitors: [] })
+      : json(200, { rows: [], nextCursor: null });
+  });
+  renderSearch();
+  type(openSearch(), 'checkout');
+  const group = await screen.findByRole('group', { name: 'Dashboards (1)' });
+  expect(within(group).getByRole('option', { name: /Checkout overview/ })).toHaveTextContent(
+    'Payments'
+  );
+  expect(sent[0].url).toBe('/api/dashboards?q=checkout&limit=3');
+  fireEvent.click(within(group).getByRole('option', { name: /Checkout overview/ }));
+  expect(screen.getByLabelText('Current path')).toHaveTextContent('/dashboards/d%201');
 });

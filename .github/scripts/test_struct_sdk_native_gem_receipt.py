@@ -71,10 +71,10 @@ class ReceiptTests(unittest.TestCase):
             json.dumps({"passed": True, "gem_version": "0.1.0", **fields})
         )
 
-    def run_receipt(self) -> dict:
+    def run_receipt(self, *unchecked: str) -> dict:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            receipt.main(str(self.gems), str(self.checks))
+            receipt.main(str(self.gems), str(self.checks), *unchecked)
         return json.loads(out.getvalue())
 
     def test_every_gem_with_a_passing_check_is_recorded_with_its_digests(self) -> None:
@@ -98,6 +98,23 @@ class ReceiptTests(unittest.TestCase):
             },
         )
         self.assertEqual(sorted(musl["installed_checks"]), sorted(receipt.MINORS))
+
+    def test_an_unchecked_platform_is_listed_and_records_no_check(self) -> None:
+        self.assertEqual(self.run_receipt()["unchecked_platforms"], [])
+        for minor in receipt.MINORS:
+            (self.checks / f"x86_64-darwin-{minor}.json").unlink()
+        with self.assertRaisesRegex(SystemExit, "x86_64-darwin.gem: no passing installed check"):
+            self.run_receipt()
+        result = self.run_receipt("x86_64-darwin")
+        self.assertEqual(result["unchecked_platforms"], ["x86_64-darwin"])
+        checks = {entry["platform"]: entry["installed_checks"] for entry in result["gems"]}
+        self.assertEqual(checks.pop("x86_64-darwin"), {})
+        self.assertTrue(all(sorted(found) == sorted(receipt.MINORS) for found in checks.values()))
+        (self.gems / "struct-sdk-native-0.1.0-x86_64-darwin.gem").unlink()
+        with self.assertRaisesRegex(SystemExit, "missing gems: x86_64-darwin"):
+            self.run_receipt("x86_64-darwin")
+        with self.assertRaisesRegex(SystemExit, "unknown platforms: ruby"):
+            self.run_receipt("ruby")
 
     def test_a_missing_platform_fails(self) -> None:
         (self.gems / "struct-sdk-native-0.1.0-aarch64-linux-musl.gem").unlink()
@@ -198,7 +215,7 @@ class ReceiptTests(unittest.TestCase):
     def test_build_and_install_cover_every_platform(self) -> None:
         workflow = (Path(__file__).resolve().parents[1] / "workflows/native-wheels.yml").read_text()
         builds = re.findall(r"- { platform: ([^,]+), target:", workflow)
-        installs = re.findall(r"- { name: ([^,]+), runner: [^}]+expect: native }", workflow)
+        installs = re.findall(r"{ name: ([^,]+), runner: [^}]+expect: native }", workflow)
         self.assertCountEqual(builds, receipt.PLATFORMS)
         self.assertCountEqual(installs, receipt.PLATFORMS)
 

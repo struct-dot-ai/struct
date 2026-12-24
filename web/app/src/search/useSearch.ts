@@ -15,7 +15,7 @@ import { observationApi } from '../observations/api';
 import { useInventory } from '../services/reads';
 import { useSession } from '../session';
 
-export type ResultType = 'page' | 'monitor' | 'observation' | 'service';
+export type ResultType = 'page' | 'dashboard' | 'monitor' | 'observation' | 'service';
 type Results = SearchResults<ResultType>;
 type Request = SearchRequest<ResultType>;
 const GROUP_LIMIT = 3;
@@ -29,8 +29,8 @@ function reason(error: unknown) {
   return error instanceof DOMException && error.name === 'TimeoutError' ? 'timeout' : 'error';
 }
 
-async function monitors(key: string, q: string, signal: AbortSignal) {
-  const data = await apiRequest<{ monitors: Monitor[] }>(key, withParams('/monitors/', { q }), {
+async function monitors(csrf: string, q: string, signal: AbortSignal) {
+  const data = await apiRequest<{ monitors: Monitor[] }>(csrf, withParams('/monitors/', { q }), {
     signal,
   });
   return data.monitors.map(({ id, name, description, currentState }): SearchItem<'monitor'> => {
@@ -48,8 +48,35 @@ async function monitors(key: string, q: string, signal: AbortSignal) {
   });
 }
 
-async function observations(key: string, { query, page }: Request, signal: AbortSignal) {
-  const { rows, nextCursor } = await observationApi(key).list(
+type DashboardRow = { id: string; title: string; folder?: string | null };
+
+async function dashboards(csrf: string, { query, page }: Request, signal: AbortSignal) {
+  const data = await apiRequest<{ dashboards: DashboardRow[]; nextCursor?: string | null }>(
+    csrf,
+    withParams('/dashboards', {
+      q: query || undefined,
+      limit: page ? 20 : GROUP_LIMIT,
+      cursor: page?.cursor ?? undefined,
+    }),
+    { signal }
+  );
+  const items = data.dashboards.map(({ id, title, folder }): SearchItem<'dashboard'> => {
+    if (typeof id !== 'string' || typeof title !== 'string') {
+      throw new Error('Invalid dashboard');
+    }
+    return {
+      type: 'dashboard',
+      id,
+      title,
+      url: `/dashboards/${encodeURIComponent(id)}`,
+      snippet: typeof folder === 'string' ? folder : null,
+    };
+  });
+  return { items, nextCursor: data.nextCursor ?? null };
+}
+
+async function observations(csrf: string, { query, page }: Request, signal: AbortSignal) {
+  const { rows, nextCursor } = await observationApi(csrf).list(
     { q: query, previews: 'exclude', limit: page ? 20 : GROUP_LIMIT, cursor: page?.cursor ?? null },
     signal
   );
@@ -71,7 +98,7 @@ async function observations(key: string, { query, page }: Request, signal: Abort
 }
 
 export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
-  const { key } = useSession();
+  const { csrf } = useSession();
   const { read, names } = useInventory(false);
   const time = useTimeRange({ defaultRange: SERVICES_DEFAULT_RANGE });
   const { query, page } = input;
@@ -91,11 +118,21 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
       }
 
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(READER_TIMEOUT_MS)]);
-      const [monitor, observation] = await Promise.allSettled([
-        wants('monitor', '/monitors') ? monitors(key, query, deadline) : null,
-        wants('observation', '/observations') ? observations(key, input, deadline) : null,
+      const [dashboard, monitor, observation] = await Promise.allSettled([
+        wants('dashboard', '/dashboards') ? dashboards(csrf, input, deadline) : null,
+        wants('monitor', '/monitors') ? monitors(csrf, query, deadline) : null,
+        wants('observation', '/observations') ? observations(csrf, input, deadline) : null,
       ]);
       signal.throwIfAborted();
+      if (dashboard.status === 'rejected') {
+        results.skipped.push({ type: 'dashboard', reason: reason(dashboard.reason) });
+      } else if (dashboard.value) {
+        const { items, nextCursor } = dashboard.value;
+        results.results.push(...items);
+        if (page) results.nextCursor = nextCursor;
+        else if (nextCursor) results.more = [...(results.more ?? []), 'dashboard'];
+        else results.counts.dashboard = items.length;
+      }
       if (monitor.status === 'rejected') {
         results.skipped.push({ type: 'monitor', reason: reason(monitor.reason) });
       } else if (monitor.value) {
@@ -108,7 +145,7 @@ export function useSearch(jumps: SearchTriggerProps['jumps'], input: Request) {
         const { items, nextCursor } = observation.value;
         results.results.push(...items);
         if (page) results.nextCursor = nextCursor;
-        else if (nextCursor) results.more = ['observation'];
+        else if (nextCursor) results.more = [...(results.more ?? []), 'observation'];
         else results.counts.observation = items.length;
       }
       return results;

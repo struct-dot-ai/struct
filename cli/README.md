@@ -4,7 +4,7 @@
 
 ## Struct Cloud
 
-Without overrides the target is Struct Cloud at `https://api.struct.ai`. Shared observability operations use `https://obs-api.struct.ai`. Account, Agent and other Cloud operations use the main API.
+Without overrides the target is Struct Cloud at `https://api.struct.ai`. Dashboard and other observability requests use `https://obs-api.struct.ai`. Account, Agent and other Cloud operations use the main API.
 
 ```sh
 struct profile show
@@ -21,7 +21,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 
 ## Self-hosted Struct
 
-Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`.
+Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
 struct login --profile local --mode self-hosted --server http://localhost:8080
@@ -32,7 +32,7 @@ struct --profile local monitors list --json
 struct --profile local logout
 ```
 
-Self-hosted commands cover telemetry, monitors, notification groups, keys and Observations. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
+Self-hosted commands cover telemetry, monitors, notification groups, keys, Observations and the people who sign in: `struct setup admin` makes the first admin account and `struct members` invites and manages people. They use one server and its key. Logout removes only the saved copy. Revoke the key on your server to invalidate it. Help, bundled docs and `observations guide` work offline. The telemetry language guide comes from the selected server.
 
 ## Diagnose telemetry and live Observations
 
@@ -49,13 +49,19 @@ changes the app or publishes an Observation.
 
 - Check ordinary spans and logs separately from Observation captures. A count of
   `null` means Struct couldn't filter that signal by environment. An HTTP
-  instrumentation scope suggests automatic tracing is working.
+  instrumentation scope suggests automatic tracing is working. This includes
+  Node services that only use `fetch` and emit spans from
+  `@opentelemetry/instrumentation-undici`.
 - Look for `issue_reported` under target preparation or configuration polling.
   A transform or target binding failure can coexist with a successful capture.
   For a published revision, a ready artifact means only that a download is available.
 - A recent Observation event or span shows a capture worked on at least one instance.
   A matching metric name alone is weaker evidence because app code can emit that name.
   Even a capture leaves current polling unknown.
+
+If `observations.verification` is `partial`, the scope report may omit evidence.
+Run `struct observations verify <scope-id> --observation <id>` to narrow the check
+to one Observation. Add `--since 15m` to match the default doctor window.
 
 Exit 0 means the report completed. Results aggregate across instances. For a fresh
 test, publish a safe Observation in development, exercise its target without restarting,
@@ -81,6 +87,12 @@ From a Node package directory or a Python import root, choose the scope for your
 struct observations scopes --json
 struct observations check --root . --scope "$SCOPE_ID" --json
 ```
+
+The Node checker does not apply the SDK's `STRUCT_OBSERVATIONS_INCLUDE` or
+`STRUCT_OBSERVATIONS_EXCLUDE` environment filters. For example, a function in
+`cart.js` can be `compatible` even if `STRUCT_OBSERVATIONS_EXCLUDE=cart.js`
+keeps the SDK from instrumenting that file at startup. Check the deployed filters
+before relying on the result.
 
 For CI, export one snapshot and check it against both source trees. Your CI system
 chooses the revisions. Keep the snapshot private and stop if the export fails.
@@ -138,7 +150,7 @@ struct monitors list --json
 
 ## Build and verify
 
-Use Node.js 24 and npm in `cli/`. The build needs the synchronized `cloud.json` and `core.json` pair in [contracts/cli](../contracts/cli/README.md). Before synchronization, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. No server checkout, service account or running server is needed.
+Use Node.js 24 and npm in `cli/`. The build needs `cloud.json`, proposed by the contract sync, and `core.json`, generated in this repository from the Rust contract, both in [contracts/cli](../contracts/cli/README.md). To build against other contracts, set `STRUCT_CLI_CONTRACTS` to a directory containing both projected files. Orval generates separate Axios clients at build time. Cloud routing uses the [public endpoint inventory](../crates/struct-api/contract/endpoints.json) in this repository. Include that file in sparse checkouts, even when overriding the client contracts. No additional server checkout, service account or running server is needed.
 
 Offline guides come from the public docs tree (`../docs` when unified, otherwise `../external-docs` and `../docs/self-hosting`). Set `STRUCT_CLI_DOCS` to build against another reviewed public docs root. The public SIL reference supplies the worked examples. Generated files stay out of version control.
 

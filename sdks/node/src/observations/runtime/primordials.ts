@@ -192,6 +192,8 @@ export const saved = Object.freeze({
   parseJson: JSON.parse,
   regexpExec: RegExp.prototype.exec,
   stringSlice: String.prototype.slice,
+  /** Node 20 and later; undefined on Node 18. */
+  stringIsWellFormed: (String.prototype as { isWellFormed?: (this: string) => boolean }).isWellFormed,
   stringTrim: String.prototype.trim,
   stringToLowerCase: String.prototype.toLowerCase,
   encodeURIComponent,
@@ -453,6 +455,27 @@ export function setItems<T>(set: Set<T>): T[] {
  */
 export function put<T>(list: T[], index: number, value: T): void {
   saved.defineProperty(list, index, { __proto__: null, value, writable: true, enumerable: true, configurable: true } as PropertyDescriptor);
+}
+
+/** The JSON text of an array of `length` nulls, by length; kept for lengths up to 1024. */
+const blankTexts = { __proto__: null } as unknown as Record<number, string>;
+
+/**
+ * A new array of `length` own `null` elements, parsed by the saved `JSON.parse`, which defines each
+ * element as an array literal does. Because every index is already an own data property, writing
+ * `list[i] = value` for `i < length` runs no accessor on `Array.prototype` or `Object.prototype`,
+ * exactly as `put` does, at a small fraction of its cost: fill per-call arrays this way.
+ */
+export function blank(length: number): unknown[] {
+  if (length <= 0) return [];
+  let text = blankTexts[length];
+  if (text === undefined) {
+    text = '[null';
+    for (let i = 1; i < length; i++) text += ',null';
+    text += ']';
+    if (length <= 1024) blankTexts[length] = text;
+  }
+  return saved.parseJson(text) as unknown[];
 }
 
 /** `put` at the end. */

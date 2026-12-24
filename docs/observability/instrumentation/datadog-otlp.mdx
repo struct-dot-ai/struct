@@ -32,7 +32,7 @@ flowchart LR
   collector -->|"dd-api-key"| datadog["Datadog OTLP intake<br/>https://otlp.DD_SITE/v1/*"]
 ```
 
-If the application sends through a Datadog Agent instead, this page does not apply.
+If the application sends through a Datadog Agent, this page does not apply. For the Kubernetes Agent path, see [Pilot Struct alongside Datadog on Kubernetes](/observability/instrumentation/datadog-kubernetes-pilot).
 
 ## Add the Datadog copy to the Collector
 
@@ -178,6 +178,7 @@ ddtrace-run python app.py
 
 - `OTEL_TRACES_EXPORTER=otlp` sends ddtrace's spans as OTLP instead of to a Datadog Agent.
 - `DD_LOGS_OTEL_ENABLED` sends records from Python's `logging` module, and `DD_METRICS_OTEL_ENABLED` sends metrics recorded with the OpenTelemetry metrics API. Both need `opentelemetry-exporter-otlp` installed. ddtrace 4.17.2 and 4.18.0rc1 cannot send logs with `opentelemetry-api` 1.46 or later: they log `OpenTelemetry Logs support is not available: No module named 'opentelemetry._logs._internal'`. Keep `opentelemetry-api`, `opentelemetry-sdk` and `opentelemetry-exporter-otlp` at 1.45 until a ddtrace release supports 1.46.
+- If the app also runs Struct's Python SDK, use ddtrace 4.1.0 or later with these settings and with `DD_TRACE_OTEL_ENABLED`. With earlier releases, the logs and metrics settings can make some of the app's outgoing HTTP requests fail, and `DD_TRACE_OTEL_ENABLED` makes Struct drop its tool spans; see [Running next to Datadog](/observability/instrumentation/python#running-next-to-datadog-ddtrace).
 - Keep `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` with the endpoint above. Without it, ddtrace sends logs and metrics over gRPC but still to `127.0.0.1:4318`, the preset's HTTP port, and those exports fail.
 
 ### Any OpenTelemetry SDK

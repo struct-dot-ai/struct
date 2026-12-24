@@ -8,24 +8,11 @@ from findings import Revision
 from test_review import BOT, PR, command
 from test_verdict import HEAD, file, finding, sample_result, snapshot
 
-RULES = [
-    {"type": "pull_request", "parameters": {
-        "required_approving_review_count": 1,
-        "require_code_owner_review": True,
-        "required_review_thread_resolution": True,
-        "dismiss_stale_reviews_on_push": True,
-    }},
-    {"type": "required_status_checks", "parameters": {
-        "required_status_checks": [{"context": "CI Status", "integration_id": 15368}],
-    }},
-]
-
-
 JOB = "https://github.com/struct-dot-ai/struct/actions/runs/123/job/456"
 
 
 class Delivery(unittest.TestCase):
-    def submit(self, *, enabled=True, rules=RULES, result=None, receipt=None, **changes):
+    def submit(self, *, enabled=True, result=None, receipt=None, **changes):
         changes.setdefault("checks", [{"name": "CI Status", "app_id": 15368,
                                       "url": "https://example.org/check", "conclusion": "success"},
                                      {"name": "parity / Python SDK (3.12)", "app_id": 15368,
@@ -39,9 +26,7 @@ class Delivery(unittest.TestCase):
 
         class API:
             def get(self, path):
-                if path != "rules/branches/main":
-                    raise AssertionError(path)
-                return rules
+                raise AssertionError(f"Unexpected policy lookup: {path}")
 
         def send(number, fields, *, approve=False, supersede=False):
             self.assertEqual(fields["commit_id"], HEAD)
@@ -61,55 +46,109 @@ class Delivery(unittest.TestCase):
         self.assertEqual(len(submitted), 1)
         return submitted[0]
 
-    def test_routine_change_with_protections(self):
+    def test_approval_reason_is_visible_before_collapsed_verification(self):
+        def render(**changes):
+            packet = snapshot(number=3, **changes)
+            fields, approved, adverse = run.payload(
+                Revision.from_pr(PR), PR, packet, sample_result(), "request", approvals=True,
+            )
+            self.assertFalse(adverse)
+            lead, details = fields["body"].split("<details>")
+            self.assertIn("| Behavior verified |", details)
+            return approved, lead.strip()
+
+        summary = sample_result()["summary"]
+        self.assertEqual(render(files=[file(lines=999)]), (True, summary))
+        self.assertEqual(render(files=[file(lines=1000)]), (
+            False, summary + "\n\n----\n\nNo blocking findings, but 1001 changed lines is above the "
+            "1000-line limit for automated approval. A human reviewer must approve this PR.",
+        ))
+        for change, reason in (
+            (dict(trusted=False), "External contributions require independent human review."),
+            (dict(files=[dict(file(), patch=None)]), "A file diff is missing or incomplete."),
+            (dict(incomplete=True), "The PR snapshot is incomplete."),
+        ):
+            with self.subTest(reason=reason):
+                approved, lead = render(**change)
+                self.assertFalse(approved)
+                self.assertIn("\n\n----\n\n" + reason, lead)
+                self.assertNotIn("No blocking findings", lead)
+
+    def test_size_and_warning_both_visible_without_claiming_a_clean_review(self):
+        result = dict(sample_result(), findings=[finding()])
+        fields, approved, adverse = run.payload(
+            Revision.from_pr(PR), PR, snapshot(number=3, files=[file(lines=1000)]),
+            result, "request", approvals=True,
+        )
+        lead = fields["body"].split("<details>")[0]
+        self.assertFalse(approved)
+        self.assertTrue(adverse)
+        self.assertEqual(len(fields["comments"]), 1)
+        self.assertIn("Resolve the WARNING or ERROR findings.", lead)
+        self.assertIn("1001 changed lines", lead)
+        self.assertNotIn("No blocking findings", lead)
+
+    def test_approval_requires_enabled_mode_and_verified_receipt(self):
         self.assertTrue(self.submit())
         self.assertFalse(self.submit(enabled=False))
-        self.assertFalse(self.submit(rules=[]))
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.submit(receipt="COMMENTED")
 
-    def test_clean_manifest_requires_protection_and_no_blocking_findings(self):
+    def test_manifest_uses_finding_severity(self):
         path = "cli/package.json"
         result = sample_result()
         result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
         self.assertTrue(self.submit(files=[file(path)], result=result))
-        self.assertFalse(self.submit(files=[file(path)], result=result, rules=[]))
         for level in ("WARNING", "ERROR"):
             result["findings"] = [finding(level, path)]
             self.assertFalse(self.submit(files=[file(path)], result=result))
 
-    def test_ruby_extension_job(self):
-        packet = snapshot(files=[file("sdks/native/native/ruby-ext/src/lib.rs")],
-                          checks=[{"name": "native / ruby-ext tests", "app_id": 15368,
-                                   "url": JOB, "conclusion": "success"}])
+    def test_cli_review_uses_findings_instead_of_word_matching(self):
+        from test_verdict import cell
         result = sample_result()
-        result["requirements"][0]["tests"]["detail"] = "Ruby extension call passed " + JOB
-        self.assertTrue(run.verified_tests(result, packet))
-        packet["files"] = [file()]
-        self.assertFalse(run.verified_tests(result, packet))
+        result["requirements"] = [
+            dict(result["requirements"][0], key=key, change="non_behavioral",
+                 tests=cell("pass", description + " " + JOB),
+                 live=cell("na", "The change only explains and tests existing behavior."))
+            for key, description in (
+                ("help", "Both profiles assert the filter names. The description reports five "
+                 "contract tests, 969 CLI tests and 49 installed-package tests passing with zero skips."),
+                ("adapter", "Deep equality shows the offline report did not change under either "
+                 "filter. 969 CLI tests and 49 installed-package tests passing with zero skips."),
+            )
+        ]
+        files = [file("cli/README.md"), file("cli/src/observability/register.ts"),
+                 file("cli/tests/profiles.test.mjs")]
+        for job in ("cli", "installed package"):
+            with self.subTest(job=job):
+                checks = [dict(name=job, app_id=15368, url=JOB, conclusion="success")]
+                self.assertTrue(self.submit(files=files, result=result, checks=checks))
+        result["findings"] = [finding("INFO", "")]
+        self.assertTrue(self.submit(files=files, result=result))
+        for level in ("WARNING", "ERROR"):
+            result["findings"] = [dict(finding(level, ""), body="The absent assertion needs coverage.")]
+            self.assertFalse(self.submit(files=files, result=result))
 
-    def test_test_claim_and_administrative_holds(self):
+    def test_prose_cannot_grant_or_withhold_approval(self):
         result = sample_result()
-        self.assertFalse(self.submit(result=result, checks=[]))
-        result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
-        self.assertTrue(self.submit(result=result, checks=[]))
-        for name in ("licenses / licenses", "scope", "cli", "rust", "docs", "native / generic",
-                     "sdk / node", "sdk / node-tests (vitest.config.ts)", "parity / Node 22 Observations",
-                     "native / verify (arm64-darwin, Ruby 3.3)"):
-            self.assertFalse(self.submit(checks=[
-                {"name": "CI Status", "app_id": 15368, "url": "", "conclusion": "success"},
-                {"name": name, "app_id": 15368, "url": JOB, "conclusion": "success"},
-            ]))
-        self.assertFalse(self.submit(prior_approval=True, rules=[]))
-        self.assertFalse(self.submit(prior_approval=True, checks=[]))
-        self.assertFalse(self.submit(checks=[{"name": "CI Status", "app_id": 15368,
-                                              "url": JOB, "conclusion": "success"}]))
+        for detail in ("Skipped inputs are rejected.", "Does not retry failed writes.",
+                       "Zero errors.", "All checks passed."):
+            result["requirements"][0]["tests"]["detail"] = detail
+            self.assertTrue(self.submit(result=result, checks=[]))
+            self.assertFalse(self.submit(result=dict(result, findings=[finding()]), checks=[]))
 
-    def test_negative_outcomes_are_not_verified(self):
-        for detail in ("has not passed locally", "hasn’t passed", "passed?"):
-            result = sample_result()
-            result["requirements"][0]["tests"]["detail"] = "test_shutdown_deadline " + detail
-            self.assertFalse(self.submit(result=result, checks=[]))
+    def test_table_is_explanatory_and_current_findings_control_delivery(self):
+        from test_verdict import cell
+        for field in ("tests", "live", "product", "change"):
+            with self.subTest(field=field):
+                result = sample_result()
+                row = result["requirements"][0]
+                row[field] = "unclear" if field == "change" else cell("missing", "Requires follow-up.")
+                self.assertTrue(self.submit(result=result))
+                result["findings"] = [finding("INFO", "")]
+                self.assertTrue(self.submit(result=result))
+                result["findings"] = [finding("WARNING", "")]
+                self.assertEqual(self.submit(result=result, prior_approval=True), "superseded")
 
     def test_later_warning_replaces_an_approval_on_the_same_commit(self):
         self.assertEqual(self.submit(prior_approval=True, result=dict(
@@ -120,16 +159,15 @@ class Delivery(unittest.TestCase):
         self.assertEqual(self.submit(prior_approval=True, result=result), "superseded")
         self.assertFalse(self.submit(result=result))
 
-    def test_verification_hold_supersedes_previous_approval_on_same_head(self):
+    def test_justified_na_does_not_supersede_approval(self):
         result = sample_result()
         result["requirements"][0]["live"] = {
             "status": "na", "detail": "Only assertions for the existing route have changed.",
         }
         packet = dict(result=result, files=[file("cli/tests/routes.test.mjs")])
-        self.assertFalse(self.submit(**packet))
-        self.assertEqual(self.submit(**packet, prior_approval=True), "superseded")
+        self.assertIs(self.submit(**packet, prior_approval=True), True)
 
-    def test_head_change_before_approval_prevents_write(self):
+    def test_head_change_before_approval_only_comments_on_the_old_commit(self):
         packet = snapshot(number=3, checks=[{"name": "CI Status", "app_id": 15368,
                                           "url": "", "conclusion": "success"},
                                          {"name": "sdk / native-and-python", "app_id": 15368,
@@ -140,10 +178,55 @@ class Delivery(unittest.TestCase):
         newer = dict(PR, head=dict(PR["head"], sha="c" * 40))
         with patch("run.delivery_files", return_value=packet), \
                 patch("run.review_context", return_value=(Revision.from_pr(PR), packet)), \
-                patch("run.current_pr", side_effect=[PR, newer]), \
-                patch("run.GitHub") as api, self.assertRaisesRegex(ValueError, "changed"):
-            api.get.return_value = RULES
-            run.deliver(api, command(), BOT, bundle, self.fail, approvals=True)
+                patch("run.current_pr", side_effect=[PR, newer, newer]), \
+                patch("run.GitHub") as api:
+            def send(number, fields):
+                self.assertEqual(fields["commit_id"], HEAD)
+                self.assertIn("The PR head changed", fields["body"])
+                return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+            self.assertEqual(run.deliver(api, command(), BOT, bundle, send, approvals=True), 7)
+
+    def test_revalidate_after_rendering(self):
+        from test_review import Service
+
+        for case in ("push", "role", "push-with-withdrawal", "push-with-failed-check"):
+            with self.subTest(case=case):
+                api = Service()
+                job = dict(url=JOB, conclusion="success")
+                api.checks = lambda head: [job.copy()] if head == HEAD else self.fail("Wrong checks")
+                event = command()
+                rev, metadata = run.review_context(api, event, BOT)
+                original = run.capture(api, rev, metadata), metadata
+                result = sample_result()
+                result["requirements"][0]["tests"]["detail"] += " Passed in " + JOB
+                bundle = dict(result=result, fingerprint=run.fingerprint(metadata, result))
+                render = run.payload
+
+                def change(*args, **kwargs):
+                    fields = render(*args, **kwargs)
+                    if case == "role":
+                        api.roles["owner"] = "write"
+                    else:
+                        api.pr["head"]["sha"] = "c" * 40
+                        if case == "push-with-withdrawal":
+                            api.pr["body"] = "I withdraw my earlier confirmation"
+                        if case == "push-with-failed-check":
+                            job["conclusion"] = "failure"
+                    return fields
+
+                def send(number, fields):
+                    self.assertEqual(fields["commit_id"], HEAD)
+                    self.assertIn("The PR head changed", fields["body"])
+                    return dict(id=7, state="COMMENTED", commit_id=HEAD)
+
+                with patch("run.payload", side_effect=change):
+                    if case == "push":
+                        self.assertEqual(run.deliver(api, event, BOT, bundle, send,
+                                                     approvals=True, snapshot=original), 7)
+                    else:
+                        with self.assertRaises(run.Skip):
+                            run.deliver(api, event, BOT, bundle, self.fail, approvals=True, snapshot=original)
 
     def test_clean_review_can_precede_ci_and_thread_resolution(self):
         from test_verdict import cell
@@ -161,9 +244,7 @@ class Delivery(unittest.TestCase):
 
     def test_ineligible_requests_only_comment(self):
         for change in (
-            dict(checks=[]), dict(checks=[{"name": "CI Status", "app_id": 1, "url": "", "conclusion": "success"}]),
-            dict(trusted=False), dict(incomplete=True), dict(description=""),
-            dict(files=[file(".github/workflows/release.yml")]),
+            dict(trusted=False), dict(incomplete=True),
             dict(files=[file(lines=1000)]),
             dict(result=dict(sample_result(), findings=[finding()])),
             dict(result=dict(sample_result(), complete=False)),
@@ -186,9 +267,6 @@ class Delivery(unittest.TestCase):
         other = dict(job, url=job["url"] + "0", conclusion=None)
 
         class API(Service):
-            def get(self, path):
-                return RULES if path == "rules/branches/main" else super().get(path)
-
             def checks(self, head):
                 if head != HEAD:
                     raise AssertionError("Wrong check revision")
@@ -245,18 +323,14 @@ class Delivery(unittest.TestCase):
     def test_queued_request_sees_preceding_approval_and_supersedes_it(self):
         self.check_queued_review(omit_rule=False)
 
-    def test_omitted_requirement_cannot_hide_new_error_after_approval(self):
+    def test_rekeyed_requirement_cannot_hide_new_error_after_approval(self):
         self.check_queued_review(omit_rule=True)
 
     def check_queued_review(self, *, omit_rule):
         from context import history
         from test_review import Service
 
-        class API(Service):
-            def get(self, path):
-                return RULES if path == "rules/branches/main" else super().get(path)
-
-        api = API()
+        api = Service()
         api.pr["body"] = snapshot()["description"]
         api.rows["pulls/3/files"] = [file()]
         first, second = command(), command()
@@ -271,7 +345,10 @@ class Delivery(unittest.TestCase):
             result["requirements"][0]["tests"]["detail"] += " Passed locally at this revision."
             return {"fingerprint": run.fingerprint(data, result), "result": result}
 
+        inline = []
+
         def send(number, fields, *, approve=False, supersede=False):
+            inline.extend(fields["comments"])
             state = "APPROVED" if approve else "CHANGES_REQUESTED" if supersede else "COMMENTED"
             receipt = dict(user=dict(login=BOT, type="Bot"), commit_id=HEAD, body=fields["body"],
                            state=state, id=50 + len(reviews))
@@ -292,15 +369,9 @@ class Delivery(unittest.TestCase):
         self.assertEqual([r["state"] for r in reviews], ["APPROVED", "CHANGES_REQUESTED"])
         if omit_rule:
             body = reviews[-1]["body"]
-            self.assertIn("Revisit **default-timeout**", body)
-            self.assertIn(issue["body"], body)
-            self.assertIn(f"{issue['path']} L1", body)
             state = history(body)["state"]
-            self.assertEqual(state["requirements"], history(reviews[0]["body"])["state"]["requirements"])
+            self.assertEqual(state["requirements"][0]["key"], "replacement")
             self.assertEqual(state["findings"], [issue])
-            third = command()
-            third["comment"]["id"] += 2
-            again = collect(third, [])
-            run.deliver(api, third, BOT, again, send, approvals=True)
-            self.assertEqual(reviews[-1]["state"], "COMMENTED")
-            self.assertEqual(history(reviews[-1]["body"])["state"]["findings"], [issue])
+            self.assertEqual(len(inline), 1)
+            self.assertIn(issue["body"], inline[0]["body"])
+            self.assertNotIn(issue["body"], body)

@@ -51,6 +51,7 @@ pub mod rollup;
 pub mod rows;
 pub mod seams;
 pub mod shared;
+pub mod trend;
 pub mod trend_cards;
 pub mod units;
 pub mod unusual;

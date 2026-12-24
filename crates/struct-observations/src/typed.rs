@@ -19,6 +19,9 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use sha2::{Digest, Sha256};
+
+use crate::event_times::EventTimes;
+use crate::native;
 use struct_observation_codec::format2::{
     AttributeView, Attributes, Completion, Header, LogInput, TraceInput,
 };
@@ -28,20 +31,28 @@ use struct_observation_codec::{
 };
 
 /// The serialiser's version: bump it with any change to the bytes a batch writes. 2 adds span rows
-/// and span encodings' catalog columns; event rows and event catalog rows are unchanged.
-pub const SERIALISER_VERSION: u32 = 2;
-/// One insert's cap: whichever binds first.
+/// and span encodings' catalog columns; event rows and event catalog rows are unchanged. 3 stores
+/// fields after the eighth in the tail columns; a batch whose records have at most eight fields
+/// writes the same bytes as at 2.
+pub const SERIALISER_VERSION: u32 = 3;
+/// One batch's insert cap, whichever binds first: a batch's rows are split into inserts of at
+/// most these. A combined group of whole batches is bounded by its bytes and wait instead
+/// ([`crate::combine::Combine`]).
 pub const MAX_INSERT_BYTES: usize = 16 << 20;
 pub const MAX_INSERT_ROWS: usize = 65_536;
 /// Most record days (partitions of a typed table, `PARTITION BY toDate(Timestamp)`) one
 /// insert touches: ClickHouse refuses an insert over `max_partitions_per_insert_block` (100 by
 /// default), which a batch from a skewed clock could otherwise reach on every retry.
 pub const MAX_INSERT_DAYS: usize = 100;
-/// Slots of each type, and the most fields an encoding can have in the typed tables:
-/// `StatePack` holds [`STATE_BITS`] per field in 32 bits.
+/// Slots of each type. The first [`HEAD_FIELDS`] fields of an encoding sit in them, with their
+/// states in `StatePack`, which holds [`STATE_BITS`] per field in 32 bits.
 pub const SLOTS_PER_TYPE: usize = 8;
 pub const STATE_BITS: u32 = 4;
-pub const MAX_FIELDS: usize = (u32::BITS / STATE_BITS) as usize;
+pub const HEAD_FIELDS: usize = (u32::BITS / STATE_BITS) as usize;
+/// The most fields an encoding can have in the typed tables. The fields after the head sit in the
+/// tail columns, each with its state in `TailStates`. This is the codec's 128 attributes less the
+/// 3 code location and 4 capture metadata attributes every native record also carries.
+pub const MAX_FIELDS: usize = 121;
 /// A field's state code in `StatePack`: 0 captured, the codec's `FieldState` discriminants
 /// (1 `missing` to 7 `invalid_string`), and 8 `truncated`, a string sent cut whose kept start is
 /// in its slot.
@@ -147,14 +158,19 @@ pub fn rowbinary_string(text: &str) -> Vec<u8> {
 
 /// The `INSERT` statement for `table` with these columns, in the format the body uses.
 pub fn insert_statement(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
+    format!(
+        "{} FORMAT RowBinaryWithNamesAndTypes",
+        insert_into(database, table, columns)
+    )
+}
+
+/// `INSERT INTO` `table` with these columns' names, without a source or format.
+pub(crate) fn insert_into(database: &str, table: &str, columns: &[(&str, &str)]) -> String {
     let names: Vec<String> = columns
         .iter()
         .map(|(name, _)| format!("`{name}`"))
         .collect();
-    format!(
-        "INSERT INTO `{database}`.`{table}` ({}) FORMAT RowBinaryWithNamesAndTypes",
-        names.join(", ")
-    )
+    format!("INSERT INTO `{database}`.`{table}` ({})", names.join(", "))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -211,6 +227,34 @@ pub fn binding_id(encoding_id: &[u8; 32], binding: &Binding<'_>) -> u64 {
         }
     }
     first_eight(digest)
+}
+
+/// The binding last hashed, kept while a batch's rows are written: its rows almost always name
+/// one binding, so [`binding_id`] runs once for them, not once per row.
+struct LastBinding<'a> {
+    encoding_id: [u8; 32],
+    binding: Binding<'a>,
+    id: u64,
+}
+
+/// [`binding_id`], reusing `last` when the encoding and binding are the ones it was computed for.
+fn binding_id_reusing<'a>(
+    last: &mut Option<LastBinding<'a>>,
+    encoding_id: &[u8; 32],
+    binding: &Binding<'a>,
+) -> u64 {
+    match last {
+        Some(known) if known.encoding_id == *encoding_id && known.binding == *binding => known.id,
+        _ => {
+            let id = binding_id(encoding_id, binding);
+            *last = Some(LastBinding {
+                encoding_id: *encoding_id,
+                binding: *binding,
+                id,
+            });
+            id
+        }
+    }
 }
 
 fn canonical_value(digest: &mut Sha256, value: Value<'_>) {
@@ -443,52 +487,164 @@ fn text_map(attributes: &Attributes<'_>) -> Vec<(String, String)> {
 // Slots
 // ---------------------------------------------------------------------------------------------
 
-/// Where a field's value goes: the j-th field of a type in slot j (from 1), booleans in bit j-1 of
-/// `Bools`, as the API's slot assignment names them.
+/// Where a field's value goes: among the first [`HEAD_FIELDS`], the j-th field of a type in slot j
+/// (from 1), booleans in bit j-1 of `Bools`, as the API's slot assignment names them. After them,
+/// the j-th field of a type in element j (from 1) of its tail column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Int(usize),
     Float(usize),
     Bool(usize),
     Str(usize),
+    TailInt(usize),
+    TailFloat(usize),
+    TailBool(usize),
+    TailStr(usize),
 }
 
 impl Slot {
-    /// The name the encoding catalog's `FieldSlots` holds: `Int3`, `Float1`, `Str2`, `Bools.2`.
+    /// The name the encoding catalog's `FieldSlots` holds: `Int3`, `Float1`, `Str2`, `Bools.2`,
+    /// and in the tail `TailInts.1`, `TailFloats.2`, `TailBools.1`, `TailStrs.3`.
     pub fn name(self) -> String {
         match self {
             Self::Int(index) => format!("Int{}", index + 1),
             Self::Float(index) => format!("Float{}", index + 1),
             Self::Str(index) => format!("Str{}", index + 1),
             Self::Bool(bit) => format!("Bools.{bit}"),
+            Self::TailInt(index) => format!("TailInts.{}", index + 1),
+            Self::TailFloat(index) => format!("TailFloats.{}", index + 1),
+            Self::TailBool(index) => format!("TailBools.{}", index + 1),
+            Self::TailStr(index) => format!("TailStrs.{}", index + 1),
         }
     }
 }
 
-/// Each field's slot, in the encoding's field order; `None` when the encoding has more fields
-/// than `StatePack` holds or more than 8 of one type, which the typed tables cannot store.
+/// Each field's slot, in the encoding's field order: at most [`MAX_FIELDS`], held in place so a
+/// row's slots cost no allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Slots {
+    slots: [Slot; MAX_FIELDS],
+    len: usize,
+}
+
+impl std::ops::Deref for Slots {
+    type Target = [Slot];
+
+    fn deref(&self) -> &[Slot] {
+        &self.slots[..self.len]
+    }
+}
+
+/// Each field's slot, in the encoding's field order; `None` when the encoding has more than
+/// [`MAX_FIELDS`] fields, which the typed tables cannot store.
 ///
 /// Any definition's fields, in order: a span encoding's name carrier keeps its slot and state
 /// position, as the API's slot assignment gives it one.
 pub fn slots_of(fields: &[(String, ValueType)]) -> Option<Vec<Slot>> {
+    inline_slots(fields).map(|slots| slots.to_vec())
+}
+
+fn inline_slots(fields: &[(String, ValueType)]) -> Option<Slots> {
     if fields.len() > MAX_FIELDS {
         return None;
     }
+    let mut out = Slots {
+        slots: [Slot::Int(0); MAX_FIELDS],
+        len: fields.len(),
+    };
     let mut counts = [0usize; 4];
-    fields
-        .iter()
-        .map(|(_, kind)| {
-            let count = &mut counts[*kind as usize];
-            let index = *count;
-            *count += 1;
-            (index < SLOTS_PER_TYPE).then_some(match kind {
-                ValueType::Int => Slot::Int(index),
-                ValueType::Float => Slot::Float(index),
-                ValueType::Bool => Slot::Bool(index),
-                ValueType::String => Slot::Str(index),
-            })
-        })
-        .collect()
+    let mut tail = [0usize; 4];
+    for (position, (_, kind)) in fields.iter().enumerate() {
+        let head = position < HEAD_FIELDS;
+        let count = if head {
+            &mut counts[*kind as usize]
+        } else {
+            &mut tail[*kind as usize]
+        };
+        let index = *count;
+        *count += 1;
+        out.slots[position] = match (head, kind) {
+            (true, ValueType::Int) => Slot::Int(index),
+            (true, ValueType::Float) => Slot::Float(index),
+            (true, ValueType::Bool) => Slot::Bool(index),
+            (true, ValueType::String) => Slot::Str(index),
+            (false, ValueType::Int) => Slot::TailInt(index),
+            (false, ValueType::Float) => Slot::TailFloat(index),
+            (false, ValueType::Bool) => Slot::TailBool(index),
+            (false, ValueType::String) => Slot::TailStr(index),
+        };
+    }
+    Some(out)
+}
+
+/// Which columns a batch's inserts of one typed table name. `Head` is every column the tables had
+/// before the tail; a batch with no record of more than [`HEAD_FIELDS`] fields writes exactly those,
+/// in the same bytes as before. `Tail` adds the five tail columns after them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Head,
+    Tail,
+}
+
+/// Whether the typed tables a writer inserts into have the tail columns, which migration 0042
+/// adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TailColumns {
+    /// The tables have them: records of up to [`MAX_FIELDS`] fields are written.
+    #[default]
+    Available,
+    /// The tables predate them: as before the tail existed, an event of more than
+    /// [`HEAD_FIELDS`] fields, or a span with a contribution of more, is `signature_mismatch`
+    /// whole, and no insert names a tail column.
+    Absent,
+}
+
+static TAIL_COLUMNS_ABSENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Set, for this process, whether the tables have the tail columns. A writer whose tables have not
+/// run migration 0042 sets [`TailColumns::Absent`] once at startup; the default is
+/// [`TailColumns::Available`].
+pub fn set_tail_columns(columns: TailColumns) {
+    TAIL_COLUMNS_ABSENT.store(
+        columns == TailColumns::Absent,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// What [`set_tail_columns`] last set, [`TailColumns::Available`] by default.
+pub fn tail_columns() -> TailColumns {
+    if TAIL_COLUMNS_ABSENT.load(std::sync::atomic::Ordering::Relaxed) {
+        TailColumns::Absent
+    } else {
+        TailColumns::Available
+    }
+}
+
+/// The tail columns, after every other column of a `Tail` insert.
+pub const TAIL_COLUMNS: [(&str, &str); 5] = [
+    ("TailStates", "Array(UInt8)"),
+    ("TailInts", "Array(Int64)"),
+    ("TailFloats", "Array(Float64)"),
+    ("TailBools", "Array(Bool)"),
+    ("TailStrs", "Array(String)"),
+];
+
+const fn with_tail<const N: usize, const M: usize>(
+    head: [(&'static str, &'static str); N],
+) -> [(&'static str, &'static str); M] {
+    let mut out = [("", ""); M];
+    let mut index = 0;
+    while index < N {
+        out[index] = head[index];
+        index += 1;
+    }
+    while index < M {
+        out[index] = TAIL_COLUMNS[index - N];
+        index += 1;
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -536,8 +692,15 @@ pub const EVENT_COLUMNS: [(&str, &str); 37] = [
     ("Str8", "String"),
 ];
 
-fn event_columns() -> &'static [(&'static str, &'static str)] {
-    &EVENT_COLUMNS
+/// [`EVENT_COLUMNS`] and the tail columns.
+pub const EVENT_TAIL_COLUMNS: [(&str, &str); 42] = with_tail(EVENT_COLUMNS);
+
+/// The columns of a batch's event inserts.
+pub fn event_columns(layout: Layout) -> &'static [(&'static str, &'static str)] {
+    match layout {
+        Layout::Head => &EVENT_COLUMNS,
+        Layout::Tail => &EVENT_TAIL_COLUMNS,
+    }
 }
 
 /// What every row of one batch shares.
@@ -560,14 +723,27 @@ impl BatchContext {
     }
 }
 
-/// One event's values in their slots and its `StatePack`; `None` when its definition does not
-/// fit the typed tables or a value does not match its field's type.
+/// One event's values in their slots and its `StatePack`, then the tail's values and states;
+/// `None` when its definition does not fit the typed tables or a value does not match its field's
+/// type. A record of at most [`HEAD_FIELDS`] fields has an empty tail, which allocates nothing.
 struct Slotted<'a> {
     ints: [i64; SLOTS_PER_TYPE],
     floats: [f64; SLOTS_PER_TYPE],
     bools: u8,
     strs: [&'a str; SLOTS_PER_TYPE],
     state_pack: u32,
+    tail: Tail<'a>,
+}
+
+/// The values of the fields after the head, in field order within each type, and every tail
+/// field's state.
+#[derive(Default)]
+struct Tail<'a> {
+    states: Vec<u8>,
+    ints: Vec<i64>,
+    floats: Vec<f64>,
+    bools: Vec<bool>,
+    strs: Vec<&'a str>,
 }
 
 fn slotted<'a>(input: &LogInput<'_, 'a>) -> Option<Slotted<'a>> {
@@ -580,7 +756,7 @@ fn slotted_values<'a>(
     fields: &[(String, ValueType)],
     values: &[FieldValue<'a>],
 ) -> Option<Slotted<'a>> {
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     if slots.len() != values.len() {
         return None;
     }
@@ -590,7 +766,18 @@ fn slotted_values<'a>(
         bools: 0,
         strs: [""; SLOTS_PER_TYPE],
         state_pack: 0,
+        tail: Tail::default(),
     };
+    if let Some(tail) = slots.get(HEAD_FIELDS..) {
+        let count = |want: fn(&Slot) -> bool| tail.iter().filter(|slot| want(slot)).count();
+        out.tail = Tail {
+            states: Vec::with_capacity(tail.len()),
+            ints: Vec::with_capacity(count(|s| matches!(s, Slot::TailInt(_)))),
+            floats: Vec::with_capacity(count(|s| matches!(s, Slot::TailFloat(_)))),
+            bools: Vec::with_capacity(count(|s| matches!(s, Slot::TailBool(_)))),
+            strs: Vec::with_capacity(count(|s| matches!(s, Slot::TailStr(_)))),
+        };
+    }
     for (position, (slot, field)) in slots.iter().zip(values).enumerate() {
         let state = match (slot, field) {
             (Slot::Int(index), FieldValue::Value(Value::Int(number))) => {
@@ -613,10 +800,53 @@ fn slotted_values<'a>(
                 out.strs[*index] = start;
                 TRUNCATED_STATE
             }
+            (Slot::TailInt(_), FieldValue::Value(Value::Int(number))) => {
+                out.tail.ints.push(*number);
+                0
+            }
+            (Slot::TailFloat(_), FieldValue::Value(Value::Float(number))) => {
+                out.tail.floats.push(*number);
+                0
+            }
+            (Slot::TailBool(_), FieldValue::Value(Value::Bool(flag))) => {
+                out.tail.bools.push(*flag);
+                0
+            }
+            (Slot::TailStr(_), FieldValue::Value(Value::Str(text))) => {
+                out.tail.strs.push(text);
+                0
+            }
+            (Slot::TailStr(_), FieldValue::Truncated(start)) => {
+                out.tail.strs.push(start);
+                TRUNCATED_STATE
+            }
+            // An unusable value keeps its element, so each later field of the type stays at its
+            // own index: the type's zero value, or an empty string.
+            (Slot::TailInt(_), FieldValue::Unusable(state)) => {
+                out.tail.ints.push(0);
+                *state as u32
+            }
+            (Slot::TailFloat(_), FieldValue::Unusable(state)) => {
+                out.tail.floats.push(0.0);
+                *state as u32
+            }
+            (Slot::TailBool(_), FieldValue::Unusable(state)) => {
+                out.tail.bools.push(false);
+                *state as u32
+            }
+            (Slot::TailStr(_), FieldValue::Unusable(state)) => {
+                out.tail.strs.push("");
+                *state as u32
+            }
             (_, FieldValue::Unusable(state)) => *state as u32,
             _ => return None,
         };
-        out.state_pack |= state << (STATE_BITS * position as u32);
+        if position < HEAD_FIELDS {
+            out.state_pack |= state << (STATE_BITS * position as u32);
+        } else {
+            // A state code is at most 8 (`TRUNCATED_STATE`).
+            out.tail.states.push(state as u8);
+        }
     }
     Some(out)
 }
@@ -625,7 +855,13 @@ const ZERO_TRACE: [u8; 16] = [0; 16];
 const ZERO_SPAN: [u8; 8] = [0; 8];
 
 /// Append one event's row; `false`, writing nothing, when it cannot be stored (see [`slotted`]).
-fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_, '_>) -> bool {
+fn write_event_row<'a>(
+    out: &mut Vec<u8>,
+    batch: &BatchContext,
+    input: &LogInput<'_, 'a>,
+    last_binding: &mut Option<LastBinding<'a>>,
+    layout: Layout,
+) -> bool {
     let Some(values) = slotted(input) else {
         return false;
     };
@@ -634,7 +870,8 @@ fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_,
     string(out, &batch.service_name);
     out.extend_from_slice(&encoding_number(&input.entry.encoding_id).to_le_bytes());
     out.extend_from_slice(
-        &binding_id(&input.entry.encoding_id, &input.entry.binding).to_le_bytes(),
+        &binding_id_reusing(last_binding, &input.entry.encoding_id, &input.entry.binding)
+            .to_le_bytes(),
     );
     out.extend_from_slice(&batch.resource_id.to_le_bytes());
     // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
@@ -658,6 +895,9 @@ fn write_event_row(out: &mut Vec<u8>, batch: &BatchContext, input: &LogInput<'_,
     let position = u16::try_from(input.position).unwrap_or(u16::MAX);
     out.extend_from_slice(&position.to_le_bytes());
     write_slots(out, &values);
+    if layout == Layout::Tail {
+        write_tail(out, &values.tail);
+    }
     true
 }
 
@@ -676,6 +916,49 @@ fn write_slots(out: &mut Vec<u8>, values: &Slotted<'_>) {
     }
 }
 
+/// The tail columns, in [`TAIL_COLUMNS`] order: each an array, its length then its elements.
+fn write_tail(out: &mut Vec<u8>, tail: &Tail<'_>) {
+    leb128(out, tail.states.len() as u64);
+    out.extend_from_slice(&tail.states);
+    leb128(out, tail.ints.len() as u64);
+    for number in &tail.ints {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    leb128(out, tail.floats.len() as u64);
+    for number in &tail.floats {
+        out.extend_from_slice(&number.to_le_bytes());
+    }
+    leb128(out, tail.bools.len() as u64);
+    out.extend(tail.bools.iter().map(|flag| u8::from(*flag)));
+    leb128(out, tail.strs.len() as u64);
+    for text in &tail.strs {
+        string(out, text);
+    }
+}
+
+/// [`write_tail`]'s length.
+fn tail_len(tail: &Tail<'_>) -> usize {
+    leb128_len(tail.states.len() as u64)
+        + tail.states.len()
+        + leb128_len(tail.ints.len() as u64)
+        + 8 * tail.ints.len()
+        + leb128_len(tail.floats.len() as u64)
+        + 8 * tail.floats.len()
+        + leb128_len(tail.bools.len() as u64)
+        + tail.bools.len()
+        + leb128_len(tail.strs.len() as u64)
+        + tail.strs.iter().map(|text| string_len(text)).sum::<usize>()
+}
+
+/// [`write_slots`]'s length, and [`write_tail`]'s in a `Tail` insert.
+fn values_len(values: &Slotted<'_>, layout: Layout) -> usize {
+    slots_len(values)
+        + match layout {
+            Layout::Head => 0,
+            Layout::Tail => tail_len(&values.tail),
+        }
+}
+
 /// [`write_slots`]'s length.
 fn slots_len(values: &Slotted<'_>) -> usize {
     4 + 8 * SLOTS_PER_TYPE * 2
@@ -689,10 +972,15 @@ fn slots_len(values: &Slotted<'_>) -> usize {
 
 /// One event row's length, measured with the code that writes it; `None` when it cannot be
 /// stored.
-fn event_row_len(batch: &BatchContext, input: &LogInput<'_, '_>) -> Option<usize> {
+fn event_row_len(batch: &BatchContext, input: &LogInput<'_, '_>, layout: Layout) -> Option<usize> {
     let values = slotted(input)?;
     let fixed = 8 * 3 + 8 + 16 + 8 + 1 + 8 + 16 + 2;
-    Some(batch.prefix.values.len() + string_len(&batch.service_name) + fixed + slots_len(&values))
+    Some(
+        batch.prefix.values.len()
+            + string_len(&batch.service_name)
+            + fixed
+            + values_len(&values, layout),
+    )
 }
 
 /// Where each insert of one typed table starts and ends, and which inputs are refused alone. An
@@ -706,12 +994,20 @@ pub struct InsertPlan {
     bytes: Vec<usize>,
     /// Inputs whose rows alone are over the cap.
     too_large: Vec<usize>,
-    /// Inputs the typed tables cannot store: a definition with more fields than `StatePack`
-    /// holds or more than 8 of a type, or a value of another type than its field.
+    /// Inputs the typed tables cannot store: a definition with more than [`MAX_FIELDS`] fields,
+    /// or a value of another type than its field.
     unstorable: Vec<usize>,
+    /// The columns every insert names.
+    layout: Layout,
 }
 
 impl InsertPlan {
+    /// The columns every insert of the plan names: the tail columns too when a record of the
+    /// batch has fields after the head, whichever insert it is in.
+    pub fn layout(&self) -> Layout {
+        self.layout
+    }
+
     pub fn insert_count(&self) -> usize {
         self.inserts.len()
     }
@@ -759,6 +1055,14 @@ impl InsertPlan {
             .collect()
     }
 
+    /// When the accepted events in one insert happened.
+    pub(crate) fn event_times(&self, inputs: &[LogInput<'_, '_>], index: usize) -> EventTimes {
+        EventTimes::of(
+            self.insert_inputs(index)
+                .map(|i| inputs[i].event.time_unix_nano),
+        )
+    }
+
     /// Every input written, across every insert.
     pub fn written(&self) -> usize {
         (0..self.inserts.len())
@@ -786,14 +1090,72 @@ pub fn plan_events(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    plan_inserts(
-        names_and_types(batch.prefix.columns, event_columns()).len(),
-        inputs.iter().map(|input| {
-            event_row_len(batch, input).map(|len| (len, 1, record_day(input.event.time_unix_nano)))
-        }),
+    plan_layout(
+        inputs.len(),
+        |layout| names_and_types(batch.prefix.columns, event_columns(layout)).len(),
+        |index| inputs[index].definition.fields().len() > HEAD_FIELDS,
+        |index, layout| {
+            let input = &inputs[index];
+            event_row_len(batch, input, layout)
+                .map(|len| (len, 1, record_day(input.event.time_unix_nano)))
+        },
         max_bytes,
         max_rows,
     )
+}
+
+/// Plan `count` records under the tail columns when a record with fields after the head is
+/// written, and under the head columns otherwise: a wide record the tables refuse, for its
+/// definition or for its size, writes no row and leaves the layout as it is. A batch with a wide
+/// record is planned under the tail first; when none of its wide records is written, it is planned
+/// again under the head, its wide records refused as before.
+fn plan_layout(
+    count: usize,
+    header: impl Fn(Layout) -> usize,
+    wide: impl Fn(usize) -> bool,
+    measure: impl Fn(usize, Layout) -> Option<(usize, usize, u64)>,
+    max_bytes: usize,
+    max_rows: usize,
+) -> InsertPlan {
+    let head = |measure: &dyn Fn(usize) -> Option<(usize, usize, u64)>| {
+        plan_inserts(
+            header(Layout::Head),
+            (0..count).map(measure),
+            max_bytes,
+            max_rows,
+            Layout::Head,
+        )
+    };
+    if !(0..count).any(&wide) {
+        return head(&|index| measure(index, Layout::Head));
+    }
+    if tail_columns() == TailColumns::Absent {
+        return head(&|index| {
+            if wide(index) {
+                None
+            } else {
+                measure(index, Layout::Head)
+            }
+        });
+    }
+    let tail = plan_inserts(
+        header(Layout::Tail),
+        (0..count).map(|index| measure(index, Layout::Tail)),
+        max_bytes,
+        max_rows,
+        Layout::Tail,
+    );
+    if (0..count).any(|index| wide(index) && !tail.refused(index)) {
+        return tail;
+    }
+    head(&|index| {
+        if wide(index) {
+            // Refused for the same reason: unstorable stays unstorable, too large stays too large.
+            measure(index, Layout::Tail).map(|(_, rows, day)| (max_bytes, rows, day))
+        } else {
+            measure(index, Layout::Head)
+        }
+    })
 }
 
 /// The cuts for inputs measured as (bytes, rows, record day), `None` for one that cannot be
@@ -805,8 +1167,12 @@ fn plan_inserts(
     measured: impl Iterator<Item = Option<(usize, usize, u64)>>,
     max_bytes: usize,
     max_rows: usize,
+    layout: Layout,
 ) -> InsertPlan {
-    let mut plan = InsertPlan::default();
+    let mut plan = InsertPlan {
+        layout,
+        ..InsertPlan::default()
+    };
     let mut start = 0;
     let (mut bytes, mut rows) = (header, 0usize);
     let mut days: BTreeSet<u64> = BTreeSet::new();
@@ -853,12 +1219,21 @@ pub fn write_events_except(
     index: usize,
     skip: impl Fn(u16) -> bool,
 ) -> (Vec<u8>, usize) {
-    let mut out = names_and_types(batch.prefix.columns, event_columns());
+    let mut out = names_and_types(batch.prefix.columns, event_columns(plan.layout));
     out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     let mut rows = 0;
+    let mut last_binding = None;
     for input in plan.insert_inputs(index) {
         let position = u16::try_from(inputs[input].position).unwrap_or(u16::MAX);
-        if !skip(position) && write_event_row(&mut out, batch, &inputs[input]) {
+        if !skip(position)
+            && write_event_row(
+                &mut out,
+                batch,
+                &inputs[input],
+                &mut last_binding,
+                plan.layout,
+            )
+        {
             rows += 1;
         }
     }
@@ -872,12 +1247,130 @@ pub fn write_events(
     plan: &InsertPlan,
     index: usize,
 ) -> Vec<u8> {
-    let mut out = names_and_types(batch.prefix.columns, event_columns());
+    let mut out = names_and_types(batch.prefix.columns, event_columns(plan.layout));
     out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
+    let mut last_binding = None;
     for input in plan.insert_inputs(index) {
-        write_event_row(&mut out, batch, &inputs[input]);
+        write_event_row(
+            &mut out,
+            batch,
+            &inputs[input],
+            &mut last_binding,
+            plan.layout,
+        );
     }
     out
+}
+
+/// Insert `index`'s rows by column, without the header: the values [`write_events`] writes, in
+/// the same rows, in one buffer sized before it is filled, with the batch's shared values kept
+/// once ([`native::EventColumns`]). A value at its type's default is left as the buffer's zeros.
+pub fn write_event_columns(
+    batch: &BatchContext,
+    inputs: &[LogInput<'_, '_>],
+    plan: &InsertPlan,
+    index: usize,
+) -> native::EventColumns {
+    let mut count = 0;
+    let mut text = [0usize; SLOTS_PER_TYPE];
+    for input in plan.insert_inputs(index) {
+        if let Some(values) = slotted(&inputs[input]) {
+            count += 1;
+            for (len, value) in text.iter_mut().zip(values.strs) {
+                *len += string_len(value);
+            }
+        }
+    }
+    let mut service = Vec::new();
+    string(&mut service, &batch.service_name);
+    // Each column's bytes: the batch's, or each row's (`count` times this width).
+    let mut sizes = [(0usize, false); EVENT_COLUMNS.len()];
+    for (size, (_, ty)) in sizes.iter_mut().zip(EVENT_COLUMNS) {
+        let width = match ty {
+            "UInt8" => 1,
+            "UInt16" => 2,
+            "UInt32" => 4,
+            "FixedString(8)" => 8,
+            "FixedString(16)" => 16,
+            _ => 8,
+        };
+        *size = (width * count, false);
+    }
+    sizes[0] = (service.len(), true);
+    sizes[3] = (8, true);
+    sizes[9] = (16, true);
+    for (size, len) in sizes[EVENT_COLUMNS.len() - SLOTS_PER_TYPE..]
+        .iter_mut()
+        .zip(text)
+    {
+        *size = (len, false);
+    }
+    let mut layout = Vec::with_capacity(sizes.len());
+    let mut at = [0usize; EVENT_COLUMNS.len()];
+    let mut end = 0;
+    for ((size, constant), at) in sizes.iter().zip(&mut at) {
+        *at = end;
+        end += size;
+        layout.push(if *constant {
+            native::Layout::Constant(*at..end)
+        } else {
+            native::Layout::Each(*at..end)
+        });
+    }
+    let mut data = vec![0u8; end];
+    let mut put = |column: usize, bytes: &[u8]| {
+        let start = at[column];
+        at[column] = start + bytes.len();
+        if bytes.iter().any(|byte| *byte != 0) {
+            data[start..at[column]].copy_from_slice(bytes);
+        }
+    };
+    put(0, &service);
+    put(3, &batch.resource_id.to_le_bytes());
+    put(9, &batch.seed);
+    let mut last_binding = None;
+    let mut length = Vec::with_capacity(10);
+    for input in plan.insert_inputs(index) {
+        let input = &inputs[input];
+        let Some(values) = slotted(input) else {
+            continue;
+        };
+        let (event, entry) = (input.event, input.entry);
+        put(1, &encoding_number(&entry.encoding_id).to_le_bytes());
+        let binding = binding_id_reusing(&mut last_binding, &entry.encoding_id, &entry.binding);
+        put(2, &binding.to_le_bytes());
+        // DateTime64(9) is an Int64 of nanoseconds; a time past 2262 is stored at the type's end.
+        let nanos = i64::try_from(event.time_unix_nano).unwrap_or(i64::MAX);
+        put(4, &nanos.to_le_bytes());
+        let trace = event.trace;
+        put(
+            5,
+            trace.as_ref().map_or(&ZERO_TRACE, |trace| &trace.trace_id),
+        );
+        put(6, trace.as_ref().map_or(&ZERO_SPAN, |trace| &trace.span_id));
+        put(7, &[trace.map_or(0, |trace| trace.flags)]);
+        put(8, &event.enclosing_span_id.unwrap_or(ZERO_SPAN));
+        // A batch holds at most 4,096 records, so a position always fits.
+        let position = u16::try_from(input.position).unwrap_or(u16::MAX);
+        put(10, &position.to_le_bytes());
+        put(11, &values.state_pack.to_le_bytes());
+        for (slot, number) in values.ints.iter().enumerate() {
+            put(12 + slot, &number.to_le_bytes());
+        }
+        for (slot, number) in values.floats.iter().enumerate() {
+            put(12 + SLOTS_PER_TYPE + slot, &number.to_le_bytes());
+        }
+        put(12 + 2 * SLOTS_PER_TYPE, &[values.bools]);
+        for (slot, value) in values.strs.iter().enumerate() {
+            let column = 13 + 2 * SLOTS_PER_TYPE + slot;
+            length.clear();
+            leb128(&mut length, value.len() as u64);
+            put(column, &length);
+            put(column, value.as_bytes());
+        }
+    }
+    native::EventColumns::new(count, batch.prefix.values.clone(), data, layout)
+        .expect("every column within the buffer")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -941,6 +1434,17 @@ pub const SPAN_COLUMNS: [(&str, &str); 47] = [
     ),
 ];
 
+/// [`SPAN_COLUMNS`] and the tail columns.
+pub const SPAN_TAIL_COLUMNS: [(&str, &str); 52] = with_tail(SPAN_COLUMNS);
+
+/// The columns of a batch's span inserts.
+pub fn span_columns(layout: Layout) -> &'static [(&'static str, &'static str)] {
+    match layout {
+        Layout::Head => &SPAN_COLUMNS,
+        Layout::Tail => &SPAN_TAIL_COLUMNS,
+    }
+}
+
 /// The `Completion` column's code: `complete` for a span its code ended, else why it ended early.
 /// The codec's discriminants are the column's.
 fn completion_code(completion: Completion) -> u8 {
@@ -980,7 +1484,12 @@ fn link_attributes(attributes: &Attributes<'_>) -> Vec<(String, String)> {
 /// Append one span's rows, one per contribution in contribution order (`Contribution` 0 is the
 /// creator's); the span columns repeat on each row and links are on row 0 only. `false`, writing
 /// nothing, when it cannot be stored (see [`slotted_span`]).
-fn write_span_rows(out: &mut Vec<u8>, batch: &BatchContext, input: &TraceInput<'_, '_>) -> bool {
+fn write_span_rows(
+    out: &mut Vec<u8>,
+    batch: &BatchContext,
+    input: &TraceInput<'_, '_>,
+    layout: Layout,
+) -> bool {
     let Some(rows) = slotted_span(input) else {
         return false;
     };
@@ -1032,13 +1541,20 @@ fn write_span_rows(out: &mut Vec<u8>, batch: &BatchContext, input: &TraceInput<'
         for link in links {
             string_map(out, &link_attributes(&link.attributes));
         }
+        if layout == Layout::Tail {
+            write_tail(out, &values.tail);
+        }
     }
     true
 }
 
 /// One span's rows' length and row count, measured with the code that writes them; `None` when
 /// it cannot be stored.
-fn span_rows_len(batch: &BatchContext, input: &TraceInput<'_, '_>) -> Option<(usize, usize)> {
+fn span_rows_len(
+    batch: &BatchContext,
+    input: &TraceInput<'_, '_>,
+    layout: Layout,
+) -> Option<(usize, usize)> {
     let rows = slotted_span(input)?;
     let span = input.span;
     // IDs, contribution numbers, times, trace and span IDs, flags, status and completions.
@@ -1061,7 +1577,7 @@ fn span_rows_len(batch: &BatchContext, input: &TraceInput<'_, '_>) -> Option<(us
     // Rows after the first carry four empty link arrays.
     let len = rows
         .iter()
-        .map(|values| shared + slots_len(values))
+        .map(|values| shared + values_len(values, layout))
         .sum::<usize>()
         + links
         + 4 * (rows.len() - 1);
@@ -1076,12 +1592,20 @@ pub fn plan_spans(
     max_bytes: usize,
     max_rows: usize,
 ) -> InsertPlan {
-    plan_inserts(
-        names_and_types(batch.prefix.columns, &SPAN_COLUMNS).len(),
-        inputs.iter().map(|input| {
-            span_rows_len(batch, input)
+    plan_layout(
+        inputs.len(),
+        |layout| names_and_types(batch.prefix.columns, span_columns(layout)).len(),
+        |index| {
+            inputs[index]
+                .contributions
+                .iter()
+                .any(|(_, definition)| definition.fields().len() > HEAD_FIELDS)
+        },
+        |index, layout| {
+            let input = &inputs[index];
+            span_rows_len(batch, input, layout)
                 .map(|(len, rows)| (len, rows, record_day(input.span.start_unix_nano)))
-        }),
+        },
         max_bytes,
         max_rows,
     )
@@ -1094,9 +1618,10 @@ pub fn write_spans(
     plan: &InsertPlan,
     index: usize,
 ) -> Vec<u8> {
-    let mut out = names_and_types(batch.prefix.columns, &SPAN_COLUMNS);
+    let mut out = names_and_types(batch.prefix.columns, span_columns(plan.layout));
+    out.reserve_exact(plan.insert_bytes(index).saturating_sub(out.len()));
     for input in plan.insert_inputs(index) {
-        write_span_rows(&mut out, batch, &inputs[input]);
+        write_span_rows(&mut out, batch, &inputs[input], plan.layout);
     }
     out
 }
@@ -1280,7 +1805,7 @@ fn span_kind_text(kind: SpanKind) -> &'static str {
 
 fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<Vec<u8>> {
     let fields = encoded.fields();
-    let slots = slots_of(fields)?;
+    let slots = inline_slots(fields)?;
     let mut out = prefix.to_vec();
     out.extend_from_slice(&encoding_number(&encoded.encoding_id()).to_le_bytes());
     match encoded {
@@ -1333,7 +1858,7 @@ fn encoding_row(prefix: &[u8], encoded: Encoded<'_>, last_seen: u32) -> Option<V
         string(&mut out, name);
     }
     leb128(&mut out, slots.len() as u64);
-    for slot in &slots {
+    for slot in slots.iter() {
         string(&mut out, &slot.name());
     }
     string_map(&mut out, &encoded.statics());
@@ -1421,6 +1946,7 @@ pub fn catalog_sources<'r>(
     let mut encodings: Vec<(u64, Encoded<'r>, u32)> = Vec::new();
     let mut bindings: Vec<(u64, &'r [u8; 32], &'r Binding<'r>, u32)> = Vec::new();
     let mut resource: Option<u32> = None;
+    let mut last_binding = None;
     let mut note =
         |encoded: Encoded<'r>, encoding_id: &'r [u8; 32], binding: &'r Binding<'r>, seen: u32| {
             let number = encoding_number(encoding_id);
@@ -1428,7 +1954,7 @@ pub fn catalog_sources<'r>(
                 Some(entry) => entry.2 = entry.2.max(seen),
                 None => encodings.push((number, encoded, seen)),
             }
-            let id = binding_id(encoding_id, binding);
+            let id = binding_id_reusing(&mut last_binding, encoding_id, binding);
             match bindings.iter_mut().find(|(known, _, _, _)| *known == id) {
                 Some(entry) => entry.3 = entry.3.max(seen),
                 None => bindings.push((id, encoding_id, binding, seen)),
@@ -1460,7 +1986,7 @@ pub fn catalog_sources<'r>(
     let mut sources = Vec::new();
     for (id, encoded, seen) in encodings {
         // An encoding whose fields have no slots has no row (`encoding_row`).
-        if slots_of(encoded.fields()).is_some() {
+        if inline_slots(encoded.fields()).is_some() {
             sources.push((
                 CatalogKey {
                     table: ENCODINGS,
@@ -1555,7 +2081,7 @@ mod cuts {
             None,
             Some((10, 1, 1)),
         ];
-        let plan = plan_inserts(10, measured.into_iter(), 1_000, 3);
+        let plan = plan_inserts(10, measured.into_iter(), 1_000, 3, super::Layout::Head);
         assert_eq!(plan.too_large(), [2]);
         assert_eq!(plan.unstorable(), [3]);
         let inserts: Vec<Vec<usize>> = (0..plan.insert_count())
@@ -1563,7 +2089,13 @@ mod cuts {
             .collect();
         assert_eq!(inserts, [vec![0], vec![1, 4]]);
         // Bytes cut the same way: the third 10-byte record would pass 35 with the header.
-        let plan = plan_inserts(10, [Some((10, 1, 1)); 3].into_iter(), 35, 100);
+        let plan = plan_inserts(
+            10,
+            [Some((10, 1, 1)); 3].into_iter(),
+            35,
+            100,
+            super::Layout::Head,
+        );
         assert_eq!(plan.insert_count(), 2);
     }
 
@@ -1654,8 +2186,279 @@ mod cuts {
             Some((10, 1, 4)),
             Some((10, 1, 4)),
         ];
-        let plan = plan_inserts(0, measured.into_iter(), 100, 100);
+        let plan = plan_inserts(0, measured.into_iter(), 100, 100, super::Layout::Head);
         assert_eq!(plan.positions(&inputs), [1, 7, 9]);
         assert_eq!(plan.event_days(&inputs, 0), super::BTreeSet::from([1, 4]));
+    }
+}
+
+#[cfg(test)]
+mod tail {
+    use super::{slots_of, Slot, ValueType, MAX_FIELDS};
+
+    fn fields(width: usize) -> Vec<(String, ValueType)> {
+        let kinds = [
+            ValueType::Int,
+            ValueType::Float,
+            ValueType::Bool,
+            ValueType::String,
+        ];
+        (0..width)
+            .map(|i| (format!("f{}", i + 1), kinds[i % 4]))
+            .collect()
+    }
+
+    /// The first eight fields keep the head slots they always had; each later field takes the
+    /// next element of its type's tail column, so the API's slot names match the writer's.
+    #[test]
+    fn fields_after_the_eighth_go_to_the_tail_up_to_121() {
+        let names = |width| -> Vec<String> {
+            slots_of(&fields(width))
+                .unwrap()
+                .into_iter()
+                .map(Slot::name)
+                .collect()
+        };
+        let head = [
+            "Int1", "Float1", "Bools.0", "Str1", "Int2", "Float2", "Bools.1", "Str2",
+        ];
+        assert_eq!(names(8), head);
+        assert_eq!(names(9)[..8], head);
+        assert_eq!(names(9)[8], "TailInts.1");
+        assert_eq!(
+            names(25)[20..],
+            [
+                "TailInts.4",
+                "TailFloats.4",
+                "TailBools.4",
+                "TailStrs.4",
+                "TailInts.5"
+            ]
+        );
+        let wide = names(64);
+        assert_eq!(wide.last().unwrap(), "TailStrs.14");
+        assert_eq!(names(MAX_FIELDS).last().unwrap(), "TailInts.29");
+        assert_eq!(MAX_FIELDS, 121);
+        assert!(slots_of(&fields(MAX_FIELDS + 1)).is_none());
+
+        // Eight fields of one type now fit too: the ninth goes to the tail.
+        let ints = vec![(String::new(), ValueType::Int); 9];
+        let ints: Vec<String> = slots_of(&ints)
+            .unwrap()
+            .into_iter()
+            .map(Slot::name)
+            .collect();
+        assert_eq!(ints[7..], ["Int8", "TailInts.1"]);
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use struct_observation_codec::{Binding, ValueType};
+
+    use super::{binding_id_reusing, slots_of, Slot};
+
+    // Only the last byte of the encoding changes. Comparing the UInt64 catalog
+    // number alone would incorrectly reuse the first ID. These are fixed v1 hashes.
+    #[test]
+    fn reuse_checks_all_32_encoding_bytes() {
+        let binding = Binding {
+            observation_id: "obs_a",
+            overlay_id: None,
+            publication_revision: 3,
+            code_function_name: Some("charge"),
+            code_file_path: Some("app/pay.py"),
+            code_line_number: Some(10),
+        };
+        let mut last = None;
+        let mut encoding = [1; 32];
+        for (tail, expected) in [
+            (1, 5_694_780_865_990_317_780),
+            (1, 5_694_780_865_990_317_780),
+            (2, 4_886_148_383_612_810_756),
+            (1, 5_694_780_865_990_317_780),
+        ] {
+            encoding[31] = tail;
+            assert_eq!(binding_id_reusing(&mut last, &encoding, &binding), expected);
+        }
+    }
+
+    #[test]
+    fn slots_are_numbered_per_type_in_field_order() {
+        let fields: Vec<(String, ValueType)> = [
+            ValueType::String,
+            ValueType::Int,
+            ValueType::Bool,
+            ValueType::Int,
+            ValueType::Float,
+            ValueType::String,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| (format!("f{i}"), kind))
+        .collect();
+        let slots: Vec<Slot> = slots_of(&fields).unwrap();
+        assert_eq!(
+            slots,
+            [
+                Slot::Str(0),
+                Slot::Int(0),
+                Slot::Bool(0),
+                Slot::Int(1),
+                Slot::Float(0),
+                Slot::Str(1),
+            ]
+        );
+        let nine_ints: Vec<(String, ValueType)> =
+            (0..9).map(|i| (format!("i{i}"), ValueType::Int)).collect();
+        assert_eq!(
+            slots_of(&nine_ints).unwrap()[7..],
+            [Slot::Int(7), Slot::TailInt(0)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod wide_cuts {
+    use struct_observation_codec::format2::{
+        decode_event, parse, BatchEncoder, BatchHeader, Event, LogInput, Scope, Trailer,
+    };
+    use struct_observation_codec::{
+        Binding, EncodingDefinition, FieldState, FieldValue, Value, ValueType,
+    };
+
+    use super::{
+        event_columns, names_and_types, plan_events, record_day, write_events, write_events_except,
+        BatchContext, Layout, Prefix, MAX_FIELDS, MAX_INSERT_DAYS,
+    };
+
+    fn definition(width: usize) -> EncodingDefinition {
+        let kinds = ["int", "float", "bool", "string"];
+        let fields: Vec<String> = (0..width)
+            .map(|i| format!(r#"{{"name":"f{i}","type":"{}"}}"#, kinds[i % 4]))
+            .collect();
+        EncodingDefinition::from_json(
+            format!(
+                r#"{{"version":1,"kind":"event","definition_id":"def_{width}","output_id":"out_{width}",
+                    "event_name":"observed","severity":"INFO","fields":[{}],"static":[]}}"#,
+                fields.join(",")
+            )
+            .as_bytes(),
+        )
+        .unwrap()
+    }
+
+    /// 121-field and 1-field events over 101 days, cut under a byte cap that forces several
+    /// inserts: every insert stays within the cap and 100 days, is as long as planned and names
+    /// the tail columns, the positions come out once each in order, and a repair that leaves out
+    /// every wide row keeps the tail header.
+    #[test]
+    fn wide_and_narrow_events_cut_by_bytes_and_days_keep_the_tail_header() {
+        let wide = definition(MAX_FIELDS);
+        let narrow = definition(1);
+        assert_eq!(wide.fields().len(), 121);
+        let binding = Binding {
+            observation_id: "obs_wide",
+            overlay_id: None,
+            publication_revision: 1,
+            code_function_name: None,
+            code_file_path: None,
+            code_line_number: None,
+        };
+        let day = super::SECONDS_PER_DAY * 1_000_000_000;
+        let header = BatchHeader {
+            stream_id: [1; 16],
+            sequence: 1,
+            seed: [2; 16],
+            base_time_ns: day,
+            resource: &[],
+            resource_schema_url: "",
+            scope: Scope::default(),
+        };
+        let mut encoder = BatchEncoder::new(&header).unwrap();
+        let wide_slot = encoder.add_event_definition(&wide, &binding).unwrap();
+        let narrow_slot = encoder.add_event_definition(&narrow, &binding).unwrap();
+        let text = "x".repeat(200);
+        let values: Vec<FieldValue<'_>> = wide
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, (_, kind))| match (i, kind) {
+                (29, _) => FieldValue::Unusable(FieldState::Null),
+                (_, ValueType::Int) => FieldValue::Value(Value::Int(i as i64)),
+                (_, ValueType::Float) => FieldValue::Value(Value::Float(i as f64)),
+                (_, ValueType::Bool) => FieldValue::Value(Value::Bool(i % 2 == 0)),
+                (_, ValueType::String) => FieldValue::Value(Value::Str(&text)),
+            })
+            .collect();
+        let one = [FieldValue::Value(Value::Int(7))];
+        // Two events a day for 101 days: wide first, then narrow; the last 20 days narrow only.
+        let mut is_wide = Vec::new();
+        for n in 0..202u64 {
+            let wide_event = n % 2 == 0 && n < 162;
+            is_wide.push(wide_event);
+            encoder
+                .add_event(&Event {
+                    slot: if wide_event { wide_slot } else { narrow_slot },
+                    time_unix_nano: day * (1 + n / 2),
+                    trace: None,
+                    enclosing_span_id: None,
+                    fields: if wide_event { &values } else { &one },
+                })
+                .unwrap();
+        }
+        let bytes = encoder.finish(&Trailer::default()).unwrap();
+        let batch = parse(&bytes).unwrap();
+        let events: Vec<_> = batch
+            .records
+            .iter()
+            .map(|record| decode_event(&batch, record.body).unwrap())
+            .collect();
+        let inputs: Vec<LogInput<'_, '_>> = events
+            .iter()
+            .enumerate()
+            .map(|(position, event)| LogInput {
+                position,
+                event,
+                entry: &batch.entries[usize::from(!is_wide[position])],
+                definition: if is_wide[position] { &wide } else { &narrow },
+            })
+            .collect();
+        let context = BatchContext::new(Prefix::none(), &batch.header);
+        let whole = plan_events(&context, &inputs, usize::MAX, usize::MAX);
+        assert_eq!(whole.layout(), Layout::Tail);
+        // Day 101 alone forces a second insert; the cap forces about seven more.
+        assert_eq!(whole.insert_count(), 2);
+        let cap = whole.insert_bytes(0) / 7;
+        let plan = plan_events(&context, &inputs, cap, usize::MAX);
+        assert!(plan.insert_count() >= 8, "{}", plan.insert_count());
+        assert!(plan.too_large().is_empty() && plan.unstorable().is_empty());
+        let header = names_and_types(&[], event_columns(Layout::Tail));
+        let mut seen = Vec::new();
+        for index in 0..plan.insert_count() {
+            let body = write_events(&context, &inputs, &plan, index);
+            assert_eq!(body.len(), plan.insert_bytes(index));
+            assert!(body.len() <= cap, "{} > {cap}", body.len());
+            assert!(body.starts_with(&header));
+            let days: std::collections::BTreeSet<u64> = plan
+                .insert_inputs(index)
+                .map(|i| record_day(inputs[i].event.time_unix_nano))
+                .collect();
+            assert!(days.len() <= MAX_INSERT_DAYS);
+            let (same, rows) = write_events_except(&context, &inputs, &plan, index, |_| false);
+            assert_eq!(same, body);
+            assert_eq!(rows, plan.insert_inputs(index).count());
+            // A repair of the narrow rows alone: the wide ones are stored.
+            let (repair, rows) =
+                write_events_except(&context, &inputs, &plan, index, |p| is_wide[usize::from(p)]);
+            let narrow_rows = plan.insert_inputs(index).filter(|i| !is_wide[*i]).count();
+            assert_eq!(rows, narrow_rows);
+            assert!(
+                repair.starts_with(&header),
+                "the repair keeps the tail header"
+            );
+            seen.extend(plan.insert_inputs(index).map(|i| inputs[i].position));
+        }
+        assert_eq!(seen, (0..202).collect::<Vec<_>>());
     }
 }

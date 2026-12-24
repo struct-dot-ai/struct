@@ -22,6 +22,8 @@ use struct_notify::outbound::JobHttp;
 use struct_store::Schema;
 use struct_telemetry::Authorities;
 
+use crate::machine::Machine;
+
 /// One setting: its variable, its default and what it does.
 #[derive(Clone, Copy, Debug)]
 pub struct Setting {
@@ -76,11 +78,14 @@ pub const MIGRATION_LOCK_WAIT_SECONDS: &str = "STRUCT_MIGRATION_LOCK_WAIT_SECOND
 pub const SHUTDOWN_TIMEOUT_SECONDS: &str = "STRUCT_SHUTDOWN_TIMEOUT_SECONDS";
 pub const INGEST_MAX_IN_FLIGHT: &str = "STRUCT_INGEST_MAX_IN_FLIGHT";
 pub const INGEST_QUEUE_BYTES: &str = "STRUCT_INGEST_QUEUE_BYTES";
+pub const INGEST_UNPACKED_BYTES: &str = "STRUCT_INGEST_UNPACKED_BYTES";
+pub const INGEST_GZIP_BODIES: &str = "STRUCT_INGEST_GZIP_BODIES";
 pub const INGEST_NATIVE_BATCHES: &str = "STRUCT_INGEST_NATIVE_BATCHES";
 pub const API_MAX_IN_FLIGHT: &str = "STRUCT_API_MAX_IN_FLIGHT";
 pub const API_MAX_BODY_BYTES: &str = "STRUCT_API_MAX_BODY_BYTES";
 pub const API_REQUEST_TIMEOUT_SECONDS: &str = "STRUCT_API_REQUEST_TIMEOUT_SECONDS";
 pub const MCP_ALLOWED_ORIGINS: &str = "STRUCT_MCP_ALLOWED_ORIGINS";
+pub const SESSION_COOKIE_SECURE: &str = "STRUCT_SESSION_COOKIE_SECURE";
 pub const LOG_FORMAT: &str = "STRUCT_LOG_FORMAT";
 pub const LOG_FILTER: &str = "RUST_LOG";
 
@@ -159,22 +164,22 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: CLICKHOUSE_FLUSH_MAX_MS,
         default: "`1000`",
-        meaning: "How long ClickHouse may hold Observation event and span inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read",
+        meaning: "How long ClickHouse may hold buffered Observation inserts before it writes them as one part (`async_insert_busy_timeout_max_ms`, with ClickHouse's adaptive timer, which writes sooner when inserts are sparse), 1 to 10000, inside the writer's 30 s insert timeout. Longer waits make fewer, larger parts and less merge work, and delay when rows can be read",
     },
     Setting {
         name: CLICKHOUSE_FLUSH_MAX_BYTES,
         default: "`67108864` (64 MiB)",
-        meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
+        meaning: "How many bytes of waiting Observation inserts make ClickHouse write its buffer at once (`async_insert_max_data_size`), from 16 MiB, the largest individual buffered insert, to 1 GiB. A flush threshold, not a limit on ClickHouse's memory",
     },
     Setting {
         name: CLICKHOUSE_INSERTS_IN_FLIGHT,
         default: "`2048`",
-        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each waits for its flush, so this bounds the queries and memory ClickHouse holds for them; keep it under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
+        meaning: "Without Kafka: how many Observation inserts the server sends ClickHouse at once, 1 to 65536. Each stays open until ClickHouse writes it. Keep this under ClickHouse's `max_concurrent_queries`. With Kafka the server holds 64",
     },
     Setting {
         name: CLICKHOUSE_INSERT_BYTES_IN_FLIGHT,
         default: "`1073741824` (1 GiB)",
-        meaning: "Without Kafka: how many bytes of Observation insert bodies the server holds at once, from 16 MiB, the largest insert, to 64 GiB. The in-process queue counts batches as they arrive, and their rows are several times larger, so this bounds the insert bodies built from them while ClickHouse is slow or away. It counts only those bodies, not the server's total memory: the queue's batches, request bodies and working memory come on top, so a server set to 256 MiB has measured about 1.2 GB on dense input. The default holds about 3 times what 640,000 events a second keep in flight. ClickHouse holds several times the bytes it is sent, so on a machine with less than about 16 GB that also runs ClickHouse, set `268435456` (256 MiB). With Kafka the server holds 64 MiB",
+        meaning: "Without Kafka, the budget for Observation insert bodies and reserved Native conversion and sorting workspace, from 16 MiB to 64 GiB. Queued batches, request bodies and other process allocations use additional memory. With Kafka the server holds 64 MiB",
     },
     Setting {
         name: COLLECTOR_URL,
@@ -239,7 +244,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         name: WEB_DIR,
         default: "Unset: no web app",
-        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api` and `/mcp` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
+        meaning: "A build of the web app, a directory with `index.html`, served on `STRUCT_PORT` at every path outside `/api`, `/mcp` and `/.well-known` when the API runs. It is read once at start; one that can't be read, has no `index.html` or holds more than 4096 files or 256 MiB stops the start. The image sets it to `/usr/share/struct/web`",
     },
     Setting {
         name: SYNTHETIC_ALLOWED_NETWORKS,
@@ -298,13 +303,23 @@ pub const SETTINGS: &[Setting] = &[
     },
     Setting {
         name: INGEST_MAX_IN_FLIGHT,
-        default: "`64`",
+        default: "32 per core, at most what 1/32 of memory holds at 2 MiB each, at least `64`",
         meaning: "OTLP and Observation requests ingest serves at once; one more gets a retryable 503 before its body is read",
     },
     Setting {
         name: INGEST_QUEUE_BYTES,
-        default: "`67108864` (64 MiB)",
+        default: "32 MiB per core or 1/64 of memory, whichever is more, at most 1/32 of memory, at least `67108864` (64 MiB)",
         meaning: "Without Kafka: what the in-process queue of Observation batches may hold until the Observation consumer has written them, at least 16 MiB; a full queue answers a retryable 503",
+    },
+    Setting {
+        name: INGEST_UNPACKED_BYTES,
+        default: "256 MiB per core, at most 1/16 of memory, at least `268435456` (256 MiB)",
+        meaning: "Without Kafka: what the Observation consumer's unpacked copies of queued batches may hold while they are written, at least 16 MiB. Each batch counts the largest of 12 times its queued size, what framing its records takes (up to 32 bytes per 2-byte record) and what its records decode to (640 bytes a record or span contribution, 32 a value, and the text each row repeats), plus 4 KiB, until its typed inserts and OTLP requests are acknowledged; it then keeps only what its dead letters need until they are written. The rest wait in the queue. A batch counting more than the whole bound runs alone and may go past it",
+    },
+    Setting {
+        name: INGEST_GZIP_BODIES,
+        default: "4 per core, at most what 1/16 of memory holds at 34 MiB each, at least `8`",
+        meaning: "Gzip request bodies ingest decodes at once, and compact (`SOC1`) Observation batches it rebuilds, 1 to 4096; one more gets a retryable 503",
     },
     Setting {
         name: INGEST_NATIVE_BATCHES,
@@ -330,6 +345,11 @@ pub const SETTINGS: &[Setting] = &[
         name: MCP_ALLOWED_ORIGINS,
         default: "Unset: none",
         meaning: "Browser origins that may call the MCP server at `/mcp`, such as `https://agent.example.com`, separated by commas. A request whose `Origin` header names another is refused with `403`; agents and command-line clients send none",
+    },
+    Setting {
+        name: SESSION_COOKIE_SECURE,
+        default: "`on`",
+        meaning: "`off` sends the sign-in cookie without `Secure`, so a browser keeps it over plain HTTP to an address other than localhost. Only for testing: anyone on the network can then read the cookie",
     },
     Setting {
         name: LOG_FORMAT,
@@ -389,7 +409,7 @@ pub struct ClickHouse {
     pub flush: struct_observations::clickhouse::Flush,
     /// Without Kafka: the Observation inserts in flight at once.
     pub inserts_in_flight: usize,
-    /// Without Kafka: the bytes of Observation insert bodies in flight at once.
+    /// Without Kafka, the byte budget for Observation inserts and Native conversion workspace.
     pub insert_bytes_in_flight: usize,
     /// The PEM file of certificate authorities ClickHouse's certificate is also checked against,
     /// when one is named.
@@ -445,7 +465,11 @@ pub const SASL_MECHANISMS: [&str; 3] = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512
 pub struct Ingest {
     pub max_in_flight: usize,
     pub queue_bytes: usize,
+    pub unpacked_bytes: usize,
+    pub gzip_bodies: usize,
     pub native_batches: bool,
+    /// The machine the defaults were sized for ([`crate::machine`]).
+    pub machine: Machine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +513,8 @@ pub struct Config {
     pub api: Limits,
     /// The origins that may call `/mcp`, each as [`struct_mcp::origin`] writes it.
     pub mcp_allowed_origins: Vec<String>,
+    /// Whether the sign-in cookie is marked `Secure`.
+    pub session_cookie_secure: bool,
     pub log_format: LogFormat,
 }
 
@@ -556,12 +582,24 @@ impl Config {
             .into_iter()
             .filter(|name| std::env::var_os(name).is_some_and(|value| value.to_str().is_none()))
             .collect();
-        Config::read(|name| std::env::var(name).ok(), &not_text)
+        Config::read(
+            |name| std::env::var(name).ok(),
+            &not_text,
+            Machine::detect(),
+        )
     }
 
     /// The settings that `get` gives, by variable name.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigErrors> {
-        Config::read(get, &[])
+        Config::read(get, &[], Machine::detect())
+    }
+
+    /// The settings that `get` gives, with the defaults sized for `machine`.
+    pub fn from_vars_on(
+        get: impl Fn(&str) -> Option<String>,
+        machine: Machine,
+    ) -> Result<Config, ConfigErrors> {
+        Config::read(get, &[], machine)
     }
 
     /// The settings that `get` gives, where the variables `not_text` name are set to values that
@@ -569,6 +607,7 @@ impl Config {
     fn read(
         get: impl Fn(&str) -> Option<String>,
         not_text: &[&str],
+        machine: Machine,
     ) -> Result<Config, ConfigErrors> {
         let mut read = Reader {
             get: &get,
@@ -663,14 +702,28 @@ impl Config {
         let shutdown_timeout =
             Duration::from_secs(read.whole(SHUTDOWN_TIMEOUT_SECONDS, 7, 1, 3600));
         let ingest = Ingest {
-            max_in_flight: read.whole(INGEST_MAX_IN_FLIGHT, 64, 1, 1_000_000) as usize,
+            max_in_flight: read.whole(
+                INGEST_MAX_IN_FLIGHT,
+                machine.ingest_max_in_flight(),
+                1,
+                1_000_000,
+            ) as usize,
             queue_bytes: read.whole(
                 INGEST_QUEUE_BYTES,
-                64 * 1024 * 1024,
+                machine.ingest_queue_bytes(),
                 MIN_QUEUE_BYTES,
                 u64::from(u32::MAX),
             ) as usize,
+            unpacked_bytes: read.whole(
+                INGEST_UNPACKED_BYTES,
+                machine.observation_unpacked_bytes(),
+                MIN_QUEUE_BYTES,
+                1 << 40,
+            ) as usize,
+            gzip_bodies: read.whole(INGEST_GZIP_BODIES, machine.ingest_gzip_bodies(), 1, 4096)
+                as usize,
             native_batches: read.switch(INGEST_NATIVE_BATCHES, true),
+            machine,
         };
         let api = Limits {
             max_in_flight: read.whole(API_MAX_IN_FLIGHT, 512, 1, 1_000_000) as usize,
@@ -683,6 +736,7 @@ impl Config {
             )),
         };
         let mcp_allowed_origins = read.origins(MCP_ALLOWED_ORIGINS);
+        let session_cookie_secure = read.switch(SESSION_COOKIE_SECURE, true);
         let log_format = match read.text(LOG_FORMAT).map(|f| f.trim().to_ascii_lowercase()) {
             None => LogFormat::Json,
             Some(format) if format == "json" => LogFormat::Json,
@@ -719,6 +773,7 @@ impl Config {
             ingest,
             api,
             mcp_allowed_origins,
+            session_cookie_secure,
             log_format,
         })
     }
@@ -1266,8 +1321,14 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        Config::from_vars(|name| vars.get(name).cloned())
+        Config::from_vars_on(|name| vars.get(name).cloned(), SMALL)
     }
+
+    /// The machine the tests size defaults for: the earlier fixed limits.
+    const SMALL: Machine = Machine {
+        cores: 2,
+        memory_bytes: 8 << 30,
+    };
 
     fn problems(vars: &[(&str, &str)]) -> Vec<String> {
         with(vars).unwrap_err().0
@@ -1317,8 +1378,11 @@ mod tests {
             config.ingest,
             Ingest {
                 max_in_flight: 64,
-                queue_bytes: 64 * 1024 * 1024,
-                native_batches: true
+                queue_bytes: 128 * 1024 * 1024,
+                unpacked_bytes: 512 * 1024 * 1024,
+                gzip_bodies: 8,
+                native_batches: true,
+                machine: SMALL,
             }
         );
         assert_eq!(config.api.max_in_flight, 512);
@@ -1385,6 +1449,8 @@ mod tests {
             (SHUTDOWN_TIMEOUT_SECONDS, "25"),
             (INGEST_MAX_IN_FLIGHT, "128"),
             (INGEST_QUEUE_BYTES, "33554432"),
+            (INGEST_UNPACKED_BYTES, "536870912"),
+            (INGEST_GZIP_BODIES, "12"),
             (INGEST_NATIVE_BATCHES, "Off"),
             (API_MAX_IN_FLIGHT, "16"),
             (API_MAX_BODY_BYTES, "2048"),
@@ -1460,7 +1526,10 @@ mod tests {
             Ingest {
                 max_in_flight: 128,
                 queue_bytes: 32 * 1024 * 1024,
-                native_batches: false
+                unpacked_bytes: 512 * 1024 * 1024,
+                gzip_bodies: 12,
+                native_batches: false,
+                machine: SMALL,
             }
         );
         assert_eq!(config.api.max_in_flight, 16);
@@ -1892,6 +1961,7 @@ mod tests {
         let found = Config::read(
             |name| (name == POSTGRES_URL).then(|| URL.to_string()),
             &[CREDENTIAL_ENCRYPTION_KEY_FILE, SCRAPE_CA_FILE],
+            SMALL,
         )
         .unwrap_err()
         .0;
@@ -1999,6 +2069,56 @@ mod tests {
         );
         // A link to a regular file is read through.
         assert_eq!(linked, Some(1));
+    }
+
+    #[test]
+    fn ingest_limits_default_to_the_machine_and_each_setting_overrides_its_own() {
+        let big = Machine {
+            cores: 8,
+            memory_bytes: 32 << 30,
+        };
+        let on_big = |vars: &[(&str, &str)]| {
+            let vars: HashMap<String, String> = vars
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            Config::from_vars_on(|name| vars.get(name).cloned(), big)
+                .unwrap()
+                .ingest
+        };
+        let sized = on_big(&[(POSTGRES_URL, URL)]);
+        assert_eq!(
+            (sized.queue_bytes, sized.max_in_flight, sized.gzip_bodies),
+            (512 << 20, 256, 32)
+        );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_MAX_IN_FLIGHT, "64")]);
+        assert_eq!(
+            (set.queue_bytes, set.max_in_flight, set.gzip_bodies),
+            (512 << 20, 64, 32)
+        );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "8")]);
+        assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 8));
+        assert_eq!(
+            problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "0")]),
+            vec!["STRUCT_INGEST_GZIP_BODIES is \"0\", not a whole number from 1 to 4096"]
+        );
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, "4096")]);
+        assert_eq!((set.max_in_flight, set.gzip_bodies), (256, 4096));
+        for value in ["4097", "eight"] {
+            assert_eq!(
+                problems(&[(POSTGRES_URL, URL), (INGEST_GZIP_BODIES, value)]),
+                vec![format!(
+                    "STRUCT_INGEST_GZIP_BODIES is \"{value}\", not a whole number from 1 to 4096"
+                )]
+            );
+        }
+        assert_eq!(sized.unpacked_bytes, 2 << 30);
+        let set = on_big(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "268435456")]);
+        assert_eq!(set.unpacked_bytes, 256 << 20);
+        assert_eq!(
+            problems(&[(POSTGRES_URL, URL), (INGEST_UNPACKED_BYTES, "1024")]),
+            vec!["STRUCT_INGEST_UNPACKED_BYTES is \"1024\", not a whole number from 16777216 to 1099511627776"]
+        );
     }
 
     #[test]

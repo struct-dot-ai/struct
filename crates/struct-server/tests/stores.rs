@@ -614,6 +614,1191 @@ async fn an_all_native_batch_lands_in_clickhouse_as_typed_rows() {
     fresh.finish().await;
 }
 
+// Exercise the server's own writer construction and observe the bridge's queue charge.
+// A repeated four-byte character expands once per RowBinary row but stays small on ingress.
+#[tokio::test]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn server_groups_whole_batches_within_the_writer_budget() {
+    use std::io::Write;
+    use std::time::Duration;
+    use struct_ingest::in_process;
+    use struct_ingest::queue::RecordQueue;
+    use struct_observation_codec::Definition;
+    use struct_observations::combine::Combine;
+    use struct_observations::process::{process, Origin};
+    use struct_observations::store::MemoryEncodings;
+    use struct_observations::typed::Prefix;
+    use struct_server::observations::Consumer;
+    use tokio::time::{sleep, timeout, Instant};
+
+    let service = "\u{10000}".repeat(4_000);
+    let time_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let batch =
+        |rows, service: &str, seed| support::native_batch_at(rows, service, [seed; 16], time_ns);
+    for (budget, rows, fit) in [(1 << 30, 1024, 4), (16 << 20, 128, 2)] {
+        let fresh = Fresh::new("struct_server_groups").await;
+        let (url, _received) = collector().await;
+        let mut config = fresh.config("one", &url);
+        assert_eq!(config.clickhouse.insert_bytes_in_flight, 1 << 30);
+        config.clickhouse.insert_bytes_in_flight = budget;
+        RealStores::new(&config)
+            .clickhouse(&Stopping::never())
+            .await
+            .unwrap();
+        let (sample, text) = batch(rows, &service, 1);
+        let lookup = MemoryEncodings::new();
+        let id = lookup.insert(&text).unwrap();
+        let definition = Definition::from_json(text.as_bytes()).unwrap();
+        let definitions = HashMap::from([(id, Arc::new(definition))]);
+        let input = process(
+            &sample,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        )
+        .event_rows()
+        .unwrap();
+        assert_eq!(input.count, rows);
+        let bytes = input.bytes;
+        let header = struct_observations::typed::names_and_types(
+            &[],
+            &struct_observations::typed::EVENT_COLUMNS,
+        )
+        .len();
+        drop(input);
+        let limit = Combine::OPEN_SOURCE.within(budget).max_bytes;
+        assert!(header + bytes * fit <= limit);
+        assert!(header + bytes * (fit + 1) > limit);
+
+        let wait = Duration::from_secs(5);
+        let (queue, records) = in_process::channel(config.ingest.queue_bytes, wait);
+        let consumer = Consumer::start(records, &config, lookup).unwrap();
+        let db = &fresh.name;
+        let totals = format!(
+            "SELECT count(), uniqExact(BatchSeed, Position), uniqExact(Timestamp) \
+             FROM {db}.observation_events FORMAT TSV"
+        );
+        // Fill the last few bytes with a one-row batch. Verify its encoded
+        // length independently so a change in framing cannot move the boundary.
+        let width = bytes / rows;
+        let whole = (limit - header) / width;
+        let tail = whole - rows * fit;
+        let extra = (limit - header) % width - (width - service.len());
+        let mut padding = "\u{10000}".repeat(extra / 4);
+        padding.push_str(&"x".repeat(extra % 4));
+        let pad = batch(1, &padding, 2).0;
+        let last = process(
+            &pad,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        )
+        .event_insert_bytes(0);
+        assert_eq!(whole * width + last, limit);
+
+        // Catalog entries are per record day. Warm the padding service on the same day as the
+        // other batches, even across midnight, so a catalog insert can't outlast the group's wait.
+        let warm = batch(1, &padding, 3).0;
+        let sent = queue.send("observation-batches", &[], &warm);
+        sent.await.unwrap();
+        timeout(Duration::from_secs(90), async {
+            while queue.queued_bytes() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut total = 1;
+        let mut seed = 10;
+        // Warm the catalogs, time an isolated batch, then exceed the cap by one batch.
+        let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows), (fit, rows)];
+        if budget == 16 << 20 {
+            phases.push((1, 3 * rows));
+        }
+        for (count, size) in phases {
+            let mut batches = Vec::new();
+            for _ in 0..count {
+                seed += 1;
+                batches.push(batch(size, &service, seed).0);
+            }
+            let isolated = count == 1 && size == rows;
+            if isolated {
+                // The materialized view delays the insert acknowledgement even
+                // after the grouping timer has expired.
+                fresh
+                    .clickhouse(&format!(
+                        "CREATE MATERIALIZED VIEW {db}.delay ENGINE = Null AS \
+                         SELECT Position FROM {db}.observation_events WHERE sleep(0.6) = 1"
+                    ))
+                    .await;
+            }
+            let mut group = header + width * size * count.min(fit);
+            let mut added = count * size;
+            if count == fit {
+                seed += 1;
+                batches.push(batch(tail, &service, seed).0);
+                batches.push(pad.clone());
+                group = limit;
+                added += tail + 1;
+            }
+            let sent_count = batches.len();
+            let started = Instant::now();
+            for batch in batches {
+                let sent = queue.send("observation-batches", &[], &batch);
+                sent.await.unwrap();
+            }
+            let queued = queue.queued_bytes();
+            if isolated {
+                sleep(Duration::from_millis(250)).await;
+                assert_eq!(queue.queued_bytes(), queued);
+                assert!(queued > 0);
+                assert_eq!(
+                    fresh.clickhouse(&totals).await.trim(),
+                    format!("{total}\t{total}\t1")
+                );
+                let active = format!(
+                    "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+                     AND elapsed > 0.1 AND position(replaceAll(query, '`', ''), \
+                     '{db}.observation_events') > 0"
+                );
+                timeout(wait, async {
+                    while fresh.clickhouse(&active).await.trim() == "0" {
+                        sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let held = queue.queued_bytes();
+                assert_eq!(held, queued);
+                let ms = started.elapsed().as_millis();
+                writeln!(
+                    std::io::stdout().lock(),
+                    "budget={budget} insert_active_after_ms={ms} held_queue_bytes={held}"
+                )
+                .unwrap();
+            }
+            timeout(Duration::from_secs(30), async {
+                while queue.queued_bytes() != 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let elapsed = started.elapsed().as_millis();
+            total += added;
+            let stored = fresh.clickhouse(&totals).await;
+            assert_eq!(stored.trim(), format!("{total}\t{total}\t1"));
+            writeln!(
+                std::io::stdout().lock(),
+                "budget={budget} batches={sent_count} rows={added} queued={queued} \
+                 largest_input_group={group} drain_ms={elapsed} count/unique/times={}",
+                stored.trim()
+            )
+            .unwrap();
+            if isolated {
+                assert!(elapsed >= 1_500);
+                fresh.clickhouse(&format!("DROP TABLE {db}.delay")).await;
+            }
+        }
+        drop(queue);
+        consumer.stop(Instant::now() + Duration::from_secs(5)).await;
+        fresh.clickhouse("SYSTEM FLUSH LOGS").await;
+        let inserts = fresh
+            .clickhouse(&format!(
+                "SELECT written_rows, if(position(query, 'FORMAT Native') > 0, 'Native', \
+                 if(position(query, 'FORMAT RowBinaryWithNamesAndTypes') > 0, 'RowBinary', '?')) \
+                 FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+                 AND position(query, '`{db}`.`observation_events`') > 0 ORDER BY written_rows FORMAT TSV"
+            ))
+            .await;
+        writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
+        let mut expected = [1, 1, rows, rows, rows * fit, whole + 1]
+            .map(|n| format!("{n}\tNative\n"))
+            .concat();
+        if budget == 16 << 20 {
+            expected.push_str("384\tRowBinary\n");
+        }
+        assert_eq!(inserts, expected);
+        fresh.finish().await;
+    }
+}
+
+/// What the ClickHouse stand-in does to the next `observation_events` insert.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    None,
+    /// Store it, then answer with an error: the acknowledgement is lost.
+    Lost,
+    /// Store only its earliest record day's rows, then answer with an error: a cut insert that
+    /// spanned two days.
+    OneDay,
+    /// Also copy it, in the order it arrived, into `incoming`, then store it.
+    Capture,
+    /// Hold it until released, then store it (`true`) or drop it, and answer with an error.
+    Hold(bool),
+}
+
+/// The ClickHouse stand-in's state, shared with the test.
+#[derive(Default)]
+struct Proxy {
+    fault: Mutex<Option<Fault>>,
+    /// Rows a [`Fault::OneDay`] kept.
+    kept: Mutex<u64>,
+    /// A held insert has arrived whole.
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    /// A held insert has been stored or dropped.
+    finished: tokio::sync::Notify,
+    /// Hold the writer's first read of the stored seeds, which it makes before its first group,
+    /// so that batches pile up waiting for it.
+    hold_seeds: Mutex<bool>,
+    seeds_arrived: tokio::sync::Notify,
+    seeds_release: tokio::sync::Notify,
+    /// The format of the last insert held by [`Fault::Hold`].
+    held_format: Mutex<String>,
+    /// Each faulted insert, as it arrived.
+    snapshots: Mutex<Vec<Snapshot>>,
+}
+
+/// A faulted insert: its format, rows and record days, and for [`Fault::OneDay`] the rows kept.
+#[derive(Debug, Default)]
+struct Snapshot {
+    format: String,
+    rows: u64,
+    days: u64,
+    kept: u64,
+}
+
+impl Proxy {
+    fn next(&self, fault: Fault) {
+        *self.fault.lock().unwrap() = Some(fault);
+    }
+
+    fn applied(&self) -> bool {
+        self.fault.lock().unwrap().is_none()
+    }
+}
+
+/// A stand-in for ClickHouse in front of the real one. It passes every request through and applies
+/// the proxy's fault to the next insert into `database`'s `observation_events`.
+async fn faulty_clickhouse(database: String, proxy: Arc<Proxy>) -> String {
+    use axum::body::Bytes;
+    use axum::extract::RawQuery;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+
+    let handler = move |RawQuery(raw): RawQuery, headers: HeaderMap, body: Bytes| {
+        let (database, proxy) = (database.clone(), proxy.clone());
+        // In a task of its own, so that a held insert finishes after its client has gone.
+        let work = tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let mut url =
+                reqwest::Url::parse(&format!("{}/", var("STRUCT_SERVER_TEST_CLICKHOUSE_URL")))
+                    .unwrap();
+            url.set_query(raw.as_deref());
+            let table = format!("`{database}`.`observation_events`");
+            let statement = url
+                .query_pairs()
+                .find(|(name, _)| name == "query")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default();
+            if body.starts_with(b"SELECT hex(BatchSeed)")
+                && std::mem::take(&mut *proxy.hold_seeds.lock().unwrap())
+            {
+                proxy.seeds_arrived.notify_one();
+                proxy.seeds_release.notified().await;
+            }
+            let fault = if statement.starts_with("INSERT INTO") && statement.contains(&table) {
+                proxy.fault.lock().unwrap().take().unwrap_or(Fault::None)
+            } else {
+                Fault::None
+            };
+            let to = |name: &str| {
+                let statement = statement.replace(&table, &format!("`{database}`.`{name}`"));
+                let mut url = url.clone();
+                let pairs: Vec<(String, String)> = url
+                    .query_pairs()
+                    .map(|(key, value)| {
+                        let value = if key == "query" {
+                            statement.clone()
+                        } else {
+                            value.into_owned()
+                        };
+                        (key.into_owned(), value)
+                    })
+                    .collect();
+                url.query_pairs_mut().clear().extend_pairs(pairs);
+                url
+            };
+            let forward = |url: reqwest::Url| {
+                let mut request = client.post(url).body(body.to_vec());
+                for name in ["authorization", "content-type", "content-encoding"] {
+                    if let Some(value) = headers.get(name) {
+                        request = request.header(name, value.as_bytes());
+                    }
+                }
+                async move {
+                    let response = request.send().await.unwrap();
+                    let status = response.status().as_u16();
+                    let exception = response
+                        .headers()
+                        .get("x-clickhouse-exception-code")
+                        .map(|code| code.as_bytes().to_vec());
+                    (status, exception, response.bytes().await.unwrap())
+                }
+            };
+            let stored = |(status, exception, text): (u16, Option<Vec<u8>>, Bytes)| {
+                assert!(
+                    status == 200 && exception.is_none(),
+                    "{}",
+                    String::from_utf8_lossy(&text)
+                );
+            };
+            if fault != Fault::None {
+                stored(forward(to("snapshot")).await);
+                let counted = clickhouse_at(&format!(
+                    "SELECT count(), uniqExact(toDate(Timestamp)) FROM {database}.snapshot FORMAT TSV"
+                ))
+                .await;
+                clickhouse_at(&format!("TRUNCATE TABLE {database}.snapshot")).await;
+                let mut counts = counted.split_whitespace().map(|n| n.parse().unwrap());
+                let format = statement.rsplit("FORMAT ").next().unwrap_or_default();
+                proxy.snapshots.lock().unwrap().push(Snapshot {
+                    format: format
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                    rows: counts.next().unwrap(),
+                    days: counts.next().unwrap(),
+                    kept: 0,
+                });
+            }
+            match fault {
+                Fault::None => return forward(url).await,
+                Fault::Capture => {
+                    stored(forward(to("incoming")).await);
+                    return forward(url).await;
+                }
+                Fault::Lost => stored(forward(url).await),
+                Fault::OneDay => {
+                    stored(forward(to("staging")).await);
+                    let first = format!(
+                        "toDate(Timestamp) = (SELECT min(toDate(Timestamp)) FROM {database}.staging)"
+                    );
+                    let count = clickhouse_at(&format!(
+                        "SELECT count() FROM {database}.staging WHERE {first}"
+                    ))
+                    .await;
+                    let kept = count.trim().parse::<u64>().unwrap();
+                    *proxy.kept.lock().unwrap() += kept;
+                    if let Some(snapshot) = proxy.snapshots.lock().unwrap().last_mut() {
+                        snapshot.kept = kept;
+                    }
+                    clickhouse_at(&format!(
+                        "INSERT INTO {database}.observation_events SELECT * FROM {database}.staging \
+                         WHERE {first}"
+                    ))
+                    .await;
+                    clickhouse_at(&format!("TRUNCATE TABLE {database}.staging")).await;
+                }
+                Fault::Hold(store) => {
+                    *proxy.held_format.lock().unwrap() = statement
+                        .rsplit("FORMAT ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_string();
+                    proxy.arrived.notify_one();
+                    proxy.release.notified().await;
+                    if store {
+                        stored(forward(url).await);
+                    }
+                    proxy.finished.notify_one();
+                }
+            }
+            (
+                500,
+                None,
+                Bytes::from(format!("{fault:?} (the test's fault)")),
+            )
+        });
+        async move {
+            let (status, exception, text) = work.await.unwrap();
+            let mut answer = (StatusCode::from_u16(status).unwrap(), text).into_response();
+            if let Some(code) = exception {
+                answer.headers_mut().insert(
+                    "x-clickhouse-exception-code",
+                    code.as_slice().try_into().unwrap(),
+                );
+            }
+            answer
+        }
+    };
+    let app = Router::new()
+        .route("/", axum::routing::any(handler))
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}")
+}
+
+async fn clickhouse_at(sql: &str) -> String {
+    let response = reqwest::Client::new()
+        .post(format!("{}/", var("STRUCT_SERVER_TEST_CLICKHOUSE_URL")))
+        .basic_auth(
+            var("STRUCT_SERVER_TEST_CLICKHOUSE_USER"),
+            Some(var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD")),
+        )
+        .body(sql.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert!(status.is_success(), "{sql}: {text}");
+    text
+}
+
+/// Two event definitions: every field type, and a second shape with fewer fields.
+const ORDER: &str = r#"{"version":1,"kind":"event","definition_id":"def_order","output_id":"out_order","event_name":"order.placed","severity":"INFO","fields":[{"name":"status","type":"int"},{"name":"route","type":"string"},{"name":"amount","type":"float"},{"name":"paid","type":"bool"}],"static":[]}"#;
+const REFUND: &str = r#"{"version":1,"kind":"event","definition_id":"def_refund","output_id":"out_refund","event_name":"refund.issued","severity":"WARN","fields":[{"name":"code","type":"int"},{"name":"reason","type":"string"}],"static":[]}"#;
+const SERVICES: [&str; 4] = ["checkout", "cart", "search", "payments"];
+
+/// Batch `n` of `rows` events: one of four services, today or yesterday by `n`, both definitions,
+/// times spread over a minute out of order, some events in a trace or an enclosing span, and some
+/// fields missing.
+fn varied_batch(n: u32, rows: usize, now: u64) -> Vec<u8> {
+    use struct_observation_codec::format2::{
+        AttributeValue, BatchEncoder, BatchHeader, Event, Liveness, Refusals, Scope, Trailer,
+    };
+    use struct_observation_codec::{
+        Binding, EncodingDefinition, FieldState, FieldValue, TraceContext, Value,
+    };
+    let mut seed = [3u8; 16];
+    seed[..4].copy_from_slice(&n.to_be_bytes());
+    let base = now - u64::from(n / 4 % 2) * 86_400_000_000_000;
+    let header = BatchHeader {
+        stream_id: [5; 16],
+        sequence: u64::from(n),
+        seed,
+        base_time_ns: base,
+        resource: &[(
+            "service.name",
+            AttributeValue::Scalar(Value::Str(SERVICES[n as usize % 4])),
+        )],
+        resource_schema_url: "",
+        scope: Scope {
+            name: "struct.capture",
+            ..Scope::default()
+        },
+    };
+    let mut encoder = BatchEncoder::new(&header).unwrap();
+    let mut slots = Vec::new();
+    for (text, id) in [(ORDER, "obs_order"), (REFUND, "obs_refund")] {
+        let definition = EncodingDefinition::from_json(text.as_bytes()).unwrap();
+        let binding = Binding {
+            observation_id: id,
+            overlay_id: None,
+            publication_revision: 1,
+            code_function_name: None,
+            code_file_path: None,
+            code_line_number: None,
+        };
+        slots.push(encoder.add_event_definition(&definition, &binding).unwrap());
+    }
+    let routes = ["/cart", "/checkout/{id}", "/pay", "", "/items/ünïcode"];
+    for i in 0..rows {
+        let x = (u64::from(n) << 20 | i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let route = routes[(x >> 7) as usize % routes.len()];
+        let missing = FieldValue::Unusable(FieldState::Missing);
+        let order = [
+            FieldValue::Value(Value::Int((x % 600) as i64 - 100)),
+            if i % 11 == 0 {
+                missing
+            } else {
+                FieldValue::Value(Value::Str(route))
+            },
+            FieldValue::Value(Value::Float((x % 100_000) as f64 / 7.0)),
+            FieldValue::Value(Value::Bool(x & 1 == 1)),
+        ];
+        let refund = [
+            FieldValue::Value(Value::Int(-((x >> 3) as i64 % 1000))),
+            FieldValue::Value(Value::Str(route)),
+        ];
+        let (slot, fields): (u64, &[FieldValue]) = if i % 3 == 0 {
+            (slots[1], &refund)
+        } else {
+            (slots[0], &order)
+        };
+        let trace = (i % 2 == 0).then(|| TraceContext {
+            trace_id: (x as u128 | 1).to_le_bytes(),
+            span_id: (x >> 1).to_le_bytes(),
+            flags: (i % 4 == 0) as u8,
+        });
+        encoder
+            .add_event(&Event {
+                slot,
+                time_unix_nano: base - (x % 60_000_000_000),
+                trace,
+                enclosing_span_id: (i % 5 == 0).then(|| ((x >> 2) | 1).to_le_bytes()),
+                fields,
+            })
+            .unwrap();
+    }
+    encoder
+        .finish(&Trailer {
+            liveness: Liveness {
+                tick_age_ns: Some(500_000_000),
+                swap_age_ns: None,
+            },
+            refusals: Refusals::default(),
+        })
+        .unwrap()
+}
+
+/// Event times at the edge of what a sorted Native block may hold, through the combined writer
+/// into the migrated `observation_events`: partitioned by `toDate(Timestamp)` and sorted by
+/// `toStartOfInterval(Timestamp, 10 s)`, whose seconds are UInt32. A batch inside the last such
+/// bucket goes as Native; one past it, at the end of DateTime64(9) (i64::MAX ns) or past it goes
+/// as RowBinary, and a time past the type is stored at its end. Each case's columns hold its
+/// RowBinary insert's bytes, and its rows land, positions and partitions included, as that insert
+/// lands them in a copy of the table; the writer's room comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn times_at_the_bucket_edge_and_past_the_type_land_as_their_rowbinary_inserts() {
+    use std::time::Duration;
+    use struct_observation_codec::format2::{BatchEncoder, BatchHeader, Event, Scope, Trailer};
+    use struct_observation_codec::{
+        Binding, Definition, EncodingDefinition, FieldValue, Value as Field,
+    };
+    use struct_observations::clickhouse::{ClickHouse, Settings};
+    use struct_observations::combine::{Combine, Written};
+    use struct_observations::process::{process, Origin};
+    use struct_observations::store::MemoryEncodings;
+    use struct_observations::typed::{self, Prefix, EVENT_COLUMNS};
+
+    let fresh = Fresh::new("struct_server_time_edges").await;
+    let db = fresh.name.clone();
+    let (collector_url, _received) = collector().await;
+    let config = fresh.config("one", &collector_url);
+    RealStores::new(&config)
+        .clickhouse(&Stopping::never())
+        .await
+        .unwrap();
+    fresh
+        .clickhouse(&format!(
+            "CREATE TABLE {db}.reference AS {db}.observation_events"
+        ))
+        .await;
+    let writer = ClickHouse::with_inserts(
+        Settings {
+            endpoint: var("STRUCT_SERVER_TEST_CLICKHOUSE_URL"),
+            username: var("STRUCT_SERVER_TEST_CLICKHOUSE_USER"),
+            password: var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD"),
+            database: db.clone(),
+            timeout: Duration::from_secs(10),
+        },
+        8,
+    )
+    .unwrap()
+    .combining(Combine {
+        wait: Duration::from_millis(20),
+        ..Combine::OPEN_SOURCE
+    });
+    let full = writer.free();
+
+    const SECOND: u64 = 1_000_000_000;
+    let last_bucket = u64::from(u32::MAX) / 10 * 10 * SECOND;
+    let next_bucket = last_bucket + 10 * SECOND;
+    let end = i64::MAX as u64;
+    // Name, the batch's base time, its three event times, and whether it goes as Native.
+    let cases = [
+        (
+            "last bucket",
+            last_bucket - SECOND,
+            [last_bucket, next_bucket - 1, last_bucket - 1],
+            true,
+        ),
+        (
+            "next bucket",
+            next_bucket - SECOND,
+            [next_bucket, next_bucket - 1, next_bucket + SECOND],
+            false,
+        ),
+        (
+            "type end",
+            end - SECOND,
+            [end, end - 1, end - SECOND],
+            false,
+        ),
+        ("past the type", end + 1, [end + 1, u64::MAX, end], false),
+    ];
+    let text = {
+        let definition = EncodingDefinition::from_json(ORDER.as_bytes()).unwrap();
+        String::from_utf8(definition.canonical_bytes().to_vec()).unwrap()
+    };
+    let id = MemoryEncodings::new().insert(&text).unwrap();
+    let definitions: HashMap<_, _> = HashMap::from([(
+        id,
+        Arc::new(Definition::from_json(text.as_bytes()).unwrap()),
+    )]);
+    let definition = EncodingDefinition::from_json(ORDER.as_bytes()).unwrap();
+    let header_len = typed::names_and_types(&[], &EVENT_COLUMNS).len();
+    let client = reqwest::Client::new();
+    for (n, (case, base, times, _)) in cases.iter().enumerate() {
+        let header = BatchHeader {
+            stream_id: [5; 16],
+            sequence: n as u64,
+            seed: [n as u8 + 1; 16],
+            base_time_ns: *base,
+            resource: &[(
+                "service.name",
+                struct_observation_codec::format2::AttributeValue::Scalar(Field::Str("checkout")),
+            )],
+            resource_schema_url: "",
+            scope: Scope {
+                name: "struct.capture",
+                ..Scope::default()
+            },
+        };
+        let mut encoder = BatchEncoder::new(&header).unwrap();
+        let slot = encoder
+            .add_event_definition(
+                &definition,
+                &Binding {
+                    observation_id: "obs_order",
+                    overlay_id: None,
+                    publication_revision: 1,
+                    code_function_name: None,
+                    code_file_path: None,
+                    code_line_number: None,
+                },
+            )
+            .unwrap();
+        for (i, time) in times.iter().enumerate() {
+            let fields = [
+                FieldValue::Value(Field::Int(i as i64)),
+                FieldValue::Value(Field::Str("/edge")),
+                FieldValue::Value(Field::Float(1.5)),
+                FieldValue::Value(Field::Bool(true)),
+            ];
+            encoder
+                .add_event(&Event {
+                    slot,
+                    time_unix_nano: *time,
+                    trace: None,
+                    enclosing_span_id: None,
+                    fields: &fields,
+                })
+                .unwrap();
+        }
+        let body = encoder.finish(&Trailer::default()).unwrap();
+        let batch = process(
+            &body,
+            Origin::default(),
+            Prefix::none(),
+            &definitions,
+            struct_observation_codec::MAX_OTLP_BYTES,
+        );
+        assert_eq!(batch.event_insert_count(), 1, "{case}");
+        let insert = batch.event_insert(0);
+        let mut rows = batch.event_rows().unwrap();
+        assert_eq!(rows.positions, [0, 1, 2], "{case}");
+        assert_eq!(
+            rows.events.to_rowbinary(&EVENT_COLUMNS),
+            insert[header_len..],
+            "{case}"
+        );
+        let response = client
+            .post(format!("{}/", var("STRUCT_SERVER_TEST_CLICKHOUSE_URL")))
+            .basic_auth(
+                var("STRUCT_SERVER_TEST_CLICKHOUSE_USER"),
+                Some(var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD")),
+            )
+            .query(&[(
+                "query",
+                format!("INSERT INTO {db}.reference FORMAT RowBinaryWithNamesAndTypes"),
+            )])
+            .body(insert)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success(), "{case}");
+        rows.held = Some(writer.reserve(batch.event_insert_bytes(0)).await.unwrap());
+        let written = tokio::time::timeout(
+            Duration::from_secs(30),
+            writer.combiner().unwrap().write(&EVENT_COLUMNS, rows),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(written, Written::Stored), "{case}");
+    }
+
+    let all = EVENT_COLUMNS
+        .iter()
+        .map(|(column, _)| format!("`{column}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let events = format!("{db}.observation_events");
+    let reference = format!("{db}.reference");
+    for (from, to) in [(&events, &reference), (&reference, &events)] {
+        let missing = fresh
+            .clickhouse(&format!(
+                "SELECT count() FROM (SELECT {all}, _partition_id FROM {from} \
+                 EXCEPT ALL SELECT {all}, _partition_id FROM {to}) FORMAT TSV"
+            ))
+            .await;
+        assert_eq!(missing.trim(), "0", "rows in {from} and not in {to}");
+    }
+    let stored = fresh
+        .clickhouse(&format!(
+            "SELECT groupArray(Position), groupArray(toUnixTimestamp64Nano(Timestamp)), \
+             groupArray(partition) FROM (SELECT BatchSeed, Position, Timestamp, \
+             _partition_id AS partition FROM {events} ORDER BY Position) \
+             GROUP BY BatchSeed ORDER BY BatchSeed FORMAT TSV"
+        ))
+        .await;
+    let stored: Vec<&str> = stored.lines().collect();
+    assert_eq!(stored.len(), cases.len(), "{stored:?}");
+    let partition = |nanos: u64| {
+        let seconds = nanos.min(end) / SECOND;
+        // toDate's UInt16 days wrap past 2149-06-06: the end of DateTime64(9) lands in 2082.
+        let days = seconds / 86_400 % 65_536;
+        let date = chrono::DateTime::from_timestamp(days as i64 * 86_400, 0).unwrap();
+        format!("'{}'", date.format("%Y%m%d"))
+    };
+    for ((case, _, times, _), line) in cases.iter().zip(&stored) {
+        let clipped = times.map(|time| time.min(end).to_string()).join(",");
+        let partitions = times.map(partition).join(",");
+        assert_eq!(
+            *line,
+            format!("[0,1,2]\t[{clipped}]\t[{partitions}]"),
+            "{case}"
+        );
+    }
+    let counts = fresh
+        .clickhouse(&format!(
+            "SELECT count(), uniqExact(BatchSeed, Position) FROM {events} FORMAT TSV"
+        ))
+        .await;
+    assert_eq!(counts.trim(), "12\t12");
+    fresh.clickhouse("SYSTEM FLUSH LOGS").await;
+    let sent = fresh
+        .clickhouse(&format!(
+            "SELECT if(position(query, 'FORMAT Native') > 0, 'Native', 'RowBinary') \
+             FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+             AND position(replaceAll(query, '`', ''), '{events}') > 0 \
+             ORDER BY event_time_microseconds FORMAT TSV"
+        ))
+        .await;
+    let expected: Vec<&str> = cases
+        .iter()
+        .map(|(_, _, _, native)| if *native { "Native" } else { "RowBinary" })
+        .collect();
+    assert_eq!(sent.lines().collect::<Vec<_>>(), expected);
+    assert_eq!(
+        writer.free(),
+        full,
+        "every insert permit and its room are back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scripts/store-tests.sh --quick"]
+async fn combined_groups_pass_65536_rows_and_store_each_row_once_through_faults_and_restarts() {
+    use std::io::Write;
+    use std::time::Duration;
+    use struct_ingest::in_process::{self, InProcessQueue};
+    use struct_ingest::queue::RecordQueue;
+    use struct_observation_codec::Definition;
+    use struct_observations::process::{process, Origin};
+    use struct_observations::store::MemoryEncodings;
+    use struct_observations::typed::Prefix;
+    use struct_server::observations::Consumer;
+    use tokio::time::{sleep, timeout, Instant};
+
+    let fresh = Fresh::new("struct_server_combine_faults").await;
+    let db = fresh.name.clone();
+    let (collector_url, _received) = collector().await;
+    let mut config = fresh.config("one", &collector_url);
+    assert_eq!(config.clickhouse.insert_bytes_in_flight, 1 << 30);
+    RealStores::new(&config)
+        .clickhouse(&Stopping::never())
+        .await
+        .unwrap();
+    for table in ["staging", "incoming", "snapshot", "reference"] {
+        fresh
+            .clickhouse(&format!(
+                "CREATE TABLE {db}.{table} AS {db}.observation_events ENGINE = Memory"
+            ))
+            .await;
+    }
+    let proxy = Arc::new(Proxy::default());
+    config.clickhouse.url = faulty_clickhouse(db.clone(), proxy.clone()).await;
+
+    const ROWS: usize = 4_096;
+    const BURST: u32 = 24;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let texts: Vec<String> = [ORDER, REFUND]
+        .iter()
+        .map(|text| {
+            let definition =
+                struct_observation_codec::EncodingDefinition::from_json(text.as_bytes()).unwrap();
+            String::from_utf8(definition.canonical_bytes().to_vec()).unwrap()
+        })
+        .collect();
+    let lookup = || {
+        let lookup = MemoryEncodings::new();
+        for text in &texts {
+            lookup.insert(text).unwrap();
+        }
+        lookup
+    };
+    let definitions: HashMap<_, _> = texts
+        .iter()
+        .map(|text| {
+            let id = MemoryEncodings::new().insert(text).unwrap();
+            (
+                id,
+                Arc::new(Definition::from_json(text.as_bytes()).unwrap()),
+            )
+        })
+        .collect();
+    let batches = |numbers: std::ops::Range<u32>, rows: usize| -> Vec<Vec<u8>> {
+        numbers.map(|n| varied_batch(n, rows, now)).collect()
+    };
+    // The same rows as single-batch RowBinary inserts, the reference every stored column must match.
+    let reference = |bodies: &[Vec<u8>]| {
+        let rows: Vec<Vec<u8>> = bodies
+            .iter()
+            .map(|body| {
+                let processed = process(
+                    body,
+                    Origin::default(),
+                    Prefix::none(),
+                    &definitions,
+                    struct_observation_codec::MAX_OTLP_BYTES,
+                );
+                assert_eq!(processed.event_insert_count(), 1);
+                processed.event_insert(0)
+            })
+            .collect();
+        let db = db.clone();
+        async move {
+            let client = reqwest::Client::new();
+            for body in rows {
+                let response = client
+                    .post(format!("{}/", var("STRUCT_SERVER_TEST_CLICKHOUSE_URL")))
+                    .basic_auth(
+                        var("STRUCT_SERVER_TEST_CLICKHOUSE_USER"),
+                        Some(var("STRUCT_SERVER_TEST_CLICKHOUSE_PASSWORD")),
+                    )
+                    .query(&[(
+                        "query",
+                        format!("INSERT INTO {db}.reference FORMAT RowBinaryWithNamesAndTypes"),
+                    )])
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(response.status().is_success());
+            }
+        }
+    };
+    let columns = struct_observations::typed::EVENT_COLUMNS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let differ = format!(
+        "SELECT (SELECT count() FROM (SELECT {columns} FROM {db}.observation_events \
+         EXCEPT SELECT {columns} FROM {db}.reference)) + \
+         (SELECT count() FROM (SELECT {columns} FROM {db}.reference \
+         EXCEPT SELECT {columns} FROM {db}.observation_events)) FORMAT TSV"
+    );
+    let totals = format!(
+        "SELECT count(), uniqExact(BatchSeed, Position), uniqExact(toDate(Timestamp)), \
+         uniqExact(ServiceName), uniqExact(EncodingId) FROM {db}.observation_events FORMAT TSV"
+    );
+    let expect = |rows: usize| format!("{rows}\t{rows}\t2\t4\t2");
+    let busy = format!(
+        "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
+         AND position(replaceAll(query, '`', ''), '{db}.observation_events') > 0 FORMAT TSV"
+    );
+    let wait = Duration::from_secs(5);
+    async fn send(queue: &InProcessQueue, bodies: &[Vec<u8>]) {
+        for body in bodies {
+            queue.send("observation-batches", &[], body).await.unwrap();
+        }
+    }
+    async fn drained(queue: &InProcessQueue) {
+        timeout(Duration::from_secs(60), async {
+            while queue.queued_bytes() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    // Every insert permit and every KiB of the writer's budget free again, and nothing in flight.
+    async fn whole(
+        writer: &struct_observations::clickhouse::ClickHouse,
+        config: &Config,
+        fresh: &Fresh,
+        busy: &str,
+    ) {
+        free_within(writer, config, fresh, busy, Duration::from_secs(5)).await;
+    }
+    async fn free_within(
+        writer: &struct_observations::clickhouse::ClickHouse,
+        config: &Config,
+        fresh: &Fresh,
+        busy: &str,
+        within: Duration,
+    ) {
+        let full = (
+            config.clickhouse.inserts_in_flight,
+            config.clickhouse.insert_bytes_in_flight / 1024,
+        );
+        timeout(within, async {
+            while writer.free() != full {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("free {:?} of {full:?}", writer.free()));
+        assert_eq!(fresh.clickhouse(busy).await.trim(), "0");
+    }
+    // A held insert is answered by the proxy, not by ClickHouse: its attempt keeps its permit and
+    // room until its deadline, the send time plus the 30 s insert timeout, has passed in
+    // ClickHouse, and then gives them back. The writer checks that with backoff up to 30 s, so the
+    // release comes up to that much after the deadline. `sent` is when the proxy received it.
+    async fn whole_after_deadline(
+        writer: &struct_observations::clickhouse::ClickHouse,
+        config: &Config,
+        fresh: &Fresh,
+        busy: &str,
+        sent: Instant,
+    ) {
+        let full = (
+            config.clickhouse.inserts_in_flight,
+            config.clickhouse.insert_bytes_in_flight / 1024,
+        );
+        assert_ne!(writer.free(), full, "held while its deadline is ahead");
+        free_within(writer, config, fresh, busy, Duration::from_secs(75)).await;
+        let held = sent.elapsed();
+        assert!(held >= Duration::from_secs(25), "given back after {held:?}");
+    }
+    // Until the writer has at most `kib` of its budget free: taken by batches waiting for it.
+    async fn waiting(consumer: &Consumer, kib: usize) {
+        let writer = consumer.writer();
+        timeout(Duration::from_secs(30), async {
+            while writer.free().1 > kib {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} KiB free, not {kib}", writer.free().1));
+    }
+    let start = |config: &Config| {
+        let (queue, records) = in_process::channel(config.ingest.queue_bytes, wait);
+        (queue, Consumer::start(records, config, lookup()).unwrap())
+    };
+
+    // 1-5. Five rounds of 24 batches each: 98,304 rows, about 22 MiB of RowBinary (short of 64 MiB)
+    //    over two record days. In each, the new writer's startup read of stored seeds is held until
+    //    every batch waits for it with its room taken, so all 24 reach the writer together as one
+    //    group, closed on its one-second wait: one Native insert of 98,304 rows over two days. The
+    //    proxy records that insert's format, rows and days, then applies the round's fault:
+    //    1. copied in arrival order, which must already be sorted by the table's key;
+    //    2. stored, its acknowledgement lost;
+    //    3. cut after its first day: some, not all, of its rows stored;
+    //    4. held whole at the door while its writer is stopped, then stored;
+    //    5. the same, then dropped.
+    //    A writer that was not stopped drains, and is sent every batch again. Each writer is then
+    //    stopped, its old work finished, a new one started and sent the round's batches again.
+    //    After each round: every column equal to the RowBinary reference, count() equal to
+    //    uniqExact(BatchSeed, Position), no insert running and the writers' whole budgets free: in
+    //    4 and 5 only once the held insert's deadline has passed, as the proxy, not ClickHouse,
+    //    answers it.
+    //    `server_groups_whole_batches_within_the_writer_budget` covers the 64 MiB limit.
+    let mut sent = 0;
+    let faults = [
+        Fault::Capture,
+        Fault::Lost,
+        Fault::OneDay,
+        Fault::Hold(true),
+        Fault::Hold(false),
+    ];
+    let mut input = 0;
+    for fault in faults {
+        let group = batches(sent..sent + BURST, ROWS);
+        sent += BURST;
+        input = group
+            .iter()
+            .map(|body| {
+                let processed = process(
+                    body,
+                    Origin::default(),
+                    Prefix::none(),
+                    &definitions,
+                    struct_observation_codec::MAX_OTLP_BYTES,
+                );
+                assert_eq!(processed.event_insert_count(), 1);
+                processed.event_insert_bytes(0)
+            })
+            .sum();
+        assert!(input < 64 << 20, "{input}");
+        *proxy.hold_seeds.lock().unwrap() = true;
+        let (queue, consumer) = start(&config);
+        proxy.next(fault);
+        send(&queue, &group).await;
+        timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+            .await
+            .unwrap();
+        // Every batch holds its room: only a little more than the 1 GiB less their input is free.
+        waiting(&consumer, (1 << 20) - input / 1024 * 9 / 10).await;
+        proxy.seeds_release.notify_one();
+        let old = consumer.writer();
+        let mut held_since = None;
+        if let Fault::Hold(_) = fault {
+            timeout(Duration::from_secs(30), proxy.arrived.notified())
+                .await
+                .unwrap();
+            held_since = Some(Instant::now());
+            drop(queue);
+            consumer.stop(Instant::now()).await;
+            proxy.release.notify_one();
+            proxy.finished.notified().await;
+        } else {
+            drained(&queue).await;
+            whole(&old, &config, &fresh, &busy).await;
+            send(&queue, &group).await;
+            drained(&queue).await;
+            drop(queue);
+            consumer.stop(Instant::now() + wait).await;
+        }
+        assert!(proxy.applied());
+        // The stopped writer's inserts finish on their own, as a stopped process's would in
+        // ClickHouse; its whole budget comes back, after the held insert's deadline.
+        match held_since {
+            Some(sent) => whole_after_deadline(&old, &config, &fresh, &busy, sent).await,
+            None => whole(&old, &config, &fresh, &busy).await,
+        }
+        let snapshot = proxy.snapshots.lock().unwrap().pop().unwrap();
+        writeln!(
+            std::io::stdout().lock(),
+            "fault={fault:?} input_rowbinary_bytes={input} faulted insert: format={} rows={} \
+             days={} kept={}",
+            snapshot.format,
+            snapshot.rows,
+            snapshot.days,
+            snapshot.kept
+        )
+        .unwrap();
+        assert_eq!(snapshot.format, "Native");
+        assert_eq!(snapshot.rows, 24 * ROWS as u64);
+        assert_eq!(snapshot.days, 2);
+        match fault {
+            Fault::OneDay => assert!(snapshot.kept > 0 && snapshot.kept < snapshot.rows),
+            Fault::Capture => {
+                let sorted = format!(
+                    "SELECT count(), groupArray(key) = arraySort(groupArray(key)) FROM \
+                     (SELECT (ServiceName, toStartOfInterval(Timestamp, INTERVAL 10 SECOND), \
+                     EncodingId, Timestamp) AS key FROM {db}.incoming) \
+                     SETTINGS max_threads = 1 FORMAT TSV"
+                );
+                assert_eq!(
+                    fresh.clickhouse(&sorted).await.trim(),
+                    format!("{}\t1", snapshot.rows)
+                );
+            }
+            _ => {}
+        }
+        let (queue, consumer) = start(&config);
+        send(&queue, &group).await;
+        drained(&queue).await;
+        reference(&group).await;
+        assert_eq!(
+            fresh.clickhouse(&totals).await.trim(),
+            expect(sent as usize * ROWS)
+        );
+        assert_eq!(fresh.clickhouse(&differ).await.trim(), "0");
+        whole(&consumer.writer(), &config, &fresh, &busy).await;
+        drop(queue);
+        consumer.stop(Instant::now() + wait).await;
+    }
+
+    // 6. A lone small batch is stored once its group's second has passed.
+    let (queue, consumer) = start(&config);
+    let lone = batches(sent..sent + 1, 10);
+    sent += 1;
+    let started = Instant::now();
+    send(&queue, &lone).await;
+    drained(&queue).await;
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    reference(&lone).await;
+    let stored = (sent as usize - 1) * ROWS + 10;
+    assert_eq!(fresh.clickhouse(&totals).await.trim(), expect(stored));
+    whole(&consumer.writer(), &config, &fresh, &busy).await;
+    drop(queue);
+    consumer.stop(Instant::now() + wait).await;
+
+    // 7. The smallest budget, 16 MiB. The startup read is held until the waiting batches hold
+    //    nearly all of it, so no group finds room to join its batches or for Native workspace:
+    //    the first insert goes at once as RowBinary, without waiting. It is held at the door
+    //    while the writer is stopped, then stored; the writer restarts as in 4 and 5, and its whole
+    //    budget is free once the held insert's deadline has passed.
+    config.clickhouse.insert_bytes_in_flight = 16 << 20;
+    *proxy.hold_seeds.lock().unwrap() = true;
+    let (queue, consumer) = start(&config);
+    let tight = batches(sent..sent + BURST, ROWS);
+    proxy.next(Fault::Hold(true));
+    send(&queue, &tight).await;
+    timeout(Duration::from_secs(30), proxy.seeds_arrived.notified())
+        .await
+        .unwrap();
+    // Less than one batch's room is free.
+    waiting(&consumer, input / 1024 / 24).await;
+    proxy.seeds_release.notify_one();
+    timeout(Duration::from_secs(30), proxy.arrived.notified())
+        .await
+        .unwrap();
+    let held_since = Instant::now();
+    assert_eq!(
+        *proxy.held_format.lock().unwrap(),
+        "RowBinaryWithNamesAndTypes"
+    );
+    drop(queue);
+    let old = consumer.writer();
+    consumer.stop(Instant::now()).await;
+    proxy.release.notify_one();
+    proxy.finished.notified().await;
+    whole_after_deadline(&old, &config, &fresh, &busy, held_since).await;
+    let (queue, consumer) = start(&config);
+    send(&queue, &tight).await;
+    drained(&queue).await;
+    reference(&tight).await;
+    let stored = stored + BURST as usize * ROWS;
+    assert_eq!(fresh.clickhouse(&totals).await.trim(), expect(stored));
+    assert_eq!(fresh.clickhouse(&differ).await.trim(), "0");
+    whole(&consumer.writer(), &config, &fresh, &busy).await;
+    drop(queue);
+    consumer.stop(Instant::now() + wait).await;
+    fresh.finish().await;
+}
+
 /// One Observation definition, as an author writes it: an event and a counter when a job returns.
 const DOCUMENT: &str = r#"{"version": "0.1.0", "runtime": "python", "observations": [
   {"id": "job.done", "description": "When a job finishes", "versions": [{"definition": {

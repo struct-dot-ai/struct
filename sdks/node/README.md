@@ -220,8 +220,10 @@ two inference spans and its token usage counts twice. Don't list
 
 ### One pipeline: pass your providers to `struct.init()`
 
-By default `struct.init()` sends agent spans through its own private providers. To send them
-through your pipeline instead, pass any combination of your providers:
+By default `struct.init()` sends agent spans only to Struct, even if another tracer
+replaces OpenTelemetry's provider when modules load. Struct still uses the active
+OpenTelemetry context for parent spans. To send spans through your pipeline instead,
+pass your tracer provider:
 
 ```ts
 struct.init({
@@ -250,7 +252,16 @@ struct.init({
   only if every destination of your logger provider may receive prompts and outputs.
 - Your setup flushes and shuts down your providers; `struct.flush()` and `struct.shutdown()`
   never touch them.
-- Observations health records still go only to Struct's private logger.
+- Observation health reports use their own private logger. While your app runs,
+  the SDK can retry a failed health batch for up to 60 seconds from its first
+  attempt. For example, a recovery can still arrive after a 15-second outage
+  without delaying ordinary logs. Ordinary Struct log exports keep their
+  ten-second retry window.
+- Health delivery is best effort. A full queue (512 records or 4 MiB), a
+  longer outage or process exit can lose a report. Retries can produce
+  duplicates or arrive after a newer report. For the same health stream and
+  condition, use the highest process sequence, not the last arrival. The SDK
+  does not extend the shutdown deadline to finish retries.
 
 ### Node Observation span parenting
 
@@ -747,9 +758,9 @@ response excludes). Matches the Python SDK.
 - `npm run test:vendors` — opt-in: installs the Sentry 10 and `dd-trace` fixture (about
   87 MB) and runs the OpenTelemetry factory tests inside those hosts.
 - `npm run typecheck` — `tsc --noEmit`.
-- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers
-  and the metric exporter base. The Observations capture core is plain JavaScript in `dist/`.
-- `npm run dev` — watch the SDK on POSIX and rebundle serializers and metric bindings
+- `npm run build` — `tshy` (the dual ESM/CJS `dist/`), then bundles the OTLP serializers,
+  metric exporter base and private trace provider. The Observations capture core is plain JavaScript in `dist/`.
+- `npm run dev` — watch the SDK on POSIX and rebundle serializers, metric bindings and the private provider
   after compiler rebuilds. Run `node --experimental-transform-types scripts/dev-smoke.mjs`
   on Node 24 to check rebuilds, metric delivery and shutdown in a temporary copy.
 - `npm run test:live` — the live real-model suite: real provider SDKs

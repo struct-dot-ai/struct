@@ -1,0 +1,637 @@
+{
+  "format": "struct-api-conformance/1",
+  "cases": [
+    {
+      "name": "changes a monitor still at the updatedAt its caller read",
+      "route": "PUT /api/monitors/{monitor_id}",
+      "source": "written",
+      "keys": [],
+      "credential": "admin",
+      "stored": {
+        "monitors": [
+          {
+            "id": "m-errors",
+            "name": "Checkout errors",
+            "description": "Errors in checkout",
+            "severity": "warning",
+            "forSeconds": 0,
+            "recoveryForSeconds": 0,
+            "enabled": true,
+            "silencedUntil": null,
+            "currentState": "inactive",
+            "nextEvalAt": "2026-11-01T10:00:00Z",
+            "lastEvaluatedAt": null,
+            "labels": {},
+            "deliveryConfigs": [],
+            "notificationGroupIds": [],
+            "noDataBehavior": "ignore",
+            "noDataThresholdSeconds": 600,
+            "groupExpirySeconds": 86400,
+            "deletedAt": null,
+            "createdBy": "token:admin",
+            "updatedBy": "token:admin",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-01T10:00:00Z",
+            "failedChecksInARow": 0,
+            "lastCheckError": null,
+            "unhealthySince": null,
+            "sourceType": "condition",
+            "sourceConfig": {
+              "condition": {
+                "version": "struct-condition/1",
+                "kind": "monitor",
+                "queries": [
+                  {
+                    "name": "errors",
+                    "signal": "logs",
+                    "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                    "aggregation": "count()",
+                    "groupBy": []
+                  }
+                ],
+                "traceOperators": [],
+                "formulas": [],
+                "window": "5m",
+                "cadence": "1m",
+                "mode": "aggregate",
+                "detect": {
+                  "kind": "threshold",
+                  "on": "errors",
+                  "op": ">",
+                  "value": 10.0
+                },
+                "presentation": {
+                  "headline": "checkout logged {value} error log lines",
+                  "subject": "checkout"
+                }
+              },
+              "preset": null
+            },
+            "evaluationWindowSeconds": 300,
+            "cadenceSeconds": 60,
+            "threshold": {
+              "comparator": "gt",
+              "value": 10.0
+            },
+            "groupByKeys": []
+          }
+        ]
+      },
+      "request": {
+        "method": "PUT",
+        "path": "/api/monitors/m-errors",
+        "json": {
+          "name": "Checkout failures",
+          "expectedUpdatedAt": "2026-11-01T10:00:00Z"
+        }
+      },
+      "matchers": {
+        "/updatedAt": "datetime"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "id": "m-errors",
+          "name": "Checkout failures",
+          "description": "Errors in checkout",
+          "severity": "warning",
+          "sourceType": "condition",
+          "sourceConfig": {
+            "condition": {
+              "version": "struct-condition/1",
+              "kind": "monitor",
+              "queries": [
+                {
+                  "name": "errors",
+                  "signal": "logs",
+                  "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                  "aggregation": "count()",
+                  "groupBy": []
+                }
+              ],
+              "traceOperators": [],
+              "formulas": [],
+              "window": "5m",
+              "cadence": "1m",
+              "mode": "aggregate",
+              "detect": {
+                "kind": "threshold",
+                "on": "errors",
+                "op": ">",
+                "value": 10.0
+              },
+              "presentation": {
+                "headline": "checkout logged {value} error log lines",
+                "subject": "checkout"
+              }
+            },
+            "preset": null
+          },
+          "evaluationWindowSeconds": 300,
+          "cadenceSeconds": 60,
+          "threshold": {
+            "comparator": "gt",
+            "value": 10.0
+          },
+          "anomalyBandState": null,
+          "cardSummary": "count of log lines where service.name = 'checkout' AND severity_text = 'ERROR' over 5m > 10",
+          "kind": "logs",
+          "services": [
+            "checkout"
+          ],
+          "reviewReasons": null,
+          "forSeconds": 0,
+          "recoveryForSeconds": 0,
+          "enabled": true,
+          "silencedUntil": null,
+          "currentState": "inactive",
+          "nextEvalAt": "2026-11-01T10:00:00Z",
+          "lastEvaluatedAt": null,
+          "health": {
+            "state": "healthy",
+            "failedChecksInARow": 0,
+            "unhealthySince": null,
+            "lastError": null,
+            "fixer": null,
+            "fix": null
+          },
+          "labels": {},
+          "groupByKeys": [],
+          "deliveryConfigs": [],
+          "notificationGroupIds": [],
+          "noDataBehavior": "ignore",
+          "noDataThresholdSeconds": 600,
+          "groupExpirySeconds": 86400,
+          "createdBy": "token:admin",
+          "updatedBy": "token:admin",
+          "createdAt": "2026-11-01T10:00:00Z",
+          "updatedAt": "<datetime>"
+        }
+      }
+    },
+    {
+      "name": "reads an updatedAt without an offset as UTC",
+      "route": "PUT /api/monitors/{monitor_id}",
+      "source": "written",
+      "keys": [],
+      "credential": "admin",
+      "stored": {
+        "monitors": [
+          {
+            "id": "m-errors",
+            "name": "Checkout errors",
+            "description": "Errors in checkout",
+            "severity": "warning",
+            "forSeconds": 0,
+            "recoveryForSeconds": 0,
+            "enabled": true,
+            "silencedUntil": null,
+            "currentState": "inactive",
+            "nextEvalAt": "2026-11-01T10:00:00Z",
+            "lastEvaluatedAt": null,
+            "labels": {},
+            "deliveryConfigs": [],
+            "notificationGroupIds": [],
+            "noDataBehavior": "ignore",
+            "noDataThresholdSeconds": 600,
+            "groupExpirySeconds": 86400,
+            "deletedAt": null,
+            "createdBy": "token:admin",
+            "updatedBy": "token:admin",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-01T10:00:00Z",
+            "failedChecksInARow": 0,
+            "lastCheckError": null,
+            "unhealthySince": null,
+            "sourceType": "condition",
+            "sourceConfig": {
+              "condition": {
+                "version": "struct-condition/1",
+                "kind": "monitor",
+                "queries": [
+                  {
+                    "name": "errors",
+                    "signal": "logs",
+                    "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                    "aggregation": "count()",
+                    "groupBy": []
+                  }
+                ],
+                "traceOperators": [],
+                "formulas": [],
+                "window": "5m",
+                "cadence": "1m",
+                "mode": "aggregate",
+                "detect": {
+                  "kind": "threshold",
+                  "on": "errors",
+                  "op": ">",
+                  "value": 10.0
+                },
+                "presentation": {
+                  "headline": "checkout logged {value} error log lines",
+                  "subject": "checkout"
+                }
+              },
+              "preset": null
+            },
+            "evaluationWindowSeconds": 300,
+            "cadenceSeconds": 60,
+            "threshold": {
+              "comparator": "gt",
+              "value": 10.0
+            },
+            "groupByKeys": []
+          }
+        ]
+      },
+      "request": {
+        "method": "PUT",
+        "path": "/api/monitors/m-errors",
+        "json": {
+          "name": "Checkout failures",
+          "expectedUpdatedAt": "2026-11-01T10:00:00"
+        }
+      },
+      "matchers": {
+        "/updatedAt": "datetime"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "id": "m-errors",
+          "name": "Checkout failures",
+          "description": "Errors in checkout",
+          "severity": "warning",
+          "sourceType": "condition",
+          "sourceConfig": {
+            "condition": {
+              "version": "struct-condition/1",
+              "kind": "monitor",
+              "queries": [
+                {
+                  "name": "errors",
+                  "signal": "logs",
+                  "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                  "aggregation": "count()",
+                  "groupBy": []
+                }
+              ],
+              "traceOperators": [],
+              "formulas": [],
+              "window": "5m",
+              "cadence": "1m",
+              "mode": "aggregate",
+              "detect": {
+                "kind": "threshold",
+                "on": "errors",
+                "op": ">",
+                "value": 10.0
+              },
+              "presentation": {
+                "headline": "checkout logged {value} error log lines",
+                "subject": "checkout"
+              }
+            },
+            "preset": null
+          },
+          "evaluationWindowSeconds": 300,
+          "cadenceSeconds": 60,
+          "threshold": {
+            "comparator": "gt",
+            "value": 10.0
+          },
+          "anomalyBandState": null,
+          "cardSummary": "count of log lines where service.name = 'checkout' AND severity_text = 'ERROR' over 5m > 10",
+          "kind": "logs",
+          "services": [
+            "checkout"
+          ],
+          "reviewReasons": null,
+          "forSeconds": 0,
+          "recoveryForSeconds": 0,
+          "enabled": true,
+          "silencedUntil": null,
+          "currentState": "inactive",
+          "nextEvalAt": "2026-11-01T10:00:00Z",
+          "lastEvaluatedAt": null,
+          "health": {
+            "state": "healthy",
+            "failedChecksInARow": 0,
+            "unhealthySince": null,
+            "lastError": null,
+            "fixer": null,
+            "fix": null
+          },
+          "labels": {},
+          "groupByKeys": [],
+          "deliveryConfigs": [],
+          "notificationGroupIds": [],
+          "noDataBehavior": "ignore",
+          "noDataThresholdSeconds": 600,
+          "groupExpirySeconds": 86400,
+          "createdBy": "token:admin",
+          "updatedBy": "token:admin",
+          "createdAt": "2026-11-01T10:00:00Z",
+          "updatedAt": "<datetime>"
+        }
+      }
+    },
+    {
+      "name": "refuses a change to a monitor saved since its caller read it",
+      "route": "PUT /api/monitors/{monitor_id}",
+      "source": "written",
+      "keys": [],
+      "credential": "admin",
+      "stored": {
+        "monitors": [
+          {
+            "id": "m-errors",
+            "name": "Checkout errors",
+            "description": "Errors in checkout",
+            "severity": "warning",
+            "forSeconds": 0,
+            "recoveryForSeconds": 0,
+            "enabled": true,
+            "silencedUntil": null,
+            "currentState": "inactive",
+            "nextEvalAt": "2026-11-01T10:00:00Z",
+            "lastEvaluatedAt": null,
+            "labels": {},
+            "deliveryConfigs": [],
+            "notificationGroupIds": [],
+            "noDataBehavior": "ignore",
+            "noDataThresholdSeconds": 600,
+            "groupExpirySeconds": 86400,
+            "deletedAt": null,
+            "createdBy": "token:admin",
+            "updatedBy": "token:admin",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-01T10:00:00Z",
+            "failedChecksInARow": 0,
+            "lastCheckError": null,
+            "unhealthySince": null,
+            "sourceType": "condition",
+            "sourceConfig": {
+              "condition": {
+                "version": "struct-condition/1",
+                "kind": "monitor",
+                "queries": [
+                  {
+                    "name": "errors",
+                    "signal": "logs",
+                    "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                    "aggregation": "count()",
+                    "groupBy": []
+                  }
+                ],
+                "traceOperators": [],
+                "formulas": [],
+                "window": "5m",
+                "cadence": "1m",
+                "mode": "aggregate",
+                "detect": {
+                  "kind": "threshold",
+                  "on": "errors",
+                  "op": ">",
+                  "value": 10.0
+                },
+                "presentation": {
+                  "headline": "checkout logged {value} error log lines",
+                  "subject": "checkout"
+                }
+              },
+              "preset": null
+            },
+            "evaluationWindowSeconds": 300,
+            "cadenceSeconds": 60,
+            "threshold": {
+              "comparator": "gt",
+              "value": 10.0
+            },
+            "groupByKeys": []
+          }
+        ]
+      },
+      "request": {
+        "method": "PUT",
+        "path": "/api/monitors/m-errors",
+        "json": {
+          "name": "Checkout failures",
+          "expectedUpdatedAt": "2026-11-02T10:00:00Z"
+        }
+      },
+      "matchers": {},
+      "response": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "detail": "The monitor was changed meanwhile, so this update wasn't saved. Read it again and send the update again."
+        }
+      }
+    },
+    {
+      "name": "ends a monitor's silence",
+      "route": "DELETE /api/monitors/{monitor_id}/silence",
+      "source": "written",
+      "keys": [],
+      "credential": "admin",
+      "stored": {
+        "monitors": [
+          {
+            "id": "m-errors",
+            "name": "Checkout errors",
+            "description": "Errors in checkout",
+            "severity": "warning",
+            "forSeconds": 0,
+            "recoveryForSeconds": 0,
+            "enabled": true,
+            "silencedUntil": "2099-01-01T00:00:00Z",
+            "currentState": "inactive",
+            "nextEvalAt": "2026-11-01T10:00:00Z",
+            "lastEvaluatedAt": null,
+            "labels": {},
+            "deliveryConfigs": [],
+            "notificationGroupIds": [],
+            "noDataBehavior": "ignore",
+            "noDataThresholdSeconds": 600,
+            "groupExpirySeconds": 86400,
+            "deletedAt": null,
+            "createdBy": "token:admin",
+            "updatedBy": "token:admin",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-01T10:00:00Z",
+            "failedChecksInARow": 0,
+            "lastCheckError": null,
+            "unhealthySince": null,
+            "sourceType": "condition",
+            "sourceConfig": {
+              "condition": {
+                "version": "struct-condition/1",
+                "kind": "monitor",
+                "queries": [
+                  {
+                    "name": "errors",
+                    "signal": "logs",
+                    "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                    "aggregation": "count()",
+                    "groupBy": []
+                  }
+                ],
+                "traceOperators": [],
+                "formulas": [],
+                "window": "5m",
+                "cadence": "1m",
+                "mode": "aggregate",
+                "detect": {
+                  "kind": "threshold",
+                  "on": "errors",
+                  "op": ">",
+                  "value": 10.0
+                },
+                "presentation": {
+                  "headline": "checkout logged {value} error log lines",
+                  "subject": "checkout"
+                }
+              },
+              "preset": null
+            },
+            "evaluationWindowSeconds": 300,
+            "cadenceSeconds": 60,
+            "threshold": {
+              "comparator": "gt",
+              "value": 10.0
+            },
+            "groupByKeys": []
+          }
+        ],
+        "silences": [
+          {
+            "id": "s1",
+            "monitorId": "m-errors",
+            "silencedUntil": "2099-01-01T00:00:00Z",
+            "reason": "Maintenance",
+            "createdBy": "token:admin",
+            "createdAt": "2026-11-02T10:00:00Z",
+            "updatedAt": "2026-11-02T10:00:00Z"
+          }
+        ]
+      },
+      "request": {
+        "method": "DELETE",
+        "path": "/api/monitors/m-errors/silence"
+      },
+      "matchers": {},
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "unsilenced": true,
+          "ended": true
+        }
+      }
+    },
+    {
+      "name": "ends nothing on a monitor that was not silenced",
+      "route": "DELETE /api/monitors/{monitor_id}/silence",
+      "source": "written",
+      "keys": [],
+      "credential": "admin",
+      "stored": {
+        "monitors": [
+          {
+            "id": "m-errors",
+            "name": "Checkout errors",
+            "description": "Errors in checkout",
+            "severity": "warning",
+            "forSeconds": 0,
+            "recoveryForSeconds": 0,
+            "enabled": true,
+            "silencedUntil": null,
+            "currentState": "inactive",
+            "nextEvalAt": "2026-11-01T10:00:00Z",
+            "lastEvaluatedAt": null,
+            "labels": {},
+            "deliveryConfigs": [],
+            "notificationGroupIds": [],
+            "noDataBehavior": "ignore",
+            "noDataThresholdSeconds": 600,
+            "groupExpirySeconds": 86400,
+            "deletedAt": null,
+            "createdBy": "token:admin",
+            "updatedBy": "token:admin",
+            "createdAt": "2026-11-01T10:00:00Z",
+            "updatedAt": "2026-11-01T10:00:00Z",
+            "failedChecksInARow": 0,
+            "lastCheckError": null,
+            "unhealthySince": null,
+            "sourceType": "condition",
+            "sourceConfig": {
+              "condition": {
+                "version": "struct-condition/1",
+                "kind": "monitor",
+                "queries": [
+                  {
+                    "name": "errors",
+                    "signal": "logs",
+                    "filter": "service.name = 'checkout' AND severity_text = 'ERROR'",
+                    "aggregation": "count()",
+                    "groupBy": []
+                  }
+                ],
+                "traceOperators": [],
+                "formulas": [],
+                "window": "5m",
+                "cadence": "1m",
+                "mode": "aggregate",
+                "detect": {
+                  "kind": "threshold",
+                  "on": "errors",
+                  "op": ">",
+                  "value": 10.0
+                },
+                "presentation": {
+                  "headline": "checkout logged {value} error log lines",
+                  "subject": "checkout"
+                }
+              },
+              "preset": null
+            },
+            "evaluationWindowSeconds": 300,
+            "cadenceSeconds": 60,
+            "threshold": {
+              "comparator": "gt",
+              "value": 10.0
+            },
+            "groupByKeys": []
+          }
+        ]
+      },
+      "request": {
+        "method": "DELETE",
+        "path": "/api/monitors/m-errors/silence"
+      },
+      "matchers": {},
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "json": {
+          "unsilenced": true,
+          "ended": false
+        }
+      }
+    }
+  ]
+}

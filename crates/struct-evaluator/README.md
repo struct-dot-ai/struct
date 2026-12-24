@@ -37,6 +37,7 @@ From the environment (`src/settings.rs` lists each variable with its default):
 | `STRUCT_WEB_URL` | none: alerts carry no links |
 | `STRUCT_WEBHOOK_CA_FILE`, `STRUCT_WEBHOOK_ALLOWED_NETWORKS` | none: public receivers with public certificates only |
 | `STRUCT_SLACK_API_URL` | `https://slack.com/api/` |
+| `STRUCT_SLACK_CHART_FONT` | `/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf`: the alert card chart's font; without it, cards have no chart |
 
 No cache, queue or service token is needed. `STRUCT_KAFKA_BROKERS` is accepted, but the consumer
 lag is not read yet: the lag is assumed.
@@ -53,8 +54,15 @@ API v2 events with its routing key, one receiver per key. Each receiver reached 
 when a reminder is due.
 
 A Slack receiver gets Struct's alert card where the hosted service would post one and this release
-has it: a firing of the threshold family on a condition monitor whose groups don't roll up into one
-card. The delivery's sender runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
+has it: a firing of the threshold family on a condition monitor, or on a monitor made from one of
+the installation's templates, whose card is worded with the template's display name from the API's
+template catalog. A monitor with a `groupBy` gets one card in each channel for its groups, the
+hosted service's roll-up: the first group's page posts it, a later group's joins it (the card then
+reads as several groups, with their series read from the API's monitor chart), and the last
+group's all-clear closes it; the card spaces and counts its own reminders. A firing of an anomaly
+monitor gets the hosted service's unusual-value card: worded from the firing's facts, against the
+band the monitor learned. The delivery's sender
+runs the card's life with `struct-alerts` (`src/delivery/cards.rs`): it
 posts the card on the page; at each reminder the checks offer, it edits the card with the current
 value and replies in its thread when the reminder is this receiver's (its interval passed) or the
 value got worse; and it closes the card in place on the all-clear, except for a monitor deleted or
@@ -64,8 +72,18 @@ replied with, as when its edit failed, only edits the card when it is tried agai
 statements, so a restart in the middle of a life goes on with the same card. A firing whose row the
 card can't read sends its Slack receivers nothing: their sends fail and are tried again. Each card
 send, and each failed edit between reminders, is logged as a plain send is (`alert delivered`,
-`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no chart and no mute
-menu, and without `STRUCT_WEB_URL` no **Open in Struct** button. Every other Slack
+`alert not delivered`, with `card="send"` or `card="refresh"`). The card has no mute menu unless
+its destination holds its Slack app's signing secret (`config.signing_secret`). Then
+`src/delivery/clicks.rs` (`CardClicks`, which `struct-server` serves at
+`POST /webhook/slack/interactivity`) takes the menu's clicks: each signed with that secret within
+five minutes, as Slack signs them, and acting only on the card stored on the firing for that
+destination's channel, through the card's change under its lease. Without `STRUCT_WEB_URL` the card
+has no **Open in Struct** button. It has the hosted service's trend chart when
+the chart font loads and the destination's bot token has the `files:write` and `files:read` scopes
+(asked of Slack's `auth.test`, remembered for ten minutes): the chart is drawn by `struct-alerts-png`,
+uploaded as a file shared nowhere, and edited into the card once Slack can show it, within the
+hosted service's 10-second chart budget. Otherwise the card reads as it did without charts, and
+that is logged once. Every other Slack
 alert is the plain message, and so are the reminders and the all-clear of a firing whose plain
 message began a thread before (`evaluation_details.slack_threads`).
 
@@ -121,19 +139,19 @@ deleted group's all-clear, and a held ledger row ending the attempt by its lease
 
 `tests/cards_pg.rs` runs the alert card through the native sender on PostgreSQL against the
 stand-in Slack, each delivery by a sender of its own as after a restart: a threshold card posted,
-worse, reminded, edited and closed; a firing paged as the plain message before keeping it; alerts
-that keep the plain message (an anomaly and a forecast among them); each Slack failure the card
-tells apart (`ok: false` for a channel the app left, a channel gone, a refused token, a deleted
-message; a 429 with `Retry-After`; a 5xx; a timeout) failing the delivery with the card kept; a
-reminder whose edit fails, replied once, its next attempt only editing the card; the log lines of a
-failed send and a failed refresh; and a sender that dies between Slack taking the post and the
-card's state being stored. `tests/cards_replay_pg.rs` replays the hosted service's recorded
-threshold lives (`struct-alerts`' `tests/golden/cards.jsonl`) through the native sender and compares
-the Slack calls of each step Python made as a card with Python's (a step Python sent as the plain
-message only for something sent that isn't a card); a life that differs is named in the test with
-what it differs in, and the stored card state and each delivery's outcome aren't compared.
-`STRUCT_CARDS_REPLAY_REPORT=<file>` writes what it compared. Both take `STRUCT_EVALUATOR_TEST_POSTGRES_URL`, as `tests/sender_pg.rs` does, and run with
-`-- --ignored`.
+worse, reminded, edited and closed; a firing paged as the plain message before keeping it; an
+anomaly card posted and closed; alerts that keep the plain message (a forecast among them); each
+Slack failure the card tells apart (`ok: false` for a channel the app left, a channel gone, a
+refused token, a deleted message; a 429 with `Retry-After`; a 5xx; a timeout) failing the delivery
+with the card kept; a reminder whose edit fails, replied once, its next attempt only editing the
+card; the log lines of a failed send and a failed refresh; and a sender that dies between Slack
+taking the post and the card's state being stored. `tests/cards_replay_pg.rs` replays the hosted
+service's recorded threshold lives (`struct-alerts`' `tests/golden/cards.jsonl`) through the native
+sender and compares the Slack calls of each step Python made as a card with Python's (a step Python
+sent as the plain message only for something sent that isn't a card); a life that differs is named
+in the test with what it differs in, and the stored card state and each delivery's outcome aren't
+compared. `STRUCT_CARDS_REPLAY_REPORT=<file>` writes what it compared. Both take
+`STRUCT_EVALUATOR_TEST_POSTGRES_URL`, as `tests/sender_pg.rs` does, and run with `-- --ignored`.
 
 `tests/end_to_end.rs` runs the evaluator in-process on real databases (its header says how): a
 monitor that pages and clears through a signed webhook, and an all-clear the API's monitor store

@@ -177,12 +177,6 @@ struct Retry<J> {
     jitter: J,
 }
 
-impl Retry<fn() -> f64> {
-    fn since(started: Instant) -> Self {
-        Self::sampling(started, jitter)
-    }
-}
-
 impl<J: FnMut() -> f64> Retry<J> {
     fn sampling(started: Instant, jitter: J) -> Self {
         Self {
@@ -318,28 +312,34 @@ impl<K: Ord> Totals<K> {
 
 /// The retrying writer. With `pace`, a refused record's dead letter: every attempt takes one of
 /// the current minute's letters for its reason, waiting for the next minute when they are spent,
-/// so retries are paced like new letters and an admitted letter is never dropped.
+/// so retries are paced like new letters and an admitted letter is never dropped. Its waits, for
+/// an attempt, a backoff or the allowance, count on the batch's `stall` clock.
 async fn paced_write<C, N: Counts<C>, F: Future<Output = Result<(), String>>>(
-    started: Instant,
+    stall: &mut Stall,
     what: &str,
     context: &C,
     mut attempt: impl FnMut() -> F,
     pace: Option<(&Shared<'_, N>, &'static str)>,
 ) {
-    let mut retry = Retry::since(started);
+    let mut wait = settings::BACKOFF_FIRST;
     loop {
         if let Some((counts, reason)) = pace {
             while !counts.with(|counts| counts.admit(minute_now(), context, reason)) {
-                tokio::time::sleep(until_next_minute()).await;
+                stall
+                    .alerting(what, tokio::time::sleep(until_next_minute()))
+                    .await;
             }
         }
-        match attempt().await {
+        match stall.alerting(what, attempt()).await {
             Ok(()) => return,
             Err(error) => {
-                let wait = retry.failed(what, &error);
+                stall.failed(what, &error);
                 // Not held across the wait, so the loop's future stays `Send`.
                 drop(error);
-                tokio::time::sleep(wait).await;
+                stall
+                    .alerting(what, tokio::time::sleep(wait.mul_f64(jitter())))
+                    .await;
+                wait = (wait * 2).min(settings::BACKOFF_CAP);
             }
         }
     }
@@ -372,40 +372,84 @@ pub fn minute_now() -> u64 {
 
 type Outcome = std::pin::Pin<Box<dyn Future<Output = (Item, bool)> + Send>>;
 
-/// Deliveries not yet acknowledged. A failed delivery hands back a copy of its message; each is
-/// taken and dropped as soon as it completes, also while a send waits for queue space, so
-/// failures during an outage never hold payloads beyond the sink's own queue bound.
-struct Pending {
-    deliveries: FuturesUnordered<Outcome>,
-    failed: Vec<Item>,
-    /// When the batch's writing began, for the stall alert.
-    started: Instant,
-    next_alert: Instant,
+/// One batch's stall alert across all of its writing: the typed inserts, its OTLP requests and its
+/// dead letters, including waits for queue space. Once the writing has waited past
+/// [`settings::ALERT_AFTER`], a wait is logged at ERROR at most every [`settings::BACKOFF_CAP`].
+struct Stall {
+    /// When the batch's writing began, and the next alert, on the runtime's clock.
+    began: tokio::time::Instant,
+    next_alert: tokio::time::Instant,
 }
 
-impl Pending {
-    /// Deliveries of a batch whose writing began at `started`: the stall alert counts from then,
-    /// across the typed inserts before them too.
+impl Stall {
     fn since(started: Instant) -> Self {
+        let began = tokio::time::Instant::from_std(started);
         Self {
-            deliveries: FuturesUnordered::new(),
-            failed: Vec::new(),
-            started,
-            next_alert: started + settings::ALERT_AFTER,
+            began,
+            next_alert: began + settings::ALERT_AFTER,
         }
     }
 
-    /// Log the stall at ERROR, at most every [`settings::BACKOFF_CAP`], once the batch's writing
-    /// has waited past [`settings::ALERT_AFTER`].
-    fn waiting(&mut self, what: &str) {
-        let now = Instant::now();
+    /// `future`'s output. Each time the wait for it passes the next alert, the stall is logged.
+    async fn alerting<F: Future>(&mut self, what: &str, future: F) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        loop {
+            match tokio::time::timeout_at(self.next_alert, future.as_mut()).await {
+                Ok(output) => return output,
+                Err(_) => self.waiting(what),
+            }
+        }
+    }
+
+    /// A failed write: logged at ERROR with its error if an alert is due, or else at WARN.
+    fn failed(&mut self, what: &str, error: &dyn std::fmt::Display) {
+        let now = tokio::time::Instant::now();
         if now >= self.next_alert {
             tracing::error!(
-                waited_s = self.started.elapsed().as_secs(),
+                waited_s = now.duration_since(self.began).as_secs(),
+                %error,
+                "Observation consumer stalled: {what}"
+            );
+            self.next_alert = now + settings::BACKOFF_CAP;
+        } else {
+            tracing::warn!(%error, "Observation consumer retrying: {what}");
+        }
+    }
+
+    /// Log the stall at ERROR if the next alert is due.
+    fn waiting(&mut self, what: &str) {
+        let now = tokio::time::Instant::now();
+        if now >= self.next_alert {
+            tracing::error!(
+                waited_s = now.duration_since(self.began).as_secs(),
                 "Observation consumer stalled: {what}"
             );
             self.next_alert = now + settings::BACKOFF_CAP;
         }
+    }
+}
+
+/// Deliveries not yet acknowledged. A failed delivery hands back a copy of its message; each is
+/// taken and dropped as soon as it completes, also while a send waits for queue space, so
+/// failures during an outage never hold payloads beyond the sink's own queue bound.
+struct Pending<'s> {
+    deliveries: FuturesUnordered<Outcome>,
+    failed: Vec<Item>,
+    stall: &'s mut Stall,
+}
+
+impl<'s> Pending<'s> {
+    /// Deliveries of a batch whose writing `stall` alerts on.
+    fn new(stall: &'s mut Stall) -> Self {
+        Self {
+            deliveries: FuturesUnordered::new(),
+            failed: Vec::new(),
+            stall,
+        }
+    }
+
+    fn waiting(&mut self, what: &str) {
+        self.stall.waiting(what);
     }
 
     fn push(&mut self, item: Item, delivery: impl Future<Output = bool> + Send + 'static) {
@@ -422,14 +466,20 @@ impl Pending {
         }
     }
 
-    /// Wait for every delivery; the items that were not acknowledged.
+    /// Wait for every delivery; the items that were not acknowledged. A wait past
+    /// [`settings::ALERT_AFTER`] is logged at ERROR, however few deliveries remain.
     async fn finish(mut self) -> Vec<Item> {
-        while let Some((item, delivered)) = self.deliveries.next().await {
-            if !delivered {
-                self.failed.push(item);
+        loop {
+            match tokio::time::timeout_at(self.stall.next_alert, self.deliveries.next()).await {
+                Ok(Some((item, delivered))) => {
+                    if !delivered {
+                        self.failed.push(item);
+                    }
+                }
+                Ok(None) => return self.failed,
+                Err(_) => self.waiting("writes not acknowledged"),
             }
         }
-        self.failed
     }
 }
 
@@ -438,7 +488,7 @@ impl Pending {
 /// envelope and takes completed deliveries.
 async fn enqueue<D>(
     mut submit: impl FnMut() -> Result<D, Refused>,
-    pending: &mut Pending,
+    pending: &mut Pending<'_>,
 ) -> Result<D, ()> {
     loop {
         // Completed deliveries are taken before every send, so a failure's returned copy never
@@ -455,23 +505,38 @@ async fn enqueue<D>(
     }
 }
 
-/// Write everything one batch produced, then return for it to be acknowledged. Each request and
-/// dead letter is built only when it is written, and the rate bound is applied to each letter at
-/// the moment it is written.
+/// What [`deliver`] writes of a batch: its OTLP requests, or its dead letters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Requests,
+    Letters,
+}
+
+/// Write one part of what a batch produced, and return once all of it is acknowledged. Each
+/// request and dead letter is built only when it is written, and the rate bound is applied to each
+/// letter at the moment it is written.
 async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
     otlp: &Otlp<'_, O>,
     dead_letters: &L,
     context: &C,
     processed: &Processed<'_>,
     counts: &Shared<'_, N>,
-    started: Instant,
+    stall: &mut Stall,
+    part: Part,
 ) {
-    let mut items: Vec<Item> = (0..processed.request_count()).map(Item::Request).collect();
-    items.extend((0..processed.point_request_count()).map(Item::PointRequest));
-    if processed.deferred_metrics || processed.metrics.is_some() {
-        items.push(Item::Metrics);
+    let mut items: Vec<Item> = Vec::new();
+    if part == Part::Requests {
+        items.extend((0..processed.request_count()).map(Item::Request));
+        items.extend((0..processed.point_request_count()).map(Item::PointRequest));
+        if processed.deferred_metrics || processed.metrics.is_some() {
+            items.push(Item::Metrics);
+        }
     }
-    let mut pending = Pending::since(started);
+    let letters: &[Letter] = match part {
+        Part::Requests => &[],
+        Part::Letters => &processed.letters,
+    };
+    let mut pending = Pending::new(&mut *stall);
     let mut failed = Vec::new();
     for item in items {
         match send_otlp(otlp, context, processed, item, &mut pending).await {
@@ -479,7 +544,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
             Err(()) => failed.push(item),
         }
     }
-    for &letter in &processed.letters {
+    for &letter in letters {
         // A parked batch is never dropped; the bound is for refused records.
         let admitted = minute_now();
         if !letter.parked && !counts.with(|counts| counts.admit(admitted, context, letter.reason)) {
@@ -501,10 +566,9 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
             Err(()) => failed.push(item),
         }
     }
-    let started = pending.started;
     failed.extend(pending.finish().await);
-    // Anything not acknowledged is built again and written with the retrying writer, whose
-    // stall alert counts from when this batch's writing began.
+    // Anything not acknowledged is built again and written with the retrying writer, on the
+    // batch's stall clock.
     for item in failed {
         match item {
             Item::Letter(letter) => {
@@ -514,7 +578,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                 let pace = (!letter.parked).then_some((counts, letter.reason));
                 let what = format!("write to {}", dead_letters.name());
                 paced_write(
-                    started,
+                    stall,
                     &what,
                     context,
                     || dead_letters.write_once(context, &built),
@@ -528,7 +592,7 @@ async fn deliver<C, O: OtlpSink<C>, L: DeadLetterSink<C>, N: Counts<C>>(
                 };
                 let what = format!("write to {}", otlp.sink.name(request.signal));
                 paced_write::<C, N, _>(
-                    started,
+                    stall,
                     &what,
                     context,
                     || {
@@ -581,8 +645,8 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
             }
         }
     }
-    let event_columns = typed::columns(prefix.columns, &typed::EVENT_COLUMNS);
-    let span_columns = typed::columns(prefix.columns, &typed::SPAN_COLUMNS);
+    let event_columns = typed::columns(prefix.columns, processed.event_columns());
+    let span_columns = typed::columns(prefix.columns, processed.span_columns());
     let (event_columns, span_columns) = (&event_columns, &span_columns);
     let spans = (0..processed.span_insert_count()).map(|index| {
         until_ok_since(started, "insert into observation_spans", move || {
@@ -630,8 +694,8 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
             rows.held = Some(held);
             combiner.write(event_columns, rows).await
         } else {
-            let (seed, positions) = processed.event_identity();
-            combiner.claim_separate(seed, positions, held).await
+            let (seed, positions, times) = processed.event_identity();
+            combiner.claim_separate(seed, positions, times, held).await
         };
         if let combine::Written::Separately(recovery) = written {
             let inserted = write_missing(
@@ -662,7 +726,7 @@ async fn write_missing(
     let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
     let mut stored = until_ok_since(started, "read stored positions", || {
-        combiner.stored_positions(clickhouse, seed)
+        combiner.stored_positions(clickhouse, seed, &recovery.times)
     })
     .await;
     let mut remaining = recovery.positions.as_slice();
@@ -678,14 +742,45 @@ async fn write_missing(
                 started,
                 "insert into observation_events (missing rows)",
                 || async move {
-                    let attempt = body.clone().into();
-                    let send = clickhouse.insert_held(typed::EVENTS, columns, attempt);
-                    let result = combine::send_events(clickhouse, send).await;
+                    // The attempt runs to its end in a task of its own, holding the seed and its
+                    // bytes, even if this repair's caller is cancelled: no other writer takes the
+                    // seed and reads its positions while this insert can still commit.
+                    let attempt: reqwest::Body = body.clone().into();
+                    let (writer, keep) = (clickhouse.clone(), recovery.keep());
+                    let owned: Vec<(String, String)> = columns
+                        .iter()
+                        .map(|(name, kind)| (name.to_string(), kind.to_string()))
+                        .collect();
+                    let result = tokio::spawn(async move {
+                        let columns: Vec<(&str, &str)> = owned
+                            .iter()
+                            .map(|(name, kind)| (name.as_str(), kind.as_str()))
+                            .collect();
+                        let send = |sending: Arc<combine::Attempt>| {
+                            let (writer, columns) = (&writer, &columns);
+                            async move {
+                                writer
+                                    .insert_direct_as(
+                                        Some(&sending),
+                                        typed::EVENTS,
+                                        columns,
+                                        false,
+                                        attempt,
+                                    )
+                                    .await
+                            }
+                        };
+                        let result = combine::send_events(&writer, keep.taken(), send).await;
+                        drop(keep);
+                        result
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(format!("repair insert task: {error}")));
                     let Err(error) = result else {
                         return Ok(None);
                     };
                     let saved = until_ok_since(started, "verify repaired positions", || {
-                        combiner.stored_positions(clickhouse, seed)
+                        combiner.stored_positions(clickhouse, seed, &recovery.times)
                     })
                     .await;
                     if positions.iter().all(|p| saved.contains(p)) {
@@ -823,7 +918,7 @@ async fn send_otlp<C, O: OtlpSink<C>>(
     context: &C,
     processed: &Processed<'_>,
     item: Item,
-    pending: &mut Pending,
+    pending: &mut Pending<'_>,
 ) -> Result<O::Delivery, ()> {
     let request = otlp.build(processed, item).await.ok_or(())?;
     enqueue(
@@ -859,6 +954,7 @@ pub async fn run<S, D, O, L, N>(
         counts,
         typed,
         Window::default(),
+        usize::MAX,
         stop,
     )
     .await;
@@ -904,7 +1000,16 @@ impl<B: Batch> Lane<B> {
     }
 }
 
-/// [`run`], keeping up to `window` batches in flight.
+/// [`run`], keeping up to `window` batches in flight, and the unpacked copies of the batches being
+/// processed and written within `unpacked_bytes` across the process.
+///
+/// Each batch reserves [`process::unpacked_charge`] before it is decoded (the larger of 12 times its
+/// packed size, what framing it allocates, and 640 bytes a record or span contribution plus 32 a
+/// value, plus 4 KiB), keeps it through its typed inserts and OTLP requests and their retries,
+/// then keeps only [`process::Processed::letters_charge`] while its dead letters are written, and
+/// gives that back once they are written or the batch is dropped (a stop, say). A batch over
+/// the bound reserves all of it. While a batch waits for room it keeps its place in its source, so
+/// a source that bounds what it holds (the in-process queue) fills, and turns new batches away.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_window<'s, S, D, O, L, N>(
     source: &'s S,
@@ -914,6 +1019,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     counts: &mut N,
     typed: &TypedWriter,
     window: Window,
+    unpacked_bytes: usize,
     stop: impl Future<Output = ()>,
 ) where
     S: BatchSource,
@@ -928,7 +1034,10 @@ pub async fn run_window<'s, S, D, O, L, N>(
             .then(|| Semaphore::new(collector::REQUESTS_IN_FLIGHT)),
     };
     let counts = Shared(Mutex::new(counts));
-    let definitions = DefinitionBound::new(settings::DEFINITION_BYTES_IN_FLIGHT);
+    let bounds = Bounds {
+        definitions: ByteBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
+        unpacked: ByteBound::new(unpacked_bytes),
+    };
     let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
     let mut in_flight = FuturesUnordered::new();
     // A batch taken that could not start or be set aside: no other batch is taken until it starts.
@@ -939,7 +1048,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
     // A stop starts nothing more; the source's end still writes every batch it handed out.
     let mut stopping = false;
     let mut read_paused_until: Option<tokio::time::Instant> = None;
-    let mut last_totals = Instant::now();
+    let mut last_totals = tokio::time::Instant::now();
     let mut stop = std::pin::pin!(stop);
     loop {
         // A stop that arrived meanwhile (during an acknowledgement, say: a Kafka commit runs then)
@@ -964,7 +1073,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         dead_letters,
                         &counts,
                         typed,
-                        &definitions,
+                        &bounds,
                         batch,
                         (partition, taken),
                     ));
@@ -985,7 +1094,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         dead_letters,
                         &counts,
                         typed,
-                        &definitions,
+                        &bounds,
                         batch,
                         (partition, taken),
                     ));
@@ -1012,7 +1121,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 return;
             }
         }
-        let next_totals = tokio::time::Instant::from_std(last_totals + settings::TOTALS_INTERVAL);
+        let next_totals = last_totals + settings::TOTALS_INTERVAL;
         let read_paused = read_paused_until.is_some();
         tokio::select! {
             biased;
@@ -1043,7 +1152,7 @@ pub async fn run_window<'s, S, D, O, L, N>(
             // An idle source still logs the last batches' totals on time.
             () = tokio::time::sleep_until(next_totals) => {
                 counts.with(|counts| counts.log_and_clear());
-                last_totals = Instant::now();
+                last_totals = tokio::time::Instant::now();
             }
             () = tokio::time::sleep_until(read_paused_until.unwrap_or_else(tokio::time::Instant::now)), if read_paused => {
                 read_paused_until = None;
@@ -1072,14 +1181,21 @@ fn stop_ending(nothing_in_flight: bool) -> &'static str {
     }
 }
 
-/// Room for the definitions of the batches in flight ([`settings::DEFINITION_BYTES_IN_FLIGHT`]),
-/// counted in KiB.
-pub struct DefinitionBound {
+/// What the batches in flight across one process hold at once.
+struct Bounds {
+    /// Definitions' canonical bytes: [`settings::DEFINITION_BYTES_IN_FLIGHT`].
+    definitions: ByteBound,
+    /// Unpacked copies of batches being processed and written.
+    unpacked: ByteBound,
+}
+
+/// Room for what the batches in flight hold (definitions, unpacked copies), counted in KiB.
+pub struct ByteBound {
     kib: tokio::sync::Semaphore,
     total: u32,
 }
 
-impl DefinitionBound {
+impl ByteBound {
     pub fn new(bytes: usize) -> Self {
         let total = u32::try_from(bytes.div_ceil(1024).max(1)).unwrap_or(u32::MAX);
         Self {
@@ -1105,16 +1221,16 @@ impl DefinitionBound {
     }
 }
 
-/// Room held in a [`DefinitionBound`], released when dropped.
+/// Room held in a [`ByteBound`], released when dropped.
 pub struct Held<'b> {
-    bound: &'b DefinitionBound,
+    bound: &'b ByteBound,
     kib: u32,
 }
 
 impl Held<'_> {
     /// Keep only `bytes` of the room held, releasing the rest now.
     pub fn keep(&mut self, bytes: usize) {
-        let keep = DefinitionBound::kib(bytes, self.bound.total).min(self.kib);
+        let keep = ByteBound::kib(bytes, self.bound.total).min(self.kib);
         self.bound.kib.add_permits((self.kib - keep) as usize);
         self.kib = keep;
     }
@@ -1134,7 +1250,7 @@ async fn written<B, D, O, L, N>(
     dead_letters: &L,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
-    definitions: &DefinitionBound,
+    bounds: &Bounds,
     batch: B,
     place: (u64, u64),
 ) -> ((u64, u64), B)
@@ -1153,7 +1269,7 @@ where
             &batch,
             counts,
             typed,
-            definitions,
+            bounds,
         )
         .await;
     }
@@ -1168,7 +1284,7 @@ async fn handle<B, D, O, L, N>(
     batch: &B,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
-    definitions: &DefinitionBound,
+    bounds: &Bounds,
 ) where
     B: Batch,
     D: Deployment<Context = B::Context>,
@@ -1178,11 +1294,25 @@ async fn handle<B, D, O, L, N>(
 {
     let context = batch.context();
     let payload = batch.payload();
+    // Reserved before the definitions' room, as every batch does, so no two wait on each other;
+    // given back when the batch is written, or when this future is dropped. Framing the batch to
+    // count its records happens within the size's share, which is given back before the batch
+    // waits for its whole charge: a batch never holds room while it waits for more.
+    let mut unpacked = {
+        let framing = bounds
+            .unpacked
+            .reserve(process::framing_charge(payload))
+            .await;
+        let charge = process::unpacked_charge(payload);
+        drop(framing);
+        bounds.unpacked.reserve(charge).await
+    };
     let ids = process::encoding_ids(payload);
     // Each attempt reserves room for the largest definitions the IDs could name, and keeps only
     // what they weigh once read; a failed attempt releases it before its backoff.
     let (verdict, _held) = until_ok("definition lookup", || async {
-        let mut held = definitions
+        let mut held = bounds
+            .definitions
             .reserve(ids.len() * struct_observation_codec::MAX_DEFINITION_BYTES)
             .await;
         let verdict = deployment.resolve(context, &ids).await?;
@@ -1196,7 +1326,7 @@ async fn handle<B, D, O, L, N>(
         Ok::<_, LookupFailed>((verdict, held))
     })
     .await;
-    let processed = match verdict {
+    let mut processed = match verdict {
         Verdict::Check(definitions) => process::process_for_delivery(
             payload,
             batch.origin(),
@@ -1210,13 +1340,57 @@ async fn handle<B, D, O, L, N>(
     // One stall clock for the whole batch's writing: the typed inserts and the deliveries.
     let started = Instant::now();
     write_typed(typed, &processed, started).await;
-    deliver(otlp, dead_letters, context, &processed, counts, started).await;
+    let mut stall = Stall::since(started);
+    let parts = (otlp, dead_letters, context, counts);
+    deliver(
+        parts.0,
+        parts.1,
+        parts.2,
+        &processed,
+        parts.3,
+        &mut stall,
+        Part::Requests,
+    )
+    .await;
+    // Written and handed on: the batch keeps only what its dead letters are built from, so a
+    // batch of refused records waiting on them does not hold back the batches behind it.
+    processed.release_decoded();
+    unpacked.keep(processed.letters_charge());
+    deliver(
+        parts.0,
+        parts.1,
+        parts.2,
+        &processed,
+        parts.3,
+        &mut stall,
+        Part::Letters,
+    )
+    .await;
     counts.with(|counts| counts.add(context, &processed));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn room_comes_back_when_a_holder_is_dropped_and_a_cancelled_wait_takes_none() {
+        let bound = ByteBound::new(4 * 1024);
+        let held = bound.reserve(3 * 1024).now_or_never().unwrap();
+        // No room for 2 KiB beside 3: the wait is pending, then cancelled.
+        let mut waiting = Box::pin(bound.reserve(2 * 1024));
+        assert!((&mut waiting).now_or_never().is_none());
+        drop(waiting);
+        // The cancelled wait took nothing: 1 KiB is still free, and 4 once the holder is gone.
+        drop(bound.reserve(1024).now_or_never().unwrap());
+        assert!(bound.reserve(2 * 1024).now_or_never().is_none());
+        drop(held);
+        let all = bound.reserve(4 * 1024).now_or_never().unwrap();
+        // A reservation over the bound takes all of it, and waits for all of it.
+        assert!(bound.reserve(64 * 1024).now_or_never().is_none());
+        drop(all);
+        drop(bound.reserve(64 * 1024).now_or_never().unwrap());
+    }
 
     #[test]
     fn dead_letters_are_bounded_per_key_and_reason_per_minute() {

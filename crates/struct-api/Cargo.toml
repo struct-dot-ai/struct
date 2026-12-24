@@ -26,6 +26,8 @@ uuid = { version = "1", features = ["v4"] }
 # system's random generator for every new secret.
 ring = "0.17"
 base64 = "0.22"
+# Argon2id, for the stored hash of every account password.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 # The SIL compiler, for Observation drafts and publication. Outside this directory until the
 # existing crates move in.
 sil-core = { path = "../sil-core" }

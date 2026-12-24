@@ -421,6 +421,7 @@ fn admin() -> Publisher {
         actor: ObservationActor::key("admin"),
         key_id: "admin".into(),
         api_key: false,
+        restriction: None,
     }
 }
 
