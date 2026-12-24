@@ -395,7 +395,7 @@ it.each<[string, string[], number, string[]]>([
   const started = performance.now();
   await sdk.shutdown(4_000);
   expect(performance.now() - started).toBeLessThan(4_300);
-  // Spans don't wait for the captured events.
+  // Captured events that hold things up leave time for spans.
   expect(ingest.to('/v1/traces')).toHaveLength(delay > 0 ? 1 : 0);
   const logs = ingest.to('/v1/logs').flatMap((request) => itemsOf(decodeLogs(request.body)));
   expect(logs.map(({ attributes }) => `${attributes['struct.observations.reason']} ${attributes['struct.observations.code']}`)).toEqual(reports);

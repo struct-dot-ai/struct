@@ -345,10 +345,10 @@ Observation that lost records as `capacity_rejected`, with the reason as its cod
 metric point on every Observation that records the metric. The condition recovers five minutes after
 the last loss.
 
-At shutdown, send captures alongside ordinary spans and logs. Keep the last quarter of the time, one
-second at most, to report each Observation that still has records unsent as `shutdown_abandoned`. Go on
-sending until the deadline, and report a recovery if they all arrive. Don't count these records: no
-batch follows to carry the count.
+At shutdown, wait for captures first, but leave the last quarter of the time, one second at most, to
+logs, spans and a report. Report each Observation that still has records unsent as
+`shutdown_abandoned`. Go on sending them until the deadline, and report a recovery if they all arrive.
+Don't count these records: no batch follows to carry the count.
 
 See the tests `sends 512 waiting events without the tick, and leaves fewer to it`,
 `sends a slow server fewer, larger batches`,
