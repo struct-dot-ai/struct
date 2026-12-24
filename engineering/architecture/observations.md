@@ -378,11 +378,14 @@ fresher batch started. A batch arriving after an idle spell gets the whole wait.
 
 Ingest keys each batch's record by its seed, so a batch sent again lands on the partition that read
 it first. When partitions are assigned to a consumer, after a restart, a scale change or another
-consumer's death, batches another consumer stored can reach this one. For the 300 s retention
-interval after each assignment, its writer checks each group's seeds it does not remember against
-the table before combining them, as once its memory overflows. Nothing is checked until an
-assignment. In an ordinary revocation, before a rebalance takes partitions from a consumer, that
-consumer starts no events insert for their batches, ends the batches' writing without
+consumer's death, batches another consumer stored can reach this one. For batches received from
+the source within 300 s of each assignment, the writer checks unfamiliar seeds against the table
+before combining them, even if the batch waits for room, definitions, catalog writes or a group
+past that interval. The group's own wait still starts when the writer gets its rows. This
+handover check starts only on assignment.
+
+In an ordinary revocation, before a rebalance takes partitions from a consumer, that consumer
+starts no events insert for their batches, ends the batches' writing without
 acknowledging them, and holds the rebalance until every insert it already sent for them has
 settled. Kafka gives the partitions to another consumer only then, so that consumer's check finds
 what the first stored. An insert counts as sent from when it holds its insert permit: it checks
@@ -468,6 +471,7 @@ For shared writers, see `writers_sharing_seeds_store_a_batch_sent_to_both_once`,
 `sharing_and_a_clones_first_use_never_leave_the_seeds_unasked`,
 `sharing_is_refused_without_combining_or_twice_and_keeps_the_first_provider`,
 `after_a_handover_a_batch_another_writer_stored_is_not_inserted_again`,
+`a_handover_checks_batches_received_in_time_even_after_definitions_and_catalogs_stall`,
 `a_group_closes_once_one_partitions_share_is_full`,
 `a_window_filled_exactly_by_count_inserts_the_group_at_once`,
 `a_window_filled_exactly_by_bytes_inserts_the_group_at_once`,

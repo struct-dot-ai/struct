@@ -1603,6 +1603,85 @@ async fn after_a_handover_a_batch_another_writer_stored_is_not_inserted_again() 
     within(task).await.unwrap();
 }
 
+#[tokio::test]
+async fn a_handover_checks_batches_received_in_time_even_after_definitions_and_catalogs_stall() {
+    use struct_observations::combine::Written;
+    use struct_observations::definitions::{Lookup, LookupFailed};
+    use struct_observations::typed::EVENT_COLUMNS;
+    use tokio::time::{advance, pause, resume};
+
+    struct SlowLookup(MemoryEncodings);
+
+    impl Lookup for SlowLookup {
+        async fn lookup(&self, ids: &[[u8; 32]]) -> Result<Vec<([u8; 32], String)>, LookupFailed> {
+            pause();
+            advance(Combine::OPEN_SOURCE.retain + Duration::from_secs(1)).await;
+            resume();
+            self.0.lookup(ids).await
+        }
+    }
+
+    let (stand, endpoint) = stand().await;
+    let writer = Arc::new(TypedWriter {
+        clickhouse: warmed(&endpoint, waiting(Duration::from_millis(100))).await,
+        catalogs: CatalogCache::default(),
+    });
+    *stand.older_seeds.lock().unwrap() = vec![hex::encode_upper([2u8; 16])];
+    *stand.positions.lock().unwrap() = vec!["0\n".into()];
+    let early = seeded(2, &[202]);
+    let keys = checked_with(&early, &[ONE_INT]).catalog_keys();
+    let catalogs = writer.catalogs.claim(&[], &keys);
+    let (sender, channel) = channel(1 << 20);
+    let source = HandedOver {
+        channel,
+        moved: true.into(),
+    };
+    let store = MemoryEncodings::new();
+    store.insert(ONE_INT).unwrap();
+    let deployment = Installation::new(SlowLookup(store));
+    let consumer = {
+        let typed = writer.clone();
+        let collector = CollectorSink::new(&endpoint).unwrap();
+        let dead_letters = ClickHouseDeadLetters::new(settings(&endpoint)).unwrap();
+        tokio::spawn(async move {
+            run::run_window(
+                &source,
+                &deployment,
+                &collector,
+                &dead_letters,
+                &mut InstallationCounts::default(),
+                &typed,
+                run::Window::default(),
+                usize::MAX,
+                std::future::pending(),
+            )
+            .await;
+        })
+    };
+    let first = sender.send(early, 1_800_000_000_000).await.unwrap();
+    until(|| writer.catalogs.waiting() > 0).await;
+    let later = writer
+        .clickhouse
+        .combiner()
+        .unwrap()
+        .write(&EVENT_COLUMNS, mixed_events(3, 1, 0))
+        .await;
+    assert!(matches!(later, Written::Stored));
+    drop(catalogs);
+    assert_eq!(within(first).await, Ok(()));
+    drop(sender);
+    within(consumer).await.unwrap();
+    let lookups: Vec<_> = stand
+        .received()
+        .into_iter()
+        .filter(|r| r.target.contains("query=SELECT DISTINCT hex(BatchSeed)"))
+        .collect();
+    assert_eq!(lookups.len(), 1);
+    assert!(lookups[0].body.windows(16).any(|w| w == [2; 16]));
+    assert!(!lookups[0].body.windows(16).any(|w| w == [3; 16]));
+    assert_eq!(insert_seeds(&stand, &[1, 2, 3]), [vec![1], vec![3]]);
+}
+
 /// A channel whose one partition is leased from `fence`, as a Kafka consumer's are.
 struct Leased {
     channel: ChannelSource,

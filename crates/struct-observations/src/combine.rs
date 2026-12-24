@@ -305,6 +305,7 @@ impl std::fmt::Debug for Recovery {
 }
 
 struct Job {
+    received: tokio::time::Instant,
     /// When it was handed to the group loop: its group closes [`Combine::wait`] after.
     arrived: tokio::time::Instant,
     repair: tokio::sync::oneshot::Sender<Recovery>,
@@ -362,7 +363,7 @@ struct Seen {
     evicted: bool,
     /// Until when batches another writer stored may arrive here unremembered: a queue moved some
     /// of its partitions to this writer ([`Combiner::handed_over`]).
-    handed_over: Option<Instant>,
+    handed_over: Option<tokio::time::Instant>,
 }
 
 impl Seen {
@@ -478,7 +479,17 @@ impl Combiner {
     /// earlier one with the same seed, or when the batch must be written separately. Cancelling
     /// it after the rows are handed over still marks the seed stored once their insert is.
     pub async fn write(&self, columns: &[(&'static str, &'static str)], rows: Rows) -> Written {
-        self.claim(columns, rows, true).await
+        self.write_received(columns, rows, tokio::time::Instant::now())
+            .await
+    }
+
+    pub(crate) async fn write_received(
+        &self,
+        columns: &[(&'static str, &'static str)],
+        rows: Rows,
+        received: tokio::time::Instant,
+    ) -> Written {
+        self.claim(rows, Some((columns, received))).await
     }
 
     /// Claim the complete seed before writing a plan that spans multiple inserts.
@@ -502,14 +513,13 @@ impl Combiner {
             batch_bytes: 0,
             lease: None,
         };
-        self.claim(&[], rows, false).await
+        self.claim(rows, None).await
     }
 
     async fn claim(
         &self,
-        columns: &[(&'static str, &'static str)],
         rows: Rows,
-        can_group: bool,
+        group: Option<(&[(&'static str, &'static str)], tokio::time::Instant)>,
     ) -> Written {
         let mut loaded = self.loaded.clone();
         loaded
@@ -525,18 +535,20 @@ impl Combiner {
                 let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = Instant::now();
                 seen.forget_before(now);
-                match seen.states.get(&seed) {
-                    Some(State::Stored(_, saved)) if *saved == signature => return Written::Stored,
-                    Some(State::Writing(receiver)) => Ok(receiver.clone()),
-                    None if can_group
-                        && !seen.rebuilding
-                        && seen.overflow.is_none_or(|until| now >= until) =>
+                match (seen.states.get(&seed), group) {
+                    (Some(State::Stored(_, saved)), _) if *saved == signature => {
+                        return Written::Stored
+                    }
+                    (Some(State::Writing(receiver)), _) => Ok(receiver.clone()),
+                    (None, Some((columns, received)))
+                        if !seen.rebuilding && seen.overflow.is_none_or(|until| now >= until) =>
                     {
                         let (claim, receiver) = watch::channel(None);
                         seen.states.insert(seed, State::Writing(receiver.clone()));
                         let (tx, rx) = tokio::sync::oneshot::channel();
                         repair = Some(rx);
                         let job = Job {
+                            received,
                             arrived: tokio::time::Instant::now(),
                             repair: tx,
                             rows: rows.take().expect("rows are sent once"),
@@ -613,12 +625,11 @@ impl Combiner {
     }
 
     /// A queue moved partitions to this writer: batches another writer stored, which this one never
-    /// saw, can now arrive here. For the retention interval, each group's seeds this writer does
-    /// not remember are checked against the table before they are combined, as once its memory
-    /// overflows.
+    /// saw, can now arrive here. Batches received within the retention interval have their
+    /// unfamiliar seeds checked against the table even if processing finishes later.
     pub fn handed_over(&self) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.handed_over = Some(Instant::now() + seen.retain);
+        seen.handed_over = Some(tokio::time::Instant::now() + seen.retain);
     }
 
     /// Recover every stored position whose event happened within `times`, the batch's own, including
@@ -666,15 +677,21 @@ async fn positions_for(
 /// together before constructing another group, only where the table holds these
 /// batches' event times: a resent batch has the same ones, however late it comes,
 /// so the read grows with the group's times and not with the table.
-async fn existing(clickhouse: &ClickHouse, jobs: &[Job]) -> Result<HashSet<[u8; 16]>, String> {
+async fn existing<'a>(
+    clickhouse: &ClickHouse,
+    jobs: impl Iterator<Item = &'a Job> + Clone,
+) -> Result<HashSet<[u8; 16]>, String> {
+    let seeds: Vec<_> = jobs.clone().map(|job| job.rows.seed).collect();
+    if seeds.is_empty() {
+        return Ok(HashSet::new());
+    }
     let query = format!(
         "SELECT DISTINCT hex(BatchSeed) FROM `{}`.`{}` \
          WHERE ({}) AND BatchSeed IN (SELECT seed FROM {SEEDS_TABLE}) FORMAT TSV",
         clickhouse.database(),
         typed::EVENTS,
-        EventTimes::union(jobs.iter().map(|job| &job.rows.times)).condition(),
+        EventTimes::union(jobs.map(|job| &job.rows.times)).condition(),
     );
-    let seeds: Vec<[u8; 16]> = jobs.iter().map(|job| job.rows.seed).collect();
     let mut found = HashSet::new();
     for line in clickhouse.select_among(&query, &seeds).await?.lines() {
         let mut seed = [0; 16];
@@ -802,16 +819,18 @@ async fn take(shared: &Arc<dyn SharedSeeds>, seed: [u8; 16]) -> Taken {
 }
 
 async fn separate_known(clickhouse: &ClickHouse, seen: &Arc<Mutex<Seen>>, jobs: &mut Vec<Job>) {
-    {
+    let (evicted, handed_over) = {
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let handed_over = seen.handed_over.is_some_and(|until| Instant::now() < until);
-        if !seen.evicted && !handed_over {
+        if !seen.evicted && seen.handed_over.is_none() {
             return;
         }
-    }
-    let batch = jobs.as_slice();
+        (seen.evicted, seen.handed_over)
+    };
+    let batch = jobs
+        .iter()
+        .filter(|job| evicted || handed_over.is_some_and(|until| job.received < until));
     let found = crate::run::until_ok_since(Instant::now(), "check evicted seeds", || {
-        existing(clickhouse, batch)
+        existing(clickhouse, batch.clone())
     })
     .await;
     if found.is_empty() {
@@ -1638,6 +1657,7 @@ mod tests {
         let (repair, _) = tokio::sync::oneshot::channel();
         let (claim, _) = watch::channel(None);
         Job {
+            received: arrived,
             arrived,
             repair,
             rows: Rows {
