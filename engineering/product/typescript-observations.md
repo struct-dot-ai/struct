@@ -133,6 +133,12 @@ and an API URL. Either `observations: false` or `STRUCT_OBSERVATIONS` set to off
 prevents startup. Require one owner of the guard registry and shared accounting. A custom ingest
 endpoint needs an API URL.
 
+Off the main thread, check nothing else and start nothing. Node passes `--import` and `--require`
+preloads to worker threads, so an app's startup can run `struct.init()` again in a logger's or job
+pool's worker. That worker sends no health condition and writes at most one debug line, so it
+cannot make a working service look unsupported. See
+[worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts).
+
 See the test `honors the off switches and a remote stop`.
 
 Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)

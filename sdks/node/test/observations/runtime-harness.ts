@@ -159,8 +159,8 @@ export const ENVIRONMENT = 'test';
 
 export interface FakeApi {
   url: string;
-  /** Every request's method, path and headers. */
-  requests: { method: string; path: string; headers: http.IncomingHttpHeaders }[];
+  /** Every request's method, path, headers and body as received. */
+  requests: { method: string; path: string; headers: http.IncomingHttpHeaders; body: Buffer }[];
   /** Each delivered batch, gunzip'd. */
   batches: Uint8Array[];
   /** Sets the configuration served from now on. */
@@ -204,7 +204,7 @@ export async function fakeApi(): Promise<FakeApi> {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       const url = new URL(req.url ?? '/', 'http://localhost');
-      requests.push({ method: req.method ?? '', path: url.pathname, headers: req.headers });
+      requests.push({ method: req.method ?? '', path: url.pathname, headers: req.headers, body: Buffer.concat(chunks) });
       if (req.method === 'POST' && url.pathname === '/v1/observations/batches') {
         batches.push(new Uint8Array(gunzipSync(Buffer.concat(chunks))));
         res.writeHead(202).end();
