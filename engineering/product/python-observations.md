@@ -104,6 +104,14 @@ heartbeat is four minutes. Report changes promptly, repeat unchanged conditions 
 signal recovery explicitly. Use the SDK log path only if native delivery has never taken ownership
 in this lifetime.
 
+When the configuration server advertises `X-Struct-Health-Detail: 1`, a refused Python target
+can add a `struct.observations.health.detail` record alongside the unchanged condition. Match
+the stream, condition key and process sequence. Only fixed diagnostic codes and explanations
+travel, never local discovery text containing application names. A missing detail does not
+resolve the condition. Discovery never calls or unwraps arbitrary objects to diagnose them.
+
+Verified by: [test_refused_python_targets_send_only_fixed_details_to_capable_servers](../../sdks/python/tests/test_observation_compact_events.py)
+
 See the test `test_an_unchanged_condition_waits_for_the_heartbeat_and_a_change_goes_out_at_once`.
 
 Verified by: [test_observation_health.py](../../sdks/python/tests/test_observation_health.py)

@@ -214,6 +214,9 @@ pub(crate) fn runtime_config(ctx: Ctx) -> HandlerFuture {
         if let Ok(value) = HeaderValue::from_str(&etag) {
             response.headers_mut().insert(ETAG, value);
         }
+        response
+            .headers_mut()
+            .insert("x-struct-health-detail", HeaderValue::from_static("1"));
         Ok(with_runtime_headers(response))
     })
 }

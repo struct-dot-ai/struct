@@ -257,11 +257,12 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .unwrap()
         .to_owned();
     let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
+    assert_eq!(headers["x-struct-health-detail"], "1");
     // A repeat poll holding the package is answered 304.
     let mut conditional = CLIENT.to_vec();
     conditional.push(("if-none-match", &etag));
     conditional.push(("x-struct-base-artifact", &artifact_id));
-    let (status, _, _) = server
+    let (status, _, headers) = server
         .call(
             "GET",
             &format!("/api/observations/runtime/config?{pair}"),
@@ -271,6 +272,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         )
         .await;
     assert_eq!(status, 304);
+    assert_eq!(headers["x-struct-health-detail"], "1");
 
     // It downloads the package: the definition with its encodings, and the Observation.
     let (status, payload, headers) = server
@@ -284,6 +286,7 @@ async fn a_published_observation_reaches_an_sdk_and_the_consumer() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(headers.get("content-type").unwrap(), "application/gzip");
+    assert!(!headers.contains_key("x-struct-health-detail"));
     assert_eq!(
         payload.len() as u64,
         descriptor["compressedBytes"].as_u64().unwrap()

@@ -44,13 +44,14 @@ type Target = (String, String);
 /// A membership as selection reads it: token, definition ID, overlay ID (none for the baseline).
 pub(crate) type Membership = (String, String, Option<String>);
 /// A health operation for the SDK's health owner: condition, phase (`None` to recover it), code,
-/// reason, and the Observation it names.
+/// reason, the Observation it names and optional target diagnostic.
 type HealthOp = (
     String,
     Option<&'static str>,
     Option<&'static str>,
     Option<&'static str>,
     Option<String>,
+    Option<selection::TargetDetail>,
 );
 
 /// A lifecycle preparation request, as `LifecycleMonitor.prepare` takes it: the plan, the code
@@ -1765,6 +1766,7 @@ impl Installer {
                 Some("stopped"),
                 None,
                 Some(identifier.to_owned()),
+                None,
             ));
         }
     }
@@ -1777,6 +1779,7 @@ impl Installer {
         code: &'static str,
         reason: Option<&'static str>,
         identifier: &str,
+        detail: Option<selection::TargetDetail>,
     ) {
         self.failing.insert(condition.clone());
         health.push((
@@ -1785,6 +1788,7 @@ impl Installer {
             Some(code),
             reason,
             Some(identifier.to_owned()),
+            detail,
         ));
     }
 
@@ -1816,6 +1820,7 @@ impl Installer {
                             Some("stopped"),
                             None,
                             Some(identifier.to_owned()),
+                            None,
                         ));
                     }
                 }
@@ -1825,6 +1830,7 @@ impl Installer {
                     Some("invalid_record"),
                     Some("installation_failed"),
                     Some(identifier.to_owned()),
+                    None,
                 ));
                 self.conditions
                     .insert(identifier.to_owned(), vec![unreadable]);
@@ -1851,7 +1857,7 @@ impl Installer {
             if let Some(position) = held.iter().position(|c| *c == unreadable) {
                 // Its record reads now: the `invalid_record` report is over.
                 held.remove(position);
-                out.health.push((unreadable, None, None, None, None));
+                out.health.push((unreadable, None, None, None, None, None));
                 if held.is_empty() {
                     self.conditions.remove(identifier);
                 }
@@ -1878,6 +1884,7 @@ impl Installer {
                     Some("stopped"),
                     None,
                     Some(identifier.to_owned()),
+                    None,
                 ));
             }
             // Remembered, so a later revision with the same record owes it nothing. Native
@@ -1939,6 +1946,7 @@ impl Installer {
                     Some("stopped"),
                     None,
                     Some(identifier.to_owned()),
+                    None,
                 ));
             }
         }
@@ -1963,7 +1971,12 @@ impl Installer {
                 .and_then(|(index, facts)| Some((index, facts, facts.code_generation?)));
             let Some((index, facts, code_generation)) = found else {
                 if let Some(code) = report.code {
-                    self.fail(&mut out.health, condition, code, None, identifier);
+                    let detail = report
+                        .candidates
+                        .first()
+                        .filter(|candidate| candidate.code == Some(code))
+                        .and_then(|candidate| candidate.target_detail);
+                    self.fail(&mut out.health, condition, code, None, identifier, detail);
                 }
                 continue;
             };
@@ -1984,6 +1997,7 @@ impl Installer {
                     refused.unwrap_or("install_failed"),
                     Some("installation_failed"),
                     identifier,
+                    None,
                 );
                 continue;
             };
@@ -1995,6 +2009,7 @@ impl Installer {
                     reason,
                     Some("installation_failed"),
                     identifier,
+                    None,
                 );
                 self.refused_users.insert(identifier.to_owned());
                 continue;
@@ -2015,13 +2030,14 @@ impl Installer {
                         code,
                         Some("incompatible"),
                         identifier,
+                        None,
                     );
                     continue;
                 }
             }
             let python_event_layout = plan.has_events && !standalone;
             if self.failing.remove(&condition) {
-                out.health.push((condition, None, None, None, None));
+                out.health.push((condition, None, None, None, None, None));
             }
             signature.push(Signature {
                 scope: scope.to_owned(),

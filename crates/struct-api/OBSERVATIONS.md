@@ -76,6 +76,10 @@ where capture began run in a savepoint with a one-second statement timeout.
 
 ## Reading telemetry: verify and the installation-wide list
 
+Verify and preview status attach `detailCode` and `detail` from `struct.observations.health.detail`
+only when the stream ID, condition key and process sequence match the active report. Details count
+toward the health read limits but never establish or resolve a condition.
+
 Both read ClickHouse through Struct QL in the telemetry reader's read scope (`Telemetry::scope`,
 `observations::telemetry`). This server's is one installation's (`ReadScope::single` of the
 configured database): no read names a share of the tables, and typed Observation records carry no

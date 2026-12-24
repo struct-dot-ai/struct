@@ -167,6 +167,8 @@ Pass `--observation <observation-id>` to verify one Observation. If your install
 
 **Verifying an updated Observation (`setVersions` / `prependVersions`):** historical counts and fresh `lastSeenAt` timestamps do not identify the installed version. Record the publication timestamp, exercise the target afterward, and query for the updated event/span name, changed attributes or changed capture behavior. For metrics-only updates, query the expected metric samples and attributes after publication; `lastSeenAt` covers traces and logs only.
 
+For some [Python targets](/observability/instrumentation/python#verify-the-result), `verify` also shows `detailCode` and `detail`. The SDK sends a separate `struct.observations.health.detail` record only when the server advertises `X-Struct-Health-Detail: 1` on a successful configuration response (200 or 304). Match it by `stream_id`, `condition_key` and `process_sequence`, not arrival order. The original condition remains valid without the detail.
+
 To inspect raw SDK health records directly:
 
 ```bash

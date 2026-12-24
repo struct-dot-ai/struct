@@ -18,7 +18,7 @@ use crate::settings;
 
 /// The codec's built-in health and self-metric definitions, shared by every batch.
 static BUILT_IN: LazyLock<Vec<Arc<Definition>>> = LazyLock::new(|| {
-    [health::condition(), health::representative_id()]
+    health::all()
         .into_iter()
         .map(|definition| Definition::Event(definition.clone()))
         .chain(metrics::all().iter().cloned().map(Definition::Metric))
@@ -185,12 +185,17 @@ mod tests {
     #[tokio::test]
     async fn built_in_definitions_are_never_asked_for() {
         let condition = health::condition().encoding_id();
+        let detail = health::detail().encoding_id();
         let refused = metrics::named("struct.capture.refused")
             .unwrap()
             .encoding_id();
         let definitions = Definitions::new(fake(Ok(Vec::new())));
-        let resolved = definitions.resolve(&[condition, refused]).await.unwrap();
+        let resolved = definitions
+            .resolve(&[condition, detail, refused])
+            .await
+            .unwrap();
         assert!(resolved.contains_key(&condition));
+        assert!(resolved.contains_key(&detail));
         assert!(matches!(
             resolved.get(&refused).map(|d| d.as_ref()),
             Some(Definition::Metric(_))

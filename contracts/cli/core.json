@@ -3642,6 +3642,12 @@
           "conditionKey": {
             "type": "string"
           },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
+            "type": "string"
+          },
           "lastSeenAt": {
             "anyOf": [
               {
@@ -4416,6 +4422,12 @@
                 "type": "null"
               }
             ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "detailCode": {
+            "type": "string"
           },
           "observationId": {
             "anyOf": [
