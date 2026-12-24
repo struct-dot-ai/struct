@@ -74,10 +74,11 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
   arrives with more than 121 fields, such as from an SDK holding an older package, is not stored: it
   is refused as `signature_mismatch` and kept as a dead letter. 121 is the 128 attributes a record can carry, less the 7 that every record also
   carries for its code location and capture details.
-- **No SDK release reads this server's Observation configuration yet** (`invalid_descriptor`), so
-  Observations do not run in your applications yet. The configuration names this installation in
-  `scope.scopeId` (`STRUCT_INSTALLATION_ID`), which the SDKs released so far do not read. Their
-  traces, logs and metrics work. See [Observations](sending-data.md#observations).
+- **Only recent SDK releases load this server's Observations:** `struct-sdk` 0.5.32, 0.5.33 and
+  0.5.34, and `@struct-ai/sdk` 0.5.3 and 0.5.5, once you give them its API address. `struct-sdk`
+  0.5.31 and `@struct-ai/sdk` 0.5.1 report `invalid_descriptor` and load none, because they do not
+  read the `scope.scopeId` that names this installation (`STRUCT_INSTALLATION_ID`). Their traces,
+  logs and metrics work. See [Observations](sending-data.md#observations).
 
 ## Alerts
 
