@@ -83,7 +83,7 @@ on the intended SHA, evidence matrix and actual PR review state after each case.
 | Open a ready PR to main or push another commit | No review requested |
 | Maintainer or admin requests the current head directly or via an App acting as that user | One review for the base and head pair |
 | Draft, bot requester, unrelated comment, stale event or replay | No paid review |
-| External contributor or fork | Wait for a maintainer or admin to comment `/review`. Require human review |
+| External contributor, fork or PR opened by a GitHub App | Wait for a maintainer or admin to comment `/review`. Require human review |
 | Abbreviated SHA or push before a pinned request starts | Skip before analysis |
 | Update a product or architecture page | Ask about each changed rule without maintainer confirmation. An otherwise eligible review can approve after confirmation. |
 | Edit `engineering/README.md` or reviewer policy | A bot approval still requires human code-owner review before merge |

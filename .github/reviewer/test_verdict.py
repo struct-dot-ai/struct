@@ -143,6 +143,33 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(evaluate(self.result, snapshot(**change))["verdict"], "COMMENT")
 
+    def test_app_author_gets_a_review_but_never_an_approval(self):
+        for issues, verdict in (([], "COMMENT"), ([finding()], "REQUEST_CHANGES")):
+            with self.subTest(verdict=verdict):
+                output = evaluate(dict(self.result, findings=issues),
+                                  snapshot(author="example-sync[bot]", trusted=False))
+                self.assertEqual(output["verdict"], verdict)
+                self.assertNotIn("Incomplete", output["summary"])
+                self.assertIn("A human reviewer must approve this PR.", output["summary"])
+                self.assertNotIn("example-sync", json.dumps(output))
+        for claim in ({"trusted": True}, {"trusted": False, "maintainer_description": True}):
+            with self.subTest(claim=claim):
+                output = evaluate(self.result, snapshot(author="example-sync[bot]", **claim))
+                self.assertEqual(output["verdict"], "COMMENT")
+                self.assertIn("Incomplete", output["summary"])
+
+    def test_author_must_be_one_github_login(self):
+        for accepted, authors in (
+            (True, ("contributor", "a" * 39, "sync[bot]", "a" * 39 + "[bot]")),
+            (False, ("", "[bot]", "-sync[bot]", "a" * 40 + "[bot]", "sync[bot][bot]", "sync[Bot]",
+                     "sync[app]", "sync[bot", "sync [bot]", "sync[bot] ", "sync[bot]\n", "sync\n[bot]",
+                     "sync[bot]x", "@sync[bot]", "sync[bot](https://example.org)", None)),
+        ):
+            for author in authors:
+                with self.subTest(author=author):
+                    output = evaluate(self.result, snapshot(author=author, trusted=False))
+                    self.assertEqual("Incomplete" not in output["summary"], accepted)
+
     def test_truncated_hunk_blocks_but_rekeyed_requirement_does_not(self):
         truncated = dict(file(), patch="@@ -1,2 +1,2 @@\n-old\n+new")
         self.assertEqual(evaluate(self.result, snapshot(files=[truncated]))["verdict"], "COMMENT")
