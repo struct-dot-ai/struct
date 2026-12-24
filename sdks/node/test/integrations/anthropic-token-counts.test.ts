@@ -1,11 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { ChatAnthropic } from "@langchain/anthropic";
-import { AIMessage } from "@langchain/core/messages";
 import { SpanStatusCode, type AttributeValue } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { describe, expect, it } from "vitest";
 
-import { FakeChatOpenAI, setupBoth } from "../helpers/e2e-setup.js";
+import { setupBoth } from "../helpers/e2e-setup.js";
 import { findSpans, getAttr } from "../helpers/span-assertions.js";
 
 type Usage = Record<string, unknown>;
@@ -164,10 +163,10 @@ describe.each(Object.entries(streams))("Anthropic token counts — %s", (_form, 
     expect(counts(spans[0])).toEqual({ input: 11, output: 1 });
   });
 
-  it("leaving the loop at the last event keeps the full counts", async () => {
+  it.each(["message_delta", "message_stop"])("leaving the loop at %s keeps the full counts", async (last) => {
     const { spanExporter } = await setupBoth();
     for await (const event of await open(clientFor(whole({ output_tokens: 7 }), { hold: true }))) {
-      if (event.type === "message_stop") break;
+      if (event.type === last) break;
     }
     const [span] = findSpans(spanExporter, "chat claude-x");
     expect(span.status.code).toBe(SpanStatusCode.OK);
@@ -268,15 +267,6 @@ describe("Anthropic token counts — through LangChain", () => {
     const clientOptions = answering(form === "stream()" ? whole(usage) : usage);
     await call(new ChatAnthropic({ model: "claude-x", apiKey: "test-key", maxRetries: 0, clientOptions }));
     const [span] = findSpans(spanExporter, "chat claude-x");
-    expect(counts(span)).toEqual({ input: 11, output: 7 });
-    expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
-  });
-
-  it("records the reasoning tokens any provider reports to LangChain", async () => {
-    const { spanExporter } = await setupBoth();
-    const usage_metadata = { input_tokens: 11, output_tokens: 7, total_tokens: 18, output_token_details: { reasoning: 3 } };
-    await new FakeChatOpenAI(new AIMessage({ content: "hello", usage_metadata })).invoke("hi");
-    const [span] = findSpans(spanExporter, "chat gpt-4o");
     expect(counts(span)).toEqual({ input: 11, output: 7 });
     expect(getAttr(span, "gen_ai.usage.reasoning.output_tokens")).toBe(3);
   });

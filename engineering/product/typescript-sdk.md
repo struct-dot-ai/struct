@@ -154,8 +154,9 @@ Leaving the loop early is not an error, although Anthropic's package then aborts
 When reading fails, record that error instead of the abort that follows it.
 
 Report the last count Anthropic sent for each kind of token, however the stream ends. A server tool
-such as web search can raise the input total after the stream has started. When a stream stops
-early, its output count is the one from the first event, which is lower than the real total.
+such as web search can raise the input total after the stream has started. If reading stops before
+the final usage update, the latest reported output count may be lower than the eventual total. After
+that update, the final count is retained.
 
 See the tests `uses the last counts Anthropic sends` and
 `leaving the loop early is not an error and keeps the counts so far`.
