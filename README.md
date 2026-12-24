@@ -1,14 +1,17 @@
 # Struct
 
-**Your agent can add logs, metrics, and traces to running code without redeploying.**
+**Add logs, metrics, and traces to running code without redeploying.**
 
-Struct is an open-source observability platform with **full support for OpenTelemetry logs, metrics, and traces**. [Your coding agent can set it up end to end](#quickstart), from instrumenting your services to verifying that alerts reach you.
+Struct is an open-source observability platform with **full support for OpenTelemetry logs, metrics, and traces** that makes dynamic observability possible at scale. [Your coding agent can set it up end to end](#quickstart), from instrumenting your services to verifying that alerts reach you.
 
-**[Try Struct for free →](https://struct.ai)** · [Quickstart](#quickstart) · [Observations](#observations) · [Performance](#performance) · [Self-hosting](#self-hosting) · [Docs](https://docs.struct.ai/)
+**[Try Struct for free →](https://struct.ai)** · [Quickstart](#quickstart) · [How it works](#how-it-works) · [Observations](#observations) · [Performance](#performance) · [Self-hosting](#self-hosting) · [Docs](https://docs.struct.ai/)
 
 During a production incident, the telemetry you need to find the root cause is often missing. Many code paths have little or no instrumentation to begin with. Teams also drop logs and sample traces to control costs. It can take several deploys and hours or even days to collect the missing evidence.
 
+Struct's dynamic observability makes log and trace sampling unnecessary and lets you turn them on instantly:
+
 - **[10× as many logs per GB](#ingest-size-and-storage)** as OpenTelemetry’s Python logging handler and **12×** as many as Datadog JSON logs, before compression.
+- **[5× more events/s on the same hardware](#ingest-size-and-storage)** compared to stock OpenTelemetry with ClickHouse on a single container.
 - **Make live instrumentation the default.** Install the Struct SDK once. Your agent can define the logs, metrics, and traces you rely on every day across all instances of a service. Keep them running across releases, or add extra detail for ten minutes while you debug.
 
 ![A coding agent investigates checkout errors, adds a ten-minute validation check, and finds empty postal codes. The check expires while the error-rate monitor keeps running.](docs/images/checkout-observation.svg)
@@ -46,6 +49,44 @@ Prefer the terminal? Run `npx @struct-ai/cli@latest init` from your app director
 | [Alert](https://docs.struct.ai/observability/monitors/results-and-delivery) | Route failures to Slack, PagerDuty, or signed webhooks. Send the all-clear when the condition clears. |
 | [Investigate](https://docs.struct.ai/mcp/overview) | Give an agent a scoped key to query telemetry, inspect monitor firings, and manage monitors through the API or Model Context Protocol (MCP). |
 
+## How it works
+
+1. **Author capture definitions in StructIL.** Agents (or developers) declare what to capture using **[Struct Instrumentation Language (StructIL)](https://docs.struct.ai/observability/observations/sil-reference)** — a declarative JSON format specifying the target function (`module` and `symbol`), execution point (`enter`, `return`, `unwind`, or interior points in Python), safe value reads (`args`, `locals`, `result`, `exception`), optional `when` predicates, and emitted signals (`event`, `span`, or `metrics`).
+2. **Install dynamic capture points on running code.** Struct validates and compiles the definition into a versioned configuration package with compact output encodings. Running services poll for updates, and the Struct SDK installs dynamic capture points directly on the target functions — no code changes or redeploys needed.
+3. **Emit structured, encoded events.** When a targeted function runs, the capture point emits compact, schema-encoded events instead of formatted log strings. Because every record is typed and bound to its code target and schema, it carries the same semantic value for agents as a traditional log statement with a human-written message — at a fraction of the CPU, wire, and storage cost.
+
+```json
+{
+  "version": "0.1.0",
+  "runtime": "python",
+  "observations": [
+    {
+      "id": "refunds.settled",
+      "description": "Records each settled refund with its payment provider.",
+      "versions": [
+        {
+          "definition": {
+            "target": { "module": "services.refunds", "symbol": "RefundService.settle" },
+            "at": { "event": "return" },
+            "capture": {
+              "provider": { "read": "args['provider']", "type": "string" }
+            },
+            "emit": {
+              "event": {
+                "name": "refunds.settled",
+                "attributes": { "refunds.provider": { "field": "provider" } }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+See the [SIL reference](https://docs.struct.ai/observability/observations/sil-reference) for full syntax, supported runtimes, and worked examples.
+
 ## Observations
 
 **What can an agent measure with an Observation?** The same tools work for everyday monitoring and live debugging. Here's how an agent might instrument checkout:
@@ -62,15 +103,29 @@ Your agent can [draft, review, publish, and verify Observations](https://docs.st
 
 ## Performance
 
+### Logging CPU overhead
+
+Built in Rust. Logs are collected compressed, using **22x less CPU** than standard OTel:
+
+| Tool | Added CPU/event (µs) | Added app-thread p50 / p99 (µs) |
+| --- | ---: | ---: |
+| Struct | **1.65** | **1.27 / 1.47** |
+| Grafana | 19.08 | 15.98 / 26.10 |
+| Datadog | 23.34 | 15.87 / 25.86 |
+| OpenTelemetry | 36.55 | 14.94 / 36.36 |
+| New Relic | 44.76 | 33.56 / 44.08 |
+
+*Measured in Python on Ubuntu against standard logging handlers. The capture-overhead and SDK CPU benchmarks below compare Struct Observations against OpenTelemetry's leaner direct logs, traces, and metrics APIs.*
+
 ### Capture overhead
 
-Median time added per Python call, excluding external agents and collectors.
+Median time added per Python call using OpenTelemetry's direct APIs, excluding external agents and collectors.
 
 ![Median microseconds added per call for Struct, OpenTelemetry Python, and Datadog, respectively: event 1.50, 9.89, 21.60; span 5.26, 17.85, 22.48; call count and duration 3.14, 10.15, 9.47.](docs/images/capture-overhead.svg)
 
 ### CPU and memory
 
-Added Python SDK CPU time at **1,000 calls per second**:
+Added Python SDK CPU time at **1,000 calls per second** (direct OpenTelemetry APIs):
 
 | Signal | Struct | OpenTelemetry Python | Datadog |
 |---|---:|---:|---:|
@@ -102,6 +157,8 @@ Overhead versus the same Python app without instrumentation at 25 requests per s
 | OpenTelemetry direct logs API | 77.19 | 13.0 million |
 
 **Compressed storage:** For the same 559,350 events in ClickHouse, Struct Observations used **33.9 bytes per event** versus **66.9** for OpenTelemetry logs.
+
+**Ingest throughput:** Single-container Struct sustains **5× more events/s on the same hardware** compared to stock OpenTelemetry with ClickHouse.
 
 ## Supported languages
 
