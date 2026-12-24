@@ -5186,7 +5186,7 @@ wheels = [
 
 [[package]]
 name = "struct-sdk"
-version = "0.5.34"
+version = "0.5.35"
 source = { editable = "." }
 dependencies = [
     { name = "opentelemetry-api" },
@@ -5639,7 +5639,7 @@ test = [
 
 [[package]]
 name = "struct-sdk-native"
-version = "0.2.5"
+version = "0.2.6"
 source = { editable = "../native" }
 dependencies = [
     { name = "bytecode", marker = "python_full_version >= '3.12' and python_full_version < '3.15'" },
