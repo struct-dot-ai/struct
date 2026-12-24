@@ -64,8 +64,10 @@ import {
 } from "./flush.js";
 import { recordSpanError } from "./genai-content.js";
 import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.js";
+import type { HealthLogProcessor } from "./health-logs.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
-import { detectedAttributes } from "./resource.js";
+import { loadRuntime } from "./observations/runtime/load.js";
+import { detectedAttributes, privateIdentity } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
 import {
   ERROR_TYPE,
@@ -672,8 +674,8 @@ export class StructSDK {
   private _appLoggerProvider: AppLoggerProvider | undefined;
   private _appMeterProvider: MeterProvider | undefined;
   private readonly _appTracers = new Map<string, Tracer>();
-  /** With the app's providers: builds the private logger for Observations health on first use. */
   private _buildHealthLogs: (() => void) | undefined;
+  private _healthLogs?: { provider: LoggerProvider; processor: HealthLogProcessor };
 
   /** Resolves once auto-instrumentation has attempted to patch every detected library. */
   get ready(): Promise<void> {
@@ -729,9 +731,8 @@ export class StructSDK {
       loggerProvider,
       meterProvider,
     } = options;
-    const serviceName = explicitServiceName ?? "default-agent";
-    const serviceVersion = explicitServiceVersion ?? "0.0.0";
-    const environment = explicitEnvironment ?? "development";
+    const identity = privateIdentity(explicitServiceName, explicitServiceVersion, explicitEnvironment);
+    const serviceName = identity["service.name"];
     const hasAppTracer = tracerProvider !== undefined;
     const hasAppLogger = loggerProvider !== undefined;
     const hasAppMeter = meterProvider !== undefined;
@@ -764,12 +765,7 @@ export class StructSDK {
         endpoint: this._endpoint,
         ingestKey: typeof ingestKey === "string" ? ingestKey : "",
       };
-      const resourceAttributes = {
-        ...detectedAttributes(),
-        "service.name": serviceName,
-        "service.version": serviceVersion,
-        "deployment.environment": environment,
-      };
+      const resourceAttributes = { ...detectedAttributes(), ...identity };
 
       // Validate each supplied provider independently so any combination works on its own.
       if (hasAppTracer && typeof (tracerProvider as { getTracer?: unknown }).getTracer !== "function") {
@@ -813,15 +809,19 @@ export class StructSDK {
       if (hasAppLogger) {
         this._appLoggerProvider = loggerProvider;
       }
-      if (hasAppLogger || hasAppTracer) {
-        // When the app supplies `loggerProvider` or `tracerProvider`, build no eager private
-        // logger provider; Observations health builds its private logger lazily on
-        // first use. When neither is supplied (including meter-only init), build eager private logs.
-        this._buildHealthLogs = () => {
-          const unregisters = this._buildPrivateLogs(target, resourceFromAttributes(resourceAttributes));
-          for (let i = 0; i < unregisters.length; i++) this._keepUnregister(unregisters[i]);
-        };
-      } else {
+      this._buildHealthLogs = () => {
+        const { HealthLogProcessor } = loadRuntime();
+        const processor = new HealthLogProcessor(target);
+        const provider = new LoggerProvider({
+          resource: privateResource ?? resourceFromAttributes(resourceAttributes),
+          processors: [new RequestFlushLogRecordProcessor(), processor],
+        });
+        const startup = peekNodeStart();
+        if (startup?.sdk === this) startup.exporters.push(processor);
+        this._keepUnregister(registerFlushable(processor, "provider"));
+        this._healthLogs = { provider, processor };
+      };
+      if (!hasAppLogger && !hasAppTracer) {
         const logFlushables = this._buildPrivateLogs(target, privateResource!);
         for (let i = 0; i < logFlushables.length; i++) this._keepUnregister(logFlushables[i]);
       }
@@ -892,7 +892,7 @@ export class StructSDK {
         apiUrl,
         ingestKey: typeof ingestKey === "string" ? ingestKey : "",
         serviceName,
-        environment,
+        environment: identity["deployment.environment.name"],
         resource: resourceAttributes,
       });
     } catch (err) {
@@ -911,6 +911,7 @@ export class StructSDK {
       this._appMeterProvider = undefined;
       this._appTracers.clear();
       this._buildHealthLogs = undefined;
+      safe(() => this._closeHealthLogs(), "observations.health_shutdown", this._internalLogger);
       this._readyPromise = Promise.resolve();
       return;
     }
@@ -1029,7 +1030,15 @@ export class StructSDK {
       this._buildHealthLogs = undefined;
       safe(build, "observations.health_logger", this._internalLogger);
     }
-    return this._loggerProvider?.getLogger("struct-sdk.observations", SDK_VERSION);
+    return this._healthLogs?.provider.getLogger("struct-sdk.observations", SDK_VERSION);
+  }
+
+  private _closeHealthLogs(): void {
+    const health = this._healthLogs;
+    this._healthLogs = undefined;
+    if (!health) return;
+    health.processor.close();
+    void health.provider.shutdown().catch(() => undefined);
   }
 
   /** Unregisters every flushable by index, each step contained: shutdown never throws here. */
@@ -1131,14 +1140,14 @@ export class StructSDK {
     if (observations) safe(() => observations.quiesce(), "observations.quiesce", this._internalLogger);
 
     // Order matches the previous behavior (logger first, tracer second) so
-    // any consumer that depended on relative ordering keeps working. The
-    // Observation queue goes first, and its health records ride the logger.
+    // any consumer that depended on relative ordering keeps working.
     const flushAll = async (): Promise<void> => {
-      if (observations) {
-        await observations.forceFlush().catch(() => undefined);
-      }
+      const captures = observations?.forceFlush().catch(() => undefined);
+      const health = this._healthLogs?.processor.flushWithin(timeout);
+      if (captures) await captures;
       await this._loggerProvider?.shutdown().catch(() => undefined);
       await this._tracerProvider?.shutdown().catch(() => undefined);
+      await health;
     };
 
     // The deadline race uses timer functions saved at load and no `Promise.race` (it iterates its
@@ -1182,17 +1191,9 @@ export class StructSDK {
       }
       // Whether or not the export finished in time, the runtime ends here.
       if (observations) safe(() => observations.stop(), "observations.stop", this._internalLogger);
-      // With the app's providers, the final drain above may have built the health logger; it was
-      // shut down with the rest, and none is built after. The app's providers stay the app's.
-      if (
-        this._buildHealthLogs !== undefined ||
-        this._appTracerProvider !== undefined ||
-        this._appLoggerProvider !== undefined ||
-        this._appMeterProvider !== undefined
-      ) {
-        this._buildHealthLogs = undefined;
-        this._dropFlushables();
-      }
+      this._buildHealthLogs = undefined;
+      this._dropFlushables();
+      safe(() => this._closeHealthLogs(), "observations.health_shutdown", this._internalLogger);
     }
 
     if (timedOut || result === "timeout") {

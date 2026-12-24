@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node generate.mjs && tsc --noEmit --strict --target es2022 --module nodenext generated/*.d.ts",
+    "generate:core": "node generate-core.mjs",
     "test": "node --test generate.test.mjs"
   },
   "devDependencies": {

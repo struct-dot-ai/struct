@@ -5,6 +5,8 @@ covers:
   - sdks/node/src/start.ts
   - sdks/node/src/context.ts
   - sdks/node/src/core.ts
+  - sdks/node/src/health-logs.ts
+  - sdks/node/src/exporters.ts
   - sdks/node/src/integrations/**
   - sdks/node/src/observations/runtime/**
   - sdks/node/src/observations/transform/**
@@ -143,3 +145,32 @@ See the tests `shares one preload SDK and stops polling on application shutdown 
 and `drains preload-owned spans at natural exit with $response ingest`.
 
 Verified by: [register.test.ts](../../sdks/node/test/register.test.ts)
+
+## NODE-HEALTH-1 — Retry Observation health independently
+
+Use a private logger only the Observation runtime receives. Do not classify an
+application log by its event name or logger name. Use the ordinary Struct log
+destination, credentials and resource, but a separate queue and HTTP agent.
+
+Keep up to 512 records and 4 MiB of encoded payload, including the active batch.
+Refuse new records over either limit. Group up to 100 records for up to one
+second before making them eligible. Each encoded record contributes a repeated
+`resource_logs` field to the same OpenTelemetry request. Retry the same bytes,
+including the original timestamp, stream, sequence and record ID.
+
+Allow one health request at a time. A batch waiting to retry does not occupy
+the sender. Alternate between ready new batches and ready retries when both
+are waiting. A full batch or flush can expedite new records but not a retry.
+A new condition can arrive before an older
+recovery, so compare process sequence within each stream and condition, not
+arrival time.
+
+Each health batch has up to 60 seconds from its first attempt. Limit each HTTP
+request to three seconds or the time remaining, whichever is shorter. Retry
+transport failures and HTTP 429, 502, 503 and 504 with randomized increasing
+delays. Respect the batch's `Retry-After`, even across flushes. Give up if
+there is no room for that wait and a final attempt. Ordinary log exports keep
+their ten-second budget. Background retries must not hold the process open.
+Shutdown closes the sender within the existing deadline.
+
+Verified by: [health-logs.test.ts](../../sdks/node/test/health-logs.test.ts)

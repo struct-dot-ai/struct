@@ -31,6 +31,13 @@
                   "observability/instrumentation/datadog-otlp"
                 ]
               },
+              {
+                "group": "Migrate from Datadog",
+                "pages": [
+                  "observability/datadog-migration",
+                  "observability/instrumentation/datadog-kubernetes-pilot"
+                ]
+              },
               "observability/query",
               "observability/query-language",
               {

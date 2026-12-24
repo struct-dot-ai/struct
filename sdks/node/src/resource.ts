@@ -1,5 +1,5 @@
 import type { Attributes } from "@opentelemetry/api";
-import { osDetector, processDetector } from "@opentelemetry/resources";
+import { envDetector, osDetector, processDetector } from "@opentelemetry/resources";
 import { arch, hostname } from "node:os";
 
 const RUNTIME_KEYS = [
@@ -12,6 +12,35 @@ type Globals = {
   Bun?: { version?: unknown };
   Deno?: { version?: { deno?: unknown } };
 };
+
+function detectIdentity() {
+  try {
+    const attrs = envDetector.detect().attributes ?? {};
+    const label = (key: string) => {
+      const value = Object.hasOwn(attrs, key) ? attrs[key] : undefined;
+      return typeof value === "string" && value.trim() !== "" ? value : undefined;
+    };
+    return {
+      name: label("service.name"),
+      version: label("service.version"),
+      current: label("deployment.environment.name"),
+      legacy: label("deployment.environment"),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function privateIdentity(name?: string, version?: string, environment?: string) {
+  const detected = name == null || version == null || environment == null ? detectIdentity() : undefined;
+  const scope = environment ?? detected?.current ?? detected?.legacy ?? "development";
+  return {
+    "service.name": name ?? detected?.name ?? "default-agent",
+    "service.version": version ?? detected?.version ?? "0.0.0",
+    "deployment.environment.name": scope,
+    "deployment.environment": environment ?? detected?.legacy ?? scope,
+  };
+}
 
 /** OpenTelemetry's own `host.arch` mapping for Node's `os.arch()` names (its
  * `normalizeArch`, which `@opentelemetry/resources` does not export). Struct

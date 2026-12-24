@@ -605,6 +605,57 @@ async fn without_the_observation_services_their_routes_answer_500_after_their_ow
 }
 
 #[tokio::test]
+async fn an_invalid_rust_rule_withholds_configuration_and_downloads() {
+    use struct_api::observations::runtime::ClientRule;
+
+    let clock = Arc::new(SystemClock);
+    let mut server = Server::without_observations(clock.clone()).await;
+    let mut config = ObservationsConfig::default();
+    config.client_policy.clients.insert(
+        "struct-sdk-rust".into(),
+        ClientRule {
+            min_version: Some("2.0".into()),
+            ..ClientRule::default()
+        },
+    );
+    server.app = server.app.with_observations(Observations::new(
+        Arc::new(MemoryObservations::new(clock)),
+        config,
+    ));
+    let (status, key) = server
+        .json(
+            "POST",
+            "/api/ingest-keys/",
+            &server.admin,
+            Some(json!({"name": "sdk"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let ingest = key["token"].as_str().unwrap();
+    let pair = "service=checkout&environment=production";
+    let uri = format!("/api/observations/runtime/config?{pair}");
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &CLIENT).await;
+    assert_eq!(status, 200);
+    let full: Value = serde_json::from_slice(&body).unwrap();
+    let id = full["result"]["artifactId"].as_str().unwrap();
+    let path = format!("/api/observations/runtime/artifacts/{id}?{pair}");
+    assert_eq!(
+        server.call("GET", &path, ingest, None, &CLIENT).await.0,
+        200
+    );
+    let rust = [("X-Struct-Client", "struct-sdk-rust/1.0.0")];
+    let (status, body, _) = server.call("GET", &uri, ingest, None, &rust).await;
+    assert_eq!(status, 200);
+    let disabled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(disabled["kind"], "disabled");
+    assert_eq!(disabled["reason"]["code"], "client_not_approved");
+    let (status, body, _) = server.call("GET", &path, ingest, None, &rust).await;
+    assert_eq!(status, 403);
+    let denied: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(denied["detail"]["code"], "client_not_approved");
+}
+
+#[tokio::test]
 async fn runtime_descriptors_emit_the_configured_installation_scope_id() {
     let server = Server::start_with_installation(Arc::new(SystemClock), "prod-eu".into()).await;
     let admin = server.admin.clone();
