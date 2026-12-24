@@ -38,13 +38,14 @@ Read the [SIL reference](/observability/observations/sil-reference) for syntax a
 
 ## Prerequisites
 
-- A claimed workspace with Struct Observability enabled.
+- **A Struct workspace or your own [self-hosted server](/self-hosting/overview).** On Struct Cloud, the workspace must be active and activated, but nobody has to claim it first. The temporary login from `struct init` can draft, preview, publish, verify and stop Observations. Only archiving an empty scope requires a claimed workspace. If an unclaimed workspace pauses, [claim it](/reference/cli-auth#claim-and-resume) to continue.
 - **Who can publish:** Any workspace member with a write-capable login can draft, preview, publish and stop Observations through MCP, the CLI or the API, regardless of whether other workspace setup changes are restricted to admins. A workspace API key with the `observations:publish` scope can add Observations, preview its own drafts, and end overlays it published.
 
 - A supported runtime and open-source SDK build:
   - **Python:** an Observation-capable `struct-sdk` build on CPython 3.12, 3.13, or 3.14 (3.14.5 or later); free-threaded builds aren't supported. Check the version in the deployed process before selecting a hook, especially for `async def` boundaries. Starting in `struct-sdk` 0.5.32, pass `observations=False` or set `STRUCT_OBSERVATIONS=off` to disable Observations, and configure polling with `observations_poll_interval_seconds` or `STRUCT_OBSERVATIONS_POLL_INTERVAL_SECONDS`.
   - **Node.js / TypeScript:** `@struct-ai/sdk` 0.5.0+ on Node.js 22.15+, 24+, or 26+ with guards enabled via `@struct-ai/sdk/observations` (Node 22.22.3+, 24.13.1+, 26+) or `withStruct` (Next.js). SDK 0.5.1+ also supports `@struct-ai/sdk/esbuild`, `@struct-ai/sdk/vite`, and `struct-sdk transform`; SDK 0.5.3+ adds `observationPollIntervalMs`, Next.js `'use server'` support, and `preserveFileTracing`. See [Live Observations on Node](/observability/instrumentation/typescript#live-observations-on-node).
 - **Observation configuration access:** choose [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for `telemetry:write` and `observations:read`. Set the service and environment explicitly with `--grant <service:environment>` or use `--all-services` for the entire workspace. A telemetry-only key can't fetch configuration. Existing signed `pk-v2.` keys retain their read access.
+  - **Before the claim on Struct Cloud:** a temporary login can't create that key. Run `struct keys ingest create --name <name>` without `--grant` instead. This key reads the configuration of every service and environment in the workspace. For narrower access, claim the workspace first, then create a restricted key.
 - If the service exports to a custom ingest endpoint (`STRUCT_INGEST_URL` other than `https://ingest.struct.ai`), `STRUCT_API_URL` must also be set on the service process so the SDK knows which API host to poll for Observation configuration. On Struct's hosted cloud, set it to `https://obs-api.struct.ai`, the default with Struct's own ingest (Python `struct-sdk` 0.5.34+ and `@struct-ai/sdk` 0.5.4+; earlier versions default to `https://api.struct.ai`, which still answers). If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
 
 ## Check a source change before deployment
@@ -330,7 +331,7 @@ Set `noDataBehavior` to `ignore` and `forSeconds` to `0` (or a brief hold). Reme
 
 ## Clean up noisy or obsolete Observations
 
-Inspect captured volume with `struct telemetry usage --json` or a count query filtered by `struct.observation.id`:
+In a claimed Struct Cloud workspace, an admin can check the month's total with `struct telemetry usage --json`. To inspect captured volume in any workspace, use a count query filtered by `struct.observation.id`:
 
 ```bash
 struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "scalar", "queries": [{"name": "rows", "signal": "logs", "filter": "struct.observation.id = '\''refunds.settled'\'' AND service.name = '\''checkout-api'\'' AND resource.deployment.environment.name = '\''production'\''", "aggregation": "count()"}]}'
