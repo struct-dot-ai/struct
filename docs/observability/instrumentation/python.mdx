@@ -66,7 +66,7 @@ Start Struct in the process that does the work, and shut it down before that pro
 
 Each setup saves the options with `struct.init(..., defer_start=True)` in the process that forks, before it imports your app, tasks or jobs, and calls `struct.start()` in each worker. A deferred `init()` creates nothing until `start()`, so it is safe to fork after it, and `@struct.agent()` and `@struct.tool()` functions imported before the fork still record once the worker starts. Decorated functions in code imported before any `init()` record nothing.
 
-**Gunicorn with `--preload`.** `--preload` creates your app in the parent before the workers fork, before Struct starts, so Struct can't trace it automatically. Instrument it in each worker after `struct.start()`, here with the Flask instrumentor (FastAPI has `FastAPIInstrumentor.instrument_app`). Make this the only `struct.init()` call. Without `--preload`, `struct.init()` at app import already runs in each worker.
+**Gunicorn with `--preload`.** `--preload` creates your app in the parent before the workers fork, before Struct starts, so Struct can't trace it automatically. Instrument it in each worker after `struct.start()`, here with the Flask instrumentor (FastAPI has `FastAPIInstrumentor.instrument_app`). If you skip this step, FastAPI 0.142.0 and later still sends spans, but they are its own, with different names and attributes. Make this the only `struct.init()` call. Without `--preload`, `struct.init()` at app import already runs in each worker.
 
 ```python
 # gunicorn.conf.py
