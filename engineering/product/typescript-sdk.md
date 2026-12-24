@@ -332,7 +332,8 @@ Batch spans and logs with a queue of 10,000, a maximum batch of 100 and a 1,000 
 At `struct.shutdown()`, send what `struct.init()` still holds ten requests at a time. Put as many
 batches in a request as fit in 100 KiB, and double that size after each answer within a second, up
 to 1 MiB. Send a larger batch alone. A backlog then takes a few round trips instead of one for
-every 100 records, and a slow connection keeps small requests that finish before their timeouts.
+every 100 records. Starting at 100 KiB can reduce timeouts on slower connections; very slow uploads
+may still trigger retries and outlast the app's stop deadline.
 For each attempt, set the connected socket's inactivity timeout to the smaller of three seconds
 and the remaining export budget. Incoming data restarts the timer, so the attempt can last longer.
 
