@@ -50,6 +50,11 @@ import {
   langchainToOutputMessages,
   lastUserMessageParts,
 } from "./langchain-content.js";
+import {
+  answerAttempts,
+  setAnthropicUsage,
+  type AnthropicUsage,
+} from "./anthropic-usage.js";
 
 type Serialized = {
   lc?: number;
@@ -1869,15 +1874,22 @@ function setLlmResponseAttrs(
 ): void {
   if (!message || typeof message !== "object") return;
   const m = message as Record<string, unknown>;
+  const respMeta = (m.response_metadata as Record<string, unknown>) ?? {};
 
   const usage = m.usage_metadata as
     | {
         input_tokens?: number;
         output_tokens?: number;
         input_token_details?: { cache_read?: number; cache_creation?: number };
+        output_token_details?: { reasoning?: number };
       }
     | undefined;
-  if (usage) {
+  // ChatAnthropic passes Anthropic's own usage along. Its usage_metadata covers
+  // only the attempt that answered, and older versions leave out thinking.
+  const anthropicUsage = respMeta.usage as AnthropicUsage | undefined;
+  if (anthropicUsage && answerAttempts(anthropicUsage).length > 0) {
+    setAnthropicUsage(span, anthropicUsage);
+  } else if (usage) {
     if (typeof usage.input_tokens === "number")
       span.setAttribute(GEN_AI.USAGE_INPUT_TOKENS, usage.input_tokens);
     if (typeof usage.output_tokens === "number")
@@ -1888,9 +1900,13 @@ function setLlmResponseAttrs(
       span.setAttribute(GEN_AI.USAGE_CACHE_READ_INPUT_TOKENS, cr);
     if (typeof cc === "number" && cc > 0)
       span.setAttribute(GEN_AI.USAGE_CACHE_CREATION_INPUT_TOKENS, cc);
+    const reasoning =
+      usage.output_token_details?.reasoning ??
+      anthropicUsage?.output_tokens_details?.thinking_tokens;
+    if (typeof reasoning === "number" && reasoning > 0)
+      span.setAttribute(GEN_AI.USAGE_REASONING_OUTPUT_TOKENS, reasoning);
   }
 
-  const respMeta = (m.response_metadata as Record<string, unknown>) ?? {};
   const respModel =
     (typeof respMeta.model_name === "string" && respMeta.model_name) ||
     (typeof respMeta.model === "string" && respMeta.model) ||
