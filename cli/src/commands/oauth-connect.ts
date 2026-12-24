@@ -33,7 +33,7 @@ import {
   waitingEvent,
 } from '../cli/runtime.js';
 import { isRepository, parseTimeoutSeconds } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { headlessReason } from './login.js';
 import { setGitHubRepository } from './oauth-apps.js';
@@ -123,7 +123,7 @@ async function waitForSession(
   const timedOut = () =>
     new CliError(
       'timeout',
-      `Stopped waiting for ${NAMES[provider]}. If you finished in the browser, run \`${terminalCommand()} connections list\` to check; otherwise run the command again.`
+      `Stopped waiting for ${NAMES[provider]}. If you finished in the browser, run \`${selectedCommand()} connections list\` to check; otherwise run the command again.`
     );
   return pollUntil(
     (timeLeft) =>
@@ -196,13 +196,13 @@ export async function oauthConnectCommand(
     if (options[key] !== undefined && optionFlag?.key !== key) {
       throw usageError(
         optionFlag
-          ? `${terminalCommand()} connect ${provider} takes ${optionFlag.flag}, not --${key}.`
-          : `${terminalCommand()} connect ${provider} connects one workspace per approval and takes no --${key}.`
+          ? `${selectedCommand()} connect ${provider} takes ${optionFlag.flag}, not --${key}.`
+          : `${selectedCommand()} connect ${provider} connects one workspace per approval and takes no --${key}.`
       );
     }
   }
   if (options.repo !== undefined && provider !== 'github') {
-    throw usageError(`--repo is only for ${terminalCommand()} connect github.`);
+    throw usageError(`--repo is only for ${selectedCommand()} connect github.`);
   }
   if (options.repo !== undefined && !isRepository(options.repo)) {
     throw usageError('--repo takes owner/name, for example acme/api.');
@@ -341,8 +341,8 @@ it works once, in that one browser, for 10 minutes. With --json the first line i
           .map(([key]) => `--${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`);
         if (parentOptions.length) {
           throw usageError(
-            `${terminalCommand()} connect ${provider} connects in a browser and takes no ${parentOptions.join(', ')}. ` +
-              `Run \`${terminalCommand()} connect ${provider} --help\` for its options.`
+            `${selectedCommand()} connect ${provider} connects in a browser and takes no ${parentOptions.join(', ')}. ` +
+              `Run \`${selectedCommand()} connect ${provider} --help\` for its options.`
           );
         }
         await oauthConnectCommand(provider, opts);

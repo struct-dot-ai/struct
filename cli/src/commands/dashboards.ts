@@ -40,7 +40,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { integerOption } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 export const DASHBOARD_VISIBILITIES = ['team', 'private'] as const;
@@ -82,7 +82,7 @@ export interface DashboardsDeleteOptions {
 function dashboardId(value: string): string {
   if (!DASHBOARD_ID.test(value)) {
     throw usageError(
-      `Not a dashboard id or slug. Run \`${terminalCommand()} dashboards list\` to find one.`,
+      `Not a dashboard id or slug. Run \`${selectedCommand()} dashboards list\` to find one.`,
       'invalid_id'
     );
   }
@@ -343,14 +343,14 @@ function printSave(outcome: DashboardSaveResult, created: boolean): void {
 }
 
 export async function dashboardsCreateCommand(options: DashboardsCreateOptions): Promise<void> {
-  const document = await readDocument(options.file, `${terminalCommand()} dashboards create`);
+  const document = await readDocument(options.file, `${selectedCommand()} dashboards create`);
   const dryRun = options.dryRun === true;
   const credential = await resolveCredential();
   const outcome = await save(
     (request) => createDashboard({ document, dryRun }, request),
     credential,
     dryRun,
-    `check with \`${terminalCommand()} dashboards list\``
+    `check with \`${selectedCommand()} dashboards list\``
   );
   printSave(outcome, true);
 }
@@ -368,17 +368,17 @@ export async function dashboardsUpdateCommand(
   );
   if (expectedVersion === undefined) {
     throw usageError(
-      `--expected-version is required: the latest version you reviewed (\`${terminalCommand()} dashboards get <id> --json\` shows it).`
+      `--expected-version is required: the latest version you reviewed (\`${selectedCommand()} dashboards get <id> --json\` shows it).`
     );
   }
-  const document = await readDocument(options.file, `${terminalCommand()} dashboards update`);
+  const document = await readDocument(options.file, `${selectedCommand()} dashboards update`);
   const dryRun = options.dryRun === true;
   const credential = await resolveCredential();
   const outcome = await save(
     (request) => updateDashboard(target, { document, expectedVersion, dryRun }, request),
     credential,
     dryRun,
-    `check with \`${terminalCommand()} dashboards get ${target} --json\``
+    `check with \`${selectedCommand()} dashboards get ${target} --json\``
   );
   printSave(outcome, false);
 }

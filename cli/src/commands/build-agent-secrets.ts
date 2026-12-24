@@ -30,7 +30,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 /** The workspace secret the Struct Build Agent reads (the web app's Secrets editor). */
 export const AGENT_SECRET_NAME = 'code-agent-env';
@@ -186,7 +186,7 @@ export async function buildAgentSecretsRemoveCommand(name: string): Promise<void
     if (error instanceof ApiError && error.status === 404) {
       throw new CliError(
         'secret_not_found',
-        `No secret named ${name}. Run \`${terminalCommand()} agent jobs build secrets list\` to see the saved names.`
+        `No secret named ${name}. Run \`${selectedCommand()} agent jobs build secrets list\` to see the saved names.`
       );
     }
     throw error;

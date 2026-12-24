@@ -28,7 +28,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { integerOption, pageId, resourceId } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 const MAX_OFFSET = 4 * 1024 * 1024;
@@ -39,7 +39,7 @@ export function parseSkillReference(value: string) {
   const match = REF.exec(value);
   if (!match || (match[1].toLowerCase() === 'notion') !== Boolean(match[3])) {
     throw usageError(
-      `Use a skill reference returned by \`${terminalCommand()} agent skills search\` or \`${terminalCommand()} agent skills browse\`.`
+      `Use a skill reference returned by \`${selectedCommand()} agent skills search\` or \`${selectedCommand()} agent skills browse\`.`
     );
   }
   return {

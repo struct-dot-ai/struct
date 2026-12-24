@@ -328,6 +328,78 @@ test('a printed next step, run as printed in a fresh shell, reaches the server i
   assert.equal(obs.state.requests.length, 0);
 });
 
+test('commands inside --json, run as given in a fresh shell, reach the server they came from', async (t) => {
+  const { api, obs, run } = await fixture(t);
+  const save = ['--server', api.origin(), 'login', '--with-token'];
+  await run(['--profile', 'lab', '--mode', 'self-hosted', ...save], { input: 'fixture-core' });
+  await run(['--profile', 'work', '--mode', 'cloud', ...save], { input: 'fixture-cloud' });
+  // Written by the server: a complete command and a sentence that names one.
+  const command = 'K8S_TOKEN=<token> struct connect kubernetes';
+  const sentence = 'Then run `struct connections grant-command <id>`.';
+  const connection = {
+    provider: 'kubernetes',
+    kind: 'kubernetes',
+    authMethod: 'token',
+    connectSupported: true,
+    setupCommands: true,
+    cliCommand: command,
+  };
+  const publication = { scopeId: 'scope-1', publicationRevision: 2 };
+  const pageId = '11111111-1111-1111-1111-111111111111';
+  const bodies = {
+    '/api/observations/drafts/draft-1/publish': publication,
+    '/api/observations/scopes/scope-1/publications/2': { publication },
+    '/api/observations/scopes/scope-1/verify': { scope: {}, summary: {}, observations: [] },
+    '/api/connections/notion-1/notion/pages': {
+      pages: [{ pageId, title: 'Runbooks' }],
+      nextCursor: 'next',
+    },
+    '/api/connections/catalog': {
+      providers: [{ provider: 'kubernetes', summary: sentence, connection }],
+    },
+    '/api/connections/setup': { connectCommand: command, notes: [sentence] },
+  };
+  api.state.api = ({ path }) => bodies[path] && { body: bodies[path] };
+
+  const { verification } = await run(['--profile', 'lab', 'observations', 'publish', 'draft-1']);
+  const pages = await run(['--profile', 'work', 'notion', 'pages', 'notion-1']);
+  for (const [words, start, path, query] of [
+    [
+      verification.argv,
+      'struct --profile lab observations verify scope-1 ',
+      '/api/observations/scopes/scope-1/verify',
+      { since_seconds: '300' },
+    ],
+    [
+      pages.pages[0].browseCommand.split(' '),
+      'struct --profile work notion pages notion-1 ',
+      '/api/connections/notion-1/notion/pages',
+      { parent_id: pageId },
+    ],
+    [
+      pages.nextCommand.split(' '),
+      'struct --profile work notion pages notion-1 ',
+      '/api/connections/notion-1/notion/pages',
+      { cursor: 'next' },
+    ],
+  ]) {
+    assert.ok(words.join(' ').startsWith(start), words.join(' '));
+    await run(words.slice(1), { text: true });
+    const request = api.state.requests.at(-1);
+    assert.equal(request.path, path);
+    assert.deepEqual({ ...request.query, ...query }, request.query);
+  }
+
+  const { providers } = await run(['--profile', 'work', 'connections', 'catalog']);
+  const setup = await run(['--profile', 'work', 'connect', 'kubernetes', '--print-commands']);
+  const selected = 'K8S_TOKEN=<token> struct --profile work connect kubernetes';
+  assert.equal(providers[0].connection.cliCommand, selected);
+  assert.equal(setup.connectCommand, selected);
+  assert.equal(providers[0].summary, sentence);
+  assert.deepEqual(setup.notes, [sentence]);
+  assert.equal(obs.state.requests.length, 0);
+});
+
 test('printed commands stay plain on Struct Cloud and never repeat an unusable address', async (t) => {
   const { run } = await fixture(t);
   const next = (start) => `Read a guide: ${start} docs <topic>  (for example: ${start} docs `;

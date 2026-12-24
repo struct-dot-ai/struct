@@ -195,7 +195,7 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   const published = await run(['publish', 'draft-1']);
   assert.equal(calls.length, 1);
   const { argv } = published.data.verification;
-  assert.deepEqual(argv, ['struct', 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
+  assert.deepEqual(argv, ['struct', '--mode', 'cloud', '--server', server.origin(), 'observations', 'verify', 'scope-1', '--revision', '2', '--since', '5m', '--json']);
   const checked = await runCli(argv.slice(1), { home, server: server.origin(), env: { STRUCT_TOKEN: 'at-test' } });
   assert.equal(checked.code, 0, checked.stderr);
   assert.deepEqual(calls.map(({method}) => method), ['POST', 'GET', 'GET']);
@@ -208,10 +208,10 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
 
   live.scope.headRevision = 3;
   live.since = '2026-11-19T20:58:00.123101+01:00';
-  const superseded = await run(argv.slice(2, -1));
+  const superseded = await run(argv.slice(6, -1));
   assert.equal(superseded.data.publicationComparison.matchesHead, false);
   assert.equal(superseded.data.publicationComparison.windowStartsAfterPublication, true);
-  const text = await run(argv.slice(2, -1), { json: false });
+  const text = await run(argv.slice(6, -1), { json: false });
   assert.match(text.stdout, /head changed/);
   assert.match(text.stdout, /old: no newer trace or log confirmed/);
   assert.match(text.stdout, /metric: no newer trace or log confirmed/);
@@ -287,13 +287,13 @@ test(`stop preserves its draft for recovery after a ${failure} publication respo
   assert.equal(output.code, 1);
   assert.equal(output.data.error.code, expectedCode);
   assert.equal(output.data.error.draftId, 'draft-1');
-  assert.match(output.data.error.message, /struct observations publish draft-1/);
+  assert.match(output.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ observations publish draft-1/);
   assert.equal(calls.length, 3); // No automatic redraft, rebase or publication retry.
   const recovered = await run(['publish', output.data.error.draftId]);
   assert.equal(recovered.code, 0);
   const { verification, ...original } = recovered.data;
   assert.deepEqual(original, receipt);
-  assert.deepEqual(verification.argv.slice(0, 4), ['struct', 'observations', 'verify', 'scope-1']);
+  assert.deepEqual(verification.argv.slice(5, 8), ['observations', 'verify', 'scope-1']);
   assert.equal(calls.filter((call) => call.path.endsWith('/drafts')).length, 1);
 });
 }

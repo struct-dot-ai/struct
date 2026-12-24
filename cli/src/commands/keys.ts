@@ -39,7 +39,7 @@ import {
 } from '../observability/edition.js';
 import { CliError, info, isJsonOutput, plainText, result, usageError } from '../cli/runtime.js';
 import { integerOption } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 /** One kind of key, managed with `struct keys <name>`. */
 export interface KeyKind {
@@ -338,7 +338,7 @@ export async function keysRevokeCommand(kind: KeyKind, id: string): Promise<void
         ? revokeIngestKeyIngestKeysKeyIdDelete(id, request)
         : revokeApiKeyApiKeysKeyIdDelete(id, request),
     credential,
-    `No ${label} ${id}${edition().text.keysScope}. Run \`${terminalCommand()} keys ${kind.name} list\` to find one.`
+    `No ${label} ${id}${edition().text.keysScope}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(`Revoked ${label} ${id}.`);
   // Ingest keys and API keys can read configured observations (a key listed under a kind with a
@@ -350,7 +350,7 @@ export async function keysRevokeCommand(kind: KeyKind, id: string): Promise<void
 function checkId(id: string, label: string, kind: KeyKind): void {
   if (!KEY_ID.test(id)) {
     throw usageError(
-      `"${plainText(id)}" is not ${label}. Run \`${terminalCommand()} keys ${kind.name} list\` to find one.`
+      `"${plainText(id)}" is not ${label}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
     );
   }
 }
@@ -367,7 +367,7 @@ export async function keysGrantCommand(kind: KeyKind, id: string, pair: string):
         ? addIngestKeyObservationGrantIngestKeysKeyIdObservationGrantsPost(id, body, request)
         : addObservationGrantApiKeysKeyIdObservationGrantsPost(id, body, request),
     credential,
-    `No live ${kind.noun} ${id}${edition().text.keysScope}. Run \`${terminalCommand()} keys ${kind.name} list\` to find one.`
+    `No live ${kind.noun} ${id}${edition().text.keysScope}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(`${label} ${id} can read ${plainText(grant.serviceName)}:${plainText(grant.environment)}.`);
   result({ type: kind.name, keyId: id, grant }, grant.id);
@@ -392,7 +392,7 @@ export async function keysUngrantCommand(
           )
         : removeObservationGrantApiKeysKeyIdObservationGrantsGrantIdDelete(id, grantId, request),
     credential,
-    `No grant ${grantId} on ${kind.noun} ${id}. Run \`${terminalCommand()} keys ${kind.name} list\` to find one.`
+    `No grant ${grantId} on ${kind.noun} ${id}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(
     `${kind.pairs?.label} ${id} can no longer read that pair, and with no pair left it reads nothing.` +

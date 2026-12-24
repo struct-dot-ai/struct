@@ -786,7 +786,7 @@ test('keys ingest grant and ungrant change one pair, and a key made without pair
   const missing = await run(['keys', 'ingest', 'grant', 'missing', 'checkout-api:production']);
   assert.equal(missing.code, 1);
   assert.match(missing.stdout, /key_not_found/);
-  assert.match(missing.stdout, /struct keys ingest list/);
+  assert.match(missing.stdout, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ keys ingest list/);
 });
 
 test('keys api create --help groups scopes by category and notes disjoint runtime and automation rules', async () => {

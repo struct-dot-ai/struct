@@ -31,7 +31,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import type { Credential, Operation } from '../observability/edition.js';
 import { callWithKey, resolveKey } from './session.js';
 
@@ -81,7 +81,7 @@ async function memberId(user: string, credential: Credential): Promise<string> {
   if (USER_ID.test(user)) return user;
   if (!EMAIL.test(user.trim())) {
     throw usageError(
-      `Name the person by user id (user_…) or email address. Run \`${terminalCommand()} members list\` to see them.`
+      `Name the person by user id (user_…) or email address. Run \`${selectedCommand()} members list\` to see them.`
     );
   }
   const wanted = user.trim().toLowerCase();
@@ -207,7 +207,7 @@ export async function membersInvitesListCommand(): Promise<void> {
 export async function membersInvitesRevokeCommand(id: string): Promise<void> {
   if (!INVITATION_ID.test(id)) {
     throw usageError(
-      `That is not an invitation id. Run \`${terminalCommand()} members invites list\` to find one.`
+      `That is not an invitation id. Run \`${selectedCommand()} members invites list\` to find one.`
     );
   }
   const invitation = await call<Invitation>(

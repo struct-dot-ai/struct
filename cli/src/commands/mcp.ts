@@ -19,7 +19,7 @@ import { describeError, discoverMcpResource } from '../auth/oauth-flow.js';
 import { CliError, info, PLAIN_ARGUMENT, result, shellArg } from '../cli/runtime.js';
 import { setMcpServerUrl, TomlError } from '../config/codex-config.js';
 import { readJsonFile, writeFileAtomic } from '../config/files.js';
-import { terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 export const MCP_CLIENTS = ['claude', 'cursor', 'codex'] as const;
 export type McpClient = (typeof MCP_CLIENTS)[number];
@@ -222,7 +222,7 @@ async function installClaude(url: string, options: McpInstallOptions): Promise<v
       throw new CliError(
         'already_installed',
         `${CLIENT_NAMES[client]} already has a different MCP server named "${SERVER_NAME}". ` +
-          `Remove it first (\`${argv[0]} mcp remove ${SERVER_NAME} --scope user\`), then run \`${terminalCommand()} mcp install --client ${client}\` again.`
+          `Remove it first (\`${argv[0]} mcp remove ${SERVER_NAME} --scope user\`), then run \`${selectedCommand()} mcp install --client ${client}\` again.`
       );
     }
     changed = false;
@@ -252,7 +252,7 @@ type FileClient = 'cursor' | 'codex';
 function configError(client: FileClient, problem: string): CliError {
   return new CliError(
     `${client}_config_invalid`,
-    `${problem} Fix it, or run \`${terminalCommand()} mcp install --client ${client} --print\` and add the entry yourself.`
+    `${problem} Fix it, or run \`${selectedCommand()} mcp install --client ${client} --print\` and add the entry yourself.`
   );
 }
 

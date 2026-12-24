@@ -1378,7 +1378,7 @@ test('gcp --print-commands sends only the project, from --project or GOOGLE_CLOU
   );
   assert.equal(
     printed.data.connectCommand,
-    'struct connect gcp --project acme-prod-123 --key-file struct-agent-key.json'
+    `struct --mode cloud --server ${struct.origin()} connect gcp --project acme-prod-123 --key-file struct-agent-key.json`
   );
   const text = await runCli(['connect', 'gcp', '--print-commands', '--project', 'acme-prod-123'], {
     home,
@@ -1631,7 +1631,7 @@ test('connections rotate names its own usage for a stray argument', async () => 
     assert.equal(output.code, 2);
     assert.equal(
       JSON.parse(output.stdout).error.message,
-      'Unexpected argument after the connection id. Give values as --flag value; run `struct connections rotate --help`.'
+      `Unexpected argument after the connection id. Give values as --flag value; run \`struct --mode cloud --server ${struct.origin()} connections rotate --help\`.`
     );
     assert.equal(
       struct.state.requests.filter((r) => r.path === '/api/connections/gcp-1/rotate').length,
@@ -1645,7 +1645,7 @@ test('connections rotate names its own usage for a stray argument', async () => 
     });
     assert.match(
       JSON.parse(connect.stdout).error.message,
-      /after the provider.*struct connect --help/
+      /after the provider.*struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connect --help/
     );
   } finally {
     struct.state.api = previous;

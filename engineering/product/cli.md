@@ -130,6 +130,29 @@ See `same origin, separate Cloud and self-hosted credentials, dispatch, override
 
 Verified by: [profile isolation](../../cli/tests/profiles.test.mjs)
 
+## CLI-PROFILE-3 — Keep printed commands on the selected server
+
+Every `struct` command the CLI prints while it runs must reach the server that run used, even
+from a fresh shell. This covers results, notices, errors and commands inside `--json`. Name the
+selected profile, or the mode and address when no profile is saved. With the default Cloud
+profile, print plain `struct`. Never include a key or token, so a run that used `STRUCT_TOKEN`
+needs it again. Leave out an address that is not a valid origin because it can hold a password.
+
+When the server sends a complete command, such as `cliCommand` or `connectCommand`, change only
+its start. Leave sentences the server wrote alone, even when they name a command. Help and guides
+show plain `struct`.
+
+See `selectedCommand`, `every command printed while the CLI runs takes its start from the selected server`,
+`a printed next step, run as printed in a fresh shell, reaches the server it came from`,
+`commands inside --json, run as given in a fresh shell, reach the server they came from` and
+`printed commands stay plain on Struct Cloud and never repeat an unusable address`.
+
+Verified by: [the shared start of a command](../../cli/src/config/target.ts)
+
+Verified by: [source check for commands written by hand](../../cli/tests/printed-commands.test.mjs)
+
+Verified by: [requests each server received](../../cli/tests/profiles.test.mjs)
+
 ## CLI-5 — Use the environment token only for its intended target
 
 When a command resolves a credential, a nonempty `STRUCT_TOKEN` takes precedence over saved

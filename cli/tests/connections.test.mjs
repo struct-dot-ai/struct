@@ -314,7 +314,7 @@ test('catalog lists providers and shows one provider with its fields and env var
   assert.deepEqual(unknown.data.error, {
     code: 'unknown_provider',
     message:
-      'No connection catalog entry for this provider. Run `struct connections catalog` to see providers.',
+      `No connection catalog entry for this provider. Run \`struct --mode cloud --server ${struct.origin()} connections catalog\` to see providers.`,
   });
 });
 
@@ -596,7 +596,7 @@ test('dry run reads fields from catalog env vars and --field flags, warning abou
   const browser = await json(['connections', 'test', '--provider', 'github']);
   assert.equal(browser.data.error.code, 'test_not_supported');
   // GitHub cannot be tested after connecting either, so the error does not suggest it.
-  assert.doesNotMatch(browser.data.error.message, /struct connections test <id>/);
+  assert.doesNotMatch(browser.data.error.message, /connections test <id>/);
   const both = await json(['connections', 'test', 'obs-1', '--provider', 'datadog']);
   assert.equal(both.code, 2);
 });
@@ -1392,7 +1392,7 @@ test('rotate reads a piped token, and refuses nothing given or a provider withou
   const datadog = await json(['connections', 'rotate', 'obs-1']);
   assert.equal(datadog.data.error.code, 'rotate_not_supported');
   assert.match(datadog.data.error.message, /Replace its credential in the Struct web app/);
-  assert.doesNotMatch(datadog.data.error.message, /struct connect /);
+  assert.doesNotMatch(datadog.data.error.message, /struct .*connect /);
   assert.equal(rotations().length, 1);
 });
 
@@ -1402,7 +1402,7 @@ test('rotate names its own usage for a stray argument', async () => {
   assert.equal(code, 2);
   assert.equal(
     data.error.message,
-    'Unexpected argument after the connection id. Give values as --flag value; run `struct connections rotate --help`.'
+    `Unexpected argument after the connection id. Give values as --flag value; run \`struct --mode cloud --server ${struct.origin()} connections rotate --help\`.`
   );
   assert.equal(rotations().length, 0);
 });
@@ -2108,7 +2108,7 @@ test('rotate refuses a saved OAuth MCP server before asking for anything', async
       });
       assert.equal(refused.code, 1, refused.stderr);
       assert.equal(refused.data.error.code, 'rotate_not_supported');
-      assert.match(refused.data.error.message, /struct connections remove m-1 --yes/);
+      assert.match(refused.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ connections remove m-1 --yes/);
       assert.match(refused.data.error.message, /--auth oauth/);
       assert.doesNotMatch(refused.stdout + refused.stderr, /new-SECRET-token/);
     }

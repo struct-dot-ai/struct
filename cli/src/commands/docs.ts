@@ -7,7 +7,7 @@
 
 import { CliError, ExitCode, isJsonOutput, result, usageError } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { edition } from '../observability/edition.js';
 
 export interface BundledDoc {
@@ -99,7 +99,7 @@ export function docsShowCommand(topic: string): void {
     // Fixed error text: never repeat the unknown operand, which could be a pasted credential.
     throw new CliError(
       'unknown_topic',
-      `Unknown documentation topic. Available topics:\n  ${available.join(', ')}\nRun \`${terminalCommand()} docs search <query>\` to search all guides.`,
+      `Unknown documentation topic. Available topics:\n  ${available.join(', ')}\nRun \`${selectedCommand()} docs search <query>\` to search all guides.`,
       ExitCode.Error,
       { topics: available }
     );
@@ -125,7 +125,7 @@ export function docsSearchCommand(query: string): void {
   const trimmed = query.trim();
   if (!trimmed) {
     throw usageError(
-      `Give search words, for example: ${terminalCommand()} docs search observations.`
+      `Give search words, for example: ${selectedCommand()} docs search observations.`
     );
   }
   const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);

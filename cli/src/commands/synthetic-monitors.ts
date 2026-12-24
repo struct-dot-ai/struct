@@ -46,7 +46,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { resourceId } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 import { readSecretFile, readStdin } from './connect.js';
 import { ago } from './metric-pulling.js';
@@ -66,7 +66,7 @@ const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$/;
 
 const NOT_FOUND = {
   code: 'synthetic_monitor_not_found',
-  message: `No synthetic monitor with that id in this workspace. Run \`${terminalCommand()} synthetic-monitors list\` to see ids.`,
+  message: `No synthetic monitor with that id in this workspace. Run \`${selectedCommand()} synthetic-monitors list\` to see ids.`,
 };
 
 /**
@@ -89,7 +89,7 @@ async function call<T>(
     if (error.status === 422 && !typed) {
       throw new ApiError(
         error.code,
-        `The server rejected the request as invalid; check the values against \`${terminalCommand()} synthetic-monitors add --help\`.`,
+        `The server rejected the request as invalid; check the values against \`${selectedCommand()} synthetic-monitors add --help\`.`,
         422,
         null
       );
@@ -525,7 +525,7 @@ export async function syntheticUpdateCommand(
   };
   if (Object.keys(body).length === 0) {
     throw usageError(
-      `Nothing to change: pass at least one option. See \`${terminalCommand()} synthetic-monitors update --help\`.`
+      `Nothing to change: pass at least one option. See \`${selectedCommand()} synthetic-monitors update --help\`.`
     );
   }
   const credential = await resolveCredential();

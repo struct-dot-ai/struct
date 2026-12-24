@@ -30,7 +30,7 @@ import { TIMEOUTS } from '../observability/timeouts.js';
 import { type Credential, edition, resolveCredential } from '../observability/edition.js';
 import { CliError, info, isJsonOutput, plainText, result, usageError } from '../cli/runtime.js';
 import { integerOption, parseSince } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 const MIN_WINDOW_SECONDS = 60;
 const MAX_WINDOW_SECONDS = 30 * 86_400;
@@ -485,7 +485,7 @@ function rowId(kind: string, id: string): string {
   if (!/^[A-Za-z0-9_-]{1,128}$/u.test(id)) {
     throw usageError(
       kind === 'log row'
-        ? `Give a log row id: the \`id\` of a raw logs row from \`${terminalCommand()} telemetry query\`.`
+        ? `Give a log row id: the \`id\` of a raw logs row from \`${selectedCommand()} telemetry query\`.`
         : `Give a ${kind} id from a telemetry query result.`,
       'invalid_id'
     );

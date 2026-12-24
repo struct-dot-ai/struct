@@ -40,7 +40,7 @@ import {
   result,
   usageError,
 } from '../cli/runtime.js';
-import { terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 export const MEMBER_ROLES = ['admin', 'member'] as const;
 export type MemberRole = (typeof MEMBER_ROLES)[number];
@@ -85,7 +85,7 @@ async function change<T>(
     ) {
       throw new CliError(
         'outcome_unknown',
-        `Struct did not confirm this change, so it may or may not have been made. Check with \`${terminalCommand()} ${check}\` before trying again.`
+        `Struct did not confirm this change, so it may or may not have been made. Check with \`${selectedCommand()} ${check}\` before trying again.`
       );
     }
     throw error;
@@ -153,7 +153,7 @@ export async function membersInvitesListCommand(): Promise<void> {
 export async function membersInvitesRevokeCommand(id: string): Promise<void> {
   if (!INVITATION_ID.test(id)) {
     throw usageError(
-      `That is not an invitation id. Run \`${terminalCommand()} members invites list\` to find one.`
+      `That is not an invitation id. Run \`${selectedCommand()} members invites list\` to find one.`
     );
   }
   const credential = await resolveCredential();
@@ -170,7 +170,7 @@ async function memberId(user: string, credential: Credential): Promise<string> {
   if (USER_ID.test(user)) return user;
   if (!EMAIL.test(user.trim())) {
     throw usageError(
-      `Name the member by user id (user_…) or email address. Run \`${terminalCommand()} members list\` to see them.`
+      `Name the member by user id (user_…) or email address. Run \`${selectedCommand()} members list\` to see them.`
     );
   }
   const { members } = await callSetup(listMembersMembersGet, credential);

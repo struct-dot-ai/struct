@@ -626,10 +626,10 @@ test('a change with no answer says how to check it and is not sent again', async
   });
   const cases = [
     // A create runs one check before Struct saves it, so it may be saved by the time the answer is lost.
-    [['monitors', 'create', '--file', '-'], 'check with `struct monitors list`'],
-    [['monitors', 'update', ID, '--file', '-'], `struct monitors get ${ID} --json`],
-    [['monitors', 'delete', ID, '--yes'], `struct monitors get ${ID}\` (not_found means it was deleted)`],
-    [['monitors', 'resolve', ID, FIRING], `find firing ${FIRING} in \`struct monitors firings ${ID} --json\``],
+    [['monitors', 'create', '--file', '-'], `check with \`struct --mode cloud --server ${struct.origin()} monitors list\``],
+    [['monitors', 'update', ID, '--file', '-'], `struct --mode cloud --server ${struct.origin()} monitors get ${ID} --json`],
+    [['monitors', 'delete', ID, '--yes'], `struct --mode cloud --server ${struct.origin()} monitors get ${ID}\` (not_found means it was deleted)`],
+    [['monitors', 'resolve', ID, FIRING], `find firing ${FIRING} in \`struct --mode cloud --server ${struct.origin()} monitors firings ${ID} --json\``],
   ];
   for (const [args, check] of cases) {
     calls.length = 0;

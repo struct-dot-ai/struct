@@ -3,7 +3,7 @@ import { chmodSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } f
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Command } from 'commander';
-import { CliError, ExitCode, isJsonOutput, result, shellArg, usageError } from '../cli/runtime.js';
+import { CliError, ExitCode, result, shellArg, usageError } from '../cli/runtime.js';
 import { API_CONFIG, DEFAULT_API_URL, DEFAULT_OBSERVABILITY_API_URL } from '../constants.js';
 
 type Mode = 'cloud' | 'self-hosted';
@@ -173,11 +173,6 @@ export function selectedCommand(): string {
   return observability
     ? `STRUCT_OBSERVABILITY_API_URL=${shellArg(observability)} ${command}`
     : command;
-}
-
-/** `selectedCommand` for text that `--json` also returns, where a command keeps its plain start. */
-export function terminalCommand(): string {
-  return isJsonOutput() ? 'struct' : selectedCommand();
 }
 
 /** A complete command from the server, such as `API_KEY=… struct connect datadog`. */

@@ -5,7 +5,7 @@
  */
 
 import { usageError } from './runtime.js';
-import { terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 /** Opaque API ids stay a single path segment; never repeat invalid user input. */
 export function resourceId(value: string, label: string): string {
@@ -19,7 +19,7 @@ export function pageId(value: string): string {
     !/^[a-f\d]{32}$/i.test(hex) ||
     !/^(?:[a-f\d]{32}|[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})$/i.test(value)
   ) {
-    throw usageError(`Use a page id returned by \`${terminalCommand()} notion pages\`.`);
+    throw usageError(`Use a page id returned by \`${selectedCommand()} notion pages\`.`);
   }
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`.toLowerCase();
 }

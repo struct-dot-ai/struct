@@ -2,7 +2,7 @@
 
 import type { EditionText } from '../observability/edition.js';
 import { SLACK_BOT_TOKEN_ENV } from './slack-token.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 export const CORE_TEXT: EditionText = {
   docsDescription: 'Read Struct documentation offline (list, search, or print a topic such as sil)',
@@ -51,7 +51,7 @@ can't be deleted.
   groupCreateFileOrFlags:
     'Give the group as --file or as flags (--name, --channel, --slack-bot-token-file), not both.',
   groupCreateNeeds:
-    `${terminalCommand()} notification-groups create needs --name and at least one --channel <channel-id> ` +
+    `${selectedCommand()} notification-groups create needs --name and at least one --channel <channel-id> ` +
     '(or --file, which can also name webhooks).',
   groupUpdateRepeatNeeds:
     '--repeat sets the interval of the --add-channel destinations; give one with it.',

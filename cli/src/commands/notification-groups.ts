@@ -41,7 +41,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { call, readBody } from './monitors.js';
 
@@ -131,7 +131,7 @@ const NO_UPDATE: UpdateDestinations = {
 function checkId(id: string): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(id)) {
     throw usageError(
-      `Give a group id (from \`${terminalCommand()} notification-groups list\`).`,
+      `Give a group id (from \`${selectedCommand()} notification-groups list\`).`,
       'invalid_id'
     );
   }
@@ -317,7 +317,7 @@ async function createBody(
     return {
       body: await readBody<NotificationGroupCreate>(
         options.file,
-        `${terminalCommand()} notification-groups create`,
+        `${selectedCommand()} notification-groups create`,
         'group'
       ),
       flagged,
@@ -400,7 +400,7 @@ export async function notificationGroupsUpdateCommand(
     ? {}
     : await readBody<NotificationGroupUpdate>(
         options.file,
-        `${terminalCommand()} notification-groups update`,
+        `${selectedCommand()} notification-groups update`,
         'group'
       );
   const credential = await resolveCredential();

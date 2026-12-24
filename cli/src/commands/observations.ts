@@ -45,7 +45,7 @@ import {
 } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
 import { integerOption } from '../cli/validation.js';
-import { selectedCommand, selectedWords, terminalCommand } from '../config/target.js';
+import { selectedCommand, selectedWords } from '../config/target.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { checkRoot, checkTree } from '../observations/check.js';
 import { sinceSeconds } from './telemetry.js';
@@ -325,7 +325,7 @@ async function publish(id: string, credential: Credential): Promise<ObservationP
     );
   } catch (error) {
     if (error instanceof CliError) {
-      const retry = `${terminalCommand()} observations publish ${shellArg(id)}`;
+      const retry = `${COMMAND} publish ${shellArg(id)}`;
       throw new CliError(
         error.code,
         `${error.message}\nDraft ${id} is retained. After a timeout or transient failure, retry the same draft: ${retry}. For stale/conflicting drafts, review the diff and create a new draft.`,
@@ -354,9 +354,9 @@ function overlayChangeText(
 
 // The immutable receipt knows the scope and revision, but not which IDs changed.
 // Keep the read explicit. A transient read failure must never obscure a successful write.
-function verificationArgs(receipt: ObservationPublication, start = ['struct']) {
+function verificationArgs(receipt: ObservationPublication) {
   return [
-    ...start,
+    ...selectedWords(),
     'observations',
     'verify',
     receipt.scopeId,
@@ -389,7 +389,7 @@ function publicationText(receipt: ObservationPublication): string {
   return (
     `Published draft ${receipt.draftId}: scope ${receipt.scopeId}, publication ${receipt.publicationRevision}, ${target}.\n` +
     `SDK installation is not confirmed. Check artifact availability: ${COMMAND} status ${shellArg(receipt.scopeId)} --revision ${receipt.publicationRevision}\n` +
-    `After polling and fresh traffic, compare live evidence: ${verificationArgs(receipt, selectedWords()).map(shellArg).join(' ')}`
+    `After polling and fresh traffic, compare live evidence: ${verificationArgs(receipt).map(shellArg).join(' ')}`
   );
 }
 

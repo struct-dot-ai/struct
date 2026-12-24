@@ -618,7 +618,7 @@ test('a missing dashboard, a read-only login and a lost save answer have stable 
   assert.equal(lost.data.error.code, 'network_error');
   assert.match(
     lost.data.error.message,
-    /Struct may still have saved the dashboard: check with `struct dashboards list` before trying again\./
+    /Struct may still have saved the dashboard: check with `struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ dashboards list` before trying again\./
   );
   const lostDry = await json(['dashboards', 'create', '--file', file, '--dry-run']);
   assert.doesNotMatch(lostDry.data.error.message, /may still have saved/);
@@ -676,7 +676,7 @@ test("a proxy's 502 or 504 on a save may have saved it: say how to check, never 
     assert.equal(created.code, 1);
     assert.deepEqual(created.data.error, {
       code: 'server_error',
-      message: `Struct answered HTTP ${status} without saying whether it saved. Struct may still have saved the dashboard: check with \`struct dashboards list\` before trying again.`,
+      message: `Struct answered HTTP ${status} without saying whether it saved. Struct may still have saved the dashboard: check with \`struct --mode cloud --server ${struct.origin()} dashboards list\` before trying again.`,
     });
     assert.equal(saves().length, before + 1);
 
@@ -691,7 +691,7 @@ test("a proxy's 502 or 504 on a save may have saved it: say how to check, never 
     ]);
     assert.match(
       updated.data.error.message,
-      /may still have saved the dashboard: check with `struct dashboards get 4b7bccfe-[^`]+ --json` before trying again\.$/
+      /may still have saved the dashboard: check with `struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ dashboards get 4b7bccfe-[^`]+ --json` before trying again\.$/
     );
 
     const dry = await json(['dashboards', 'create', '--file', file, '--dry-run']);

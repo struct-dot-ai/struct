@@ -113,7 +113,7 @@ export async function readBody<T>(
 }
 
 import { table } from '../cli/table.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 export { table };
 
 function monitorState(monitor: Monitor, now = Date.now()): string {
@@ -211,8 +211,8 @@ function checkId(id: string, kind: 'monitor' | 'firing'): void {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(id)) {
     const from =
       kind === 'monitor'
-        ? `${terminalCommand()} monitors list`
-        : `${terminalCommand()} monitors firings <monitor-id>`;
+        ? `${selectedCommand()} monitors list`
+        : `${selectedCommand()} monitors firings <monitor-id>`;
     throw usageError(`Give a ${kind} id (from \`${from}\`).`, 'invalid_id');
   }
 }
@@ -443,7 +443,7 @@ export interface MonitorsBodyOptions {
 export async function monitorsPreviewCommand(options: MonitorsBodyOptions): Promise<void> {
   const body = await readBody<MonitorPreviewRequest>(
     options.file,
-    `${terminalCommand()} monitors preview`
+    `${selectedCommand()} monitors preview`
   );
   const credential = await resolveCredential();
   const preview = await call<import('../generated/cloud.js').MonitorPreviewResult>(
@@ -496,12 +496,12 @@ export async function monitorsPreviewCommand(options: MonitorsBodyOptions): Prom
 }
 
 export async function monitorsCreateCommand(options: MonitorsBodyOptions): Promise<void> {
-  const body = await readBody<MonitorCreate>(options.file, `${terminalCommand()} monitors create`);
+  const body = await readBody<MonitorCreate>(options.file, `${selectedCommand()} monitors create`);
   const credential = await resolveCredential();
   const monitor = await change(
     (request) => createMonitorMonitorsPost(body, request),
     credential,
-    `check with \`${terminalCommand()} monitors list\``
+    `check with \`${selectedCommand()} monitors list\``
   );
   result(monitor, `Created monitor "${plainText(monitor.name)}" (${monitor.id}).`);
 }
@@ -511,12 +511,12 @@ export async function monitorsUpdateCommand(
   options: MonitorsBodyOptions
 ): Promise<void> {
   checkId(id, 'monitor');
-  const body = await readBody<MonitorUpdate>(options.file, `${terminalCommand()} monitors update`);
+  const body = await readBody<MonitorUpdate>(options.file, `${selectedCommand()} monitors update`);
   const credential = await resolveCredential();
   const monitor = await change(
     (request) => updateMonitorMonitorsMonitorIdPut(id, body, request),
     credential,
-    `check with \`${terminalCommand()} monitors get ${shellArg(id)} --json\``
+    `check with \`${selectedCommand()} monitors get ${shellArg(id)} --json\``
   );
   result(monitor, `Updated monitor "${plainText(monitor.name)}" (${monitor.id}).`);
 }
@@ -544,7 +544,7 @@ export async function monitorsDeleteCommand(
   await change(
     (request) => deleteMonitorMonitorsMonitorIdDelete(id, request),
     credential,
-    `check with \`${terminalCommand()} monitors get ${shellArg(id)}\` (not_found means it was deleted)`
+    `check with \`${selectedCommand()} monitors get ${shellArg(id)}\` (not_found means it was deleted)`
   );
   result({ deleted: true, id }, `Deleted monitor ${id}.`);
 }
@@ -635,7 +635,7 @@ export async function monitorsResolveCommand(
         request
       ),
     credential,
-    `find firing ${shellArg(firingId)} in \`${terminalCommand()} monitors firings ${shellArg(monitorId)} --json\` (add --page 2, 3, … while hasMore is true until you find it; resolved means it was closed)`
+    `find firing ${shellArg(firingId)} in \`${selectedCommand()} monitors firings ${shellArg(monitorId)} --json\` (add --page 2, 3, … while hasMore is true until you find it; resolved means it was closed)`
   );
   result(firing, `Resolved firing ${firing.id}.`);
 }

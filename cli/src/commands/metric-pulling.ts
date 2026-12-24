@@ -63,7 +63,7 @@ import {
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
 import { resourceId } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { readSecretFile, readStdin } from './connect.js';
 import { table } from './monitors.js';
 
@@ -301,7 +301,7 @@ export async function metricPollingSetCommand(id: string, enabled: boolean): Pro
       code: 'connection_not_found',
       message:
         'No AWS, Azure or Google Cloud connection with that id in this workspace. ' +
-        `Run \`${terminalCommand()} connections metric-polling status\` to see them.`,
+        `Run \`${selectedCommand()} connections metric-polling status\` to see them.`,
     }
   );
   const name = `${plainText(connection.name)} (${plainText(connection.provider)})`;
@@ -407,13 +407,13 @@ export async function metricPollingScopeCommand(
   // Neither is ever repeated: a pasted secret can land in either position.
   if (!SCOPE_ID.test(scopeId)) {
     throw usageError(
-      `Invalid scope id. Copy it from \`${terminalCommand()} connections metric-polling status\`.`
+      `Invalid scope id. Copy it from \`${selectedCommand()} connections metric-polling status\`.`
     );
   }
   const region = regionValue?.trim() || undefined;
   if (region !== undefined && !REGION.test(region)) {
     throw usageError(
-      `Invalid region. Copy it from \`${terminalCommand()} connections metric-polling status\`.`
+      `Invalid region. Copy it from \`${selectedCommand()} connections metric-polling status\`.`
     );
   }
   if (cloud === 'aws' && region === undefined) {
@@ -437,7 +437,7 @@ export async function metricPollingScopeCommand(
       code: 'scope_not_found',
       message:
         'Struct has not found that scope for this workspace. ' +
-        `Run \`${terminalCommand()} connections metric-polling status\` to see the scopes it found.`,
+        `Run \`${selectedCommand()} connections metric-polling status\` to see the scopes it found.`,
     }
   );
   const name = scopeName(setting);
@@ -548,7 +548,7 @@ function presetKey(value: string | undefined): string {
   if (!KEY.test(key)) {
     // Never repeated: a pasted secret can land here.
     throw usageError(
-      `Unknown preset. Run \`${terminalCommand()} scrape-endpoints presets\` to see them.`
+      `Unknown preset. Run \`${selectedCommand()} scrape-endpoints presets\` to see them.`
     );
   }
   return key;
@@ -878,7 +878,7 @@ export async function scrapeAddCommand(
 
 const ENDPOINT_NOT_FOUND = {
   code: 'endpoint_not_found',
-  message: `No scrape endpoint with that id in this workspace. Run \`${terminalCommand()} scrape-endpoints list\` to see ids.`,
+  message: `No scrape endpoint with that id in this workspace. Run \`${selectedCommand()} scrape-endpoints list\` to see ids.`,
 };
 
 /** `struct scrape-endpoints enable|disable <id>`. */

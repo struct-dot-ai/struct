@@ -610,7 +610,7 @@ test("the server's refusals keep their code, and a validation error never repeat
   assert.equal(invalid.code, 1);
   assert.equal(
     invalid.data.error.message,
-    'The server rejected the request as invalid; check the values against `struct synthetic-monitors add --help`.'
+    `The server rejected the request as invalid; check the values against \`struct --mode cloud --server ${struct.origin()} synthetic-monitors add --help\`.`
   );
   neverPrinted(invalid);
 });

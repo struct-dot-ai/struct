@@ -25,7 +25,7 @@ import {
 } from '../generated/cloud.js';
 import { ApiError } from '../api/errors.js';
 import { CliError, info, isJsonOutput, plainText, result, shellArg } from '../cli/runtime.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { resolveCredential } from '../observability/edition.js';
 import { call, table } from './monitors.js';
 
@@ -195,7 +195,7 @@ export async function phoneNumbersRemoveCommand(number: string): Promise<void> {
     if (error instanceof ApiError && error.status === 404 && error.detail !== 'Not found') {
       throw new CliError(
         'phone_number_not_found',
-        `${plainText(phoneNumber)} is not one of your phone numbers (see \`${terminalCommand()} phone-numbers list\`); nothing was removed.`
+        `${plainText(phoneNumber)} is not one of your phone numbers (see \`${selectedCommand()} phone-numbers list\`); nothing was removed.`
       );
     }
     throw error;

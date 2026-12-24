@@ -7,7 +7,7 @@ import {
 import type { ObservationScopeVerificationResponse } from '../generated/cloud.js';
 import { ApiError } from '../api/errors.js';
 import { CliError, plainText, result, usageError } from '../cli/runtime.js';
-import { terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { type Credential, edition, resolveCredential } from '../observability/edition.js';
 import { TIMEOUTS } from '../observability/timeouts.js';
 import { checkedResponse, sinceSeconds } from './telemetry.js';
@@ -252,8 +252,8 @@ export async function doctorCommand(options: Options): Promise<void> {
       guidance.push('The latest configuration is not ready for download yet.');
     guidance.push(
       observations.verification === 'partial'
-        ? `Verification is partial. Exercise the target and run ${terminalCommand()} observations verify <scope-id> --observation <id> for the Observation you want to check.`
-        : `Exercise the target without restarting. Use ${terminalCommand()} observations verify and check the new value on fresh traffic.`
+        ? `Verification is partial. Exercise the target and run ${selectedCommand()} observations verify <scope-id> --observation <id> for the Observation you want to check.`
+        : `Exercise the target without restarting. Use ${selectedCommand()} observations verify and check the new value on fresh traffic.`
     );
   }
   result(

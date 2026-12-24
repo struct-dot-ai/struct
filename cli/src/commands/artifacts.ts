@@ -35,7 +35,7 @@ import { TIMEOUTS } from '../constants.js';
 import { readTextInput, utf8Bytes } from '../cli/input.js';
 import { CliError, info, isJsonOutput, result, shellArg, usageError } from '../cli/runtime.js';
 import { integerOption, parseSince } from '../cli/validation.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 
 export { parseSince } from '../cli/validation.js';
 
@@ -91,7 +91,7 @@ export interface ArtifactsVisibilityOptions {
 function artifactId(value: string): string {
   if (!ARTIFACT_ID.test(value)) {
     throw usageError(
-      `"${value}" is not an artifact id. Run \`${terminalCommand()} agent artifacts list\` to find one.`
+      `"${value}" is not an artifact id. Run \`${selectedCommand()} agent artifacts list\` to find one.`
     );
   }
   return value;
@@ -117,8 +117,8 @@ function readError(error: unknown, notFound: string): unknown {
     return new CliError(
       'artifact_changed',
       /\b(read|reload)\b/i.test(reason)
-        ? `${reason} \`${terminalCommand()} agent artifacts show\` reads the latest version.`
-        : `${reason} Read the latest version with \`${terminalCommand()} agent artifacts show\`, then try again.`
+        ? `${reason} \`${selectedCommand()} agent artifacts show\` reads the latest version.`
+        : `${reason} Read the latest version with \`${selectedCommand()} agent artifacts show\`, then try again.`
     );
   }
   if (status === 422)
@@ -440,7 +440,7 @@ export async function artifactsAttachmentCommand(
   const version = integerOption('<version>', versionValue, 1, 1_000_000) as number;
   if (!ARTIFACT_ID.test(attachmentId)) {
     throw usageError(
-      `That is not an attachment id. Run \`${terminalCommand()} agent artifacts show <id> --version <n> --json\` to see them.`
+      `That is not an attachment id. Run \`${selectedCommand()} agent artifacts show <id> --version <n> --json\` to see them.`
     );
   }
   const credential = await resolveCredential();
@@ -452,7 +452,7 @@ export async function artifactsAttachmentCommand(
   if (!attachment) {
     throw new CliError(
       'not_found',
-      `Version ${version} of that report has no such attachment. Run \`${terminalCommand()} agent artifacts show ${artifact} --version ${version} --json\` to see its attachments.`
+      `Version ${version} of that report has no such attachment. Run \`${selectedCommand()} agent artifacts show ${artifact} --version ${version} --json\` to see its attachments.`
     );
   }
   // The attachment's own name, without any directory part (it comes from the report).
@@ -622,7 +622,7 @@ function audienceError(
   detail: string | undefined
 ): CliError | undefined {
   if (!detail || !/\baudience\b/i.test(detail)) return undefined;
-  const check = `Check who can read it with \`${terminalCommand()} agent artifacts show ${artifact}\``;
+  const check = `Check who can read it with \`${selectedCommand()} agent artifacts show ${artifact}\``;
   return new CliError(
     'artifact_audience_changed',
     given
@@ -688,7 +688,7 @@ function savedText(detail: ArtifactDetail, created: boolean): string {
 export async function artifactsCreateCommand(options: ArtifactsCreateOptions): Promise<void> {
   const title = checkTitle(options.title);
   if (!title) throw usageError('--title is required.');
-  const markdown = await readMarkdown(options.file, `${terminalCommand()} agent artifacts create`);
+  const markdown = await readMarkdown(options.file, `${selectedCommand()} agent artifacts create`);
   const detail = await write(
     () =>
       callApi((request) =>
@@ -704,7 +704,7 @@ export async function artifactsCreateCommand(options: ArtifactsCreateOptions): P
         )
       ),
     'Struct is not saving new reports in this workspace.',
-    `check with \`${terminalCommand()} agent artifacts list\``
+    `check with \`${selectedCommand()} agent artifacts list\``
   );
   result(detail, savedText(detail, true));
 }
@@ -729,11 +729,11 @@ export async function artifactsAppendCommand(
   );
   if (expectedVersion === undefined) {
     throw usageError(
-      `--expected-version is required: the latest version you reviewed (\`${terminalCommand()} agent artifacts show <id> --json\` shows it).`
+      `--expected-version is required: the latest version you reviewed (\`${selectedCommand()} agent artifacts show <id> --json\` shows it).`
     );
   }
   const given = checkTitle(options.title);
-  const markdown = await readMarkdown(options.file, `${terminalCommand()} agent artifacts append`);
+  const markdown = await readMarkdown(options.file, `${selectedCommand()} agent artifacts append`);
   const credential = await resolveCredential();
   const title =
     given ??
@@ -763,7 +763,7 @@ export async function artifactsAppendCommand(
         credential
       ),
     notFoundMessage(),
-    `check with \`${terminalCommand()} agent artifacts versions ${artifact}\``,
+    `check with \`${selectedCommand()} agent artifacts versions ${artifact}\``,
     (detail) => audienceError(artifact, options.expectedVisibility, detail)
   );
   result(detail, savedText(detail, false));

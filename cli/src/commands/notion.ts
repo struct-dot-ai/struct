@@ -18,7 +18,7 @@ import { type Credential, resolveCredential } from '../auth/credentials.js';
 import { CliError, result, plainText, shellArg, usageError } from '../cli/runtime.js';
 import { integerOption, pageId, resourceId } from '../cli/validation.js';
 import { serverOrigin } from '../config/server.js';
-import { selectedCommand, terminalCommand } from '../config/target.js';
+import { selectedCommand } from '../config/target.js';
 import { TIMEOUTS } from '../constants.js';
 
 const MODES = ['read', 'write', 'read-write', 'none', 'custom'];
@@ -31,7 +31,7 @@ export function notionSettings(detail: ConnectionDetail): NotionCustomConfigurat
   if (detail.provider !== 'notion' || detail.config?.type !== 'notion') {
     throw new CliError(
       'notion_connection_required',
-      `Choose a Notion connection from \`${terminalCommand()} connections list --type notion\`.`
+      `Choose a Notion connection from \`${selectedCommand()} connections list --type notion\`.`
     );
   }
   return detail.config as NotionCustomConfiguration;
@@ -107,7 +107,7 @@ function readLocation(value: string, connection: string): Location {
     return location;
   } catch {
     throw usageError(
-      `Invalid or mismatched --at location. Use the browse command returned by \`${terminalCommand()} notion pages\`.`
+      `Invalid or mismatched --at location. Use the browse command returned by \`${selectedCommand()} notion pages\`.`
     );
   }
 }
@@ -161,7 +161,7 @@ export async function notionPagesCommand(id: string, options: PagesOptions): Pro
       ),
     credential
   );
-  const base = `${terminalCommand()} notion pages ${shellArg(connection)}`;
+  const base = `${selectedCommand()} notion pages ${shellArg(connection)}`;
   const pages = data.pages.map((page) => {
     const node = {
       pageId: page.pageId,
@@ -269,7 +269,7 @@ export async function notionConfigureCommand(id: string, options: ConfigureOptio
   if ([...allow].some((tool) => deny.has(tool)))
     throw usageError('A tool cannot be both allowed and denied.');
   if ([...allow, ...deny].some((tool) => !/^[A-Za-z0-9_-]{1,100}$/.test(tool)))
-    throw usageError(`Use tool ids from \`${terminalCommand()} connections tools\`.`);
+    throw usageError(`Use tool ids from \`${selectedCommand()} connections tools\`.`);
   const expected = integerOption(
     '--expected-revision',
     options.expectedRevision,
@@ -286,7 +286,7 @@ export async function notionConfigureCommand(id: string, options: ConfigureOptio
   }
   if (!(roots ?? current.roots)?.length)
     throw usageError(
-      `Choose at least one --root from \`${terminalCommand()} notion pages <id> --scope workspace\`.`
+      `Choose at least one --root from \`${selectedCommand()} notion pages <id> --scope workspace\`.`
     );
   const catalog = await readTools(id, credential);
   if (catalog.policyRevision !== (current.revision ?? 0))
@@ -318,7 +318,7 @@ export async function notionConfigureCommand(id: string, options: ConfigureOptio
         const tool = catalog.tools.find((candidate) => candidate.id === toolId);
         if (!tool || !tool.available)
           throw usageError(
-            `Select an available tool from \`${terminalCommand()} connections tools\`.`
+            `Select an available tool from \`${selectedCommand()} connections tools\`.`
           );
         if (tool.required && !enabled)
           throw usageError(

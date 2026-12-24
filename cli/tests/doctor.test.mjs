@@ -238,10 +238,7 @@ for (const selfHosted of [false, true]) {
     assert.ok(text.stdout.includes('Target preparation: ' + obs.targetPreparation));
     assert.ok(text.stdout.includes('Observation delivery: ' + obs.delivery));
     assert.ok(text.stdout.includes('Observation verification: ' + obs.verification));
-    const start = `struct --mode ${mode} --server ${server.origin()} `;
-    for (const line of json.data.guidance) {
-      assert.ok(text.stdout.includes(line.replace('struct ', () => start)));
-    }
+    for (const line of json.data.guidance) assert.ok(text.stdout.includes(line));
     return json.data;
   };
 
@@ -316,7 +313,7 @@ for (const selfHosted of [false, true]) {
 
   test(mode + ' distinguishes metrics, truncated verification and inactive baselines', async () => {
     serve({ evidence: { observations: [{ metricsSeen: ['checkout'] }] } });
-    const targeted = 'struct observations verify <scope-id> --observation <id>';
+    const targeted = `struct --mode ${mode} --server ${server.origin()} observations verify <scope-id> --observation <id>`;
     const { observations: metric, guidance: completeGuidance } = await report();
     assert.ok(!completeGuidance.some((line) => line.includes(targeted)));
     assert.equal(metric.delivery, 'metric_name_seen');
