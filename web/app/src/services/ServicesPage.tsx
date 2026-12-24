@@ -32,11 +32,13 @@ const source: ServiceSource = {
   monitorsLink: (service: string) => `/monitors?${new URLSearchParams({ q: service })}`,
 };
 const QUICKSTART = 'https://docs.struct.ai/self-hosting/quick-start';
+/** These steps need CLI 7. Naming the major keeps a server installing the CLI that fits it. */
+const INSTALL_CLI = 'npm install -g @struct-ai/cli@7';
 
 /** The commands that install the CLI and save this server under the `local` profile. */
 function cliCommands(server: string) {
   return [
-    'npm install -g @struct-ai/cli@latest',
+    INSTALL_CLI,
     `struct login --profile local --mode self-hosted --server ${server} --device`,
     'struct --profile local profile show',
     'struct --profile local docs list',
@@ -46,7 +48,7 @@ function cliCommands(server: string) {
 
 /** What to hand a coding agent: the same steps, with this server's address. */
 function setupPrompt(server: string) {
-  return `Set up Struct for our services. Use ${QUICKSTART}.md (or run \`struct --profile local docs list\`). Inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Target our Struct server \`${server}\` via \`struct login --profile local --mode self-hosted --server ${server} --device\`, and verify \`struct --profile local profile show\` reports that server before making changes. Ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, create and backtest low-noise monitors, and prove alert delivery with a test notification. Keep credentials out of chat and source control. Verify each stage independently and report what remains.`;
+  return `Set up Struct for our services. Use ${QUICKSTART}.md (or run \`struct --profile local docs list\`). Inspect our codebase, runtime, existing telemetry and deploy templates first, then propose a concrete plan tailored to our stack from what Struct supports and ask me which alert channels we want. Target our Struct server \`${server}\` with CLI 7 (\`${INSTALL_CLI}\`) via \`struct login --profile local --mode self-hosted --server ${server} --device\`, and verify \`struct --profile local profile show\` reports that server before making changes. Ensure telemetry arrives, publish targeted Observations on key code paths and confirm they deliver, create and backtest low-noise monitors, and prove alert delivery with a test notification. Keep credentials out of chat and source control. Verify each stage independently and report what remains.`;
 }
 
 export function ServicesPage() {

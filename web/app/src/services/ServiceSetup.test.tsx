@@ -25,7 +25,7 @@ it('opens the shared CLI setup from an empty list without copying the key or sen
   fireEvent.click(dialog.getByRole('button', { name: 'Copy commands' }));
   expect(write).toHaveBeenCalledWith(
     [
-      'npm install -g @struct-ai/cli@latest',
+      'npm install -g @struct-ai/cli@7',
       `struct login --profile local --mode self-hosted --server ${window.location.origin} --device`,
       'struct --profile local profile show',
       'struct --profile local docs list',
@@ -34,6 +34,9 @@ it('opens the shared CLI setup from an empty list without copying the key or sen
   );
   fireEvent.click(dialog.getByRole('button', { name: 'Copy prompt' }));
   expect(write).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenLastCalledWith(
+    expect.stringContaining('with CLI 7 (`npm install -g @struct-ai/cli@7`)')
+  );
   expect(write.mock.calls.flat().join('')).not.toContain('not-for-the-clipboard');
   fireEvent.click(dialog.getByRole('button', { name: 'Done' }));
   expect(screen.queryByRole('dialog')).toBeNull();
