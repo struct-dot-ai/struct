@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import collections.abc
+import functools
 import gc
 import json
 import logging
@@ -1791,27 +1792,33 @@ def test_a_new_run_end_argument_keeps_a_failed_runs_own_error(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_works", [True, False])
-async def test_a_failing_run_end_method_costs_the_closing_attributes_and_nothing_else(
-    make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch, tool_works: bool
+@pytest.mark.parametrize("works_without_metadata", [True, False])
+async def test_a_failing_run_end_method_costs_closing_attributes_and_nothing_else(
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    works_without_metadata: bool,
+    tool_works: bool,
 ) -> None:
-    """The method fails on the run's metadata and would work without it. Struct makes the one call
-    pydantic-ai asked for, and the next run has its closing attributes."""
+    """A method that fails on the run's metadata is called again without it, and one that fails
+    then too leaves no closing attributes. The next run has them all."""
     from pydantic_ai.capabilities.instrumentation import Instrumentation
 
     make_sdk()
     installed = Instrumentation._run_span_end_attributes.__struct_original__
     metadata, calls = {"customer": "synthetic"}, []
 
-    def fails_on_metadata(self: Any, *args: Any, **kwargs: Any) -> Any:
+    @functools.wraps(installed)
+    def broken(self: Any, *args: Any, **kwargs: Any) -> Any:
         calls.append(args)
-        if metadata in (*args, *kwargs.values()):
+        if metadata in (*args, *kwargs.values()) or not works_without_metadata:
             raise SystemExit("telemetry bug")
         return installed(self, *args, **kwargs)
 
     error = _StationOffline("no reading")
     with monkeypatch.context() as patched:
-        broken = struct_pai._contained_run_end_attributes(fails_on_metadata)
-        patched.setattr(Instrumentation, "_run_span_end_attributes", broken)
+        contained = struct_pai._contained_run_end_attributes(broken)
+        patched.setattr(Instrumentation, "_run_span_end_attributes", contained)
         if tool_works:
             result = await _weather_agent().run("Weather in Paris?", metadata=metadata)
             assert result.output == "Rainy in Paris."
@@ -1820,16 +1827,16 @@ async def test_a_failing_run_end_method_costs_the_closing_attributes_and_nothing
                 await _offline_agent(error).run("Weather in Paris?", metadata=metadata)
             assert raised.value is error
 
-    assert len(calls) == 1
-    closing = {"gen_ai.aggregated_usage.input_tokens", "gen_ai.aggregated_usage.output_tokens", "metadata"}
+    assert len(calls) == 2
+    totals = {"gen_ai.aggregated_usage.input_tokens", "gen_ai.aggregated_usage.output_tokens"}
     run = _one(span_exporter, "invoke_agent assistant")
-    assert not closing & set(run.attributes)
+    assert {*totals, "metadata"} & set(run.attributes) == (totals if works_without_metadata else set())
     assert (run.status.status_code == StatusCode.ERROR) is not tool_works
     assert run.attributes.get("error.type") == (None if tool_works else "_StationOffline")
 
     await _weather_agent().run("Weather in Paris?", metadata=metadata)
     _, after = _named(span_exporter, "invoke_agent assistant")
-    assert closing <= set(after.attributes)
+    assert {*totals, "metadata"} <= set(after.attributes)
 
 
 @pytest.mark.asyncio
