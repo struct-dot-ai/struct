@@ -1,11 +1,11 @@
 //! The record queue: where an accepted request is written when it is not forwarded
 //! ([`RecordQueue`]).
 //!
-//! Each accepted request becomes one record on `otlp-<signal>-<encoding>`
-//! (an all-native Observation batch on `observation-batches`), with the headers admission adds
-//! from what the pipeline measured ([`Measures`], `Admitted::record_headers`), and no key. The
-//! handler answers 200 only after the queue stored the record; the collector reads the topics and
-//! writes ClickHouse.
+//! Each accepted request becomes one record. OTLP records go to `otlp-<signal>-<encoding>`
+//! without a key. Native Observation batches go to `observation-batches` keyed by their checked
+//! 16-byte seed. Queues without partitions ignore the key. Admission adds headers from what the
+//! pipeline measured ([`Measures`], `Admitted::record_headers`). The handler reports success
+//! only after the queue has stored the record.
 
 use std::{future::Future, pin::Pin, time::Duration};
 
