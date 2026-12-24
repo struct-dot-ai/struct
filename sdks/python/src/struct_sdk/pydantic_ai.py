@@ -59,6 +59,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import inspect
 import json
 import logging
 import os
@@ -327,16 +328,27 @@ def _contained_run_end_attributes(original: Any) -> Any:
     """The run span's closing attributes serialize the run's ``metadata`` with no
     guarded settings method on the way; a value whose ``repr`` raises would fail a
     run that succeeded. Contained only for runs on Struct's settings: drop the
-    metadata, then everything, before letting telemetry reach the host."""
+    metadata, then everything, before letting telemetry reach the host.
+
+    The method is private and its arguments change between releases (2.77.0 added
+    ``new_messages``), so they are passed on as they come and ``metadata`` is found
+    by name. An app's own settings get the original call and nothing else."""
 
     @functools.wraps(original)
-    def run_span_end_attributes(self: Any, ctx: Any, message_history: Any, metadata: Any) -> Any:
+    def run_span_end_attributes(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not _is_struct_settings(self):
-            return original(self, ctx, message_history, metadata)
+            return original(self, *args, **kwargs)
         attributes: list[Any] = []
-        _contain(lambda: attributes.append(original(self, ctx, message_history, metadata)), "pydantic_ai.run_end")
-        if not attributes and metadata is not None:
-            _contain(lambda: attributes.append(original(self, ctx, message_history, None)), "pydantic_ai.run_end")
+
+        def without_metadata() -> None:
+            call = inspect.signature(original).bind(self, *args, **kwargs)
+            if call.arguments.get("metadata") is not None:
+                call.arguments["metadata"] = None
+                attributes.append(original(*call.args, **call.kwargs))
+
+        _contain(lambda: attributes.append(original(self, *args, **kwargs)), "pydantic_ai.run_end")
+        if not attributes:
+            _contain(without_metadata, "pydantic_ai.run_end")
         return attributes[0] if attributes else {}
 
     return _mark(run_span_end_attributes, original)
