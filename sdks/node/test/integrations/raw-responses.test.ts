@@ -8,13 +8,11 @@
 import { once } from "node:events";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 
 import { SpanStatusCode } from "@opentelemetry/api";
 import { hrTimeToMilliseconds } from "@opentelemetry/core";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as anthropic from "../../src/integrations/anthropic.js";
 import * as openai from "../../src/integrations/openai.js";
@@ -53,16 +51,17 @@ const packages = [
   { release: "openai 4.87", load: () => import("openai-v4" as string), ...openaiCalls },
   { release: "openai 7.82", load: () => import("openai-v7" as string), ...openaiCalls },
 ];
-const parse = (client: any): Call =>
-  client.responses.parse({
-    model: "ok",
-    input: "hi",
-    text: { format: { type: "json_schema", name: "place", strict: true, schema: { type: "object" } } },
+const place = { type: "json_schema", name: "place", strict: true, schema: { type: "object" } };
+const parse = (client: any, { model = "ok", format = place } = {}): Call =>
+  client.responses.parse({ model, input: "hi", text: { format } });
+/** What `zodTextFormat()` returns: the schema, with the app's own parser attached. */
+const parsedBy = (parser: (text: string) => unknown) =>
+  Object.defineProperties({ ...place }, {
+    $brand: { value: "auto-parseable-response-format" },
+    $parseRaw: { value: parser },
   });
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-setFlagsFromString("--expose-gc");
-const collectGarbage = runInNewContext("gc") as () => void;
 
 describe.each(packages)("$release", ({ release, load, patch, create, textOf, body }) => {
   let server: Server;
@@ -81,7 +80,8 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
 
   beforeAll(async () => {
     const answer = (model: string, res: ServerResponse): void => {
-      const json = JSON.stringify(body);
+      const text = model === "not JSON" ? model : PLACE;
+      const json = JSON.stringify(body).replace(JSON.stringify(PLACE), JSON.stringify(text));
       if (model === "refused") {
         res.writeHead(400, { "content-type": "application/json", "x-should-retry": "false" });
         res.end('{"error":{"message":"from the server"}}');
@@ -167,14 +167,6 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
     await recorded().toBe(1);
   });
 
-  it("lets the app come for the raw response after it arrived", async () => {
-    const call = create(client);
-    await arrived();
-    await pause(50);
-    expect(textOf(await (await call.asResponse()).json())).toBe(PLACE);
-    await recorded().toBe(1);
-  });
-
   it("rejects like the package does when the status is an error", async () => {
     await expect(create(client, { model: "refused" }).asResponse()).rejects.toMatchObject({ status: 400 });
     await recorded().toBe(1);
@@ -193,62 +185,35 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
     expect(tokens()).toEqual([11, 11, 11]);
   });
 
-  it("leaves out the time a finished answer waited for the app", async () => {
-    const startedAt = performance.now();
-    const call = create(client);
+  it("records a call in full when its answer arrives, though the app comes for it later", async () => {
+    const call = create(client, { model: "held" });
     await arrived();
-    await pause(200);
-    await call;
-    const elapsed = performance.now() - startedAt;
-    expect(tokens()).toEqual([11]);
-    expect(elapsed - hrTimeToMilliseconds(records()[0]!.duration)).toBeGreaterThan(150);
-  });
-
-  it("records a call the app never asked anything of", async () => {
-    // In its own function, so no variable here keeps the promise.
-    (() => void create(client))();
-    await arrived();
-    await expect.poll(() => {
-      collectGarbage();
-      return tokens();
-    }).toEqual([undefined]);
-  });
-
-  it("waits for a slow body the app asked for, though the app kept no promise", async () => {
-    let text = "";
-    await (async () => {
-      const call = create(client, { model: "held" });
-      await arrived();
-      await pause(20);
-      void call.then((answer) => (text = textOf(answer)));
-    })();
-    for (let i = 0; i < 5; i++) {
-      collectGarbage();
-      await pause(5);
-    }
+    await pause(60);
     expect(records()).toHaveLength(0);
     sendBody();
     await recorded().toBe(1);
-    expect(text).toBe(PLACE);
     expect(tokens()).toEqual([11]);
-  });
-
-  it("puts the call in a flush made as soon as the app has the raw response", async () => {
-    await create(client).asResponse();
-    void harness.sdk.flush(0);
-    expect(tokens()).toEqual([undefined]);
-  });
-
-  it("puts a call the app never asked anything of in the last send, not in a flush", async () => {
-    const call = create(client);
-    await arrived();
-    await pause(20);
-    void harness.sdk.flush(0);
-    expect(records()).toHaveLength(0);
-    const stopped = harness.sdk.shutdown(0);
-    expect(tokens()).toEqual([undefined]);
-    await stopped;
+    expect(hrTimeToMilliseconds(records()[0]!.duration)).toBeGreaterThan(55);
     expect(textOf(await call)).toBe(PLACE);
+    expect([requests, records().length]).toEqual([1, 1]);
+  });
+
+  it("gives the parsed answer to an app that took the raw response a while before", async () => {
+    const call = create(client);
+    expect((await call.asResponse()).status).toBe(200);
+    await pause(20);
+    expect(textOf(await call)).toBe(PLACE);
+    expect(requests).toBe(1);
+    expect(tokens()).toEqual([undefined]);
+  });
+
+  it("leaves a body that is cut off to the app that took the raw response", async () => {
+    const raw = await create(client, { model: "cut once" }).asResponse();
+    await expect(raw.text()).rejects.toThrow("terminated");
+    await recorded().toBe(1);
+    expect(requests).toBe(1);
+    expect(records()[0]!.status.code).toBe(SpanStatusCode.OK);
+    expect(tokens()).toEqual([undefined]);
   });
 
   it.runIf(create === openaiCalls.create)("lets responses.parse() read the body", async () => {
@@ -260,16 +225,27 @@ describe.each(packages)("$release", ({ release, load, patch, create, textOf, bod
     expect(tokens()).toEqual([11, 11, undefined]);
   });
 
-  it.runIf(create === openaiCalls.create)("waits for a responses.parse() the app keeps for later", async () => {
-    const call = parse(client);
-    await arrived();
-    for (let i = 0; i < 5; i++) {
-      collectGarbage();
-      await pause(5);
-    }
-    expect(records()).toHaveLength(0);
-    expect(textOf(await call)).toBe(PLACE);
+  it.runIf(create === openaiCalls.create)("runs the app's parser once when the app keeps responses.parse() for later", async () => {
+    const parser = vi.fn(JSON.parse);
+    const call = parse(client, { format: parsedBy(parser) });
+    await recorded().toBe(1);
+    expect((await call).output_parsed).toEqual({ city: "Paris" });
+    expect(parser).toHaveBeenCalledTimes(1);
+    expect(requests).toBe(1);
     expect(tokens()).toEqual([11]);
+  });
+
+  it.runIf(create === openaiCalls.create).each([
+    ["the answer isn't the JSON it expects", { model: "not JSON" }],
+    ["the app's own parser throws", { format: parsedBy(() => { throw new Error("no such city"); }) }],
+  ])("records the model's answer as a success when %s", async (_why, options) => {
+    const failure = () => parse(client, options).then(() => "no failure", String);
+    const withStruct = await failure();
+    expect(records()[0]!.status.code).toBe(SpanStatusCode.OK);
+    expect(tokens()).toEqual([11]);
+    openai.unpatch();
+    expect(withStruct).toBe(await failure());
+    expect([requests, records().length]).toEqual([2, 1]);
   });
 
   it.runIf(release === "@anthropic-ai/sdk 1.25")("leaves the package free to retry a body that was cut off", async () => {

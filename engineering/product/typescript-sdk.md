@@ -150,18 +150,32 @@ See the test `create({stream:true}) ends the chat span when the raw Stream is co
 
 Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthropic-stream.test.ts)
 
+This holds while the application reads the stream through the package. If it takes the raw response
+with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
+success and without token counts. A later abort or failure doesn't change it.
+
+See the test `records a streamed call whose raw response the app takes`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
 ## SDK-TS-16 — The host call runs once and its outcome is unchanged
 
 Execute the application callback exactly once. Even if span creation fails, return the original
 value or propagate the same application exception. Retrying the callback could repeat side effects.
 
-A model provider's response belongs to the application, and its body can be read only once. Never read
-the body for telemetry, and don't ask the provider's promise for the answer before the application
-does. When the application takes the raw response or never uses the result, record the call without
-token counts.
+A model provider's response belongs to the application, and its body can be read only once. When the
+headers arrive, act on what the application has asked for:
 
-See the tests `lets responses.parse() read the body` and
-`hands over the raw response before its body arrives, unread`.
+- **The parsed answer:** record that same answer. The call is a success even if the application's own
+  parser, such as a schema check in `responses.parse()`, then rejects it.
+- **Only the raw response, with `.asResponse()`:** leave the body unread. Record a success that ends at
+  the headers, without token counts. A later failure to read the body doesn't change it.
+- **Nothing yet:** ask for the parsed answer, so that a call awaited late or never used is recorded in
+  full. An application that first calls `.asResponse()` after this can't read the body.
+
+See the tests `lets responses.parse() read the body`,
+`hands over the raw response before its body arrives, unread` and
+`records a call in full when its answer arrives, though the app comes for it later`.
 
 Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
 

@@ -139,24 +139,25 @@ export function instrumentCall(
 
 function finalizeSuccess(
   span: Span,
-  onAnswer: (() => void) | undefined,
+  result: unknown,
   inst: CallInstrumentation,
-  store: StructContext | undefined,
-  endTime: number | undefined
+  store: StructContext | undefined
 ): void {
   const { sitePrefix, internalLogger } = inst;
   safe(
     () =>
       runWithStore(store, () => {
-        if (onAnswer) {
-          safe(onAnswer, `${sitePrefix}.set_response_attrs`, internalLogger);
-        }
+        safe(
+          () => inst.onSuccess(span, result),
+          `${sitePrefix}.set_response_attrs`,
+          internalLogger
+        );
         safe(
           () => span.setStatus({ code: SpanStatusCode.OK }),
           `${sitePrefix}.set_ok_status`,
           internalLogger
         );
-        safe(() => span.end(endTime), `${sitePrefix}.span_end`, internalLogger);
+        safe(() => span.end(), `${sitePrefix}.span_end`, internalLogger);
       }),
     `${sitePrefix}.finalize`,
     internalLogger
@@ -192,10 +193,7 @@ function finalizeError(
 /**
  * Observe the host call's return value for telemetry and hand it back UNCHANGED.
  * The provider's `APIPromise` is never replaced with a native `Promise` (which
- * would strip `.withResponse()` etc.) and its body is never read for telemetry.
- *
- * Keep `rawResult` out of the closures below. A call whose promise the app drops
- * is recorded when that promise is collected, and a closure would keep it alive.
+ * would strip `.withResponse()` etc.), and a raw response is left to the caller.
  */
 function observeResult(
   span: Span,
@@ -203,16 +201,23 @@ function observeResult(
   inst: CallInstrumentation,
   store: StructContext | undefined
 ): unknown {
+  const { sitePrefix, internalLogger } = inst;
   observeAnswer(
     rawResult,
     {
-      parsed: (result, endTime) =>
-        finalizeSuccess(span, () => inst.onSuccess(span, result), inst, store, endTime),
-      unseen: (endTime) => finalizeSuccess(span, undefined, inst, store, endTime),
+      parsed: (result) => finalizeSuccess(span, result, inst, store),
+      unseen: (endTime) => {
+        safe(
+          () => span.setStatus({ code: SpanStatusCode.OK }),
+          `${sitePrefix}.set_ok_status`,
+          internalLogger
+        );
+        safe(() => span.end(endTime), `${sitePrefix}.span_end`, internalLogger);
+      },
       failed: (err) => finalizeError(span, err, inst, store),
     },
-    inst.sitePrefix,
-    inst.internalLogger
+    sitePrefix,
+    internalLogger
   );
   return rawResult;
 }

@@ -67,7 +67,6 @@ import { getGlobalState, peekGlobalState, peekNodeStart } from "./global-state.j
 import type { HealthLogProcessor } from "./health-logs.js";
 import { startObservations, type ObservationsRuntime } from "./observations/runtime/index.js";
 import { loadRuntime } from "./observations/runtime/load.js";
-import { recordWaiting } from "./observe-answer.js";
 import { detectedAttributes, privateIdentity } from "./resource.js";
 import { autoInstrument, releaseAutoInstrument } from "./integrations/index.js";
 import {
@@ -1136,7 +1135,6 @@ export class StructSDK {
     const timeout = timeoutMs ?? this._shutdownTimeoutMs;
 
     safe(() => releaseAutoInstrument(this), "auto_instrument.release", this._internalLogger);
-    safe(() => recordWaiting(false), "shutdown.record_waiting", this._internalLogger);
     this._dropFlushables();
 
     const observations = this._observations;
@@ -1236,7 +1234,6 @@ export class StructSDK {
    * @param timeoutMs - The most this call waits, in milliseconds.
    */
   flush(timeoutMs?: number): Promise<void> {
-    safe(() => recordWaiting(true), "flush.record_waiting", this._internalLogger);
     const timeout = flushTimeout(timeoutMs ?? DEFAULT_FLUSH_TIMEOUT_MS);
     return flushStructComponents(timeout).then(
       (completed) => {
