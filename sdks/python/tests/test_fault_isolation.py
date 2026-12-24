@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 import uuid
-from typing import Any, Sequence, cast
+from typing import Any, Callable, Sequence, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -327,6 +327,14 @@ class TestSafeHelper:
         # All DEBUG (never WARN); first-per-site has the traceback, repeat is terse.
         assert levels == [logging.DEBUG, logging.DEBUG, logging.DEBUG]
         assert [r.exc_info is not None for r in records] == [True, True, False]
+
+    def test_safe_contains_a_log_handler_that_raises(self, failing_log_handler: Callable[..., None]) -> None:
+        def raises() -> None:
+            raise RuntimeError("nope")
+
+        failing_log_handler("struct_sdk")
+        core._safe(raises, site="t2")  # The first report, with its traceback.
+        core._safe(raises, site="t2")
 
     def test_safe_no_exception_no_log(self, caplog: pytest.LogCaptureFixture) -> None:
         called: list[int] = []
@@ -3122,6 +3130,23 @@ class TestShutdown:
         assert throwing.shutdown_calls >= 1
         warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert warns == [], f"unexpected WARN/ERROR records: {[r.getMessage() for r in warns]}"
+
+    def test_shutdown_reaches_every_provider_when_the_log_handler_raises_too(
+        self, failing_log_handler: Callable[..., None]
+    ) -> None:
+        spans = ThrowingSpanExporter()
+        sdk = _make_sdk_with_exporters(span_exporter=spans)
+        # Metrics shut down first. Reporting their failure must not leave the spans unsent.
+        broken = MagicMock(_shutdown=False)
+        broken.shutdown.side_effect = RuntimeError("provider shutdown boom")
+        sdk._meter_provider = broken
+        sdk._finish_shutdown_setup()
+        failing_log_handler("struct_sdk")
+
+        sdk.shutdown()
+
+        assert broken.shutdown.call_count == 1
+        assert spans.shutdown_calls == 1
 
     def test_shutdown_with_custom_timeout(self) -> None:
         hanging = HangingSpanExporter(delay=60)

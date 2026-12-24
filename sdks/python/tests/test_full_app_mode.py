@@ -54,7 +54,7 @@ import types
 import uuid
 import warnings
 from importlib.metadata import entry_points
-from typing import Any, AsyncIterator, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Optional, Sequence
 
 import pytest
 import requests
@@ -3369,6 +3369,19 @@ def test_copy_ddtrace_otel_sends_struct_a_copy_and_the_argument_wins(
     _app_logs_and_counts(sdk, host_lp)
 
     assert _copied(captured) == (copies, copies)
+
+
+def test_a_log_handler_that_raises_during_init_does_not_cost_the_apps_logs(
+    sdk: StructSDK, captured: _Captured, monkeypatch: pytest.MonkeyPatch, failing_log_handler: Callable[..., None]
+) -> None:
+    # Struct notes at INFO that it copies no ddtrace metrics, and only then reaches the app's logs.
+    host_lp, _ = _ddtrace_set_up_otel(monkeypatch, logs=False, metrics_=True)
+    failing_log_handler("struct_sdk", level=logging.INFO)
+
+    _init(sdk)
+    _app_logs_and_counts(sdk, host_lp)
+
+    assert _copied(captured) == (True, False)
 
 
 def test_copy_ddtrace_otel_is_kept_until_a_deferred_start(

@@ -105,6 +105,43 @@ logger = logging.getLogger("struct_sdk")
 # here, so one handler covers them all. (Python logging library guidance.)
 logger.addHandler(logging.NullHandler())
 
+
+def _contain_host_handlers(source: logging.Logger) -> None:
+    """Keep an error in the host's log handlers and filters from changing what Struct does.
+
+    They run inside the call that logs, so one that raises would end the work around the message:
+    a step of ``init()``, a request being sent, the metric reader's thread. Struct's own loggers
+    always contain it. OpenTelemetry's and urllib3's are the host's too, so they do only while
+    Struct exports, collects or polls. Every filter and handler still gets the record as usual,
+    through the host's own ``handle`` if it gave the logger one.
+
+    ``_filter_exporter_loggers`` finds the loggers. A module of Struct's that may log before that
+    next runs calls this on its own."""
+    if getattr(source.handle, "__struct_wrapped__", None) is source.handle:
+        return
+    own = source.name.startswith("struct_sdk")
+    host_handle = vars(source).get("handle")
+
+    def handle(record: logging.LogRecord) -> None:
+        try:
+            if host_handle is None:
+                type(source).handle(source, record)
+            else:
+                host_handle(record)
+        except Exception:  # noqa: BLE001
+            if own:
+                return  # A report would go to the same handlers.
+            if _in_struct_export.get() is None:
+                raise
+            _suppressed("export.host_handler")
+
+    # Names itself: functools.wraps copies the mark to a wrapper the host puts around this one.
+    handle.__struct_wrapped__ = handle  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    source.handle = handle  # type: ignore[method-assign]
+
+
+_contain_host_handlers(logger)
+
 try:
     _SDK_VERSION = _pkg_version("struct-sdk")
 except Exception:  # noqa: BLE001
@@ -614,8 +651,10 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-_in_struct_export: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "struct_sdk_in_struct_export", default=False
+# None outside Struct's exports, collections and polls. Inside one, whether OpenTelemetry's
+# records about it move to DEBUG under struct_sdk (True) or stay in the host's logs (False).
+_in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
+    "struct_sdk_in_struct_export", default=None
 )
 
 
@@ -667,29 +706,31 @@ def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
     # module loggers differ across OpenTelemetry releases, so filter every
     # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
-    # loggers exist.
+    # loggers exist. urllib3's records stay the host's, so its loggers only
+    # contain the host's handlers, as Struct's own do.
     global _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
     if len(loggers) == _exporter_loggers_seen:
         return
     with _exporter_loggers_lock:
-        for name, candidate in list(loggers.items()):
-            if (
-                (
-                    name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS))
-                    or name in _BATCH_PROCESSOR_LOGGERS
-                )
-                and isinstance(candidate, logging.Logger)
-                and _EXPORT_DIAGNOSTICS not in candidate.filters
-            ):
+        known = list(loggers.items())  # The app's threads may add more meanwhile.
+        for name, candidate in known:
+            if not isinstance(candidate, logging.Logger):
+                continue
+            moved = (
+                name.startswith(("opentelemetry.exporter", _METRICS_SDK_LOGGERS)) or name in _BATCH_PROCESSOR_LOGGERS
+            )
+            if moved and _EXPORT_DIAGNOSTICS not in candidate.filters:
                 candidate.addFilter(_EXPORT_DIAGNOSTICS)
-        _exporter_loggers_seen = len(loggers)
+            if moved or name.startswith(("urllib3", "struct_sdk")):
+                _contain_host_handlers(candidate)
+        _exporter_loggers_seen = len(known)
 
 
 @contextlib.contextmanager
-def _struct_export_scope() -> Any:
+def _struct_export_scope(*, host_records: bool = False) -> Any:
     _filter_exporter_loggers()
-    token = _in_struct_export.set(True)
+    token = _in_struct_export.set(not host_records)
     try:
         yield
     finally:
@@ -1341,6 +1382,11 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         self._export_lock = threading.Lock()
         super()._at_fork_reinit()
 
+    def _ticker(self) -> None:
+        # The reader's thread logs a collection that timed out from here, outside ``collect``.
+        with _struct_export_scope(host_records=True):
+            super()._ticker()
+
     # ``collect`` is final for type checkers only. Every collection goes through
     # it (the reader's own thread, ``force_flush``, the final one at shutdown),
     # so it is the one place a scope can cover the host's callbacks.
@@ -1348,7 +1394,8 @@ class _StructMetricReader(PeriodicExportingMetricReader):
         if self._abandoned or (not self._restart_after_fork and self._pid != os.getpid()):
             return
         if not self._isolate_collection:
-            super().collect(timeout_millis=timeout_millis)
+            with _struct_export_scope(host_records=True):
+                super().collect(timeout_millis=timeout_millis)
             return
         collect = super().collect
         with _struct_export_scope():
@@ -2289,6 +2336,7 @@ class StructSDK:
             import importlib
 
             mod = importlib.import_module(module_path)
+            _filter_exporter_loggers()  # The module's own logger is new.
             mod.patch(self)  # type: ignore[attr-defined]
             _patched_integrations.add(lib_name)
             logger.info("Auto-instrumented: %s", lib_name)

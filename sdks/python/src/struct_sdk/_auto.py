@@ -48,6 +48,7 @@ from struct_sdk._otel_logs import LoggerProvider, LogRecordProcessor
 from struct_sdk.core import (
     _StructBatchLogRecordProcessor,
     _body_value,
+    _contain_host_handlers,
     _contain_logged,
     _log_processor,
     _new_metric_reader,
@@ -60,6 +61,7 @@ if TYPE_CHECKING:
     from struct_sdk.core import StructSDK
 
 logger = logging.getLogger("struct_sdk.auto")
+_contain_host_handlers(logger)
 
 # Entry-point names registered by opentelemetry-instrumentation-* packages.
 SUPPORTED_INSTRUMENTATIONS = (
