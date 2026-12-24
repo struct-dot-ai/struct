@@ -20,6 +20,8 @@
 //! their definition, and once the authorization is revoked a draft or a preview's counting copy is
 //! refused and writes nothing.
 //!
+//! A draft that fails or is dropped under that lock writes nothing and leaves nothing locked.
+//!
 //! The tests are `#[ignore]`d: they need `STRUCT_STORE_TEST_ADMIN_URL` and read
 //! `STRUCT_STORE_TEST_URL`, as `tests/postgres.rs` does (README.md, "Tests that need PostgreSQL"),
 //! and the `api` feature. Each makes a database of its own and drops it when it passes.
@@ -1506,5 +1508,122 @@ async fn a_preview_s_counting_copy_is_admitted_under_the_lock_and_refused_once_r
     assert_eq!((db.drafted().await, db.written().await), (drafted, written));
     assert!(db.held().await.is_empty());
     assert!(db.authorization_holders().await.is_empty());
+    db.finish().await;
+}
+
+/// The status a refused call answered with.
+fn status(result: Result<impl std::fmt::Debug, Failure>) -> u16 {
+    match result {
+        Err(failure) => failure.into_response().status().as_u16(),
+        Ok(answer) => panic!("not refused: {answer:?}"),
+    }
+}
+
+/// A draft admitted under a lock writes nothing when its admission waits for the authorization past
+/// its lock timeout (503 `draft_busy`), when the admission's read fails, when the draft's own write
+/// fails after its scope and definition, or when its request is dropped while the lock is held, at
+/// the admission or waiting to write the draft: no new scope or definition is left, and a scope
+/// that existed is as it was. None leaves a lock or a transaction open, and the next draft is
+/// written through the same two connections. An ordinary admission still commits a first scope
+/// before the draft is written.
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn a_draft_admitted_under_a_lock_that_fails_or_is_dropped_writes_nothing() {
+    let db = Database::create("obs_admission_failures").await;
+    let pool = db.test.runner_pool(2).await;
+    let quick = Authorizing::new(300);
+    let patient = Authorizing::new(30_000);
+    let impatient = Arc::new(admitted_by(&pool, quick.clone()));
+    let observations = Arc::new(admitted_by(&pool, patient.clone()));
+    let actor = ObservationActor::key("publisher");
+    observations
+        .create_draft(&actor, &draft_request(&adding("checkout", 0, "job.done")))
+        .await
+        .unwrap();
+    for service in ["billing", "checkout"] {
+        let body = adding(service, 0, &format!("{service}.next"));
+        let before = db.drafted().await;
+
+        let mut holder = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT granted FROM elsewhere.authorizations WHERE id = 'ada' FOR UPDATE")
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let busy = impatient.create_draft(&actor, &draft_request(&body)).await;
+        assert_eq!(code(busy), "503 draft_busy", "{service}");
+        holder.rollback().await.unwrap();
+        assert_eq!(db.drafted().await, before, "{service}: lock timeout");
+
+        quick.failing.store(true, Ordering::SeqCst);
+        let failed = impatient.create_draft(&actor, &draft_request(&body)).await;
+        assert_eq!(status(failed), 500, "{service}");
+        quick.failing.store(false, Ordering::SeqCst);
+        assert_eq!(db.drafted().await, before, "{service}: failed read");
+
+        db.admin
+            .execute("ALTER TABLE struct.observation_drafts ADD CONSTRAINT deny_write CHECK (false) NOT VALID")
+            .await
+            .unwrap();
+        let failed = observations
+            .create_draft(&actor, &draft_request(&body))
+            .await;
+        assert_eq!(status(failed), 500, "{service}");
+        db.admin
+            .execute("ALTER TABLE struct.observation_drafts DROP CONSTRAINT deny_write")
+            .await
+            .unwrap();
+        assert_eq!(db.drafted().await, before, "{service}: failed write");
+
+        let (entered, _release) = patient.pause_next();
+        let dropped = drafting(&observations, body.clone());
+        arrived(&entered).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        assert!(db.held().await.is_empty(), "{service}");
+        assert!(db.authorization_holders().await.is_empty(), "{service}");
+        assert_eq!(
+            db.drafted().await,
+            before,
+            "{service}: dropped at admission"
+        );
+
+        // Dropped while its statement waits: the session goes on holding the lock until that
+        // statement ends, then rolls back.
+        let writes = holding_draft_writes(&db).await;
+        let dropped = drafting(&observations, body.clone());
+        let (writer, _) = db.waiting(DRAFT_INSERT).await;
+        dropped.abort();
+        assert!(dropped.await.unwrap_err().is_cancelled());
+        assert_eq!(db.authorization_holders().await, [writer], "{service}");
+        writes.rollback().await.unwrap();
+        assert!(db.held().await.is_empty(), "{service}");
+        assert!(db.authorization_holders().await.is_empty(), "{service}");
+        assert_eq!(db.drafted().await, before, "{service}: dropped writing");
+
+        observations
+            .create_draft(&actor, &draft_request(&body))
+            .await
+            .unwrap();
+        let after = db.drafted().await;
+        assert_eq!(listed(&after, "drafts"), listed(&before, "drafts") + 1);
+        assert!(pool.size() <= 2);
+    }
+
+    // Admitted as ordinary, a first scope commits before its draft's write fails.
+    let ordinary = admitted_by(&pool, Arc::new(Admitting(DraftAdmission::Ordinary)));
+    let before = db.drafted().await;
+    db.admin
+        .execute("ALTER TABLE struct.observation_drafts ADD CONSTRAINT deny_write CHECK (false) NOT VALID")
+        .await
+        .unwrap();
+    let failed = ordinary
+        .create_draft(&actor, &draft_request(&adding("search", 0, "search.next")))
+        .await;
+    assert_eq!(status(failed), 500);
+    let after = db.drafted().await;
+    assert_eq!(listed(&after, "scopes"), listed(&before, "scopes") + 1);
+    assert_eq!(after["drafts"], before["drafts"]);
+    assert!(db.held().await.is_empty());
+    pool.close().await;
     db.finish().await;
 }
