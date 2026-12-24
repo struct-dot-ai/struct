@@ -8,6 +8,8 @@ package's token counts if that span ended first.
 A ``chat`` span can end before any token count is known, because the app reads a raw response later or a
 framework leaves a stream early. The package's span then keeps the labels instead.
 
+Nothing waits for the other span. If the app shuts down between the two, the open one goes out as it is.
+
 Only what Struct sends changes: the app's other exporters get both spans as they were made. A call that
 no ``chat`` span covers, such as ``messages.parse()``, keeps the package's span as it is.
 """
@@ -15,13 +17,16 @@ no ``chat`` span covers, such as ``messages.parse()``, keeps the package's span 
 from __future__ import annotations
 
 import copy
-from typing import Any, Optional
+import os
+import time
+from typing import Any, Iterator, Optional
 from weakref import WeakValueDictionary
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace import Span as SdkSpan
+from opentelemetry.trace import StatusCode
 
 PACKAGE_SCOPE = "com.anthropic.sdk.python"
 """The package's instrumentation scope. A platform client adds the platform after it."""
@@ -33,6 +38,7 @@ _SESSION = "gen_ai.conversation.id"
 _USAGE = "gen_ai.usage."
 _COUNTED_BY = frozenset({_OPERATION, _PROVIDER, _MODEL, "gen_ai.response.model"})
 _CALL = "_struct_anthropic_call"
+_RECORD = "_struct_anthropic_record"
 
 
 class _Call:
@@ -44,12 +50,33 @@ class _Call:
     """
 
     def __init__(self) -> None:
-        self.counts: dict[int, dict[str, Any]] = {}
-        self.chat_without_counts: Optional[dict[str, Any]] = None
+        self.chat: Optional[ReadableSpan] = None  # once it has ended
+        self.packages: dict[int, ReadableSpan] = {}  # those that ended, until their counts are on a record
+
+    def chat_ended(self, chat: ReadableSpan) -> ReadableSpan:
+        self.chat = chat
+        packages = [span for key in list(self.packages) if (span := self.packages.pop(key, None)) is not None]
+        if packages:
+            return _counted_chat(chat, packages)
+        return chat if _counts(chat) else _uncounted(chat)
+
+    def package_ended(self, package: ReadableSpan) -> ReadableSpan:
+        span_id = package.context.span_id
+        self.packages[span_id] = package
+        chat = self.chat
+        if chat is None or self.packages.pop(span_id, None) is None or _counts(chat):
+            return _uncounted(package)
+        attributes = {**(package.attributes or {}), **_package_counts(package)}
+        if _SESSION in (chat.attributes or {}):
+            attributes[_SESSION] = (chat.attributes or {})[_SESSION]
+        return _with(package, attributes)
 
 
-_calls: "WeakValueDictionary[int, _Call]" = WeakValueDictionary()
-"""By the ID of each span."""
+_spans: "WeakValueDictionary[int, Any]" = WeakValueDictionary()
+"""The live spans of these calls, by ID."""
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_spans.clear)  # the parent sends its own
 
 
 def started(span: Any) -> None:
@@ -62,45 +89,78 @@ def started(span: Any) -> None:
     for owner in (otel_context.get_value(_GENAI_SUPPRESS_KEY), trace.get_current_span()):
         chat: Any = getattr(owner, "_span", owner)  # pydantic-ai's spans are wrapped
         if _covers(chat, span):
-            call = vars(chat).setdefault(_CALL, _Call())
-            vars(span)[_CALL] = _calls[chat.context.span_id] = _calls[span.context.span_id] = call
+            vars(span)[_CALL] = vars(chat).setdefault(_CALL, _Call())
+            _spans[chat.context.span_id], _spans[span.context.span_id] = chat, span
             return
 
 
 def sent(span: ReadableSpan) -> ReadableSpan:
-    """The ended ``span`` as Struct gets it."""
-    span_id = span.context.span_id
-    call = _calls.get(span_id)
-    if call is None:
+    """The ended ``span`` as Struct gets it: the same for each of Struct's processors, of which a
+    provider has two once Struct has started again."""
+    live = _spans.get(span.context.span_id)
+    if live is None:
         return span
-    attributes = dict(span.attributes or {})
-    counts = {key: value for key, value in attributes.items() if key.startswith(_USAGE)}
-    uncounted = {key: value for key, value in attributes.items() if key not in _COUNTED_BY and key not in counts}
+    known = vars(live)
+    if _RECORD not in known:
+        call = known[_CALL]
+        known[_RECORD] = call.package_ended(span) if _from_package(span) else call.chat_ended(span)
+    return known[_RECORD]
 
-    if _from_package(span):
-        if f"{_USAGE}cache_write.input_tokens" in counts:
-            counts[f"{_USAGE}cache_creation.input_tokens"] = counts[f"{_USAGE}cache_write.input_tokens"]
-        call.counts[span_id] = counts
-        chat = call.chat_without_counts
-        if chat is None or call.counts.pop(span_id, None) is None:
-            return _with(span, uncounted)
-        return _with(span, {**attributes, **counts, **{key: chat[key] for key in (_PROVIDER, _SESSION) if key in chat}})
 
-    if not counts:
-        call.chat_without_counts = attributes
-    ended = [found for key in list(call.counts) if (found := call.counts.pop(key, None)) is not None]
-    if not ended:
-        return span if counts else _with(span, uncounted)
-    for key in set().union(*ended):
+def unfinished() -> Iterator[ReadableSpan]:
+    """At a shutdown, each open span whose other span Struct has, as it is now. It may be the one that
+    was to keep the labels."""
+
+    def other_was_sent(span: Any) -> bool:
+        call = vars(span)[_CALL]
+        return bool(call.chat if _from_package(span) else call.packages)
+
+    # All chosen before the first is sent: that looks like the end of a chat span to the package's.
+    for span in [span for span in list(_spans.values()) if _RECORD not in vars(span) and other_was_sent(span)]:
+        now = span._readable_span()
+        now._end_time = now.end_time or time.time_ns()
+        yield sent(now)
+
+
+def _counts(span: ReadableSpan) -> dict[str, Any]:
+    return {key: value for key, value in (span.attributes or {}).items() if key.startswith(_USAGE)}
+
+
+def _package_counts(span: ReadableSpan) -> dict[str, Any]:
+    counts = _counts(span)
+    if f"{_USAGE}cache_write.input_tokens" in counts:
+        counts[f"{_USAGE}cache_creation.input_tokens"] = counts[f"{_USAGE}cache_write.input_tokens"]
+    return counts
+
+
+def _uncounted(span: ReadableSpan) -> ReadableSpan:
+    attributes = span.attributes or {}
+    return _with(span, {k: v for k, v in attributes.items() if k not in _COUNTED_BY and not k.startswith(_USAGE)})
+
+
+def _counted_chat(chat: ReadableSpan, packages: list[ReadableSpan]) -> ReadableSpan:
+    attributes = dict(chat.attributes or {})
+    found = [_package_counts(package) for package in packages]
+    for key in set().union(*found):
         # Before 2.22.0 the package's counts leave out an attempt that a first model declined.
-        own = counts.get(key)
-        attributes[key] = max(sum(found.get(key, 0) for found in ended), own if isinstance(own, int) else 0)
-    return _with(span, attributes)
+        own = attributes.get(key)
+        attributes[key] = max(sum(counts.get(key, 0) for counts in found), own if isinstance(own, int) else 0)
+    last = packages[-1]
+    answered = last.attributes or {}
+    if (
+        last.status.status_code is StatusCode.ERROR
+        and chat.status.status_code is not StatusCode.ERROR
+        and "gen_ai.response.id" in answered
+    ):
+        # The server cut the stream short, which the app does not see.
+        return _with(chat, {**attributes, "error.type": answered.get("error.type", "_OTHER")}, last.status)
+    return _with(chat, attributes)
 
 
-def _with(span: ReadableSpan, attributes: dict[str, Any]) -> ReadableSpan:
+def _with(span: ReadableSpan, attributes: dict[str, Any], status: Any = None) -> ReadableSpan:
     changed = copy.copy(span)
     changed._attributes = attributes
+    changed._status = status or span.status
     return changed
 
 

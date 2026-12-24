@@ -1232,11 +1232,24 @@ class _StructBatchSpanProcessor(BatchSpanProcessor):
 
     def on_end(self, span: ReadableSpan) -> None:
         _filter_exporter_loggers()
+        try:
+            span = _anthropic_spans.sent(span)
+        except Exception:
+            _suppressed("anthropic_spans.sent")
         token = _in_struct_export.set(True)
         try:
-            super().on_end(_anthropic_spans.sent(span))
+            super().on_end(span)
         finally:
             _in_struct_export.reset(token)
+
+    def shutdown(self) -> None:
+        def send_unfinished() -> None:
+            with _struct_export_scope():
+                for span in _anthropic_spans.unfinished():
+                    super(_StructBatchSpanProcessor, self).on_end(span)
+
+        _contain_logged(send_unfinished, site="anthropic_spans.unfinished")
+        super().shutdown()
 
 
 class _StructBatchLogRecordProcessor(BatchLogRecordProcessor):

@@ -11,6 +11,7 @@ Drives the real client over a mocked HTTP transport. The module skips with an ol
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import itertools
@@ -303,12 +304,56 @@ def test_a_refused_call_is_one_failed_call(
     assert _one_counted(backends, STRUCT, tokens={}).status.status_code is StatusCode.ERROR
 
 
-def test_a_stream_the_server_cuts_short_fails_on_the_packages_span(backends: _Backends) -> None:
+def test_a_stream_the_server_cuts_short_is_one_failed_call(backends: _Backends) -> None:
     """The app sees no error, so only the package's span has the failure."""
     list(_client(lambda request: _stream(EVENTS[:3])).messages.create(stream=True, **CALL))
+    [record], [made] = _calls(backends.struct()), [span for span in backends.host() if _scope(span) == STRUCT]
+    assert (record.context, _tokens(record)) == (made.context, {**TOKENS, OUTPUT: 1})
+    assert (made.status.status_code, record.status.status_code) == (StatusCode.OK, StatusCode.ERROR)
+    assert (record.attributes or {})["error.type"] == "api_error"
+
+
+def test_a_stream_that_fails_in_the_app_keeps_the_error_the_app_saw(backends: _Backends) -> None:
+    events = [*EVENTS[:3], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}]
+    with pytest.raises(anthropic.APIStatusError):
+        list(_client(lambda request: _stream(events)).messages.create(stream=True, **CALL))
     record = _one_counted(backends, STRUCT, tokens={**TOKENS, OUTPUT: 1})
-    [package] = [span for span in backends.struct() if _scope(span) == PACKAGE]
-    assert (record.status.status_code, package.status.status_code) == (StatusCode.OK, StatusCode.ERROR)
+    [made] = [span for span in backends.host() if _scope(span) == STRUCT]
+    assert (record.attributes or {})["error.type"] == (made.attributes or {})["error.type"]
+
+
+@pytest.mark.parametrize("ends_first", ["the call", "the chat span"])
+def test_a_frameworks_stream_that_fails_partway_keeps_the_tokens_it_used(backends: _Backends, ends_first: str) -> None:
+    """LangChain's and LlamaIndex's chat spans have no token counts then."""
+    events = [*EVENTS[:3], {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}]
+    chat = trace.get_tracer("framework").start_span("chat", attributes=CHAT)
+    window = core.suppress_genai_token(chat)
+    stream = _client(lambda request: _stream(events)).messages.create(stream=True, **CALL)
+    core.reset_genai(window)
+    chat.set_status(StatusCode.ERROR)
+    if ends_first == "the chat span":
+        chat.end()
+    with pytest.raises(anthropic.APIStatusError):
+        list(stream)
+    chat.end()
+    counted_on = "framework" if ends_first == "the call" else PACKAGE
+    record = _one_counted(backends, counted_on, tokens={key: value for key, value in TOKENS.items() if key != OUTPUT})
+    assert record.status.status_code is StatusCode.ERROR
+
+
+@pytest.mark.parametrize("attempts", [["cut", MODEL], [MODEL, "claude-refused"]], ids=["cut, answered", "answered, refused"])
+def test_a_framework_that_got_its_answer_has_no_failed_call(backends: _Backends, attempts: list[str]) -> None:
+    attributes = {**CHAT, "gen_ai.request.model": f"fallback:cut,claude-refused,{MODEL}"}
+    chat = trace.get_tracer("framework").start_span("chat", attributes=attributes)
+    window = core.suppress_genai_token(chat)
+    for model in attempts:
+        client = _client(lambda request: _stream(EVENTS[:3])) if model == "cut" else _client()
+        with contextlib.suppress(anthropic.BadRequestError):
+            list(client.messages.create(stream=True, **{**CALL, "model": model}))
+    core.reset_genai(window)
+    chat.end()
+    [record] = _calls(backends.struct())
+    assert (_scope(record), record.status.status_code) == ("framework", StatusCode.UNSET)
 
 
 def test_a_raw_stream_the_app_drops_counts_once(backends: _Backends) -> None:
@@ -392,51 +437,151 @@ def test_spans_on_two_providers_count_once(connect: Callable[..., _Backends], mo
     _one_counted(backends, STRUCT)
 
 
+def _pair(provider: Any, own: dict[str, Any]) -> dict[str, Any]:
+    chat = provider.get_tracer("framework").start_span("chat", attributes=CHAT)
+    with trace.use_span(chat):
+        package = provider.get_tracer(PACKAGE).start_span("anthropic.messages.create", attributes=CHAT)
+    chat.set_attributes(own)
+    package.set_attributes({INPUT: 360, OUTPUT: 7})
+    return {"chat": chat, "package": package}
+
+
+def _end_during(span: Any, step: int, meanwhile: Callable[[], Any]) -> bool:
+    """End ``span``. At one line of the pairing another thread does ``meanwhile``: False if the span had
+    ended before that line."""
+    other, lines = threading.Thread(target=meanwhile), itertools.count()
+
+    def at_line(frame: Any, event: str, arg: Any) -> Any:
+        if event == "line" and next(lines) == step:
+            other.start()
+            other.join()
+        return at_line
+
+    previous = sys.gettrace()
+    sys.settrace(lambda frame, event, arg: at_line if frame.f_code.co_filename == _anthropic_spans.__file__ else None)
+    try:
+        span.end()
+    finally:
+        sys.settrace(previous)
+    return other.ident is not None
+
+
 @pytest.mark.parametrize("own", [{}, {INPUT: 360, OUTPUT: 7}], ids=["no tokens", "its own tokens"])
 @pytest.mark.parametrize("first", ["chat", "package"])
 def test_spans_that_two_threads_end_at_once_count_once(backends: _Backends, first: str, own: dict[str, Any]) -> None:
     """One thread ends a span, and at each line in turn the other thread ends the other span."""
-    reached = True
     for step in itertools.count():
+        spans = _pair(trace.get_tracer_provider(), own)
+        ending, other = spans.pop(first), spans.popitem()[1]
+        reached = _end_during(ending, step, other.end)
         if not reached:
-            break
-        chat = trace.get_tracer("framework").start_span("chat", attributes=CHAT)
-        with trace.use_span(chat):
-            package = trace.get_tracer(PACKAGE).start_span("anthropic.messages.create", attributes=CHAT)
-        chat.set_attributes(own)
-        package.set_attributes({INPUT: 360, OUTPUT: 7})
-        spans = {"chat": chat, "package": package}
-        ending = spans.pop(first)
-        other = threading.Thread(target=spans.popitem()[1].end)
-        lines = itertools.count()
-
-        def at_line(frame: Any, event: str, arg: Any) -> Any:
-            if event == "line" and next(lines) == step:
-                other.start()
-                other.join()
-            return at_line
-
-        previous = sys.gettrace()
-        sys.settrace(lambda frame, event, arg: at_line if frame.f_code is _anthropic_spans.sent.__code__ else None)
-        try:
-            ending.end()
-        finally:
-            sys.settrace(previous)
-        reached = other.ident is not None
-        if not reached:
-            other.start()
-            other.join()
+            other.end()
         [record] = _calls(backends.struct())
         assert (_tokens(record), len(backends.struct())) == ({INPUT: 360, OUTPUT: 7}, 2), f"at line {step}"
+        assert not list(_anthropic_spans.unfinished()), f"at line {step}"
         backends.struct().clear()
+        if not reached:
+            break
     assert step > 10
+
+
+@pytest.mark.parametrize("own", [{}, {INPUT: 360, OUTPUT: 7}], ids=["no tokens", "its own tokens"])
+@pytest.mark.parametrize("order", ["first", "second"])
+@pytest.mark.parametrize("ending", ["chat", "package"])
+def test_a_shutdown_while_a_span_ends_never_counts_the_call_twice(
+    backends: _Backends, ending: str, order: str, own: dict[str, Any]
+) -> None:
+    for step in itertools.count():
+        provider = TracerProvider(shutdown_on_exit=False)
+        provider.add_span_processor(core._span_processor("http://localhost:4318", {}))
+        spans = _pair(provider, own)
+        span, other = spans.pop(ending), spans.popitem()[1]
+        if order == "second":
+            other.end()
+        reached = _end_during(span, step, provider.shutdown)
+        if not reached:
+            provider.shutdown()
+        other.end()
+        assert len(_calls(backends._received)) <= 1, f"at line {step}"
+        if not reached:
+            break
+        backends._received.clear()
+    assert step > 10 and len(_calls(backends._received)) == 1
+
+
+def _open_after_its_answer(client: Any) -> Any:
+    manager = client.messages.stream(**CALL)
+    manager.__enter__().until_done()
+    return manager
+
+
+def _open_stream(create: Callable[..., Any], parse: Callable[[Any], Any]) -> Any:
+    stream = parse(create(stream=True, **CALL))
+    next(iter(stream))
+    return stream
+
+
+@pytest.mark.parametrize("host", [True, False], ids=["the app's provider", "struct's provider"])
+@pytest.mark.parametrize(
+    ("leave_open", "counted"),
+    [
+        (_open_after_its_answer, [(STRUCT, TOKENS)]),
+        (lambda client: _open_stream(client.messages.with_raw_response.create, lambda raw: raw.parse()), [(PACKAGE, {})]),
+        (lambda client: _open_stream(client.messages.create, lambda stream: stream), []),
+    ],
+    ids=["one span ended: the package's", "one span ended: the chat span", "none ended"],
+)
+def test_a_shutdown_counts_a_call_that_struct_has_one_span_of(
+    connect: Callable[..., _Backends], leave_open: Callable[[Any], Any], counted: list[Any], host: bool
+) -> None:
+    backends = connect(host=host)
+    unanswered = _open_stream(_client().messages.create, lambda stream: stream)
+    left = leave_open(_client())
+    trace.get_tracer_provider().shutdown() if host else backends.sdk.shutdown()  # ty: ignore[unresolved-attribute]
+    assert all(span.end_time for span in backends.struct())
+    left.close() if hasattr(left, "close") else left.__exit__(None, None, None)
+    unanswered.close()
+    assert sum(_scope(span) in (STRUCT, PACKAGE) for span in backends.struct()) == 2 * len(counted)
+    assert [(_scope(span), _tokens(span)) for span in _calls(backends.struct())] == counted
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_childs_shutdown_leaves_the_parents_open_call(backends: _Backends) -> None:
+    left = _open_after_its_answer(_client())
+    child = os.fork()
+    if not child:
+        trace.get_tracer_provider().shutdown()  # ty: ignore[unresolved-attribute]
+        os._exit(len(_calls(backends._received)))
+    assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+    left.__exit__(None, None, None)
+    _one_counted(backends, STRUCT)
+
+
+def test_a_call_counts_once_after_struct_starts_again(connect: Callable[..., _Backends]) -> None:
+    """The second start finds the first one's provider, which still has the closed processor."""
+    connect(host=False).sdk.shutdown()
+    _patched_integrations.clear()
+    struct_anthropic.unpatch()
+    backends = connect(host=False)
+    _client().messages.with_raw_response.create(**CALL).parse()
+    [record] = _calls(backends.struct())
+    assert (_scope(record), _tokens(record)) == (STRUCT, TOKENS)
+
+
+def test_a_fault_in_the_pairing_loses_no_record(backends: _Backends, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_: Any) -> None:
+        raise TypeError("a later OpenTelemetry changed this")
+
+    monkeypatch.setattr(_anthropic_spans, "_with", fail)
+    assert _client().messages.create(**CALL).content[0].text == "7"
+    assert [_scope(span) for span in _calls(backends.struct())] == [PACKAGE, STRUCT]
 
 
 def test_a_call_that_never_ends_is_forgotten(backends: _Backends) -> None:
     chat = trace.get_tracer("framework").start_span("chat", attributes=CHAT)
     with trace.use_span(chat):
         package = trace.get_tracer(PACKAGE).start_span("anthropic.messages.create", attributes=CHAT)
-    assert {chat.get_span_context().span_id, package.get_span_context().span_id} <= set(_anthropic_spans._calls)
+    assert {chat.get_span_context().span_id, package.get_span_context().span_id} <= set(_anthropic_spans._spans)
     del chat, package
     gc.collect()
-    assert not _anthropic_spans._calls
+    assert not _anthropic_spans._spans
