@@ -80,7 +80,7 @@ struct orgs list --json
 ```
 
    - Reuse an existing login when it matches the requested workspace. Ask the person only when the target workspace is ambiguous.
-   - If `whoami` returns `workspace_unclaimed`, the saved login is a temporary one from an earlier `struct init`. Run `struct init --status --json` to see its workspace and deadlines.
+   - If `whoami` returns `workspace_unclaimed`, the login it used is temporary. `struct init --status --json` shows the workspace waiting to be claimed on this machine and its deadlines, but that can be a different workspace. Rely on it only if its ID is the `current` one in `struct orgs list --json`, `STRUCT_TOKEN` isn't set and `temporaryAccess.login`, if returned, is `selected`. Otherwise, follow the advice in the `whoami` error and [check which login is in use](/reference/cli-auth#create-a-workspace).
    - `STRUCT_TOKEN` overrides saved logins. In CLI 7.0.0, check `struct profile show` first and [bind the token to the target](/reference/cli-automation#environment) outside the default Cloud profile.
    - For a custom Cloud server, set `STRUCT_API_URL` in every non-interactive shell and add `STRUCT_MODE=cloud` in CLI 7.0.0, or select a [saved Cloud profile](/reference/cli#server-profiles) in CLI 7. Configure the matching `STRUCT_API_URL` and `STRUCT_INGEST_URL` in the application runtime.
 4. **Present a concise, tailored plan and confirm choices once:**
