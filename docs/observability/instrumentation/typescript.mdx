@@ -61,7 +61,7 @@ node --import @struct-ai/sdk/start server.js
 # node --require @struct-ai/sdk/start server.cjs
 ```
 
-No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards).
+No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards), and must [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle).
 
 At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
 
@@ -626,11 +626,42 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 | --- | --- | --- |
 | **Unbundled Node.js** | `node --import @struct-ai/sdk/observations server.js` (or `--require` for CJS) | Node.js `22.22.3+`, `24.13.1+`, or `26+`. Adds guards only (no OTel providers or network). Filter with `STRUCT_OBSERVATIONS_INCLUDE` / `STRUCT_OBSERVATIONS_EXCLUDE` (comma-separated globs). ESM is strict automatically; CommonJS files need `'use strict'`. If the app spawns child `node` processes from another working directory with `NODE_OPTIONS`, pass the resolved path to `@struct-ai/sdk/observations`. |
 | **Next.js** | `withStruct()` from `@struct-ai/sdk/next` | Node.js `22.15+`, `24+`, or `26+`; Next.js 15+ (webpack) or 16+ (Turbopack). The load-time hook skips `.next` output, so Next.js always uses `withStruct`. |
-| **esbuild / tsup** | `structObservations()` plugin from `@struct-ai/sdk/esbuild` | Requires `platform: 'node'` and strict output (`banner: { js: '"use strict";' }` or `.mjs` output). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
-| **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **esbuild / tsup** | `structObservations()` plugin from `@struct-ai/sdk/esbuild` | Requires `platform: 'node'` and strict output (`banner: { js: '"use strict";' }` or `.mjs` output). With esbuild, also [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. With Rollup, also [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
 | **`tsc` / compiled plain JS** | `npx struct-sdk transform dist/` | Rewrites non-bundled compiled JS files in place as the final build step (idempotent; composes source maps; refuses bundled output). Supports `--include` and `--exclude`. |
 
 In every mode, guards run only on the main thread (worker threads do not capture). Node passes `--import` and `--require` flags to worker threads, so a worker such as a pino transport's runs your startup module and `struct.init()` again. In a worker thread, `struct.init()` starts no Observations, polls nothing and sends no Observation health record; with `STRUCT_SDK_LOG=1` it writes one debug line saying the worker captures nothing. The main thread captures as usual.
+
+#### Keep the SDK out of the bundle
+
+Bundle your own code, but leave `@struct-ai/sdk` as an installed package that the bundle imports. Observations can't start from a copy of the SDK inside the bundle. Depending on your settings, the build fails, the app crashes at startup, or the app runs without Observations and reports no error.
+
+| Bundler | What to do |
+| --- | --- |
+| **esbuild** | Add `external: ['@struct-ai/sdk']`, or `packages: 'external'` to leave out every package. |
+| **tsup** | Nothing. By default, it leaves out the packages in your `dependencies`. Its default CommonJS output still needs the `banner` from the table above. |
+| **Vite** | Nothing. By default, a server build (`build.ssr`) leaves out installed packages. Don't add the SDK to `ssr.noExternal`. |
+| **Rollup** | If you use `@rollup/plugin-node-resolve`, add `external: [/^@struct-ai\/sdk/]`. |
+
+For example, with esbuild:
+
+```js
+// build.mjs
+import { build } from 'esbuild';
+import { structObservations } from '@struct-ai/sdk/esbuild';
+
+await build({
+  entryPoints: ['src/server.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  outfile: 'dist/server.mjs',
+  external: ['@struct-ai/sdk'],
+  plugins: [structObservations()],
+});
+```
+
+The app now needs the SDK installed wherever it runs, for example with `npm ci --omit=dev`. If you copy only the bundle, Node stops with `Cannot find package '@struct-ai/sdk'`.
 
 ### Configuration polling and freshness
 
