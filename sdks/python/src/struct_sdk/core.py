@@ -523,6 +523,7 @@ def _safe(fn: Callable[[], None], *, site: str) -> None:
 def _suppressed(site: str) -> None:
     """``_safe``'s report, for a hot path that contains an exception inline:
     call it from the ``except Exception`` block."""
+    _contain_host_handlers(logger)  # The host may have given it another ``handle`` since.
     if site in _first_failure_logged:
         logger.debug("Struct SDK suppressed exception at %s", site)
     else:
