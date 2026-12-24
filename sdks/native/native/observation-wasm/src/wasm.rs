@@ -19,6 +19,7 @@ extern "C" {
     fn read_string(handle: u32, buf: *mut u8, cap: u32, out_len: *mut u32) -> u32;
     fn own_data_property(handle: u32, key: *const u8, key_len: u32) -> u32;
     fn map_get_string_key(handle: u32, key: *const u8, key_len: u32) -> u32;
+    fn list_element(handle: u32, index: u32) -> u32;
     fn error_field(handle: u32, field: u32, buf: *mut u8, cap: u32, out_len: *mut u32) -> u32;
     fn now_wall_ns() -> u64;
     fn now_mono_ns() -> u64;
@@ -77,6 +78,11 @@ impl Host for WasmHost {
     fn map_get_string_key(&mut self, handle: Handle, key: &str) -> Handle {
         // SAFETY: as `own_data_property`.
         unsafe { map_get_string_key(handle, key.as_ptr(), len32(key.len())) }
+    }
+
+    fn list_element(&mut self, handle: Handle, index: u32) -> Handle {
+        // SAFETY: an import taking and returning plain integers.
+        unsafe { list_element(handle, index) }
     }
 
     fn error_field(&mut self, handle: Handle, field: ErrorFieldName, out: &mut [u8]) -> ErrorField {

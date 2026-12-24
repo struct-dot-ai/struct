@@ -127,6 +127,35 @@ function step(value: unknown, name: string, keyed: boolean): unknown {
   return found === undefined ? MISSING : found;
 }
 
+function isList(value: object): boolean {
+  const proto = saved.getPrototypeOf(value) as object | null;
+  const lists = saved.listPrototypes;
+  for (let i = 0; i < lists.length; i++) if (proto === lists[i]) return true;
+  return false;
+}
+
+/**
+ * A list position: an own data element of a plain array or built-in typed array. A hole, a
+ * position past the end or a detached buffer reads as missing; any other object as blocked.
+ */
+function position(value: unknown, at: string): unknown {
+  if (value === null) return MISSING;
+  if (Issue.is(value)) return value;
+  const type = typeof value;
+  if (type !== 'object' && type !== 'function') return value === undefined ? MISSING : MISMATCH_STEP;
+  if (value === WITHHELD || saved.isProxy(value) || !isList(value as object)) return BLOCKED;
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = saved.getOwnPropertyDescriptor(value as object, at);
+  } catch {
+    return BLOCKED;
+  }
+  if (descriptor === undefined) return MISSING;
+  if (!hasOwn(descriptor, 'value')) return BLOCKED;
+  const found = descriptor.value as unknown;
+  return found === undefined ? MISSING : found;
+}
+
 /** A root's value: `undefined` reads as missing, a Proxy or withheld value as blocked. */
 function rooted(value: unknown): unknown {
   if (value === undefined) return MISSING;
@@ -189,14 +218,23 @@ function exceptionRead(field: 'type' | 'message' | 'stacktrace' | 'is_cancellati
   };
 }
 
+/** One step of a read path: a name (`keyed` also reads a Map's entry) or a list position. */
+export type PathStep = { name: string; keyed: boolean; index?: false } | { index: true; at: number };
+
 /** A read path: its root, then each step (`key` reads a Map entry too, `stored` never does). */
-export function compilePath(root: Root, steps: readonly { name: string; keyed: boolean }[]): Read {
+export function compilePath(root: Root, steps: readonly PathStep[]): Read {
   let read = rootRead(root);
   for (let i = 0; i < steps.length; i++) {
     const previous = read;
-    const name = steps[i].name;
-    const keyed = steps[i].keyed;
-    read = (scope) => step(previous(scope), name, keyed);
+    const next = steps[i];
+    if (next.index === true) {
+      const at = `${next.at}`;
+      read = (scope) => position(previous(scope), at);
+    } else {
+      const name = next.name;
+      const keyed = next.keyed;
+      read = (scope) => step(previous(scope), name, keyed);
+    }
   }
   return read;
 }

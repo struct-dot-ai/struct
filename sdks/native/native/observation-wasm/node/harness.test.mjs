@@ -55,6 +55,11 @@ const U32 = Uint32Array;
 const View = DataView;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+// The prototypes a list position reads: plain arrays and built-in typed arrays, never a subclass.
+const listPrototypes = [Array.prototype, Int8Array.prototype, Uint8Array.prototype, Uint8ClampedArray.prototype,
+  Int16Array.prototype, Uint16Array.prototype, Int32Array.prototype, Uint32Array.prototype, Float32Array.prototype,
+  Float64Array.prototype, BigInt64Array.prototype, BigUint64Array.prototype];
+if (typeof Float16Array === "function") listPrototypes[listPrototypes.length] = Float16Array.prototype;
 /** UTF-8 bytes to a string through the saved `decode`. */
 const utf8Text = (bytes) => apply(decode, decoder, [bytes]);
 
@@ -256,6 +261,19 @@ async function loadCore(handles, context) {
         const name = key(ptr, len);
         if (!isMap(map) || isProxy(map) || !apply(mapHas, map, [name])) return MISSING;
         return handles.hold(apply(mapGet, map, [name]));
+      },
+      list_element: (h, index) => {
+        context.reads = (context.reads ?? 0) + 1;
+        const list = handles.get(h);
+        if (list === null || (typeof list !== "object" && typeof list !== "function") || isProxy(list)) return BLOCKED;
+        const proto = getPrototypeOf(list);
+        let plain = false;
+        for (let i = 0; i < listPrototypes.length; i += 1) plain ||= proto === listPrototypes[i];
+        if (!plain) return BLOCKED;
+        const found = ownData(list, `${index}`);
+        if (found === null) return MISSING;
+        if (found.blocked) return BLOCKED;
+        return handles.hold(found.value);
       },
       error_field: (h, field, buf, cap, outLen) => {
         const thrown = handles.get(h);
@@ -2677,4 +2695,61 @@ test("2,000 Observations sharing one definition hold one binding's records at a 
   assert.ok(bytes() - settled <= 1024 * 1024, "memory settles after the drain");
   assert.equal(node.health().open_frames, 0);
   assert.equal(handles.live(), 0);
+});
+
+test("a list position reads an own element of a plain array or typed array and blocks anything else", async () => {
+  const work = mkdtempSync(join(tmpdir(), "struct-node-core-"));
+  const definitionsPath = join(work, "definitions.json");
+  const recordsPath = join(work, "records.json");
+  const read = (path) => ({ read: path, type: "int" });
+  const fields = { first: read("result[0].id"), hole: read("result[1]"), getter: read("result[2]"), past: read("result[9]"),
+    typed: read("args['options'][1]"), sub: read("args['limit'][0]") };
+  const attributes = {};
+  for (const name of Object.keys(fields)) attributes[name] = { field: name };
+  writeFileSync(definitionsPath, JSON.stringify([{ observation: "obs_positions", definition: {
+    target: { module: "@acme/agent/src/planner.ts", symbol: "Planner.prototype.run" },
+    at: { event: "return" },
+    capture: fields,
+    emit: { event: { name: "planner.run.positions", severity: "info", attributes } },
+  } }]));
+  execFileSync(helper, ["compile", definitionsPath, recordsPath]);
+  const fixtures = JSON.parse(readFileSync(recordsPath, "utf8"));
+  assert.deepEqual(fixtures[0].record.artifact.requirements.capabilities, ["read:index-step"]);
+
+  const handles = new Handles();
+  const context = { trace: null };
+  const node = await loadCore(handles, context);
+  assert.equal(node.configure({ resource: [["service.name", "planner"]] }), 0, node.lastError());
+  const [descriptor, payload] = configPackage(fixtures);
+  assert.equal(node.init(descriptor, payload), 0, node.lastError());
+  const module = node.registerModule("@acme/agent/src/planner.ts", {
+    file: "/app/src/planner.js",
+    sites: [{ symbol: "Planner.prototype.run", line: 12, column: 3, params: ["limit", "options"], async: false, kind: "method" }],
+    unguarded: [],
+  });
+  const [runRef] = node.bind(module);
+  assert.notEqual(runRef, 0, JSON.stringify(node.health()));
+
+  const touched = { getter: 0 };
+  const result = [{ id: 42 }, , 0];
+  Object.defineProperty(result, "2", { get() { touched.getter += 1; return 7; } });
+  class Rows extends Array {}
+  // A subclass, a Map and a plain object are blocked; a typed array reads its elements.
+  node.guarded(runRef, {}, [Rows.from([8]), new Int32Array([5, 6])], () => result);
+  node.guarded(runRef, {}, [new Map([[0, 8]]), { 1: 6 }], () => new Uint8Array([9]));
+  assert.deepEqual(touched, { getter: 0 }, "no app code ran");
+  assert.equal(handles.live(), 0);
+
+  const batchPath = join(work, "batch.bin");
+  writeFileSync(batchPath, node.drain());
+  const decoded = JSON.parse(execFileSync(helper, ["decode", batchPath, recordsPath], { encoding: "utf8" }));
+  const [first, second] = decoded.events.map((e) => e.fields);
+  assert.deepEqual(first, {
+    first: { int: "42" }, hole: { state: "missing" }, getter: { state: "blocked_read" }, past: { state: "missing" },
+    typed: { int: "6" }, sub: { state: "blocked_read" },
+  });
+  assert.deepEqual(second.first, { state: "type_mismatch" });
+  assert.deepEqual(second.past, { state: "missing" });
+  assert.deepEqual(second.typed, { state: "blocked_read" });
+  assert.deepEqual(second.sub, { state: "blocked_read" });
 });

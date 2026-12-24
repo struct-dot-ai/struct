@@ -72,6 +72,7 @@ value, and never call a getter, Proxy trap, `toString`, `valueOf`, `toJSON`, `Sy
 | `read_string` | `handle, buf, cap, out_len` | 0 whole, 1 cut at `cap` bytes in whole code points, 2 a lone surrogate before `cap` (no UTF-8 form); the UTF-8 written to `buf`, its length at `out_len` |
 | `own_data_property` | `handle, key, key_len` | A new handle for an own data property's value, `0xFFFFFFFF` missing (including private fields), `0xFFFFFFFE` blocked (an accessor or a Proxy) |
 | `map_get_string_key` | `handle, key, key_len` | A `Map`'s entry under the string key, as `own_data_property` |
+| `list_element` | `handle, index` | An own data element of a plain `Array` or built-in typed array (never a subclass), as `own_data_property`: a hole or a position past the end is missing, any other object blocked |
 | `error_field` | `handle, field, buf, cap, out_len`: `field` 0 type, 1 message, 2 stack, 3 is_cancellation | 0 text, 1 text cut, 2 false, 3 true, 4 missing, 5 blocked. Type: the constructor's name, or the `typeof` name for a thrown non-Error. Message: an own data string. Stack: an own data string only, never V8's accessor. Is-cancellation: a `DOMException` named `AbortError` or `TimeoutError`, checked by brand |
 | `now_wall_ns` | none | `u64` nanoseconds since the Unix epoch, 0 when unavailable |
 | `now_mono_ns` | none | `u64` monotonic nanoseconds |

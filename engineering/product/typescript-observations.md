@@ -185,7 +185,9 @@ Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts
 
 Read application values through own data properties or saved built-ins. Skip getters, Proxy traps
 and coercion hooks. Calling an explicitly configured context reader is separate from reading the
-snapshot it returns.
+snapshot it returns. A list position reads only an own element of a plain array or built-in typed
+array: a subclass could stand for its elements with its own code, so it is blocked like a Map,
+iterator or Proxy.
 
 See the test `reads own data properties only: getters, Proxies and private fields are never run`.
 

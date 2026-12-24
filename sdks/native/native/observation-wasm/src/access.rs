@@ -11,6 +11,8 @@
 //! | A string | `string`, cut at the read limit in whole code points; a lone surrogate reached before the limit is `invalid_string` |
 //! | `.k` or `['k']` on an ordinary object, array, function or Error | its own data property |
 //! | `['k']` on a `Map` | its entry under the string key `k` |
+//! | `[N]` on a plain array or built-in typed array | its own data element; a hole or a position past the end is missing |
+//! | `[N]` on anything else that is an object, including a subclass, a `Map` or an iterator | `blocked_read` |
 //! | A getter, a Proxy, anything the runtime can't read without running app code | `blocked_read` |
 //!
 //! `args['this']` is the receiver the guard passed (a non-arrow function's). Exceptions read
@@ -62,6 +64,20 @@ impl<'a, H: Host> NodeAccess<'a, H> {
             Kind::Map if keyed => self.host.map_get_string_key(object, key),
             _ => self.host.own_data_property(object, key),
         };
+        self.found(found)
+    }
+
+    /// A list position: an own element of a plain array or built-in typed array only.
+    fn element(&mut self, object: Handle, index: u32) -> StoredField<Handle> {
+        let found = match self.host.value_kind(object) {
+            Kind::Proxy => return StoredField::Blocked,
+            _ => self.host.list_element(object, index),
+        };
+        self.found(found)
+    }
+
+    /// What a host read returned, with the handle kept for release.
+    fn found(&mut self, found: Handle) -> StoredField<Handle> {
         match found {
             MISSING => StoredField::Absent,
             BLOCKED => StoredField::Blocked,
@@ -190,6 +206,14 @@ impl<H: Host> ObjectAccess for NodeAccess<'_, H> {
         _max_entries: usize,
     ) -> Result<StoredField<Handle>, CaptureFault> {
         Ok(self.property(object, key, true))
+    }
+
+    fn indexed_field(
+        &mut self,
+        object: Handle,
+        index: u32,
+    ) -> Result<StoredField<Handle>, CaptureFault> {
+        Ok(self.element(object, index))
     }
 
     fn exception(

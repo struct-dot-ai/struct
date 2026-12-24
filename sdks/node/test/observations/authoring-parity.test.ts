@@ -17,7 +17,7 @@ function example(file: string, id: string): Record<string, any> {
   return { ...document.observations.find(item => item.id === id)!.versions[0].definition, target };
 }
 
-async function witness(definitions: unknown[], exercise: (run: (parent: unknown) => unknown) => void) {
+async function witness(definitions: unknown[], exercise: (run: (...args: unknown[]) => unknown) => void, source = 'export function run(parent) { return parent; }') {
   const records = compile(definitions.map((definition, i) => ({ observation: `witness.${i}`, definition })));
   const api = await fakeApi();
   let live: ReturnType<typeof startObservations> | undefined;
@@ -31,8 +31,8 @@ async function witness(definitions: unknown[], exercise: (run: (parent: unknown)
     if (!('runtime' in live)) throw new Error(live.notStarted);
     const { runtime } = live;
     await runtime.ready;
-    const { run } = evaluate(guard('export function run(parent) { return parent; }', file).code, file) as {
-      run(parent: unknown): unknown;
+    const { run } = evaluate(guard(source, file).code, file) as {
+      run(...args: unknown[]): unknown;
     };
     await runtime.pollNow();
     exercise(run);
@@ -150,4 +150,21 @@ it('uses an authored parent instead of the host and refuses an invalid parent wi
   expect(events.map(event => event.event)).toEqual(Array.from({ length: 7 }, () => 'still.started'));
   expect(events.map(event => event.enclosing_span_id !== null)).toEqual([true, true, true, false, false, false, false]);
   expect(health).toMatchObject({ refused: { invalid_parent: 4 }, faults: 0, open_frames: 0, open_spans: 0 });
+});
+
+it('reads list positions from the SIL conformance example, and keeps a quoted position a key', async () => {
+  const definition = example('integer_index', 'query.first');
+  const { batches } = await witness([definition], run => {
+    run({ 0: 'zero' }, [{ id: 7 }]);
+    run(new Map([['0', 'mapped']]), []);
+    run({}, new Uint8Array([1]));
+    run({}, Array.from({ length: 1, 0: { id: 9 } }));
+  }, 'export function run(labels, rows) { return rows; }');
+  const events = batches.flatMap(batch => batch.events);
+  expect(events.map(event => [event.fields['query.first'], event.fields['query.label']])).toEqual([
+    [{ int: '7' }, { string: 'zero' }],
+    [{ state: 'missing' }, { string: 'mapped' }],
+    [{ state: 'type_mismatch' }, { state: 'missing' }],
+    [{ int: '9' }, { state: 'missing' }],
+  ]);
 });
