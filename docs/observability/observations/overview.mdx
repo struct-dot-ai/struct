@@ -38,13 +38,14 @@ Read the [SIL reference](/observability/observations/sil-reference) for syntax a
 
 ## Prerequisites
 
-- A claimed workspace with Struct Observability enabled.
+- **A Struct workspace or your own [self-hosted server](/self-hosting/overview).** On Struct Cloud, the workspace must be active and activated, but nobody has to claim it first. The temporary login from `struct init` can draft, preview, publish, verify and stop Observations. Only archiving an empty scope requires a claimed workspace. If an unclaimed workspace pauses, [claim it](/reference/cli-auth#claim-and-resume) to continue.
 - **Who can publish:** Any workspace member with a write-capable login can draft, preview, publish and stop Observations through MCP, the CLI or the API, regardless of whether other workspace setup changes are restricted to admins. A workspace API key with the `observations:publish` scope can add Observations, preview its own drafts, and end overlays it published.
 
 - A supported runtime and open-source SDK build:
   - **Python:** an Observation-capable `struct-sdk` build on CPython 3.12, 3.13, or 3.14 (3.14.5 or later); free-threaded builds aren't supported. Check the version in the deployed process before selecting a hook, especially for `async def` boundaries. Starting in `struct-sdk` 0.5.32, pass `observations=False` or set `STRUCT_OBSERVATIONS=off` to disable Observations, and configure polling with `observations_poll_interval_seconds` or `STRUCT_OBSERVATIONS_POLL_INTERVAL_SECONDS`.
   - **Node.js / TypeScript:** `@struct-ai/sdk` 0.5.0+ on Node.js 22.15+, 24+, or 26+ with guards enabled via `@struct-ai/sdk/observations` (Node 22.22.3+, 24.13.1+, 26+) or `withStruct` (Next.js). SDK 0.5.1+ also supports `@struct-ai/sdk/esbuild`, `@struct-ai/sdk/vite`, and `struct-sdk transform`; SDK 0.5.3+ adds `observationPollIntervalMs`, Next.js `'use server'` support, and `preserveFileTracing`. See [Live Observations on Node](/observability/instrumentation/typescript#live-observations-on-node).
 - **Observation configuration access:** choose [SDK & instrumentation](/observability/instrumentation#create-an-ingest-key) for `telemetry:write` and `observations:read`. Set the service and environment explicitly with `--grant <service:environment>` or use `--all-services` for the entire workspace. A telemetry-only key can't fetch configuration. Existing signed `pk-v2.` keys retain their read access.
+  - **Before the claim on Struct Cloud:** a temporary login can't create that key. Run `struct keys ingest create --name <name>` without `--grant` instead. This key reads the configuration of every service and environment in the workspace. For narrower access, claim the workspace first, then create a restricted key.
 - If the service exports to a custom ingest endpoint (`STRUCT_INGEST_URL` other than `https://ingest.struct.ai`), `STRUCT_API_URL` must also be set on the service process so the SDK knows which API host to poll for Observation configuration. On Struct's hosted cloud, set it to `https://obs-api.struct.ai`, the default with Struct's own ingest (Python `struct-sdk` 0.5.34+ and `@struct-ai/sdk` 0.5.4+; earlier versions default to `https://api.struct.ai`, which still answers). If your network allowlists outbound hosts, allow `obs-api.struct.ai` on HTTPS.
 
 ## Check a source change before deployment
@@ -151,7 +152,7 @@ struct observations scopes --json
 struct observations verify <scope-id> --since 1h --json
 ```
 
-In CLI 7, if the publication receipt includes `verification.argv`, run those arguments with the same server and login after calling the target. The command uses `--revision` to compare the publication with live evidence from the current scope. If `publicationComparison.matchesHead` is false, inspect the newer change. A true `lastTraceOrLogAfterPublication` confirms a later timestamp only. For a stop, let in-flight calls finish and check for continued ordinary traffic without new captures after the SDK picks up the change.
+In CLI 7, if the publication receipt includes `verification.argv`, run those arguments with the same login after calling the target. If you published with a named profile or another server and the arguments don't include it, add `--profile`, or `--mode` and `--server`. The command uses `--revision` to compare the publication with live evidence from the current scope. If `publicationComparison.matchesHead` is false, inspect the newer change. A true `lastTraceOrLogAfterPublication` confirms a later timestamp only. For a stop, let in-flight calls finish and check for continued ordinary traffic without new captures after the SDK picks up the change.
 
 Pass `--observation <observation-id>` to verify one Observation. If your installed CLI lacks `verify`, inspect `struct.observations.health` (`struct telemetry guide observation_health_reports`) and query the expected signal. For events and spans, filter using `struct.observation.id`, `service.name` and `resource.deployment.environment.name`. Query metrics by metric name within the same scope. For a shared scope, add the resource filter that identifies the intended worker and check its rows. `verify` summarizes delivery for the whole scope.
 
@@ -166,6 +167,8 @@ Pass `--observation <observation-id>` to verify one Observation. If your install
 **Completeness checks:** `verify` checks up to **25** Observations per scope (`truncated: true` if more), up to **6** declared metric names per Observation (`metricsTruncated: true` if more), and up to **5 pages × 200** SDK health rows (`healthTruncated: true` if exceeded). Before declaring an entire scope healthy and verified, check those three flags: run targeted `--observation <id>` calls for omitted IDs, query omitted metric names directly, and when `healthTruncated` is true narrow `--since` or page through raw `struct.observations.health` records (folding by `(stream_id, condition_key)` and highest `process_sequence` so recovered conditions are not treated as active).
 
 **Verifying an updated Observation (`setVersions` / `prependVersions`):** historical counts and fresh `lastSeenAt` timestamps do not identify the installed version. Record the publication timestamp, exercise the target afterward, and query for the updated event/span name, changed attributes or changed capture behavior. For metrics-only updates, query the expected metric samples and attributes after publication; `lastSeenAt` covers traces and logs only.
+
+For some [Python targets](/observability/instrumentation/python#verify-the-result), `verify` also shows `detailCode` and `detail`. The SDK sends a separate `struct.observations.health.detail` record only when the server advertises `X-Struct-Health-Detail: 1` on a successful configuration response (200 or 304). Match it by `stream_id`, `condition_key` and `process_sequence`, not arrival order. The original condition remains valid without the detail.
 
 To inspect raw SDK health records directly:
 
@@ -185,7 +188,7 @@ description on the following lines, within the existing 1 KiB limit. For example
 `"description": "[awaiting-code]\nRecords the new checkout outcome."`. The marker belongs
 to the baseline as a whole. A version description or a temporary overlay cannot set it.
 
-An upcoming CLI and server release adds `activationExpectation` to the optional CLI
+CLI 7.0.0 and compatible servers support `activationExpectation` in the optional CLI
 projection and MCP `get_observation`. Check `struct observations show --help` for
 `--expectation` before using the second command. If the option or MCP field is missing,
 read `observation.description` in the full detail. Look for the exact first line on a
@@ -196,6 +199,13 @@ struct observations show checkout.outcome --scope <scope-id> --json
 # Only when --expectation is listed in help
 struct observations show checkout.outcome --scope <scope-id> --expectation --json
 ```
+
+On an updated self-hosted server, `struct observations verify --json` and the MCP tool
+`verify_observations` also give each Observation its `activationExpectation`, beside its live
+status. Until the code ships, a running SDK can report the missing function as `unhealthy`
+with reason `target_pending`. That is expected while the Observation is `awaiting_code`; any
+other reason needs attention. CLI versions after 7.0.0 also show the expectation in the
+`EXPECTATION` column of the text output, with `-` when the server doesn't report it.
 
 The values `awaiting_code` and `current_code` (the default) describe author intent.
 Struct does not watch deployments, clear
@@ -328,7 +338,7 @@ Set `noDataBehavior` to `ignore` and `forSeconds` to `0` (or a brief hold). Reme
 
 ## Clean up noisy or obsolete Observations
 
-Inspect captured volume with `struct telemetry usage --json` or a count query filtered by `struct.observation.id`:
+In a claimed Struct Cloud workspace, an admin can check the month's total with `struct telemetry usage --json`. To inspect captured volume in any workspace, use a count query filtered by `struct.observation.id`:
 
 ```bash
 struct telemetry query --json --document '{"kind": "query", "range": {"last": "1h"}, "result": "scalar", "queries": [{"name": "rows", "signal": "logs", "filter": "struct.observation.id = '\''refunds.settled'\'' AND service.name = '\''checkout-api'\'' AND resource.deployment.environment.name = '\''production'\''", "aggregation": "count()"}]}'

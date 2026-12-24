@@ -630,23 +630,31 @@ def test_health_fields_are_never_redacted_on_the_logs_path_but_a_hosts_attribute
     from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 
     from struct_sdk import core
-    from struct_sdk._observations.health import CONDITION_EVENT, CONDITION_FIELDS, ID_EVENT, ID_FIELDS, PREFIX, otel_records
+    from struct_sdk._observations.health import (
+        CONDITION_EVENT, CONDITION_FIELDS, DETAIL_FIELDS, ID_EVENT, ID_FIELDS, PREFIX, otel_records,
+    )
 
     # The exporter's exemption names exactly the reporter's own fields.
     assert core._HEALTH_EVENTS == {CONDITION_EVENT, ID_EVENT}
+    assert core._HEALTH_DETAIL_FIELDS == {PREFIX + name for name in (*DETAIL_FIELDS, "stream_id")} | {"log.record.uid"}
     assert core._HEALTH_FIELDS == {PREFIX + name for name in (*CONDITION_FIELDS, *ID_FIELDS, "stream_id")} | {"log.record.uid"}
     sent = []
     monkeypatch.setattr(core.OTLPLogExporter, "export", lambda self, batch, *a, **k: sent.extend(batch) or LogRecordExportResult.SUCCESS)
     scope = InstrumentationScope("struct.capture")
     health = otel_records([("work", "binding:work:baseline", "incompatible", "parameter_not_found", 1, 3)], [], "cd" * 16)[0]
     # As a host processor running before Struct's would leave it.
-    health.attributes = {**health.attributes, "password": "hunter2", "user.email": "a@example.com"}
+    health.attributes = {**health.attributes, "password": "hunter2", "user.email": "a@example.com", PREFIX + "detail": "private"}
+    detail, = otel_records([], [], "cd" * 16, [("binding:work:baseline", 1, "builtin", "A built-in C function.")])
+    detail.attributes = {**detail.attributes, "user.email": "a@example.com"}
     other = ApiLogRecord(timestamp=1, observed_timestamp=1, event_name="checkout.done", attributes={"user.id": "u1"})
-    monkeypatch.setattr(core, "_redact_patterns", ("*id*", "*count*", "password", "user.email"))
+    monkeypatch.setattr(core, "_redact_patterns", ("*id*", "*count*", "password", "user.email", "*detail*"))
     exporter = core._StructLogExporter(endpoint="http://127.0.0.1:1/v1/logs")
-    batch = [ReadWriteLogRecord(record, resource=Resource({}), instrumentation_scope=scope) for record in (health, other)]
+    batch = [ReadWriteLogRecord(record, resource=Resource({}), instrumentation_scope=scope) for record in (health, other, detail)]
     exporter.export(batch)
-    copied, redacted = (item.log_record.attributes for item in sent)
+    copied, redacted, diagnostic = (item.log_record.attributes for item in sent)
+    assert copied[PREFIX + "detail"] == diagnostic["user.email"] == "[REDACTED]"
+    assert diagnostic[PREFIX + "detail_code"] == "builtin"
+    assert diagnostic[PREFIX + "detail"] == "A built-in C function."
     assert copied["struct.observations.observation_id"] == "work"
     assert copied["struct.observations.stream_id"] == "cd" * 16
     assert copied["struct.observations.overflow_count"] == 3
@@ -865,4 +873,3 @@ def test_observation_health_spawns_no_dedicated_thread():
         assert not any(t.name == "struct-observation-health" for t in threading.enumerate())
     finally:
         reporter.shutdown()
-

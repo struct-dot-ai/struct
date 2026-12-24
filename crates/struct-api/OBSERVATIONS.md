@@ -48,7 +48,7 @@ each also checked against the service and environment asked for.
 | `POST /observations/previews/{preview_id}/stop` | key:observations:publish | Ends a preview early with an `endOverlay` publication; one that already ended or expired is returned with no publication | overlays, drafts, publications, then as publish | as publish |
 | `GET /observations/previews/{preview_id}` | key:observations:publish | A preview's counts per output and per process, each process's calls and coverage (`counted`, `reported_zero` or `unknown`, see OBS-9), and the SDK health that says a process could not install it, final 5 minutes after it expires or ends | drafts, scopes, overlays, publications, definitions; ClickHouse `metrics_sum` and `logs` | nothing |
 | `GET /observations/guide` | key:observations:publish | The SIL authoring guide, or one worked example | nothing | nothing |
-| `GET /observations/scopes/{scope_id}/verify` | key:observations:publish | Live delivery check: artifact readiness, SDK health, captured telemetry | scopes, observations, memberships, definitions; ClickHouse | nothing |
+| `GET /observations/scopes/{scope_id}/verify` | key:observations:publish | Live delivery check: artifact readiness, SDK health, captured telemetry, and which code each author expects | scopes, observations, memberships, definitions; ClickHouse | nothing |
 | `GET /observations` | key:observations:publish | Every Observation of the installation, with delivery evidence | scopes, observations, memberships, overlays, reservations, drafts, publications; ClickHouse | nothing |
 | `GET /observations/runtime/config` | config_reader | The newest built configuration for a service and environment as a `struct-config/1` descriptor, `304` when the caller holds it, or a `disabled` descriptor for a client the policy refuses or while Observations are withheld | keys, read grants, scopes, artifacts, outbox | client runtimes |
 | `GET /observations/runtime/artifacts/{artifact_id}` | config_reader | The exact stored gzip bytes of a built configuration of that scope | keys, read grants, scopes, artifacts, outbox | nothing |
@@ -75,6 +75,14 @@ behaves as before. Which publishers are restricted, and where, is the embedding 
 where capture began run in a savepoint with a one-second statement timeout.
 
 ## Reading telemetry: verify and the installation-wide list
+
+Verify and preview status attach `detailCode` and `detail` from `struct.observations.health.detail`
+only when the stream ID, condition key and process sequence match the active report. Details count
+toward the health read limits but never establish or resolve a condition.
+
+Verify also gives each Observation its `activationExpectation`, from the revision it checks:
+`awaiting_code` when the first line of its baseline's description is `[awaiting-code]`, otherwise
+`current_code`. It reads no telemetry for this, and the answer changes no status or count.
 
 Both read ClickHouse through Struct QL in the telemetry reader's read scope (`Telemetry::scope`,
 `observations::telemetry`). This server's is one installation's (`ReadScope::single` of the
@@ -111,7 +119,7 @@ How they are checked:
 | Test | What it proves |
 |---|---|
 | `struct-store`'s `tests/observation_catalog.rs` | PostgreSQL ordering, overlays, lifetimes, filters, keyset paging and previews |
-| `tests/observation_reads_scenarios.rs` | The limits, over memory with reads held, delayed or failed (`tests/reads_support`): four checks at a time, the first failure (502, or 503 busy with `Retry-After: 5`) stopping the rest; a read running at the budget's end failing its document (502) and a store read past it answering 504 before the server's limit; 501 Observations, a publication between the scope's pages (read again, no false 404) or between those of every attempt (503 `scope_changing`), 25 checked and `truncated`; seven declared metrics, six read; a delivering-only list over 200-entry catalog batches with the second batch's read failed or late (the page ends, its cursor resumes, every match once); the encodings kept across requests until their version changes |
+| `tests/observation_reads_scenarios.rs` | The limits, over memory with reads held, delayed or failed (`tests/reads_support`): four checks at a time, the first failure (502, or 503 busy with `Retry-After: 5`) stopping the rest; a read running at the budget's end failing its document (502) and a store read past it answering 504 before the server's limit; 501 Observations, a publication between the scope's pages (read again, no false 404) or between those of every attempt (503 `scope_changing`), 25 checked and `truncated`; baselines awaiting code told from their live status (being built, refused by the SDK, stopped, under an overlay) and from descriptions that only resemble the marker; seven declared metrics, six read; a delivering-only list over 200-entry catalog batches with the second batch's read failed or late (the page ends, its cursor resumes, every match once); the encodings kept across requests until their version changes |
 | `struct-store`'s `tests/observation_reads_stores.rs` (ignored) | The same scenarios with the Observations in PostgreSQL (through PgBouncer) and every read sent to ClickHouse, a held read one ClickHouse runs until the check drops it (ClickHouse's log shows each ended, cancelled); a scope read waiting on a PostgreSQL lock (504, and PostgreSQL ends the read at the check's deadline: nothing waits once the check answered, even while the lock is held); more checks at once than the pool has connections under one held lock (every one 504, every connection back in the pool, another store read answering, all before the lock goes); 1,001 health conditions (five pages, `healthTruncated`); and typed records written for a built publication's event and span encodings, with their binding and resource rows, beside today's: the list and the verification count each once (a span of two contributions is one, an incomplete one none; other environments, services and times none), and a publication during either route's read reads again at the new version to the same answer |
 
 ## Installation behavior
@@ -136,6 +144,7 @@ How they are checked:
 | Errors | Messages refer to this installation. Error codes are unchanged. |
 | Who rechecks the key at publication | The store's surroundings, in the publication's transaction (`Surroundings::key_permits`): by default the `keys` row of the store's schema, locked until the transaction ends; surroundings the server gives (`PgObservations::with_surroundings`) may read another table. With `PgObservations::with_keys_here(false)`, only the key checked when the request started |
 | Encodings | Packages include encodings by default so SDKs can send native Observation batches. |
+| An event or span of more than 121 fields | Publication refuses a definition the draft offers with 422 `too_many_fields` when an event, span or span update output has more than 121 captured fields the encoding format could otherwise express, naming the output and its field count; a span name taken from a capture counts, literal attributes don't. 121 is what the typed tables store (`encoding::MAX_FIELDS`, equal to `struct_observations::typed::MAX_FIELDS`). An output the format can't express, such as one of more than 128 attributes or with a reserved attribute name, is still published without an encoding, and a restore is not checked again. A definition published earlier with such an output loses only that output's encoding in later packages; its stored encodings stay |
 | How a package is checked before it is stored | Its sizes and digests, that it decompresses to what was written, that every line is a record SDKs read, that memberships name only definitions it carries, and the record limits |
 | An overlay's deadline in history and packages | Written in UTC (`Z`) |
 | The approved-client policy | The standard policy (`ClientPolicy::standard`) |

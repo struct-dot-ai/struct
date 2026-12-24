@@ -12,3 +12,11 @@ export function loadRuntime(): typeof import('./start.js') {
   // primordials: start-up, called once by init() before the runtime exists, not a built-in the runtime calls
   return requireStart('./start.js') as typeof import('./start.js');
 }
+
+/**
+ * Never called: it keeps `start.js` in apps deployed as a traced copy, such as Next.js's
+ * standalone output. A tracer copies only the files it can follow from the app's code. The one
+ * webpack builds use in Next.js 15.0 to 16.2 follows a literal `import()`, but not the
+ * `createRequire()` above.
+ */
+export const traceRuntime = (): Promise<typeof import('./start.js')> => import('./start.js');

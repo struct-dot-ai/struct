@@ -197,15 +197,15 @@ brokers have the data, and a few answers differ, as the table says.
 | `413` | The body is larger than 2 MiB as sent, or larger than 16 MiB once uncompressed. An Observation batch may be at most 1 MiB uncompressed. With Kafka, also an OTLP request too large for its topic's `max.message.bytes`. Send smaller batches |
 | `415` | The `Content-Type` is not one of those above |
 | `502` | Without Kafka: the collector inside the image could not be reached, or answered anything but `200` or `400` |
-| `503` | Struct cannot take the request now: more requests at once than `STRUCT_INGEST_MAX_IN_FLIGHT`, more compressed requests at once than `STRUCT_INGEST_GZIP_BODIES`, the key could not be checked, or the queue of Observation batches is full or switched off. Without Kafka, an Observation batch gets `503` with `Retry-After: 2` as soon as that queue is 90% full, before its body is read or its key is checked, so a batch with a missing or wrong key gets it too and its `401` comes once there is room. With Kafka, also when the brokers have not taken the data within about 10 seconds, or when Struct cannot see the topic of Observation batches. Send it again after the seconds in `Retry-After`, when the answer has it |
+| `503` | Struct cannot take the request now: more requests at once than `STRUCT_INGEST_MAX_IN_FLIGHT`, more compressed requests at once than `STRUCT_INGEST_GZIP_BODIES`, more all-native (`SOC2`) Observation batches over 16 KiB being checked at once than Struct allows (2 a CPU core, at least 4), the key could not be checked, or the queue of Observation batches is full or switched off. Without Kafka, an Observation batch gets `503` with `Retry-After: 2` as soon as that queue is 90% full, before its body is read or its key is checked, so a batch with a missing or wrong key gets it too and its `401` comes once there is room. With Kafka, also when the brokers have not taken the data within about 10 seconds, or when Struct cannot see the topic of Observation batches. Send it again after the seconds in `Retry-After`, when the answer has it |
 
 OpenTelemetry exporters retry a `502` or `503` by themselves.
 
 ## Struct's SDKs
 
-Struct has its own SDKs for Python (`struct-sdk` 0.5.31 on PyPI) and TypeScript (`@struct-ai/sdk`
-0.5.1 on npm). They send traces, logs and metrics as OTLP over HTTP with the ingest key, so they can
-send to your Struct. Their default address is Struct's hosted service, so always give them yours:
+Struct has its own SDKs for Python (`struct-sdk` on PyPI) and TypeScript (`@struct-ai/sdk` on npm).
+They send traces, logs and metrics as OTLP over HTTP with the ingest key, so they can send to your
+Struct. Their default address is Struct's hosted service, so always give them yours:
 
 ```python
 import os
@@ -217,6 +217,7 @@ struct.init(
     service_name="checkout",
     environment="production",
     endpoint="http://localhost:8080",
+    api_url="http://localhost:8080",
 )
 ```
 
@@ -228,12 +229,12 @@ struct.init({
   serviceName: "checkout",
   environment: "production",
   endpoint: "http://localhost:8080",
+  apiUrl: "http://localhost:8080",
 });
 ```
 
-No SDK release reads this server's Observation configuration yet; see
-[Observations](#observations). Leave the SDKs' API address unset (`api_url`, `apiUrl` and
-`STRUCT_API_URL`), so that they do not ask for it. Their traces, logs and metrics work.
+The SDK sends telemetry to `endpoint` and reads its Observation configuration from `api_url` or
+`apiUrl`. [Observations](#observations) says which releases can load it and what else they need.
 
 ## Observations
 
@@ -251,11 +252,28 @@ How the pieces fit together:
   list them.
 - Ingest takes Observation batches and writes them to ClickHouse, through your Kafka when you give
   Struct one.
-- **No SDK release reads this configuration yet.** The configuration names this installation in
-  `scope.scopeId`, and the SDKs released so far expect another field there instead: they stop with
-  `invalid_descriptor`, never install an Observation from this server and send it no batches. Their
-  traces, logs and metrics are not affected. An SDK that reads `scopeId` installs this server's
-  Observations; none has been released yet.
+
+To load this server's Observations, an application needs:
+
+- **A release that can read them.** `struct-sdk` 0.5.32 or later for Python, or `@struct-ai/sdk`
+  0.5.3 or later for Node.js. The releases just before these, `struct-sdk` 0.5.31 and
+  `@struct-ai/sdk` 0.5.1, do not read `scope.scopeId`: they report `invalid_descriptor` and
+  install no Observation. Their traces, logs and metrics are not affected.
+- **The API address.** Set `api_url` (Python) or `apiUrl` (Node.js) in `struct.init()`, or
+  `STRUCT_API_URL` where the application runs, to the address of Struct's API. That is the same
+  address as `endpoint`, unless telemetry has a port of its own (`STRUCT_INGEST_PORT`). With your
+  own `endpoint` and no API address, the SDK loads no Observations. `struct observations verify`
+  then shows `not_configured` for Python, but only `no_data_yet` for Node.js.
+- **A key that can read the configuration.** An [ingest key](keys.md#ingest-keys) can. A signed API
+  key needs `observations:read` as well as `telemetry:write`. If the key has grants, one of them
+  must match both the application's service and its environment: see
+  [Choose what the SDK can read](keys.md#choose-what-the-sdk-can-read).
+- **What its SDK needs on any Struct server.** For Python, a
+  [supported interpreter](../observability/instrumentation/python.mdx#observations-options). For
+  Node.js, a start command or build step that
+  [prepares your functions](../observability/instrumentation/typescript.mdx#adding-observations-guards),
+  such as `node --import @struct-ai/sdk/observations server.js`. Without one,
+  `struct observations verify` shows `no_transform_active`.
 
 `STRUCT_INGEST_NATIVE_BATCHES=off` makes ingest refuse Observation batches in the native format
 (`SOC2`) with a `503`. Batches in the older compact format (`SOC1`) are still taken.

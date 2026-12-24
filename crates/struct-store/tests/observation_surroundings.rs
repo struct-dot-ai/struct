@@ -40,6 +40,7 @@ use struct_api::observations::model::ObservationActor;
 use struct_api::observations::preview::PreviewAttemptHook;
 use struct_api::observations::publication::Publisher;
 use struct_api::observations::request::{create_draft, CreateDraftRequest};
+use struct_api::observations::runtime::{ClientRule, PrivateBuildRule};
 use struct_api::observations::{Failure, Observations, ObservationsConfig};
 use struct_api::store::MemoryStore;
 use struct_api::time::SystemClock;
@@ -746,6 +747,10 @@ const CLIENT: [(&str, &str); 3] = [
 /// A server over the store with these surroundings, its keys in memory: the administrator key
 /// [`ADMIN_KEY`], which the surroundings let publish.
 async fn server(db: &Database, surroundings: Arc<Elsewhere>) -> App {
+    server_with_observations(db, db.observations(surroundings)).await
+}
+
+async fn server_with_observations(db: &Database, observations: Observations) -> App {
     let store = Arc::new(MemoryStore::new());
     ensure_admin_key(
         store.as_ref(),
@@ -768,7 +773,7 @@ async fn server(db: &Database, surroundings: Arc<Elsewhere>) -> App {
         verify_only: Vec::new(),
         config: ApiConfig::default(),
     })
-    .with_observations(db.observations(surroundings))
+    .with_observations(observations)
 }
 
 /// `method` `path` (with its query) as the holder of `key` sends it, with `json` and `headers`.
@@ -812,6 +817,91 @@ fn answered(answer: &Answer) -> (u16, String) {
 
 fn text(answer: &Answer) -> String {
     String::from_utf8_lossy(&answer.body).into_owned()
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL: README.md, \"Tests that need PostgreSQL\""]
+async fn only_approved_rust_polls_record_a_runtime_and_a_failed_write_is_retried() {
+    let db = Database::create("obs_rust_polls").await;
+    let mut config = ObservationsConfig::default();
+    config.client_policy.clients.insert(
+        "struct-sdk-rust".into(),
+        ClientRule {
+            min_version: Some("1.0.0".into()),
+            private_builds: Some(PrivateBuildRule::default()),
+            ..ClientRule::default()
+        },
+    );
+    let store = PgObservations::new(db.pool.clone(), schema())
+        .with_surroundings(Arc::new(Elsewhere::default()));
+    let app = server_with_observations(&db, Observations::new(Arc::new(store), config)).await;
+    let key = call(
+        &app,
+        "POST",
+        "/api/ingest-keys/",
+        ADMIN_KEY,
+        Some(json!({"name": "sdk"})),
+        &[],
+    )
+    .await;
+    assert_eq!(key.status, 200);
+    let ingest = key.json().unwrap()["token"].as_str().unwrap().to_owned();
+    let config = "/api/observations/runtime/config?service=checkout&environment=production";
+    let release = [("X-Struct-Client", "struct-sdk-rust/1.0.0")];
+    let private = [("X-Struct-Client", "struct-sdk-rust/0.0.0-dev.12")];
+    let old = [("X-Struct-Client", "struct-sdk-rust/0.9.9")];
+    db.admin
+        .execute("ALTER TABLE struct.observation_client_runtimes ADD CONSTRAINT deny_write CHECK (false)")
+        .await
+        .unwrap();
+    let first = call(&app, "GET", config, &ingest, None, &release).await;
+    assert_eq!(first.status, 200);
+    let body = first.json().unwrap();
+    assert_eq!(body["kind"], "full");
+    let artifact = format!(
+        "/api/observations/runtime/artifacts/{}?service=checkout&environment=production",
+        body["result"]["artifactId"].as_str().unwrap()
+    );
+    assert_eq!(db.count("struct.observation_client_runtimes").await, 0);
+    db.admin
+        .execute("ALTER TABLE struct.observation_client_runtimes DROP CONSTRAINT deny_write")
+        .await
+        .unwrap();
+    for (withheld, headers, code) in [
+        (false, &old, "client_not_approved"),
+        (true, &release, "observations_turned_off"),
+    ] {
+        db.withhold(withheld).await;
+        let poll = call(&app, "GET", config, &ingest, None, headers).await;
+        assert_eq!(poll.status, 200);
+        let disabled = poll.json().unwrap();
+        assert_eq!(disabled["kind"], "disabled");
+        assert_eq!(disabled["reason"]["code"], code);
+        let package = call(&app, "GET", &artifact, &ingest, None, headers).await;
+        assert_eq!(answered(&package), (403, code.into()));
+        assert_eq!(db.count("struct.observation_client_runtimes").await, 0);
+    }
+    db.withhold(false).await;
+    for headers in [&release, &private, &private] {
+        let poll = call(&app, "GET", config, &ingest, None, headers).await;
+        assert_eq!(poll.status, 200);
+        let full = poll.json().unwrap();
+        assert_eq!(full["kind"], "full");
+        assert_eq!(full["result"], body["result"]);
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT service, environment, runtime FROM struct.observation_client_runtimes",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [("checkout".into(), "production".into(), "rust".into())]
+        );
+        let package = call(&app, "GET", &artifact, &ingest, None, headers).await;
+        assert_eq!(package.status, 200);
+    }
+    db.finish().await;
 }
 
 #[tokio::test]

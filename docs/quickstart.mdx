@@ -80,6 +80,7 @@ struct orgs list --json
 ```
 
    - Reuse an existing login when it matches the requested workspace. Ask the person only when the target workspace is ambiguous.
+   - If `whoami` returns `workspace_unclaimed`, the login it used is temporary. `struct init --status --json` shows the workspace waiting to be claimed on this machine and its deadlines, but that can be a different workspace. Rely on it only if its ID is the `current` one in `struct orgs list --json`, `STRUCT_TOKEN` isn't set and `temporaryAccess.login`, if returned, is `selected`. Otherwise, follow the advice in the `whoami` error and [check which login is in use](/reference/cli-auth#create-a-workspace).
    - `STRUCT_TOKEN` overrides saved logins. In CLI 7.0.0, check `struct profile show` first and [bind the token to the target](/reference/cli-automation#environment) outside the default Cloud profile.
    - For a custom Cloud server, set `STRUCT_API_URL` in every non-interactive shell and add `STRUCT_MODE=cloud` in CLI 7.0.0, or select a [saved Cloud profile](/reference/cli#server-profiles) in CLI 7. Configure the matching `STRUCT_API_URL` and `STRUCT_INGEST_URL` in the application runtime.
 4. **Present a concise, tailored plan and confirm choices once:**
@@ -93,21 +94,24 @@ Both columns below assume workspace activation and the required permissions and 
 
 | Operation | Active unclaimed workspace (`struct init`) | Claimed workspace |
 | --- | --- | --- |
-| Ingest & API keys (`struct keys`) | Allowed | Allowed (`struct login --admin`) |
-| Telemetry verification & queries (`struct telemetry`) | Allowed | Allowed |
-| Native monitors (`struct monitors`, up to 10 pre-claim, no outbound alerts) | Allowed | Allowed (no pre-claim cap) |
-| **Observations** (`struct observations`) | Requires claim | Allowed |
+| Ingest & API keys (`struct keys`) | Allowed for SDK keys without `--grant` (`struct keys ingest create`) and deployment keys (`struct keys deploy create`). Five in total by default, including revoked keys | Allowed (`struct login --admin`) |
+| Telemetry verification & queries (`struct telemetry`) | Allowed, except `usage` | Allowed |
+| Native monitors (`struct monitors`, up to 10 pre-claim, no outbound alerts) | Allowed, except `silence` and `unsilence` | Allowed (no pre-claim cap) |
+| **Observations** (`struct observations`) | Allowed, except `archive-scope` | Allowed |
 | **Integrations** (GitHub, Slack, Azure, AWS, GCP, etc.) | Requires claim | Allowed |
 | **Notification groups & outbound alert delivery / test** | Requires claim | Allowed |
 
 - **Existing workspace:** sign in with `struct login --device --admin --json` (an admin must approve `--admin` for key management).
 - **New workspace:** run `struct init --name "My application" --no-wait --json`. The temporary credential is saved locally; do not read or copy it into the repository. Repeat `struct init` to resume; pass `--new` only when deliberately creating another workspace.
 - If `struct init` returns `agent_signup_unavailable`, send the person to [app.struct.ai](https://app.struct.ai) to create or join a workspace, then run `struct login --device --admin --json`.
-- If the person wants Observations, Slack or cloud connections right away, claim early (`struct init --no-browser --json`, relaying `url` and `userCode` immediately from the `waiting_for_human` JSON line). Otherwise, finish Phase 2 and initial monitor previews first, then claim once before Phases 3 and 6.
+- If the person wants Slack or cloud connections right away, claim early (`struct init --no-browser --json`, relaying `url` and `userCode` immediately from the `waiting_for_human` JSON line). Otherwise, work through Phases 2 to 5 with the temporary login, then claim once before Phase 6 or the workspace's `activeUntil` time, whichever comes first. `struct telemetry usage` in Phase 4 requires the claim.
 
 ## Phase 2 — Instrument, deploy/restart and verify base telemetry
 
-Follow [Instrument with Struct](/observability/instrumentation) to configure `STRUCT_INGEST_KEY`. Choose **SDK & instrumentation** for telemetry plus Observation reads or **Telemetry only** for an OTLP exporter. Use the pre-claim instructions there if you still have a temporary login.
+Follow [Instrument with Struct](/observability/instrumentation) to configure `STRUCT_INGEST_KEY`:
+
+- **Claimed workspace:** choose **SDK & instrumentation** for telemetry plus Observation reads or **Telemetry only** for an OTLP exporter.
+- **Temporary login:** it can't create either of those keys. Use the **Before claim** command on that page instead. Its key works for an SDK, an OTLP exporter or Struct Collector. For the collector, set `STRUCT_INGEST_KEY` to that key and pass `--no-key` to `struct collector install`, which then prints the install commands without creating another key.
 
 **Critical deployment checks:**
 
@@ -177,7 +181,7 @@ When triaging an active alert, chasing a flaky failure, or investigating a produ
 
 ## Phase 4 — Clean up noisy signals
 
-Keep telemetry focused and within budget from the start:
+Keep telemetry focused and within budget from the start. This first command requires the claim. With a temporary login, skip it until after Phase 6 and start with the top-N queries:
 
 ```bash
 struct telemetry usage --json
@@ -240,7 +244,7 @@ Confirm `ok: true` for every receiver in `results`, then confirm the actual test
 
 ## Phase 7 — Proactively propose ongoing operating cadences
 
-Propose recurring tasks for the person to approve. Check `struct --help` before scheduling [Struct automations](/agent/automations). If it lists `agent`, use `struct agent automations create` (upcoming CLI). On CLI 6.1.0, use `struct automations create`. The person can also use their own scheduler.
+Propose recurring tasks for the person to approve. Check `struct --help` before scheduling [Struct automations](/agent/automations). If it lists `agent`, use `struct agent automations create` (CLI 7.0.0). On CLI 6.1.0, use `struct automations create`. The person can also use their own scheduler.
 
 Tailor these suggestions to the team's stack.
 

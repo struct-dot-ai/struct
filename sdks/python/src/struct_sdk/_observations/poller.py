@@ -8,8 +8,10 @@ installs what it receives: ``current`` and ``on_received`` are how later stages 
 The wire contract, which the server route has to match:
 
 - ``GET {api}/api/observations/runtime/config?service=&environment=`` answers a
-  descriptor or 304. It sends ``Authorization: Bearer <key>``, ``If-None-Match`` with the ETag of
-  the verified received configuration, and ``X-Struct-Base-Artifact`` with that configuration's
+  descriptor or 304. Either response can advertise support for companion health detail records
+  with ``X-Struct-Health-Detail: 1``. The client sends ``Authorization: Bearer <key>``,
+  ``If-None-Match`` with the ETag of the verified received configuration, and
+  ``X-Struct-Base-Artifact`` with that configuration's
   artifact ID. With neither of those two headers the client is asking for a full package, and that
   answer must be no older than any package already served to this scope: a refused package can only
   be left behind by moving past it, so an older full package would keep the client from recovering.
@@ -188,6 +190,7 @@ class ConfigClientStatus:
     successful_poll_sequence: int = 0
     # The server's reason code while this client is disabled by policy; None otherwise.
     disabled: Optional[str] = None
+    supports_health_detail: bool = False
 
 
 @dataclass(frozen=True)
@@ -517,7 +520,11 @@ class ObservationConfigClient:
             failures = self._status.consecutive_failures + 1
             if generation == self._generation:
                 self._status = replace(
-                    self._status, reason=failure.reason, code=failure.code, consecutive_failures=failures
+                    self._status,
+                    reason=failure.reason,
+                    code=failure.code,
+                    consecutive_failures=failures,
+                    supports_health_detail=False,
                 )
         max_backoff = max(MAX_BACKOFF_SECONDS, self._interval_seconds)
         ceiling = min(max_backoff, self._interval_seconds * 2 ** min(failures, 16))
@@ -592,8 +599,12 @@ class ObservationConfigClient:
                         answered()
                     except Exception:  # noqa: BLE001 - the next request carries the same counts
                         pass
+            supports_health_detail = response.headers.get("X-Struct-Health-Detail") == "1"
             if response.status_code == 304 and sent_etag:
                 _read_at_most(response, 0, started)  # Reaching the end returns the connection for reuse.
+                with self._lock:
+                    if generation == self._generation:
+                        self._status = replace(self._status, supports_health_detail=supports_health_detail)
                 return
             if response.status_code != 200:
                 raise _failure_from(response)
@@ -609,7 +620,7 @@ class ObservationConfigClient:
         if isinstance(descriptor, Disabled):
             if current is not None and descriptor.scope_id != current.scope.scope_id:
                 raise ConfigRejected("wrong_scope")
-            self._commit_disabled(generation, descriptor, etag)
+            self._commit_disabled(generation, descriptor, etag, supports_health_detail)
             return
         candidate = current
         if needs_download(current, descriptor):
@@ -629,7 +640,7 @@ class ObservationConfigClient:
                 if rejected.code != "hash_mismatch":
                     self._refused = (identity, _Refusal(rejected.code, rejected.reason))
                 raise
-        self._commit(generation, candidate, etag, descriptor)
+        self._commit(generation, candidate, etag, descriptor, supports_health_detail)
 
     def _download(self, descriptor: Descriptor) -> bytes:
         url = f"{self._api_url}{ARTIFACT_PATH}{quote(descriptor.result.artifact_id, safe='')}"
@@ -642,7 +653,9 @@ class ObservationConfigClient:
             raise ConfigRejected("size_mismatch")
         return compressed
 
-    def _commit_disabled(self, generation: int, disabled: Disabled, etag: Optional[str]) -> None:
+    def _commit_disabled(
+        self, generation: int, disabled: Disabled, etag: Optional[str], supports_health_detail: bool = False
+    ) -> None:
         # No diagnostic here: a host logging handler that raises must not be able to keep a withdrawn
         # configuration installed. Health reports the withdrawal; the runtime reads ``disabled`` on its tick.
         with self._lock:
@@ -659,7 +672,11 @@ class ObservationConfigClient:
             self._etag = etag
             self._request_full = False
             self._status = replace(
-                self._status, received_revision=None, head_revision=None, disabled=disabled.code
+                self._status,
+                received_revision=None,
+                head_revision=None,
+                disabled=disabled.code,
+                supports_health_detail=supports_health_detail,
             )
         if changed:
             self._changed()
@@ -672,7 +689,12 @@ class ObservationConfigClient:
                 logger.debug("Struct SDK observation config change hook failed", exc_info=True)
 
     def _commit(
-        self, generation: int, candidate: Optional[ReceivedConfig], etag: Optional[str], descriptor: Descriptor
+        self,
+        generation: int,
+        candidate: Optional[ReceivedConfig],
+        etag: Optional[str],
+        descriptor: Descriptor,
+        supports_health_detail: bool,
     ) -> None:
         with self._lock:
             if generation != self._generation:
@@ -689,6 +711,7 @@ class ObservationConfigClient:
                 received_revision=candidate.revision if candidate is not None else None,
                 head_revision=descriptor.head_revision,
                 disabled=None,
+                supports_health_detail=supports_health_detail,
             )
         if changed:
             self._changed()

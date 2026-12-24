@@ -632,6 +632,12 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
     use tokio::time::{sleep, timeout, Instant};
 
     let service = "\u{10000}".repeat(4_000);
+    let time_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64;
+    let batch =
+        |rows, service: &str, seed| support::native_batch_at(rows, service, [seed; 16], time_ns);
     for (budget, rows, fit) in [(1 << 30, 1024, 4), (16 << 20, 128, 2)] {
         let fresh = Fresh::new("struct_server_groups").await;
         let (url, _received) = collector().await;
@@ -642,7 +648,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             .clickhouse(&Stopping::never())
             .await
             .unwrap();
-        let (sample, text) = support::native_batch_for(rows, &service, 1);
+        let (sample, text) = batch(rows, &service, 1);
         let lookup = MemoryEncodings::new();
         let id = lookup.insert(&text).unwrap();
         let definition = Definition::from_json(text.as_bytes()).unwrap();
@@ -673,7 +679,8 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         let consumer = Consumer::start(records, &config, lookup).unwrap();
         let db = &fresh.name;
         let totals = format!(
-            "SELECT count(), uniqExact(BatchSeed, Position) FROM {db}.observation_events FORMAT TSV"
+            "SELECT count(), uniqExact(BatchSeed, Position), uniqExact(Timestamp) \
+             FROM {db}.observation_events FORMAT TSV"
         );
         // Fill the last few bytes with a one-row batch. Verify its encoded
         // length independently so a change in framing cannot move the boundary.
@@ -683,7 +690,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         let extra = (limit - header) % width - (width - service.len());
         let mut padding = "\u{10000}".repeat(extra / 4);
         padding.push_str(&"x".repeat(extra % 4));
-        let pad = support::native_batch_for(1, &padding, 2).0;
+        let pad = batch(1, &padding, 2).0;
         let last = process(
             &pad,
             Origin::default(),
@@ -694,7 +701,19 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
         .event_insert_bytes(0);
         assert_eq!(whole * width + last, limit);
 
-        let mut total = 0;
+        // Catalog entries are per record day. Warm the padding service on the same day as the
+        // other batches, even across midnight, so a catalog insert can't outlast the group's wait.
+        let warm = batch(1, &padding, 3).0;
+        let sent = queue.send("observation-batches", &[], &warm);
+        sent.await.unwrap();
+        timeout(Duration::from_secs(90), async {
+            while queue.queued_bytes() != 0 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut total = 1;
         let mut seed = 10;
         // Warm the catalogs, time an isolated batch, then exceed the cap by one batch.
         let mut phases = vec![(1, 1), (1, rows), (fit + 1, rows), (fit, rows)];
@@ -705,7 +724,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             let mut batches = Vec::new();
             for _ in 0..count {
                 seed += 1;
-                batches.push(support::native_batch_for(size, &service, seed).0);
+                batches.push(batch(size, &service, seed).0);
             }
             let isolated = count == 1 && size == rows;
             if isolated {
@@ -722,7 +741,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             let mut added = count * size;
             if count == fit {
                 seed += 1;
-                batches.push(support::native_batch_for(tail, &service, seed).0);
+                batches.push(batch(tail, &service, seed).0);
                 batches.push(pad.clone());
                 group = limit;
                 added += tail + 1;
@@ -738,7 +757,10 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
                 sleep(Duration::from_millis(250)).await;
                 assert_eq!(queue.queued_bytes(), queued);
                 assert!(queued > 0);
-                assert_eq!(fresh.clickhouse(&totals).await.trim(), "1\t1");
+                assert_eq!(
+                    fresh.clickhouse(&totals).await.trim(),
+                    format!("{total}\t{total}\t1")
+                );
                 let active = format!(
                     "SELECT count() FROM system.processes WHERE query_kind = 'Insert' \
                      AND elapsed > 0.1 AND position(replaceAll(query, '`', ''), \
@@ -770,11 +792,11 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             let elapsed = started.elapsed().as_millis();
             total += added;
             let stored = fresh.clickhouse(&totals).await;
-            assert_eq!(stored.trim(), format!("{total}\t{total}"));
+            assert_eq!(stored.trim(), format!("{total}\t{total}\t1"));
             writeln!(
                 std::io::stdout().lock(),
                 "budget={budget} batches={sent_count} rows={added} queued={queued} \
-                 largest_input_group={group} drain_ms={elapsed} count/unique={}",
+                 largest_input_group={group} drain_ms={elapsed} count/unique/times={}",
                 stored.trim()
             )
             .unwrap();
@@ -795,7 +817,7 @@ async fn server_groups_whole_batches_within_the_writer_budget() {
             ))
             .await;
         writeln!(std::io::stdout().lock(), "inserts\n{inserts}").unwrap();
-        let mut expected = [1, rows, rows, rows * fit, whole + 1]
+        let mut expected = [1, 1, rows, rows, rows * fit, whole + 1]
             .map(|n| format!("{n}\tNative\n"))
             .concat();
         if budget == 16 << 20 {

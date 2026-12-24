@@ -1,6 +1,6 @@
 ---
 title: 'Overview and installation'
-description: 'Install the Struct CLI for Cloud and compare CLI 6.1.0 with the planned 7.0.0 server profiles and self-hosted commands.'
+description: 'Install the Struct CLI for Cloud and compare CLI 6.1.0 with the server profiles and self-hosted commands in 7.0.0.'
 ---
 
 import { SetupPrompt } from '/snippets/setup-prompt.mdx';
@@ -37,11 +37,11 @@ struct --help
 
 Or run without installing: `npx @struct-ai/cli@latest <command>`.
 
-These guides are written for CLI **6.1.0** (the latest published release on npm). The new-workspace commands need **2.5.0 or newer**, 3.0.0 changed the `struct skills search` output, query-language telemetry commands need **5.1.0 or newer**, `struct telemetry log <id>` and `collector`/`scrape-endpoints`/`phone-numbers` need **6.0.0 or newer**, and `quickstart`, `docs`, `synthetic-monitors`, `dashboards`, `search`, `artifacts create|append` and `telemetry query --all` need **6.1.0 or newer** (see [CLI releases](/changelog/cli)). Server activation, permissions and feature availability still apply after installation.
+These guides are written for CLI **6.1.0** unless marked otherwise. The new-workspace commands need **2.5.0 or newer**, 3.0.0 changed the `struct skills search` output, query-language telemetry commands need **5.1.0 or newer**, `struct telemetry log <id>` and `collector`/`scrape-endpoints`/`phone-numbers` need **6.0.0 or newer**, and `quickstart`, `docs`, `synthetic-monitors`, `dashboards`, `search`, `artifacts create|append` and `telemetry query --all` need **6.1.0 or newer** (see [CLI releases](/changelog/cli)). Server activation, permissions and feature availability still apply after installation.
 
-CLI **7.0.0** is not yet published. Run `struct --version` before using the new paths or server profiles. The examples below use Cloud unless marked self-hosted.
+CLI **7.0.0** is published on npm under `candidate`, while `latest` selects **6.1.0**. To use server profiles or self-hosted commands, install `npm install -g @struct-ai/cli@7.0.0` and check `struct --version`. Review the breaking Agent command changes before upgrading. The examples below use Cloud unless marked self-hosted.
 
-## Agent command paths (upcoming CLI release)
+## Agent command paths
 
 In Cloud mode, check `struct --help` for the `agent` command. If your version does not list it, use the
 previous paths in the guides below. In CLI 7.0.0, use only the new paths. Keep the same arguments and flags when updating scripts.
@@ -87,7 +87,7 @@ For [self-hosted Struct](/self-hosting/quick-start#optional-cli-access), use a s
 | Connect GitHub, Slack, clouds, Kubernetes, databases, metric polling or MCP servers                        | [Connections and MCP](/reference/cli-connections)     |
 | Verify telemetry, install the collector, scrape endpoints, manage Observations, native/synthetic monitors, dashboards, notification groups, phone numbers, keys or Auto Monitors | [Telemetry and monitoring](/reference/cli-monitoring) |
 | Search the workspace, manage saved reports, Fix, memories, skills, automations or workspace administration | [Customize Struct](/reference/cli-customize)          |
-| Report a Struct product problem (`struct feedback`, hosted, upcoming CLI release)                          | [Reporting issues](/help/reporting-issues)            |
+| Report a Struct product problem (`struct feedback`, hosted, CLI 7)                                        | [Reporting issues](/help/reporting-issues)            |
 
 Run `struct quickstart` for Cloud onboarding. Use `struct docs list` to see the topics bundled for the selected mode, `struct docs search <query>` to find a guide and `struct docs <topic>` to read it offline. Use `struct <command> --help` for options. The connection catalog supplies provider-specific flags and credentials: `struct connections catalog <provider>`.
 

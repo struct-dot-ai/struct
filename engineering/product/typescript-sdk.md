@@ -288,6 +288,22 @@ Verified by: [export-retry.test.ts](../../sdks/node/test/export-retry.test.ts)
 Include runtime name, version and description, host name and architecture, and operating system type
 in the resource so deployments can distinguish runtime differences.
 
+For the private resource, resolve each option once at initialization. Explicit values win,
+including an empty service or environment that prevents polling. Use nonblank identity fields
+from OpenTelemetry's environment detector next: `OTEL_SERVICE_NAME` takes precedence over
+`service.name` in `OTEL_RESOURCE_ATTRIBUTES`. Read `service.version` and both environment
+aliases from that list. Fall back to `default-agent`, `0.0.0` and `development`.
+
+Write both environment keys. Explicit environment sets both; otherwise fill missing aliases
+without overwriting conflicting labels. Use `deployment.environment.name` for the configuration
+and artifact requests. Keep private spans, logs, health and compact batches on this identity.
+Do not try another pair after denial. The combined preload still checks for a configured
+pair before initialization and passes the selected environment explicitly.
+
+See the test `keeps private identity and health on the requested scope after a denial`.
+
+Verified by: [private-identity.test.ts](../../sdks/node/test/private-identity.test.ts)
+
 See the test `names Node, its version, the host and the OS with OpenTelemetry's values`.
 
 Verified by: [resource.test.ts](../../sdks/node/test/resource.test.ts)
@@ -297,6 +313,14 @@ Verified by: [resource.test.ts](../../sdks/node/test/resource.test.ts)
 Resolve explicit endpoint and ingest key options before Struct environment settings. Keep these
 requests independent of unrelated OTLP exporter headers and endpoints to avoid sending data to
 another destination.
+
+The private identity fallback does not copy unrelated resource labels or supply overrides
+to factories on application providers. Only explicit identity options may override the
+application’s resource on Struct's exported copy.
+
+See the test `does not bind inferred identity to a factory on the application provider`.
+
+Verified by: [private-identity.test.ts](../../sdks/node/test/private-identity.test.ts)
 
 See the test `fall back to STRUCT_INGEST_KEY and STRUCT_INGEST_URL, and options win over them`.
 

@@ -133,6 +133,12 @@ and an API URL. Either `observations: false` or `STRUCT_OBSERVATIONS` set to off
 prevents startup. Require one owner of the guard registry and shared accounting. A custom ingest
 endpoint needs an API URL.
 
+Off the main thread, check nothing else and start nothing. Node passes `--import` and `--require`
+preloads to worker threads, so an app's startup can run `struct.init()` again in a logger's or job
+pool's worker. That worker sends no health condition and writes at most one debug line, so it
+cannot make a working service look unsupported. See
+[worker-thread.test.ts](../../sdks/node/test/observations/worker-thread.test.ts).
+
 See the test `honors the off switches and a remote stop`.
 
 Verified by: [runtime.test.ts](../../sdks/node/test/observations/runtime.test.ts)
@@ -248,6 +254,18 @@ disabled or ineligible process should incur no runtime module loading.
 See the test `an init() that starts no Observations (%s) loads none of the runtime`.
 
 Verified by: [lazy-runtime.test.ts](../../sdks/node/test/observations/lazy-runtime.test.ts)
+
+## SDK-TS-77 — A traced copy of the app still starts Observations
+
+Next.js standalone output and the functions Vercel builds hold only the files a tracer can follow
+from the app's code. Keep every runtime module reachable through a literal `import`, `import()` or
+`require`. The tracer that webpack builds use in Next.js 15.0 to 16.2 does not follow
+`createRequire()`, which the ESM build uses to load the runtime. `load.ts` therefore also names
+`start.js` in an `import()` it never calls.
+
+See the test `a traced copy of the %s build starts Observations`.
+
+Verified by: [traced-runtime.test.ts](../../sdks/node/test/observations/traced-runtime.test.ts)
 
 ## SDK-TS-64 — An explicit reader selects the Observation host context
 

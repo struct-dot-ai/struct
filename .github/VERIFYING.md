@@ -114,11 +114,15 @@ Both paths of a rename count. An unknown input or unavailable comparison runs th
   tests and package installation. Engineering pages run the mapping checks.
 - CLI and API contract changes compile and test both contracts in the CLI job before
   testing the packaged CLI.
-- SDK changes run packaging, parity and license checks. Parity includes the compiled
-  Python SDK on Linux. The Python package's `README.md` and `PYPI.md` run only packaging
-  and license checks.
+- SDK changes run packaging, parity and license checks. On Linux, parity tests the
+  compiled Python SDK on CPython 3.12, 3.13 and 3.14. A second, parallel 3.12 job
+  runs the additional Observation suites, including fork and re-arm checks with
+  and without jemalloc. Both 3.12 jobs must pass. Each builds and verifies its own
+  shipping extension before running the corresponding public SDK tests.
+  The Python package's `README.md` and `PYPI.md` run only packaging and license checks.
 - Native changes also run native qualification, including macOS and musl wheels. On a PR,
   a change only under `sdks/python/` skips it; its push to main and merge groups run it.
+  A PR also skips the Intel Mac jobs, which every other selected native run includes.
   A later commit that selects no native suite does not repeat it, and a green run on
   that commit does not show native passed. Before a release, confirm native
   qualification passed on main for every SDK change since the previous release, with the

@@ -178,6 +178,7 @@ class _Pass:
         code: str | None,
         reason: str | None,
         identifier: str | None,
+        detail: tuple[str, str] | None = None,
     ) -> None:
         """A health report or recovery native's selection decided: a report always carries a
         code; a recovery (no phase) none."""
@@ -187,7 +188,7 @@ class _Pass:
             health.recover(condition)
             return
         health.report(
-            condition, code=cast("str", code), reason=reason, observation_id=identifier or ""
+            condition, code=cast("str", code), reason=reason, observation_id=identifier or "", detail=detail
         )
 
     def expired(self, identifier: str, owner_id: str) -> None:

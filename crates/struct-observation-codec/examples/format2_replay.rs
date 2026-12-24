@@ -3,7 +3,7 @@
 //! events into capped OTLP requests read back with the real types, refuse a record that is too
 //! large alone, send a string cut to the read limit and marked truncated, refuse the truncated
 //! state where it is not allowed, and decode the refused record again from its own kept parts, as
-//! a dead-letter replay would; then health records under the two built-in definitions, rebuilt
+//! a dead-letter replay would; then health records under built-in definitions, rebuilt
 //! with the batch's stream ID and a severity from their reason; then metric points under stored
 //! metric definitions and a built-in self-metric, checked against their instruments, the
 //! overflow series and its malformed forms, and rebuilt into capped OTLP metrics requests read
@@ -549,7 +549,7 @@ fn main() -> Result<()> {
     metric_points(&header)
 }
 
-/// Observation health under the two built-in definitions: encoded with no stored definition,
+/// Observation health under built-in definitions: encoded with no stored definition,
 /// framed, checked against the built-ins, rebuilt and read back with the real OTLP types.
 fn health_records(header: &BatchHeader<'_>) -> Result<()> {
     let mut encoder = BatchEncoder::new(header).map_err(|e| format!("{e:?}"))?;

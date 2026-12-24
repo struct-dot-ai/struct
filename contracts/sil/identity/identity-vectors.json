@@ -8593,5 +8593,156 @@
       }
     },
     "content_digest": "sha256:c3515aa8fa8f2e225fb99100e63252b40193d359c0871f5bf527c3c2ebb6ac83"
+  },
+  {
+    "name": "span-update-without-attributes/job.rename/0",
+    "runtime": "python",
+    "definition": {
+      "target": {
+        "module": "acme.jobs",
+        "symbol": "run"
+      },
+      "at": {
+        "event": "enter"
+      },
+      "emit": {
+        "span_update": {
+          "target": "current",
+          "attributes": {},
+          "name": "job.run"
+        }
+      }
+    },
+    "normalized": {
+      "definition": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {},
+        "emit": {
+          "span_update": {
+            "attributes": {},
+            "links": [],
+            "name": "job.run",
+            "target": "current"
+          }
+        },
+        "target": {
+          "module": "acme.jobs",
+          "symbol": "run"
+        }
+      },
+      "language_version": "0.1.0",
+      "normalization": "sil-normalized/1",
+      "runtime": "python"
+    },
+    "content_digest": "sha256:f2df6788d2a3c6a702a8fa80722367180a5a360742a845b542097c791e7f3e9a"
+  },
+  {
+    "name": "span-update-without-attributes/job.success/0",
+    "runtime": "python",
+    "definition": {
+      "target": {
+        "module": "acme.jobs",
+        "symbol": "run"
+      },
+      "at": {
+        "event": "return"
+      },
+      "emit": {
+        "span_update": {
+          "target": "current",
+          "status": {
+            "code": "ok"
+          }
+        }
+      }
+    },
+    "normalized": {
+      "definition": {
+        "at": {
+          "event": "return"
+        },
+        "capture": {},
+        "emit": {
+          "span_update": {
+            "attributes": {},
+            "links": [],
+            "status": {
+              "code": "ok"
+            },
+            "target": "current"
+          }
+        },
+        "target": {
+          "module": "acme.jobs",
+          "symbol": "run"
+        }
+      },
+      "language_version": "0.1.0",
+      "normalization": "sil-normalized/1",
+      "runtime": "python"
+    },
+    "content_digest": "sha256:dceda2f36f675a4cf610f5f411f9197268df0bbc04bf199d34395b56fef9d6df"
+  },
+  {
+    "name": "span-update-without-attributes/job.link/0",
+    "runtime": "python",
+    "definition": {
+      "target": {
+        "module": "acme.jobs",
+        "symbol": "run"
+      },
+      "at": {
+        "event": "enter"
+      },
+      "emit": {
+        "span_update": {
+          "target": "current",
+          "links": [
+            {
+              "context": {
+                "trace_id": "0123456789abcdef0123456789abcdef",
+                "span_id": "0123456789abcdef",
+                "trace_flags": 1,
+                "remote": true
+              }
+            }
+          ]
+        }
+      }
+    },
+    "normalized": {
+      "definition": {
+        "at": {
+          "event": "enter"
+        },
+        "capture": {},
+        "emit": {
+          "span_update": {
+            "attributes": {},
+            "links": [
+              {
+                "context": {
+                  "remote": true,
+                  "span_id": "0123456789abcdef",
+                  "trace_flags": 1,
+                  "trace_id": "0123456789abcdef0123456789abcdef"
+                }
+              }
+            ],
+            "target": "current"
+          }
+        },
+        "target": {
+          "module": "acme.jobs",
+          "symbol": "run"
+        }
+      },
+      "language_version": "0.1.0",
+      "normalization": "sil-normalized/1",
+      "runtime": "python"
+    },
+    "content_digest": "sha256:2c9c6b653b14d9970b064c990262417d11f0f3dbb6f52db5880ffcede7778e13"
   }
 ]

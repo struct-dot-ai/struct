@@ -594,15 +594,9 @@ export class ObservationsRuntime {
    */
   static start(options: RuntimeOptions): ObservationsRuntime | undefined {
     try {
-      if (!isMainThread) {
-        // First release: only the main thread captures.
-        const health = Health.shared(options.logger);
-        health.report('process:worker_thread', 'worker_thread_unsupported', 'incompatible');
-        health.collect();
-        // Sent: the shared table keeps the condition, not this SDK's logger.
-        health.release(options.logger);
-        return undefined;
-      }
+      // Only the main thread captures. A worker thread starts nothing and reports nothing:
+      // `startObservations` already declined there, so this only guards a direct start.
+      if (!isMainThread) return undefined;
       // One owner per process: a second `struct.init()` (another StructSDK, or the other copy of
       // the SDK) gets no runtime, so shutting it down can't stop the first one's Observations.
       if (activeRuntime !== undefined && !activeRuntime.stopped) {

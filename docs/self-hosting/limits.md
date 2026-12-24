@@ -54,10 +54,31 @@ Struct can put your own Kafka or Redpanda between ingest and ClickHouse: see
 
 - **No OTLP over gRPC.** Struct takes OTLP over HTTP only. Use an OpenTelemetry Collector in front
   of it for gRPC: see [Sending data](sending-data.md#otlp-over-grpc).
-- **No SDK release reads this server's Observation configuration yet** (`invalid_descriptor`), so
-  Observations do not run in your applications yet. The configuration names this installation in
-  `scope.scopeId` (`STRUCT_INSTALLATION_ID`), which the SDKs released so far do not read. Their
-  traces, logs and metrics work. See [Observations](sending-data.md#observations).
+- **Observation events and spans of at most 121 fields.** Struct stores the first eight fields
+  of a record in fixed columns and the rest in array columns. Publishing an Observation whose
+  event, span or span update has more than 121 captured attributes that the compact encoding could
+  otherwise express fails with `422` and the code `too_many_fields`, which names the output and
+  its field count; a span name taken from a capture counts as one, and literal attributes don't
+  count. An output the encoding can't express, such as one of more than 128 attributes or one with
+  an attribute under a reserved name like `code.function.name`, is still published, without the
+  encoding, as before, and the SDKs capture nothing for it.
+  Restoring a stopped Observation is not checked again. Packages built after an upgrade leave out
+  the encoding of an output of more than 121 fields published before, so SDKs don't send that
+  output's records. The Node SDK also sends none of the other records of that Observation
+  definition and reports `encoding_missing`. The Python SDK treats a definition's events as one
+  group: when one of them has no encoding it sends none of them, and reports
+  `encoding_unavailable`. When only a span or span update has none, it still sends the events, and
+  reports `spans_unavailable`. The Python SDK also counts an event's literal attributes: it sends
+  none of a definition's events when one has more than 121 captured and literal attributes
+  together. A record that still
+  arrives with more than 121 fields, such as from an SDK holding an older package, is not stored: it
+  is refused as `signature_mismatch` and kept as a dead letter. 121 is the 128 attributes a record can carry, less the 7 that every record also
+  carries for its code location and capture details.
+- **Only recent SDK releases load this server's Observations:** `struct-sdk` 0.5.32 or later and
+  `@struct-ai/sdk` 0.5.3 or later, once you give them its API address. `struct-sdk` 0.5.31 and
+  `@struct-ai/sdk` 0.5.1 report `invalid_descriptor` and load none, because they do not read the
+  `scope.scopeId` that names this installation (`STRUCT_INSTALLATION_ID`). Their traces, logs and
+  metrics work. See [Observations](sending-data.md#observations).
 
 ## Alerts
 
@@ -188,7 +209,7 @@ or reads a named set.
 
 Each query reads with one or more ClickHouse statements. Struct keeps them short: in the tested
 catalogs of up to 65,537 Observation event or span definitions, including reads of every field,
-statements stayed below 72 KB (the largest was 71,606 bytes). Reads of up to 16,384 definitions
+statements stayed below 72 KB (the largest was 71,606 bytes). Reads of up to 32,768 definitions
 were checked against a real ClickHouse. Larger catalogs and other query shapes can produce longer
 statements; ClickHouse enforces the login's `max_query_size`. Reads over much larger catalogs can
 also pass the read's memory limit while ClickHouse plans the query.

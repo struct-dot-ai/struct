@@ -81,6 +81,17 @@ Verified by: [module layout and binding tests](../../cli/tests/check-node-layout
 
 Verified by: [Python binding tests](../../cli/tests/check-python.test.mjs)
 
+## CLI-73 — Show author intent beside live delivery
+
+In either mode, `struct observations verify` prints the server's `activationExpectation` in
+an `EXPECTATION` column after `STATUS`. Print a dash when the server leaves it out. Never
+derive a value or let it change the status, summary, health reasons or exit code. When a row
+is `awaiting_code`, say below the table that `target_pending` is expected until the code ships,
+and to verify fresh values after rollout before clearing the marker. With `--json`, pass the
+server's field through and add none of its own.
+
+Verified by: [expectations beside status and health](../../cli/tests/observations.test.mjs#verify%20reads%20live%20delivery,%20artifact%20readiness,%20metricsSeen,%20health%20issues,%20truncation,%20and%20observability%20gating)
+
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and

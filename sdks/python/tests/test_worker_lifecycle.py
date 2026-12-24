@@ -1,5 +1,6 @@
 """Configuration is inert; activation and cleanup belong to the worker process."""
 
+import gzip
 import os
 import threading
 import logging
@@ -366,6 +367,8 @@ def test_atexit_lazily_spawns_shutdown_worker_in_fresh_process():
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
                 if stall:
                     release.wait(10)
                 with lock:

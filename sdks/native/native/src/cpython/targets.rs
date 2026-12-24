@@ -98,6 +98,7 @@ pub enum Lookup {
     Ambiguous(String),
     /// Something is there that this release doesn't bind to.
     Unsupported(String),
+    RefusedTarget(String, crate::selection::TargetDetail),
     /// The pass's budget ran out first. A later pass can look.
     Deferred,
 }
@@ -1201,11 +1202,28 @@ impl Pass {
                 FunctionKind::ClassMethod,
             )
         } else {
-            return Lookup::Unsupported(format!(
-                "`{symbol}` is {}, not a Python function. Builtins, callable objects and wrappers \
-                 aren't bound in this release",
-                type_name(value)
-            ));
+            let detail = if value.is_exactly(&raw mut ffi::PyCFunction_Type) {
+                (
+                    "builtin",
+                    "A built-in C function has no Python code to watch.",
+                )
+            } else {
+                match c_name(value.type_ptr()).rsplit('.').next() {
+                    Some("_lru_cache_wrapper") => (
+                        "lru_cache",
+                        "functools.lru_cache replaced the function with a cache wrapper.",
+                    ),
+                    Some("FunctionWrapper" | "BoundFunctionWrapper") => (
+                        "function_wrapper",
+                        "A FunctionWrapper object wraps the function, often for tracing.",
+                    ),
+                    _ => ("not_function", "The target is not a plain Python function."),
+                }
+            };
+            return Lookup::RefusedTarget(
+                format!("`{symbol}` is {}, not a Python function", type_name(value)),
+                detail,
+            );
         };
         let Some(function) = function.filter(|f| f.is_exactly(&raw mut ffi::PyFunction_Type))
         else {
@@ -1249,10 +1267,16 @@ impl Pass {
         // `<locals>`, `<lambda>` and the like: no target can spell these. A wrapper usually comes
         // from another module, so this goes before the module check.
         if qualname.contains('<') {
-            return Lookup::Unsupported(format!(
-                "`{symbol}` holds `{qualname}`, a wrapper, a lambda or a function made inside \
-                 another function; wrappers come in a later release"
-            ));
+            let detail = if qualname.ends_with("<lambda>") {
+                ("lambda", "A lambda has no matching function declaration.")
+            } else {
+                (
+                    "nested_function",
+                    "The running code belongs to an inner function, often a decorator's wrapper, \
+                     not the declared name.",
+                )
+            };
+            return Lookup::RefusedTarget(format!("`{symbol}` holds `{qualname}`"), detail);
         }
         if !function_globals.is_some_and(|own| std::ptr::eq(own.as_ptr(), globals.as_ptr())) {
             return Lookup::Ambiguous(format!(

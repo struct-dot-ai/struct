@@ -96,9 +96,25 @@ unapproved client gets `disabled` with reason `client_not_approved`. Both respon
 carry the same installation `scopeId` that a later published configuration will use. Inspect the
 descriptor kind before trying to fetch a package.
 
-See `runtime_descriptors_emit_the_configured_installation_scope_id`.
+`struct-sdk-rust` identifies the `rust` runtime but is not approved by the standard policy.
+If a program embedding the API supplies a rule for that client, versions follow SemVer, as for
+Node. For example, `1.0.0` is a release and `0.0.0-dev.12` requires private-build approval.
+Python's `0.dev12` and the abbreviated `1.0` are not valid Rust client versions.
+
+Before upgrading, check any explicit Rust rule. Its minimum, maximum, blocked versions and
+native module minimum previously used Python version syntax. Write each as a complete SemVer
+version, for example `2.0.0` instead of `2.0`. If any restriction is invalid, the whole Rust
+rule denies delivery, including private builds, until corrected. Configuration returns
+`disabled` and artifact downloads return HTTP 403, both with `client_not_approved`.
+
+See `runtime_descriptors_emit_the_configured_installation_scope_id`,
+`recognizing_the_rust_runtime_does_not_approve_the_client`, `an_explicit_rust_rule_uses_semver`,
+`an_invalid_rust_rule_withholds_configuration_and_downloads` and
+`only_approved_rust_polls_record_a_runtime_and_a_failed_write_is_retried`.
 
 Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+Verified by: [runtime.rs](../../crates/struct-api/src/observations/runtime.rs)
+Verified by: [observation_surroundings.rs](../../crates/struct-store/tests/observation_surroundings.rs)
 
 ## OBS-9 — Say whether each process ran a preview's hooks
 
@@ -172,3 +188,69 @@ See `each_process_takes_its_coverage_from_its_call_and_match_points`,
 `every_valid_example_gets_a_call_counter_and_its_copy_compiles`.
 
 Verified by: [observation_preview_calls.rs](../../crates/struct-api/tests/observation_preview_calls.rs)
+
+## OBS-10 — Refuse an event or span wider than Struct stores
+
+Publication checks the definitions a draft offers. It refuses one with an event, span or span update
+output of more than 121 captured fields that the encoding format could otherwise express, counting a
+span name taken from a capture as one field, as the typed writer does, and leaving literal
+attributes out. It answers 422 `too_many_fields` and names the definition, the output and its field
+count, so the author learns at publication rather than from dead letters. The refused draft changes
+no scope, publication, membership or outbox row. The limit is the typed writer's
+(`struct_observations::typed::MAX_FIELDS`). An output of at most 121 fields keeps the same encoding,
+ID and package bytes as before.
+
+Two cases keep their earlier behavior. An output the encoding format can't express, such as one of
+more than 128 attributes or one with an attribute under a reserved name like `code.function.name`,
+is published without an encoding. The current Python and Node SDKs capture
+nothing for an output without an encoding, so such an output sends no records. Restoring an
+Observation offers no new definition, so it is not checked again.
+
+A definition published before this check with a wider output keeps its definition record and its
+other encodings, and loses only that output's encoding in later packages. Its stored encodings stay,
+so batches already sent still read. What the SDKs then do differs:
+
+- The Node SDK's core leaves the whole definition unbound, with its site dormant, and reports
+  `encoding_missing`, for an event, span or span update output alike. None of the definition's
+  records are sent, including those of its narrow outputs.
+- The Python SDK registers the definition's events apart from its spans, and all its events
+  together: they need an encoding each. When one event output has none, none of the definition's
+  events are captured, narrow ones included, and its binding reports `encoding_unavailable`. When
+  only a span or span update output has none, that output is not captured and the Observation
+  reports `spans_unavailable`; the events are still captured and sent.
+
+The Python SDK already refused a wide event before this check: an event's captured and literal
+attributes, its three code location attributes and the four the decoder adds must total at most 128.
+So it also captures none of a definition's events when one has more than 121 captured and literal
+attributes together, which publication accepts when at most 121 of them are captured.
+
+See `events_and_spans_of_up_to_121_fields_are_encoded_and_122_are_refused`.
+
+Verified by: [encoding.rs](../../crates/struct-api/src/observations/encoding.rs)
+
+See `an_event_of_more_fields_than_struct_stores_is_refused_at_publication` and
+`publication_counts_the_captured_fields_of_every_event_and_span_output`.
+
+Verified by: [observations.rs](../../crates/struct-api/tests/observations.rs)
+
+See `publication_and_the_typed_writer_allow_the_same_fields`.
+
+Verified by: [observations.rs](../../crates/struct-server/src/observations.rs)
+
+## OBS-11 — Report author intent beside live delivery
+
+A verification gives each Observation an `activationExpectation`, read from the revision it
+checks. It is `awaiting_code` when the Observation is in the baseline and its description starts
+with the exact line `[awaiting-code]`, ended by LF or CRLF. Any other description gives
+`current_code`, and so does an Observation that only an overlay offers.
+
+Intent never changes the evidence. A marked baseline the SDK refuses is `awaiting_code` and
+`unhealthy` with its original reason, and counts as unhealthy in the summary. An overlay or a stop
+keeps the baseline's intent. Struct neither detects deployments nor clears the line; clearing it
+with `setDescription` changes only the expectation.
+
+See `a_baseline_awaiting_code_is_told_from_its_live_status` and
+`the_last_of_501_observations_is_found_across_pages_and_publications`.
+
+Verified by: [observation_reads_scenarios.rs](../../crates/struct-api/tests/observation_reads_scenarios.rs)
+Verified by: [observation_reads_stores.rs](../../crates/struct-store/tests/observation_reads_stores.rs)

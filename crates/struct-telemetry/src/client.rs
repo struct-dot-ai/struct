@@ -9,7 +9,7 @@
 //! Over `https://`, ClickHouse's certificate is checked against the public certificate authorities
 //! built into the client, and against [`Authorities`] given to [`ClickHouse::trusting`].
 
-mod arrays;
+pub mod arrays;
 
 use std::fmt;
 use std::time::Duration;
