@@ -22,6 +22,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import types
 from typing import Any, AsyncIterator, Optional, Sequence
 
 import httpx
@@ -152,7 +153,16 @@ def _tool_call_message() -> dict[str, Any]:
     }
 
 
-def _sse(text: str) -> bytes:
+_USAGE = {
+    "prompt_tokens": 100,
+    "completion_tokens": 10,
+    "total_tokens": 110,
+    "prompt_tokens_details": {"cached_tokens": 40},
+    "completion_tokens_details": {"reasoning_tokens": 3},
+}
+
+
+def _sse(text: str, usage: Optional[dict[str, Any]] = None) -> bytes:
     """A chat-completions stream answering ``text``, as server-sent events."""
 
     def chunk(delta: dict[str, Any], finish_reason: Optional[str] = None) -> dict[str, Any]:
@@ -165,6 +175,8 @@ def _sse(text: str) -> bytes:
         }
 
     events = [chunk({"role": "assistant", "content": ""}), chunk({"content": text}), chunk({}, "stop")]
+    if usage:
+        events.append({**chunk({}), "choices": [], "usage": usage})
     return b"".join(f"data: {json.dumps(e)}\n\n".encode() for e in events) + b"data: [DONE]\n\n"
 
 
@@ -199,8 +211,11 @@ class _OpenAI:
                 self.status_code, json={"error": {"message": "slow down", "type": "rate_limit", "code": None}}
             )
         if body.get("stream"):
+            usage = _USAGE if (body.get("stream_options") or {}).get("include_usage") else None
             return httpx.Response(
-                200, headers={"content-type": "text/event-stream"}, content=_sse(self.message.get("content") or "")
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_sse(self.message.get("content") or "", usage),
             )
         finish = self.finish_reason or ("tool_calls" if self.message.get("tool_calls") else "stop")
         return httpx.Response(
@@ -211,13 +226,7 @@ class _OpenAI:
                 "created": 1,
                 "model": "gpt-4.1-mini-2025-04-14",
                 "choices": self.choices or [{"index": 0, "message": self.message, "finish_reason": finish}],
-                "usage": {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 10,
-                    "total_tokens": 110,
-                    "prompt_tokens_details": {"cached_tokens": 40},
-                    "completion_tokens_details": {"reasoning_tokens": 3},
-                },
+                "usage": _USAGE,
             },
         )
 
@@ -937,6 +946,50 @@ def openai_patch_on_this_sdk() -> Any:
     struct_openai.unpatch()
 
 
+def _as_litellm(function: Any) -> Any:
+    """``function`` as if LiteLLM's OpenAI module defined it: Struct tells LiteLLM's
+    requests from the app's by the module that sends them."""
+    return types.FunctionType(
+        function.__code__,
+        {**function.__globals__, "__name__": "litellm.llms.openai.openai"},
+        function.__name__,
+        function.__defaults__,
+        function.__closure__,
+    )
+
+
+def _litellm_posts_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send LiteLLM's OpenAI chat completions as 1.108.1 and later do, whichever
+    version is installed: with the client's own ``post()``, never with
+    ``chat.completions.create()``."""
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+    from openai._base_client import make_request_options
+    from openai._constants import RAW_RESPONSE_HEADER
+    from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+    def request(data: dict[str, Any], timeout: Any) -> dict[str, Any]:
+        return {
+            "body": dict(data),
+            "cast_to": ChatCompletion,
+            "options": make_request_options(extra_headers={RAW_RESPONSE_HEADER: "true"}, timeout=timeout),
+            "stream": bool(data.get("stream")),
+        }
+
+    def send(self: Any, openai_client: Any, data: Any, timeout: Any, logging_obj: Any) -> Any:
+        stream_cls = openai.Stream[ChatCompletionChunk]
+        raw = openai_client.post("/chat/completions", **request(data, timeout), stream_cls=stream_cls)
+        return dict(raw.headers), raw.parse()
+
+    async def asend(self: Any, openai_aclient: Any, data: Any, timeout: Any, logging_obj: Any) -> Any:
+        stream_cls = openai.AsyncStream[ChatCompletionChunk]
+        raw = await openai_aclient.post("/chat/completions", **request(data, timeout), stream_cls=stream_cls)
+        return dict(raw.headers), raw.parse()
+
+    monkeypatch.setattr(OpenAIChatCompletion, "make_sync_openai_chat_completion_request", _as_litellm(send))
+    monkeypatch.setattr(OpenAIChatCompletion, "make_openai_chat_completion_request", _as_litellm(asend))
+
+
+@pytest.mark.parametrize("posted", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_the_openai_provider_path_is_one_span_and_one_record(
@@ -944,14 +997,18 @@ def test_the_openai_provider_path_is_one_span_and_one_record(
     make_sdk: Any,
     span_exporter: _InMemorySpanExporter,
     log_exporter: InMemoryLogExporter,
+    monkeypatch: pytest.MonkeyPatch,
     asynchronous: bool,
     stream: bool,
+    posted: bool,
 ) -> None:
     """Both Struct patches see a LiteLLM call that reaches the openai SDK. A
     non-streaming call is LiteLLM's (it holds the key, so the OpenAI patch
     adds nothing); a stream passes LiteLLM through and is the OpenAI patch's.
     Either way the model call is one chat span and one operation.details
     record, written when that span ends."""
+    if posted:
+        _litellm_posts_itself(monkeypatch)
     make_sdk(ContentCaptureMode.EVENT_ONLY)
     api = _OpenAI()
 
@@ -984,6 +1041,155 @@ def test_the_openai_provider_path_is_one_span_and_one_record(
     assert detail["gen_ai.output.messages"] == [
         {"role": "assistant", "parts": [{"type": "text", "content": "Rainy in Paris."}], "finish_reason": "stop"}
     ]
+
+
+@pytest.mark.parametrize("posted", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_stream_on_the_openai_provider_path_records_its_request_and_usage(
+    openai_patch_on_this_sdk: Any,
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    posted: bool,
+) -> None:
+    if posted:
+        _litellm_posts_itself(monkeypatch)
+    sdk = make_sdk()
+    options = {"stream": True, "stream_options": {"include_usage": True}, "temperature": 0.2, "max_tokens": 50}
+
+    async def run_async() -> None:
+        async with sdk.agent(name="planner", session_id="session-1"):
+            async for _ in await _acall(_OpenAI(), **options):
+                pass
+
+    if asynchronous:
+        asyncio.run(run_async())
+    else:
+        with sdk.agent(name="planner", session_id="session-1"):
+            for _ in _call(_OpenAI(), **options):
+                pass
+
+    span = _one(span_exporter)
+    assert (span.name, span.kind, span.status.status_code) == ("chat gpt-4.1-mini", SpanKind.CLIENT, StatusCode.OK)
+    assert span.parent is not None
+    assert span.parent.span_id == _one(span_exporter, "invoke_agent").context.span_id
+    attributes = {k: _plain(v) for k, v in span.attributes.items()}
+    assert attributes.pop("gen_ai.response.time_to_first_chunk") > 0
+    assert attributes == {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": "openai",
+        "gen_ai.conversation.id": "session-1",
+        "gen_ai.request.model": "gpt-4.1-mini",
+        "gen_ai.request.stream": True,
+        "gen_ai.request.temperature": 0.2,
+        "gen_ai.request.max_tokens": 50,
+        "struct.input.message_count": 2,
+        "gen_ai.response.model": "gpt-4.1-mini-2025-04-14",
+        "gen_ai.response.id": "chatcmpl-s",
+        "gen_ai.response.finish_reasons": ["stop"],
+        "gen_ai.usage.input_tokens": 100,
+        "gen_ai.usage.output_tokens": 10,
+        "gen_ai.usage.cache_read.input_tokens": 40,
+        "gen_ai.usage.reasoning.output_tokens": 3,
+    }
+
+
+@pytest.mark.parametrize("posted", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_refused_stream_on_the_openai_provider_path_is_one_failed_span(
+    openai_patch_on_this_sdk: Any,
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    posted: bool,
+) -> None:
+    if posted:
+        _litellm_posts_itself(monkeypatch)
+    make_sdk()
+    api = _OpenAI(status_code=429)
+    with pytest.raises(litellm.RateLimitError) as caught:
+        if asynchronous:
+            asyncio.run(_acall(api, stream=True, num_retries=0))
+        else:
+            _call(api, stream=True, num_retries=0)
+
+    assert caught.value.status_code == 429
+    assert len(api.requests) == 1
+    span = _one(span_exporter)
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.attributes["error.type"] == "RateLimitError"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_openai_patch_records_a_posted_call_without_the_litellm_integration(
+    openai_patch_on_this_sdk: Any,
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    _litellm_posts_itself(monkeypatch)
+    make_sdk()
+    struct_litellm.unpatch()
+    response = _call(_OpenAI(), stream=stream, stream_options={"include_usage": True} if stream else None)
+    if stream:
+        assert "".join(chunk.choices[0].delta.content or "" for chunk in response if chunk.choices) == "Rainy in Paris."
+    else:
+        assert response.choices[0].message.content == "Rainy in Paris."
+
+    attributes = _one(span_exporter).attributes
+    assert attributes["gen_ai.usage.input_tokens"] == 100
+    assert attributes["gen_ai.usage.output_tokens"] == 10
+    assert attributes["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+def test_the_clients_post_is_traced_only_for_litellms_chat_completions(
+    openai_patch_on_this_sdk: Any, make_sdk: Any, span_exporter: _InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    make_sdk()
+    client = _OpenAI().client()
+    request: dict[str, Any] = {"model": "gpt-4.1-mini", "messages": _MESSAGES}
+
+    def send(path: str, **options: Any) -> Any:
+        return client.post(path=path, cast_to=object, **options)
+
+    assert send("/chat/completions", body=request)["id"] == "chatcmpl-1"  # the app's own
+    assert _as_litellm(send)("/embeddings", body=request)["id"] == "chatcmpl-1"
+    # A request Struct cannot read still goes out.
+    assert _as_litellm(send)("/chat/completions", options={"extra_json": request})["id"] == "chatcmpl-1"
+    assert _spans(span_exporter) == []
+    assert _loud_records(caplog) == []
+
+    assert _as_litellm(send)("/chat/completions", body=request)["id"] == "chatcmpl-1"
+    assert _one(span_exporter).attributes["gen_ai.request.model"] == "gpt-4.1-mini"
+
+
+def test_a_post_without_a_calling_frame_goes_out(
+    openai_patch_on_this_sdk: Any, make_sdk: Any, span_exporter: _InMemorySpanExporter
+) -> None:
+    """``gevent.spawn(client.post, ...)`` runs it with no Python frame above."""
+    greenlet = pytest.importorskip("greenlet")
+    make_sdk()
+    job = greenlet.greenlet(_OpenAI().client().post)
+    request = {"model": "gpt-4.1-mini", "messages": _MESSAGES}
+    assert job.switch("/chat/completions", cast_to=object, body=request)["id"] == "chatcmpl-1"
+    assert _spans(span_exporter) == []
+
+
+def test_unpatching_openai_restores_the_clients_post(openai_patch_on_this_sdk: Any, make_sdk: Any) -> None:
+    from openai._base_client import AsyncAPIClient, SyncAPIClient
+
+    import struct_sdk.openai as struct_openai
+
+    originals = SyncAPIClient.post, AsyncAPIClient.post
+    make_sdk()
+    assert SyncAPIClient.post is not originals[0]
+    assert AsyncAPIClient.post is not originals[1]
+    struct_openai.unpatch()
+    assert (SyncAPIClient.post, AsyncAPIClient.post) == originals
 
 
 def test_streaming_passes_through_without_a_span(make_sdk: Any, span_exporter: _InMemorySpanExporter) -> None:
