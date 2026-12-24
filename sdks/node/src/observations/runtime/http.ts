@@ -12,7 +12,7 @@ import { suppressTracing } from '@opentelemetry/core';
 import type * as http from 'node:http';
 
 import { untraced } from '../../untraced.js';
-import { append, byteLength, matches, on, saved, slice, startTimer, startsWith, stopTimer, trim } from './primordials.js';
+import { append, byteLength, defineValue, hasOwn, matches, on, saved, slice, startTimer, startsWith, stopTimer, trim } from './primordials.js';
 
 export interface HttpResponse {
   status: number;
@@ -25,6 +25,7 @@ export interface HttpResponse {
 export interface HttpRequest {
   method: 'GET' | 'POST';
   url: string;
+  agent?: http.Agent;
   headers: Record<string, string>;
   body?: Buffer;
   timeoutMs: number;
@@ -93,7 +94,9 @@ export const nodeHttp: HttpSend = (request) =>
     // context manager may call this twice, or call it and then throw.
     const create = (): http.ClientRequest => {
       if (req !== undefined) return req;
-      const created = saved.apply(send, undefined, [{ ...target, method: request.method, headers }, (res: http.IncomingMessage) => {
+      const options = { ...target, method: request.method, headers };
+      if (hasOwn(request, 'agent')) defineValue(options, 'agent', request.agent, { enumerable: true });
+      const created = saved.apply(send, undefined, [options, (res: http.IncomingMessage) => {
           const chunks: Buffer[] = [];
           let size = 0;
           let overflow = false;
