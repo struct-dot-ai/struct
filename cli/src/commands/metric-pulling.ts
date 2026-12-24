@@ -63,6 +63,7 @@ import {
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
 import { resourceId } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 import { readSecretFile, readStdin } from './connect.js';
 import { table } from './monitors.js';
 
@@ -151,20 +152,20 @@ export function pollingState(status: MetricPollingStatus): string {
   if (connections.length === 0) {
     return (
       'Metric polling has nothing to poll: no AWS, Azure or Google Cloud connection. ' +
-      'Connect one with `struct connect aws`, `struct connect azure` or `struct connect gcp`.'
+      `Connect one with \`${selectedCommand()} connect aws\`, \`${selectedCommand()} connect azure\` or \`${selectedCommand()} connect gcp\`.`
     );
   }
   if (!status.eligible) {
     return (
       'Metric polling is off for every cloud connection. Turn one on with ' +
-      '`struct connections metric-polling enable <id>`.'
+      `\`${selectedCommand()} connections metric-polling enable <id>\`.`
     );
   }
   const scopes = connections.flatMap((connection) => connection.scopes ?? []);
   if (scopes.length > 0 && scopes.every((scope) => scope.enabled === false)) {
     return (
       'Metric polling is on, but every scope Struct found is turned off. Turn one on with ' +
-      '`struct connections metric-polling scope enable <cloud> <scope-id> [region]`.'
+      `\`${selectedCommand()} connections metric-polling scope enable <cloud> <scope-id> [region]\`.`
     );
   }
   return status.polling
@@ -255,7 +256,7 @@ function statusText(status: MetricPollingStatus): string {
     lines.push(
       '',
       `${metrics.length} metrics are pulled for each resource of their kind (${breakdown.join(', ')}). ` +
-        'List them with `struct connections metric-polling status --metrics`.'
+        `List them with \`${selectedCommand()} connections metric-polling status --metrics\`.`
     );
   }
   return lines.join('\n');
@@ -300,7 +301,7 @@ export async function metricPollingSetCommand(id: string, enabled: boolean): Pro
       code: 'connection_not_found',
       message:
         'No AWS, Azure or Google Cloud connection with that id in this workspace. ' +
-        'Run `struct connections metric-polling status` to see them.',
+        `Run \`${selectedCommand()} connections metric-polling status\` to see them.`,
     }
   );
   const name = `${plainText(connection.name)} (${plainText(connection.provider)})`;
@@ -309,7 +310,7 @@ export async function metricPollingSetCommand(id: string, enabled: boolean): Pro
         `Metric polling is on for ${name}.`,
         `${BILLING_NOTE} Billed in ${plainText(connection.billingUnit)}, up to ` +
           `${count(connection.dailyBudget)} a day (UTC) for the workspace on this cloud.`,
-        '`struct connections metric-polling status` says whether pulls are running.',
+        `\`${selectedCommand()} connections metric-polling status\` says whether pulls are running.`,
       ]
     : [
         `Metric polling is off for ${name}: reads stop at the next cycle.`,
@@ -405,11 +406,15 @@ export async function metricPollingScopeCommand(
   const cloud = cloudArgument(cloudValue);
   // Neither is ever repeated: a pasted secret can land in either position.
   if (!SCOPE_ID.test(scopeId)) {
-    throw usageError('Invalid scope id. Copy it from `struct connections metric-polling status`.');
+    throw usageError(
+      `Invalid scope id. Copy it from \`${selectedCommand()} connections metric-polling status\`.`
+    );
   }
   const region = regionValue?.trim() || undefined;
   if (region !== undefined && !REGION.test(region)) {
-    throw usageError('Invalid region. Copy it from `struct connections metric-polling status`.');
+    throw usageError(
+      `Invalid region. Copy it from \`${selectedCommand()} connections metric-polling status\`.`
+    );
   }
   if (cloud === 'aws' && region === undefined) {
     throw usageError(
@@ -432,7 +437,7 @@ export async function metricPollingScopeCommand(
       code: 'scope_not_found',
       message:
         'Struct has not found that scope for this workspace. ' +
-        'Run `struct connections metric-polling status` to see the scopes it found.',
+        `Run \`${selectedCommand()} connections metric-polling status\` to see the scopes it found.`,
     }
   );
   const name = scopeName(setting);
@@ -542,7 +547,9 @@ function presetKey(value: string | undefined): string {
   const key = (value ?? GENERIC_PRESET).trim().toLowerCase().replace(/-/g, '_');
   if (!KEY.test(key)) {
     // Never repeated: a pasted secret can land here.
-    throw usageError('Unknown preset. Run `struct scrape-endpoints presets` to see them.');
+    throw usageError(
+      `Unknown preset. Run \`${selectedCommand()} scrape-endpoints presets\` to see them.`
+    );
   }
   return key;
 }
@@ -701,7 +708,7 @@ export async function scrapePresetsCommand(): Promise<void> {
     [
       ...presets.map(presetText),
       `The secret comes from ${SCRAPE_SECRET_ENV}, --secret-env <NAME>, --secret-file <path> or ` +
-        '--secret-stdin, never from a flag value. Check an endpoint with `struct scrape-endpoints test ' +
+        `--secret-stdin, never from a flag value. Check an endpoint with \`${selectedCommand()} scrape-endpoints test ` +
         '<preset> …` before `add`.',
     ].join('\n\n')
   );
@@ -717,8 +724,8 @@ function listText(list: ScrapeEndpointList): string {
   const endpoints = list.endpoints ?? [];
   if (endpoints.length === 0) {
     return (
-      'No scrape endpoints. See what Struct can scrape with `struct scrape-endpoints presets`, ' +
-      'then `struct scrape-endpoints add <preset> …`.'
+      `No scrape endpoints. See what Struct can scrape with \`${selectedCommand()} scrape-endpoints presets\`, ` +
+      `then \`${selectedCommand()} scrape-endpoints add <preset> …\`.`
     );
   }
   const lines: string[] = [];
@@ -864,15 +871,14 @@ export async function scrapeAddCommand(
       `ID: ${plainText(endpoint.id)}`,
       ...(test ? testSummary(test) : ['It was not scraped first (--no-test).']),
       `Its series carry service.name=${plainText(endpoint.name)}; \`up\` is 1 after a scrape that worked and 0 after one that failed.`,
-      'See whether scrapes arrive with `struct scrape-endpoints list`.',
+      `See whether scrapes arrive with \`${selectedCommand()} scrape-endpoints list\`.`,
     ].join('\n')
   );
 }
 
 const ENDPOINT_NOT_FOUND = {
   code: 'endpoint_not_found',
-  message:
-    'No scrape endpoint with that id in this workspace. Run `struct scrape-endpoints list` to see ids.',
+  message: `No scrape endpoint with that id in this workspace. Run \`${selectedCommand()} scrape-endpoints list\` to see ids.`,
 };
 
 /** `struct scrape-endpoints enable|disable <id>`. */

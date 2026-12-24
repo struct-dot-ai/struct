@@ -39,6 +39,7 @@ import {
 } from '../observability/edition.js';
 import { CliError, info, isJsonOutput, plainText, result, usageError } from '../cli/runtime.js';
 import { integerOption } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 
 /** One kind of key, managed with `struct keys <name>`. */
 export interface KeyKind {
@@ -177,7 +178,7 @@ function describePairs(grants: ObservationReadGrant[] | undefined): string {
 function describePermissions(key: ListedKey): string {
   const ingest = key.tokenType === 'ingest_key';
   const scopes = 'scopes' in key ? `  scopes ${key.scopes.join(',')}` : '';
-  const manage = ingest && scopes ? '  manage with `struct keys ingest`' : '';
+  const manage = ingest && scopes ? `  manage with \`${selectedCommand()} keys ingest\`` : '';
   // Older API responses only carry grants. An empty list never means every pair.
   const mode = 'observationReads' in key ? key.observationReads : undefined;
   let reads = describePairs(key.observationGrants);
@@ -185,7 +186,7 @@ function describePermissions(key: ListedKey): string {
   if (mode === 'none')
     reads = ingest ? 'no configuration (made before signing)' : 'no configuration';
   if (mode === 'granted_pairs' && !reads) {
-    reads = `no pairs (add one with \`struct keys ${ingest ? 'ingest' : 'api'} grant\`)`;
+    reads = `no pairs (add one with \`${selectedCommand()} keys ${ingest ? 'ingest' : 'api'} grant\`)`;
   }
   return `${describeKey(key)}${scopes}${reads ? `  reads ${reads}` : ''}${manage}`;
 }
@@ -322,7 +323,7 @@ export async function keysCreateCommand(
   const env = kind.env ?? (scopes?.includes('telemetry:write') ? 'STRUCT_INGEST_KEY' : undefined);
   info(
     `Store it now${env ? ` (for example as ${env})` : ''}; Struct will not show it again. ` +
-      `Revoke it with \`struct keys ${kind.name} revoke ${created.id}\`.`
+      `Revoke it with \`${selectedCommand()} keys ${kind.name} revoke ${created.id}\`.`
   );
   result(null, created.token);
 }
@@ -337,7 +338,7 @@ export async function keysRevokeCommand(kind: KeyKind, id: string): Promise<void
         ? revokeIngestKeyIngestKeysKeyIdDelete(id, request)
         : revokeApiKeyApiKeysKeyIdDelete(id, request),
     credential,
-    `No ${label} ${id}${edition().text.keysScope}. Run \`struct keys ${kind.name} list\` to find one.`
+    `No ${label} ${id}${edition().text.keysScope}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(`Revoked ${label} ${id}.`);
   // Ingest keys and API keys can read configured observations (a key listed under a kind with a
@@ -349,7 +350,7 @@ export async function keysRevokeCommand(kind: KeyKind, id: string): Promise<void
 function checkId(id: string, label: string, kind: KeyKind): void {
   if (!KEY_ID.test(id)) {
     throw usageError(
-      `"${plainText(id)}" is not ${label}. Run \`struct keys ${kind.name} list\` to find one.`
+      `"${plainText(id)}" is not ${label}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
     );
   }
 }
@@ -366,7 +367,7 @@ export async function keysGrantCommand(kind: KeyKind, id: string, pair: string):
         ? addIngestKeyObservationGrantIngestKeysKeyIdObservationGrantsPost(id, body, request)
         : addObservationGrantApiKeysKeyIdObservationGrantsPost(id, body, request),
     credential,
-    `No live ${kind.noun} ${id}${edition().text.keysScope}. Run \`struct keys ${kind.name} list\` to find one.`
+    `No live ${kind.noun} ${id}${edition().text.keysScope}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(`${label} ${id} can read ${plainText(grant.serviceName)}:${plainText(grant.environment)}.`);
   result({ type: kind.name, keyId: id, grant }, grant.id);
@@ -391,7 +392,7 @@ export async function keysUngrantCommand(
           )
         : removeObservationGrantApiKeysKeyIdObservationGrantsGrantIdDelete(id, grantId, request),
     credential,
-    `No grant ${grantId} on ${kind.noun} ${id}. Run \`struct keys ${kind.name} list\` to find one.`
+    `No grant ${grantId} on ${kind.noun} ${id}. Run \`${selectedCommand()} keys ${kind.name} list\` to find one.`
   );
   info(
     `${kind.pairs?.label} ${id} can no longer read that pair, and with no pair left it reads nothing.` +

@@ -177,6 +177,7 @@ it('denies a typed device code, and explains a code the server does not know', a
   expect(field).toHaveValue('ZZZZ-ZZZZ');
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('That code is not valid');
+  expect(document.body).not.toHaveTextContent('struct login');
   fireEvent.change(field, { target: { value: 'bcdfghjk' } });
   fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Deny' }));

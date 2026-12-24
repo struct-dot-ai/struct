@@ -1,19 +1,23 @@
+import type { ReactNode } from 'react';
 import { cn } from '../cn';
 import { outlinedButton, raisedSurface } from '../redesign/classes';
 import { copyText } from '../redesign/copyText';
 import { Popover, PopoverContent, PopoverTrigger } from '../redesign/popover';
+import { CliConflictNote, selfHostedCli, selfHostedCliPrompt } from '../services/CliSetup';
 import { agentPrompt } from './listFilters';
 import { useObservations } from './source';
 import type { CodePick } from './listFilters';
 
-const CLI_STEPS = [
-  'struct observations guide',
-  'struct observations draft --file draft.json --document observations.json',
-  'struct observations preview <draft-id> --for 5m',
-  'struct observations publish <draft-id>',
-].join('\n');
+function cliSteps(cli: string) {
+  return [
+    `${cli} observations guide`,
+    `${cli} observations draft --file draft.json --document observations.json`,
+    `${cli} observations preview <draft-id> --for 5m`,
+    `${cli} observations publish <draft-id>`,
+  ].join('\n');
+}
 
-function Way({ title, text, code }: { title: string; text?: string; code: string }) {
+function Way({ title, text, code }: { title: string; text?: ReactNode; code: string }) {
   return (
     <div className="border-hair mt-3.5 border-t pt-3.5">
       <div className="flex items-center justify-between gap-3">
@@ -51,6 +55,7 @@ export function AddObservationPanel({
   const { useAddSetup } = useObservations();
   const setup = useAddSetup();
   if (!setup) return null;
+  const prompt = agentPrompt(services, code);
 
   return (
     <Popover>
@@ -60,7 +65,7 @@ export function AddObservationPanel({
         aria-label="Add an observation"
         className={cn(
           raisedSurface,
-          'w-[460px] max-w-[calc(100vw-48px)] rounded-[8px] px-[18px] pb-[18px] pt-4 text-[12px]'
+          'max-h-[var(--radix-popover-content-available-height)] w-[460px] max-w-[calc(100vw-48px)] overflow-y-auto rounded-[8px] px-[18px] pb-[18px] pt-4 text-[12px]'
         )}
       >
         <div className="text-ink text-[13px] font-semibold">Add an observation</div>
@@ -74,16 +79,25 @@ export function AddObservationPanel({
               ? 'With Struct connected to it. Paste this and finish the sentence.'
               : 'Use an agent with access to the signed-in Struct CLI. Paste this and finish the sentence.'
           }
-          code={agentPrompt(services, code)}
+          code={
+            setup === 'connected'
+              ? prompt
+              : `Use CLI 7. ${selfHostedCliPrompt(setup.server)} ${prompt}`
+          }
         />
         <Way
           title="The CLI"
           text={
-            setup === 'connected'
-              ? undefined
-              : `If needed, sign in first with a key that can publish observations: struct login --server ${setup.server}`
+            setup === 'connected' ? undefined : (
+              <>
+                {`Use CLI 7. If needed, sign in first with a key that can publish observations: ${selfHostedCli(setup.server)} login`}
+                <span className="mt-1 block">
+                  <CliConflictNote />
+                </span>
+              </>
+            )
           }
-          code={CLI_STEPS}
+          code={cliSteps(setup === 'connected' ? 'struct' : selfHostedCli(setup.server))}
         />
       </PopoverContent>
     </Popover>

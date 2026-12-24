@@ -150,7 +150,20 @@ See the test `create({stream:true}) ends the chat span when the raw Stream is co
 
 Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthropic-stream.test.ts)
 
-This holds while the application reads the stream through the package. If it takes the raw response
+Leaving the loop early is not an error, although Anthropic's package then aborts its own request.
+When reading fails, record that error instead of the abort that follows it.
+
+Report the last count Anthropic sent for each kind of token, however the stream ends. A server tool
+such as web search can raise the input total after the stream has started. If reading stops before
+the final usage update, the latest reported output count may be lower than the eventual total. After
+that update, the final count is retained.
+
+See the tests `uses the last counts Anthropic sends` and
+`leaving the loop early is not an error and keeps the counts so far`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
+
+All of this needs the application to read the stream through the package. If it takes the raw response
 with `.asResponse()`, Struct can't see the stream end. End the span when the headers arrive, as a
 success and without token counts. A later abort or failure doesn't change it.
 
@@ -224,6 +237,15 @@ subcounts of the inclusive total so consumers need no provider-specific correcti
 See the test `corrects input_tokens to include cache read + creation tokens`.
 
 Verified by: [anthropic.test.ts](../../sdks/node/test/integrations/anthropic.test.ts)
+
+When a model declines and a fallback model answers, Anthropic's main counts cover only the model
+that answered. Add up every `message` and `fallback_message` entry in `usage.iterations` instead,
+under the name of the model that answered. Report thinking tokens as a subcount of the output when
+there are any. The counts are the same through LangChain.
+
+See the test `adds up every attempt when a fallback model answers`.
+
+Verified by: [anthropic-token-counts.test.ts](../../sdks/node/test/integrations/anthropic-token-counts.test.ts)
 
 ## SDK-TS-21 — The reported SDK version matches the package version
 
