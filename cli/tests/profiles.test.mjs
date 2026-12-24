@@ -300,14 +300,8 @@ test('Cloud recovery commands keep the selected profile or explicit custom origi
 });
 
 test('a printed next step, run as printed in a fresh shell, reaches the server it came from', async (t) => {
-  const { api, obs, run } = await fixture(t);
-  const address = ['--mode', 'self-hosted', '--server', api.origin()];
+  const { api, obs, run, address, token } = await fixture(t);
   await run(['--profile', 'lab', ...address, 'login', '--with-token'], { input: 'fixture-core' });
-  const token = {
-    STRUCT_TOKEN: 'fixture-core',
-    STRUCT_TOKEN_MODE: 'self-hosted',
-    STRUCT_TOKEN_ORIGIN: api.origin(),
-  };
   for (const [flags, selectors, credential, start] of [
     [['--profile', 'lab'], {}, {}, '--profile lab'],
     [[], { STRUCT_PROFILE: 'lab' }, {}, '--profile lab'],
@@ -329,7 +323,7 @@ test('a printed next step, run as printed in a fresh shell, reaches the server i
 });
 
 test('commands inside --json, run as given in a fresh shell, reach the server they came from', async (t) => {
-  const { api, obs, run } = await fixture(t);
+  const { api, obs, run, address, token } = await fixture(t);
   const save = ['--server', api.origin(), 'login', '--with-token'];
   await run(['--profile', 'lab', '--mode', 'self-hosted', ...save], { input: 'fixture-core' });
   await run(['--profile', 'work', '--mode', 'cloud', ...save], { input: 'fixture-cloud' });
@@ -344,47 +338,38 @@ test('commands inside --json, run as given in a fresh shell, reach the server th
     setupCommands: true,
     cliCommand: command,
   };
+  const catalog = [{ provider: 'kubernetes', summary: sentence, connection }];
   const publication = { scopeId: 'scope-1', publicationRevision: 2 };
   const pageId = '11111111-1111-1111-1111-111111111111';
+  const verify = '/api/observations/scopes/scope-1/verify';
+  const browse = '/api/connections/notion-1/notion/pages';
   const bodies = {
     '/api/observations/drafts/draft-1/publish': publication,
     '/api/observations/scopes/scope-1/publications/2': { publication },
-    '/api/observations/scopes/scope-1/verify': { scope: {}, summary: {}, observations: [] },
-    '/api/connections/notion-1/notion/pages': {
-      pages: [{ pageId, title: 'Runbooks' }],
-      nextCursor: 'next',
-    },
-    '/api/connections/catalog': {
-      providers: [{ provider: 'kubernetes', summary: sentence, connection }],
-    },
+    [verify]: { scope: {}, summary: {}, observations: [] },
+    [browse]: { pages: [{ pageId, title: 'Runbooks' }], nextCursor: 'next' },
+    '/api/connections/catalog': { providers: catalog },
     '/api/connections/setup': { connectCommand: command, notes: [sentence] },
   };
   api.state.api = ({ path }) => bodies[path] && { body: bodies[path] };
 
-  const { verification } = await run(['--profile', 'lab', 'observations', 'publish', 'draft-1']);
+  const publish = ['observations', 'publish', 'draft-1'];
+  const { verification: saved } = await run(['--profile', 'lab', ...publish]);
+  const { verification: unsaved } = await run([...address, ...publish], { env: token });
+  // The text says to run argv as given, with the token and its variables set again.
+  const advice = /^Run argv as given: .* STRUCT_TOKEN, set it and its STRUCT_TOKEN_\* variables/;
+  for (const { guidance } of [saved, unsaved]) assert.match(guidance, advice);
+  const twice = await run([...saved.argv.slice(1), '--profile', 'lab'], { code: 2, text: true });
+  assert.match(twice, /Give each selector once/);
   const pages = await run(['--profile', 'work', 'notion', 'pages', 'notion-1']);
-  for (const [words, start, path, query] of [
-    [
-      verification.argv,
-      'struct --profile lab observations verify scope-1 ',
-      '/api/observations/scopes/scope-1/verify',
-      { since_seconds: '300' },
-    ],
-    [
-      pages.pages[0].browseCommand.split(' '),
-      'struct --profile work notion pages notion-1 ',
-      '/api/connections/notion-1/notion/pages',
-      { parent_id: pageId },
-    ],
-    [
-      pages.nextCommand.split(' '),
-      'struct --profile work notion pages notion-1 ',
-      '/api/connections/notion-1/notion/pages',
-      { cursor: 'next' },
-    ],
+  for (const [words, start, path, query, env] of [
+    [saved.argv, '--profile lab', verify, { since_seconds: '300' }],
+    [unsaved.argv, address.join(' '), verify, { since_seconds: '300' }, token],
+    [pages.pages[0].browseCommand.split(' '), '--profile work', browse, { parent_id: pageId }],
+    [pages.nextCommand.split(' '), '--profile work', browse, { cursor: 'next' }],
   ]) {
-    assert.ok(words.join(' ').startsWith(start), words.join(' '));
-    await run(words.slice(1), { text: true });
+    assert.ok(words.join(' ').startsWith(`struct ${start} `), words.join(' '));
+    await run(words.slice(1), { env, text: true });
     const request = api.state.requests.at(-1);
     assert.equal(request.path, path);
     assert.deepEqual({ ...request.query, ...query }, request.query);

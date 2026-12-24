@@ -44,5 +44,12 @@ export async function profileFixture(t) {
     assert.doesNotMatch(stdout + stderr, /fixture-(cloud|core|other|wrong)/);
     return text ? stdout + stderr : JSON.parse(stdout);
   };
-  return { run, api, obs, root: join(home, '.struct', 'servers') };
+  // The API as a self-hosted server with no saved profile, and a token bound to it.
+  const address = ['--mode', 'self-hosted', '--server', api.origin()];
+  const token = {
+    STRUCT_TOKEN: 'fixture-core',
+    STRUCT_TOKEN_MODE: 'self-hosted',
+    STRUCT_TOKEN_ORIGIN: api.origin(),
+  };
+  return { run, api, obs, address, token, root: join(home, '.struct', 'servers') };
 }

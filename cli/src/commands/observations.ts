@@ -369,13 +369,17 @@ function verificationArgs(receipt: ObservationPublication) {
 }
 
 function publicationResult(receipt: ObservationPublication) {
+  const argv = verificationArgs(receipt);
+  // Only the default Cloud login gets arguments that name no server.
+  const access = argv[1].startsWith('--')
+    ? 'Run argv as given: it already names the server. If this run used STRUCT_TOKEN, set it and its STRUCT_TOKEN_* variables again.'
+    : 'Use the same server and login.';
   return {
     ...receipt,
     verification: {
-      argv: verificationArgs(receipt),
+      argv,
       scope: 'current',
-      guidance:
-        'Use the same server and login. Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.',
+      guidance: `${access} Allow SDK polling, exercise the target and check each expected output after publishedAt. Narrow to a changed ID with --observation. A stopped configuration does not prove fleet withdrawal.`,
     },
   };
 }

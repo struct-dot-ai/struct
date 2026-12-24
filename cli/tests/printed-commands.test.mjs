@@ -9,21 +9,13 @@ const src = new URL('../src/', import.meta.url);
 const HANDWRITTEN = /(?<![\w./@-])struct (?!process|command)(?:--help|[a-z<]|$)/;
 const HELP_CALLS =
   /(?:^|\.)(?:description|summary|usage|argument|option|requiredOption|addHelpText|Argument|Option)$/;
-const PLAIN = new Set([
-  // Help and guides, which show a plain `struct` as the docs do.
-  'ADMIN_HELP',
-  'AUTOMATION_ID',
-  'docsExamples',
-  'groupsHelp',
-  'helpAfter',
-  'keysHelp',
-  'monitorsHelpAfter',
-  'observationGuideCommand',
-  'observationsGuideDocs',
-  'observationsOfflineDocs',
-  // Helm's repository and namespace are named struct.
-  'installCommands',
-]);
+// Help and guides, which show a plain `struct` as the docs do, and installCommands, where struct is
+// the name of Helm's repository and namespace.
+const PLAIN = new Set(
+  `ADMIN_HELP AUTOMATION_ID docsExamples groupsHelp helpAfter keysHelp monitorsHelpAfter
+  observationGuideCommand observationsGuideDocs observationsOfflineDocs
+  installCommands`.match(/\w+/g)
+);
 
 function handwritten(file, text) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
