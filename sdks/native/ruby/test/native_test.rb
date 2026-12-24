@@ -620,58 +620,124 @@ class StructSDKNativeTest < Minitest::Test
     assert_equal 1, stored.size
   end
 
-  def test_http_proxy_tunnels_to_the_receiver_ruby_verifies
-    ca, leaf, key = synthetic_tls("DNS:receiver.invalid")
+  def with_proxy_batch
+    proxy = TCPServer.new("127.0.0.1", 0)
+    runtime = @native::Runtime.create([["service.name", "native-test"]],
+      "https://receiver.invalid/v1/observations/batches", [["X-Struct-Ingest-Key", "sk-test"]],
+      {delay: 0.01, initial_backoff: 0.05, attempt_timeout: 1.0})
+    assert runtime.routing(1, true, "http://user:pass@127.0.0.1:#{proxy.addr[1]}")
+    runtime.start
+    proxy_connect(proxy) do |probe|
+      probe.write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+    end
+    assert wait_until { runtime.delivery_status["probe"] }
+    assert_equal "proxy", runtime.delivery_status["probe"]
+    runtime.record(plan("return", "int", "result", runtime: runtime), nil, 1, 7)
+    yield runtime, proxy
+  ensure
+    runtime&.close(0.5)
+    runtime&.finish
+    proxy&.close
+  end
+
+  def proxy_connect(proxy)
+    socket = Timeout.timeout(10) { proxy.accept }
+    connect = Timeout.timeout(10) { socket.gets("\r\n\r\n") }
+    assert_match(/\ACONNECT receiver\.invalid:443 HTTP\/1\.1/, connect)
+    assert_match(/proxy-authorization: Basic #{["user:pass"].pack("m0")}/i, connect)
+    refute_match(/x-struct-ingest-key/i, connect)
+    yield socket
+  ensure
+    socket&.close
+  end
+
+  def proxy_tls(runtime, socket, name)
+    ca, leaf, key = synthetic_tls("DNS:#{name}")
     context = OpenSSL::SSL::SSLContext.new
     context.cert, context.key, context.extra_chain_cert = leaf, key, [ca]
-    proxy = TCPServer.new("127.0.0.1", 0)
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
     server = Thread.new do
-      probe = proxy.accept
-      probe.gets("\r\n\r\n")
-      probe.write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
-      probe.close
-      socket = proxy.accept
-      connect = socket.gets("\r\n\r\n")
-      socket.write("HTTP/1.1 200 Connection Established\r\n\r\n")
       tls = OpenSSL::SSL::SSLSocket.new(socket, context)
-      tls.accept
+      begin
+        tls.accept
+      rescue OpenSSL::SSL::SSLError, EOFError, Errno::ECONNRESET
+        next nil
+      end
       headers = tls.gets("\r\n\r\n")
       body = tls.read(Integer(headers[/content-length: *(\d+)/i, 1]))
       tls.write("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-      [connect, headers, body]
+      [headers, body]
     ensure
-      probe&.close
       tls&.close
-      socket&.close
     end
-    runtime = @native::Runtime.create([["service.name", "native-test"]],
-      "https://receiver.invalid/v1/observations/batches", [["X-Struct-Ingest-Key", "sk-test"]], {delay: 0.01})
-    assert runtime.routing(1, true, "http://user:pass@127.0.0.1:#{proxy.addr[1]}")
-    runtime.start
-    Timeout.timeout(10) { sleep 0.01 until runtime.delivery_status["probe"] }
-    assert_equal "proxy", runtime.delivery_status["probe"]
-    runtime.record(plan("return", "int", "result", runtime: runtime), nil, 1, 7)
     number, host, chain = Timeout.timeout(10) { loop { (asked = runtime.trust_wait(1.0)) and break asked } }
     assert_equal "receiver.invalid", host
     assert_equal [leaf.to_der, ca.to_der], chain
     store = OpenSSL::X509::Store.new
     store.add_cert(ca)
     cert = OpenSSL::X509::Certificate.new(chain.first)
-    runtime.trust_answer(number, store.verify(cert) && OpenSSL::SSL.verify_certificate_identity(cert, host))
-    connect, headers, body = Timeout.timeout(10) { server.value }
-    assert_match(/\ACONNECT receiver\.invalid:443 HTTP\/1\.1/, connect)
-    assert_match(/proxy-authorization: Basic #{["user:pass"].pack("m0")}/i, connect)
-    refute_match(/x-struct-ingest-key/i, connect)
-    assert_match(/\APOST \/v1\/observations\/batches /, headers)
-    assert_match(/user-agent: *struct-sdk-ruby-native/i, headers)
-    refute_match(/proxy-authorization/i, headers)
-    assert_match(/x-struct-ingest-key: *sk-test/i, headers)
-    assert_equal [7], @native.decode_batch(body, @encodings).map { |_, attributes| attributes["quote.units"] }
+    yield number, store.verify(cert) && OpenSSL::SSL.verify_certificate_identity(cert, host)
+    Timeout.timeout(10) { server.value }
   ensure
-    runtime&.close(0.5)
-    runtime&.finish
     server&.kill
-    proxy&.close
+  end
+
+  def test_http_proxy_tunnels_to_the_receiver_ruby_verifies
+    with_proxy_batch do |runtime, proxy|
+      proxy_connect(proxy) do |socket|
+        refused = proxy_tls(runtime, socket, "wrong.invalid") do |number, trusted|
+          refute trusted
+          runtime.trust_answer(number, trusted)
+        end
+        assert_nil refused
+        assert wait_until { runtime.delivery_status["failure"] == "tls_untrusted" }
+        assert_equal 0, runtime.stats.fetch("delivery.acceptance_unknown")
+      end
+
+      proxy_connect(proxy) do |socket|
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        sleep 0.65
+        unanswered = proxy_tls(runtime, socket, "receiver.invalid") do |_, trusted|
+          assert trusted
+        end
+        assert_nil unanswered
+        assert wait_until { runtime.delivery_status["failure"] == "connect_timeout" }
+        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+        assert_operator elapsed, :<, 1.3, "CONNECT and trust share the one-second connection budget"
+        assert_equal 0, runtime.stats.fetch("delivery.acceptance_unknown")
+      end
+
+      proxy_connect(proxy) do |socket|
+        headers, body = proxy_tls(runtime, socket, "receiver.invalid") do |number, trusted|
+          assert trusted
+          runtime.trust_answer(number, trusted)
+        end
+        assert_match(/\APOST \/v1\/observations\/batches /, headers)
+        assert_match(/user-agent: *struct-sdk-ruby-native/i, headers)
+        refute_match(/proxy-authorization/i, headers)
+        assert_match(/x-struct-ingest-key: *sk-test/i, headers)
+        assert_equal [7], @native.decode_batch(body, @encodings).map { |_, attributes| attributes["quote.units"] }
+      end
+      assert wait_until { runtime.stats["outstanding_records"].zero? }
+      assert_equal [1, 0], runtime.stats.values_at("delivery.accepted", "delivery.acceptance_unknown")
+    end
+  end
+
+  def test_shutdown_during_connect_settles_the_unsent_record_once
+    with_proxy_batch do |runtime, proxy|
+      proxy_connect(proxy) do |socket|
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        runtime.close(0.1)
+        refute runtime.finish
+        assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.35
+        assert_equal [0, 0], runtime.stats.values_at("outstanding_records", "delivery.acceptance_unknown")
+        assert_equal 1, counted(runtime, "shutdown_abandoned")
+        assert_empty Timeout.timeout(5) { socket.read }
+      end
+      assert wait_until { runtime.stats["delivery.senders"].zero? }
+      assert_equal 1, counted(runtime, "shutdown_abandoned")
+      assert_equal [0, 0], runtime.stats.values_at("outstanding_records", "delivery.acceptance_unknown")
+    end
   end
 
   # Over TLS, Ruby judges the server's chain: `trust_wait` hands it the name and the chain, server

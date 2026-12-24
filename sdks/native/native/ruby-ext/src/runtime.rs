@@ -647,6 +647,8 @@ impl Runtime {
         }
         let _ = hash.aset("compact_encoding_bytes", rb_self.encodings.held());
         if let Ok(delivery) = contain(|| rb_self.delivery.stats()) {
+            #[cfg(feature = "test-surface")]
+            let _ = hash.aset("delivery.acceptance_unknown", delivery.acceptance_unknown);
             for (key, value) in delivery.counters {
                 let _ = hash.aset(format!("delivery.{key}"), value);
             }
