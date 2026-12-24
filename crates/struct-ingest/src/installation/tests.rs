@@ -1153,6 +1153,13 @@ async fn the_totals_line_names_no_sender() {
     assert_eq!(logged[0]["target"], "struct_ingest");
 }
 
+#[test]
+fn a_checked_batch_gives_its_seed_for_the_queues_key() {
+    let checked = crate::native_batches::check(&native_batch(2)).unwrap();
+    assert_eq!(checked.records, 2);
+    assert_eq!(checked.seed, [9; 16]);
+}
+
 #[tokio::test]
 async fn queue_refusals_are_logged_apart_once_per_interval_and_not_while_idle() {
     let collector = accepting_collector().await;

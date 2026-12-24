@@ -1,11 +1,11 @@
 //! The record queue: where an accepted request is written when it is not forwarded
 //! ([`RecordQueue`]).
 //!
-//! Each accepted request becomes one record on `otlp-<signal>-<encoding>`
-//! (an all-native Observation batch on `observation-batches`), with the headers admission adds
-//! from what the pipeline measured ([`Measures`], `Admitted::record_headers`), and no key. The
-//! handler answers 200 only after the queue stored the record; the collector reads the topics and
-//! writes ClickHouse.
+//! Each accepted request becomes one record. OTLP records go to `otlp-<signal>-<encoding>`
+//! without a key. Native Observation batches go to `observation-batches` keyed by their checked
+//! 16-byte seed. Queues without partitions ignore the key. Admission adds headers from what the
+//! pipeline measured ([`Measures`], `Admitted::record_headers`). The handler reports success
+//! only after the queue has stored the record.
 
 use std::{future::Future, pin::Pin, time::Duration};
 
@@ -61,6 +61,18 @@ pub trait RecordQueue: Send + Sync {
         headers: &'a [(&'static str, String)],
         body: &'a [u8],
     ) -> SendFuture<'a>;
+    /// Store `body` on `topic` as [`RecordQueue::send`] does, under `key`. A queue with partitions
+    /// puts every record with one key on one partition, so its consumer reads them in order; one
+    /// without (the in-process queue, tests) ignores the key.
+    fn send_keyed<'a>(
+        &'a self,
+        topic: &'a str,
+        _key: &'a [u8],
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.send(topic, headers, body)
+    }
     /// Wait for records still in flight, for shutdown.
     fn flush(&self, timeout: Duration);
     /// Whether `topic` exists and this producer's user may see it (describe); `Err` when the

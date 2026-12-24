@@ -8,6 +8,7 @@
 
 use std::future::Future;
 
+use crate::fence::Lease;
 use crate::process::Origin;
 
 /// One batch as a source hands it out.
@@ -30,6 +31,13 @@ pub trait Batch {
     /// past an earlier batch still being written.
     fn skipped(&self) -> bool {
         false
+    }
+
+    /// The batch's claim to its partition, from a source whose partitions can move to another
+    /// consumer while this one writes their batches ([`crate::fence`]). Once it is lost, the
+    /// consumer stops writing the batch and does not acknowledge it.
+    fn lease(&self) -> Option<&Lease> {
+        None
     }
 }
 
@@ -62,6 +70,14 @@ pub trait BatchSource {
     /// The consumer started the batch it set aside: hand out `partition`'s batches again, from the
     /// one after it.
     fn resume(&self, _partition: u64) {}
+
+    /// Whether partitions were handed to this consumer since the last call: batches another
+    /// consumer took, and may have stored, can arrive now. The consumer asks after each batch it
+    /// takes, before writing it. A source without partitions shared between consumers answers
+    /// `false`.
+    fn handed_over(&self) -> bool {
+        false
+    }
 
     /// The consumer was told to stop: it takes no new batch and finishes the batches in flight.
     /// A source that admits batches stops admitting them now, before those batches give back

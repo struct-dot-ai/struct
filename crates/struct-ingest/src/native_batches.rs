@@ -3,8 +3,9 @@
 //! Ingest holds no definitions for these batches. It checks a batch's format version and, with
 //! the codec's [`parse`], its framing and limits: the header, the definition table, the trace
 //! table and every record's frame, never a record's body. A batch that passes is queued byte
-//! for byte as the SDK encoded it (after gzip is undone), unkeyed, with the headers admission
-//! adds, on [`TOPIC`]; the Observation consumer reads it after the queue, looks its definitions up and
+//! for byte as the SDK encoded it (after gzip is undone), keyed by its batch seed, with the
+//! headers admission adds, on [`TOPIC`]: a partitioned queue sends a batch sent again to the same
+//! partition, and a queue without partitions ignores the key; the Observation consumer reads it after the queue, looks its definitions up and
 //! rebuilds OTLP. A batch is accepted or refused whole: whether a record's definition exists or
 //! its values match is never ingest's question.
 //!
@@ -340,11 +341,24 @@ impl IntoResponse for Refusal {
     }
 }
 
-/// Check a `SOC2` batch without definitions and return its record count. Never reads a
-/// record's body, never panics, and allocates only the codec's entry and frame lists.
-pub fn check(batch: &[u8]) -> Result<usize, Refusal> {
+/// What [`check`] found in a batch it accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checked {
+    /// How many records it holds.
+    pub records: usize,
+    /// The 16 random bytes the SDK draws once per batch and sends unchanged on every retry: the
+    /// batch's key on the queue, so a resent batch lands on the partition it landed on before.
+    pub seed: [u8; 16],
+}
+
+/// Check a `SOC2` batch without definitions and return its record count and seed. Never reads
+/// a record's body, never panics, and allocates only the codec's entry and frame lists.
+pub fn check(batch: &[u8]) -> Result<Checked, Refusal> {
     match parse(batch) {
-        Ok(parsed) => Ok(parsed.records.len()),
+        Ok(parsed) => Ok(Checked {
+            records: parsed.records.len(),
+            seed: parsed.header.seed,
+        }),
         Err(DecodeError::LimitExceeded(Limit::BatchBytes)) => Err(Refusal::TooLarge),
         Err(DecodeError::LimitExceeded(limit)) => Err(Refusal::OverLimit(limit)),
         Err(DecodeError::Malformed(why)) => Err(Refusal::Malformed(why)),

@@ -619,6 +619,50 @@ pub struct TypedWriter {
 /// acknowledged (a replay sends the same event and span bytes, which ClickHouse drops); the stall
 /// alert counts from `started`.
 pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, started: Instant) {
+    write_typed_leased(writer, processed, started, None).await;
+}
+
+/// [`write_typed`] for a batch with a claim to its partition ([`crate::source::Batch::lease`]): no
+/// events insert of it starts once the partition is taken from this consumer.
+///
+/// # Panics
+///
+/// With a lease, if `writer` does not combine: only the combined writer's events inserts carry the
+/// deadline and settlement a partition's revocation waits for, so no other writer may write a
+/// leased batch. Also when the lease's fence was not made for `writer`
+/// ([`crate::fence::Fence::for_writer`]): a revocation waits only for the inserts its own fence
+/// counts. Nothing is written then.
+pub async fn write_typed_leased(
+    writer: &TypedWriter,
+    processed: &Processed<'_>,
+    started: Instant,
+    lease: Option<&crate::fence::Lease>,
+) {
+    write_received(
+        writer,
+        processed,
+        started,
+        lease,
+        tokio::time::Instant::now(),
+    )
+    .await;
+}
+
+async fn write_received(
+    writer: &TypedWriter,
+    processed: &Processed<'_>,
+    started: Instant,
+    lease: Option<&crate::fence::Lease>,
+    received: tokio::time::Instant,
+) {
+    assert!(
+        lease.is_none() || writer.clickhouse.combiner().is_some(),
+        "a batch whose partition can move to another consumer is written only by the combined writer"
+    );
+    assert!(
+        lease.is_none_or(|lease| writer.clickhouse.fenced_by(lease.fence())),
+        "a leased batch is written only by the writer its fence was made for"
+    );
     // A batch with no typed rows (unreadable, or refused whole) has no prefix and nothing to write.
     let Some(prefix) = processed.prefix() else {
         return;
@@ -692,7 +736,8 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
         // The whole plan owns the seed. Only a single insert can travel in a group.
         let written = if let Some(mut rows) = processed.event_rows() {
             rows.held = Some(held);
-            combiner.write(event_columns, rows).await
+            rows.lease = lease.cloned();
+            combiner.write_received(event_columns, rows, received).await
         } else {
             let (seed, positions, times) = processed.event_identity();
             combiner.claim_separate(seed, positions, times, held).await
@@ -705,6 +750,7 @@ pub async fn write_typed(writer: &TypedWriter, processed: &Processed<'_>, starte
                 event_columns,
                 &recovery,
                 started,
+                lease,
             )
             .await;
             recovery.stored(inserted);
@@ -722,6 +768,7 @@ async fn write_missing(
     columns: &[(&str, &str)],
     recovery: &combine::Recovery,
     started: Instant,
+    lease: Option<&crate::fence::Lease>,
 ) -> bool {
     let seed = recovery.seed();
     let clickhouse = &writer.clickhouse;
@@ -745,6 +792,10 @@ async fn write_missing(
                     // The attempt runs to its end in a task of its own, holding the seed and its
                     // bytes, even if this repair's caller is cancelled: no other writer takes the
                     // seed and reads its positions while this insert can still commit.
+                    // Counted as sent from when it holds its permit until it settles, so a
+                    // partition taken from this consumer is let go only after it; none is sent
+                    // once the partition is taken ([`combine::Attempt::admit`]).
+                    let leases: Vec<crate::fence::Lease> = lease.into_iter().cloned().collect();
                     let attempt: reqwest::Body = body.clone().into();
                     let (writer, keep) = (clickhouse.clone(), recovery.keep());
                     let owned: Vec<(String, String)> = columns
@@ -770,9 +821,12 @@ async fn write_missing(
                                     .await
                             }
                         };
-                        let result = combine::send_events(&writer, keep.taken(), send).await;
+                        let result =
+                            combine::send_events(&writer, keep.taken(), &leases, send).await;
                         drop(keep);
-                        result
+                        result.unwrap_or_else(|| {
+                            Err("its partition was taken from this consumer".to_string())
+                        })
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("repair insert task: {error}")));
@@ -960,12 +1014,19 @@ pub async fn run<S, D, O, L, N>(
     .await;
 }
 
+struct Received<B> {
+    batch: B,
+    at: tokio::time::Instant,
+}
+
 /// One partition's batches in flight, in the order they were taken, each `Some` once everything
 /// it produced is acknowledged; their bytes; and the batch set aside while the partition is full.
 struct Lane<B> {
     batches: VecDeque<(u64, Option<B>)>,
     bytes: usize,
-    parked: Option<B>,
+    parked: Option<Received<B>>,
+    /// Whether the event writer was last told this partition's window is full.
+    full: bool,
 }
 
 impl<B> Default for Lane<B> {
@@ -974,6 +1035,7 @@ impl<B> Default for Lane<B> {
             batches: VecDeque::new(),
             bytes: 0,
             parked: None,
+            full: false,
         }
     }
 }
@@ -990,13 +1052,63 @@ impl<B: Batch> Lane<B> {
     fn parked_ready(&self, window: Window) -> bool {
         self.parked
             .as_ref()
-            .is_some_and(|batch| self.has_room(batch.payload().len(), window))
+            .is_some_and(|received| self.has_room(received.batch.payload().len(), window))
     }
 
     /// Count `batch` in flight as the loop's `id`th.
     fn start(&mut self, batch: &B, id: u64) {
         self.bytes += batch.payload().len();
         self.batches.push_back((id, None));
+    }
+
+    /// Tell the event writer whether `partition`'s window is full: its batches in flight reach the
+    /// window's count or bytes, or a batch waits for room. While it is, a group holding one of its
+    /// batches closes a quarter of its wait after its earliest batch arrived, or at once if that
+    /// time has passed, since nothing later of the partition is acknowledged before.
+    fn report(&mut self, partition: u64, window: Window, typed: &TypedWriter) {
+        let full = self.parked.is_some()
+            || self.batches.len() >= window.per_partition
+            || self.bytes >= window.bytes_per_partition;
+        if full != self.full {
+            self.full = full;
+            if let Some(combiner) = typed.clickhouse.combiner() {
+                combiner.window_full(partition, full);
+            }
+        }
+    }
+}
+
+/// The run's lanes. However the run ends (a stop, the source's end, or its future dropped), the
+/// event writer is told that the windows it last heard were full are not: the writer can outlive
+/// the run, and another run on it starts with every window empty.
+struct Lanes<'w, B> {
+    lanes: HashMap<u64, Lane<B>>,
+    typed: &'w TypedWriter,
+}
+
+impl<B> std::ops::Deref for Lanes<'_, B> {
+    type Target = HashMap<u64, Lane<B>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.lanes
+    }
+}
+
+impl<B> std::ops::DerefMut for Lanes<'_, B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lanes
+    }
+}
+
+impl<B> Drop for Lanes<'_, B> {
+    fn drop(&mut self) {
+        if let Some(combiner) = self.typed.clickhouse.combiner() {
+            for (&partition, lane) in &self.lanes {
+                if lane.full {
+                    combiner.window_full(partition, false);
+                }
+            }
+        }
     }
 }
 
@@ -1038,10 +1150,13 @@ pub async fn run_window<'s, S, D, O, L, N>(
         definitions: ByteBound::new(settings::DEFINITION_BYTES_IN_FLIGHT),
         unpacked: ByteBound::new(unpacked_bytes),
     };
-    let mut lanes: HashMap<u64, Lane<S::Batch<'s>>> = HashMap::new();
+    let mut lanes = Lanes {
+        lanes: HashMap::new(),
+        typed,
+    };
     let mut in_flight = FuturesUnordered::new();
     // A batch taken that could not start or be set aside: no other batch is taken until it starts.
-    let mut waiting: Option<S::Batch<'s>> = None;
+    let mut waiting: Option<Received<S::Batch<'s>>> = None;
     let mut taken: u64 = 0;
     // Why the loop ends once everything taken is acknowledged: a stop or the source's end.
     let mut ending: Option<&'static str> = None;
@@ -1061,12 +1176,12 @@ pub async fn run_window<'s, S, D, O, L, N>(
         if !stopping {
             // A batch set aside starts first once its partition has room, and the partition is
             // read again.
-            for (&partition, lane) in &mut lanes {
+            for (&partition, lane) in lanes.iter_mut() {
                 if !lane.parked_ready(window) {
                     continue;
                 }
-                if let Some(batch) = lane.parked.take() {
-                    lane.start(&batch, taken);
+                if let Some(received) = lane.parked.take() {
+                    lane.start(&received.batch, taken);
                     in_flight.push(written(
                         deployment,
                         &otlp,
@@ -1074,20 +1189,21 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         &counts,
                         typed,
                         &bounds,
-                        batch,
+                        received,
                         (partition, taken),
                     ));
                     taken += 1;
                     source.resume(partition);
+                    lane.report(partition, window, typed);
                 }
             }
-            if let Some(batch) = waiting.take() {
-                let partition = batch.origin().partition;
+            if let Some(received) = waiting.take() {
+                let partition = received.batch.origin().partition;
                 let lane = lanes.entry(partition).or_default();
                 if lane.parked.is_some() {
-                    waiting = Some(batch);
-                } else if lane.has_room(batch.payload().len(), window) {
-                    lane.start(&batch, taken);
+                    waiting = Some(received);
+                } else if lane.has_room(received.batch.payload().len(), window) {
+                    lane.start(&received.batch, taken);
                     in_flight.push(written(
                         deployment,
                         &otlp,
@@ -1095,14 +1211,16 @@ pub async fn run_window<'s, S, D, O, L, N>(
                         &counts,
                         typed,
                         &bounds,
-                        batch,
+                        received,
                         (partition, taken),
                     ));
                     taken += 1;
+                    lane.report(partition, window, typed);
                 } else {
                     // Its partition is full: set it aside and read the other partitions meanwhile.
-                    lane.parked = Some(batch);
+                    lane.parked = Some(received);
                     source.pause(partition);
+                    lane.report(partition, window, typed);
                 }
             }
         }
@@ -1142,9 +1260,12 @@ pub async fn run_window<'s, S, D, O, L, N>(
                 while lane.batches.front().is_some_and(|(_, batch)| batch.is_some()) {
                     if let Some((_, Some(batch))) = lane.batches.pop_front() {
                         lane.bytes -= batch.payload().len();
-                        source.acknowledge(&batch);
+                        if batch.lease().is_none_or(crate::fence::Lease::current) {
+                            source.acknowledge(&batch);
+                        }
                     }
                 }
+                lane.report(partition, window, typed);
                 if lane.batches.is_empty() && lane.parked.is_none() {
                     lanes.remove(&partition);
                 }
@@ -1159,7 +1280,15 @@ pub async fn run_window<'s, S, D, O, L, N>(
             }
             received = source.next(), if ending.is_none() && waiting.is_none() && !read_paused => {
                 match received {
-                    Ok(Some(batch)) => waiting = Some(batch),
+                    Ok(Some(batch)) => {
+                        let at = tokio::time::Instant::now();
+                        if source.handed_over() {
+                            if let Some(combiner) = typed.clickhouse.combiner() {
+                                combiner.handed_over();
+                            }
+                        }
+                        waiting = Some(Received { batch, at });
+                    }
                     Ok(None) => ending = Some("Observation consumer stopping: its source has ended"),
                     Err(error) => {
                         tracing::warn!(%error, "Observation consumer read failed");
@@ -1251,7 +1380,7 @@ async fn written<B, D, O, L, N>(
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
     bounds: &Bounds,
-    batch: B,
+    received: Received<B>,
     place: (u64, u64),
 ) -> ((u64, u64), B)
 where
@@ -1261,19 +1390,30 @@ where
     L: DeadLetterSink<B::Context>,
     N: Counts<B::Context>,
 {
-    if !batch.skipped() {
-        handle(
+    if !received.batch.skipped() {
+        let handled = handle(
             deployment,
             otlp,
             dead_letters,
-            &batch,
+            &received,
             counts,
             typed,
             bounds,
-        )
-        .await;
+        );
+        // A batch whose partition is taken from this consumer is left to the consumer it moves to:
+        // its writing ends here, and the loop does not acknowledge it.
+        match received.batch.lease() {
+            Some(lease) => {
+                tokio::select! {
+                    biased;
+                    () = handled => {}
+                    () = lease.lost() => {}
+                }
+            }
+            None => handled.await,
+        }
     }
-    (place, batch)
+    (place, received.batch)
 }
 
 /// Resolve, process and write one batch; the loop acknowledges it in its partition's order.
@@ -1281,7 +1421,7 @@ async fn handle<B, D, O, L, N>(
     deployment: &D,
     otlp: &Otlp<'_, O>,
     dead_letters: &L,
-    batch: &B,
+    received: &Received<B>,
     counts: &Shared<'_, N>,
     typed: &TypedWriter,
     bounds: &Bounds,
@@ -1292,6 +1432,7 @@ async fn handle<B, D, O, L, N>(
     L: DeadLetterSink<B::Context>,
     N: Counts<B::Context>,
 {
+    let batch = &received.batch;
     let context = batch.context();
     let payload = batch.payload();
     // Reserved before the definitions' room, as every batch does, so no two wait on each other;
@@ -1339,7 +1480,7 @@ async fn handle<B, D, O, L, N>(
     };
     // One stall clock for the whole batch's writing: the typed inserts and the deliveries.
     let started = Instant::now();
-    write_typed(typed, &processed, started).await;
+    write_received(typed, &processed, started, batch.lease(), received.at).await;
     let mut stall = Stall::since(started);
     let parts = (otlp, dead_letters, context, counts);
     deliver(

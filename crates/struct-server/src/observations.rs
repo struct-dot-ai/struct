@@ -36,6 +36,7 @@ use struct_observations::dead_letter_table::ClickHouseDeadLetters;
 use struct_observations::definitions::{Lookup, LookupFailed};
 use struct_observations::installation::{Installation, InstallationCounts};
 use struct_observations::run::{self, TypedWriter};
+use struct_observations::settings;
 use struct_store::Schema;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -69,11 +70,27 @@ fn failed(what: &str, error: String) -> StartError {
     StartError::Other(format!("the Observation consumer's {what}: {error}"))
 }
 
+/// How the consumer on Kafka combines: as without Kafka, but a group waits up to 3 s, and closes
+/// sooner once one partition's batches in it fill the window the consumer holds in flight per
+/// partition ([`run::Window`]) by count, or reach half its bytes. Each batch is answered only after
+/// its group's insert, so a partition whose whole window is in one group waits for that insert
+/// before its next batch; in exchange, a busy or backlogged partition makes inserts of a whole
+/// window rather than half of one: fewer, larger inserts, and a backlog that shrinks while load
+/// continues. A quiet partition waits for more batches, making fewer parts.
+const KAFKA_COMBINE: Combine = Combine {
+    wait: Duration::from_secs(3),
+    partition_batches: settings::BATCHES_IN_FLIGHT,
+    partition_bytes: settings::BATCH_BYTES_IN_FLIGHT / 2,
+    ..Combine::OPEN_SOURCE
+};
+
 /// The consumer's writers into ClickHouse: typed rows and dead letters. With `bounded`, the typed
 /// writer holds at most the shared crate's inserts and bytes in flight; without, at most
 /// `STRUCT_CLICKHOUSE_INSERTS_IN_FLIGHT` inserts and `STRUCT_CLICKHOUSE_INSERT_BYTES_IN_FLIGHT`
-/// bytes of their bodies;
-/// its event rows go through one combined writer, exactly once per batch seed ([`Combine`]).
+/// bytes of their bodies. Either way its event rows go through one combined writer, once per batch
+/// seed this process remembers ([`Combine`]): on Kafka, a batch sent again is keyed to the
+/// partition that read it first, and after partitions move to this consumer its writer checks the
+/// seeds it does not remember against the table for a while ([`struct_observations::combine::Combiner::handed_over`]).
 fn writers(
     config: &Config,
     bounded: bool,
@@ -89,7 +106,11 @@ fn writers(
     let roots = config.clickhouse.authorities.certificates();
     let typed = TypedWriter {
         clickhouse: if bounded {
-            ClickHouse::new(settings.clone())
+            ClickHouse::new(settings.clone()).map(|clickhouse| {
+                clickhouse.combining(
+                    KAFKA_COMBINE.within(struct_observations::clickhouse::INSERT_BYTES_IN_FLIGHT),
+                )
+            })
         } else {
             ClickHouse::with_bounds(
                 settings.clone(),
@@ -177,8 +198,8 @@ impl Consumer {
     ) -> Result<Consumer, StartError> {
         let (typed, dead_letters) = writers(config, true)?;
         let writer = typed.clickhouse.clone();
-        let source =
-            KafkaSource::subscribe(kafka).map_err(|error| failed("Kafka consumer", error))?;
+        let source = KafkaSource::subscribe(kafka, &writer)
+            .map_err(|error| failed("Kafka consumer", error))?;
         tracing::info!(
             topic = source.topic(),
             group = kafka::group(kafka),

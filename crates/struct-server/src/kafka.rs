@@ -10,8 +10,9 @@
 //!   is.
 //! - **The producer** ([`KafkaQueue`]). A record counts as written once every in-sync replica has
 //!   it (`acks=all`, idempotent), and only then does ingest answer its sender, or the consumer
-//!   acknowledge the batch the record came from. Records have no key, and spread over the
-//!   partitions.
+//!   acknowledge the batch the record came from. An Observation batch's record is keyed by its
+//!   batch seed, so a batch sent again goes to the same partition; other records have no key, and
+//!   spread over the partitions.
 //! - **The Observation consumer's source** ([`KafkaSource`]). The batch topic, read as one consumer
 //!   group the copies share: a batch's offset is committed once everything it produced is
 //!   acknowledged. Its health records and metric points go to ingest's protobuf topics for logs and
@@ -31,14 +32,19 @@ use std::time::Duration;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 use rdkafka::client::{ClientContext, DefaultClientContext};
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::consumer::{
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
+};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::{BorrowedMessage, Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
+use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::util::Timeout;
 use struct_ingest::native_batches;
 use struct_ingest::otlp_check::{Encoding, Signal};
 use struct_ingest::queue::{self, QueueError, RecordQueue, SendFuture, TopicFuture};
+use struct_observations::clickhouse::ClickHouse;
+use struct_observations::fence::{Fence, Lease};
 use struct_observations::process::Origin;
 use struct_observations::sink::{self, OtlpSink, Refused};
 use struct_observations::source::{Batch, BatchSource};
@@ -140,6 +146,10 @@ pub fn client_config(kafka: &Kafka) -> ClientConfig {
 #[derive(Clone, Default)]
 pub struct Reports {
     last: Arc<Mutex<Option<String>>>,
+    /// A consumer's: partitions were assigned to it since [`KafkaSource::handed_over`] last asked.
+    assigned: Arc<AtomicBool>,
+    /// A consumer's: the partitions it owns, and the events inserts it has sent for their batches.
+    fence: Option<Arc<Fence>>,
 }
 
 impl Reports {
@@ -152,7 +162,38 @@ impl Reports {
     }
 }
 
-impl ConsumerContext for Reports {}
+/// The partitions a rebalance names.
+fn partitions(list: &TopicPartitionList) -> Vec<u64> {
+    list.elements()
+        .iter()
+        .filter_map(|element| u64::try_from(element.partition()).ok())
+        .collect()
+}
+
+impl ConsumerContext for Reports {
+    /// Before partitions are taken from this consumer, no events insert for their batches starts,
+    /// and every one already sent settles: only then does the group move them, so the consumer they
+    /// move to finds what this one stored. Meanwhile this holds the consumer's read, and the group
+    /// waits for it to rejoin, up to `max.poll.interval.ms` (24 hours). A consumer the group removes
+    /// first, past that limit or after its session to the brokers ends, still holds its sent
+    /// inserts: its partitions move without waiting for them, and one of them can then store a
+    /// batch the next owner writes as well.
+    fn pre_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        if let (Rebalance::Revoke(list), Some(fence)) = (rebalance, &self.fence) {
+            let partitions = partitions(list);
+            off_the_runtime(|| fence.revoke(&partitions));
+        }
+    }
+
+    fn post_rebalance(&self, _: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
+        if let Rebalance::Assign(list) = rebalance {
+            if let Some(fence) = &self.fence {
+                fence.assign(partitions(list));
+            }
+            self.assigned.store(true, Ordering::Release);
+        }
+    }
+}
 
 impl ClientContext for Reports {
     fn error(&self, error: KafkaError, reason: &str) {
@@ -382,7 +423,7 @@ impl KafkaQueue {
             .set("enable.idempotence", "true")
             .set("compression.type", "zstd")
             .set("linger.ms", "5")
-            // Records have no key: without this, each burst would go to one partition, which the
+            // Records without a key: without this, each burst would go to one partition, which the
             // collector reads one record at a time.
             .set("sticky.partitioning.linger.ms", "0")
             .set("message.max.bytes", MAX_RECORD_BYTES.to_string())
@@ -434,10 +475,13 @@ impl KafkaQueue {
     }
 }
 
-impl RecordQueue for KafkaQueue {
-    fn send<'a>(
+impl KafkaQueue {
+    /// One record on `topic` under the prefix, with `key` when given: the partitioner then puts
+    /// every record with that key on one partition.
+    fn produce<'a>(
         &'a self,
         topic: &'a str,
+        key: Option<&'a [u8]>,
         headers: &'a [(&'static str, String)],
         body: &'a [u8],
     ) -> SendFuture<'a> {
@@ -452,8 +496,11 @@ impl RecordQueue for KafkaQueue {
                     })
                 },
             );
-            let record: FutureRecord<'_, (), [u8]> =
+            let mut record: FutureRecord<'_, [u8], [u8]> =
                 FutureRecord::to(&topic).payload(body).headers(headers);
+            if let Some(key) = key {
+                record = record.key(key);
+            }
             let sent = tokio::time::timeout(
                 SEND_TIMEOUT,
                 self.producer.send(record, Timeout::After(ENQUEUE_TIMEOUT)),
@@ -474,6 +521,27 @@ impl RecordQueue for KafkaQueue {
                 ))),
             }
         })
+    }
+}
+
+impl RecordQueue for KafkaQueue {
+    fn send<'a>(
+        &'a self,
+        topic: &'a str,
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.produce(topic, None, headers, body)
+    }
+
+    fn send_keyed<'a>(
+        &'a self,
+        topic: &'a str,
+        key: &'a [u8],
+        headers: &'a [(&'static str, String)],
+        body: &'a [u8],
+    ) -> SendFuture<'a> {
+        self.produce(topic, Some(key), headers, body)
     }
 
     /// Wait up to `timeout` for the records still in flight. It blocks.
@@ -559,14 +627,20 @@ impl OtlpSink<()> for KafkaQueue {
 pub struct KafkaSource {
     /// Taken only to be closed, on a thread of its own.
     consumer: Option<StreamConsumer<Reports>>,
+    reports: Reports,
     topic: String,
 }
 
 impl KafkaSource {
-    /// Join the group and subscribe to the batch topic.
-    pub fn subscribe(kafka: &Kafka) -> Result<KafkaSource, String> {
+    /// Join the group and subscribe to the batch topic, for batches `writer` writes: the combining
+    /// writer the fence is made for ([`Fence::for_writer`]).
+    pub fn subscribe(kafka: &Kafka, writer: &ClickHouse) -> Result<KafkaSource, String> {
+        let reports = Reports {
+            fence: Some(Fence::for_writer(writer)?),
+            ..Reports::default()
+        };
         let consumer: StreamConsumer<Reports> = source_config(kafka)
-            .create_with_context(Reports::default())
+            .create_with_context(reports.clone())
             .map_err(|error| unusable(kafka, error))?;
         let topic = format!("{}{}", kafka.topic_prefix, native_batches::TOPIC);
         consumer
@@ -574,6 +648,7 @@ impl KafkaSource {
             .map_err(|error| format!("subscribing to {topic}: {error}"))?;
         Ok(KafkaSource {
             consumer: Some(consumer),
+            reports,
             topic,
         })
     }
@@ -662,6 +737,7 @@ pub fn group(kafka: &Kafka) -> String {
 pub struct KafkaBatch<'a> {
     message: BorrowedMessage<'a>,
     arrival_time_unix_ms: u64,
+    lease: Option<Lease>,
 }
 
 impl Batch for KafkaBatch<'_> {
@@ -682,6 +758,10 @@ impl Batch for KafkaBatch<'_> {
     fn context(&self) -> &() {
         &()
     }
+
+    fn lease(&self) -> Option<&Lease> {
+        self.lease.as_ref()
+    }
 }
 
 impl BatchSource for KafkaSource {
@@ -700,9 +780,17 @@ impl BatchSource for KafkaSource {
             .to_millis()
             .and_then(|ms| u64::try_from(ms).ok())
             .unwrap_or_default();
+        // Read after the rebalance that assigned its partition: librdkafka hands out no record of
+        // a partition before its assignment, nor one fetched under an earlier assignment after.
+        let lease = self
+            .reports
+            .fence
+            .as_ref()
+            .map(|fence| fence.lease(u64::try_from(message.partition()).unwrap_or_default()));
         Ok(Some(KafkaBatch {
             message,
             arrival_time_unix_ms,
+            lease,
         }))
     }
 
@@ -720,6 +808,11 @@ impl BatchSource for KafkaSource {
                 "an Observation batch was written but its offset was not committed: it may be read again"
             );
         }
+    }
+
+    /// A rebalance assigns partitions within a read, before their first record is handed out.
+    fn handed_over(&self) -> bool {
+        self.reports.assigned.swap(false, Ordering::AcqRel)
     }
 
     fn stop(&self) {
@@ -819,7 +912,23 @@ mod tests {
             Some("kafka-1:9092,kafka-2:9092")
         );
         // Joining and subscribing need no broker yet.
-        let source = KafkaSource::subscribe(&prefixed).expect("a consumer is made");
+        let writer = ClickHouse::with_inserts(
+            struct_observations::clickhouse::Settings {
+                endpoint: "http://127.0.0.1:1".into(),
+                username: "default".into(),
+                password: String::new(),
+                database: "default".into(),
+                timeout: Duration::from_secs(30),
+            },
+            1,
+        )
+        .expect("a client is made")
+        .combining(struct_observations::combine::Combine::OPEN_SOURCE);
+        let source = KafkaSource::subscribe(&prefixed, &writer).expect("a consumer is made");
+        assert!(
+            KafkaSource::subscribe(&prefixed, &writer.clone()).is_err(),
+            "a second source on the same writer is refused"
+        );
         assert_eq!(source.topic(), "obs.observation-batches");
     }
 
