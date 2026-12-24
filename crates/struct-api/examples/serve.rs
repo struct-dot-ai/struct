@@ -3,9 +3,9 @@
 //!
 //! ```sh
 //! STRUCT_DATA_DIR=/tmp/struct-try cargo run -p struct-api --example serve
-//! export STRUCT_MODE=self-hosted STRUCT_API_URL=http://127.0.0.1:8080
-//! export STRUCT_TOKEN_MODE=self-hosted STRUCT_TOKEN_ORIGIN=http://127.0.0.1:8080
-//! STRUCT_TOKEN=$(cat /tmp/struct-try/admin-key) struct keys ingest list
+//! STRUCT_MODE=self-hosted STRUCT_API_URL=http://127.0.0.1:8080 \
+//!   STRUCT_TOKEN_MODE=self-hosted STRUCT_TOKEN_ORIGIN=http://127.0.0.1:8080 \
+//!   STRUCT_TOKEN=$(cat /tmp/struct-try/admin-key) struct keys ingest list
 //! ```
 //!
 //! | Variable | Default | Meaning |
