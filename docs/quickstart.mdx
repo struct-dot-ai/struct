@@ -96,14 +96,14 @@ Both columns below assume workspace activation and the required permissions and 
 | Ingest & API keys (`struct keys`) | Allowed | Allowed (`struct login --admin`) |
 | Telemetry verification & queries (`struct telemetry`) | Allowed | Allowed |
 | Native monitors (`struct monitors`, up to 10 pre-claim, no outbound alerts) | Allowed | Allowed (no pre-claim cap) |
-| **Observations** (`struct observations`) | Requires claim | Allowed |
+| **Observations** (`struct observations`) | Allowed, except `archive-scope` | Allowed |
 | **Integrations** (GitHub, Slack, Azure, AWS, GCP, etc.) | Requires claim | Allowed |
 | **Notification groups & outbound alert delivery / test** | Requires claim | Allowed |
 
 - **Existing workspace:** sign in with `struct login --device --admin --json` (an admin must approve `--admin` for key management).
 - **New workspace:** run `struct init --name "My application" --no-wait --json`. The temporary credential is saved locally; do not read or copy it into the repository. Repeat `struct init` to resume; pass `--new` only when deliberately creating another workspace.
 - If `struct init` returns `agent_signup_unavailable`, send the person to [app.struct.ai](https://app.struct.ai) to create or join a workspace, then run `struct login --device --admin --json`.
-- If the person wants Observations, Slack or cloud connections right away, claim early (`struct init --no-browser --json`, relaying `url` and `userCode` immediately from the `waiting_for_human` JSON line). Otherwise, finish Phase 2 and initial monitor previews first, then claim once before Phases 3 and 6.
+- If the person wants Slack or cloud connections right away, claim early (`struct init --no-browser --json`, relaying `url` and `userCode` immediately from the `waiting_for_human` JSON line). Otherwise, work through Phases 2 to 5 with the temporary login, then claim once before Phase 6 or the workspace's `activeUntil` time, whichever comes first. `struct telemetry usage` in Phase 4 requires the claim.
 
 ## Phase 2 — Instrument, deploy/restart and verify base telemetry
 

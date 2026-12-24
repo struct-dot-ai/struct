@@ -38,7 +38,7 @@ Read the [SIL reference](/observability/observations/sil-reference) for syntax a
 
 ## Prerequisites
 
-- A claimed workspace with Struct Observability enabled.
+- **A Struct workspace or your own [self-hosted server](/self-hosting/overview).** On Struct Cloud, the workspace must be active and activated, but nobody has to claim it first. The temporary login from `struct init` can draft, preview, publish, verify and stop Observations. Only archiving an empty scope requires a claimed workspace. If an unclaimed workspace pauses, [claim it](/reference/cli-auth#claim-and-resume) to continue.
 - **Who can publish:** Any workspace member with a write-capable login can draft, preview, publish and stop Observations through MCP, the CLI or the API, regardless of whether other workspace setup changes are restricted to admins. A workspace API key with the `observations:publish` scope can add Observations, preview its own drafts, and end overlays it published.
 
 - A supported runtime and open-source SDK build:
