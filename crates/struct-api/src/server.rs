@@ -13,12 +13,14 @@
 //! - A route the contract lists as `elsewhere` is found like any other, so it shadows the routes
 //!   after it, and answers `404 not_available` before its body is read or anyone signs in.
 //!
-//! Each route of the contract runs its checks in the hosted API's order: a body that is not JSON
-//! (422) before the key (401, 403), and the key before the parameters and body fields (422).
+//! Each first-release or later route of the contract runs its checks in the hosted API's order: a
+//! body that is not JSON (422) before the key (401, 403), and the key before the parameters and
+//! body fields (422). An `elsewhere` route runs none of them: it returns 404 `not_available`
+//! before reading its body or signing in.
 //!
-//! The router is built from a sign-in ([`crate::sign_in`]), which gives each request the state
-//! that serves it, and from the [`Limits`] that protect the process: one set for the whole router,
-//! however many states its sign-in serves.
+//! The router is built from a sign-in ([`crate::sign_in`]), which gives each request to a served
+//! route the state that serves it, and from the [`Limits`] that protect the process: one set for
+//! the whole router, however many states its sign-in serves.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -631,8 +633,9 @@ async fn handle(State(shared): State<Arc<Shared>>, request: Request) -> Response
     response
 }
 
-/// The router: every route of the contract and the server's own, each request served by the
-/// state `sign_in` returns for it, all of them within `limits`. One installation passes
+/// The router: every route of the contract and the server's own, all of them within `limits`.
+/// Each request to a route it serves runs on the state `sign_in` returns for it; an `elsewhere`
+/// route is answered 404 `not_available` without a sign-in. One installation passes
 /// [`crate::sign_in::InstallationKeys`].
 pub fn router(sign_in: impl SignIn, limits: Limits) -> Router {
     router_on(table(), sign_in, limits)
