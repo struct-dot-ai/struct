@@ -2613,14 +2613,40 @@ def test_a_withdrawal_commits_before_any_diagnostic_so_a_raising_host_handler_ca
         struct_logger.setLevel(previous)
 
 
-def test_a_host_log_handler_that_raises_on_urllib3s_records_does_not_fail_the_poll(
+def test_a_log_handler_that_raises_never_changes_what_a_poll_does(
     server: FakeServer, failing_log_handler: Callable[..., None]
 ) -> None:
+    """With everything at DEBUG, urllib3 logs each request and Struct each poll that failed. The
+    settings still arrive, stay through failures that keep their own reasons, go when withdrawn,
+    and come back."""
     server.respond = serve(fixture("full"))
     client = client_for(server)
-    failing_log_handler(None)  # With everything at DEBUG, urllib3 logs each request.
+    failing_log_handler(None)
     client.poll_once()
-    assert client.current is not None
+    held = client.current
+    assert held is not None
+
+    refused = build("changes", [*fixture_lines("changes"), b'{"kind":"mystery"}'])
+    for respond, code in [
+        (serve(fixture("full")), None),  # Nothing new: a 304.
+        (serve(fixture("full"), refused), "unknown_record"),
+        (lambda _: (503, {}, b""), "http_503"),
+    ]:
+        server.respond = respond
+        client.poll_once()
+        assert (client.current, client.status.code) == (held, code)
+    client._api_url = "http://127.0.0.1:9"  # nothing listens on the discard port
+    client.poll_once()
+    assert (client.current, client.status.code) == (held, "transport_error")
+    client._api_url = server.url
+
+    server.respond = serve_disabled()
+    client.poll_once()
+    assert client.current is None and client.disabled is not None
+
+    server.respond = serve(fixture("full"))
+    client.poll_once()
+    assert client.current is not None and client.status.reason is None
 
 
 def test_a_disabled_client_is_re_enabled_by_the_next_full_descriptor(server: FakeServer) -> None:
@@ -3167,6 +3193,17 @@ def test_resolve_poll_interval_seconds_handles_param_env_clamping_and_invalid_va
         assert resolve_poll_interval_seconds(bad, {}) == POLL_INTERVAL_SECONDS
     for bad_env in ("", "  ", "abc", "0", "-5", "nan", "inf"):
         assert resolve_poll_interval_seconds(None, {POLL_INTERVAL_ENV: bad_env}) == POLL_INTERVAL_SECONDS
+
+
+def test_an_invalid_poll_interval_is_ignored_when_the_log_handler_raises_too(
+    failing_log_handler: Callable[..., None]
+) -> None:
+    """Its DEBUG message is written while Observations start: an error there would keep them off."""
+    from struct_sdk._observations.poller import POLL_INTERVAL_SECONDS, resolve_poll_interval_seconds
+
+    failing_log_handler("struct_sdk")
+    for bad in (True, "abc", 0):
+        assert resolve_poll_interval_seconds(bad, {}) == POLL_INTERVAL_SECONDS  # type: ignore[arg-type]
 
 
 def test_failure_backoff_ceiling_respects_long_poll_interval(server: FakeServer) -> None:

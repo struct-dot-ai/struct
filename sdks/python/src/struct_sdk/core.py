@@ -105,6 +105,43 @@ logger = logging.getLogger("struct_sdk")
 # here, so one handler covers them all. (Python logging library guidance.)
 logger.addHandler(logging.NullHandler())
 
+
+def _contain_host_handlers(source: logging.Logger) -> None:
+    """Keep an error in the host's log handlers and filters from changing what Struct does.
+
+    They run inside the call that logs, so one that raises would end the work around the message:
+    a step of ``init()``, a request being sent, the metric reader's thread. Struct's own loggers
+    always contain it. OpenTelemetry's and urllib3's are the host's too, so they do only while
+    Struct exports, collects or polls. Every filter and handler still gets the record as usual,
+    through the host's own ``handle`` if it gave the logger one.
+
+    ``_filter_exporter_loggers`` finds the loggers. A module of Struct's that may log before that
+    next runs calls this on its own."""
+    if getattr(source.handle, "__struct_wrapped__", None) is source.handle:
+        return
+    own = source.name.startswith("struct_sdk")
+    host_handle = vars(source).get("handle")
+
+    def handle(record: logging.LogRecord) -> None:
+        try:
+            if host_handle is None:
+                type(source).handle(source, record)
+            else:
+                host_handle(record)
+        except Exception:  # noqa: BLE001
+            if own:
+                return  # A report would go to the same handlers.
+            if _in_struct_export.get() is None:
+                raise
+            _suppressed("export.host_handler")
+
+    # Names itself: functools.wraps copies the mark to a wrapper the host puts around this one.
+    handle.__struct_wrapped__ = handle  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    source.handle = handle  # type: ignore[method-assign]
+
+
+_contain_host_handlers(logger)
+
 try:
     _SDK_VERSION = _pkg_version("struct-sdk")
 except Exception:  # noqa: BLE001
@@ -485,23 +522,12 @@ def _safe(fn: Callable[[], None], *, site: str) -> None:
 
 def _suppressed(site: str) -> None:
     """``_safe``'s report, for a hot path that contains an exception inline:
-    call it from the ``except Exception`` block. A host log handler that raises
-    on the report is contained as well."""
-    first = site not in _first_failure_logged
-    _first_failure_logged.add(site)
-    try:
-        logger.debug("Struct SDK suppressed exception at %s", site, exc_info=True if first else None)
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _debug(message: str, *args: Any, exc_info: Optional[bool] = None) -> None:
-    """A DEBUG message written during an export or a flush. The host's log handlers
-    run inside it, and one that raises must not cost the telemetry being sent."""
-    try:
-        logger.debug(message, *args, exc_info=exc_info, stacklevel=2)
-    except Exception:  # noqa: BLE001
-        _suppressed("export.message")
+    call it from the ``except Exception`` block."""
+    if site in _first_failure_logged:
+        logger.debug("Struct SDK suppressed exception at %s", site)
+    else:
+        _first_failure_logged.add(site)
+        logger.debug("Struct SDK suppressed exception at %s", site, exc_info=True)
 
 
 def _contain_logged(fn: Callable[[], None], *, site: str) -> None:
@@ -625,8 +651,8 @@ _EXPORT_TIMEOUT_SECONDS = 10.0
 # normally answers in milliseconds.
 _EXPORT_ATTEMPT_TIMEOUT_SECONDS = 3.0
 
-# None outside Struct's exports and collections. Inside one, whether OpenTelemetry's records
-# about it move to DEBUG under struct_sdk (True) or stay in the host's logs (False).
+# None outside Struct's exports, collections and polls. Inside one, whether OpenTelemetry's
+# records about it move to DEBUG under struct_sdk (True) or stay in the host's logs (False).
 _in_struct_export: contextvars.ContextVar[Optional[bool]] = contextvars.ContextVar(
     "struct_sdk_in_struct_export", default=None
 )
@@ -676,35 +702,19 @@ _BATCH_PROCESSOR_LOGGERS = (
 _METRICS_SDK_LOGGERS = "opentelemetry.sdk.metrics"
 
 
-def _contain_host_handlers(source: logging.Logger) -> None:
-    """OpenTelemetry and urllib3 log in the middle of Struct's exports and collections, where a
-    host log handler that raises would fail the request or end the reader's thread. Contain it
-    there. Every filter and handler still gets the record as usual, and outside Struct's work
-    nothing changes."""
-
-    def handle(record: logging.LogRecord) -> None:
-        try:
-            type(source).handle(source, record)
-        except Exception:  # noqa: BLE001
-            if _in_struct_export.get() is None:
-                raise
-            _suppressed("export.host_handler")
-
-    source.handle = handle  # type: ignore[method-assign]
-
-
 def _filter_exporter_loggers() -> None:
     # Filters on a parent logger skip records logged on its children, and the
     # module loggers differ across OpenTelemetry releases, so filter every
     # opentelemetry.exporter* and metrics SDK logger, rescanning only when new
-    # loggers exist. urllib3's records stay the host's, so its loggers are only
-    # contained.
+    # loggers exist. urllib3's records stay the host's, so its loggers only
+    # contain the host's handlers, as Struct's own do.
     global _exporter_loggers_seen
     loggers = logging.Logger.manager.loggerDict
     if len(loggers) == _exporter_loggers_seen:
         return
     with _exporter_loggers_lock:
-        for name, candidate in list(loggers.items()):
+        known = list(loggers.items())  # The app's threads may add more meanwhile.
+        for name, candidate in known:
             if not isinstance(candidate, logging.Logger):
                 continue
             moved = (
@@ -712,9 +722,9 @@ def _filter_exporter_loggers() -> None:
             )
             if moved and _EXPORT_DIAGNOSTICS not in candidate.filters:
                 candidate.addFilter(_EXPORT_DIAGNOSTICS)
-            if (moved or name.startswith("urllib3")) and "handle" not in vars(candidate):
+            if moved or name.startswith(("urllib3", "struct_sdk")):
                 _contain_host_handlers(candidate)
-        _exporter_loggers_seen = len(loggers)
+        _exporter_loggers_seen = len(known)
 
 
 @contextlib.contextmanager
@@ -837,7 +847,7 @@ class _InStructExportScope:
             except Exception:
                 # The batch processor would log this at ERROR outside the
                 # scope, into the host's logs.
-                _debug("OTLP exporter: export raised", exc_info=True)
+                logger.debug("OTLP exporter: export raised", exc_info=True)
                 return self._FAILURE
 
 
@@ -1083,7 +1093,7 @@ def _native_otlp_encoders() -> tuple[Callable[..., bytes], ...]:
             # PyO3 raises a Rust panic as PanicException, which is not an Exception.
             if not isinstance(error, Exception) and type(error).__name__ != "PanicException":
                 raise
-            _debug("Struct SDK: native OTLP encoding unavailable; using OpenTelemetry's encoder", exc_info=True)
+            logger.debug("Struct SDK: native OTLP encoding unavailable; using OpenTelemetry's encoder", exc_info=True)
             _native_encoders = ()
     return _native_encoders
 
@@ -1101,7 +1111,7 @@ def _native_encode(encode: Callable[..., bytes], batch: Any, **options: Any) -> 
     except BaseException as error:
         if not isinstance(error, Exception) and type(error).__name__ != "PanicException":
             raise
-        _debug("Struct SDK: native OTLP encoding failed; using OpenTelemetry's encoder", exc_info=True)
+        logger.debug("Struct SDK: native OTLP encoding failed; using OpenTelemetry's encoder", exc_info=True)
         return None
 
 
@@ -1135,7 +1145,7 @@ class _NativeEncodedExport:
         _safe(_hint_if_forked_after_init, site="export.fork_hint")
         with _struct_export_scope():
             if exporter._shutdown:
-                _debug("OTLP exporter: already shut down, ignoring batch")
+                logger.debug("OTLP exporter: already shut down, ignoring batch")
                 return self._FAILURE
             # Contained as `_InStructExportScope.export` contains OpenTelemetry's own `export`: the
             # metrics instruments come from the host's meter provider and may raise on entry or exit.
@@ -1146,11 +1156,11 @@ class _NativeEncodedExport:
                         try:
                             data = fallback()
                         except Exception as error:
-                            _debug("OTLP exporter: failed to encode a batch", exc_info=True)
+                            logger.debug("OTLP exporter: failed to encode a batch", exc_info=True)
                             result.error = error
                             return self._FAILURE
                     if _is_request_too_large(data, exporter._max_request_size):  # type: ignore[misc]  # ty: ignore[call-non-callable]
-                        _debug(
+                        logger.debug(
                             "OTLP exporter: dropping a batch of %d bytes over max_request_size %d",
                             len(data), exporter._max_request_size,
                         )
@@ -1166,7 +1176,7 @@ class _NativeEncodedExport:
                         result.error_attrs = {"http.response.status_code": status} if status is not None else None
                         return self._FAILURE
             except Exception:
-                _debug("OTLP exporter: export raised", exc_info=True)
+                logger.debug("OTLP exporter: export raised", exc_info=True)
                 return self._FAILURE
             return self._SUCCESS
 
@@ -2326,6 +2336,7 @@ class StructSDK:
             import importlib
 
             mod = importlib.import_module(module_path)
+            _filter_exporter_loggers()  # The module's own logger is new.
             mod.patch(self)  # type: ignore[attr-defined]
             _patched_integrations.add(lib_name)
             logger.info("Auto-instrumented: %s", lib_name)
@@ -2505,8 +2516,8 @@ class StructSDK:
                 worker = job.worker
             if worker is not None and worker is not threading.current_thread():
                 if not job.finished.wait(max(0, deadline - time.monotonic())):
-                    _debug("Struct SDK shutdown timed out after %.1fs (ingest may be unreachable)",
-                           self._shutdown_timeout_seconds)
+                    logger.debug("Struct SDK shutdown timed out after %.1fs (ingest may be unreachable)",
+                                 self._shutdown_timeout_seconds)
         for old in pending:
             with old.lock:
                 old_worker = old.worker
@@ -2532,24 +2543,24 @@ class StructSDK:
             try:
                 full_app.shutdown(max(0, int((deadline - time.monotonic()) * 1000)))
             except Exception:
-                _debug("Full-app shutdown failed", exc_info=True)
+                logger.debug("Full-app shutdown failed", exc_info=True)
         # The host can shut the global meter provider down itself, and a second
         # shutdown() logs a WARNING.
         if meter_provider is not None and not getattr(meter_provider, "_shutdown", False):
             try:
                 meter_provider.shutdown()
             except Exception:
-                _debug("MeterProvider shutdown failed", exc_info=True)
+                logger.debug("MeterProvider shutdown failed", exc_info=True)
         if logger_provider is not None:
             try:
                 logger_provider.shutdown()
             except Exception:
-                _debug("LoggerProvider shutdown failed", exc_info=True)
+                logger.debug("LoggerProvider shutdown failed", exc_info=True)
         if tracer_provider is not None:
             try:
                 tracer_provider.shutdown()
             except Exception:
-                _debug("TracerProvider shutdown failed", exc_info=True)
+                logger.debug("TracerProvider shutdown failed", exc_info=True)
 
 
 # ---------------------------------------------------------------------------

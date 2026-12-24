@@ -35,12 +35,13 @@ import threading
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from struct_sdk import _auto
-from struct_sdk.core import _SDK_VERSION, _contain_logged
+from struct_sdk.core import _SDK_VERSION, _contain_host_handlers, _contain_logged
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer, TracerProvider
 
 logger = logging.getLogger("struct_sdk.gcp")
+_contain_host_handlers(logger)
 
 # This integration's name in OTEL_PYTHON_DISABLED_INSTRUMENTATIONS.
 NAME = "gcp"

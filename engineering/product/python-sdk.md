@@ -66,17 +66,22 @@ Verified by: [test_full_app_mode.py](../../sdks/python/tests/test_full_app_mode.
 Contain telemetry failures at the instrumentation boundary. Log diagnostics at DEBUG, with the
 traceback on first failure at a site, so a repeated export fault cannot flood application logs.
 
-An application log handler or filter that raises while Struct queues or sends telemetry, collects
-metrics, polls its settings or shuts down must not lose telemetry, end a Struct thread or fail the
-application's call. That includes one that raises on what OpenTelemetry or urllib3 logs during that
-work. Elsewhere its error reaches the application as usual.
+Contain ordinary exceptions from the application's log handlers and filters on every message Struct
+logs, and on what OpenTelemetry or urllib3 logs while Struct sends telemetry, collects metrics, polls
+its settings or shuts down. They must not keep Struct from starting, lose telemetry, end a Struct
+thread or fail the application's call. Elsewhere they reach the application as usual. Let control
+exceptions such as `KeyboardInterrupt` and `SystemExit` through: a handler that raises `SystemExit`
+on a Struct thread still ends that thread.
 
-See the tests `test_safe_logs_debug_first_with_traceback_then_terse` and
+See the tests `test_safe_logs_debug_first_with_traceback_then_terse`,
+`test_a_log_handler_that_raises_does_not_cut_init_short` and
 `test_a_log_handler_that_raises_neither_fails_the_request_nor_stops_the_retry`.
 
 Verified by: [test_fault_isolation.py](../../sdks/python/tests/test_fault_isolation.py)
 
-Verified by: [test_export_retry.py](../../sdks/python/tests/test_export_retry.py)
+Verified by: [startup](../../sdks/python/tests/test_core.py)
+
+Verified by: [sending](../../sdks/python/tests/test_export_retry.py)
 
 ## SDK-PY-20 — Exit flushing is bounded by shutdown_timeout_seconds
 
