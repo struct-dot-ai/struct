@@ -56,6 +56,70 @@ fn a_recorded_422_is_compared_with_its_secrets_masked() {
 }
 
 #[test]
+fn a_recorded_422_still_reports_a_repeated_secret_and_every_other_difference() {
+    let problem = |secret: &str| {
+        json!({"detail": [{"type": "missing", "loc": ["body", "name"],
+        "msg": "Field required", "input": {"config": {"hmacSecret": secret}}}]})
+    };
+    let case = |source: &str, status: u16| -> Case {
+        serde_json::from_value(
+            json!({"name": "refuses", "route": "POST /api/x", "source": source,
+            "credential": "none", "request": {"method": "POST", "path": "/api/x"},
+            "response": {"status": status, "headers": {"content-type": "application/json"},
+            "json": problem("s3cret")}}),
+        )
+        .unwrap()
+    };
+    let answer = |status: u16, content_type: &'static str, body: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", HeaderValue::from_static(content_type));
+        Answer {
+            status,
+            headers,
+            body: body.to_string().into_bytes(),
+        }
+    };
+    let masked = problem(struct_api::validation::MASK);
+    let conforming = answer(422, "application/json", masked.clone());
+    assert_eq!(
+        compare(&case("recorded", 422), &conforming),
+        Vec::<String>::new()
+    );
+    let mut reworded = masked.clone();
+    reworded["detail"][0]["msg"] = json!("Field is required");
+    for (name, case, answer) in [
+        (
+            "an answer that repeats the secret",
+            case("recorded", 422),
+            answer(422, "application/json", problem("s3cret")),
+        ),
+        (
+            "another message",
+            case("recorded", 422),
+            answer(422, "application/json", reworded),
+        ),
+        (
+            "another status",
+            case("recorded", 422),
+            answer(400, "application/json", masked.clone()),
+        ),
+        (
+            "another content type",
+            case("recorded", 422),
+            answer(422, "text/plain", masked.clone()),
+        ),
+        (
+            "a recorded 400",
+            case("recorded", 400),
+            answer(400, "application/json", masked.clone()),
+        ),
+        ("a written 422", case("written", 422), conforming.clone()),
+    ] {
+        assert_eq!(compare(&case, &answer).len(), 1, "{name}");
+    }
+}
+
+#[test]
 fn the_scheduled_checks_crates_are_reached_through_this_one() {
     let _ = struct_api::struct_scrape::scrape::CLAIM_GAP;
     let _: Option<struct_api::struct_notify::Network> = None;
