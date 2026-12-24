@@ -159,6 +159,16 @@ See the test `tracer.startSpan throws — falls through to the original (no span
 
 Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.ts)
 
+A model provider's response belongs to the application, and its body can be read only once. Never read
+the body for telemetry, and don't ask the provider's promise for the answer before the application
+does. When the application takes the raw response or never uses the result, record the call without
+token counts.
+
+See the tests `lets responses.parse() read the body` and
+`hands over the raw response before its body arrives, unread`.
+
+Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
 ## SDK-TS-17 — A swallowed fault warns once per site, then logs at debug
 
 Warn on the first contained telemetry failure at each site and use debug thereafter. Repeated faults
