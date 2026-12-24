@@ -42,6 +42,7 @@ import {
 } from "../events.js";
 import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from "../genai-content.js";
 import { instrumentCall } from "../instrument.js";
+import { observeAnswer } from "../observe-answer.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
 import { getSharedRegistry } from "./weak-registry.js";
@@ -479,7 +480,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
     const storeSnapshot = snapshotStore();
 
     let finalized = false;
-    const finalize = (result: ResponseMessage | undefined, err: unknown) => {
+    const finalize = (
+      result: ResponseMessage | undefined,
+      err: unknown,
+      endTime?: number
+    ) => {
       if (finalized) return;
       finalized = true;
       runWithStore(storeSnapshot, () => {
@@ -511,7 +516,7 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           );
         }
         safe(
-          () => liveSpan.end(),
+          () => liveSpan.end(endTime),
           "anthropic.stream.span_end",
           internalLogger
         );
@@ -624,40 +629,33 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         // Anthropic's APIPromise exposes methods like `.withResponse()` /
         // `.asResponse()` that a native `Promise.resolve(...).then(...)` would
         // strip, breaking customer code only when instrumentation is enabled.
-        // Our observer registers synchronously here, before the caller can
-        // await, so instrumentRawStream mutates the same resolved object the
-        // caller receives, before they iterate it.
-        const thenable = stream as PromiseLike<unknown>;
-        const observerChain = thenable.then(
-          (raw) => {
-            // instrumentRawStream can itself throw at points outside its OWN
-            // internal try/catch (e.g. a hostile `Symbol.asyncIterator`
-            // getter, read before that internal guard) — this must not
-            // escape THIS onFulfilled callback: an uncaught throw here
-            // becomes an unhandled rejection on the promise `.then()`
-            // returns, even though the customer's original APIPromise
-            // resolved successfully — a successful request must never crash
-            // the host. Degrade: end the span with no telemetry and swallow.
-            try {
-              instrumentRawStream(raw);
-            } catch {
-              finalize(undefined, undefined);
-            }
+        // Our observer runs before the caller's own continuation, so
+        // instrumentRawStream mutates the same resolved object the caller
+        // receives, before they iterate it.
+        observeAnswer(
+          stream,
+          {
+            parsed: (raw) => {
+              // instrumentRawStream can itself throw at points outside its OWN
+              // internal try/catch (e.g. a hostile `Symbol.asyncIterator`
+              // getter, read before that internal guard). An uncaught throw
+              // here becomes an unhandled rejection, even though the
+              // customer's request succeeded. Degrade: end the span with no
+              // telemetry and swallow.
+              try {
+                instrumentRawStream(raw);
+              } catch {
+                finalize(undefined, undefined);
+              }
+            },
+            // The caller reads the raw response body itself, so the stream's
+            // end is out of sight: the span ends where the response arrived.
+            unseen: (endTime) => finalize(undefined, undefined, endTime),
+            failed: (err) => finalize(undefined, err),
           },
-          (err) => {
-            // Observe the rejection to finalize the span, but do NOT rethrow:
-            // this observer branch must never surface as an unhandled
-            // rejection. The original thenable still rejects to the caller
-            // independently.
-            finalize(undefined, err);
-          }
-        ) as PromiseLike<unknown> & { catch?: (onRejected: (e: unknown) => void) => unknown };
-        // Belt-and-suspenders: both branches above are already guarded to
-        // never throw/reject, so this derived promise should never reject —
-        // but chain a no-op `.catch` anyway so this internal observer chain
-        // can NEVER become an unhandled-rejection source, even under future
-        // edits to the branches above.
-        observerChain.catch?.(() => {});
+          "anthropic.stream",
+          internalLogger
+        );
         return stream;
       } else if (ee && typeof ee[Symbol.asyncIterator] === "function") {
         // Wrap the async iterator so each .next() runs inside the captured
