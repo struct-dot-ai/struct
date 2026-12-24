@@ -969,6 +969,10 @@ def _has_structured_body(item: Any) -> bool:
 # application data, and the native queue never redacts them, so neither does this path.
 # Attributes added by a host log processor still follow normal redaction rules.
 _HEALTH_EVENTS = frozenset({"struct.observations.health", "struct.observations.health.representative_id"})
+_HEALTH_DETAIL_FIELDS = frozenset({
+    "struct.observations.condition_key", "struct.observations.process_sequence",
+    "struct.observations.detail_code", "struct.observations.detail", "struct.observations.stream_id", "log.record.uid",
+})
 _HEALTH_FIELDS = frozenset(
     {
         "struct.observations." + name
@@ -993,13 +997,15 @@ class _ExportedLogRecord(_RedactedView):
     def attributes(self) -> Any:
         attributes = self._wrapped.attributes
         redacted = _redacted(attributes)
-        if (
-            redacted is attributes
-            or type(self._wrapped) is not _ObservationHealthLogRecord
-            or self._wrapped.event_name not in _HEALTH_EVENTS
-        ):
+        if redacted is attributes or type(self._wrapped) is not _ObservationHealthLogRecord:
             return redacted
-        return {key: attributes[key] if key in _HEALTH_FIELDS else value for key, value in redacted.items()}
+        if self._wrapped.event_name == "struct.observations.health.detail":
+            fields = _HEALTH_DETAIL_FIELDS
+        elif self._wrapped.event_name in _HEALTH_EVENTS:
+            fields = _HEALTH_FIELDS
+        else:
+            return redacted
+        return {key: attributes[key] if key in fields else value for key, value in redacted.items()}
 
     @property
     def body(self) -> Any:

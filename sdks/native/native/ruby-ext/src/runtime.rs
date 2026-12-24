@@ -268,27 +268,39 @@ impl Runtime {
         self.armed == struct_delivery_core::fork::generation()
     }
 
-    /// `routing(version, https)`: a new client for the batch URL. Over TLS, Ruby judges each
+    /// `routing(version, https, proxy = nil)`: a new client for the batch URL. Ruby resolves
+    /// the optional HTTP proxy before calling this method. Over TLS, Ruby judges each
     /// server chain (`trust_wait`, `trust_answer`) with Net::HTTP's own OpenSSL store and name
     /// check and its security level, so the native sender trusts no chain the Ruby sender would
     /// refuse; `https` false (a
     /// test's plain `http://` receiver) builds one without TLS. Building it with the VM lock held
     /// keeps `ureq`'s read of the environment from racing Ruby's writes to `ENV`. False when no
     /// client can be built.
-    fn routing(&self, version: Value, https: bool) -> bool {
-        let Some(version) = Integer::from_value(version).and_then(|v| v.to_u64().ok()) else {
+    fn routing(&self, args: &[Value]) -> bool {
+        let [version, https, proxy @ ..] = args else {
+            return false;
+        };
+        let Some(version) = Integer::from_value(*version).and_then(|v| v.to_u64().ok()) else {
             return false;
         };
         if !self.live() {
             return false;
         }
+        let proxy = match proxy {
+            [] => None,
+            [value] if value.is_nil() => None,
+            [value] => match string(*value) {
+                Some(url) if url.starts_with("http://") => Some(url),
+                _ => return false,
+            },
+            _ => return false,
+        };
         let routing = http::Routing {
-            proxy: None,
-            ca_files: Vec::new(),
-            ca_dirs: Vec::new(),
+            proxy,
+            ..Default::default()
         };
         contain(|| {
-            let client = if https {
+            let client = if https.to_bool() {
                 routing.host_trusted_client(Arc::clone(&self.trust), USER_AGENT)
             } else {
                 routing.client(Vec::new(), false, USER_AGENT)
@@ -635,6 +647,8 @@ impl Runtime {
         }
         let _ = hash.aset("compact_encoding_bytes", rb_self.encodings.held());
         if let Ok(delivery) = contain(|| rb_self.delivery.stats()) {
+            #[cfg(feature = "test-surface")]
+            let _ = hash.aset("delivery.acceptance_unknown", delivery.acceptance_unknown);
             for (key, value) in delivery.counters {
                 let _ = hash.aset(format!("delivery.{key}"), value);
             }
@@ -880,7 +894,7 @@ pub(crate) fn define(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     let runtime = module.define_class("Runtime", ruby.class_object())?;
     runtime.undef_default_alloc_func();
     runtime.define_singleton_method("create", magnus::function!(Runtime::create, 4))?;
-    runtime.define_method("routing", magnus::method!(Runtime::routing, 2))?;
+    runtime.define_method("routing", magnus::method!(Runtime::routing, -1))?;
     runtime.define_method("trust_wait", magnus::method!(Runtime::trust_wait, 1))?;
     runtime.define_method("trust_answer", magnus::method!(Runtime::trust_answer, 2))?;
     runtime.define_method(

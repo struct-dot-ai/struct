@@ -89,10 +89,14 @@ pub fn no_names() -> Arc<Names> {
     Arc::clone(NONE.get_or_init(|| Arc::new(Names::default())))
 }
 
+/// A fixed reason code and explanation safe for health, unlike local discovery prose.
+pub type TargetDetail = (&'static str, &'static str);
+
 #[derive(Clone, Debug)]
 pub struct Facts {
     pub state: State,
     pub detail: Option<String>,
+    pub target_detail: Option<TargetDetail>,
     pub names: Arc<Names>,
     pub kind: Option<&'static str>,
     pub qualname: Option<String>,
@@ -113,6 +117,7 @@ impl Facts {
         Self {
             state,
             detail,
+            target_detail: None,
             names: no_names(),
             kind: None,
             qualname: None,
@@ -385,6 +390,7 @@ pub struct Candidate {
     pub code: Option<&'static str>,
     /// Prose for a person, never a contract.
     pub detail: Option<String>,
+    pub target_detail: Option<TargetDetail>,
 }
 
 /// `selected`, `pending`, `unavailable`, `stopped` or `no_offered_version`.
@@ -436,7 +442,12 @@ impl Prover for NoProver {
     }
 }
 
-type Checked = (Candidacy, Option<&'static str>, Option<String>);
+type Checked = (
+    Candidacy,
+    Option<&'static str>,
+    Option<String>,
+    Option<TargetDetail>,
+);
 
 fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
     if !interior {
@@ -451,6 +462,7 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                 Some(format!(
                     "execution point `{point}` needs source proof, which this release doesn't have"
                 )),
+                None,
             );
         }
     }
@@ -460,6 +472,7 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                 Candidacy::Pending,
                 Some("pending_import"),
                 facts.detail.clone(),
+                None,
             )
         }
         State::Ambiguous => {
@@ -467,6 +480,7 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                 Candidacy::Incompatible,
                 Some("operation_ambiguous"),
                 facts.detail.clone(),
+                facts.target_detail,
             )
         }
         State::Unsupported => {
@@ -474,6 +488,7 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                 Candidacy::Incompatible,
                 Some("unsupported_capability"),
                 facts.detail.clone(),
+                facts.target_detail,
             )
         }
         State::Fault => {
@@ -481,6 +496,7 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                 Candidacy::Incompatible,
                 Some("install_failed"),
                 facts.detail.clone(),
+                None,
             )
         }
         State::Function => {}
@@ -512,15 +528,17 @@ fn check(needs: &Requirements, facts: &Facts, interior: bool) -> Checked {
                      can't be checked",
                     needs.symbol
                 )),
+                None,
             );
         }
         return (
             Candidacy::Incompatible,
             Some("parameter_not_found"),
             Some(format!("`{}` has no {kind} `{missing}`", needs.symbol)),
+            None,
         );
     }
-    (Candidacy::Selected, None, None)
+    (Candidacy::Selected, None, None, None)
 }
 
 fn is_interior(point: &str) -> bool {
@@ -575,6 +593,7 @@ pub fn select_for_runtime(
     for (index, version) in versions.iter().enumerate() {
         // The caller's capability check, once per readable version.
         let refusal = version.as_ref().ok().and_then(|_| capable(index).err());
+        let mut target_detail = None;
         let (state, code, detail, target) = match version {
             Err(Unreadable) => (
                 Candidacy::Incompatible,
@@ -609,7 +628,8 @@ pub fn select_for_runtime(
                 let needs = &version.needs;
                 let target = facts(&needs.module, &needs.symbol);
                 let interior = needs.points.iter().any(|point| is_interior(point));
-                let (mut state, mut code, mut detail) = check(needs, &target, interior);
+                let (mut state, mut code, mut detail, diagnostic) = check(needs, &target, interior);
+                target_detail = diagnostic;
                 let mut target = Some(target);
                 if state == Candidacy::Selected && interior {
                     let facts = target.as_ref();
@@ -662,6 +682,7 @@ pub fn select_for_runtime(
             state,
             code,
             detail,
+            target_detail,
         });
         if state == Candidacy::Selected {
             candidates.extend(
@@ -670,6 +691,7 @@ pub fn select_for_runtime(
                     state: Candidacy::NotConsidered,
                     code: None,
                     detail: None,
+                    target_detail: None,
                 }),
             );
             return Report {

@@ -583,6 +583,8 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
             observationId: 'refunds.broken',
             reason: 'incompatible',
             code: 'parameter_not_found',
+            detailCode: 'missing_argument',
+            detail: 'No order_id argument is available because this target is implemented in native code. Watch the calling Python function instead.',
             processSequence: 3,
             overflowCount: 0,
             lastSeenAt: '2026-11-19T19:58:00Z',
@@ -612,6 +614,7 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
   assert.match(textRes.stdout, /configuration_forbidden/);
   assert.match(textRes.stdout, /refunds\.settled\.count/);
   assert.match(textRes.stdout, /incompatible\/parameter_not_found/);
+  assert.ok(textRes.stdout.includes(`missing_argument: ${payload.observations[1].healthIssues[0].detail}`));
   assert.match(textRes.stdout, /SDK health reports exceeded/);
   assert.match(textRes.stdout, /Results truncated/);
 
@@ -680,7 +683,8 @@ test('preview starts a counting copy for --for and preview-status reads its coun
       matchesPerSecond: 20, processes: 2 }], complete: true, notes: [],
     processes: [{ serviceName: 'checkout', instanceId: 'pod-a', matches: 900, matchesPerSecond: 10, windowSeconds: 90,
       lastCollectionAt: '2026-11-24T10:01:30Z' }],
-    unavailable: [{ streamId: 'stream-1', observationId: 'slow', reason: 'refused', code: 'capacity' }] };
+    unavailable: [{ streamId: 'stream-1', observationId: 'slow', reason: 'refused', code: 'capacity',
+      detailCode: 'hook_limit', detail: 'No hook slots left' }] };
   routes({
     [`POST ${prefix}/drafts/draft-1/preview`]: () => ({ body: preview }),
     [`GET ${prefix}/previews/preview-draft-1-1`]: () => ({ body: status }),
@@ -696,6 +700,7 @@ test('preview starts a counting copy for --for and preview-status reads its coun
     assert.equal((await run(['preview', 'draft-1', '--for', bad])).data.error.code, 'invalid_duration');
   }
   const text = await run(['preview-status', 'preview-draft-1-1'], { json: false });
+  assert.match(text.stdout, /hook_limit: No hook slots left/);
   assert.equal(text.code, 0, text.stderr);
   assert.match(text.stdout, /Counting: 2 process\(es\) reporting; not final until 2026-11-24T10:10:00Z/);
   assert.match(text.stdout, /Process checkout pod-a: 10\.00\/s, 900 matches over 90s, last collection 2026-11-24T10:01:30Z/);

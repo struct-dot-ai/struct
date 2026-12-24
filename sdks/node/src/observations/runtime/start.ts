@@ -14,6 +14,8 @@ import type { StartObservationsOptions } from './index.js';
 import { append, ownData, saved } from './primordials.js';
 import { ObservationsRuntime } from './runtime.js';
 
+export { HealthLogProcessor } from '../../health-logs.js';
+
 /**
  * The active span context through the app's OpenTelemetry API, for each event's trace fields. It
  * is returned as is: the host validates it without running any of its code.

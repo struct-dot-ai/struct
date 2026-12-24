@@ -945,7 +945,7 @@ def check_encoding() -> None:
         require(vector["encoding_id"] == hashlib.sha256(text.encode("utf-8")).hexdigest(), f"{name}: encoding ID")
 
 
-WIRE_FORMAT2_VECTORS = ("events.json", "health.json", "invalid.json", "spans-and-metric-points.json")
+WIRE_FORMAT2_VECTORS = ("events.json", "health-detail.json", "health.json", "invalid.json", "spans-and-metric-points.json")
 WIRE_FORMAT2_KEYS = [
     "batch_hex", "definitions", "description", "entries", "header", "otlp_logs_requests_hex", "records", "traces",
 ]
@@ -993,7 +993,8 @@ def check_wire_format2() -> None:
                 require(case["refused"] in ("batch", "record 0"), f"{name}: {case['name']}: refused")
             continue
         builtins = vector.get("builtin_definitions", [])
-        expected_keys = sorted(WIRE_FORMAT2_KEYS + (["builtin_definitions"] if name == "health.json" else []))
+        health = name in ("health.json", "health-detail.json")
+        expected_keys = sorted(WIRE_FORMAT2_KEYS + (["builtin_definitions"] if health else []))
         require(sorted(vector) == expected_keys, f"{name}: keys")
         batch_hex(vector["batch_hex"], name)
         ids = {}
