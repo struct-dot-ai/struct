@@ -16,10 +16,14 @@ of the shared groups, where every other full-app test would show this hint.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -40,7 +44,7 @@ HINT = (
 )
 
 
-def _run(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> subprocess.CompletedProcess[str]:
+def _command(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> tuple[list[str], dict[str, str]]:
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("OTEL_", "STRUCT_", "DJANGO_", "DD_"))}
     env.update(_QUIET_THIRD_PARTY_IMPORTS)
@@ -56,6 +60,11 @@ def _run(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> subproces
         command = [os.path.join(os.path.dirname(sys.executable), "opentelemetry-instrument"), *command]
     else:
         env.update(STRUCT_IN_CODE="1", STRUCT_ENDPOINT=receiver.endpoint)
+    return command, env
+
+
+def _run(receiver: _OtlpReceiver, *, zero_code: bool, **extra: str) -> subprocess.CompletedProcess[str]:
+    command, env = _command(receiver, zero_code=zero_code, **extra)
     try:
         # From the app's directory, as Django apps start: opentelemetry-instrument puts it on the path.
         return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, cwd=APP.parent)
@@ -83,6 +92,68 @@ def test_settings_the_app_names_after_struct_starts_are_kept(zero_code: bool, lo
     assert len([line for line in lines if line.endswith(HINT)]) == 1
     assert result.stderr.count("Struct records no Django spans") == 1
     assert "INFO:struct_sdk.auto:Auto-instrumented: django" not in lines
+
+
+@pytest.mark.parametrize(("option", "hints"), [("", 0), ("--noreload", 1)], ids=["reload", "noreload"])
+@pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
+def test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced(
+    zero_code: bool, option: str, hints: int, tmp_path: Path
+) -> None:
+    # With reload, the server's first process starts a second one to answer requests. That one gets
+    # the variable the app has set by then.
+    receiver = _OtlpReceiver()
+    command, env = _command(receiver, zero_code=zero_code)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{free.getsockname()[1]}"
+    with (tmp_path / "console.txt").open("w+") as console:
+        server = subprocess.Popen([*command, "runserver", address, *option.split()], env=env, cwd=APP.parent,
+                                  stdout=console, stderr=console, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    request = http.client.HTTPConnection(address, timeout=10)
+                    request.request("GET", "/hello")
+                    body = request.getresponse().read()
+                    break
+                except OSError:
+                    assert server.poll() is None and time.monotonic() < deadline
+                    time.sleep(0.1)
+            while not hints and not _django_spans(receiver) and time.monotonic() < deadline:
+                time.sleep(0.1)
+        finally:
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGTERM)
+                server.wait(30)
+            receiver.server.shutdown()
+        console.seek(0)
+        shown = console.read()
+    assert body == b"hello from django"
+    assert _django_spans(receiver) == ([] if hints else ["GET hello"])
+    assert shown.count("Struct records no Django spans") == hints
+
+
+@pytest.mark.parametrize(
+    ("arguments", "env", "second_process_serves"),
+    [
+        ("runserver_plus", {}, True),
+        ("runserver_plus --noreload", {}, False),
+        ("runserver_plus", {"WERKZEUG_RUN_MAIN": "true"}, False),
+        ("migrate", {}, False),
+    ],
+)
+def test_the_first_process_of_a_reloading_server_is_known_by_its_command(
+    monkeypatch: pytest.MonkeyPatch, arguments: str, env: dict[str, str], second_process_serves: bool
+) -> None:
+    from struct_sdk import _auto
+
+    monkeypatch.setattr(sys, "argv", ["manage.py", *arguments.split()])
+    for name in ("RUN_MAIN", "WERKZEUG_RUN_MAIN"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert _auto._django_serves_from_a_second_process() is second_process_serves
 
 
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])

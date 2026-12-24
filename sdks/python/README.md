@@ -814,9 +814,11 @@ call `django.conf.settings.configure()` before `init()`. Django's generated
 placed above that line or a zero-code start. With neither, from the next release
 Struct leaves Django untraced so the app keeps its own settings, and shows one
 `UserWarning` per process. Setting the variable after `init()` does not turn
-Django tracing on; restart the process with it set. If Django is installed but
-the app doesn't use it, add `django` to `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS`
-to stop the warning.
+Django tracing on; restart the process with it set. `manage.py runserver` with
+auto-reload is traced without the variable and shows no warning, because the
+process that answers requests gets it from the one that started it. If Django is
+installed but the app doesn't use it, add `django` to
+`OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` to stop the warning.
 
 | Signal | Coverage |
 |---|---|

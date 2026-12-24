@@ -707,7 +707,8 @@ def _instrument_one(
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
     if entry_point.name == "django" and _django_settings_missing():
-        warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning)
+        if not _django_serves_from_a_second_process():
+            warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning)
         return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())
@@ -746,6 +747,17 @@ def _django_settings_missing() -> bool:
         return False
     conf = sys.modules.get("django.conf")
     return conf is None or not conf.settings.configured
+
+
+def _django_serves_from_a_second_process() -> bool:
+    """Whether this is the first process of an auto-reloading development server, Django's own or
+    django-extensions'. It answers no requests. It starts a second process that does, and Struct
+    traces Django there, because manage.py has named the settings module by then."""
+    return (
+        not {"runserver", "runserver_plus"}.isdisjoint(sys.argv)
+        and "--noreload" not in sys.argv
+        and "true" not in (os.environ.get("RUN_MAIN"), os.environ.get("WERKZEUG_RUN_MAIN"))
+    )
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:

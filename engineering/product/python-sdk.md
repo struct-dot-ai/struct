@@ -109,11 +109,14 @@ Leave `django` off while `DJANGO_SETTINGS_MODULE` is unset and Django's settings
 OpenTelemetry's instrumentor would then configure Django with empty settings, and every request
 would fail. Show one `UserWarning` per process that says to set the variable in the process
 environment before the app starts, and how an app that doesn't use Django turns the warning off.
-Struct usually starts before the app sets up logging, when a log record would reach no one. A
+Struct usually starts before the app sets up logging, when a log record would reach no one. Show no
+warning in the first process of an auto-reloading `runserver` or `runserver_plus`. It answers no
+requests, and Struct traces the process it starts to answer them, which gets the variable from it. A
 failing check, or a warning raised as an error, skips only `django` and logs at DEBUG.
 
 See the tests `test_instrumentation_options_disable_a_library`,
 `test_settings_the_app_names_after_struct_starts_are_kept`,
+`test_the_development_server_shows_the_hint_only_if_its_requests_go_untraced`,
 `test_a_hint_raised_as_an_error_skips_only_django_and_never_breaks_init` and
 `test_settings_configured_in_code_before_init_get_django_spans`.
 

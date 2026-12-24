@@ -1,7 +1,8 @@
 """A Django app for test_django_settings.py that names its settings module itself, as Django's
 generated manage.py and wsgi.py do: os.environ.setdefault("DJANGO_SETTINGS_MODULE", ...) runs only
 once the app starts, after a zero-code start or an early struct.init() already ran. It serves one
-request and prints its status and body as JSON. This module is also the settings module.
+request and prints its status and body as JSON, or hands arguments such as runserver to Django as
+manage.py does. This module is also the settings module.
 
 STRUCT_IN_CODE=1 calls struct.init() first; STRUCT_CONFIGURE_SETTINGS=1 instead configures the
 settings with settings.configure() before that, leaves DJANGO_SETTINGS_MODULE unset and also
@@ -81,6 +82,10 @@ def main() -> None:
         )
     if not configure:
         os.environ.setdefault("DJANGO_SETTINGS_MODULE", "django_settings_app")
+    if len(sys.argv) > 1:
+        from django.core.management import execute_from_command_line
+
+        return execute_from_command_line(sys.argv)
     import django
     from django.test import Client
 
