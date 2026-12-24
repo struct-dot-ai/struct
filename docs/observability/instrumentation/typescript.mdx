@@ -758,8 +758,9 @@ When an event can't be kept or delivered, the SDK drops it and counts it. `struc
 | Code | What happened | What to do |
 | --- | --- | --- |
 | `queue_full` | Events came faster than they could leave. Usually one loop captured thousands of them without a pause, and Node can't send until the loop ends | Pause inside the loop, for example with `await setImmediate()` from `node:timers/promises` every few hundred items. Or capture less, with a `when` condition or fewer fields |
-| `retry_budget` | Struct could not be reached or kept answering with an error for 60 seconds after a batch was first sent, or it asked for a longer wait than the time left | Check the network path and the ingest endpoint |
+| `retry_budget` | The SDK retried a batch for up to 60 seconds, but Struct could not be reached or kept answering with an error. Or Struct asked for a longer wait than the time left | Check the network path and the ingest endpoint |
 | `rejected` | Struct refused the batch | Check the key and the ingest endpoint |
+| `encode_failed` | The SDK could not pack a batch, which should not happen | [Open an issue](https://github.com/struct-dot-ai/struct/issues) with your SDK version |
 | `shutdown_abandoned` | The app stopped with events still unsent. Its time ran out (5 seconds for `struct.shutdown()`, 2 at natural exit) or the last request failed | Give it more time, for example `await struct.shutdown(10_000)`, and check the network path and the ingest endpoint |
 
 To see how many were lost, read the SDK's own count. It is each process's running total, by the same codes. It arrives with the next batch, so it leaves out what an app loses as it shuts down:
