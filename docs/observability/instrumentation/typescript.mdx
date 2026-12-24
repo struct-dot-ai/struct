@@ -753,7 +753,7 @@ struct.init({
 
 Capturing an event never waits for the network. Starting in `0.5.7`, the SDK sends a batch as soon as 512 events are waiting and sends the rest once a second. If Struct is slow or can't be reached, events wait in memory and go in larger batches once it answers. That memory is limited: up to 8 MiB of events that are not packed yet, and up to 64 packed batches or 32 MiB.
 
-When an event can't be kept or delivered, the SDK drops it and counts it. `struct observations verify` then shows the Observation as `unhealthy` with the reason `capacity_rejected`. In a running app, this clears five minutes after the last loss. Once the app has stopped, it stays for as long as `--since` reaches back to the loss. The code says why:
+When an event can't be kept or delivered, the SDK drops it and counts it. `struct observations verify` then shows the Observation as `unhealthy` with the reason `capacity_rejected`, and the code says why. In a running app, this clears five minutes after the last loss. Once the app has stopped, it stays for as long as `--since` reaches back to the loss. If the app stops while Struct can't be reached, this report can't arrive either, so the loss doesn't show.
 
 | Code | What happened | What to do |
 | --- | --- | --- |
