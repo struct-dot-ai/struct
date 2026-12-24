@@ -269,6 +269,23 @@ impl Seed for ClickHouseSeed {
         self.logs(&rows).await;
     }
 
+    async fn refuse(&self, target: (String, String, String), reason: &str, at: DateTime<Utc>) {
+        let (service, environment, id) = target;
+        self.logs(&[log(
+            at,
+            &service,
+            &environment,
+            "struct.observations.health",
+            &format!(
+                "'struct.observations.stream_id', 's1', 'struct.observations.condition_key', \
+                 'bind:{id}', 'struct.observations.observation_id', '{id}', \
+                 'struct.observations.reason', '{reason}', \
+                 'struct.observations.process_sequence', '1'"
+            ),
+        )])
+        .await;
+    }
+
     async fn held_running(&self) -> usize {
         let held = format!(
             "SELECT count() AS n FROM system.processes WHERE query LIKE '%held read in {}%' \
@@ -344,6 +361,14 @@ async fn a_read_running_at_the_budget_end_answers_502_before_the_routes_504() {
 async fn the_last_of_501_observations_is_found_across_pages_and_publications() {
     let (env, postgres, telemetry) = stores("reads_many", SERVER_LIMIT).await;
     the_last_of_501_observations_and_publications_between_pages(&env).await;
+    finish(env, postgres, telemetry).await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL and ClickHouse"]
+async fn a_baseline_awaiting_code_is_told_from_its_live_status() {
+    let (env, postgres, telemetry) = stores("reads_awaiting", SERVER_LIMIT).await;
+    a_baseline_awaiting_code_says_so_beside_its_status(&env).await;
     finish(env, postgres, telemetry).await;
 }
 

@@ -866,6 +866,10 @@ function healthDetail(issue: { reason: string; detailCode?: string; detail?: str
     : '';
 }
 
+function expectationText(item: { observationId: string; activationExpectation?: string }): string {
+  return item.activationExpectation ? plainText(item.activationExpectation) : '-';
+}
+
 export async function verifyObservationsCommand(id: string, options: VerifyOptions): Promise<void> {
   checkId(id);
   const windowSeconds = options.since !== undefined ? sinceSeconds(options.since) : 3600;
@@ -962,13 +966,14 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
     lines.push(
       '',
       table([
-        ['OBSERVATION', 'STATUS', 'TRACES', 'LOGS', 'METRICS', 'LAST SEEN', 'HEALTH'],
+        ['OBSERVATION', 'STATUS', 'EXPECTATION', 'TRACES', 'LOGS', 'METRICS', 'LAST SEEN', 'HEALTH'],
         ...observations.map((item) => {
           const seen = (item.metricsSeen ?? []).map(plainText).join(', ');
           const metricsCol = `${seen || '-'}${item.metricsTruncated ? ' (+ unchecked)' : ''}`;
           return [
             plainText(item.observationId),
             item.status,
+            expectationText(item),
             String(item.traceCount ?? 0),
             String(item.logCount ?? 0),
             metricsCol,
@@ -983,6 +988,11 @@ export async function verifyObservationsCommand(id: string, options: VerifyOptio
         }),
       ])
     );
+    if (observations.some((item) => expectationText(item) === 'awaiting_code')) {
+      lines.push(
+        'awaiting_code: published for code that may not be deployed yet, so target_pending is expected until it is. STATUS and HEALTH still show what SDKs report now. After rollout, verify fresh values, then clear the [awaiting-code] line.'
+      );
+    }
   } else {
     lines.push('No observations in this scope.');
   }

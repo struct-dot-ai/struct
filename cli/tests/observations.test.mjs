@@ -207,9 +207,11 @@ test('the publish receipt runs an explicit read that compares head and fresh evi
   assert.deepEqual(publicationComparison.observations.map(row => row.lastTraceOrLogAfterPublication), [true, false, false, null]);
 
   live.scope.headRevision = 3;
+  live.observations[0].activationExpectation = 'awaiting_code';
   live.since = '2026-11-19T20:58:00.123101+01:00';
   const superseded = await run(argv.slice(2, -1));
   assert.equal(superseded.data.publicationComparison.matchesHead, false);
+  assert.equal(superseded.data.observations[0].activationExpectation, 'awaiting_code');
   assert.equal(superseded.data.publicationComparison.windowStartsAfterPublication, true);
   const text = await run(argv.slice(2, -1), { json: false });
   assert.match(text.stdout, /head changed/);
@@ -571,6 +573,7 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
         observationId: 'refunds.broken',
         enabled: true,
         status: 'unhealthy',
+        activationExpectation: 'awaiting_code',
         traceCount: 0,
         logCount: 0,
         metricsSeen: [],
@@ -611,12 +614,22 @@ test('verify reads live delivery, artifact readiness, metricsSeen, health issues
   assert.equal(textRes.code, 0, textRes.stderr);
   assert.match(textRes.stdout, /Artifact: ready/);
   assert.match(textRes.stdout, /Process health issues:/);
+  assert.match(textRes.stdout, /refunds\.broken\s+unhealthy\s+awaiting_code/);
+  assert.match(textRes.stdout, /refunds\.settled\s+delivering\s+-/);
+  assert.match(textRes.stdout, /awaiting_code: published for code that may not be deployed yet, so target_pending is expected/);
   assert.match(textRes.stdout, /configuration_forbidden/);
   assert.match(textRes.stdout, /refunds\.settled\.count/);
   assert.match(textRes.stdout, /incompatible\/parameter_not_found/);
   assert.ok(textRes.stdout.includes(`missing_argument: ${payload.observations[1].healthIssues[0].detail}`));
   assert.match(textRes.stdout, /SDK health reports exceeded/);
   assert.match(textRes.stdout, /Results truncated/);
+
+  // Without the expectation, as an older server answers.
+  delete payload.observations[1].activationExpectation;
+  const older = await run(['verify', 'scope-1', '--since', '2h', '--observation', 'refunds.settled'], { json: false });
+  assert.equal(older.code, 0, older.stderr);
+  assert.match(older.stdout, /refunds\.broken\s+unhealthy\s+-\s/);
+  assert.doesNotMatch(older.stdout, /current_code|awaiting_code|undefined/);
 
   // 429 rate-limit preserves retryAfterSeconds metadata alongside diagnostics.
   server.state.envTokens = { 'at-test': 't-acme' };
