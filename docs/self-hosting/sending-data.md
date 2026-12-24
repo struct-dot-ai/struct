@@ -264,9 +264,10 @@ To load this server's Observations, an application needs:
   address as `endpoint`, unless telemetry has a port of its own (`STRUCT_INGEST_PORT`). With your
   own `endpoint` and no API address, the SDK loads no Observations. `struct observations verify`
   then shows `not_configured` for Python, but only `no_data_yet` for Node.js.
-- **A key that can read the configuration.** An [ingest key](keys.md#ingest-keys) can, unless its
-  grants leave out the service. A signed API key needs `observations:read` as well as
-  `telemetry:write`: see [Choose what the SDK can read](keys.md#choose-what-the-sdk-can-read).
+- **A key that can read the configuration.** An [ingest key](keys.md#ingest-keys) can. A signed API
+  key needs `observations:read` as well as `telemetry:write`. If the key has grants, one of them
+  must match both the application's service and its environment: see
+  [Choose what the SDK can read](keys.md#choose-what-the-sdk-can-read).
 - **What its SDK needs on any Struct server.** For Python, a
   [supported interpreter](../observability/instrumentation/python.mdx#observations-options). For
   Node.js, a start command or build step that
