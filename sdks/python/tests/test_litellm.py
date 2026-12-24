@@ -1179,6 +1179,51 @@ def test_a_post_without_a_calling_frame_goes_out(
     assert _spans(span_exporter) == []
 
 
+@pytest.mark.parametrize("fault", [RuntimeError, SystemExit])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_request_goes_out_once_when_struct_cannot_see_who_sends_it(
+    openai_patch_on_this_sdk: Any,
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    asynchronous: bool,
+    fault: type[BaseException],
+) -> None:
+    """An app's audit hook can refuse ``sys._getframe()``."""
+    import struct_sdk.openai as struct_openai
+
+    def refuse() -> Any:
+        raise fault("no access to frames")
+
+    def send(client: Any, path: Optional[str]) -> Any:
+        request = {"model": "gpt-4.1-mini", "messages": _MESSAGES}
+        if path is None:
+            return client.chat.completions.create(**request)
+        return client.post(path, cast_to=object, body=request)
+
+    async def asend(client: Any, path: Optional[str]) -> Any:
+        return await send(client, path)
+
+    def run(api: _OpenAI, path: Optional[str]) -> Any:
+        return asyncio.run(asend(api.aclient(), path)) if asynchronous else send(api.client(), path)
+
+    caplog.set_level(logging.DEBUG)
+    make_sdk()
+    monkeypatch.setattr(struct_openai, "sys", types.SimpleNamespace(_getframe=refuse))
+    for path in (None, "/chat/completions", "/embeddings"):
+        api, refusing = _OpenAI(), _OpenAI(status_code=429)
+        answer = run(api, path)
+        assert (answer.id if path is None else answer["id"]) == "chatcmpl-1"
+        with pytest.raises(openai.RateLimitError):
+            run(refusing, path)
+        assert (len(api.requests), len(refusing.requests)) == (1, 1)
+
+    # create() is recorded whoever calls it.
+    assert [s.attributes.get("error.type") for s in _spans(span_exporter)] == [None, "RateLimitError"]
+    assert _loud_records(caplog) == []
+
+
 def test_unpatching_openai_restores_the_clients_post(openai_patch_on_this_sdk: Any, make_sdk: Any) -> None:
     from openai._base_client import AsyncAPIClient, SyncAPIClient
 

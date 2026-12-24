@@ -111,6 +111,7 @@ from opentelemetry.trace import StatusCode
 from struct_sdk._genai_content import (
     _MAX_FIELD_SIZE,
     _contain,
+    _log_contained,
     detect_provider_from_resource,
     drive_instrumented_call,
     drive_instrumented_call_async,
@@ -745,7 +746,7 @@ def _wrap_post(
     if is_async:
         @functools.wraps(original)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not _is_litellm_chat(sys._getframe().f_back, args, kwargs):
+            if not _is_litellm_chat(args, kwargs):
                 return await original(*args, **kwargs)
             return await drive_instrumented_call_async(
                 lambda: _post_common(original, args, kwargs, tracer, sdk, otel_logger),
@@ -755,7 +756,7 @@ def _wrap_post(
     else:
         @functools.wraps(original)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not _is_litellm_chat(sys._getframe().f_back, args, kwargs):
+            if not _is_litellm_chat(args, kwargs):
                 return original(*args, **kwargs)
             return drive_instrumented_call(
                 lambda: _post_common(original, args, kwargs, tracer, sdk, otel_logger),
@@ -768,14 +769,21 @@ def _wrap_post(
     return wrapper
 
 
-def _is_litellm_chat(caller: Any, args: tuple, kwargs: dict) -> bool:
-    """Whether ``caller``, the frame that called ``post(client, path, ...)``, is
-    LiteLLM's code sending a chat completion. A greenlet's first frame has no
-    caller."""
-    module = caller.f_globals.get("__name__") if caller is not None else None
-    if not isinstance(module, str) or module.split(".")[0] != "litellm":
+def _is_litellm_chat(args: tuple, kwargs: dict) -> bool:
+    """Whether LiteLLM's code called ``_wrap_post``'s wrapper, this function's
+    caller, to send a chat completion. The app can refuse access to frames with an
+    audit hook: its request then goes out untraced."""
+    try:
+        wrapper = sys._getframe().f_back
+        # A greenlet's first frame has no caller.
+        caller = wrapper.f_back if wrapper is not None else None
+        module = caller.f_globals.get("__name__") if caller is not None else None
+        if not isinstance(module, str) or module.split(".")[0] != "litellm":
+            return False
+        return (args[1] if len(args) > 1 else kwargs.get("path")) == "/chat/completions"
+    except BaseException:  # noqa: BLE001 — the host's request must always go out
+        _log_contained("openai.chat.post.caller")
         return False
-    return (args[1] if len(args) > 1 else kwargs.get("path")) == "/chat/completions"
 
 
 def _post_common(
