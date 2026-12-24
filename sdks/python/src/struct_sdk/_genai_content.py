@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
-from struct_sdk.core import _contain_logged, _record_span_error, _span_error_description
+from struct_sdk.core import _contain_logged, _record_span_error, _span_error_description, _suppressed
 
 logger = logging.getLogger("struct_sdk._genai_content")
 
@@ -336,8 +336,10 @@ def guarded_client_span(
 
 
 def _log_contained(site: str) -> None:
+    """``_contain``'s report, for a fault caught inline: call it from the
+    ``except`` block. Only the first fault per site carries a traceback."""
     try:
-        logger.debug("telemetry self-fault contained at %s", site, exc_info=True)
+        _suppressed(site)
     except BaseException:  # noqa: BLE001 — containment is the contract here
         pass
 
@@ -428,21 +430,24 @@ async def drive_instrumented_call_async(
 # Instrumentation scopes of frameworks whose own inference and tool spans own
 # the calls under them (their own OpenTelemetry, enabled by the host).
 AG2_SCOPE = "opentelemetry.instrumentation.ag2"
+ADK_SCOPE = "gcp.vertex.agent"
 _FRAMEWORK_SCOPES: tuple[str, ...] = (AG2_SCOPE,)
 _INFERENCE_OPERATIONS = ("chat", "text_completion", "generate_content")
 
 
-def framework_owns_current_span(operations: tuple[str, ...] = _INFERENCE_OPERATIONS) -> bool:
+def framework_owns_current_span(
+    operations: tuple[str, ...] = _INFERENCE_OPERATIONS, scopes: tuple[str, ...] = _FRAMEWORK_SCOPES,
+) -> bool:
     """A recording span of one of ``operations`` from a framework's own
-    instrumentation (``_FRAMEWORK_SCOPES``) is current: it owns this call, so
-    Struct's span for it would be a duplicate. Never raises."""
+    instrumentation (``scopes``) is current: it owns this call, so Struct's
+    span for it would be a duplicate. Never raises."""
     try:
         span = trace.get_current_span()
         if not span.is_recording():
             return False
         scope = getattr(getattr(span, "instrumentation_scope", None), "name", None)
         operation = (getattr(span, "attributes", None) or {}).get("gen_ai.operation.name")
-        return scope in _FRAMEWORK_SCOPES and operation in operations
+        return scope in scopes and operation in operations
     except Exception:  # noqa: BLE001
         return False
 
