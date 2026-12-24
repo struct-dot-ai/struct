@@ -155,10 +155,6 @@ Verified by: [anthropic-stream.test.ts](../../sdks/node/test/integrations/anthro
 Execute the application callback exactly once. Even if span creation fails, return the original
 value or propagate the same application exception. Retrying the callback could repeat side effects.
 
-See the test `tracer.startSpan throws — falls through to the original (no span)`.
-
-Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.ts)
-
 A model provider's response belongs to the application, and its body can be read only once. Never read
 the body for telemetry, and don't ask the provider's promise for the answer before the application
 does. When the application takes the raw response or never uses the result, record the call without
@@ -168,6 +164,10 @@ See the tests `lets responses.parse() read the body` and
 `hands over the raw response before its body arrives, unread`.
 
 Verified by: [raw-responses.test.ts](../../sdks/node/test/integrations/raw-responses.test.ts)
+
+See the test `tracer.startSpan throws — falls through to the original (no span)`.
+
+Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.ts)
 
 ## SDK-TS-17 — A swallowed fault warns once per site, then logs at debug
 
