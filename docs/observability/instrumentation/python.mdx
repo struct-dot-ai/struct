@@ -186,7 +186,7 @@ struct.init(
 
 To correct a query, add `span.name != 'anthropic.messages.create'`. That also leaves out calls that Struct doesn't trace, such as `messages.parse()`.
 
-**Don't use this filter where Datadog traces Anthropic, or where Struct's AI tracing is [turned off](#disable-genai-auto-instrumentation).** Struct then gets only the package's record of each call, so the filter would hide every Anthropic call.
+**Don't use this filter where Datadog traces Anthropic, or where Struct's AI tracing is [turned off](#disable-genai-auto-instrumentation).** Struct then gets at most the package's record of each call, so the filter would hide every Anthropic call.
 
 ## Running next to Datadog (ddtrace)
 
@@ -208,9 +208,9 @@ struct.init(
 
 When Struct leaves ddtrace's logs or metrics uncopied, it logs one INFO line on the `struct_sdk.auto` logger that names them and this setting.
 
-**FastAPI.** FastAPI 0.142 and later also sends OpenTelemetry spans of its own, so Struct still records your web requests next to Datadog. Logs written during those requests then link to FastAPI's spans in Struct instead of to Datadog's.
+**FastAPI.** FastAPI 0.142 and later also sends OpenTelemetry spans of its own. With ddtrace's defaults they reach Struct, so Struct still records your web requests next to Datadog, and logs written during those requests link to FastAPI's spans instead of to Datadog's. With `DD_TRACE_OTEL_ENABLED=true`, FastAPI's spans go to Datadog instead. Struct then records none of those requests, and the logs link to Datadog's trace.
 
-**AI calls.** When Datadog traces your AI library, for example OpenAI, Struct records no spans for those calls. The Anthropic SDK 1.14 and later sends a span of its own for each call, with its model and token counts, and that one still reaches Struct. To have Struct record AI calls itself, choose one of these:
+**AI calls.** When Datadog traces your AI library, for example OpenAI, Struct records no spans for those calls. The Anthropic SDK 1.14 and later sends a span of its own for each call, with its model and token counts. With ddtrace's defaults that one still reaches Struct, and with `DD_TRACE_OTEL_ENABLED=true` it goes to Datadog instead. To have Struct record AI calls itself, choose one of these:
 
 - Turn off Datadog's tracing for that library, for example with `DD_TRACE_OPENAI_ENABLED=false`. Datadog then no longer records those calls.
 - Pass `auto_instrument=False` to `struct.init()`. Struct then sends only AI calls, and Datadog still records them too.
