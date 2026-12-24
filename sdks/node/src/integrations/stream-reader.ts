@@ -9,6 +9,9 @@ export interface ReaderMethods {
   throw?: Read;
 }
 
+/** Gets a reader's own methods and returns the ones that take their place. */
+type Wrap = (own: ReaderMethods) => ReaderMethods;
+
 const METHODS = ["next", "return", "throw"] as const;
 
 /** What a call put on a reader, and the methods it replaced. */
@@ -23,7 +26,7 @@ const changes = new WeakMap<object, Change>();
 let changesMade = 0;
 
 /**
- * Lets Struct follow the readers that one call's stream hands out through `open`. `wrap` gets the
+ * Lets Struct follow the readers that a stream hands out through `open`. `wrap` gets the
  * package's own `next`, `return` and `throw`, and what it returns takes their place on the reader.
  * The app keeps the package's reader, so whatever else that reader offers still works: looping
  * over the rest after a `next()` by hand, `await using`, and anything a newer version adds.
@@ -32,7 +35,7 @@ let changesMade = 0;
  * stand-in that has them and inherits everything else. A stand-in goes straight to the package's
  * own methods, so a read passes through one layer, however many calls had the reader before.
  */
-export function followReaders<T>(open: () => T, wrap: (own: ReaderMethods) => ReaderMethods): () => T {
+export function followReaders<T>(open: () => T, wrap: Wrap): () => T {
   const call = {};
   return () => {
     const madeBefore = changesMade;
@@ -41,8 +44,8 @@ export function followReaders<T>(open: () => T, wrap: (own: ReaderMethods) => Re
     const change = changes.get(reader);
     // A stream may hand out the same reader again: LangChain's stream is its own reader.
     if (change?.call === call) return reader;
-    // A change made while `open` ran comes from another call that got this same stream. It stays,
-    // so that both calls are recorded.
+    // A change made while `open` ran comes from another call, whose stream this one gets its reader
+    // from. It stays, so that both calls are recorded.
     const earlier = change && change.order <= madeBefore ? change : undefined;
     try {
       const own = {} as ReaderMethods;
@@ -64,6 +67,29 @@ export function followReaders<T>(open: () => T, wrap: (own: ReaderMethods) => Re
     }
     return reader;
   };
+}
+
+/** A call that follows a stream until it `isOver`. */
+interface Call {
+  wrap: Wrap;
+  isOver: () => boolean;
+}
+
+/** What each opener Struct put on a stream replaced, and the calls that follow that stream. */
+const openers = new WeakMap<object, { own: () => AsyncIterator<unknown>; calls: Call[] }>();
+
+/**
+ * Lets a call follow every reader the app opens on `stream`. A package may return one stream for
+ * several calls. Those that are over come off it, and the others stay, so that each is recorded.
+ */
+export function followStream(stream: AsyncIterable<unknown>, isOver: () => boolean, wrap: Wrap): void {
+  const open = stream[Symbol.asyncIterator];
+  const { own, calls: earlier } = openers.get(open) ?? { own: open.bind(stream), calls: [] };
+  const calls = [...earlier.filter((call) => !call.isOver()), { wrap, isOver }];
+  // The newest call goes innermost, so that the package reads in its context.
+  const opener = followReaders(own, (methods) => calls.reduceRight((inner, call) => call.wrap(inner), methods));
+  stream[Symbol.asyncIterator] = opener;
+  openers.set(opener, { own, calls });
 }
 
 /** Puts every one of `methods` on `reader`, or leaves it as it was and returns false. */

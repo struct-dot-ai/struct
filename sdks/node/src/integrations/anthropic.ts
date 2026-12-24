@@ -44,7 +44,7 @@ import { propagateUserPromptToParent as sharedPropagateUserPromptToParent } from
 import { instrumentCall } from "../instrument.js";
 import { loadCopies, loadOptionalCopies } from "./load.js";
 import { createOwnershipSlot } from "./shared-ownership.js";
-import { followReaders, readInStore } from "./stream-reader.js";
+import { followStream, readInStore } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 import {
   GEN_AI,
@@ -490,9 +490,11 @@ export function wrapStream(original: StreamMethod): StreamMethod {
       }
     };
     let finalized = false;
+    let ignoreAbort: (() => void) | undefined;
     const finalize = (result: ResponseMessage | undefined, err: unknown) => {
       if (finalized) return;
       finalized = true;
+      safe(() => ignoreAbort?.(), "anthropic.stream.ignore_abort", internalLogger);
       runWithStore(storeSnapshot, () => {
         if (err) {
           if (Object.keys(usage).length > 0) {
@@ -783,6 +785,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
           };
           if (sig.aborted) onAbort();
           else sig.addEventListener("abort", onAbort, { once: true });
+          // Another call may get this stream, and its signal would keep this one in memory.
+          ignoreAbort = () => sig.removeEventListener("abort", onAbort);
         }
       } catch {
         // Swallow — no abort-driven finalize wiring for this stream, but
@@ -794,9 +798,8 @@ export function wrapStream(original: StreamMethod): StreamMethod {
         model?: string;
         stopReason?: string;
       } = {};
-      const originalIter = it[Symbol.asyncIterator]!.bind(it);
       try {
-        it[Symbol.asyncIterator] = followReaders(originalIter, (inner) => {
+        followStream(it as AsyncIterable<unknown>, () => finalized, (inner) => {
           return {
             next: () =>
               runWithStore(storeSnapshot, () => {

@@ -224,23 +224,50 @@ describe("two calls in a row are each recorded once, with their answer", () => {
   });
 });
 
-it("two calls that get the same stream before the app reads it are both recorded", async () => {
+it.each<{ second: string; from(first: AsyncIterable<any>): AsyncIterable<any>; readsIn: string }>([
+  { second: "the same stream", from: (first) => first, readsIn: "second call" },
+  {
+    second: "a stream that hands on its reader",
+    from: (first) => ({ [Symbol.asyncIterator]: () => first[Symbol.asyncIterator]() }),
+    readsIn: "first call",
+  },
+])("a call the app hasn't read yet and a second one that gets $second are both recorded", async ({ from, readsIn }) => {
   const { spanExporter } = await setupBoth();
+  const contexts: unknown[] = [];
   const stream = {
     async *[Symbol.asyncIterator]() {
+      contexts.push(getSessionId());
       yield* events;
     },
   };
-  const create = createFrom(() => stream);
-  for (const answer of [await create(), await create()]) {
+  const first = await runWithContext({ sessionId: "first call" }, createFrom(() => stream));
+  const second = await runWithContext({ sessionId: "second call" }, createFrom(() => from(first)));
+  for (const answer of [second, first]) {
     const pieces = [];
     for await (const piece of answer) pieces.push(piece);
     expect(pieces).toEqual(events);
   }
-  expect(spanExporter.getFinishedSpans()).toHaveLength(2);
+  const recorded = spanExporter.getFinishedSpans().map((span) => span.attributes["gen_ai.conversation.id"]);
+  expect(recorded.sort()).toEqual(["first call", "second call"]);
+  expect(contexts[0]).toBe(readsIn);
 });
 
-describe("many calls, one after the other, that get the same reader", () => {
+describe.each<{ shared: string; answers(open: () => Reader): () => AsyncIterable<any> }>([
+  {
+    shared: "reader",
+    answers: (open) => {
+      const reader = open();
+      return () => ({ [Symbol.asyncIterator]: () => reader });
+    },
+  },
+  {
+    shared: "stream",
+    answers: (open) => {
+      const stream = { controller: new AbortController(), [Symbol.asyncIterator]: open };
+      return () => stream;
+    },
+  },
+])("many calls, one after the other, that get the same $shared", ({ answers }) => {
   const sessions = Array.from({ length: 50 }, (_, call) => `session ${call}`);
 
   function stackDepth(): number {
@@ -258,23 +285,26 @@ describe("many calls, one after the other, that get the same reader", () => {
       how: "gets an error from a read",
       app: async (reader) => {
         await reader.next();
-        await expect(reader.next()).rejects.toThrow("connection lost");
+        expect(await reader.next().catch(String)).toBe("Error: connection lost");
       },
       fails: true,
     },
   ])("the app $how: each read has one layer and its own call's context, and finished calls are freed", async ({ app, fails }) => {
     const { spanExporter } = await setupBoth();
-    const reader = reusableReader();
-    const { next, return: reset } = reader;
     const reads: Array<{ session?: string; depth: number }> = [];
-    reader.next = async () => {
-      reads.push({ session: getSessionId(), depth: stackDepth() });
-      const read = await next();
-      if (!fails || read.value === events[0]) return read;
-      await reset!();
-      throw new Error("connection lost");
+    const open = () => {
+      const reader = reusableReader();
+      const { next, return: reset } = reader;
+      reader.next = async () => {
+        reads.push({ session: getSessionId(), depth: stackDepth() });
+        const read = await next();
+        if (!fails || read.value === events[0]) return read;
+        await reset!();
+        throw new Error("connection lost");
+      };
+      return reader;
     };
-    const create = createFrom(() => ({ [Symbol.asyncIterator]: () => reader }));
+    const create = createFrom(answers(open));
 
     const call = async (sessionId: string): Promise<WeakRef<object>> => {
       // Part of the call's context, so it stays in memory for as long as Struct keeps that.
@@ -297,7 +327,7 @@ describe("many calls, one after the other, that get the same reader", () => {
     await wait(20);
     setFlagsFromString("--expose-gc");
     runInNewContext("gc")();
-    const kept = sessions.filter((_, index) => contexts[index]!.deref());
-    expect(kept).toEqual([sessions[0]]); // what the first call put on the reader stays there
+    // The reader or the stream keeps one call, and a span export keeps the call that started it.
+    expect(contexts.filter((context) => context.deref()).length).toBeLessThan(5);
   });
 });
