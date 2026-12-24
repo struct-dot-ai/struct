@@ -51,6 +51,7 @@ import {
   bindProviderExportIdentity,
   buildLogExporter,
   buildSpanExporter,
+  closeableExports,
   normalizeExportIdentity,
 } from "./exporters.js";
 import {
@@ -654,6 +655,8 @@ export class StructSDK {
   private _initialized = false;
   private _tracerProvider: NodeTracerProvider | undefined;
   private _loggerProvider: LoggerProvider | undefined;
+  private _closeSpanExports?: () => void;
+  private _closeLogExports?: () => void;
   private _spanFanout: FanoutSpanProcessor | undefined;
   private _logFanout: FanoutLogRecordProcessor | undefined;
   private _ingestKey = "";
@@ -791,6 +794,7 @@ export class StructSDK {
         const spanProcessor = new BatchSpanProcessor(spanExporter, { ...BATCH_SETTINGS });
 
         this._spanFanout = new FanoutSpanProcessor();
+        this._closeSpanExports = closeableExports(spanExporter);
         this._tracerProvider = new NodeTracerProvider({
           resource: privateResource!,
           spanProcessors: [
@@ -904,6 +908,8 @@ export class StructSDK {
       this._initialized = false;
       this._tracerProvider = undefined;
       this._loggerProvider = undefined;
+      this._closeSpanExports = undefined;
+      this._closeLogExports = undefined;
       this._spanFanout = undefined;
       this._logFanout = undefined;
       this._appTracerProvider = undefined;
@@ -1009,6 +1015,7 @@ export class StructSDK {
    */
   private _buildPrivateLogs(target: { endpoint: string; ingestKey: string }, resource: ReturnType<typeof resourceFromAttributes>): Array<() => void> {
     const logExporter = buildLogExporter(target, this._internalLogger);
+    this._closeLogExports = closeableExports(logExporter);
     const startup = peekNodeStart();
     if (startup?.sdk === this) startup.exporters.push(logExporter);
     const logProcessor = new GatedLogRecordProcessor(
@@ -1116,8 +1123,8 @@ export class StructSDK {
    * Shut down the SDK and flush pending telemetry.
    *
    * Returns within `timeoutMs` (default: SDK init's `shutdownTimeoutMs`,
-   * fallback 5000ms). If the ingest endpoint is unreachable, in-flight
-   * telemetry may be dropped — the trade-off vs. blocking process exit.
+   * fallback 5000ms). At the deadline, cancel SDK-owned span and log exports
+   * and their retries. Undelivered telemetry may be dropped.
    *
    * The application owns shutdown: `init()` installs no `beforeExit` or
    * signal hooks. Call `await struct.flush()` (the SDK keeps running) or
@@ -1201,6 +1208,8 @@ export class StructSDK {
     }
 
     if (timedOut || result === "timeout") {
+      if (this._closeLogExports) safe(this._closeLogExports, "shutdown.logs", this._internalLogger);
+      if (this._closeSpanExports) safe(this._closeSpanExports, "shutdown.spans", this._internalLogger);
       // DEBUG-only: atexit context is noisy enough; a WARN here would
       // clutter user stderr for a fault we already handled.
       this._internalLogger.debug(

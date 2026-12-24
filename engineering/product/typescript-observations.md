@@ -199,6 +199,15 @@ Verified by: [runtime-readers.test.ts](../../sdks/node/test/observations/runtime
 
 ## SDK-TS-57 — Bounded delivery and process lifetime
 
+Apply [the same proxy settings as ordinary telemetry](../../sdks/node/README.md#company-proxies)
+to configuration and artifact reads and to recorded batches. Failed polls can report
+`configuration_unavailable`; capture stops when the last configuration expires.
+Polling continues and a successful refresh can report `recovered`. Delivery counts
+dropped batches in `X-Struct-Delivery` on subsequent polls. A proxy outage may also
+prevent those reports from arriving. Dropped batches aren't replayed.
+
+Verified by: [routing tests](../../sdks/node/test/network-routing.test.ts)
+
 Limit delivery to 64 batches and 32 MiB including compression jobs. Start each 60-second budget at
 first send. Honor Retry-After across flushes. An awaited flush keeps the process alive only through
 completion or its deadline and stop releases outstanding holds.
@@ -235,6 +244,8 @@ again during capture could dispatch into application code.
 See the test `the runtime calls built-ins only through the primordials module`.
 
 Verified by: [primordials.test.ts](../../sdks/node/test/observations/primordials.test.ts)
+
+Verified by: [network setup and cancellation](../../sdks/node/test/tunnel.test.ts)
 
 ## SDK-TS-61 — Tampering with built-ins is out of scope
 

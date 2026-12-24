@@ -9,7 +9,7 @@ import { isHexId } from './core/codec.js';
 import type { TraceContextReader } from './core/core.js';
 import { snapshotRedaction } from './core/redaction.js';
 import { processStreamId } from './health.js';
-import { nodeHttp } from './http.js';
+import { observationTransport } from './http.js';
 import type { StartObservationsOptions } from './index.js';
 import { append, ownData, saved } from './primordials.js';
 import { ObservationsRuntime } from './runtime.js';
@@ -82,7 +82,7 @@ export function startRuntime(options: StartObservationsOptions, apiUrl: string):
     traceContext: options.readObservationTraceContext === undefined
       ? options.traceContext ?? activeTraceContext
       : hostTraceContext(options.readObservationTraceContext),
-    send: options.send ?? nodeHttp,
+    send: options.send ?? observationTransport(apiUrl, options.endpoint, options.env),
     clocks: options.clocks,
     intervalMs: options.intervalMs,
     random: options.random,
