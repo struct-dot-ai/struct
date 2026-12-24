@@ -18,6 +18,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { observationsNodeSupported } from '../../src/observations/runtime/index.js';
 
 const packageDir = fileURLToPath(new URL('../..', import.meta.url));
+const supported = observationsNodeSupported(process.versions.node);
 const copy = realpathSync(mkdtempSync(path.join(tmpdir(), 'struct-obs-traced-')));
 
 function newestMtime(dir: string): number {
@@ -44,7 +45,7 @@ const started = Boolean(globalThis[Symbol.for('struct.observations.runtime/1')]?
 Promise.resolve(struct.shutdown(1000)).finally(() => console.log(JSON.stringify({ started })));
 `;
 
-it.runIf(observationsNodeSupported(process.versions.node)).each(['esm', 'commonjs'] as const)('a traced copy of the %s build starts Observations', async (dialect) => {
+it.runIf(supported).each(['esm', 'commonjs'] as const)('a traced copy of the %s build starts Observations', async (dialect) => {
   const entry = path.join('dist', dialect, 'index.js');
   const { metafile } = await build({
     absWorkingDir: packageDir,
