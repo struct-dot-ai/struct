@@ -324,19 +324,20 @@ def _contained_method(original: Any, name: str, fallback: Any) -> Any:
 
 
 def _contained_run_end_attributes(original: Any) -> Any:
-    """The run span's closing attributes serialize the run's ``metadata`` with no
-    guarded settings method on the way; a value whose ``repr`` raises would fail a
-    run that succeeded. Contained only for runs on Struct's settings: drop the
-    metadata, then everything, before letting telemetry reach the host."""
+    """pydantic-ai builds the run span's closing attributes (token totals, history, metadata)
+    after the agent's work is done, and an error there marks the run as failed. On Struct's
+    settings it only leaves those attributes out.
+
+    The method is private and its arguments change between releases (2.77.0 added
+    ``new_messages``), so they are passed on as they come. An app's own settings get the
+    original call, uncontained: an error added here would replace the run's result."""
 
     @functools.wraps(original)
-    def run_span_end_attributes(self: Any, ctx: Any, message_history: Any, metadata: Any) -> Any:
+    def run_span_end_attributes(self: Any, *args: Any, **kwargs: Any) -> Any:
         if not _is_struct_settings(self):
-            return original(self, ctx, message_history, metadata)
+            return original(self, *args, **kwargs)
         attributes: list[Any] = []
-        _contain(lambda: attributes.append(original(self, ctx, message_history, metadata)), "pydantic_ai.run_end")
-        if not attributes and metadata is not None:
-            _contain(lambda: attributes.append(original(self, ctx, message_history, None)), "pydantic_ai.run_end")
+        _contain(lambda: attributes.append(original(self, *args, **kwargs)), "pydantic_ai.run_end")
         return attributes[0] if attributes else {}
 
     return _mark(run_span_end_attributes, original)

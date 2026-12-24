@@ -1684,6 +1684,123 @@ async def test_outcome_cleanup_preserves_identity_chain_and_single_call(
     assert calls == 1
 
 
+async def _streamed(agent: Agent) -> Any:
+    async with agent.run_stream("Weather in Paris?") as result:
+        return await result.get_output()
+
+
+def _streamed_sync(agent: Agent) -> Any:
+    with agent.run_stream_sync("Weather in Paris?") as result:
+        return result.get_output()
+
+
+async def _streamed_events(agent: Agent) -> Any:
+    async with agent.run_stream_events("Weather in Paris?") as events:
+        return [event async for event in events][-1].result.output
+
+
+async def _iterated(agent: Agent) -> Any:
+    async with agent.iter("Weather in Paris?") as run:
+        async for _ in run:
+            pass
+    return run.result.output
+
+
+_WAYS_TO_RUN: dict[str, Any] = {
+    "run": lambda agent: asyncio.run(agent.run("Weather in Paris?")).output,
+    "run_sync": lambda agent: agent.run_sync("Weather in Paris?").output,
+    "run_stream": lambda agent: asyncio.run(_streamed(agent)),
+    "run_stream_sync": _streamed_sync,
+    "run_stream_events": lambda agent: asyncio.run(_streamed_events(agent)),
+    "iter": lambda agent: asyncio.run(_iterated(agent)),
+}
+
+
+@pytest.fixture(params=["struct_traces", "the_app_traces"])
+def new_run_end_argument(
+    request: pytest.FixtureRequest, make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> _InMemorySpanExporter:
+    """pydantic-ai calls its private run-end method with an argument Struct has never seen, as
+    it did from 2.77.0, on Struct's settings or on the app's own. Returns where the run's spans go."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from pydantic_ai.capabilities.instrumentation import Instrumentation
+    from pydantic_ai.models.instrumented import InstrumentationSettings
+
+    make_sdk()
+    installed = Instrumentation._run_span_end_attributes.__struct_original__
+    wrapped = struct_pai._contained_run_end_attributes(lambda self, new, *args: installed(self, *args))
+    monkeypatch.setattr(Instrumentation, "_run_span_end_attributes", lambda self, *args: wrapped(self, "new", *args))
+    if request.param == "struct_traces":
+        return span_exporter
+    own, provider = _InMemorySpanExporter(), TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(own))
+    Agent.instrument_all(InstrumentationSettings(tracer_provider=provider))
+    return own
+
+
+@pytest.mark.parametrize("way", _WAYS_TO_RUN)
+def test_a_new_run_end_argument_keeps_the_answer_the_status_and_the_totals(
+    new_run_end_argument: _InMemorySpanExporter, way: str
+) -> None:
+    assert _WAYS_TO_RUN[way](_weather_agent()) == "Rainy in Paris."
+
+    run = _one(new_run_end_argument, "invoke_agent assistant")
+    assert run.status.status_code != StatusCode.ERROR
+    assert "error.type" not in run.attributes
+    chats = _named(new_run_end_argument, "chat ")
+    assert len(chats) == 2
+    for tokens in ("input_tokens", "output_tokens"):
+        total = sum(chat.attributes[f"gen_ai.usage.{tokens}"] for chat in chats)
+        assert run.attributes[f"gen_ai.aggregated_usage.{tokens}"] == total > 0
+
+
+@pytest.mark.parametrize("way", _WAYS_TO_RUN)
+def test_a_new_run_end_argument_keeps_a_failed_runs_own_error(
+    new_run_end_argument: _InMemorySpanExporter, way: str
+) -> None:
+    class StationOffline(Exception):
+        pass
+
+    error = StationOffline("no reading")
+    agent = Agent(_weather_model(), name="assistant")
+
+    @agent.tool_plain
+    def get_weather(city: str) -> str:
+        raise error
+
+    with pytest.raises(StationOffline) as raised:
+        _WAYS_TO_RUN[way](agent)
+
+    assert raised.value is error
+    run = _one(new_run_end_argument, "invoke_agent assistant")
+    assert run.status.status_code == StatusCode.ERROR
+    [recorded] = [event for event in run.events if event.name == "exception"]
+    assert recorded.attributes["exception.type"].endswith("StationOffline")
+    assert run.attributes.get("error.type") in ("StationOffline", None)  # pydantic-ai's own spans may lack it
+    [chat] = _named(new_run_end_argument, "chat ")
+    for tokens in ("input_tokens", "output_tokens"):
+        assert run.attributes[f"gen_ai.aggregated_usage.{tokens}"] == chat.attributes[f"gen_ai.usage.{tokens}"] > 0
+
+
+@pytest.mark.asyncio
+async def test_a_failing_run_end_method_costs_the_closing_attributes_and_nothing_else(
+    make_sdk: Any, span_exporter: _InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic_ai.capabilities.instrumentation import Instrumentation
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise SystemExit("telemetry bug")
+
+    make_sdk()
+    monkeypatch.setattr(Instrumentation, "_run_span_end_attributes", struct_pai._contained_run_end_attributes(broken))
+    result = await _weather_agent().run("Weather in Paris?")
+
+    assert result.output == "Rainy in Paris."
+    run = _one(span_exporter, "invoke_agent assistant")
+    assert run.status.status_code != StatusCode.ERROR
+    assert "gen_ai.aggregated_usage.input_tokens" not in run.attributes
+
+
 @pytest.mark.asyncio
 async def test_cancelling_a_run_is_never_contained(make_sdk: Any) -> None:
     make_sdk(ContentCaptureMode.SPAN_ONLY)
