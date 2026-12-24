@@ -799,12 +799,27 @@ app = fastapi.FastAPI()  # resolve the class after init()
 ```
 
 Framework instrumentors replace the framework's class when `init()` runs, so
-an app class bound earlier stays uninstrumented: `from fastapi import FastAPI`
-above `struct.init()` keeps the original class. Import framework classes after
-`init()`, or reference them through the module as above. For an app created
-before `init()`, call the contrib instrumentor directly (for example
+they miss a class your app imported earlier: with `from flask import Flask`
+above `struct.init()`, the app sends no server spans. Import framework classes
+after `init()`, or reference them through the module as above. For an app
+created before `init()`, call the contrib instrumentor directly (for example
 `FastAPIInstrumentor.instrument_app(app)`). In pre-fork servers, run
 `init()` in each worker, as described above.
+
+FastAPI 0.142.0 and later traces itself when the contrib instrumentor isn't on
+the app, for example because the class was imported or the app created before
+`init()`, or because you turned `fastapi` off. Struct then receives FastAPI's own
+spans and metrics. A request has one span for itself and one each for resolving
+dependencies, running the endpoint and serializing the response. Names follow
+newer OpenTelemetry conventions, such as `http.request.method` instead of
+`http.method`, and `http.server.request.duration` in seconds instead of
+`http.server.duration` in milliseconds.
+
+`instrumentation_options["fastapi"]`, including `excluded_urls`, has no effect on
+FastAPI's own telemetry. Configure it on the app instead:
+`FastAPI(telemetry={"operation_spans": False})` keeps only the request span, and
+`FastAPI(telemetry={"tracing": False, "metrics": False, "logs": False})` turns
+it off.
 
 Django's instrumentor reads the app's settings when `init()` turns it on. Set
 `DJANGO_SETTINGS_MODULE` in the process environment before the app starts, for
