@@ -81,6 +81,17 @@ Verified by: [module layout and binding tests](../../cli/tests/check-node-layout
 
 Verified by: [Python binding tests](../../cli/tests/check-python.test.mjs)
 
+## CLI-73 — Show author intent beside live delivery
+
+In either mode, `struct observations verify` prints the server's `activationExpectation` in
+an `EXPECTATION` column after `STATUS`. Print a dash when the server leaves it out. Never
+derive a value or let it change the status, summary, health reasons or exit code. When a row
+is `awaiting_code`, say below the table that `target_pending` is expected until the code ships,
+and to verify fresh values after rollout before clearing the marker. With `--json`, pass the
+server's field through and add none of its own.
+
+Verified by: [expectations beside status and health](../../cli/tests/observations.test.mjs#verify%20reads%20live%20delivery,%20artifact%20readiness,%20metricsSeen,%20health%20issues,%20truncation,%20and%20observability%20gating)
+
 ## CLI-MODE-1 — Show only commands the selected installation supports
 
 Both modes offer doctor, telemetry, monitors, notification groups, keys, Observations, docs and
@@ -129,6 +140,29 @@ See `same origin, separate Cloud and self-hosted credentials, dispatch, override
 `copied sessions are rejected before use or removal, even within a mode`.
 
 Verified by: [profile isolation](../../cli/tests/profiles.test.mjs)
+
+## CLI-PROFILE-3 — Keep printed commands on the selected server
+
+Every `struct` command the CLI prints while it runs must reach the server that run used, even
+from a fresh shell. This covers results, notices, errors and commands inside `--json`. Name the
+selected profile, or the mode and address when no profile is saved. With the default Cloud
+profile, print plain `struct`. Never include a key or token, so a run that used `STRUCT_TOKEN`
+needs it again. Leave out an address that is not a valid origin because it can hold a password.
+
+When the server sends a complete command, such as `cliCommand` or `connectCommand`, change only
+its start. Leave sentences the server wrote alone, even when they name a command. Help and guides
+keep the commands they were written with.
+
+See `selectedCommand`, `every command printed while the CLI runs takes its start from the selected server`,
+`a printed next step, run as printed in a fresh shell, reaches the server it came from`,
+`commands inside --json, run as given in a fresh shell, reach the server they came from` and
+`printed commands stay plain on Struct Cloud and never repeat an unusable address`.
+
+Verified by: [the shared start of a command](../../cli/src/config/target.ts)
+
+Verified by: [source check for commands written by hand](../../cli/tests/printed-commands.test.mjs)
+
+Verified by: [requests each server received](../../cli/tests/profiles.test.mjs)
 
 ## CLI-5 — Use the environment token only for its intended target
 

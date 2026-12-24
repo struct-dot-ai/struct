@@ -31,6 +31,7 @@ import {
   usageError,
 } from '../cli/runtime.js';
 import { promptSecret } from '../cli/secrets.js';
+import { selectedCommand } from '../config/target.js';
 import type { Credential, Operation } from '../observability/edition.js';
 import { callWithKey, resolveKey } from './session.js';
 
@@ -80,7 +81,7 @@ async function memberId(user: string, credential: Credential): Promise<string> {
   if (USER_ID.test(user)) return user;
   if (!EMAIL.test(user.trim())) {
     throw usageError(
-      'Name the person by user id (user_…) or email address. Run `struct members list` to see them.'
+      `Name the person by user id (user_…) or email address. Run \`${selectedCommand()} members list\` to see them.`
     );
   }
   const wanted = user.trim().toLowerCase();
@@ -153,7 +154,7 @@ export async function setupAdminCommand(options: SetupAdminOptions): Promise<voi
     `Made ${plainText(session.user.email)} the first admin. Sign in to the web app with this email and password.`
   );
   info(
-    'The administrator key still works for the API and this CLI. Keep it in a secret store; with it you can reset any password (`struct members reset-password`).'
+    `The administrator key still works for the API and this CLI. Keep it in a secret store; with it you can reset any password (\`${selectedCommand()} members reset-password\`).`
   );
 }
 
@@ -164,7 +165,9 @@ export async function membersListCommand(): Promise<void> {
     return;
   }
   if (!members.length) {
-    info('No accounts yet. Make the first admin with `struct setup admin --email <address>`.');
+    info(
+      `No accounts yet. Make the first admin with \`${selectedCommand()} setup admin --email <address>\`.`
+    );
     return;
   }
   result(null, members.map(row).join('\n'));
@@ -172,18 +175,23 @@ export async function membersListCommand(): Promise<void> {
 
 export async function membersInviteCommand(email: string, options: { role: MemberRole }) {
   const address = email.trim();
-  if (!EMAIL.test(address)) throw usageError('Give the email address to invite, such as alex@example.com.');
+  if (!EMAIL.test(address))
+    throw usageError('Give the email address to invite, such as alex@example.com.');
   const invitation = await call<Invitation>('POST', '/members/invitations', {
     email: address,
     role: options.role,
   })(await resolveKey());
-  printLink(invitation, `Invited ${plainText(invitation.email)} as ${invitation.role} (${invitation.id}).`);
+  printLink(
+    invitation,
+    `Invited ${plainText(invitation.email)} as ${invitation.role} (${invitation.id}).`
+  );
 }
 
 export async function membersInvitesListCommand(): Promise<void> {
-  const page = await call<{ invitations: Invitation[] }>('GET', '/members/invitations')(
-    await resolveKey()
-  );
+  const page = await call<{ invitations: Invitation[] }>(
+    'GET',
+    '/members/invitations'
+  )(await resolveKey());
   const lines = page.invitations.map((invitation) =>
     [
       invitation.id,
@@ -198,13 +206,18 @@ export async function membersInvitesListCommand(): Promise<void> {
 
 export async function membersInvitesRevokeCommand(id: string): Promise<void> {
   if (!INVITATION_ID.test(id)) {
-    throw usageError('That is not an invitation id. Run `struct members invites list` to find one.');
+    throw usageError(
+      `That is not an invitation id. Run \`${selectedCommand()} members invites list\` to find one.`
+    );
   }
   const invitation = await call<Invitation>(
     'DELETE',
     `/members/invitations/${encodeURIComponent(id)}`
   )(await resolveKey());
-  result(invitation, `Revoked the invitation for ${plainText(invitation.email)}. Its link no longer works.`);
+  result(
+    invitation,
+    `Revoked the invitation for ${plainText(invitation.email)}. Its link no longer works.`
+  );
 }
 
 export async function membersSetRoleCommand(user: string, role: MemberRole): Promise<void> {
@@ -213,7 +226,10 @@ export async function membersSetRoleCommand(user: string, role: MemberRole): Pro
   const member = await call<Member>('PATCH', `/members/${encodeURIComponent(userId)}`, { role })(
     credential
   );
-  result(member, `${plainText(member.email)} is now ${member.role === 'admin' ? 'an admin' : 'a member'}.`);
+  result(
+    member,
+    `${plainText(member.email)} is now ${member.role === 'admin' ? 'an admin' : 'a member'}.`
+  );
 }
 
 export async function membersRemoveCommand(user: string, options: { yes?: boolean }) {
@@ -269,7 +285,9 @@ Run it logged in with the administrator key. It works only while the server has 
 
   const members = program
     .command('members')
-    .description('List the people who sign in to this Struct; invite them, change roles, remove them')
+    .description(
+      'List the people who sign in to this Struct; invite them, change roles, remove them'
+    )
     .addHelpText(
       'after',
       `
@@ -288,7 +306,9 @@ Name a person by user id (user_…, from \`struct members list --json\`) or emai
     .description('Invite someone by email; prints the link they join with')
     .argument('<email>', 'their email address')
     .addOption(
-      new Option('--role <role>', 'the role they get on joining').choices(MEMBER_ROLES).makeOptionMandatory()
+      new Option('--role <role>', 'the role they get on joining')
+        .choices(MEMBER_ROLES)
+        .makeOptionMandatory()
     )
     .action(async (email: string, options: { role: MemberRole }) => {
       await membersInviteCommand(email, options);
@@ -325,7 +345,9 @@ Name a person by user id (user_…, from \`struct members list --json\`) or emai
     });
   members
     .command('reset-password')
-    .description('Make a one-time link that sets a new password; their sessions end when it is used')
+    .description(
+      'Make a one-time link that sets a new password; their sessions end when it is used'
+    )
     .argument('<user>', 'user id (user_…) or email address')
     .action(async (user: string) => {
       await membersResetPasswordCommand(user);

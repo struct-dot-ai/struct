@@ -60,6 +60,11 @@ handles and let Node exit naturally to drain both pipelines. Calling
 `await struct.shutdown()` drains only SDK-owned telemetry. Calling
 `process.exit()` skips the conventional drain.
 
+Docker, Kubernetes and most other platforms stop an app with SIGTERM. Without a
+handler for it, your app loses its last data on every stop.
+[Stop your app without losing data](https://docs.struct.ai/observability/instrumentation/typescript#stop-your-app-without-losing-data)
+has one for each setup.
+
 For custom initialization options such as redaction, keep the individual
 preloads and initialize the SDK in your own startup module. A second
 `struct.init()` after `start` is ignored. The example masks emitted Observation

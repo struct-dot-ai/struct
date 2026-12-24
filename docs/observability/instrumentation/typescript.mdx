@@ -61,7 +61,9 @@ node --import @struct-ai/sdk/start server.js
 # node --require @struct-ai/sdk/start server.cjs
 ```
 
-No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards).
+No build step or extra `struct.init()` call is needed. For custom ingest, set both `STRUCT_INGEST_URL` and `STRUCT_API_URL`. If service or environment is missing, only conventional telemetry starts and the SDK warns. An unsigned ingest key or a missing API URL with custom ingest also triggers a warning about polling. Verify delivery to check that a signed key actually has access. The combined preload respects `STRUCT_OBSERVATIONS=off` and `OTEL_SDK_DISABLED=true`. Bundled apps still need a [build-time transform](#adding-observations-guards), and must [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle).
+
+If your platform stops the app with SIGTERM, as Docker and Kubernetes do, add the handler from [Stop your app without losing data](#stop-your-app-without-losing-data). Without it, each stop loses the last data your app recorded.
 
 At natural exit, the combined preload gives its conventional providers, SDK spans and logs, and buffered Observations one shared two-second drain budget. Let Node exit naturally after closing application handles. `struct.shutdown()` drains SDK-owned telemetry only. `process.exit()` skips the natural exit drain.
 
@@ -90,11 +92,13 @@ await struct.ready;
 
 Use the same service and environment for both pipelines. This example masks emitted Observation attributes. Configure your logger's redaction separately. In ESM, loading this module before application imports also lets the SDK intercept supported AI library imports.
 
-**Check identity before upgrading.** When calling `struct.init()` yourself, set the service and environment explicitly as above to pin your Observation scope. With the identity fallback, omitted options can change where telemetry appears and which rules apply. Verify the key has access to the intended pair. If denied, the SDK does not try another pair.
+**Set the service and environment yourself.** If `struct.init()` leaves out either one, `0.5.5` and earlier use `default-agent` or `development` without a warning, even when OpenTelemetry's variables name another. Your telemetry is filed under that name, and Observations published for your real service don't apply.
 
-For private telemetry and Observations, each explicit option wins. Otherwise, the SDK uses `OTEL_SERVICE_NAME` ahead of `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and reads `service.version` and `deployment.environment.name` (or `deployment.environment`) from that list. The defaults remain `default-agent`, `0.0.0` and `development`. Other entries are not copied into the private resource. This does not override your providers or let the combined preload guess a missing scope.
+Starting in `0.5.6`, the SDK fills in options you leave out from OpenTelemetry's variables, for private telemetry and Observations. Each explicit option wins. Otherwise, the SDK uses `OTEL_SERVICE_NAME` ahead of `service.name` in `OTEL_RESOURCE_ATTRIBUTES`, and reads `service.version` and `deployment.environment.name` (or `deployment.environment`) from that list. The defaults remain `default-agent`, `0.0.0` and `development`. Other entries are not copied into the private resource. This does not override your providers or let the combined preload guess a missing scope.
 
-Struct writes both environment keys. An explicit environment sets both. If you omit it and the list supplies conflicting values, Struct keeps them and uses `deployment.environment.name` for Observation requests. The combined preload passes its selected environment explicitly.
+**Check identity before upgrading to `0.5.6`.** If you leave out an option that the variables supply, your telemetry moves to that name and different Observations apply. To stay where you are, set the service and environment explicitly as above. To move, first verify the key has access to the new pair. If denied, the SDK does not try another pair.
+
+Starting in `0.5.6`, Struct also writes both environment keys. An explicit environment sets both. If you omit it and the list supplies conflicting values, Struct keeps them and uses `deployment.environment.name` for Observation requests. The combined preload passes its selected environment explicitly.
 
 ## Verify the result
 
@@ -104,7 +108,7 @@ Exercise a real operation and follow [signal verification](/observability/instru
 
 ## Supported Node versions
 
-This guide describes `@struct-ai/sdk` `0.5.0` and later (`0.5.1` adds the esbuild plugin, Vite/Rollup plugin, and `struct-sdk transform` CLI; `0.5.3` adds lazy AI hooks, `instrumentations` opt-outs, `observationPollIntervalMs`, independent supplied providers with `meterProvider`, automatic W3C `traceState` stripping on export, `structMetricReader({ allow })`, Next.js `'use server'` and `preserveFileTracing` fixes, and removes `beforeExit` from `struct.init()`). See [TypeScript SDK releases](/changelog/typescript-sdk) for the full changelog. Earlier `0.4.x` releases capture AI agent calls only.
+This guide describes `@struct-ai/sdk` `0.5.0` and later (`0.5.1` adds the esbuild plugin, Vite/Rollup plugin, and `struct-sdk transform` CLI; `0.5.3` adds lazy AI hooks, `instrumentations` opt-outs, `observationPollIntervalMs`, independent supplied providers with `meterProvider`, automatic W3C `traceState` stripping on export, `structMetricReader({ allow })`, Next.js `'use server'` and `preserveFileTracing` fixes, and removes `beforeExit` from `struct.init()`; `0.5.5` adds the combined `@struct-ai/sdk/start` preload). See [TypeScript SDK releases](/changelog/typescript-sdk) for the full changelog. Earlier `0.4.x` releases capture AI agent calls only.
 
 | Node.js | `struct.init()` (AI calls) & OTel factories | Whole-app preload (`@struct-ai/sdk/register`) | Observations, build-time (`withStruct`, esbuild, Vite, `struct-sdk transform`) | Observations, load-time hook (`@struct-ai/sdk/observations`) |
 | --- | --- | --- | --- | --- |
@@ -451,15 +455,15 @@ Call `struct.init()` once, as early as possible in your process. It never throws
 
 What `struct.init()` creates and runs:
 
-1. **Telemetry providers (private by default):** builds a private `NodeTracerProvider` when `tracerProvider` is omitted, and a private `LoggerProvider` for ordinary logs when neither `tracerProvider` nor `loggerProvider` is supplied. Private providers export OTLP/HTTP protobuf to `endpoint` (default: Struct's ingest endpoint; ignores `OTEL_EXPORTER_OTLP_*`), set `service.name`, `service.version`, `deployment.environment.name` and `deployment.environment`, plus detected `host.*`, `os.type`, and `process.runtime.*` attributes, and never install global OpenTelemetry providers. Passing `meterProvider` delegates `struct.getMeter()` to it without building a private meter provider.
+1. **Telemetry providers (private by default):** builds a private `NodeTracerProvider` when `tracerProvider` is omitted, and a private `LoggerProvider` for ordinary logs when neither `tracerProvider` nor `loggerProvider` is supplied. Private providers export OTLP/HTTP protobuf to `endpoint` (default: Struct's ingest endpoint; ignores `OTEL_EXPORTER_OTLP_*`), set `service.name`, `service.version` and `deployment.environment` (starting in `0.5.6`, also `deployment.environment.name`), plus detected `host.*`, `os.type`, and `process.runtime.*` attributes, and never install global OpenTelemetry providers. Passing `meterProvider` delegates `struct.getMeter()` to it without building a private meter provider.
 
-   **Observation health** uses a separate private `LoggerProvider`, created on first use even with the default logging setup. The SDK queues and retries these reports independently of ordinary logs. While your app runs, it can retry a health batch for up to 60 seconds from the first attempt. Delivery is best effort: the queue can fill, and retries never extend the shutdown deadline.
+   Starting in `0.5.6`, **Observation health** uses a separate private `LoggerProvider`, created on first use even with the default logging setup. The SDK queues and retries these reports independently of ordinary logs. While your app runs, it can retry a health batch for up to 60 seconds from the first attempt. Delivery is best effort: the queue can fill, and retries never extend the shutdown deadline.
 2. **AI library auto-instrumentation (lazy on Node 22.15+, 24+, 26+):** on Node.js versions with `module.registerHooks()`, `struct.init()` does not eagerly import unused AI libraries. It patches already-loaded CommonJS copies from `Module._cache`, installs lazy `Module._load` and `module.registerHooks()` hooks so enabled libraries are patched when your app loads them, and registers a lazy revocable proxy on `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS` for Vercel AI SDK. In ESM apps, run `struct.init()` before static AI imports (using `node --import ./instrumentation.mjs app.mjs`, Next.js `instrumentation.ts`, or dynamic `import()`). On older supported Node versions without `module.registerHooks()` (`18.19+`, `20.6+`, `22.0`–`22.14`), it falls back to eager patching of enabled libraries:
    - **`@anthropic-ai/sdk`** (`Messages.prototype.create` and `.stream`, plus best-effort `@anthropic-ai/bedrock-sdk` and `@anthropic-ai/vertex-sdk`) — emits `chat {model}` spans with cache-token accounting and streaming tool-use reconstruction. Defers to LangChain when a LangChain `BaseChatModel` owns the call.
    - **`openai`** (`Responses.prototype.create`, including `AzureOpenAI`) — emits `chat {model}` spans with cache and reasoning token accounting and `function_call` linkage. **Non-streaming Responses API calls only:** `responses.create({ stream: true })`, `responses.stream()`, and `chat.completions` are not instrumented and pass through untouched.
    - **`ai` (Vercel AI SDK 7+) with `@ai-sdk/otel`** (Node.js 22+) — registers one global `@ai-sdk/otel` integration through `globalThis.AI_SDK_TELEMETRY_INTEGRATIONS`, emitting `invoke_agent`, `chat {model}`, and `execute_tool {name}` spans (folding step spans and top-level twins inside `struct.agent()`). Works even when `ai` is bundled. AI SDK 5 and 6 are not instrumented.
    - **`@langchain/core` and `@langchain/langgraph`** — hooks `CallbackManager.configure` / `_configureSync` to trace `BaseChatModel` (`chat {model}`), `StructuredTool` (`execute_tool {name}`), `BaseRetriever` (`retrieval {name}`), and `Pregel` graphs (`invoke_agent {name}`).
-3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, `serviceName` and `environment` are set, an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
+3. **Observations runtime:** started by default when `observations` is not `false`, `STRUCT_OBSERVATIONS` is not `off` / `false` / `0`, the key is a runtime API key (including `sk-v1.`) or a legacy signed `pk-v2.` ingest key, neither `serviceName` nor `environment` is an empty string (leaving one out doesn't stop Observations), an API URL is available (`apiUrl`, `STRUCT_API_URL`, or Struct's observability API when using Struct's default ingest endpoint), the process runs on Node.js `22.15+`, `24+`, or `26+`, and it is the main thread.
 4. **Manual scopes & explicit shutdown:** enables `struct.agent()` and `struct.tool()`. Starting in `0.5.3`, `struct.init()` installs **no** `beforeExit` or signal listeners — your application owns shutdown. Call `await struct.flush()` (default 2-second wait, never rejects, keeps the SDK running) before a serverless handler returns, or use Next.js `withStruct` + `enableRequestFlush` on Vercel. Call `await struct.shutdown()` (default `shutdownTimeoutMs`: `5000` ms) when the process is shutting down.
 
 ### Disable AI auto-instrumentation
@@ -609,8 +613,82 @@ export async function register() {
 ### Known Next.js behaviors
 
 - **`"use server"` modules and NFT file tracing:** the guard loader skips `'use client'` modules, `node_modules` (by real path, so local symlinked packages under `node_modules` are still guarded), `.next` output, test files (`__tests__`, `*.test.*`, `*.spec.*`), `.d.ts` files, and `@temporalio/workflow` modules. File-level and inline `"use server"` Server Actions are transformed cleanly: starting in `0.5.3`, their guards pass `void 0` instead of `this` so SWC compiles them without error while keeping them observable (`args['this']` is unavailable on Server Actions). By default (`preserveFileTracing: 'function'`), functions that call or reference NFT-traced Node `fs`/`path` APIs are left unguarded so `.nft.json` traces do not pull in extra files. To skip specific files or functions manually, use `withStruct(config, { exclude: ['src/actions/**'] })` or add a `/* struct-observations:ignore */` comment.
+- **Webpack builds of Next.js 15.0 to 16.2, deployed on Vercel or with `output: 'standalone'`:** in `0.5.5` and earlier, the deployed app is missing a file the SDK needs. Observations never start, and the app reports no error. In releases after `0.5.5`, the build includes the file with no extra configuration.
 - **Edge routes and HTTP server metrics:** Edge runtime routes emit no Struct telemetry, and Next.js apps do not emit HTTP server metrics.
 - **Bounded flush on Vercel:** `enableRequestFlush` waits at most 2 seconds after a response; telemetry not sent within that wait can be dropped if Vercel pauses the instance.
+
+## Stop your app without losing data
+
+Docker, Kubernetes and most other platforms stop an app by sending it a signal called SIGTERM. Struct sends spans, logs and Observation events about once a second and metrics once a minute, so your app still holds some data at that moment. Node ends without sending it if your app:
+
+- has no SIGTERM handler, or
+- calls `process.exit()` in its handler.
+
+Each stop then loses the metrics since the last minute's export and, if the app was still serving requests, about the last second of spans, logs and Observation events.
+
+When Node is a container's main process, Linux ignores SIGTERM unless the app handles it. An app with no handler then keeps running until the platform force-kills it, after 10 seconds with `docker stop`. By then it has usually sent everything but its last metrics.
+
+To send everything, close your server when the signal arrives and let Node exit by itself. Use the handler for your setup.
+
+**With the `start` or `register` preload:**
+
+```js
+const server = app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', () => {
+  server.close();
+  // Close connections that clients keep open
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+});
+```
+
+`server.close()` lets running requests finish. The two lines below the comment then close each connection once its request is done. Without them, Node waits for a load balancer or any other client that keeps its connection open, for several seconds or until the platform force-kills the app. When nothing is left to do, the preload sends its data and Node exits.
+
+**If your code calls `struct.init()`,** with or without `register`, also call `struct.shutdown()` once the server has closed. `struct.init()` sends nothing at exit by itself:
+
+```js
+import { struct } from '@struct-ai/sdk';
+
+const server = app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', () => {
+  server.close(() => struct.shutdown());
+  // Close connections that clients keep open
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+});
+```
+
+**On NestJS,** add the handler at the end of `bootstrap()` in `main.ts`. If your code calls `struct.init()`, add `await struct.shutdown()` after `app.close()`:
+
+```ts
+const app = await NestFactory.create(AppModule);
+await app.listen(process.env.PORT ?? 3000);
+
+process.on('SIGTERM', async () => {
+  // Close connections that clients keep open
+  const server = app.getHttpServer();
+  server.maxRequestsPerSocket = 1;
+  setInterval(() => server.closeIdleConnections(), 500).unref();
+  await app.close();
+});
+```
+
+Use it instead of `app.enableShutdownHooks()`. That closes the app and then sends SIGTERM to the process again, which ends Node before Struct has sent its data. `app.close()` still runs your shutdown hooks, such as `onModuleDestroy`.
+
+- **Close everything else that keeps Node running,** such as database pools, queue consumers, timers and WebSockets. If something stays open, the platform force-kills the app and its last metrics are lost.
+- **Call `struct.shutdown()` last,** after your other cleanup. Observation events recorded after it aren't sent. AI spans aren't either, unless you passed your own `tracerProvider` to `struct.init()`.
+- **Fastify:** call `app.close()` instead of `server.close()`, and use `app.server` in the two lines below the comment. Pass a `host` to `app.listen()`, such as `0.0.0.0` in a container. Without one, Fastify can start a second server that those lines don't reach.
+- **Your own OpenTelemetry setup:** also call its `sdk.shutdown()`, after `struct.shutdown()` if you use both. It sends what Struct's processors and metric reader hold.
+- **Start Node directly in a container.** In a Dockerfile, use `CMD ["node", "server.js"]`, not `CMD node server.js` or `npm start`. End a start script with `exec node server.js`. Otherwise the shell or npm gets the signal, and Node is killed before it has sent its data.
+- **Leave time for it.** Your platform's stop timeout has to cover your slowest request, your own cleanup and the time Struct needs to send what's left. The default is 10 seconds in Docker and 30 in Kubernetes. When Struct answers, sending usually takes a few seconds at most: under 4 in our tests, with 3,000 spans and 3,000 logs waiting and each reply taking 100 ms. When Struct can't be reached, there is no fixed limit. The app keeps trying: for up to about 15 seconds in our tests with little data waiting, and sometimes for over a minute with thousands of records. If your platform then force-kills the app, you lose only what couldn't be sent in time.
+
+### Self-hosted Next.js
+
+`next start` and the standalone server handle SIGTERM themselves. They let running requests finish and then exit before Struct has sent its data, so each stop loses the data described above, in containers too. The SDK doesn't prevent this yet.
+
+Next.js can leave the signal to your own handler if you set `NEXT_MANUAL_SIG_HANDLE`. We don't recommend it for this: that handler has no way to wait for running requests, so each stop would cut them off.
 
 ## Live Observations on Node
 
@@ -626,11 +704,44 @@ The combined `@struct-ai/sdk/start` preload already installs the load-time hook.
 | --- | --- | --- |
 | **Unbundled Node.js** | `node --import @struct-ai/sdk/observations server.js` (or `--require` for CJS) | Node.js `22.22.3+`, `24.13.1+`, or `26+`. Adds guards only (no OTel providers or network). Filter with `STRUCT_OBSERVATIONS_INCLUDE` / `STRUCT_OBSERVATIONS_EXCLUDE` (comma-separated globs). ESM is strict automatically; CommonJS files need `'use strict'`. If the app spawns child `node` processes from another working directory with `NODE_OPTIONS`, pass the resolved path to `@struct-ai/sdk/observations`. |
 | **Next.js** | `withStruct()` from `@struct-ai/sdk/next` | Node.js `22.15+`, `24+`, or `26+`; Next.js 15+ (webpack) or 16+ (Turbopack). The load-time hook skips `.next` output, so Next.js always uses `withStruct`. |
-| **esbuild / tsup** | `structObservations()` plugin from `@struct-ai/sdk/esbuild` | Requires `platform: 'node'` and strict output (`banner: { js: '"use strict";' }` or `.mjs` output). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
-| **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **esbuild / tsup** | `structObservations()` plugin from `@struct-ai/sdk/esbuild` | Requires `platform: 'node'` and strict output (`banner: { js: '"use strict";' }` or `.mjs` output). With esbuild, also [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
+| **Vite / Rollup** | `structObservations()` plugin from `@struct-ai/sdk/vite` | Guards Node SSR/server builds only (skips browser, worker, and dev server). Fails the build if a guarded output chunk could run in sloppy mode. With Rollup, also [keep the SDK out of the bundle](#keep-the-sdk-out-of-the-bundle). Accepts `{ include, exclude, preserveFileTracing }` (`preserveFileTracing` is off by default). |
 | **`tsc` / compiled plain JS** | `npx struct-sdk transform dist/` | Rewrites non-bundled compiled JS files in place as the final build step (idempotent; composes source maps; refuses bundled output). Supports `--include` and `--exclude`. |
 
-In every mode, guards run only on the main thread (worker threads do not capture). Node passes `--import` and `--require` flags to worker threads, so a worker such as a pino transport's runs your startup module and `struct.init()` again. In a worker thread, `struct.init()` starts no Observations, polls nothing and sends no Observation health record; with `STRUCT_SDK_LOG=1` it writes one debug line saying the worker captures nothing. The main thread captures as usual.
+In every mode, guards run only on the main thread (worker threads do not capture). Node can pass `--import` and `--require` flags to worker threads, so a worker, such as a pino transport's in a CommonJS app, can run your startup module and `struct.init()` again. In a worker thread, `struct.init()` starts no Observations and polls nothing. The main thread captures as usual.
+
+In `0.5.5` and earlier, that worker can also send a `struct.observations.health` record with `code`: `worker_thread_unsupported` (`reason`: `incompatible`). You can ignore it when Observations from the main thread arrive. Starting in `0.5.6`, the worker sends no health record, and with `STRUCT_SDK_LOG=1` it writes one debug line saying that it captures nothing.
+
+#### Keep the SDK out of the bundle
+
+Bundle your own code, but leave `@struct-ai/sdk` as an installed package that the bundle imports. Observations can't start from a copy of the SDK inside the bundle. Depending on your settings, the build fails, the app crashes at startup, or the app runs without Observations and reports no error.
+
+| Bundler | What to do |
+| --- | --- |
+| **esbuild** | Add `external: ['@struct-ai/sdk']`, or `packages: 'external'` to leave out every package. |
+| **tsup** | Nothing. By default, it leaves out the packages in your `dependencies`. Its default CommonJS output still needs the `banner` from the table above. |
+| **Vite** | Nothing. By default, a server build (`build.ssr`) leaves out installed packages. Don't add the SDK to `ssr.noExternal`. |
+| **Rollup** | If you use `@rollup/plugin-node-resolve`, add `external: [/^@struct-ai\/sdk/]`. |
+
+For example, with esbuild:
+
+```js
+// build.mjs
+import { build } from 'esbuild';
+import { structObservations } from '@struct-ai/sdk/esbuild';
+
+await build({
+  entryPoints: ['src/server.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  outfile: 'dist/server.mjs',
+  external: ['@struct-ai/sdk'],
+  plugins: [structObservations()],
+});
+```
+
+The app now needs the SDK installed wherever it runs, for example with `npm ci --omit=dev`. If you copy only the bundle, Node stops with `Cannot find package '@struct-ai/sdk'`.
 
 ### Configuration polling and freshness
 

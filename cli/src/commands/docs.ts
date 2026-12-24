@@ -7,6 +7,7 @@
 
 import { CliError, ExitCode, isJsonOutput, result, usageError } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
+import { selectedCommand } from '../config/target.js';
 import { edition } from '../observability/edition.js';
 
 export interface BundledDoc {
@@ -82,7 +83,7 @@ export function docsListCommand(): void {
   ];
   result(
     null,
-    `${table(rows)}\n\nRead a guide: struct docs <topic>  (for example: ${edition().text.docsListExamples})\nSearch guides: struct docs search <query>`
+    `${table(rows)}\n\nRead a guide: ${selectedCommand()} docs <topic>  (for example: ${edition().text.docsListExamples})\nSearch guides: ${selectedCommand()} docs search <query>`
   );
 }
 
@@ -98,7 +99,7 @@ export function docsShowCommand(topic: string): void {
     // Fixed error text: never repeat the unknown operand, which could be a pasted credential.
     throw new CliError(
       'unknown_topic',
-      `Unknown documentation topic. Available topics:\n  ${available.join(', ')}\nRun \`struct docs search <query>\` to search all guides.`,
+      `Unknown documentation topic. Available topics:\n  ${available.join(', ')}\nRun \`${selectedCommand()} docs search <query>\` to search all guides.`,
       ExitCode.Error,
       { topics: available }
     );
@@ -123,7 +124,9 @@ function extractSnippet(markdown: string, terms: string[]): string {
 export function docsSearchCommand(query: string): void {
   const trimmed = query.trim();
   if (!trimmed) {
-    throw usageError('Give search words, for example: struct docs search observations.');
+    throw usageError(
+      `Give search words, for example: ${selectedCommand()} docs search observations.`
+    );
   }
   const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
   const DOCS = bundled();
@@ -159,7 +162,7 @@ export function docsSearchCommand(query: string): void {
   if (matches.length === 0) {
     result(
       null,
-      `No bundled documentation matched "${trimmed}". Run \`struct docs list\` to browse topics.`
+      `No bundled documentation matched "${trimmed}". Run \`${selectedCommand()} docs list\` to browse topics.`
     );
     return;
   }
@@ -170,5 +173,5 @@ export function docsSearchCommand(query: string): void {
         (match.snippet ? `\n  ${match.snippet}` : '')
     )
     .join('\n\n');
-  result(null, `${text}\n\nRead a guide: struct docs <topic>`);
+  result(null, `${text}\n\nRead a guide: ${selectedCommand()} docs <topic>`);
 }

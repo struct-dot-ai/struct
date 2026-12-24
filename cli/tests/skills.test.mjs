@@ -210,7 +210,7 @@ test('list prints the page as JSON, and one row per skill with a next-page hint 
 
   const first = await run(['agent', 'skills', 'list', '--limit', '2'], { json: false });
   assert.match(first.stdout, /Restart the pool — 5xx with pool exhaustion/);
-  assert.match(first.stderr, /More: struct agent skills list --page 1 --limit 2/);
+  assert.match(first.stderr, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills list --page 1 --limit 2/);
 });
 
 test('a page past what Struct can list is refused, never answered with another page', async () => {
@@ -247,7 +247,7 @@ test('list says how to create the first skill, and checks --page and --limit', a
   const empty = await run(['agent', 'skills', 'list'], { json: false });
   assert.equal(empty.code, 0);
   assert.equal(empty.stdout, '');
-  assert.match(empty.stderr, /struct agent skills create/);
+  assert.match(empty.stderr, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills create/);
 
   calls = [];
   const bad = await run(['agent', 'skills', 'list', '--limit', '500']);
@@ -300,7 +300,7 @@ test('a missing skill is skill_not_found, from typed and older servers', async (
   const typed = await run(['agent', 'skills', 'show', '00000000-0000-0000-0000-000000000000']);
   assert.equal(typed.code, 1);
   assert.equal(typed.data.error.code, 'skill_not_found');
-  assert.match(typed.data.error.message, /struct agent skills list/);
+  assert.match(typed.data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent skills list/);
 
   struct.state.api = async () => ({ status: 404, body: { detail: 'Runbook not found' } });
   const legacy = await run(['agent', 'skills', 'delete', ID, '--yes']);
@@ -319,7 +319,7 @@ test('a missing skill is reported without repeating the id, which can be a paste
     assert.deepEqual(asJson.data.error, {
       code: 'skill_not_found',
       message:
-        'That skill was not found. Run `struct agent skills list` or `struct agent skills search` to find one.',
+        `That skill was not found. Run \`struct --mode cloud --server ${struct.origin()} agent skills list\` or \`struct --mode cloud --server ${struct.origin()} agent skills search\` to find one.`,
     });
     const text = await run(args, { json: false });
     assert.equal(text.code, 1);
@@ -443,7 +443,7 @@ test('edit with --expected-version skips the read; a stale version is skill_vers
   ]);
   assert.equal(code, 1);
   assert.equal(data.error.code, 'skill_version_conflict');
-  assert.match(data.error.message, new RegExp(`struct agent skills show ${ID}`));
+  assert.match(data.error.message, new RegExp(`struct --mode cloud --server ${struct.origin()} agent skills show ${ID}`));
   assert.deepEqual(
     calls.map((call) => call.method),
     ['PUT']

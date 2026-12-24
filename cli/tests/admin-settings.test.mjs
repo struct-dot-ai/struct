@@ -349,8 +349,8 @@ test('a failed rotation is never retried and says how to check what happened', a
     const { code, data } = await run(args);
     assert.equal(code, 1, args.join(' '));
     assert.equal(data.error.code, 'server_error');
-    assert.match(data.error.message, /struct github deploy-webhook show/);
-    assert.match(data.error.message, /struct github deploy-webhook rotate/);
+    assert.match(data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ github deploy-webhook show/);
+    assert.match(data.error.message, /struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ github deploy-webhook rotate/);
     assert.equal(calls.length, 1, args.join(' ')); // one request, no retry
   }
 });

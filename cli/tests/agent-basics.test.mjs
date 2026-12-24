@@ -167,8 +167,7 @@ test('--json usage errors print one JSON error document on stdout', async () => 
     error: {
       code: 'usage_error',
       // A mistyped command can be a pasted secret: it is never repeated.
-      message:
-        'unknown command (not repeated, in case it holds a secret). Run `struct --help` for commands.',
+      message: `unknown command (not repeated, in case it holds a secret). Run \`struct --mode cloud --server ${origin()} --help\` for commands.`,
     },
   });
   // stderr carries only the custom-server notice; the error is not duplicated there.
