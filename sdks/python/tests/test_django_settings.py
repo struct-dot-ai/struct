@@ -21,10 +21,12 @@ import http.client
 import json
 import logging
 import os
+import select
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import warnings
 from collections.abc import Callable
@@ -264,6 +266,55 @@ def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
     (span,) = receiver.spans
     assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
     assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+
+
+def _full_pipe() -> tuple[int, int, int]:
+    """A pipe that takes nothing more until someone reads from it: its reader, its writer and its size."""
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    size = 0
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            size += os.write(writer, b"." * 4096)
+    os.set_blocking(writer, True)
+    return reader, writer, size
+
+
+@pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
+def test_a_full_stderr_that_nobody_reads_never_stops_the_app(zero_code: bool) -> None:
+    receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    reader, writer, _ = _full_pipe()
+    try:
+        result = _run(receiver, writer, zero_code=zero_code, STRUCT_DOWNSTREAM=downstream.url)
+    finally:
+        downstream.close()
+        os.close(reader)
+        os.close(writer)
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    (span,) = receiver.spans
+    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
+    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+
+
+@pytest.mark.parametrize("filled", ["before-the-check", "after-the-check"])
+def test_a_full_stderr_holds_startup_up_only_briefly_and_gets_the_hint_once_it_is_read(
+    filled: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from struct_sdk import _auto
+
+    if filled == "after-the-check":
+        # Another process can fill the pipe between Struct's check for room and its write.
+        monkeypatch.delattr(select, "poll")
+    reader, writer, size = _full_pipe()
+    with open(reader, "rb", buffering=0) as console, open(writer, "wb", buffering=0) as stderr:
+        startup = threading.Thread(target=_auto._write_or_move_on, args=(stderr, b"the hint"), daemon=True)
+        startup.start()
+        startup.join(5)
+        assert not startup.is_alive()
+        shown = b""
+        while len(shown) < size + len(b"the hint") and select.select([console], [], [], 5)[0]:
+            shown += console.read(size)
+    assert shown == b"." * size + b"the hint"
 
 
 @pytest.mark.parametrize(
