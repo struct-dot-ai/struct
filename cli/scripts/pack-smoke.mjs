@@ -76,6 +76,7 @@ try {
       'tests/doctor.test.mjs',
       'tests/profiles.test.mjs',
       'tests/generated-clients.test.mjs',
+      'tests/observations.test.mjs',
       'tests/skill-sources.test.mjs',
     ],
     {
