@@ -3,7 +3,7 @@ import { getStore, runWithContext } from "../context.js";
 import { getIntegrationsState, peekGlobalState } from "../global-state.js";
 import { StructCallbackHandler } from "./langchain-callback.js";
 import { loadCopies } from "./load.js";
-import { readInStore } from "./stream-reader.js";
+import { followReaders, followStream, inStore } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 
 /**
@@ -694,7 +694,7 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
       return (original as Function).apply(this, args);
     }
     const snapshot = { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler };
-    return readInStore(() => (original as Function).apply(this, args), snapshot)();
+    return followReaders(() => (original as Function).apply(this, args), inStore(snapshot))();
   };
   wrapped[STRUCT_WRAPPED] = true;
   wrapped[SUPPRESS_ORIGINAL] = original;
@@ -884,12 +884,12 @@ function wrapIteratorWithSuppression(
     // runs synchronously right after `await original.stream()` resolves — an
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
-    const originalIter = it[Symbol.asyncIterator]!.bind(it);
-    it[Symbol.asyncIterator] = readInStore(originalIter, suppressedSnapshot);
+    // Reads need only the newest call's context, so the next call to get this stream replaces this one.
+    followStream(it as AsyncIterable<unknown>, () => true, inStore(suppressedSnapshot));
   } catch {
-    // Same hazard class as anthropic.ts's instrumentRawStream /
-    // instrumentSyncIterable (Task-10 review fix): the LangChain-created
-    // stream returned by `Runnable.prototype.stream` (a host-owned
+    // Same hazard class as anthropic.ts's instrumentRawStream (Task-10
+    // review fix): the LangChain-created stream returned by
+    // `Runnable.prototype.stream` (a host-owned
     // IterableReadableStream-like object) may be frozen/sealed, or otherwise
     // have a non-writable/non-configurable Symbol.asyncIterator — assigning
     // to it throws a TypeError in strict mode. This call happens

@@ -12,10 +12,11 @@ import { runInNewContext } from "node:vm";
 
 import { SpanStatusCode } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getSessionId, runWithContext } from "../../src/context.js";
 import type { StructSDK } from "../../src/core.js";
+import { getIntegrationsState } from "../../src/global-state.js";
 import { patchCopy, wrapCreate } from "../../src/integrations/anthropic.js";
 import * as langchain from "../../src/integrations/langchain.js";
 import { setupBoth } from "../helpers/e2e-setup.js";
@@ -156,6 +157,23 @@ it.each(["langchain-core-v0", "@langchain/core"])("a model in %s keeps LangChain
   expect(offers(langchainModel(library)._streamIterator("hi"))).toEqual(withoutStruct);
 });
 
+it.each<[string, PropertyDescriptor]>([
+  ["holds something else", { value: {}, writable: true }],
+  ["can't be read", { get() { throw new Error("not readable"); } }],
+  ["can't be set", { value: undefined, writable: false }],
+])("the app still reads its stream when the place where Struct keeps track of streams %s", async (_problem, place) => {
+  instrumentLangchain((await setupBoth()).sdk, "@langchain/core");
+  const state = getIntegrationsState();
+  Object.defineProperty(state, "followedStreams", { ...place, configurable: true });
+  try {
+    const pieces = [];
+    for await (const piece of await langchainModel("@langchain/core").stream("hi")) pieces.push(contentOf(piece));
+    expect(pieces.join("")).toBe("Hello");
+  } finally {
+    delete state.followedStreams;
+  }
+});
+
 /** Reads `events`, and starts again after the last one, so a second call can use it too. */
 function reusableReader(): Reader {
   let at = 0;
@@ -169,17 +187,31 @@ function reusableReader(): Reader {
   };
 }
 
-/** Struct's `messages.create()` over a package that answers each call with `stream()`. */
-function createFrom(stream: () => AsyncIterable<any>): () => Promise<AsyncIterable<any>> {
-  const create = wrapCreate((async () => stream()) as never) as (params: object) => Promise<AsyncIterable<any>>;
-  return () => create({ model: "claude-x", stream: true });
+type Create = () => Promise<AsyncIterable<any>>;
+
+/** Another copy of Struct, as when one part of an app imports it and another requires it. */
+let otherCopy: typeof import("../../src/integrations/anthropic.js");
+
+beforeAll(async () => {
+  vi.resetModules();
+  otherCopy = await import("../../src/integrations/anthropic.js");
+  expect(otherCopy.wrapCreate).not.toBe(wrapCreate);
+});
+
+/**
+ * Struct's `messages.create()` over a package whose own one returns `answer()`. The calls go
+ * through each of the copies of Struct in `wraps` in turn.
+ */
+function createFrom(answer: () => unknown, wraps = [wrapCreate]): Create {
+  const creates = wraps.map((wrap) => wrap(answer as never) as (params: object) => ReturnType<Create>);
+  let calls = 0;
+  return () => creates[calls++ % creates.length]!({ model: "claude-x", stream: true });
 }
 
 describe("two calls in a row are each recorded once, with their answer", () => {
-  /** Each call gets `stream()`. The app reads one piece by hand and loops over the rest. */
-  async function expectBothRecorded(stream: () => AsyncIterable<any>): Promise<void> {
+  /** After each `create()`, the app reads one piece by hand and loops over the rest. */
+  async function expectBothRecorded(create: Create): Promise<void> {
     const { spanExporter } = await setupBoth();
-    const create = createFrom(stream);
     for (let call = 0; call < 2; call++) {
       const reader = (await create())[Symbol.asyncIterator]() as Reader;
       const pieces = [(await reader.next()).value];
@@ -201,37 +233,54 @@ describe("two calls in a row are each recorded once, with their answer", () => {
   ])("when they get the same reader, %s", async (_kind, prepare, { changed }) => {
     const reader = prepare(reusableReader());
     const own = reader.next;
-    await expectBothRecorded(() => ({ [Symbol.asyncIterator]: () => reader }));
+    await expectBothRecorded(createFrom(async () => ({ [Symbol.asyncIterator]: () => reader })));
     expect(reader.next !== own).toBe(changed);
   });
 
   it("when they get the same reader, with a new next() for each call", async () => {
     const reader = reusableReader();
-    await expectBothRecorded(() => {
+    const create = createFrom(async () => {
       const unread = [...events];
       reader.next = async () => (unread.length > 0 ? { done: false, value: unread.shift() } : { done: true, value: undefined });
       return { [Symbol.asyncIterator]: () => reader };
     });
+    await expectBothRecorded(create);
   });
 
+  const stream = {
+    async *[Symbol.asyncIterator]() {
+      yield* events;
+    },
+  };
+
   it("when they get the same stream", async () => {
-    const stream = {
-      async *[Symbol.asyncIterator]() {
-        yield* events;
-      },
-    };
-    await expectBothRecorded(() => stream);
+    await expectBothRecorded(createFrom(async () => stream));
+  });
+
+  it("when they get the same stream without a promise around it", async () => {
+    await expectBothRecorded(createFrom(() => stream));
   });
 });
 
-it.each<{ second: string; from(first: AsyncIterable<any>): AsyncIterable<any>; readsIn: string }>([
-  { second: "the same stream", from: (first) => first, readsIn: "second call" },
+const sameStream = (first: AsyncIterable<any>) => first;
+const handsOnItsReader = (first: AsyncIterable<any>) => ({ [Symbol.asyncIterator]: () => first[Symbol.asyncIterator]() });
+
+it.each<{ second: string; from: typeof sameStream; readsIn: string; wrap?: () => typeof wrapCreate }>([
+  { second: "the same stream", from: sameStream, readsIn: "second call" },
+  { second: "a stream that hands on its reader", from: handsOnItsReader, readsIn: "first call" },
   {
-    second: "a stream that hands on its reader",
-    from: (first) => ({ [Symbol.asyncIterator]: () => first[Symbol.asyncIterator]() }),
-    readsIn: "first call",
+    second: "the same stream through another copy of Struct",
+    from: sameStream,
+    readsIn: "second call",
+    wrap: () => otherCopy.wrapCreate,
   },
-])("a call the app hasn't read yet and a second one that gets $second are both recorded", async ({ from, readsIn }) => {
+  {
+    second: "a stream that hands on its reader, through another copy of Struct",
+    from: handsOnItsReader,
+    readsIn: "first call",
+    wrap: () => otherCopy.wrapCreate,
+  },
+])("a call the app hasn't read yet and a second one that gets $second are both recorded", async ({ from, readsIn, wrap }) => {
   const { spanExporter } = await setupBoth();
   const contexts: unknown[] = [];
   const stream = {
@@ -240,8 +289,8 @@ it.each<{ second: string; from(first: AsyncIterable<any>): AsyncIterable<any>; r
       yield* events;
     },
   };
-  const first = await runWithContext({ sessionId: "first call" }, createFrom(() => stream));
-  const second = await runWithContext({ sessionId: "second call" }, createFrom(() => from(first)));
+  const first = await runWithContext({ sessionId: "first call" }, createFrom(async () => stream, wrap && [wrap()]));
+  const second = await runWithContext({ sessionId: "second call" }, createFrom(async () => from(first)));
   for (const answer of [second, first]) {
     const pieces = [];
     for await (const piece of answer) pieces.push(piece);
@@ -252,22 +301,59 @@ it.each<{ second: string; from(first: AsyncIterable<any>): AsyncIterable<any>; r
   expect(contexts[0]).toBe(readsIn);
 });
 
-describe.each<{ shared: string; answers(open: () => Reader): () => AsyncIterable<any> }>([
+/** Every call gets a new stream that hands out the same reader. */
+function oneReader(open: () => Reader): () => AsyncIterable<any> {
+  const reader = open();
+  return () => ({ [Symbol.asyncIterator]: () => reader });
+}
+
+/** Every call gets the same stream, which opens a new reader each time. */
+function oneStream(open: () => Reader): () => AsyncIterable<any> {
+  const stream = { controller: new AbortController(), [Symbol.asyncIterator]: open };
+  return () => stream;
+}
+
+/** Struct's `stream()` of a LangChain model whose own one resolves to `answer()`. */
+function langchainFrom(answer: () => AsyncIterable<any>, sdk: StructSDK): Create {
+  class BaseChatModel {
+    async stream() {
+      return answer();
+    }
+  }
+  langchain.patchChatModelsCopy(sdk, { BaseChatModel });
+  return () => new BaseChatModel().stream();
+}
+
+const promised = <T>(answer: () => T) => async () => answer();
+const bothCopies = () => [wrapCreate, otherCopy.wrapCreate];
+
+describe.each<{ calls: string; from(open: () => Reader, sdk: StructSDK): Create; recorded?: boolean }>([
   {
-    shared: "reader",
-    answers: (open) => {
-      const reader = open();
-      return () => ({ [Symbol.asyncIterator]: () => reader });
-    },
+    calls: "calls, one after the other, that get the same reader",
+    from: (open) => createFrom(promised(oneReader(open))),
   },
   {
-    shared: "stream",
-    answers: (open) => {
-      const stream = { controller: new AbortController(), [Symbol.asyncIterator]: open };
-      return () => stream;
-    },
+    calls: "calls, one after the other, that get the same stream",
+    from: (open) => createFrom(promised(oneStream(open))),
   },
-])("many calls, one after the other, that get the same $shared", ({ answers }) => {
+  {
+    calls: "calls, through two copies of Struct in turn, that get the same reader",
+    from: (open) => createFrom(promised(oneReader(open)), bothCopies()),
+  },
+  {
+    calls: "calls, through two copies of Struct in turn, that get the same stream",
+    from: (open) => createFrom(promised(oneStream(open)), bothCopies()),
+  },
+  {
+    calls: "calls, one after the other, that get the same stream without a promise around it",
+    from: (open) => createFrom(oneStream(open)),
+  },
+  {
+    calls: "LangChain calls, one after the other, that get the same stream",
+    from: (open, sdk) => langchainFrom(oneStream(open), sdk),
+    recorded: false,
+  },
+])("many $calls", ({ from, recorded = true }) => {
   const sessions = Array.from({ length: 50 }, (_, call) => `session ${call}`);
 
   function stackDepth(): number {
@@ -290,7 +376,7 @@ describe.each<{ shared: string; answers(open: () => Reader): () => AsyncIterable
       fails: true,
     },
   ])("the app $how: each read has one layer and its own call's context, and finished calls are freed", async ({ app, fails }) => {
-    const { spanExporter } = await setupBoth();
+    const { sdk, spanExporter } = await setupBoth();
     const reads: Array<{ session?: string; depth: number }> = [];
     const open = () => {
       const reader = reusableReader();
@@ -304,7 +390,7 @@ describe.each<{ shared: string; answers(open: () => Reader): () => AsyncIterable
       };
       return reader;
     };
-    const create = createFrom(answers(open));
+    const create = from(open, sdk);
 
     const call = async (sessionId: string): Promise<WeakRef<object>> => {
       // Part of the call's context, so it stays in memory for as long as Struct keeps that.
@@ -322,7 +408,8 @@ describe.each<{ shared: string; answers(open: () => Reader): () => AsyncIterable
       depths.add(Math.max(...reads.map((read) => read.depth)));
     }
     expect(depths.size).toBe(1);
-    expect(spanExporter.getFinishedSpans().map((span) => span.attributes["gen_ai.conversation.id"])).toEqual(sessions);
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans.map((span) => span.attributes["gen_ai.conversation.id"])).toEqual(recorded ? sessions : []);
 
     await wait(20);
     setFlagsFromString("--expose-gc");

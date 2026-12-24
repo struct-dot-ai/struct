@@ -37,6 +37,7 @@ export interface StructIntegrationsGlobalState {
   vercelAi?: { entry: unknown; sdk: unknown; lazySdk?: { value: unknown } };
   seenCopies?: Record<string, unknown>;
   langchainGenerators?: WeakMap<object, { return?: (...a: unknown[]) => unknown }>;
+  followedStreams?: unknown;
 }
 
 export interface StructAutoInstrumentActive {

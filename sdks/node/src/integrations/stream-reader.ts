@@ -1,4 +1,5 @@
 import { runWithStore, type StructContext } from "../context.js";
+import { getIntegrationsState } from "../global-state.js";
 
 type Read = (...args: unknown[]) => Promise<IteratorResult<unknown>>;
 
@@ -22,8 +23,33 @@ interface Change {
   order: number;
 }
 
-const changes = new WeakMap<object, Change>();
-let changesMade = 0;
+/** A call that follows a stream until it `isOver`. */
+interface Call {
+  wrap: Wrap;
+  isOver: () => boolean;
+}
+
+/** What Struct put on readers and streams. Every copy of the SDK in the process shares it. */
+interface Followed {
+  changes: WeakMap<object, Change>;
+  changesMade: number;
+  /** What each opener Struct put on a stream replaced, and the calls that follow that stream. */
+  openers: WeakMap<object, { own: () => AsyncIterator<unknown>; calls: Call[] }>;
+}
+
+const ownFollowed: Followed = { changes: new WeakMap(), changesMade: 0, openers: new WeakMap() };
+
+function sharedFollowed(): Followed {
+  try {
+    const integrations = getIntegrationsState();
+    const shared = integrations.followedStreams as Followed | undefined;
+    if (shared?.changes instanceof WeakMap && shared.openers instanceof WeakMap) return shared;
+    integrations.followedStreams = ownFollowed;
+  } catch {
+    // The shared state is frozen, so this copy keeps its own.
+  }
+  return ownFollowed;
+}
 
 /**
  * Lets Struct follow the readers that a stream hands out through `open`. `wrap` gets the
@@ -38,10 +64,11 @@ let changesMade = 0;
 export function followReaders<T>(open: () => T, wrap: Wrap): () => T {
   const call = {};
   return () => {
-    const madeBefore = changesMade;
+    const followed = sharedFollowed();
+    const madeBefore = followed.changesMade;
     const reader = open();
     if (typeof reader !== "object" || reader === null) return reader;
-    const change = changes.get(reader);
+    const change = followed.changes.get(reader);
     // A stream may hand out the same reader again: LangChain's stream is its own reader.
     if (change?.call === call) return reader;
     // A change made while `open` ran comes from another call, whose stream this one gets its reader
@@ -61,7 +88,7 @@ export function followReaders<T>(open: () => T, wrap: Wrap): () => T {
         if (put[name]) methods[name] = { value: put[name], writable: true, configurable: true };
       }
       if (earlier || !putAll(reader, methods)) return Object.create(reader, methods) as T;
-      changes.set(reader, { call, put, own, order: ++changesMade });
+      followed.changes.set(reader, { call, put, own, order: ++followed.changesMade });
     } catch {
       // The reader's own methods can't even be looked up: leave it to the app as it is.
     }
@@ -69,20 +96,12 @@ export function followReaders<T>(open: () => T, wrap: Wrap): () => T {
   };
 }
 
-/** A call that follows a stream until it `isOver`. */
-interface Call {
-  wrap: Wrap;
-  isOver: () => boolean;
-}
-
-/** What each opener Struct put on a stream replaced, and the calls that follow that stream. */
-const openers = new WeakMap<object, { own: () => AsyncIterator<unknown>; calls: Call[] }>();
-
 /**
  * Lets a call follow every reader the app opens on `stream`. A package may return one stream for
  * several calls. Those that are over come off it, and the others stay, so that each is recorded.
  */
 export function followStream(stream: AsyncIterable<unknown>, isOver: () => boolean, wrap: Wrap): void {
+  const { openers } = sharedFollowed();
   const open = stream[Symbol.asyncIterator];
   const { own, calls: earlier } = openers.get(open) ?? { own: open.bind(stream), calls: [] };
   const calls = [...earlier.filter((call) => !call.isOver()), { wrap, isOver }];
@@ -106,12 +125,8 @@ function putAll(reader: object, methods: PropertyDescriptorMap): boolean {
 }
 
 /** Runs every read in `store`, so work the reader does later keeps the context its call had. */
-export function readInStore<T>(open: () => T, store: StructContext | undefined): () => T {
-  const inStore = (method: Read | undefined): Read | undefined =>
+export function inStore(store: StructContext | undefined): Wrap {
+  const run = (method: Read | undefined): Read | undefined =>
     method && ((...args) => runWithStore(store, () => method(...args)));
-  return followReaders(open, (own) => ({
-    next: inStore(own.next)!,
-    return: inStore(own.return),
-    throw: inStore(own.throw),
-  }));
+  return (own) => ({ next: run(own.next)!, return: run(own.return), throw: run(own.throw) });
 }
