@@ -24,7 +24,7 @@ Use `struct login --device` on a machine without a browser. The CLI keeps separa
 Choose a profile and an HTTP(S) origin. Use HTTPS except for local development. Login prompts for a hidden key and verifies it before saving. For noninteractive use, pipe the key on stdin with `--with-token`. A person with an account on the server can instead run `login --device` and approve the code it prints in the server's web app; the CLI then acts with their role.
 
 ```sh
-struct login --profile local --mode self-hosted --server http://localhost:8080
+struct login --profile local --mode self-hosted --server http://127.0.0.1:8080
 struct --profile local --help
 struct --profile local docs keys
 struct --profile local telemetry services
@@ -125,6 +125,10 @@ Recovery commands include the selected profile or the custom server and mode. Fo
 `struct --profile work whoami` needs a new login, run `struct --profile work login`.
 If a new Cloud profile uses a separate observability server, the retry command includes
 `STRUCT_OBSERVABILITY_API_URL` until login saves both server addresses.
+
+Commands inside `--json` output also name the selected profile, or the custom server and mode.
+Run `verification.argv`, which `struct observations publish` and `stop` return, as given. Don't
+pick out its words by position, or add `--profile`, `--mode` or `--server` again, which exits 2.
 
 In the default Cloud profile, `struct logout` and `struct logout --all` also check for earlier
 single-login files (`~/.struct/config.json` and `~/.struct/mcp-config.json`). Only recognized

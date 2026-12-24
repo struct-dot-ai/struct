@@ -110,11 +110,11 @@ These routes sign a person in, for a web page or any other program:
 | `POST /api/auth/links/accept` | `{"token", "password", "name"}` from an invitation or reset link. Starts a session |
 
 A session is a cookie named `struct_session`. Pages can't read it (`HttpOnly`), browsers send it
-only over HTTPS or to `localhost` (`Secure`), and other sites can't send it with their own forms
-(`SameSite=Lax`). Every change made with the cookie, anything other than `GET` or `HEAD`, needs
-the session's CSRF token in the `x-struct-csrf` header. Without it, the answer is `403` with the
-code `csrf_token_invalid`. A request with a key in `Authorization` uses the key, whatever cookie
-comes with it.
+only over HTTPS, or to `localhost` and `127.0.0.1` (`Secure`), and other sites can't send it with
+their own forms (`SameSite=Lax`). Every change made with the cookie, anything other than `GET` or
+`HEAD`, needs the session's CSRF token in the `x-struct-csrf` header. Without it, the answer is
+`403` with the code `csrf_token_invalid`. A request with a key in `Authorization` uses the key,
+whatever cookie comes with it.
 
 A session ends:
 

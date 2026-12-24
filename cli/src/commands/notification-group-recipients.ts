@@ -18,6 +18,7 @@ import type { NotificationGroupDestination } from '../generated/cloud.js';
 import { CliError, info, isJsonOutput, plainText, result, usageError } from '../cli/runtime.js';
 import { table } from '../cli/table.js';
 import { collectValues } from '../cli/validation.js';
+import { selectedCommand } from '../config/target.js';
 import { resolveCredential } from '../observability/edition.js';
 import type { NotificationGroupExtras } from '../observability/register.js';
 import { call } from './monitors.js';
@@ -251,7 +252,7 @@ export async function notificationGroupsPagerDutyServicesCommand(
   }
   if (!response.connected) {
     info(
-      'PagerDuty is not connected in this workspace. Run `struct connect pagerduty`, or configure a manual Events API v2 routingKey via `--file`.'
+      `PagerDuty is not connected in this workspace. Run \`${selectedCommand()} connect pagerduty\`, or configure a manual Events API v2 routingKey via \`--file\`.`
     );
     result(null, 'PagerDuty not connected.');
     return;

@@ -127,7 +127,7 @@ test('list in text mode prints one row per report and the next-page hint on stde
     stdout,
     `${ID}  2026-10-02 10:30  investigation  team  v2  Checkout failures, corrected\n`
   );
-  assert.match(stderr, /More: struct agent artifacts list --limit 1 --cursor 1\n/);
+  assert.match(stderr, /More: struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent artifacts list --limit 1 --cursor 1\n/);
 });
 
 test('the next-page hint keeps the filters, with a relative --since as its cutoff', async () => {
@@ -153,7 +153,7 @@ test('the next-page hint keeps the filters, with a relative --since as its cutof
   assert.ok(Math.abs(Date.parse(since) - (before - 7 * 86_400_000)) < 60_000, since);
   assert.ok(
     stderr.includes(
-      `More: struct agent artifacts list --search 'it'\\''s down' --kind investigation --since ${since} --limit 1 --cursor 1\n`
+      `More: struct --mode cloud --server ${struct.origin()} agent artifacts list --search 'it'\\''s down' --kind investigation --since ${since} --limit 1 --cursor 1\n`
     ),
     stderr
   );
@@ -223,7 +223,7 @@ test('versions lists history newest first and pages with --before', async () => 
   const hinted = await runCli(['agent', 'artifacts', 'versions', ID, '--limit', '1'], opts());
   assert.match(
     hinted.stderr,
-    new RegExp(`More: struct agent artifacts versions ${ID} --before 2 --limit 1\n`)
+    new RegExp(`More: struct --mode cloud --server ${struct.origin()} agent artifacts versions ${ID} --before 2 --limit 1\n`)
   );
   const older = await runCli(['agent', 'artifacts', 'versions', ID, '--before', '2'], opts());
   assert.equal(older.code, 0);
@@ -1024,7 +1024,7 @@ test('append saves a version over --expected-version, keeping the latest title u
   assert.equal(stale.data.error.code, 'artifact_changed');
   assert.equal(
     stale.data.error.message,
-    'The artifact changed. Read the latest version before writing again. `struct agent artifacts show` reads the latest version.'
+    `The artifact changed. Read the latest version before writing again. \`struct --mode cloud --server ${struct.origin()} agent artifacts show\` reads the latest version.`
   );
   assert.equal(struct.state.artifacts[0].versions.length, 4);
 });
@@ -1048,7 +1048,7 @@ test('append to a report shared from private needs --expected-visibility team, n
   assert.equal(unconfirmed.code, 1);
   assert.deepEqual(unconfirmed.data.error, {
     code: 'artifact_audience_changed',
-    message: `Nothing was saved: this report is shared with your team, so the new version would be too. Check who can read it with \`struct agent artifacts show ${OTHER}\`, then pass --expected-visibility team to confirm.`,
+    message: `Nothing was saved: this report is shared with your team, so the new version would be too. Check who can read it with \`struct --mode cloud --server ${struct.origin()} agent artifacts show ${OTHER}\`, then pass --expected-visibility team to confirm.`,
   });
   assert.equal(writes()[0].body.expectedVisibility, undefined);
 
@@ -1126,7 +1126,7 @@ test("a proxy's 502 or 504 after a write was stored says to check first and neve
     assert.equal(created.code, 1);
     assert.deepEqual(created.data.error, {
       code: 'server_error',
-      message: `Struct answered HTTP ${status} without saying whether it saved. Struct may still have saved the report: check with \`struct agent artifacts list\` before trying again.`,
+      message: `Struct answered HTTP ${status} without saying whether it saved. Struct may still have saved the report: check with \`struct --mode cloud --server ${struct.origin()} agent artifacts list\` before trying again.`,
     });
     assert.equal(struct.state.artifacts.length, before + 1);
 
@@ -1144,7 +1144,7 @@ test("a proxy's 502 or 504 after a write was stored says to check first and neve
     assert.match(
       appended.data.error.message,
       new RegExp(
-        `may still have saved the report: check with \`struct agent artifacts versions ${ID}\` before trying again\\.$`
+        `may still have saved the report: check with \`struct --mode cloud --server ${struct.origin()} agent artifacts versions ${ID}\` before trying again\\.$`
       )
     );
     assert.equal(struct.state.artifacts[0].versions.length, versions + 1);
@@ -1230,7 +1230,7 @@ test('a read-only login, a refusal and a lost answer have stable codes', async (
   assert.equal(lost.data.error.code, 'network_error');
   assert.match(
     lost.data.error.message,
-    /Struct may still have saved the report: check with `struct agent artifacts list` before trying again\./
+    /Struct may still have saved the report: check with `struct --mode cloud --server http:\/\/127\.0\.0\.1:\d+ agent artifacts list` before trying again\./
   );
 });
 

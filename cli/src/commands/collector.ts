@@ -26,6 +26,7 @@ import {
   shellArg,
   usageError,
 } from '../cli/runtime.js';
+import { selectedCommand } from '../config/target.js';
 import { KEY_PRESETS } from './keys.js';
 
 /**
@@ -351,7 +352,7 @@ export async function collectorInstallCommand(options: CollectorInstallOptions):
     info(
       `Created telemetry-only API key "${plainText(created.name)}" (${created.id}) and wrote it to ${plainText(keyFile)}, readable by you only.`
     );
-    info(`Revoke it with \`struct keys api revoke ${created.id}\`. Then run:`);
+    info(`Revoke it with \`${selectedCommand()} keys api revoke ${created.id}\`. Then run:`);
     result(null, commands.join('\n'));
     printNotes(plan);
     return;
@@ -366,9 +367,11 @@ export async function collectorInstallCommand(options: CollectorInstallOptions):
     `Created telemetry-only API key "${plainText(created.name)}" (${created.id}). Struct will not show it again;`
   );
   info(
-    `it is the only line on stdout, so \`export STRUCT_INGEST_KEY=$(struct collector install …)\` keeps it.`
+    `it is the only line on stdout, so \`export STRUCT_INGEST_KEY=$(${selectedCommand()} collector install …)\` keeps it.`
   );
-  info(`Revoke it with \`struct keys api revoke ${created.id}\`. With STRUCT_INGEST_KEY set, run:`);
+  info(
+    `Revoke it with \`${selectedCommand()} keys api revoke ${created.id}\`. With STRUCT_INGEST_KEY set, run:`
+  );
   info('');
   for (const command of commands) info(command);
   printNotes(plan);
