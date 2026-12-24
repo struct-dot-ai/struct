@@ -25,13 +25,14 @@ and process metrics bind to the process that ran it.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import functools
+import io
 import json
 import logging
 import os
 import select
-import stat
 import sys
 import threading
 import warnings
@@ -709,11 +710,8 @@ def _instrument_one(
     if instrumentor.is_instrumented_by_opentelemetry:
         return False
     if entry_point.name == "django" and _django_settings_missing():
-        if not _only_launches_the_app() and not _stderr_refuses_text():
-            _contain_logged(
-                lambda: warnings.warn(_DJANGO_SETTINGS_MISSING, UserWarning),
-                site="auto.django_settings_hint",
-            )
+        if not _only_launches_the_app():
+            _contain_logged(lambda: _warn_once(_DJANGO_SETTINGS_MISSING), site="auto.django_settings_hint")
         return False
     if entry_point.name == "system_metrics":
         instrumentor.__init__(config=_process_metrics_config())
@@ -774,21 +772,51 @@ def _only_launches_the_app() -> bool:
     )
 
 
-def _stderr_refuses_text() -> bool:
-    """Whether stderr is a file on a full disk, or a pipe that nobody reads any more. Python keeps
-    text that stderr refuses and tries it again as the process ends. If stderr refuses it then too,
-    the process exits with status 120 instead of the app's own."""
-    try:
-        fd = sys.stderr.fileno()
-        if stat.S_ISREG(os.fstat(fd).st_mode):
-            disk = os.fstatvfs(fd)
-            # Some filesystems report no sizes at all.
-            return disk.f_blocks > 0 and disk.f_bavail == 0
-        poll = select.poll()
-        poll.register(fd, select.POLLOUT)
-        return any(event & (select.POLLERR | select.POLLHUP) for _, event in poll.poll(0))
-    except Exception:
+@functools.lru_cache(maxsize=None)
+def _warn_once(text: str) -> None:
+    """``warnings.warn(text, UserWarning)``, but once per process and straight to stderr's file.
+
+    Python prints a warning through ``sys.stderr``'s buffer, which keeps text that the file refuses,
+    on a full disk for example, and tries it again as the process ends. If the file refuses it then
+    too, the process exits with status 120 instead of the app's own. The app's warning filters, its
+    ``warnings.showwarning`` hook and a stream it put in ``sys.stderr`` still decide what happens to
+    the warning."""
+    stderr = sys.stderr
+    file = getattr(stderr, "buffer", None)
+    file = getattr(file, "raw", file)
+    if type(stderr) is not io.TextIOWrapper or not isinstance(file, io.FileIO) or not _python_prints(text):
+        warnings.warn(text, UserWarning)
+    elif not _nobody_reads(file):
+        unbuffered: Any = codecs.getwriter(stderr.encoding)(file, "backslashreplace")
+        warnings.showwarning(UserWarning(text), UserWarning, __file__, sys._getframe().f_lineno, unbuffered, "")
+
+
+def _python_prints(text: str) -> bool:
+    """Whether Python itself would print a UserWarning of ``text`` from this module: the app's filters
+    neither hide it nor raise it, and the app has no ``warnings.showwarning`` hook of its own."""
+    if warnings.showwarning is not getattr(warnings, "_showwarning_orig", None):
         return False
+    # Python 3.14 can keep filters per thread or task.
+    filters: Any = getattr(warnings, "_get_filters", lambda: warnings.filters)()
+    for action, message, category, module, line in filters:
+        if (
+            issubclass(UserWarning, category)
+            and (message is None or message.match(text))
+            and (module is None or module.match(__name__))
+            and not line
+        ):
+            return action not in ("ignore", "error")
+    return True
+
+
+def _nobody_reads(file: io.FileIO) -> bool:
+    """Whether ``file`` is a pipe or socket whose reader has gone. Python ignores the SIGPIPE that a
+    write to one sends, but an app that restored the signal's default action would end there."""
+    if not hasattr(select, "poll"):
+        return False
+    poll = select.poll()
+    poll.register(file, select.POLLOUT)
+    return any(events & (select.POLLERR | select.POLLHUP) for _, events in poll.poll(0))
 
 
 def _guard_structlog_processor(instrumentor_class: Any) -> bool:

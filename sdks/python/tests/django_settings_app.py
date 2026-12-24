@@ -9,7 +9,8 @@ settings with settings.configure() before that, leaves DJANGO_SETTINGS_MODULE un
 prints the SECRET_KEY in effect; STRUCT_LOG=1 prints Struct's log records to stderr;
 STRUCT_FAIL_SETTINGS_CHECK=1 makes Struct's settings check raise; STRUCT_DDTRACE_OWNS_DJANGO=1 makes
 Struct see a Datadog ddtrace that patched Django; STRUCT_EXIT_ON_WARNING=1 installs a warnings hook
-that exits; STRUCT_FULL_DISK=1 makes every write to a file fail and the disk look full;
+that exits; STRUCT_OWN_STDERR=1 puts a stream in sys.stderr that starts each text with "app: ";
+STRUCT_DEFAULT_SIGPIPE=1 lets a write to a pipe that nobody reads end the process;
 STRUCT_DOWNSTREAM names a URL the app logs about and then calls after its request."""
 
 import os
@@ -42,6 +43,17 @@ if __name__ != "__main__":
     urlpatterns = _urlpatterns()
 
 
+class _OwnStderr:
+    def __init__(self, stream):
+        self._stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        return self._stream.write(f"app: {text}")
+
+
 def main() -> None:
     import json
     import logging
@@ -66,12 +78,12 @@ def main() -> None:
         import warnings
 
         setattr(warnings, "showwarning", lambda *args, **kwargs: sys.exit(3))
-    if os.environ.get("STRUCT_FULL_DISK") == "1":
-        import resource
+    if os.environ.get("STRUCT_OWN_STDERR") == "1":
+        sys.stderr = _OwnStderr(sys.stderr)
+    if os.environ.get("STRUCT_DEFAULT_SIGPIPE") == "1":
+        import signal
 
-        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
-        full = os.statvfs_result((4096, 4096, 16, 0, 0, 0, 0, 0, 0, 255))
-        setattr(os, "fstatvfs", lambda fd: full)
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     configure = os.environ.get("STRUCT_CONFIGURE_SETTINGS") == "1"
     if configure:
         from django.conf import settings

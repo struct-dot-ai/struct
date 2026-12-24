@@ -24,8 +24,9 @@ import socket
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import pytest
 
@@ -216,27 +217,89 @@ def test_a_warnings_hook_that_exits_costs_only_the_hint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("zero_code", "full_disk"),
-    [(True, False), (False, False), (False, True)],
-    ids=["zero-code-unread-pipe", "init-in-code-unread-pipe", "init-in-code-full-disk"],
+    ("zero_code", "stderr"),
+    [
+        (True, "full-device"),
+        (False, "full-device"),
+        (True, "file-size-limit"),
+        (False, "file-size-limit"),
+        (True, "unread-pipe"),
+        (False, "unread-pipe"),
+        (False, "unread-pipe-that-ends-the-process"),
+    ],
 )
 def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
-    zero_code: bool, full_disk: bool, tmp_path: Path
+    zero_code: bool, stderr: str, tmp_path: Path
 ) -> None:
     # Python exits with status 120 when text that stderr refused is still waiting at the end.
-    reader, writer = os.pipe()
-    os.close(reader)
+    console = tmp_path / "console.txt"
+    file: IO[bytes]
+    if stderr == "full-device":
+        if not os.path.exists("/dev/full"):
+            pytest.skip("this system has no device that refuses every write")
+        file = open("/dev/full", "wb")
+    elif stderr == "file-size-limit":
+        file = console.open("wb")
+    else:
+        reader, writer = os.pipe()
+        os.close(reader)
+        file = os.fdopen(writer, "wb")
     receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    command, env = _command(receiver, zero_code=zero_code, STRUCT_DOWNSTREAM=downstream.url,
+                            STRUCT_DEFAULT_SIGPIPE=str(int(stderr == "unread-pipe-that-ends-the-process")))
+    if stderr == "file-size-limit":
+        command = ["sh", "-c", 'ulimit -f 0 && exec "$@"', "sh", *command]
     try:
-        with os.fdopen(writer, "wb") as unread_pipe, (tmp_path / "console.txt").open("wb") as file:
-            result = _run(receiver, file if full_disk else unread_pipe, zero_code=zero_code,
-                          STRUCT_FULL_DISK=str(int(full_disk)), STRUCT_DOWNSTREAM=downstream.url)
+        with file:
+            result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=file, text=True, timeout=60,
+                                    cwd=APP.parent)
     finally:
         downstream.close()
+        receiver.server.shutdown()
     assert _response(result) == {"status": 200, "body": "hello from django"}
+    assert not console.exists() or console.read_bytes() == b""
     (span,) = receiver.spans
     assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
     assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+
+
+@pytest.mark.parametrize(
+    ("filters", "printed"),
+    [
+        ([], True),
+        ([("ignore",)], False),
+        ([("error", "", UserWarning)], False),
+        ([("ignore", "Struct records no Django")], False),
+        ([("ignore", "", Warning, r"struct_sdk\.")], False),
+        ([("ignore", "Something else")], True),
+        ([("ignore", "", DeprecationWarning)], True),
+        ([("ignore", "", Warning, "another_module")], True),
+        ([("ignore",), ("always", "", UserWarning)], True),
+    ],
+)
+def test_the_hint_is_printed_exactly_when_python_would_print_it(
+    filters: list[tuple[Any, ...]], printed: bool
+) -> None:
+    # Struct writes the hint to stderr's file itself, so it applies the app's filters itself too.
+    from struct_sdk import _auto
+
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.resetwarnings()
+        for arguments in filters:
+            warnings.filterwarnings(*arguments)
+        try:
+            warnings.warn_explicit(_auto._DJANGO_SETTINGS_MISSING, UserWarning, "", 1, _auto.__name__)
+        except UserWarning:
+            pass
+        assert (_auto._python_prints(_auto._DJANGO_SETTINGS_MISSING), bool(shown)) == (printed, printed)
+
+
+def test_a_stream_the_app_put_in_stderr_gets_the_hint() -> None:
+    receiver = _OtlpReceiver()
+    result = _run(receiver, zero_code=False, STRUCT_OWN_STDERR="1")
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    (line,) = [line for line in result.stderr.splitlines() if line.endswith(HINT)]
+    assert line.startswith("app: ")
 
 
 @pytest.mark.parametrize("zero_code", [True, False], ids=["zero-code", "init-in-code"])
