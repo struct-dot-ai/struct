@@ -109,7 +109,9 @@ from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
 from struct_sdk._genai_content import (
+    _FRAMEWORK_SCOPES,
     _MAX_FIELD_SIZE,
+    ADK_SCOPE,
     _contain,
     _log_contained,
     detect_provider_from_resource,
@@ -562,6 +564,7 @@ def unpatch() -> None:
 def _create_common(
     f: Any, args: tuple, kwargs: dict, tracer: trace.Tracer, sdk: StructSDK,
     otel_logger: Any = None, api: Optional["_Api"] = None, *, is_parse: bool = False,
+    owners: tuple[str, ...] = _FRAMEWORK_SCOPES,
 ) -> Generator:
     """Shared pre/post logic for ``create`` and Chat Completions ``parse``.
 
@@ -607,7 +610,7 @@ def _create_common(
     # write-once.
     propagate_provider_to_parent(provider)
 
-    if is_genai_suppressed() or framework_owns_current_span():
+    if is_genai_suppressed() or framework_owns_current_span(scopes=owners):
         # No span of our own. A framework span that owns this call but could
         # not see the request (the OpenAI Agents processor's Responses spans)
         # gets the requested model from here.
@@ -734,6 +737,11 @@ def _wrap_create(
 # post — the chat completions LiteLLM sends without create()
 # ---------------------------------------------------------------------------
 
+# Google ADK and Strands Agents record the model calls they make through LiteLLM, on the
+# app's global OpenTelemetry provider: Struct receives those spans only in full-app mode.
+_FULL_APP_OWNERS = (*_FRAMEWORK_SCOPES, ADK_SCOPE, "strands.telemetry.tracer")
+
+
 def _wrap_post(
     original: Any, tracer: trace.Tracer, sdk: StructSDK, otel_logger: Any, *, is_async: bool,
 ) -> Any:
@@ -798,6 +806,7 @@ def _post_common(
 
     return (yield from _create_common(
         send, (args[0].chat.completions,), kwargs["body"], tracer, sdk, otel_logger, _CHAT, is_parse=True,
+        owners=_FULL_APP_OWNERS if sdk._full_app_requested else _FRAMEWORK_SCOPES,
     ))
 
 

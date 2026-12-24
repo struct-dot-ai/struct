@@ -1122,6 +1122,50 @@ def test_a_refused_stream_on_the_openai_provider_path_is_one_failed_span(
     assert span.attributes["error.type"] == "RateLimitError"
 
 
+@pytest.mark.parametrize(
+    ("scope", "operation", "full_app", "recorded"),
+    [
+        ("gcp.vertex.agent", "generate_content", True, False),  # Google ADK
+        ("strands.telemetry.tracer", "chat", True, False),  # Strands Agents
+        ("gcp.vertex.agent", "invoke_agent", True, True),
+        ("some.other.library", "chat", True, True),
+        ("gcp.vertex.agent", "generate_content", False, True),  # AI-only mode: Struct doesn't receive ADK's span
+        (None, "generate_content", True, True),  # a span that isn't recording
+    ],
+)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_posted_stream_is_left_to_the_framework_that_records_it(
+    openai_patch_on_this_sdk: Any,
+    make_sdk: Any,
+    span_exporter: _InMemorySpanExporter,
+    monkeypatch: pytest.MonkeyPatch,
+    asynchronous: bool,
+    scope: Optional[str],
+    operation: str,
+    full_app: bool,
+    recorded: bool,
+) -> None:
+    _litellm_posts_itself(monkeypatch)
+    sdk = make_sdk()
+    sdk._full_app_requested = full_app
+    tracer = sdk._tracer_provider.get_tracer(scope) if scope else otel_trace.NoOpTracer()
+
+    async def ask(api: _OpenAI) -> str:
+        options = {"stream": True, "num_retries": 0}
+        with tracer.start_as_current_span("model call", attributes={"gen_ai.operation.name": operation}):
+            if asynchronous:
+                return "".join([c.choices[0].delta.content or "" async for c in await _acall(api, **options)])
+            return "".join(c.choices[0].delta.content or "" for c in _call(api, **options))
+
+    api, refusing = _OpenAI(), _OpenAI(status_code=429)
+    assert asyncio.run(ask(api)) == "Rainy in Paris."
+    with pytest.raises(litellm.RateLimitError):
+        asyncio.run(ask(refusing))
+    assert (len(api.requests), len(refusing.requests)) == (1, 1)
+    errors = [s.attributes.get("error.type") for s in _spans(span_exporter)]
+    assert errors == ([None, "RateLimitError"] if recorded else [])
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_the_openai_patch_records_a_posted_call_without_the_litellm_integration(
     openai_patch_on_this_sdk: Any,
