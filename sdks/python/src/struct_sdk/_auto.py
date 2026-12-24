@@ -25,6 +25,7 @@ and process metrics bind to the process that ran it.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import functools
 import io
@@ -32,6 +33,7 @@ import json
 import logging
 import os
 import select
+import signal
 import sys
 import threading
 import warnings
@@ -793,6 +795,8 @@ def _warn_once(text: str) -> None:
         type(stderr) is io.TextIOWrapper
         and isinstance(file, io.FileIO)
         and warnings.showwarning is getattr(warnings, "_showwarning_orig", None)
+        # An encoding such as UTF-16 marks where the text starts. Only the stream knows if it has done so.
+        and codecs.getincrementalencoder(stderr.encoding)().getstate() == 0
     ):
         shown = io.StringIO()
         warnings.showwarning(UserWarning(text), UserWarning, __file__, line, shown, "")
@@ -822,13 +826,25 @@ def _write_or_move_on(file: io.FileIO, data: bytes) -> None:
 
     def write() -> None:
         if hasattr(select, "poll"):
-            # Wait for room. If the reader has gone, write nothing: Python ignores the SIGPIPE that a
-            # write would send, but an app that restored its default action would end there.
+            # Give up if the reader has gone, or if there is no room before the app goes on: it can then
+            # close the file and open another one under the same number.
             poll = select.poll()
             poll.register(file, select.POLLOUT)
-            if any(events & (select.POLLERR | select.POLLHUP) for _, events in poll.poll()):
+            ready = poll.poll(500)
+            if not ready or ready[0][1] & (select.POLLERR | select.POLLHUP):
                 return
-        file.write(data)
+        if not hasattr(signal, "sigtimedwait"):  # macOS and Windows
+            file.write(data)
+            return
+        # The write can still send a signal, such as SIGPIPE if the reader leaves now. Hold it back in
+        # this thread: an app that restored the signal's default action would end or stop there.
+        signals = {signal.SIGPIPE, signal.SIGTTOU, signal.SIGXFSZ}
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            file.write(data)
+        finally:
+            signal.sigtimedwait(signals, 0)
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
     worker = threading.Thread(
         target=lambda: _contain_logged(write, site="auto.django_settings_hint"),

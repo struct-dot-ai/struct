@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import http.client
+import io
 import json
 import logging
 import os
@@ -90,6 +91,15 @@ def _response(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
 
 def _django_spans(receiver: _OtlpReceiver) -> list[str]:
     return [s.name for s in receiver.spans if s.name.startswith("GET")]
+
+
+def _assert_the_app_works_and_the_rest_is_recorded(
+    result: subprocess.CompletedProcess[str], receiver: _OtlpReceiver
+) -> None:
+    assert _response(result) == {"status": 200, "body": "hello from django"}
+    (span,) = receiver.spans
+    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
+    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
 
 
 @pytest.mark.parametrize("log", ["0", "1"], ids=["no-logging", "logging-set-up"])
@@ -215,28 +225,20 @@ def test_a_warnings_hook_that_exits_costs_only_the_hint() -> None:
         result = _run(receiver, zero_code=False, STRUCT_EXIT_ON_WARNING="1", STRUCT_DOWNSTREAM=downstream.url)
     finally:
         downstream.close()
-    assert _response(result) == {"status": 200, "body": "hello from django"}
-    (span,) = receiver.spans
-    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
-    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+    _assert_the_app_works_and_the_rest_is_recorded(result, receiver)
 
 
+@pytest.mark.parametrize("stderr", ["full-device", "file-size-limit", "unread-pipe"])
 @pytest.mark.parametrize(
-    ("zero_code", "stderr"),
-    [
-        (True, "full-device"),
-        (False, "full-device"),
-        (True, "file-size-limit"),
-        (False, "file-size-limit"),
-        (True, "unread-pipe"),
-        (False, "unread-pipe"),
-        (False, "unread-pipe-that-ends-the-process"),
-    ],
+    ("zero_code", "default_signals"),
+    [(True, "0"), (False, "0"), (False, "1")],
+    ids=["zero-code", "init-in-code", "init-in-code-with-default-signals"],
 )
 def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
-    zero_code: bool, stderr: str, tmp_path: Path
+    zero_code: bool, default_signals: str, stderr: str, tmp_path: Path
 ) -> None:
-    # Python exits with status 120 when text that stderr refused is still waiting at the end.
+    # Python exits with status 120 when text that stderr refused is still waiting at the end. It also
+    # ignores the signals that such a write sends; their default action ends the process.
     console = tmp_path / "console.txt"
     file: IO[bytes]
     if stderr == "full-device":
@@ -251,7 +253,7 @@ def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
         file = os.fdopen(writer, "wb")
     receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
     command, env = _command(receiver, zero_code=zero_code, STRUCT_DOWNSTREAM=downstream.url,
-                            STRUCT_DEFAULT_SIGPIPE=str(int(stderr == "unread-pipe-that-ends-the-process")))
+                            STRUCT_DEFAULT_SIGNALS=default_signals)
     if stderr == "file-size-limit":
         command = ["sh", "-c", 'ulimit -f 0 && exec "$@"', "sh", *command]
     try:
@@ -261,11 +263,26 @@ def test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone(
     finally:
         downstream.close()
         receiver.server.shutdown()
-    assert _response(result) == {"status": 200, "body": "hello from django"}
+    _assert_the_app_works_and_the_rest_is_recorded(result, receiver)
     assert not console.exists() or console.read_bytes() == b""
-    (span,) = receiver.spans
-    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
-    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8-sig"])
+def test_a_stream_that_marks_where_its_text_starts_stays_readable(encoding: str, tmp_path: Path) -> None:
+    console = tmp_path / "console.txt"
+    receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    try:
+        result = _run(receiver, zero_code=False, STRUCT_STDERR_ENCODING=encoding, STRUCT_STDERR_FILE=str(console),
+                      STRUCT_DOWNSTREAM=downstream.url)
+    finally:
+        downstream.close()
+    _assert_the_app_works_and_the_rest_is_recorded(result, receiver)
+    text = console.read_text(encoding=encoding)
+    before, hint, after = text.splitlines()
+    assert (before, after) == ("app: Struct is starting…", "app: Struct has started…")
+    assert hint.endswith(HINT)
+    # The mark at the start is not part of the text. Another one would be.
+    assert "\ufeff" not in text
 
 
 def _full_pipe() -> tuple[int, int, int]:
@@ -290,15 +307,39 @@ def test_a_full_stderr_that_nobody_reads_never_stops_the_app(zero_code: bool) ->
         downstream.close()
         os.close(reader)
         os.close(writer)
-    assert _response(result) == {"status": 200, "body": "hello from django"}
-    (span,) = receiver.spans
-    assert (span.kind, span.name) == (span.SPAN_KIND_CLIENT, "GET")
-    assert [log.body.string_value for log in receiver.logs if not log.event_name] == ["calling downstream"]
+    _assert_the_app_works_and_the_rest_is_recorded(result, receiver)
 
 
-@pytest.mark.parametrize("filled", ["before-the-check", "after-the-check"])
-def test_a_full_stderr_holds_startup_up_only_briefly_and_gets_the_hint_once_it_is_read(
-    filled: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("zero_code", "after_check"),
+    [(True, ""), (False, "leave"), (False, "fill")],
+    ids=["zero-code-while-the-app-runs", "between-the-check-and-the-write", "during-the-write"],
+)
+def test_a_reader_that_leaves_never_ends_an_app_with_default_signals(zero_code: bool, after_check: str) -> None:
+    receiver, downstream = _OtlpReceiver(), LoopbackServer(record=False)
+    reader, writer = _full_pipe()[:2] if zero_code else os.pipe()
+    command, env = _command(receiver, zero_code=zero_code, STRUCT_DEFAULT_SIGNALS="1", STRUCT_STDERR_READER=str(reader),
+                            STRUCT_AFTER_CHECK=after_check, STRUCT_DOWNSTREAM=downstream.url)
+    app = subprocess.Popen(command, env=env, cwd=APP.parent, stdout=subprocess.PIPE, stderr=writer, text=True,
+                           pass_fds=(reader,))
+    # Now only the app has the reader, and closes it at that moment.
+    os.close(reader)
+    os.close(writer)
+    try:
+        output, _ = app.communicate(timeout=60)
+    finally:
+        app.kill()
+        downstream.close()
+        receiver.server.shutdown()
+    result = subprocess.CompletedProcess(command, app.returncode, output, "")
+    _assert_the_app_works_and_the_rest_is_recorded(result, receiver)
+
+
+@pytest.mark.parametrize(
+    ("filled", "written_later"), [("before-the-check", b""), ("after-the-check", b"the hint")]
+)
+def test_a_full_stderr_holds_startup_up_only_briefly_and_the_hint_lands_nowhere_else(
+    filled: str, written_later: bytes, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from struct_sdk import _auto
 
@@ -311,10 +352,69 @@ def test_a_full_stderr_holds_startup_up_only_briefly_and_gets_the_hint_once_it_i
         startup.start()
         startup.join(5)
         assert not startup.is_alive()
-        shown = b""
-        while len(shown) < size + len(b"the hint") and select.select([console], [], [], 5)[0]:
-            shown += console.read(size)
-    assert shown == b"." * size + b"the hint"
+        # An app can close stderr and open a file of its own, which then gets the same number.
+        with (tmp_path / "data").open("wb") as data:
+            os.dup2(data.fileno(), stderr.fileno())
+        still_writing = [thread for thread in threading.enumerate() if thread.name == "struct-sdk-warning"]
+        shown = console.readall()
+        for thread in still_writing:
+            thread.join(5)
+    assert len(still_writing) == (1 if written_later else 0)
+    assert shown == b"." * size + written_later
+    assert (tmp_path / "data").read_bytes() == b""
+
+
+def test_a_pipe_whose_reader_has_gone_gets_no_write() -> None:
+    # On macOS, unlike on Linux, a thread can't hold back the signal that such a write sends.
+    from struct_sdk import _auto
+
+    written: list[bytes] = []
+
+    class Stderr(io.FileIO):
+        def write(self, data: Any) -> int:
+            written.append(data)
+            return len(data)
+
+    reader, writer = os.pipe()
+    os.close(reader)
+    with Stderr(writer, "w") as stderr:
+        _auto._write_or_move_on(stderr, b"the hint")
+    assert written == []
+
+
+def test_an_app_that_shares_its_thread_with_struct_keeps_its_signals(monkeypatch: pytest.MonkeyPatch) -> None:
+    from struct_sdk import _auto
+
+    class GreenThread:
+        """Like gevent's, which run inside the app's own thread."""
+
+        def __init__(self, target: Callable[[], None], **_: Any) -> None:
+            self.start = target
+
+        def join(self, timeout: float) -> None:
+            pass
+
+    reader, writer = os.pipe()
+    blocked: set[int] = set()
+    received: list[int] = []
+
+    class Stderr(io.FileIO):
+        def write(self, data: Any) -> int:
+            blocked.update(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            os.close(reader)
+            return super().write(data)
+
+    monkeypatch.setattr(threading, "Thread", GreenThread)
+    before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    action = signal.signal(signal.SIGPIPE, lambda number, _: received.append(number))
+    try:
+        with Stderr(writer, "w") as stderr:
+            _auto._write_or_move_on(stderr, b"the hint")
+    finally:
+        signal.signal(signal.SIGPIPE, action)
+    assert blocked >= {signal.SIGPIPE, signal.SIGTTOU, signal.SIGXFSZ}
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, []) == before
+    assert received == []
 
 
 @pytest.mark.parametrize(

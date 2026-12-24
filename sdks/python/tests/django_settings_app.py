@@ -10,8 +10,12 @@ prints the SECRET_KEY in effect; STRUCT_LOG=1 prints Struct's log records to std
 STRUCT_FAIL_SETTINGS_CHECK=1 makes Struct's settings check raise; STRUCT_DDTRACE_OWNS_DJANGO=1 makes
 Struct see a Datadog ddtrace that patched Django; STRUCT_EXIT_ON_WARNING=1 installs a warnings hook
 that exits; STRUCT_OWN_STDERR=1 puts a stream in sys.stderr that starts each text with "app: ";
-STRUCT_DEFAULT_SIGPIPE=1 lets a write to a pipe that nobody reads end the process;
-STRUCT_DOWNSTREAM names a URL the app logs about and then calls after its request."""
+STRUCT_STDERR_ENCODING puts an ordinary stream with that encoding there, on the file STRUCT_STDERR_FILE
+names, and writes a line to it before and after Struct starts; STRUCT_DEFAULT_SIGNALS=1 lets a write
+that is refused end the process; STRUCT_STDERR_READER is the descriptor of stderr's only reader, which
+the app closes once Struct has started, or with STRUCT_AFTER_CHECK=leave right after Struct has checked
+stderr for room; STRUCT_AFTER_CHECK=fill takes that room right after the check; STRUCT_DOWNSTREAM names
+a URL the app logs about and then calls after its request."""
 
 import os
 import sys
@@ -54,7 +58,36 @@ class _OwnStderr:
         return self._stream.write(f"app: {text}")
 
 
+def _after_struct_checks_stderr(change) -> None:
+    import select
+
+    real_poll = select.poll
+
+    class Poll:
+        def __init__(self):
+            self._poll = real_poll()
+            self.register = self._poll.register
+
+        def poll(self, timeout=None):
+            select.poll = real_poll
+            ready = self._poll.poll(timeout)
+            change()
+            return ready
+
+    setattr(select, "poll", Poll)
+
+
+def _fill_stderr() -> None:
+    os.set_blocking(2, False)
+    try:
+        while True:
+            os.write(2, b"." * 4096)
+    except BlockingIOError:
+        os.set_blocking(2, True)
+
+
 def main() -> None:
+    import io
     import json
     import logging
 
@@ -80,10 +113,20 @@ def main() -> None:
         setattr(warnings, "showwarning", lambda *args, **kwargs: sys.exit(3))
     if os.environ.get("STRUCT_OWN_STDERR") == "1":
         sys.stderr = _OwnStderr(sys.stderr)
-    if os.environ.get("STRUCT_DEFAULT_SIGPIPE") == "1":
+    encoding = os.environ.get("STRUCT_STDERR_ENCODING")
+    if encoding:
+        file = io.FileIO(os.environ["STRUCT_STDERR_FILE"], "w")
+        sys.stderr = io.TextIOWrapper(file, encoding=encoding, line_buffering=True)
+        print("app: Struct is starting…", file=sys.stderr)
+    if os.environ.get("STRUCT_DEFAULT_SIGNALS") == "1":
         import signal
 
         signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    reader = int(os.environ.get("STRUCT_STDERR_READER", "-1"))
+    after_check = os.environ.get("STRUCT_AFTER_CHECK")
+    if after_check:
+        _after_struct_checks_stderr(_fill_stderr if after_check == "fill" else lambda: os.close(reader))
     configure = os.environ.get("STRUCT_CONFIGURE_SETTINGS") == "1"
     if configure:
         from django.conf import settings
@@ -104,6 +147,10 @@ def main() -> None:
         struct.init(
             "pk-test", service_name="django-app", endpoint=os.environ["STRUCT_ENDPOINT"]
         )
+    if reader >= 0 and after_check != "leave":
+        os.close(reader)
+    if encoding:
+        print("app: Struct has started…", file=sys.stderr)
     if not configure:
         os.environ.setdefault("DJANGO_SETTINGS_MODULE", "django_settings_app")
     if len(sys.argv) > 1:

@@ -123,9 +123,14 @@ Write the warning straight to stderr's file, without Python's buffer. The file c
 for example on a full disk. Python would then keep it, fail to write it again as the process ends, and
 exit with status 120 instead of the app's own. Write it from a thread of its own, and wait a second at
 most for that thread: a full pipe or socket holds up a write until its reader reads again, which may be
-never. Write nothing to a pipe whose reader has gone, because an app that restored SIGPIPE's default
-action would end there. The app's warning filters, its `warnings.showwarning` hook and a stream it put
-in `sys.stderr` still decide what happens to the warning.
+never. Give the warning up if there is no room before the app goes on, because the app can then close
+stderr and open another file under the same number. On Linux, hold back in that thread the signals that
+a write can send, such as SIGPIPE when the reader has gone. An app that restored their default action
+would end or stop there.
+
+The app's warning filters, its `warnings.showwarning` hook and a stream it put in `sys.stderr` still
+decide what happens to the warning. A stream whose encoding keeps state writes the warning itself: with
+UTF-16, for example, only the stream knows whether it has written the mark that starts the text.
 
 A failing check, a warning raised as an error, or an app's warnings hook that raises or exits skips
 only `django` and logs at DEBUG.
@@ -138,6 +143,9 @@ See the tests `test_instrumentation_options_disable_a_library`,
 `test_a_warnings_hook_that_exits_costs_only_the_hint`,
 `test_a_stderr_that_refuses_the_hint_leaves_the_exit_status_alone`,
 `test_a_full_stderr_that_nobody_reads_never_stops_the_app`,
+`test_a_full_stderr_holds_startup_up_only_briefly_and_the_hint_lands_nowhere_else`,
+`test_a_reader_that_leaves_never_ends_an_app_with_default_signals`,
+`test_a_stream_that_marks_where_its_text_starts_stays_readable`,
 `test_the_hint_is_printed_exactly_when_python_would_print_it`,
 `test_a_log_that_captures_warnings_gets_the_hint`,
 `test_a_stream_the_app_put_in_stderr_gets_the_hint` and
