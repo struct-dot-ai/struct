@@ -45,6 +45,9 @@ export interface Entry {
   line: number | null;
 }
 
+/** How many of a batch's records each definition has, so a lost batch is counted record by record. */
+export type BatchContents = readonly { readonly entry: Entry; readonly count: number }[];
+
 export class EventRecord {
   constructor(
     readonly entry: Entry,

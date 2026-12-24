@@ -8,7 +8,8 @@
  * (`struct_sdk/_observations/health.py`): a condition repeats every 60 s while it lasts, a cleared
  * one is sent once more as `recovered`, and `stopped`/`expired` are sent once. Every change of
  * state waits in order for the next collection: a condition that clears before it was
- * sent is sent and then recovered, not replaced.
+ * sent is sent and then recovered, not replaced. A condition reported for a time (lost records)
+ * recovers by itself once that time passes without another report.
  */
 import { getObservationsState, peekGlobalState } from '../../global-state.js';
 import { append, defineValue, hex, mapEntryList, put, saved, startsWith, type SavedSet } from './primordials.js';
@@ -82,6 +83,8 @@ interface Condition {
   queued: number;
   /** A transition of it was dropped at the cap: its latest state is sent after those waiting. */
   dropped: boolean;
+  /** When it recovers unless reported again; undefined for one that lasts until `recover`. */
+  until: number | undefined;
 }
 
 /** One change of state, as it is sent: `reason` is `recovered` for a clearing. */
@@ -172,8 +175,11 @@ export class Health {
     append(this.transitions, { key, condition, observationId: condition.observationId, reason, code: condition.code });
   }
 
-  /** Keeps a condition; the next `collect` sends it. Unchanged conditions keep their schedule. */
-  report(key: string, code: string, reason?: string, observationId = ''): void {
+  /**
+   * Keeps a condition; the next `collect` sends it. Unchanged conditions keep their schedule. With
+   * `lastsMs`, it recovers by itself that long after its last report.
+   */
+  report(key: string, code: string, reason?: string, observationId = '', lastsMs?: number): void {
     if (inSet(NO_CONDITION, code)) return;
     const coarse = BIND_REASONS[code] ?? reason ?? code;
     if (!inSet(REASONS, coarse)) return;
@@ -182,6 +188,8 @@ export class Health {
       return;
     }
     const previous = this.condition(key);
+    const until = lastsMs === undefined ? undefined : this.now() + lastsMs;
+    if (previous !== undefined) previous.until = until;
     if (
       previous !== undefined &&
       !previous.cleared &&
@@ -195,7 +203,7 @@ export class Health {
       this.overflow++;
       return;
     }
-    const condition: Condition = previous ?? { observationId, reason: coarse, code, cleared: false, due: 0, queued: 0, dropped: false };
+    const condition: Condition = previous ?? { observationId, reason: coarse, code, cleared: false, due: 0, queued: 0, dropped: false, until };
     condition.observationId = observationId;
     condition.reason = coarse;
     condition.code = code;
@@ -269,6 +277,11 @@ export class Health {
     }
     if (logger === undefined) return;
     const now = this.now();
+    const held = mapEntryList(this.conditions);
+    for (let i = 0; i < held.length; i++) {
+      const until = held[i][1].until;
+      if (until !== undefined && until <= now) this.recover(held[i][0]);
+    }
     const transitions = this.transitions;
     this.transitions = [];
     for (let i = 0; i < transitions.length; i++) {

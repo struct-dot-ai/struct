@@ -10,9 +10,11 @@
  * attempt runs past; any other non-2xx status drops the batch (`rejected`), and so does an exhausted budget
  * (`retry_budget`). At most `MAX_QUEUED_BATCHES` batches or `MAX_QUEUED_BYTES` are admitted,
  * counting batches still being compressed; past either, a new batch is dropped (`queue_full`).
- * Each count is reported in `X-Struct-Delivery`'s `refused`.
+ * The runtime asks `hasRoom` first and leaves records in the core until there is some.
+ * A dropped batch counts once per record, in `X-Struct-Delivery`'s `refused`.
  */
 import { getObservationsState } from '../../global-state.js';
+import { MAX_BATCH_BYTES, type BatchContents } from './core/codec.js';
 import {
   append,
   byteLength,
@@ -38,6 +40,8 @@ const MAX_BACKOFF_MS = 30_000;
 const ATTEMPT_TIMEOUT_MS = 10_000;
 export const MAX_QUEUED_BATCHES = 64;
 export const MAX_QUEUED_BYTES = 32 * 1024 * 1024;
+/** Left free by `hasRoom`: more than gzip can add to a full queue of incompressible batches. */
+const GZIP_GROWTH_BYTES = 64 * 1024;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
 /**
@@ -71,6 +75,10 @@ export interface DeliveryOptions {
   monotonic?: () => number;
   /** For tests: waits out a backoff. */
   sleep?: (ms: number) => Promise<void>;
+  /** A batch was dropped: true when its records were counted, else this delivery's status counts them. */
+  onLost?: (contents: BatchContents, reason: string) => boolean;
+  /** A batch was sent or dropped, so another may fit. */
+  onRoom?: () => void;
 }
 
 /** What `X-Struct-Delivery` reports. */
@@ -92,6 +100,7 @@ interface Compression {
 
 interface Pending {
   body: Buffer | undefined;
+  contents?: BatchContents;
   /** The gzip'd size, read once through the saved getter. */
   size: number;
   prepared?: () => void;
@@ -157,8 +166,33 @@ export class Delivery {
     this.monotonic = options.monotonic ?? monotonicNow;
   }
 
-  private refuse(reason: string): void {
-    this.status.refused[reason] = (this.status.refused[reason] ?? 0) + 1;
+  private refuse(reason: string, contents?: BatchContents): void {
+    let records = 1;
+    if (contents !== undefined) {
+      if (this.options.onLost?.(contents, reason) === true) return;
+      records = 0;
+      for (let i = 0; i < contents.length; i++) records += contents[i].count;
+    }
+    this.status.refused[reason] = (this.status.refused[reason] ?? 0) + records;
+  }
+
+  /** Whether this delivery's queue, plus every batch being compressed in the process, leaves room for `size` bytes. */
+  private admits(size: number): boolean {
+    const shared = sharedCompressions();
+    const queued = this.admitted - this.compressed.size;
+    const queuedBytes = this.admittedBytes - this.compressingBytes;
+    return queued + shared.batches < MAX_QUEUED_BATCHES && queuedBytes + shared.bytes + size <= MAX_QUEUED_BYTES;
+  }
+
+  /** Whether any batch the core can make would be admitted now, and never dropped for room later. */
+  hasRoom(): boolean {
+    return !this.stopped && this.admits(MAX_BATCH_BYTES + GZIP_GROWTH_BYTES);
+  }
+
+  /** Whether a batch already waits behind the one being sent. A cut's reservation is no batch until it is published. */
+  get behind(): boolean {
+    const cut = this.cut;
+    return this.admitted - (cut !== undefined && cut.pending === undefined ? cut.sizes.length : 0) > 1;
   }
 
   reserveCut(sizes: readonly number[]): CutCredit | undefined {
@@ -211,17 +245,18 @@ export class Delivery {
     }
   }
 
-  offerCut(credit: CutCredit, batch: Uint8Array | null): void {
+  offerCut(credit: CutCredit, batch: Uint8Array | null, contents?: BatchContents): void {
     const pending = credit.pending;
     if (this.cut !== credit || pending === undefined || credit.next >= pending.length) return;
     const slot = pending[credit.next++];
+    slot.contents = contents;
     const charge = slot.size;
     if (credit.next === pending.length) this.cut = undefined;
     if (batch === null || byteLength(batch) > charge) {
       this.drop(slot, batch === null ? undefined : 'encode_failed');
       return;
     }
-    this.compress(batch, charge, sharedCompressions(), slot);
+    this.compress(batch, charge, contents, slot);
   }
 
   /**
@@ -229,26 +264,20 @@ export class Delivery {
    * compressed, so pending gzip work and its input can't grow past the queue's bounds while
    * libuv's workers are busy. Compression runs off the caller's stack.
    */
-  offer(batch: Uint8Array): void {
+  offer(batch: Uint8Array, contents?: BatchContents): void {
     if (this.stopped) return;
     const size = byteLength(batch);
-    // This delivery's queue, plus every batch being compressed in the process.
-    const shared = sharedCompressions();
-    const queued = this.admitted - this.compressed.size;
-    const queuedBytes = this.admittedBytes - this.compressingBytes;
-    if (
-      queued + shared.batches >= MAX_QUEUED_BATCHES ||
-      queuedBytes + shared.bytes + size > MAX_QUEUED_BYTES
-    ) {
-      this.refuse('queue_full');
+    if (!this.admits(size)) {
+      this.refuse('queue_full', contents);
       return;
     }
     this.admitted++;
     this.admittedBytes += size;
-    this.compress(batch, size, shared);
+    this.compress(batch, size, contents);
   }
 
-  private compress(batch: Uint8Array, size: number, shared: SharedCompressions, reserved?: Pending): void {
+  private compress(batch: Uint8Array, size: number, contents?: BatchContents, reserved?: Pending): void {
+    const shared = sharedCompressions();
     this.compressingBytes += size;
     shared.batches++;
     shared.bytes += size;
@@ -268,7 +297,7 @@ export class Delivery {
         if (reserved === undefined ? queuedHere + bodySize + (shared.bytes - size) > MAX_QUEUED_BYTES : bodySize > size) {
           if (reserved === undefined) {
             this.release(size);
-            this.refuse('queue_full');
+            this.refuse('queue_full', contents);
           } else this.drop(reserved, 'encode_failed');
           return;
         }
@@ -279,7 +308,7 @@ export class Delivery {
           reserved.prepared?.();
           reserved.prepared = undefined;
         } else {
-          const pending: Pending = { body, size: bodySize, prepared: undefined };
+          const pending: Pending = { body, contents, size: bodySize, prepared: undefined };
           append(this.queue, pending);
           job.pending = pending;
         }
@@ -288,7 +317,7 @@ export class Delivery {
       () => {
         if (reserved === undefined) {
           this.release(size);
-          this.refuse('encode_failed');
+          this.refuse('encode_failed', contents);
         } else this.drop(reserved, 'encode_failed');
       }
     );
@@ -317,6 +346,7 @@ export class Delivery {
   private release(bytes: number): void {
     this.admitted = this.admitted > 0 ? this.admitted - 1 : 0;
     this.admittedBytes = this.admittedBytes > bytes ? this.admittedBytes - bytes : 0;
+    this.options.onRoom?.();
   }
 
   /**
@@ -502,7 +532,7 @@ export class Delivery {
       const outcome = await safe(this.attempt(body, saved.min(ATTEMPT_TIMEOUT_MS, remaining)));
       if (this.stopped) return;
       if (outcome.done) {
-        this.drop(next);
+        this.drop(next, outcome.lost);
         backoff = INITIAL_BACKOFF_MS;
         continue;
       }
@@ -526,7 +556,7 @@ export class Delivery {
     this.release(pending.size);
     pending.prepared?.();
     pending.prepared = undefined;
-    if (reason !== undefined) this.refuse(reason);
+    if (reason !== undefined) this.refuse(reason, pending.contents);
     const waiting = pending.waiting;
     pending.waiting = undefined;
     if (waiting === undefined) return;
@@ -546,7 +576,7 @@ export class Delivery {
     });
   }
 
-  private async attempt(body: Buffer, timeoutMs: number): Promise<{ done: boolean; retryAfter?: number }> {
+  private async attempt(body: Buffer, timeoutMs: number): Promise<{ done: boolean; lost?: string; retryAfter?: number }> {
     const controller = new saved.AbortController();
     this.active = controller;
     try {
@@ -573,10 +603,7 @@ export class Delivery {
       this.status.failure = `http_${response.status}`;
       this.status.latest = 'failure';
       const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-      if (!retryable) {
-        this.refuse('rejected');
-        return { done: true };
-      }
+      if (!retryable) return { done: true, lost: 'rejected' };
       return { done: false, retryAfter: retryAfterMs(response.headers['retry-after'], Infinity) };
     } catch (error) {
       this.status.failureAt = this.now();

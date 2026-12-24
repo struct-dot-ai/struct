@@ -1,13 +1,13 @@
 import type { CutCredit } from '../delivery.js';
 import { append } from '../primordials.js';
 import { MAX_BATCH_BYTES, MAX_DEFINITIONS, metricEntryBytes, metricFrameBase, metricPointBytes,
-  type Entry, type Header, type PointRecord } from './codec.js';
+  type BatchContents, type Entry, type Header, type PointRecord } from './codec.js';
 
 export interface CutDelivery {
   reserveCut(sizes: readonly number[]): CutCredit | undefined;
   publishCut(credit: CutCredit, indices: readonly number[]): void;
   releaseCut(credit: CutCredit): void;
-  offerCut(credit: CutCredit, batch: Uint8Array | null): void;
+  offerCut(credit: CutCredit, batch: Uint8Array | null, contents?: BatchContents): void;
   canReserveCut(): boolean;
 }
 

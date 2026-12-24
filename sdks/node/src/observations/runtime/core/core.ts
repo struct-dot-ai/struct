@@ -17,6 +17,7 @@ import { Health } from '../health.js';
 import { type ClockSample, type Deadline, type Overlay, Ready, sample } from './temporary.js';
 import { finishSteps, inTurns, inflate, MAX_DECODED_BYTES, resolveScopeId, SUPERSEDED } from './install.js';
 import {
+  type BatchContents,
   type BatchRecord,
   type Contribution,
   type Entry,
@@ -36,6 +37,7 @@ import {
   SpanRecord,
   type RefusalCounter,
   encodeBatch,
+  MAX_RECORDS,
   SEED_BYTES,
   SPAN_RANDOM_BYTES,
   SAMPLED,
@@ -78,8 +80,13 @@ export const TERMINAL_ID_MAX = TERMINAL_TIMED - 1;
 /** Paired invocations between their start and end, as the CPython lifecycle bounds them. */
 export const MAX_INVOCATIONS = 1000;
 const MAX_START_STORAGE = 4 << 20;
-/** The record queue's bound, in estimated retained record bytes. */
-const QUEUE_BYTES = 4 << 20;
+/**
+ * The record queue's bound, in estimated retained record bytes. Nothing leaves it while one turn of
+ * the event loop runs, so this is what one unbroken loop of captured calls can keep.
+ */
+const QUEUE_BYTES = 8 << 20;
+/** Waiting bytes worth a batch however few the records: more than one batch holds. */
+const BATCH_READY_BYTES = 2 << 20;
 /** Drained slots a nonempty record queue may leave behind before it moves its records to the front. */
 const QUEUE_COMPACT = 4096;
 /** Metric points collect every minute, as on CPython. */
@@ -259,6 +266,12 @@ interface Instrument {
   retiredOwners: number;
   historicCount: number;
   lostLateHistory: boolean;
+}
+
+/** An Observation that lost records, and why. */
+export interface Loss {
+  observationId: string;
+  reason: string;
 }
 
 /** One definition's diagnostic under one reason. */
@@ -632,6 +645,12 @@ export class Core {
   private queueHead = 0;
   private queueTail = 0;
   private queueBytes = 0;
+  /** Called when a record leaves enough waiting for a batch of its own; the runtime sends it soon after. */
+  onBatchReady: (() => void) | undefined;
+  /** What the last batch drained carries. */
+  contents: BatchContents = [];
+  /** Whose records were lost, and why, since `takeLosses` last asked. */
+  private losses: Record<string, Loss | undefined> = { __proto__: null } as unknown as Record<string, Loss | undefined>;
   private instruments: Record<string, Instrument | undefined> = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
   private instrumentCount = 0;
   private readonly retiredInstruments = { __proto__: null } as unknown as Record<string, Instrument | undefined>;
@@ -1585,18 +1604,54 @@ export class Core {
 
   private offer(record: EventRecord | SpanRecord, bytes: number): void {
     if (this.queueBytes + bytes > QUEUE_BYTES) {
-      const id = record instanceof SpanRecord ? record.contributions[0].entry.id : record.entry.id;
-      this.refuseFor(id, hexOf32(id), 'queue_full');
+      this.lose(entryOf(record), 'queue_full', 1);
       return;
     }
     this.queue[this.queueTail] = record;
     this.queueCharges[this.queueTail++] = bytes;
     this.queueBytes += bytes;
     this.admitted++;
+    if (this.batchReady(false)) this.onBatchReady?.();
   }
 
-  private refuse(cause: string): void {
-    this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + 1;
+  /** Events, spans and metric points waiting for a batch. */
+  get waiting(): number {
+    return this.queueTail - this.queueHead + this.points.length - this.pointsHead;
+  }
+
+  /**
+   * Whether enough waits for a batch of its own: a usual one, or a full one while the sender is
+   * `behind`. Metric points never wait for more: the next interval isn't collected until they go.
+   */
+  batchReady(behind: boolean): boolean {
+    return this.pointsHead < this.points.length ||
+      this.queueTail - this.queueHead >= (behind ? MAX_RECORDS : this.batchRecords) || this.queueBytes >= BATCH_READY_BYTES;
+  }
+
+  private refuse(cause: string, count = 1): void {
+    this.refusedCounts[cause] = (this.refusedCounts[cause] ?? 0) + count;
+  }
+
+  /** Counts captured records that will never arrive, and keeps whose they were for `takeLosses`. */
+  private lose(entry: Entry, reason: string, count: number): void {
+    this.refuse(reason, count);
+    this.countDefinition(entry.id, hexOf32(entry.id), reason, count);
+    this.losses[reason + ':' + entry.observationId] ??= { observationId: entry.observationId, reason };
+  }
+
+  /** `lose` for every record of a batch. */
+  loseBatch(contents: BatchContents, reason: string): void {
+    for (let i = 0; i < contents.length; i++) this.lose(contents[i].entry, reason, contents[i].count);
+  }
+
+  /** The Observations that lost records since the last call. */
+  takeLosses(): Loss[] {
+    const keys = saved.keys(this.losses);
+    const out: Loss[] = [];
+    if (keys.length === 0) return out;
+    for (let i = 0; i < keys.length; i++) append(out, this.losses[keys[i]] as Loss);
+    this.losses = { __proto__: null } as unknown as Record<string, Loss | undefined>;
+    return out;
   }
 
   /** A definition's refusal: in the reason's total and in its own diagnostic. */
@@ -1827,6 +1882,7 @@ export class Core {
     const cut = this.frozenCut, header = this.header, delivery = this.cutDelivery;
     if (cut === undefined || header === undefined || delivery === undefined) return false;
     const points = cut.frames[cut.next];
+    const contents = contentsOf(points, points.length);
     let body: Uint8Array | null = null;
     try {
       const seed = drawRandom(0);
@@ -1841,16 +1897,19 @@ export class Core {
         }
       }
     } finally {
-      if (body === null) this.refuse('encode_failed');
-      delivery.offerCut(cut.credit, body);
+      if (body === null) this.loseBatch(contents, 'encode_failed');
+      delivery.offerCut(cut.credit, body, contents);
       points.length = 0;
       if (++cut.next === cut.frames.length) this.frozenCut = undefined;
     }
     return true;
   }
 
-  /** The next uncompressed batch: metric points first, then events and spans in order; or null. */
-  drain(): Uint8Array | null {
+  /**
+   * The next uncompressed batch, and its `contents`: metric points first, then up to `limit` events
+   * and spans in order; or null.
+   */
+  drain(limit = this.batchRecords): Uint8Array | null {
     const header = this.header;
     if (header === undefined) return null;
     if (this.pointsHead < this.points.length) {
@@ -1863,12 +1922,16 @@ export class Core {
       const reasons = this.reasons();
       const batch = encodeBatch(header, this.sequence, seed, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
       if (batch === null) return null;
+      this.contents = contentsOf(records, batch.taken);
       this.pointsHead += batch.taken;
       if (this.pointsHead === this.points.length) {
         this.points = [];
         this.pointsHead = 0;
       }
-      if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) return this.drain();
+      if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) {
+        this.loseBatch(this.contents, 'encode_failed');
+        return this.drain(limit);
+      }
       this.counterCursor += batch.carried;
       this.sequence++;
       this.batches++;
@@ -1876,7 +1939,7 @@ export class Core {
     }
     const waiting = this.queueTail - this.queueHead;
     if (waiting === 0) return null;
-    const take = waiting < this.batchRecords ? waiting : this.batchRecords;
+    const take = waiting < limit ? waiting : limit;
     const records: BatchRecord[] = [];
     let spans = 0;
     let shared: SavedSet<SharedSpanIds> | null = null;
@@ -1896,6 +1959,7 @@ export class Core {
     const reasons = this.reasons();
     const batch = encodeBatch(header, this.sequence, random, this.wallBase, records, take, { reasons, counters: this.trailerCounters(reasons) });
     if (batch === null) return null;
+    this.contents = contentsOf(records, batch.taken);
     for (let i = 0; i < batch.taken; i++) {
       this.queueBytes -= this.queueCharges[this.queueHead]!;
       this.queue[this.queueHead] = undefined;
@@ -1915,8 +1979,8 @@ export class Core {
       this.queueTail = left;
     }
     if (saved.apply(saved.typedArrayLength, batch.bytes, []) === 0) {
-      this.refuse('encode_failed');
-      return this.drain();
+      this.loseBatch(this.contents, 'encode_failed');
+      return this.drain(limit);
     }
     this.counterCursor += batch.carried;
     this.sequence++;
@@ -3199,6 +3263,26 @@ function bounded(value: unknown): string {
     points++;
   }
   return value;
+}
+
+function entryOf(record: BatchRecord): Entry {
+  return record instanceof SpanRecord ? record.contributions[0].entry : record.entry;
+}
+
+/** The first `taken` records, counted by definition entry. */
+function contentsOf(records: readonly BatchRecord[], taken: number): BatchContents {
+  const out: { entry: Entry; count: number }[] = [];
+  const known = { __proto__: null } as unknown as Record<string, { entry: Entry; count: number } | undefined>;
+  let last: { entry: Entry; count: number } | undefined;
+  for (let i = 0; i < taken; i++) {
+    const entry = entryOf(records[i]);
+    if (last === undefined || last.entry !== entry) {
+      last = known[entry.key];
+      if (last === undefined) append(out, (last = known[entry.key] = { entry, count: 0 }));
+    }
+    last.count++;
+  }
+  return out;
 }
 
 function hexOf32(bytes: Uint8Array): string {

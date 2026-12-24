@@ -155,9 +155,9 @@ it('charges retained event bytes exactly across partial drains and refuses exces
   const drained = first.drainOne().events;
   const released = drained.reduce((bytes, event) => bytes + 36 + Buffer.byteLength(
     (event.fields.text.truncated ?? event.fields.text.string) as string), 0);
-  for (let i = 0; i < 1100; i++) first.enter({ text: long });
-  const accepted = Math.floor(((4 << 20) - 550 * (36 + 4096 + 36 + 5) + released) / (36 + 4096));
-  expect(first.core.health()).toMatchObject({ admitted: before + accepted, refused: { queue_full: 1100 - accepted } });
+  for (let i = 0; i < 2200; i++) first.enter({ text: long });
+  const accepted = Math.floor(((8 << 20) - 550 * (36 + 4096 + 36 + 5) + released) / (36 + 4096));
+  expect(first.core.health()).toMatchObject({ admitted: before + accepted, refused: { queue_full: 2200 - accepted } });
   expect(first.drain().events).toHaveLength(before + accepted - drained.length);
   first.enter({ text: long });
   expect(first.drain().events).toHaveLength(1);
