@@ -816,14 +816,13 @@ below the line that sets the variable.
 
 Up to 0.5.34, starting Struct before Django has settings breaks the app: Django
 runs on its default settings, so every request returns a 500 error and
-`manage.py runserver` exits. From the next release, Struct leaves Django untraced
-instead, so the app keeps its own settings, and shows one `UserWarning` per
-process. Setting the variable after `init()` does not turn Django tracing on;
-restart the process with it set. `manage.py runserver` with auto-reload is traced
-without the variable and shows no warning, because the process that answers
-requests gets it from the one that started it. If Django is installed but the app
-doesn't use it, add `django` to `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` to stop
-the warning.
+`manage.py runserver` exits. From 0.5.35, Struct leaves Django untraced instead,
+so the app keeps its own settings, and shows one `UserWarning` per process.
+Setting the variable after `init()` does not turn Django tracing on; restart the
+process with it set. `manage.py runserver` with auto-reload is traced without the
+variable and shows no warning, because the process that answers requests gets it
+from the one that started it. If Django is installed but the app doesn't use it,
+add `django` to `OTEL_PYTHON_DISABLED_INSTRUMENTATIONS` to stop the warning.
 
 | Signal | Coverage |
 |---|---|
@@ -899,11 +898,11 @@ operation, and the AWS instrumentors it turns on propagate nothing (no trace
 header, nothing in SNS message attributes or Lambda payloads), so Datadog's
 propagation is unchanged. An AWS instrumentor your own setup turns on keeps its
 propagator, and because both clients share botocore's request hook, its HTTP
-headers reach the other client's requests too. Logs, process metrics, thread context, AI spans and libraries
-ddtrace doesn't patch still go to Struct. From the next release, a log record that
-Struct's root log bridge or `get_logging_handler()` translates while no
-OpenTelemetry span is open carries the IDs of ddtrace's current span
-(or of the context ddtrace continued),
+headers reach the other client's requests too. Logs, process metrics, thread
+context, and the AI calls and libraries ddtrace doesn't patch still go to Struct.
+From 0.5.35, a log record that Struct's root log bridge or
+`get_logging_handler()` translates while no OpenTelemetry span is open carries the
+IDs of ddtrace's current span (or of the context ddtrace continued),
 if ddtrace was tracing when that handler was created, so it links to the Datadog
 request. Records that reach Struct through your own OpenTelemetry
 `LoggerProvider` keep the IDs they already have. ddtrace records none of Struct's own requests
@@ -917,8 +916,13 @@ For a zero-code start, put `opentelemetry-instrument` first:
 `opentelemetry-instrument ddtrace-run python app.py`. In the other order ddtrace
 never starts, and Datadog gets no traces from the app. Up to 0.5.34, don't start
 Struct this way: even in the right order, both tracers instrument the same
-libraries. Call `init()` in the app instead, and start it with `ddtrace-run`. The
-next release fixes this.
+libraries. Call `init()` in the app instead, and start it with `ddtrace-run`. From
+0.5.35, Struct leaves those libraries to ddtrace in this start too.
+
+Struct records no spans for AI calls that ddtrace patches, for example OpenAI's. To
+record them, turn off ddtrace's integration (`DD_TRACE_OPENAI_ENABLED=false`), or pass
+`auto_instrument=False` to `init()` to send only AI calls, which ddtrace then still
+traces too.
 
 `DD_TRACE_OTEL_ENABLED`, `DD_LOGS_OTEL_ENABLED` and `DD_METRICS_OTEL_ENABLED` need
 ddtrace 4.1.0 or later. With earlier releases, `DD_TRACE_OTEL_ENABLED` makes Struct
