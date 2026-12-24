@@ -465,11 +465,11 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
   return function wrappedCreate(
     this: unknown,
     params: CreateParams,
-    opts?: unknown
+    _opts?: unknown
   ): unknown {
     const patchCtx = activePatchCtx.value;
     if (!patchCtx) {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // CLASS RULE: detection => propagation, immediately and on EVERY path —
     // before suppression/streaming returns AND before any chat-span telemetry
@@ -480,7 +480,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
     propagateProviderToParent(provider);
     if (isGenAiSuppressed()) {
       // A framework layer owns this chat span — run the call, emit no span.
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // Preflight reads touch CALLER-owned `params` — a Proxy / lazy request
     // object can have throwing getters, and a throw here (before
@@ -492,14 +492,14 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
       streaming = !!(params && params.stream === true);
       model = params?.model ?? "unknown";
     } catch {
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
     // Streaming is out of scope: pass through untouched, emit no span. The SDK
     // must never consume/buffer a caller's stream. `responses.stream()` routes
     // here internally with stream:true too, so this covers it.
     if (streaming) {
       // Stream passthrough: no chat span; agent already attributed above.
-      return (original as Function).call(this, params, opts);
+      return (original as Function).apply(this, arguments);
     }
 
     const { tracer, sdk, logger } = patchCtx;
@@ -508,7 +508,7 @@ export function wrapCreate(original: CreateMethod): CreateMethod {
     // host call runs exactly once, nothing host-controllable wraps it, and every
     // telemetry side-effect degrades via safe(). This provider only supplies the
     // telemetry callbacks.
-    return instrumentCall(() => (original as Function).call(this, params, opts), {
+    return instrumentCall(() => (original as Function).apply(this, arguments), {
       tracer,
       spanName: `chat ${model}`,
       spanKind: SpanKind.CLIENT,

@@ -1,8 +1,9 @@
 import type { StructSDK } from "../core.js";
-import { getStore, runWithContext, runWithStore } from "../context.js";
+import { getStore, runWithContext } from "../context.js";
 import { getIntegrationsState, peekGlobalState } from "../global-state.js";
 import { StructCallbackHandler } from "./langchain-callback.js";
 import { loadCopies } from "./load.js";
+import { readInStore } from "./stream-reader.js";
 import { getSharedRegistry } from "./weak-registry.js";
 
 /**
@@ -692,17 +693,8 @@ function wrapSuppressedStreamIterator(proto: Record<string, unknown>, method: st
     if (ownerHandler === undefined) {
       return (original as Function).apply(this, args);
     }
-    const inner = (original as Function).apply(this, args) as AsyncGenerator<unknown>;
-    const snapshot = { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler };
-    const generator: AsyncGenerator<unknown> = {
-      next: (...a: [] | [unknown]) => runWithStore(snapshot, () => inner.next(...a)),
-      return: (value?: unknown) => runWithStore(snapshot, () => inner.return(value)),
-      throw: (err?: unknown) => runWithStore(snapshot, () => inner.throw(err)),
-      [Symbol.asyncIterator]() {
-        return generator;
-      },
-    };
-    return generator;
+    const inner = (original as Function).apply(this, args) as unknown;
+    return readInStore(inner, { ...(getStore() ?? {}), suppressGenAi: true, langchainHandler: ownerHandler });
   };
   wrapped[STRUCT_WRAPPED] = true;
   wrapped[SUPPRESS_ORIGINAL] = original;
@@ -833,7 +825,7 @@ function wrapStreamSource(cls: Record<string, unknown>): boolean {
   const original = cls.fromAsyncGenerator as WrappedSuppressFn | undefined;
   if (typeof original !== "function" || original[STRUCT_WRAPPED]) return false;
   const wrapped: WrappedSuppressFn = function (this: unknown, generator: unknown) {
-    const stream = (original as Function).call(this, generator) as unknown;
+    const stream = (original as Function).apply(this, arguments) as unknown;
     try {
       if (typeof stream === "object" && stream !== null && typeof generator === "object" && generator !== null) {
         sharedGenerators().set(stream, generator as { return?: (...a: unknown[]) => unknown });
@@ -893,25 +885,7 @@ function wrapIteratorWithSuppression(
     // escaped throw would reject the customer's successful call.
     if (!it || typeof it[Symbol.asyncIterator] !== "function") return;
     const originalIter = it[Symbol.asyncIterator]!.bind(it);
-    it[Symbol.asyncIterator] = () => {
-      const inner = originalIter();
-      const wrappedIterator: AsyncIterator<unknown> = {
-        next() {
-          return runWithStore(suppressedSnapshot, () => inner.next());
-        },
-        return(value?: unknown) {
-          return runWithStore(suppressedSnapshot, () =>
-            inner.return ? inner.return(value) : Promise.resolve({ value, done: true })
-          );
-        },
-        throw(err?: unknown) {
-          return runWithStore(suppressedSnapshot, () =>
-            inner.throw ? inner.throw(err) : Promise.reject(err)
-          );
-        },
-      };
-      return wrappedIterator;
-    };
+    it[Symbol.asyncIterator] = () => readInStore(originalIter(), suppressedSnapshot);
   } catch {
     // Same hazard class as anthropic.ts's instrumentRawStream /
     // instrumentSyncIterable (Task-10 review fix): the LangChain-created

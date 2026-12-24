@@ -1,0 +1,152 @@
+/**
+ * An app reads a model's answer through the reader its AI package made. With Struct on, the app
+ * keeps that reader, so everything it offers works as it does without Struct. Each case runs on the
+ * oldest and newest supported release of the package, first without Struct and then with it.
+ */
+import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
+import type { AddressInfo } from "node:net";
+
+import { SpanStatusCode } from "@opentelemetry/api";
+import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import type { StructSDK } from "../../src/core.js";
+import { patchCopy, wrapCreate } from "../../src/integrations/anthropic.js";
+import * as langchain from "../../src/integrations/langchain.js";
+import { setupBoth } from "../helpers/e2e-setup.js";
+
+type Reader = AsyncIterableIterator<any>;
+
+interface Streaming {
+  call: string;
+  instrument(sdk: StructSDK): void;
+  open(): Promise<Reader>;
+}
+
+const load = createRequire(import.meta.url);
+
+const events = [
+  { type: "message_start", message: { id: "msg_1", model: "claude-x", content: [], usage: { input_tokens: 7 } } },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } },
+  { type: "message_stop" },
+];
+
+let server: Server;
+let baseURL: string;
+
+beforeAll(async () => {
+  server = createServer((request, response) => {
+    request.resume();
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+
+afterAll(() => new Promise((resolve) => server.close(resolve)));
+
+function anthropicCalls(release: string, library: string): Streaming[] {
+  const mod = load(library);
+  const params = { model: "claude-x", max_tokens: 16, messages: [{ role: "user", content: "hi" }], stream: true };
+  const client = () => new mod.Anthropic({ apiKey: "offline-test-key", baseURL, maxRetries: 0 });
+  const instrument = (sdk: StructSDK) => void patchCopy(sdk, mod);
+  const readerOf = async (stream: Promise<any>): Promise<Reader> => (await stream)[Symbol.asyncIterator]();
+  return [
+    { call: `${release} messages.create()`, instrument, open: () => readerOf(client().messages.create(params)) },
+    { call: `${release} beta.messages.create()`, instrument, open: () => readerOf(client().beta.messages.create(params)) },
+  ];
+}
+
+function langchainModel(library: string): any {
+  return new (load(`${library}/utils/testing`).FakeListChatModel)({ responses: ["Hello"] });
+}
+
+function instrumentLangchain(sdk: StructSDK, library: string): void {
+  langchain.patchCallbacksCopy(sdk, load(`${library}/callbacks/manager`));
+  langchain.patchChatModelsCopy(sdk, load(`${library}/language_models/chat_models`));
+  langchain.patchStreamCopy(sdk, load(`${library}/utils/stream`));
+  langchain.patchRunnablesCopy(sdk, load(`${library}/runnables`));
+}
+
+function langchainCalls(release: string, library: string): Streaming[] {
+  const open = async () => (await langchainModel(library).stream("hi"))[Symbol.asyncIterator]();
+  return [{ call: `${release} model.stream()`, instrument: (sdk) => instrumentLangchain(sdk, library), open }];
+}
+
+const contentOf = (piece: any): unknown => piece.content ?? piece;
+
+/** The name of everything the app can reach on `reader`, inherited or not. */
+function offers(reader: object): string[] {
+  const names = new Set<string>();
+  for (let level = reader; level && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+    for (const key of Reflect.ownKeys(level)) names.add(String(key));
+  }
+  return [...names].sort();
+}
+
+describe.each([
+  ...anthropicCalls("@anthropic-ai/sdk 0.30", "@anthropic-ai/sdk"),
+  ...anthropicCalls("@anthropic-ai/sdk 1.25", "anthropic-v1"),
+  ...langchainCalls("@langchain/core 0.3", "langchain-core-v0"),
+  ...langchainCalls("@langchain/core 1.5", "@langchain/core"),
+])("$call", ({ instrument, open }) => {
+  /** `app` gets the same with Struct as without it, and Struct records its one call. */
+  async function expectSame(app: (reader: Reader) => Promise<unknown>): Promise<ReadableSpan> {
+    const withoutStruct = await app(await open());
+    const { sdk, spanExporter } = await setupBoth();
+    instrument(sdk);
+    expect(await app(await open())).toEqual(withoutStruct);
+    expect(spanExporter.getFinishedSpans()).toHaveLength(1);
+    return spanExporter.getFinishedSpans()[0]!;
+  }
+
+  it("reads one piece by hand and loops over the rest", async () => {
+    const span = await expectSame(async (reader) => {
+      const pieces = [contentOf((await reader.next()).value)];
+      for await (const piece of reader) pieces.push(contentOf(piece));
+      return pieces;
+    });
+    expect(span.status.code).toBe(SpanStatusCode.OK);
+  });
+
+  it("reads one piece by hand and leaves the loop early", async () => {
+    await expectSame(async (reader) => {
+      const pieces = [contentOf((await reader.next()).value)];
+      for await (const piece of reader) {
+        pieces.push(contentOf(piece));
+        break;
+      }
+      return { pieces, readOn: await reader.next().catch(String) };
+    });
+  });
+
+  it("finds everything the package's reader offers", async () => {
+    const span = await expectSame(async (reader) => {
+      const found = offers(reader);
+      while (!(await reader.next()).done);
+      return found;
+    });
+    expect(span.status.code).toBe(SpanStatusCode.OK);
+  });
+});
+
+it.each(["langchain-core-v0", "@langchain/core"])("a model in %s keeps LangChain's own generator", async (library) => {
+  const withoutStruct = offers(langchainModel(library)._streamIterator("hi"));
+  instrumentLangchain((await setupBoth()).sdk, library);
+  expect(offers(langchainModel(library)._streamIterator("hi"))).toEqual(withoutStruct);
+});
+
+it("hands over a reader Struct can't change as it is, and ends the record", async () => {
+  const { spanExporter } = await setupBoth();
+  const reader = Object.freeze({ next: async () => ({ done: true, value: undefined }) });
+  const stream = { [Symbol.asyncIterator]: () => reader };
+  const create = wrapCreate((() => Promise.resolve(stream)) as never) as (params: object) => Promise<typeof stream>;
+
+  expect((await create({ model: "claude-x", stream: true }))[Symbol.asyncIterator]()).toBe(reader);
+  expect(spanExporter.getFinishedSpans()).toHaveLength(1);
+});

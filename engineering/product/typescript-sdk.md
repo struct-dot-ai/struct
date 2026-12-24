@@ -159,6 +159,19 @@ See the test `tracer.startSpan throws — falls through to the original (no span
 
 Verified by: [openai.test.ts](../../sdks/node/test/fault-isolation/openai.test.ts)
 
+Give the AI package every argument the app gave, and no others.
+
+See the test `LangChain's fromAsyncGenerator() passes on every argument`.
+
+Verified by: [call-arguments.test.ts](../../sdks/node/test/integrations/call-arguments.test.ts)
+
+When Struct follows a stream, the app keeps the reader its AI package made, so everything that
+reader offers still works.
+
+See the test `reads one piece by hand and loops over the rest`.
+
+Verified by: [stream-reader.test.ts](../../sdks/node/test/integrations/stream-reader.test.ts)
+
 ## SDK-TS-17 — A swallowed fault warns once per site, then logs at debug
 
 Warn on the first contained telemetry failure at each site and use debug thereafter. Repeated faults
