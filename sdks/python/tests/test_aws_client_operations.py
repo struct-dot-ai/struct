@@ -822,18 +822,43 @@ def _traceparents(request: Any) -> list[Optional[str]]:
     return values
 
 
-def _publish_and_invoke(aws: FakeAws) -> None:
-    sns = _client("sns", aws.endpoint)
+def _messages() -> list[tuple[str, str, dict[str, Any]]]:
     attributes = {"traceparent": {"DataType": "String", "StringValue": CALLER_TRACEPARENT}}
     topic = "arn:aws:sns:us-west-2:000000000000:sample-fixture"
-    sns.publish(TopicArn=topic, Message="m", MessageAttributes=attributes)
-    sns.publish_batch(TopicArn=topic, PublishBatchRequestEntries=[
-        {"Id": "a", "Message": "m", "MessageAttributes": attributes},
-        {"Id": "b", "Message": "m"},
-    ])
-    _client("lambda", aws.endpoint).invoke(
-        FunctionName="sample-fixture", Payload=json.dumps({"headers": {"traceparent": CALLER_TRACEPARENT}})
-    )
+    return [
+        ("sns", "publish", {"TopicArn": topic, "Message": "m", "MessageAttributes": attributes}),
+        ("sns", "publish_batch", {"TopicArn": topic, "PublishBatchRequestEntries": [
+            {"Id": "a", "Message": "m", "MessageAttributes": attributes},
+            {"Id": "b", "Message": "m"},
+        ]}),
+        ("lambda", "invoke", {
+            "FunctionName": "sample-fixture", "Payload": json.dumps({"headers": {"traceparent": CALLER_TRACEPARENT}})
+        }),
+    ]
+
+
+def _publish_and_invoke(aws: FakeAws) -> None:
+    for service, call, request in _messages():
+        reply = getattr(_client(service, aws.endpoint), call)(**request)
+    assert reply["Payload"].read() == b'{"ok": true}'
+
+
+async def _publish_and_invoke_async(aws: FakeAws) -> None:
+    for service, call, request in _messages():
+        async with _async_client(aws.endpoint)(service) as client:
+            reply = await getattr(client, call)(**request)
+            if service == "lambda":
+                assert await reply["Payload"].read() == b'{"ok": true}'
+
+
+def _assert_only_the_callers_context(aws: FakeAws) -> None:
+    """The caller's own context is kept; Struct adds none, not even where the
+    caller set nothing."""
+    publish, batch, invoke = aws.requests
+    assert _traceparents(publish) == [CALLER_TRACEPARENT]
+    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
+    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+    assert not [r for r in aws.requests if {"x-amzn-trace-id", "traceparent"} & set(r.headers)]
 
 
 def test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads(
@@ -847,12 +872,94 @@ def test_ddtrace_mode_writes_no_struct_context_into_messages_or_payloads(
     _flush(sdk)
 
     assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Publish", "PublishBatch", "Invoke"]
-    publish, batch, invoke = aws.requests
-    # The caller's own context is kept; Struct adds none, not even where the
-    # caller set nothing.
-    assert _traceparents(publish) == [CALLER_TRACEPARENT]
-    assert _traceparents(batch) == [CALLER_TRACEPARENT, None]
-    assert json.loads(invoke.body) == {"headers": {"traceparent": CALLER_TRACEPARENT}}
+    _assert_only_the_callers_context(aws)
+
+
+_NEWER_CONTRIB = pytest.mark.parametrize(
+    ("passes", "reads", "names_the_service"),
+    [
+        (lambda context: (("new", context), {}), lambda new, context: context, True),
+        (lambda context: ((), {"context": context}), lambda context: context, True),
+        (lambda context: (([context],), {}), lambda hidden: hidden[0], False),
+    ],
+    ids=["one_added", "one_renamed", "nothing_names_the_service"],
+)
+
+
+def _init_with_newer_contrib(sdk: StructSDK, monkeypatch: pytest.MonkeyPatch, passes: Any, reads: Any) -> None:
+    """Next to ddtrace, with a contrib release whose clients give the registry
+    what ``passes`` returns. The registry finds the call context with ``reads``."""
+    from opentelemetry.instrumentation.botocore.extensions.registry import ExtensionRegistry
+
+    installed = ExtensionRegistry.get_extension
+    monkeypatch.setattr(
+        ExtensionRegistry, "get_extension", lambda self, *args, **kwargs: installed(self, reads(*args, **kwargs))
+    )
+    _fake_ddtrace(monkeypatch, {"botocore"})
+    _init(sdk)
+    for instrumentor in (BotocoreInstrumentor(), AiobotocoreInstrumentor()):
+
+        def call(context: Any, wrapped: Any = instrumentor.extension_registry.get_extension) -> Any:
+            args, kwargs = passes(context)
+            return wrapped(*args, **kwargs)
+
+        monkeypatch.setattr(instrumentor.extension_registry, "get_extension", call)
+
+
+@_NEWER_CONTRIB
+def test_ddtrace_mode_stays_quiet_when_contrib_changes_what_it_passes(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    passes: Any,
+    reads: Any,
+    names_the_service: bool,
+) -> None:
+    _init_with_newer_contrib(sdk, monkeypatch, passes, reads)
+
+    with trace.get_tracer("app").start_as_current_span("request"):
+        _publish_and_invoke(aws)
+        _assert_only_the_callers_context(aws)
+        aws.requests.clear()
+        asyncio.run(_publish_and_invoke_async(aws))
+        _assert_only_the_callers_context(aws)
+    _flush(sdk)
+
+    assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Publish", "PublishBatch", "Invoke"] * 2
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@_NEWER_CONTRIB
+def test_ddtrace_mode_keeps_bedrocks_answers_when_contrib_changes_what_it_passes(
+    sdk: StructSDK,
+    captured: _Captured,
+    aws: FakeAws,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    passes: Any,
+    reads: Any,
+    names_the_service: bool,
+) -> None:
+    """Only a release that names the service nowhere costs the spans their
+    Bedrock details, and never the app its answer or its error."""
+    _init_with_newer_contrib(sdk, monkeypatch, passes, reads)
+
+    assert _converse(aws.endpoint) == fake_aws.COMPLETION
+    stream = _client("bedrock-runtime", aws.endpoint).converse_stream(
+        modelId="anthropic.claude-fixture", messages=[{"role": "user", "content": [{"text": fake_aws.PROMPT}]}]
+    )["stream"]
+    answer = [event["contentBlockDelta"]["delta"]["text"] for event in stream if "contentBlockDelta" in event]
+    assert answer == [fake_aws.COMPLETION]
+    aws.fail("Converse", 400, code="ValidationException")
+    with pytest.raises(ClientError, match="ValidationException"):
+        _converse(aws.endpoint)
+    _flush(sdk)
+
+    assert [s.attributes["rpc.method"] for s in captured.aws_spans()] == ["Converse", "ConverseStream", "Converse"]
+    assert {r.event_name for r in captured.logs} == ({"gen_ai.user.message", "gen_ai.choice"} if names_the_service else set())
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
 def test_without_ddtrace_contrib_still_propagates_into_messages_and_payloads(

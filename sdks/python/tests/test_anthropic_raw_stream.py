@@ -770,6 +770,34 @@ def test_a_deferred_close_still_closes_the_response(sdk: StructSDK, exporter: _E
 
 
 @pytest.mark.asyncio
+async def test_a_new_close_argument_reaches_anthropic_and_the_span_ends(
+    exporter: _Exporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release whose ``close`` takes an argument Struct has never seen."""
+    close, async_close = anthropic.Stream.close, anthropic.AsyncStream.close
+    reasons: list[Any] = []
+
+    def newer(self: Any, reason: Any = None) -> None:
+        reasons.append(reason)
+        close(self)
+
+    async def newer_async(self: Any, reason: Any = None) -> None:
+        reasons.append(reason)
+        await async_close(self)
+
+    monkeypatch.setattr(anthropic.Stream, "close", newer)
+    monkeypatch.setattr(anthropic.AsyncStream, "close", newer_async)
+    sdk = _sdk(exporter, ContentCaptureMode.SPAN_AND_EVENT)
+
+    _create_over(sdk, _SyncBody(_text_events()))(**_KWARGS).close("done")
+    stream = await _create_over(sdk, _AsyncBody(_text_events()))(**_KWARGS)
+    await stream.close(reason="done")
+
+    assert reasons == ["done", "done"]
+    assert [span.status.status_code for span in exporter.chat()] == [StatusCode.OK, StatusCode.OK]
+
+
+@pytest.mark.asyncio
 async def test_a_deferred_async_close_still_closes_the_response(sdk: StructSDK, exporter: _Exporter) -> None:
     import contextlib
 

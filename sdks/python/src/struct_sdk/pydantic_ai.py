@@ -481,10 +481,10 @@ def _contained_tool_span(original: Any) -> Any:
     call succeeded; on Struct's settings that serialization cannot fail it."""
 
     @functools.wraps(original)
-    async def run_tool_span(self: Any, *args: Any, serialize_result: Any = None, **kwargs: Any) -> Any:
-        if serialize_result is not None and _is_struct_settings(self):
-            serialize_result = _contained_result_serializer(serialize_result)
-        return await original(self, *args, serialize_result=serialize_result, **kwargs)
+    async def run_tool_span(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("serialize_result") is not None and _is_struct_settings(self):
+            kwargs["serialize_result"] = _contained_result_serializer(kwargs["serialize_result"])
+        return await original(self, *args, **kwargs)
 
     return _mark(run_tool_span, original)
 
@@ -996,11 +996,12 @@ def _platform_provider_attributes(original: Any) -> Any:
     own to every provider-grouped monitor. ``server.address`` is kept."""
 
     @functools.wraps(original)
-    def provider_attributes(system: Any, base_url: Any = None) -> Any:
-        attributes = original(system, base_url)
+    def provider_attributes(*args: Any, **kwargs: Any) -> Any:
+        attributes = original(*args, **kwargs)
         named: list[Any] = []
 
         def name() -> None:
+            system, host = attributes["gen_ai.provider.name"], attributes.get("server.address")
             if _composite(system):
                 # The host would name the FIRST wrapped model's platform, which is
                 # not where the request necessarily ran: omit rather than guess.
@@ -1009,7 +1010,7 @@ def _platform_provider_attributes(original: Any) -> Any:
                     if key not in ("gen_ai.provider.name", "gen_ai.system")
                 })
                 return
-            platform = _platform(system, base_url)
+            platform = _platform(system, f"https://{host or ''}")
             if platform is not None:
                 named.append({**attributes, "gen_ai.provider.name": platform, "gen_ai.system": platform})
 
